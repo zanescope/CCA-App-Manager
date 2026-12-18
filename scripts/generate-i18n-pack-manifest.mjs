@@ -10,9 +10,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { checkRepeatedPhrases } from "./i18n-repetitions.mjs";
 
 const ALLOWED_APPS = new Set(["codex", "claude", "antigravity"]);
-const ALLOWED_LOCALES = new Set(["zh-CN", "zh-TW"]);
+const ALLOWED_LOCALES = new Set(["zh-CN", "zh-TW", "zh-HK"]);
 const SAFE_FILENAME_RE = /^[A-Za-z0-9._-]+\.json$/;
 
 const packsDir = path.resolve(process.argv[2] || "crates/foundation/i18n-pack/packs");
@@ -71,6 +72,7 @@ const files = filenames.map((filename) => {
     throw new Error(`Duplicate (app, locale) slot '${slotKey}' in ${filename}`);
   }
   seenSlots.add(slotKey);
+  checkRepeatedPhrases(filename, parsed);
 
   const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
   return {
@@ -103,13 +105,7 @@ console.log(
       outManifest,
       fileCount: files.length,
       manifestSha256,
-      files: files.map((f) => ({
-        app: f.app,
-        locale: f.locale,
-        filename: f.filename,
-        packVersion: f.packVersion,
-        sha256: f.sha256,
-      })),
+      files,
     },
     null,
     2,

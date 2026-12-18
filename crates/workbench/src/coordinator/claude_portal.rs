@@ -49,9 +49,11 @@ pub struct ClaudePortalExtras {
     pub actions: Vec<ClaudePortalWebAction>,
 }
 
-fn has_coexisting_claude_localization(lock: &TargetLockGuard, target: &InstallTargetFiles) -> bool {
-    let backups_dir = lock.backups_dir();
-    let Ok(Some(backup)) = load_active_backup(&backups_dir) else {
+pub(crate) fn has_coexisting_claude_localization(
+    backups_dir: &Path,
+    target: &InstallTargetFiles,
+) -> bool {
+    let Ok(Some(backup)) = load_active_backup(backups_dir) else {
         return false;
     };
     if let Some(sec_path) = &target.secondary_asar {
@@ -152,6 +154,26 @@ impl OperationCoordinator {
         extras: ClaudePortalExtras,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortalApplyResult, WorkbenchError> {
+        let config = ClaudePortalConfig {
+            balance_helper: extras.balance_helper,
+            brand_name: brand_name.trim().to_string(),
+            website_url,
+            allow_mode_relaunch,
+            badge_icon_data_url: extras.badge_icon_data_url,
+            theme_accent: extras.theme_accent,
+            actions: extras.actions,
+        };
+
+        self.apply_claude_portal_config(asar_path, config, probe)
+    }
+
+    /// Use the same distribution configuration as the read-only plugin check.
+    pub fn apply_claude_portal_config(
+        &self,
+        asar_path: &Path,
+        config: ClaudePortalConfig,
+        probe: &dyn ProcessProbe,
+    ) -> Result<ClaudePortalApplyResult, WorkbenchError> {
         if self.flavor_id.eq_ignore_ascii_case("community") {
             return Err(WorkbenchError::precondition(
                 "社区开源版禁止植入进程内客户端入口。",
@@ -181,16 +203,6 @@ impl OperationCoordinator {
         )?;
         let lock = &session.locks.install;
         let target = &session.target;
-
-        let config = ClaudePortalConfig {
-            balance_helper: extras.balance_helper,
-            brand_name: brand_name.trim().to_string(),
-            website_url,
-            allow_mode_relaunch,
-            badge_icon_data_url: extras.badge_icon_data_url,
-            theme_accent: extras.theme_accent,
-            actions: extras.actions,
-        };
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
@@ -251,6 +263,10 @@ impl OperationCoordinator {
                     files: vec![],
                     note: "Claude Desktop 进程内入口幂等复核通过（零字节重写）".into(),
                 })?;
+                self.remember_compatibility(
+                    &session.target,
+                    crate::compatibility::Change::Plugin(true),
+                );
                 return Ok(ClaudePortalApplyResult {
                     tx_id,
                     already_up_to_date: true,
@@ -288,6 +304,7 @@ impl OperationCoordinator {
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
 
         session.enter_finishing()?;
+        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(true));
         Ok(ClaudePortalApplyResult {
             tx_id,
             already_up_to_date: false,
@@ -332,6 +349,10 @@ impl OperationCoordinator {
 
         if !inspect_claude_portal_installed(&target.primary_asar)? {
             session.enter_finishing()?;
+            self.remember_compatibility(
+                &session.target,
+                crate::compatibility::Change::Plugin(false),
+            );
             return Ok(ClaudePortalRemoveResult {
                 tx_id,
                 preserved_localization: false,
@@ -344,7 +365,7 @@ impl OperationCoordinator {
             &target.primary_asar,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
-        let keep_localization = has_coexisting_claude_localization(lock, target);
+        let keep_localization = has_coexisting_claude_localization(&lock.backups_dir(), target);
 
         if keep_localization {
             if !strip_plan.already_up_to_date {
@@ -367,6 +388,10 @@ impl OperationCoordinator {
                 .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
             }
             session.enter_finishing()?;
+            self.remember_compatibility(
+                &session.target,
+                crate::compatibility::Change::Plugin(false),
+            );
             return Ok(ClaudePortalRemoveResult {
                 tx_id,
                 preserved_localization: true,
@@ -388,6 +413,7 @@ impl OperationCoordinator {
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
 
         session.enter_finishing()?;
+        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(false));
         Ok(ClaudePortalRemoveResult {
             tx_id,
             preserved_localization: false,

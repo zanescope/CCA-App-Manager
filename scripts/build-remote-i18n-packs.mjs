@@ -1,19 +1,27 @@
 #!/usr/bin/env node
 // Build verified remote hot-update localization packs + pinned SHA-256 manifest.json
-// from CCA's built-in curated baseline packs plus optional MIT-licensed upstream catalogs
+// from the unified three-locale catalog plus optional MIT-licensed upstream catalogs
 // (such as `javaht/claude-desktop-zh-cn` frontend JSON catalogs and `qqxpee/antigravity2-cn`
 // / `yiheng8023/antigravity-chinese` dictionaries).
 //
 // Usage:
-//   node scripts/build-remote-i18n-packs.mjs --out <outDir> [--version 0.4.0-remote] \
+//   node scripts/build-remote-i18n-packs.mjs [--out <outDir>] [--version <version>] \
 //     [--claude-frontend-cn <path>] [--claude-frontend-tw <path>] \
-//     [--ag-qqx-dir <dir>] [--ag-yiheng-dict <path>]
+//     [--ag-qqx-dir <dir>] [--ag-yiheng-dict <path>] [--hk-overrides <json>]
+// HK overrides are keyed by app, then by section. entries and dynamicPatterns
+// map existing keys to target/replacement strings, jsonCatalog maps IDs to text,
+// and pluginMetadata maps existing plugin IDs to partial text fields.
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkRepeatedPhrases } from "./i18n-repetitions.mjs";
+import { checkSourceConflicts, compileCatalog, parseUniqueJson, formatTokens, placeholdersOf } from "./i18n-catalog.mjs";
+
+const builtin = fileURLToPath(new URL("../crates/foundation/i18n-pack/packs", import.meta.url));
 
 const MAX_PACK_BYTES = 8 * 1024 * 1024;
 const RESERVED_SENTINELS = [
@@ -116,13 +124,14 @@ const CLAUDE_TW_REPLACEMENTS = [
 
 function parseArgs(argv) {
   const args = {
-    builtinDir: path.resolve("crates/foundation/i18n-pack/packs"),
-    outDir: null,
+    builtinDir: builtin,
+    outDir: path.resolve("target/packs"),
     packVersion: null,
     claudeFrontendCn: null,
     claudeFrontendTw: null,
     agQqxDir: null,
     agYihengDict: null,
+    hkOverrides: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const flag = argv[i];
@@ -148,12 +157,12 @@ function parseArgs(argv) {
     } else if (flag === "--ag-yiheng-dict" && next) {
       args.agYihengDict = path.resolve(next);
       i++;
+    } else if (flag === "--hk-overrides" && next && !args.hkOverrides) {
+      args.hkOverrides = path.resolve(next);
+      i++;
     } else {
       throw new Error(`Unknown or incomplete flag: ${flag}`);
     }
-  }
-  if (!args.outDir) {
-    throw new Error("Missing required --out <outDir> argument.");
   }
   return args;
 }
@@ -224,27 +233,22 @@ function makeSlugKey(scope, src, seenKeys) {
   return key;
 }
 
-function placeholdersOf(text) {
-  const matches = text.match(/(?:\$\{[^}]+\}|\{\{[^}]+\}\}|\{[A-Za-z0-9_]+\}|%(?:\d+\$)?[sdifuxXo])/g) || [];
-  return matches.sort().join("\u0000");
-}
-
-function enrichClaudePack(pack, catalogPath, locale) {
+function enrichClaudePack(pack, catalogPath, locale, translate = value => value) {
   if (!catalogPath) return pack;
   const raw = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
-  const catalog = {};
+  const catalog = Object.create(null);
   for (const [id, val] of Object.entries(raw)) {
     if (typeof id !== "string" || !id.trim()) continue;
     if (typeof val !== "string" || !val.trim()) continue;
     if (hasReservedSentinel(id) || hasReservedSentinel(val)) continue;
-    catalog[id] = cleanClaudeCatalogValue(val, locale);
+    catalog[id] = translate(cleanClaudeCatalogValue(val, locale));
   }
   // Supplement the reviewed client snapshot without overwriting newer local
   // messages or reintroducing placeholder/ICU errors from older catalogs.
   return { ...pack, jsonCatalog: { ...catalog, ...pack.jsonCatalog } };
 }
 
-function enrichAntigravityPack(pack, qqxDict, yihengDict) {
+function enrichAntigravityPack(pack, qqxDict, yihengDict, translate = value => value) {
   const seenKeys = new Set(pack.entries.map((e) => e.key));
   const seenTrimmedSources = new Set(pack.entries.map((e) => e.source.trim()));
   const entries = [...pack.entries];
@@ -264,7 +268,7 @@ function enrichAntigravityPack(pack, qqxDict, yihengDict) {
       entries.push({
         key: makeSlugKey(scope, trimmed, seenKeys),
         source: src,
-        target: dst,
+        target: translate(dst),
         scope,
         staticJs: false,
       });
@@ -276,8 +280,89 @@ function enrichAntigravityPack(pack, qqxDict, yihengDict) {
   return { ...pack, entries };
 }
 
+function fields(value, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(label + " must be an object");
+  }
+  return Object.entries(value);
+}
+
+function readOverrides(file) {
+  const raw = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file));
+  const parsed = parseUniqueJson(raw, "override");
+  const apps = new Map(fields(parsed, "HK overrides"));
+  for (const app of apps.keys()) {
+    if (!["codex", "claude", "antigravity"].includes(app)) throw new Error("Unknown app: " + app);
+  }
+  return apps;
+}
+
+// Only optional upstream additions lack reviewed HK values. Never convert
+// existing HK rows, even if they happen to be identical to TW.
+function translateNewHongKongTerms() {
+  const terms = JSON.parse(fs.readFileSync(path.join(builtin, "../regions/zh-HK.json"), "utf8"));
+  const keys = Object.keys(terms).sort((a, b) => b.length - a.length);
+  if (!keys.every((key) => /^[一-鿿]+$/u.test(key))) throw new Error("Invalid HK glossary key");
+  const pattern = new RegExp(keys.join("|"), "gu");
+  return text => text.replace(pattern, key => terms[key]);
+}
+
+function regionalPack(base, overrides) {
+  const pack = structuredClone(base);
+  let changed = false;
+  function replace(obj, key, text, label, dynamic = false) {
+    if (!obj || !Object.hasOwn(obj, key) || typeof obj[key] !== "string") {
+      throw new Error("Unknown translation: " + label);
+    }
+    if (typeof text !== "string" || !text.trim() || hasReservedSentinel(text) ||
+        /CCA_CODEX_PORTAL_(?:BEGIN|END)|[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udfff]/u.test(text)) {
+      throw new Error("Invalid translation: " + label);
+    }
+    if (obj[key] === text) return;
+    if (formatTokens(obj[key], dynamic) !== formatTokens(text, dynamic)) {
+      throw new Error("Placeholder mismatch: " + label);
+    }
+    obj[key] = text;
+    changed = true;
+  }
+
+  for (const [section, changes] of fields(overrides, base.app)) {
+    const label = base.app + "." + section;
+    const edits = fields(changes, label);
+    if (section === "entries" || section === "dynamicPatterns") {
+      const rules = pack[section] || [];
+      const byKey = new Map(rules.map((rule) => [rule.key, rule]));
+      if (byKey.size !== rules.length) throw new Error("Duplicate base key: " + label);
+      const dynamic = section === "dynamicPatterns";
+      for (const [key, value] of edits) {
+        replace(byKey.get(key), dynamic ? "replacement" : "target", value, label + "." + key, dynamic);
+      }
+    } else if (section === "jsonCatalog") {
+      for (const [id, value] of edits) replace(pack.jsonCatalog, id, value, label + "." + id);
+    } else if (section === "pluginMetadata") {
+      for (const [id, metadata] of edits) {
+        if (!Object.hasOwn(pack.pluginMetadata || {}, id)) throw new Error("Unknown plugin: " + id);
+        const plugin = pack.pluginMetadata[id];
+        for (const [key, value] of fields(metadata, id)) {
+          const field = label + "." + id + "." + key;
+          if (key === "defaultPrompt" && Array.isArray(value) && value.length === plugin[key]?.length) {
+            value.forEach((text, i) => replace(plugin[key], i, text, field));
+          } else if (["displayName", "shortDescription", "longDescription", "category"].includes(key)) {
+            replace(plugin, key, value, field);
+          } else throw new Error("Invalid plugin field: " + field);
+        }
+      }
+    } else throw new Error("Unknown override section: " + label);
+  }
+  if (!changed) return null;
+  checkSourceConflicts(pack);
+  pack.locale = "zh-HK";
+  return pack;
+}
+
 function main() {
   const args = parseArgs(process.argv);
+  const overrides = args.hkOverrides ? readOverrides(args.hkOverrides) : new Map();
   fs.mkdirSync(args.outDir, { recursive: true });
 
   const qqxCn = args.agQqxDir ? loadQqxDictDir(path.join(args.agQqxDir, "dicts")) : null;
@@ -286,37 +371,31 @@ function main() {
     ? JSON.parse(fs.readFileSync(args.agYihengDict, "utf8")).exact || null
     : null;
 
-  const filenames = fs
-    .readdirSync(args.builtinDir)
-    .filter((f) => f.endsWith(".json") && f !== "manifest.json")
-    .sort();
+  // A caller-supplied directory is a legacy/custom snapshot. Its set of
+  // locales (and the existing opt-in TW override behavior) is preserved.
+  const repository = args.builtinDir === builtin;
+  const catalog = repository ? compileCatalog() : null;
+  const inputs = catalog
+    ? catalog.packs.map(pack => [pack.app + "." + pack.locale + ".json", pack])
+    : fs.readdirSync(args.builtinDir)
+        .filter(f => f.endsWith(".json") && f !== "manifest.json")
+        .sort()
+        .map(f => [f, JSON.parse(fs.readFileSync(path.join(args.builtinDir, f), "utf8"))]);
+  const forNewHK = repository && (args.claudeFrontendTw || qqxTw) ? translateNewHongKongTerms() : undefined;
 
   const manifestFiles = [];
-  for (const filename of filenames) {
-    let pack = JSON.parse(fs.readFileSync(path.join(args.builtinDir, filename), "utf8"));
-    if (args.packVersion) {
-      pack.packVersion = args.packVersion;
+  const staged = new Map();
+  function stage(filename, pack) {
+    if (manifestFiles.some((f) => (f.app === pack.app && f.locale === pack.locale) ||
+      f.filename.toLowerCase() === filename.toLowerCase())) {
+      throw new Error("Duplicate pack slot or filename: " + filename);
     }
-    if (pack.app === "claude") {
-      if (pack.locale === "zh-CN") {
-        pack = enrichClaudePack(pack, args.claudeFrontendCn, "zh-CN");
-      } else if (pack.locale === "zh-TW") {
-        pack = enrichClaudePack(pack, args.claudeFrontendTw, "zh-TW");
-      }
-    } else if (pack.app === "antigravity") {
-      if (pack.locale === "zh-CN") {
-        pack = enrichAntigravityPack(pack, qqxCn, yihengCn);
-      } else if (pack.locale === "zh-TW") {
-        pack = enrichAntigravityPack(pack, qqxTw, null);
-      }
-    }
-
-    const serialized = JSON.stringify(pack);
-    const bytes = Buffer.from(serialized, "utf8");
+    const bytes = Buffer.from(JSON.stringify(pack), "utf8");
     if (bytes.length > MAX_PACK_BYTES) {
-      throw new Error(`${filename} exceeds 8 MiB remote pack budget (${bytes.length} bytes)`);
+      throw new Error(filename + " exceeds 8 MiB remote pack budget (" + bytes.length + " bytes)");
     }
-    fs.writeFileSync(path.join(args.outDir, filename), bytes);
+    checkRepeatedPhrases(filename, pack);
+    staged.set(filename, bytes);
     const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
     manifestFiles.push({
       app: pack.app,
@@ -332,9 +411,48 @@ function main() {
     });
   }
 
+  for (let [filename, pack] of inputs) {
+    if (args.packVersion) {
+      pack.packVersion = args.packVersion;
+    }
+    if (pack.app === "claude") {
+      if (pack.locale === "zh-CN") {
+        pack = enrichClaudePack(pack, args.claudeFrontendCn, "zh-CN");
+      } else if (pack.locale === "zh-TW") {
+        pack = enrichClaudePack(pack, args.claudeFrontendTw, "zh-TW");
+      } else if (repository && pack.locale === "zh-HK") {
+        pack = enrichClaudePack(pack, args.claudeFrontendTw, "zh-TW", forNewHK);
+      }
+    } else if (pack.app === "antigravity") {
+      if (pack.locale === "zh-CN") {
+        pack = enrichAntigravityPack(pack, qqxCn, yihengCn);
+      } else if (pack.locale === "zh-TW") {
+        pack = enrichAntigravityPack(pack, qqxTw, null);
+      } else if (repository && pack.locale === "zh-HK") {
+        pack = enrichAntigravityPack(pack, qqxTw, null, forNewHK);
+      }
+    }
+
+    if (repository && pack.locale === "zh-HK" && overrides.has(pack.app)) {
+      pack = regionalPack(pack, overrides.get(pack.app)) ?? pack;
+      overrides.delete(pack.app);
+    }
+    stage(filename, pack);
+    if (!repository && pack.locale === "zh-TW" && overrides.has(pack.app)) {
+      const hk = regionalPack(pack, overrides.get(pack.app));
+      if (hk) stage(pack.app + ".zh-HK.json", hk);
+      overrides.delete(pack.app);
+    }
+  }
+  if (overrides.size) throw new Error("Missing zh-TW base: " + [...overrides.keys()].join(", "));
+  for (const [filename, bytes] of staged) fs.writeFileSync(path.join(args.outDir, filename), bytes);
+
+  // Re-exporting the same catalog must not change the manifest pin.
+  const standard = catalog && !args.packVersion && !args.hkOverrides && !args.agQqxDir &&
+    !args.agYihengDict && !args.claudeFrontendCn && !args.claudeFrontendTw;
   const manifest = {
     schemaVersion: 1,
-    publishedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    publishedAt: standard ? catalog.publishedAt : new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     files: manifestFiles.map(({ app, locale, filename, packVersion, sha256 }) => ({
       app,
       locale,

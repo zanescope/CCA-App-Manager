@@ -40,7 +40,9 @@ impl OrderedJson {
             bytes: input.as_bytes(),
             pos: 0,
         };
-        let val = p.parse_value()?;
+        // Bound recursion on archive-supplied manifests, including fields
+        // unrelated to module resolution. Walking the result is recursive too.
+        let val = p.parse_value(128)?;
         p.skip_ws();
         if p.pos == p.bytes.len() {
             Some(val)
@@ -87,11 +89,11 @@ impl<'a> OrderedJsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self) -> Option<OrderedJson> {
+    fn parse_value(&mut self, remaining: usize) -> Option<OrderedJson> {
         self.skip_ws();
         match self.peek()? {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
+            b'{' => self.parse_object(remaining.checked_sub(1)?),
+            b'[' => self.parse_array(remaining.checked_sub(1)?),
             b'"' => self.parse_string().map(OrderedJson::String),
             b't' => {
                 if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
@@ -122,7 +124,7 @@ impl<'a> OrderedJsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Option<OrderedJson> {
+    fn parse_object(&mut self, remaining: usize) -> Option<OrderedJson> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut entries: Vec<(String, OrderedJson)> = Vec::new();
@@ -141,7 +143,7 @@ impl<'a> OrderedJsonParser<'a> {
                 return None;
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = self.parse_value(remaining)?;
             if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
                 *existing = val;
             } else {
@@ -161,7 +163,7 @@ impl<'a> OrderedJsonParser<'a> {
         }
     }
 
-    fn parse_array(&mut self) -> Option<OrderedJson> {
+    fn parse_array(&mut self, remaining: usize) -> Option<OrderedJson> {
         self.pos += 1; // '['
         self.skip_ws();
         let mut items = Vec::new();
@@ -170,7 +172,7 @@ impl<'a> OrderedJsonParser<'a> {
             return Some(OrderedJson::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(remaining)?);
             self.skip_ws();
             match self.peek()? {
                 b',' => {
@@ -338,7 +340,6 @@ pub fn is_node_builtin_specifier(spec: &str) -> bool {
             | "stream/web"
             | "string_decoder"
             | "sys"
-            | "test"
             | "timers"
             | "timers/promises"
             | "tls"
@@ -357,8 +358,7 @@ pub fn is_node_builtin_specifier(spec: &str) -> bool {
 
 pub fn normalize_archive_rel_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
-    let replaced = path.replace('\\', "/");
-    for seg in replaced.split('/') {
+    for seg in path.split(['/', '\\']) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -376,8 +376,7 @@ pub fn join_archive_path(base_dir: &str, rel: &str) -> Option<String> {
     } else {
         base_dir.split('/').filter(|s| !s.is_empty()).collect()
     };
-    let cleaned = rel.replace('\\', "/");
-    for seg in cleaned.split('/') {
+    for seg in rel.split(['/', '\\']) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -456,54 +455,46 @@ pub fn resolve_relative_url_to_archive_path(base_dir: &str, rel: &str) -> Option
     Some((joined, is_dir))
 }
 
-pub fn extract_pkg_name_from_specifier(spec: &str) -> Option<String> {
-    let clean = spec.split(['?', '#']).next().unwrap_or(spec);
-    let cleaned = clean.replace('\\', "/");
-    if let Some((_, after_nm)) = cleaned.rsplit_once("node_modules/") {
-        let mut segs = after_nm.split('/').filter(|s| !s.is_empty());
-        let first = segs.next()?;
-        return if first.starts_with('@') {
-            let second = segs.next()?;
-            Some(format!("{first}/{second}"))
-        } else {
-            Some(first.to_owned())
-        };
-    }
-    if cleaned.is_empty()
-        || cleaned.starts_with('.')
-        || cleaned.starts_with('/')
-        || cleaned.starts_with('#')
-        || cleaned.contains(' ')
-        || is_node_builtin_specifier(&cleaned)
-    {
-        return None;
-    }
-    if cleaned.starts_with('@') {
-        let mut segs = cleaned.split('/').filter(|s| !s.is_empty());
-        match (segs.next(), segs.next()) {
-            (Some(a), Some(b)) => Some(format!("{a}/{b}")),
-            _ => None,
+/// Return the suffix after the *innermost directory* named node_modules.
+/// Avoid allocating a normalized path for every dependency lookup.
+pub(crate) fn node_modules_suffix(path: &str) -> Option<&str> {
+    let mut rest = path;
+    while let Some((parent, _)) = rest.rsplit_once(['/', '\\']) {
+        let dir = parent.rsplit(['/', '\\']).next()?;
+        if dir.eq_ignore_ascii_case("node_modules") {
+            return Some(&path[parent.len() + 1..]);
         }
-    } else {
-        cleaned
-            .split('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        rest = parent;
     }
+    None
 }
 
-pub fn node_modules_pkg_of_archive_path(path: &str) -> Option<String> {
-    let norm = path.replace('\\', "/");
-    let (_, after_nm) = norm.rsplit_once("node_modules/")?;
-    let mut segs = after_nm.split('/').filter(|s| !s.is_empty());
-    let first = segs.next()?;
+fn package_name(path: &str) -> Option<String> {
+    let mut parts = path.split(['/', '\\']).filter(|s| !s.is_empty());
+    let first = parts.next()?;
     if first.starts_with('@') {
-        let second = segs.next()?;
-        Some(format!("{first}/{second}"))
+        Some(format!("{first}/{}", parts.next()?))
     } else {
         Some(first.to_owned())
     }
+}
+
+pub fn extract_pkg_name_from_specifier(spec: &str) -> Option<String> {
+    let clean = spec.split(['?', '#']).next().unwrap_or(spec);
+    if let Some(suffix) = node_modules_suffix(clean) {
+        return package_name(suffix);
+    }
+    if clean.starts_with(['.', '/', '\\'])
+        || clean.contains(' ')
+        || is_node_builtin_specifier(clean)
+    {
+        return None;
+    }
+    package_name(clean)
+}
+
+pub fn node_modules_pkg_of_archive_path(path: &str) -> Option<String> {
+    package_name(node_modules_suffix(path)?)
 }
 
 /// Returns `true` for non-standard JS-loadable files (`.jsx`, `.ts`/`.tsx`/`.mts`/`.cts`,
@@ -511,50 +502,38 @@ pub fn node_modules_pkg_of_archive_path(path: &str) -> Option<String> {
 /// back to executing with the `.js` loader such as `.coffee` or `.config`) even though the
 /// static literal patcher never rewrites them.
 pub fn is_readonly_js_consumer_candidate(relative_path: &str) -> bool {
-    let lower = relative_path.to_ascii_lowercase();
-    if lower == "package.json"
-        || lower.ends_with("/package.json")
-        || lower.ends_with(".d.ts")
-        || lower.ends_with(".d.mts")
-        || lower.ends_with(".d.cts")
-    {
+    let basename = relative_path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let lower = basename.to_ascii_lowercase();
+    is_readonly_basename(&lower)
+}
+
+pub(crate) fn is_readonly_basename(basename: &str) -> bool {
+    if basename.ends_with(".d.ts") || basename.ends_with(".d.mts") || basename.ends_with(".d.cts") {
         return false;
     }
-    let basename = relative_path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(relative_path);
     if basename.is_empty() {
         return false;
     }
-    if !basename.contains('.') {
+    let Some((_, ext)) = basename.rsplit_once('.') else {
         return !matches!(
-            basename.to_ascii_uppercase().as_str(),
-            "LICENSE"
-                | "LICENCE"
-                | "NOTICE"
-                | "README"
-                | "CHANGELOG"
-                | "AUTHORS"
-                | "COPYING"
-                | "MAKEFILE"
-                | "DOCKERFILE"
-                | "PROCFILE"
+            basename,
+            "license"
+                | "licence"
+                | "notice"
+                | "readme"
+                | "changelog"
+                | "authors"
+                | "copying"
+                | "makefile"
+                | "dockerfile"
+                | "procfile"
         );
-    }
-    let ext = basename
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
-        return false;
-    }
-    if matches!(ext.as_str(), "jsx" | "ts" | "tsx" | "mts" | "cts") {
-        return true;
-    }
+    };
     !matches!(
-        ext.as_str(),
-        "json"
+        ext,
+        "js" | "mjs"
+            | "cjs"
+            | "json"
             | "map"
             | "css"
             | "scss"
@@ -1428,5 +1407,43 @@ impl ArchiveModuleIndex {
         }
 
         (ResolveOutcome::NotFound, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_specifiers_use_exact_directories_and_the_node_test_prefix() {
+        assert_eq!(
+            extract_pkg_name_from_specifier("test").as_deref(),
+            Some("test")
+        );
+        assert_eq!(extract_pkg_name_from_specifier("node:test"), None);
+        assert_eq!(
+            extract_pkg_name_from_specifier("./my_node_modules/pkg/index.js"),
+            None
+        );
+        assert_eq!(
+            node_modules_pkg_of_archive_path("my_node_modules/pkg/index.js"),
+            None
+        );
+        let path = r"outer/node_modules/dependency\NODE_MODULES\@group\inner\main.cjs";
+        assert_eq!(
+            node_modules_pkg_of_archive_path(path).as_deref(),
+            Some("@group/inner")
+        );
+        assert_eq!(
+            extract_pkg_name_from_specifier(path).as_deref(),
+            Some("@group/inner")
+        );
+    }
+
+    #[test]
+    fn manifest_parser_bounds_mixed_array_and_object_depth() {
+        let nested = |n: usize| format!("{}null{}", r#"{"x":["#.repeat(n), "]}".repeat(n));
+        assert!(OrderedJson::parse(&nested(64)).is_some());
+        assert!(OrderedJson::parse(&nested(65)).is_none());
     }
 }

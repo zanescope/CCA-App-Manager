@@ -36,6 +36,17 @@ pub trait SystemTraceBackend: Send + Sync {
 
     fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError>;
 
+    fn trash_bundle(
+        &self,
+        _app: TargetApp,
+        _path: &Path,
+        _group: &str,
+    ) -> Result<(), WorkbenchError> {
+        Err(WorkbenchError::precondition(
+            "当前环境不能移动应用，请在 Finder 中移到废纸篓。",
+        ))
+    }
+
     fn inspect_advisories(&self, app: TargetApp) -> Vec<String>;
 }
 
@@ -180,34 +191,9 @@ pub(crate) fn msix_package_matches_app(app: TargetApp, package_full_name: &str) 
     let lower = trimmed.to_ascii_lowercase();
     match app {
         TargetApp::Claude => lower.starts_with("claude_") || lower.starts_with("anthropic.claude_"),
-        TargetApp::Codex => {
-            lower.starts_with("openai.codex_") || lower.starts_with("openai.codexprimaryruntime.")
-        }
+        // Runtime packages have a separate identity and are not the desktop app.
+        TargetApp::Codex => lower.starts_with("openai.codex_"),
         TargetApp::Antigravity => false,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_credential_services(app: TargetApp) -> &'static [(&'static str, &'static str)] {
-    match app {
-        TargetApp::Claude => &[
-            (
-                "Claude Code-credentials",
-                "macOS 钥匙串：Claude Code OAuth 凭据",
-            ),
-            (
-                "Claude Safe Storage",
-                "macOS 钥匙串：Claude Desktop 加密存储密钥",
-            ),
-        ],
-        TargetApp::Codex => &[(
-            "Codex Safe Storage",
-            "macOS 钥匙串：Codex Desktop 加密存储密钥",
-        )],
-        TargetApp::Antigravity => &[(
-            "Antigravity Safe Storage",
-            "macOS 钥匙串：Antigravity Desktop 加密存储密钥",
-        )],
     }
 }
 
@@ -638,28 +624,9 @@ impl SystemTraceBackend for RealSystemTraceBackend {
                 })
                 .collect()
         }
-        #[cfg(target_os = "macos")]
-        {
-            use std::process::{Command, Stdio};
-            macos_credential_services(app)
-                .iter()
-                .filter(|(service, _)| {
-                    Command::new("/usr/bin/security")
-                        .args(["find-generic-password", "-s", service])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success())
-                })
-                .map(|(service, desc)| SystemTraceEntry {
-                    target: (*service).to_string(),
-                    label: format!("Keychain：{service}"),
-                    detail: (*desc).to_string(),
-                })
-                .collect()
-        }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        // A service name identifies neither an account nor a persistent Keychain item.
+        // Discovery must not trigger unlock prompts or imply the vault is empty.
+        #[cfg(not(windows))]
         {
             let _ = app;
             Vec::new()
@@ -679,22 +646,7 @@ impl SystemTraceBackend for RealSystemTraceBackend {
         }
         #[cfg(target_os = "macos")]
         {
-            use std::process::{Command, Stdio};
-            let status = Command::new("/usr/bin/security")
-                .args(["delete-generic-password", "-s", target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|e| WorkbenchError::new(ErrorCode::Permission, e.to_string()))?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(WorkbenchError::new(
-                    ErrorCode::Permission,
-                    format!("清理 macOS 钥匙串条目 {target} 失败"),
-                ))
-            }
+            Err(WorkbenchError::precondition(super::macos::KEYCHAIN_NOTICE))
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -806,6 +758,11 @@ impl SystemTraceBackend for RealSystemTraceBackend {
         {
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn trash_bundle(&self, app: TargetApp, path: &Path, group: &str) -> Result<(), WorkbenchError> {
+        super::macos::trash(app, path, group)
     }
 
     fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError> {

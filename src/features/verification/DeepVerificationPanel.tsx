@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { formatFailureBanner, parseStatusBanner } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import {
@@ -7,6 +7,7 @@ import {
   type VerificationEstimate, type VerificationEvidence, type VerificationSelection,
 } from "../../shared/ipc";
 import { Select } from "../../ui/Select";
+import { changesCredentialOrigin } from "./useVerification";
 
 const labels: Record<ProbeCheck, string> = {
   thinkingSignature: "L1 · 思考块签名回传",
@@ -22,7 +23,7 @@ const probeDescriptions: Record<ProbeCheck, string> = {
   promptCache: "检测连续请求前缀是否真实命中缓存",
   tokenCount: "比对计数接口与实际生成 Token 误差",
   nativeTools: "核验原生工具参数校验与错误结构",
-  longContext: "头/中/尾植入探针测真实上下文长度",
+  longContext: "检查长文本开头、中部和尾部的标记能否被找回",
   baseline: "与指定可信参考接口对照采样比对",
 };
 
@@ -84,7 +85,7 @@ function details(detail: ProbeDetails) {
       return "每组计划 " + detail.samplesPerGroup + " 道封闭题和 " + detail.samplesPerGroup + " 次开放采样。目标／基线答对 " +
         detail.candidateCorrect + "/" + detail.candidateClosedSamples + " 与 " + detail.baselineCorrect + "/" +
         detail.baselineClosedSamples + "，有效开放样本 " + detail.candidateOpenSamples + " / " + detail.baselineOpenSamples +
-        "。显著性水平 " + detail.alpha + "，两项校正阈值 " + detail.alpha / 2 + "，比例检验 p " +
+        "。显著性水平 " + detail.alpha + "，两项校正阈值 " + detail.alpha / 2 + "，单侧比例检验（目标低于基线）p " +
         (detail.proportionsP?.toFixed(4) ?? "待核验") + "，MMD " + (detail.mmd?.toFixed(4) ?? "待核验") +
         "，置换检验 p " + (detail.mmdP?.toFixed(4) ?? "待核验") + "。";
   }
@@ -113,13 +114,20 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
   const [baselineModel, setBaselineModel] = useState("");
   const [baselineApiKey, setBaselineApiKey] = useState("");
   const [samplesPerGroup, setSamples] = useState(12);
-  const [quote, setQuote] = useState<{ input: string; estimate: VerificationEstimate } | null>(null);
+  const [quote, setQuote] = useState<{
+    input: string;
+    estimate: VerificationEstimate;
+    hadTargetKey: boolean;
+    hadBaselineKey: boolean;
+  } | null>(null);
   const [report, setReport] = useState<VerificationEvidence | null>(null);
   const [error, setError] = useState("");
   const [phase, setPhase] = useState<"idle" | "review" | "running">("idle");
   const mounted = useRef(false);
   const inFlight = useRef(false);
   const lastSuggestionSeq = useRef(0);
+  const generation = useRef(0);
+  const hadManualKey = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -148,6 +156,25 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
   const activeSecrets = [apiKey.trim(), baselineApiKey.trim()].filter(Boolean);
   const parsedError = error ? parseStatusBanner(error) : null;
 
+  // Invalidate even if the user changes A → B → A while a quote is pending.
+  useLayoutEffect(() => {
+    generation.current += 1;
+    setQuote(null);
+    setReport(null);
+    setError("");
+  }, [protocol, baseUrl, profile?.profileClient, profile?.profileId, profile?.profileRevision]);
+
+  useLayoutEffect(() => {
+    // A quote may precede initial entry. Do not keep a previous key in the quote.
+    setQuote(previous => previous?.hadTargetKey ? null : previous);
+    if (hadManualKey.current && phase === "review") generation.current += 1;
+    hadManualKey.current = Boolean(apiKey.trim());
+    if (hadManualKey.current) {
+      setReport(null);
+      setError("");
+    }
+  }, [apiKey]);
+
   function edit(editField: () => void) {
     editField();
     setQuote(null);
@@ -156,7 +183,8 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
   }
 
   async function review() {
-    if (inFlight.current) return;
+    if (blocked || inFlight.current) return;
+    const current = generation.current;
     inFlight.current = true;
     setPhase("review");
     setError("");
@@ -164,9 +192,11 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
     setReport(null);
     try {
       const estimate = await invokeCommand("estimate_model_verification", { selection });
-      if (mounted.current) setQuote({ input, estimate });
+      if (mounted.current && current === generation.current) {
+        setQuote({ input, estimate, hadTargetKey: Boolean(apiKey.trim()), hadBaselineKey: Boolean(baselineApiKey.trim()) });
+      }
     } catch (cause) {
-      if (mounted.current) setError(formatFailureBanner("读取核验预算失败", cause));
+      if (mounted.current && current === generation.current) setError(formatFailureBanner("读取核验预算失败", cause));
     } finally {
       inFlight.current = false;
       if (mounted.current) setPhase("idle");
@@ -174,7 +204,8 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
   }
 
   async function run() {
-    if (!estimate || inFlight.current || !hasKey || (usesBaseline && !baselineApiKey.trim())) return;
+    if (blocked || !estimate || inFlight.current || !hasKey || (usesBaseline && !baselineApiKey.trim())) return;
+    const current = generation.current;
     inFlight.current = true;
     setPhase("running");
     onBusy(true);
@@ -190,11 +221,11 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
         selection, apiKey: profile ? "" : key, ...profile, baselineApiKey: controlKey, planId: estimate.planId,
       });
       if (mounted.current) {
-        setReport(evidence);
+        if (current === generation.current) setReport(evidence);
         onApplied?.();
       }
     } catch (cause) {
-      if (mounted.current) setError(formatFailureBanner("深度核验失败", cause));
+      if (mounted.current && current === generation.current) setError(formatFailureBanner("深度核验失败", cause));
     } finally {
       inFlight.current = false;
       if (mounted.current) setPhase("idle");
@@ -311,7 +342,11 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
                 value={privacyMode ? "https://***" : baselineUrl}
                 disabled={privacyMode}
                 placeholder="https://api.example.com/v1"
-                onChange={e => edit(() => setBaselineUrl(e.target.value))}
+                onChange={e => edit(() => {
+                  const next = e.target.value;
+                  if (changesCredentialOrigin(baselineUrl, next)) setBaselineApiKey("");
+                  setBaselineUrl(next);
+                })}
               />
             </label>
             <label className="field">
@@ -330,7 +365,12 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
                 type="password"
                 autoComplete="off"
                 value={baselineApiKey}
-                onChange={e => setBaselineApiKey(e.target.value)}
+                onChange={e => {
+                  if (quote?.hadBaselineKey) setQuote(null);
+                  setReport(null);
+                  setError("");
+                  setBaselineApiKey(e.target.value);
+                }}
               />
             </label>
             <div className="field">
@@ -378,7 +418,12 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
             生成和缓存写入可能产生费用，按服务商实际用量计费。
           </p>
           <ul className="meta-list" style={{ marginBottom: 10 }}>
-            {estimate.checks.map(check => <li key={check.check}>{labels[check.check]} · {check.maxRequests} 次请求</li>)}
+            {estimate.checks.map(check => (
+              <li key={check.check}>
+                {labels[check.check]} · 最多 {check.maxRequests} 次请求，预估输入 {number(check.estimatedInputTokens)} Token，
+                输出上限 {number(check.maxOutputTokens)} Token
+              </li>
+            ))}
           </ul>
           <div className="card-actions" style={{ marginTop: 0 }}>
             <button
@@ -418,7 +463,10 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
       {report && (
         <section aria-label="深度核验结果" className="banner" style={{ marginTop: 12 }}>
           <h3 style={{ margin: "0 0 6px", fontSize: 13.5 }}>观测证据</h3>
-          <p style={{ margin: "0 0 4px" }}>{protocolNames[report.protocol]} · 执行 {report.completedRequests} / {report.plannedRequests} 次计划请求。</p>
+          <p style={{ margin: "0 0 4px" }}>
+            {protocolNames[report.protocol]} · 计划最多 {report.plannedRequests} 次请求，尝试 {report.attemptedRequests} 次，
+            收到 {report.completedRequests} 次 HTTP 响应。
+          </p>
           {!privacyMode && (
             <p className="brand-sub" style={{ margin: "0 0 8px" }}>
               模型 {report.model}
@@ -459,7 +507,8 @@ export function DeepVerificationPanel({ protocol, baseUrl, apiKey, profile, clea
             })}
           </ul>
           <p className="brand-sub" style={{ marginTop: 10 }}>
-            同一网关的签名回传反映协议行为。统计结论只适用于本次样本，低比例混用或轻微量化难以通过黑盒测试区分。
+            同一网关的签名回传无法证明上游来源。统计结论只适用于本次样本，即使未发现显著差异，也不能证明模型身份或所有请求都使用同一模型。
+            黑盒测试难以可靠识别低比例混用或轻微量化。
           </p>
         </section>
       )}

@@ -83,6 +83,6 @@ function audit(locale) {
 console.log(JSON.stringify({
   rendererSha256: createHash("sha256").update(bytes).digest("hex"),
   candidates: candidates.length,
-  packs: ["zh-CN", "zh-TW"].map(audit),
+  packs: ["zh-CN", "zh-TW", "zh-HK"].map(audit),
   templates: [...templates.values()],
 }, null, 2));

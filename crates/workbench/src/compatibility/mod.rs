@@ -1,0 +1,358 @@
+//! One policy and upgrade history for the three desktop clients. The renderer
+//! never supplies installation paths or claims that a signature is trusted.
+mod config_plugin;
+pub use config_plugin::{ConfigPluginAction, ExpectedPlugin};
+mod policy;
+mod preferences;
+mod reconcile;
+mod recovery;
+
+use crate::{
+    compatibility_feed::{self, CompatibilityFeed},
+    coordinator::OperationCoordinator,
+    process_guard::ProcessProbe,
+    scan::AllAppsScanReport,
+    BrandTitleMode, ErrorCode, InstallTargetFiles, PackLocale, TargetApp, WorkbenchError,
+};
+use installer::compare_dotted_versions;
+use policy::Policy;
+use preferences::{Intent, Language, Plugin, Settings};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+pub(crate) use policy::enforce;
+
+fn automatic_allowed(
+    coord: &OperationCoordinator,
+    feed: &CompatibilityFeed,
+    settings: Settings,
+) -> bool {
+    settings.auto_restore
+        && (!feed.configured || feed.revision > 0)
+        && !coord
+            .compatibility_history_error
+            .load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCompatibility {
+    pub app: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+    pub match_kind: String,
+    pub localization: String,
+    pub plugin: String,
+    pub plugin_revision: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibilityReport {
+    pub configured: bool,
+    pub sync_enabled: bool,
+    pub auto_restore: bool,
+    pub revision: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub warning: Option<String>,
+    pub changed: bool,
+    pub clients: Vec<ClientCompatibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manager_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub catalog_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub catalog_sha256: Option<String>,
+}
+
+pub struct Snapshot {
+    settings: Settings,
+    feed: CompatibilityFeed,
+}
+
+/// The host owns the compiled flavor, endpoint allowlists and plugin assets.
+pub trait PluginHost {
+    fn enabled(&self, app: TargetApp) -> bool;
+    fn codex_assets(&self) -> Option<crate::AccountSidebarAssets<'_>> {
+        None
+    }
+    fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError>;
+}
+
+pub async fn refresh(
+    coordinator: &OperationCoordinator,
+    force: bool,
+    auto_restore: Option<bool>,
+    sync_enabled: Option<bool>,
+) -> Result<Snapshot, WorkbenchError> {
+    let settings = preferences::settings(coordinator, auto_restore, sync_enabled)?;
+    let feed = if force || settings.sync_enabled {
+        compatibility_feed::sync(coordinator, force)
+            .await
+            .unwrap_or_else(|_| {
+                let mut cached = compatibility_feed::load(coordinator);
+                cached.warning = Some(
+                    if cached.revision > 0 {
+                        "同步失败，继续使用有效的已签名缓存。"
+                    } else {
+                        "兼容规则暂不可用，使用内置规则，暂停自动写入。"
+                    }
+                    .into(),
+                );
+                cached
+            })
+    } else {
+        compatibility_feed::load(coordinator)
+    };
+    Ok(Snapshot { settings, feed })
+}
+
+#[derive(Default)]
+pub struct CompatibilityRuntime {
+    // A complete native scan can be consumed once by the following UI refresh.
+    recent: Mutex<Option<(Instant, AllAppsScanReport)>>,
+    state: Mutex<reconcile::RunState>,
+}
+
+impl CompatibilityRuntime {
+    pub fn scanned(&self, report: &AllAppsScanReport) {
+        *self.recent.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), report.clone()));
+    }
+
+    pub fn reconcile(
+        &self,
+        coordinator: &OperationCoordinator,
+        process: &dyn ProcessProbe,
+        snapshot: Snapshot,
+        plugins: &dyn PluginHost,
+    ) -> Result<CompatibilityReport, WorkbenchError> {
+        let mut state = self
+            .state
+            .try_lock()
+            .map_err(|_| WorkbenchError::new(ErrorCode::OperationBusy, "正在检查客户端兼容性。"))?;
+        let recent = self.recent.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let report = match recent {
+            Some((at, report)) if at.elapsed() < Duration::from_secs(30) => report,
+            _ => crate::scan::scan_all_apps(coordinator, false)?,
+        };
+        let Snapshot { settings, mut feed } = snapshot;
+        if coordinator
+            .compatibility_history_error
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            feed.warning =
+                Some("无法保存上次的功能选择，已暂停自动恢复，请检查本地状态目录。".into());
+        }
+        let run = reconcile::Run {
+            coordinator,
+            process,
+            feed: &feed,
+            settings,
+            plugins,
+        };
+        let (clients, changed) = state.inspect(&run, &report);
+        Ok(CompatibilityReport {
+            configured: feed.configured,
+            sync_enabled: settings.sync_enabled,
+            auto_restore: settings.auto_restore,
+            revision: feed.revision,
+            expires_at: feed.expires_at,
+            warning: feed.warning,
+            changed,
+            clients,
+            manager_url: feed.manager_url,
+            catalog_url: feed.catalog_url,
+            catalog_sha256: feed.catalog_sha256,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    Language {
+        locale: PackLocale,
+        brand: BrandTitleMode,
+        patch_config: bool,
+        signed: bool,
+    },
+    ForgetLanguage,
+    CustomLanguage,
+    Plugin(bool),
+    Reset,
+}
+
+impl Change {
+    pub(crate) fn language(
+        locale: PackLocale,
+        brand: BrandTitleMode,
+        patch_config: bool,
+        custom: Option<&Path>,
+        source: &str,
+    ) -> Self {
+        if custom.is_some() {
+            // Do not silently replace a one-off local pack on another version.
+            return Self::CustomLanguage;
+        }
+        Self::Language {
+            locale,
+            brand,
+            patch_config,
+            signed: source == crate::pack_updates::SIGNED_CHANNEL,
+        }
+    }
+}
+
+impl OperationCoordinator {
+    /// A committed plugin patch sets is_patched by itself. Only label it as
+    /// translated if a language was also applied to this version.
+    pub(crate) fn portal_has_language(
+        &self,
+        target: &InstallTargetFiles,
+        version: Option<&str>,
+    ) -> bool {
+        let Ok(app) = crate::client_adapter::ClientAdapter::for_install(&target.app) else {
+            return false;
+        };
+        if let Some(intent) = preferences::key(self, target)
+            .ok()
+            .and_then(|path| preferences::read::<Intent>(&path).ok())
+        {
+            if intent
+                .language
+                .as_ref()
+                .is_some_and(|l| Some(l.version.as_str()) == version)
+            {
+                return true;
+            }
+            if intent
+                .plugin
+                .as_ref()
+                .is_some_and(|p| Some(p.version.as_str()) == version)
+            {
+                return intent
+                    .custom_language
+                    .as_deref()
+                    .is_some_and(|v| Some(v) == version);
+            }
+        }
+        asar_core::open_header(&target.primary_asar)
+            .ok()
+            .and_then(|parsed| {
+                reconcile::combined_localization(self, app.kind, target, &parsed).ok()
+            })
+            .unwrap_or(false)
+    }
+
+    // Store handoffs run before the next scan. Share the same preferences and
+    // distinguish a portal-only patch from a previous language installation.
+    pub(crate) fn handoff_language(
+        &self,
+        target: &InstallTargetFiles,
+        verifier: &dyn electron_state::SignatureVerifier,
+    ) -> Option<(PackLocale, bool)> {
+        let feed = compatibility_feed::load(self);
+        if !automatic_allowed(self, &feed, preferences::settings(self, None, None).ok()?)
+            || !self.scan_backup_status(target, verifier).ok()?.is_patched
+        {
+            return None;
+        }
+        let path = preferences::key(self, target).ok()?;
+        if path.try_exists().ok()? {
+            let language = preferences::read::<Intent>(&path).ok()?.language?;
+            return language
+                .locale
+                .is_bundled()
+                .then_some((language.locale, language.patch_config));
+        }
+        let parsed = asar_core::open_header(&target.primary_asar).ok()?;
+        let (app, portal) = match target.app.as_str() {
+            "codex" => (
+                TargetApp::Codex,
+                adapter_codex::account_portal::has_account_sidebar_in_parsed(&parsed).ok()?,
+            ),
+            "claude" => (
+                TargetApp::Claude,
+                adapter_claude::portal_patch::inspect_claude_portal_in_archive(&parsed).ok()?,
+            ),
+            _ => return None,
+        };
+        (!portal || reconcile::combined_localization(self, app, target, &parsed).ok()?)
+            .then_some((PackLocale::ZhCn, false))
+    }
+
+    // Called after successful commits, while the installation lock is still held.
+    // This history is auxiliary. A disk error here cannot undo a committed WAL.
+    pub(crate) fn remember_compatibility(&self, target: &InstallTargetFiles, change: Change) {
+        if self.persist_choice(target, change).is_err() {
+            self.compatibility_history_error
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn persist_choice(
+        &self,
+        target: &InstallTargetFiles,
+        change: Change,
+    ) -> Result<(), WorkbenchError> {
+        let path = preferences::key(self, target)?;
+        let version = crate::scan::detect_local_app_version(
+            target.primary_asar.to_str(),
+            target.install_root.to_str(),
+        )
+        .unwrap_or_default();
+        let feed = compatibility_feed::load(self);
+        let policy = if matches!(change, Change::Plugin(true)) {
+            Some(Policy::resolve(self, &feed, target, Some(&version))?)
+        } else {
+            None
+        };
+        preferences::update(&path, |intent: &mut Intent| match change {
+            Change::Language {
+                locale,
+                brand,
+                patch_config,
+                signed,
+            } => {
+                intent.custom_language = None;
+                intent.language = Some(Language {
+                    version,
+                    locale,
+                    brand,
+                    patch_config,
+                    manifest: feed.manifest_sha256.filter(|_| signed),
+                });
+            }
+            Change::ForgetLanguage | Change::CustomLanguage => {
+                intent.language = None;
+                intent.custom_language =
+                    matches!(change, Change::CustomLanguage).then_some(version);
+            }
+            Change::Plugin(enabled) => {
+                intent.plugin = enabled.then(|| Plugin {
+                    version,
+                    revision: policy.map_or(1, |p| p.revision),
+                });
+            }
+            Change::Reset => *intent = Intent::default(),
+        })?;
+        Ok(())
+    }
+}

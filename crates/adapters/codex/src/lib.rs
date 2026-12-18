@@ -108,6 +108,13 @@ pub fn default_codex_portable_dir() -> Option<PathBuf> {
     })
 }
 
+#[cfg(target_os = "macos")]
+#[path = "../../shared/macos_cli.rs"]
+mod macos_cli;
+#[cfg(target_os = "macos")]
+use macos_cli::installed as find_on_path;
+
+#[cfg(not(target_os = "macos"))]
 fn find_on_path(binary: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| {
@@ -290,7 +297,8 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
     let cli_detected = find_on_path("codex");
     let mut notes = Vec::new();
 
-    if let Some(home) = codex_home {
+    // A migrated Windows portable copy must never shadow a macOS application.
+    if let Some(home) = codex_home.filter(|_| !cfg!(target_os = "macos")) {
         let candidate = home.join("zh-cn-patched");
         let payload = resolve_codex_payload_root(&candidate).unwrap_or_else(|_| candidate.clone());
         let asar = payload.join("resources").join("app.asar");
@@ -385,7 +393,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
 
     #[cfg(target_os = "macos")]
     if let Some((app, asar)) = select_macos_codex_bundle(discover_macos_codex_bundles()) {
-        notes.push("macOS 版修改 app.asar 后需同步 Info.plist 与本地重签名。".into());
+        notes.push("macOS 汉化会同步应用包完整性信息并在本地重签，内置插件清单保留原文。".into());
         return CodexInstallation {
             detected: true,
             install_kind: "macos-app".into(),

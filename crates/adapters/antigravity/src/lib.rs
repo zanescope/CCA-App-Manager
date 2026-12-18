@@ -225,9 +225,8 @@ pub fn default_antigravity_userdata_roots() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
-        let base = home.join("Library/Application Support");
-        roots.push(base.join("Antigravity"));
-        roots.push(base.join("Antigravity IDE"));
+        // The standalone App and IDE are separate macOS products.
+        roots.push(home.join("Library/Application Support/Antigravity"));
     }
     #[cfg(target_os = "linux")]
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
@@ -348,7 +347,10 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
             localized: false,
             portal_installed: false,
             cache_dirs_found,
-            notes: vec!["检测到 macOS 版 Antigravity App。写入前须通过代码签名校验。".into()],
+            notes: vec![
+                "已发现 Antigravity App。Mac 版暂未核验发布者，汉化暂停，保留还原与原生插件入口。"
+                    .into(),
+            ],
         };
     }
 

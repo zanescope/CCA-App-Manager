@@ -10,7 +10,7 @@ pub use plan::{
 };
 pub use statistics::{BaselineConclusion, BaselineStatistics};
 
-use crate::{CancellationToken, Result, VerifierError};
+use crate::{AuthMode, CancellationToken, Result, VerifierError};
 use http_transport::PinnedClients;
 use privacy_redact::{sanitize_endpoint_url_for_audit_with_secrets, scrub_known_secrets_in_text};
 use protocol::{Adapter, Operation, Reply};
@@ -98,6 +98,7 @@ pub struct ProbeReport {
 pub struct VerificationEvidence {
     pub probe_reports: Vec<ProbeReport>,
     pub planned_requests: u16,
+    pub attempted_requests: u16,
     pub completed_requests: u16,
     pub protocol: crate::ApiProtocol,
     pub model: String,
@@ -162,6 +163,25 @@ pub async fn verify_evidence_controlled(
     plan_id: &str,
     cancel: &CancellationToken,
 ) -> Result<VerificationEvidence> {
+    verify_evidence_with_auth(
+        selection,
+        target_key,
+        AuthMode::ProtocolDefault,
+        baseline_key,
+        plan_id,
+        cancel,
+    )
+    .await
+}
+
+pub async fn verify_evidence_with_auth(
+    selection: &VerificationSelection,
+    target_key: &str,
+    target_auth: AuthMode,
+    baseline_key: &str,
+    plan_id: &str,
+    cancel: &CancellationToken,
+) -> Result<VerificationEvidence> {
     let plan = plan::prepare(selection)?;
     if plan.estimate.plan_id != plan_id {
         return Err(VerifierError::InvalidPlan(
@@ -171,6 +191,7 @@ pub async fn verify_evidence_controlled(
     let pool = PinnedClients::shared();
     let target = Adapter {
         protocol: plan.selection.protocol,
+        auth: target_auth,
         base: &plan.target,
         model: &plan.selection.model,
         key: target_key.trim(),
@@ -184,6 +205,7 @@ pub async fn verify_evidence_controlled(
         .zip(plan.selection.baseline.as_ref())
         .map(|(base, spec)| Adapter {
             protocol: target.protocol,
+            auth: AuthMode::ProtocolDefault,
             base,
             model: &spec.model,
             key: baseline_key.trim(),
@@ -193,7 +215,7 @@ pub async fn verify_evidence_controlled(
     if let Some(ref baseline) = baseline {
         baseline.validate()?;
     }
-    let secrets = [target.key, baseline.as_ref().map_or("", |route| route.key)];
+    let secrets = [target.key, baseline_key.trim()];
     for (url, model) in std::iter::once((&selection.base_url, &selection.model)).chain(
         selection
             .baseline
@@ -203,8 +225,14 @@ pub async fn verify_evidence_controlled(
     ) {
         let canonical = url::Url::parse(url.trim())
             .map_err(|_| VerifierError::InvalidPlan("接口根地址无效"))?;
-        if sanitize_endpoint_url_for_audit_with_secrets(canonical.as_str(), &secrets)
-            != canonical.as_str()
+        if crate::endpoint_contains_known_secret(&canonical, &secrets)
+            // Retain the generic token-prefix check for other credentials
+            // pasted into a tenant path, even if neither field holds that key.
+            || sanitize_endpoint_url_for_audit_with_secrets(canonical.as_str(), &secrets)
+                != canonical.as_str()
+            // Free-text redaction skips one- and two-byte keys. Match whole
+            // model components too, including Gemini's optional models/ prefix.
+            || model.split('/').any(|part| secrets.contains(&part))
             || scrub_known_secrets_in_text(model, &secrets) != *model
         {
             return Err(VerifierError::InvalidPlan(
@@ -217,7 +245,8 @@ pub async fn verify_evidence_controlled(
         .map_err(|_| VerifierError::InvalidPlan("无法生成本次核验的随机样本"))?;
     let mut rng = ProbeRng::new(u64::from_le_bytes(seed));
     let mut reports = Vec::new();
-    let mut requests = 0;
+    let mut attempted_requests = 0;
+    let mut completed_requests = 0;
     for quote in &plan.estimate.checks {
         if cancel.is_cancelled() {
             return Err(VerifierError::Cancelled);
@@ -252,7 +281,14 @@ pub async fn verify_evidence_controlled(
                 .await?
             }
         };
-        requests += series.requests.len() as u16;
+        // All attempts consume the budget. Only a received HTTP response
+        // (including 4xx and 5xx) counts towards the response total.
+        attempted_requests += series.requests.len() as u16;
+        completed_requests += series
+            .requests
+            .iter()
+            .filter(|request| request.status_code.is_some())
+            .count() as u16;
         reports.push(ProbeReport {
             check: quote.check,
             verdict,
@@ -267,7 +303,8 @@ pub async fn verify_evidence_controlled(
     Ok(VerificationEvidence {
         probe_reports: reports,
         planned_requests: plan.estimate.max_requests,
-        completed_requests: requests,
+        attempted_requests,
+        completed_requests,
         protocol: target.protocol,
         model: clean(target.model),
         baseline_origin: baseline

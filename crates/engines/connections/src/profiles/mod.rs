@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 mod antigravity;
 mod claude;
 mod codex;
+mod json;
 
 pub(crate) use claude::{
     desktop_applied_entry_rel_path, desktop_gateway_matches, desktop_is_official,
@@ -278,19 +279,15 @@ pub(crate) fn restore(
 }
 
 fn base_url_without_v1(url: &str) -> &str {
-    // Split at the authority so a host literally named "v1" is never trimmed.
-    let path_start = url
-        .find("://")
-        .and_then(|i| url[i + 3..].find('/').map(|j| i + 3 + j));
-    let Some(start) = path_start else { return url };
-    let mut end = url.trim_end_matches('/').len();
-    while url
-        .get(start..end)
-        .is_some_and(|path| path.ends_with("/v1"))
-    {
-        end = url[..end - 3].trim_end_matches('/').len();
+    // Legacy profiles can already contain more than one version suffix.
+    let mut base = url;
+    loop {
+        let stripped = endpoint_policy::without_v1(base);
+        if stripped.len() == base.len() {
+            return base;
+        }
+        base = stripped;
     }
-    &url[..end]
 }
 
 #[cfg(test)]

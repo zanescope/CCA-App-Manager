@@ -137,6 +137,7 @@ mod antigravity_portal;
 mod claude;
 mod claude_portable;
 mod claude_portal;
+pub(crate) use claude_portal::has_coexisting_claude_localization;
 mod claude_statusline;
 mod codex;
 mod codex_account_sidebar;
@@ -212,12 +213,15 @@ impl GuardedTargetLocks {
 }
 
 pub struct OperationCoordinator {
+    pub(crate) compatibility_history_error: std::sync::atomic::AtomicBool,
     pub shared_state: SharedStateRoot,
     pub path_guard: PathGuard,
     pub audit_store: AuditStore,
     pub flavor_id: String,
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
+    antigravity_route_mirror: bool,
+    antigravity_portal_warning: std::sync::OnceLock<Box<dyn Fn(&'static str) + Send + Sync>>,
     pub signature_verifiers: SignatureVerifierRegistry,
     bundle_signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
     pub(crate) catalog_evidence: crate::installer_trust::CatalogEvidence,
@@ -233,12 +237,15 @@ impl OperationCoordinator {
         flavor_id: impl Into<String>,
     ) -> Self {
         Self {
+            compatibility_history_error: Default::default(),
             shared_state,
             path_guard,
             audit_store,
             flavor_id: flavor_id.into(),
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
+            antigravity_route_mirror: false,
+            antigravity_portal_warning: Default::default(),
             signature_verifiers: SignatureVerifierRegistry::conservative(),
             bundle_signer: std::sync::Arc::new(electron_state::PlatformBundleSigner),
             scan_digests: Default::default(),
@@ -255,6 +262,13 @@ impl OperationCoordinator {
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
         self.codex_config_path = Some(path);
+        self
+    }
+    /// Only the Windows in-process portal consumes the dedicated gateway mirror.
+    /// The desktop shell supplies this capability from its embedded flavor.
+    pub fn with_antigravity_route_mirror(mut self, enabled: bool) -> Self {
+        self.antigravity_route_mirror =
+            cfg!(windows) && enabled && !self.flavor_id.eq_ignore_ascii_case("community");
         self
     }
     pub fn with_signature_verifiers(mut self, registry: SignatureVerifierRegistry) -> Self {
@@ -792,57 +806,74 @@ impl OperationCoordinator {
             crate::claude_protocol::protocol_spec_for_app(&normalized_app).ok_or_else(|| {
                 WorkbenchError::precondition(format!("不支持协议回调同步的客户端：{app}"))
             })?;
-        if normalized_app == "claude" {
-            if let Some(track) = target_track {
-                crate::claude_protocol::write_preferred_claude_track(&self.shared_state, track)?;
-            }
-        }
-        let report = crate::scan::scan_all_apps_discovery_only(self)?;
-
-        let (active_track, install_kind, install_root_opt, exe_opt) = match normalized_app.as_str()
+        let mut claude_snapshot = None;
+        let (active_track, install_kind, install_root_opt, exe_opt) = if normalized_app == "claude"
         {
-            "claude" => {
-                let track = report
-                    .claude_install_options
-                    .iter()
-                    .find(|opt| opt.active)
-                    .map(|opt| opt.track.clone())
-                    .unwrap_or_else(|| {
-                        if report.claude.install_kind == "official-installer" {
-                            "official".into()
-                        } else {
-                            "store".into()
-                        }
-                    });
-                (
-                    track,
-                    report.claude.install_kind.clone(),
-                    report.claude.install_root.clone(),
-                    report.claude.exe_path.clone(),
-                )
+            let requested = target_track
+                .map(crate::claude_protocol::normalize_track)
+                .transpose()?;
+            let saved = crate::claude_protocol::read_preferred_claude_track(&self.shared_state);
+            let snapshot = crate::scan::scan_claude_track(self, requested.or(saved.as_deref()))?;
+            let install = &snapshot.claude;
+            let active = snapshot
+                .claude_install_options
+                .iter()
+                .find(|o| o.active)
+                .map(|o| o.track.clone())
+                .unwrap_or_else(|| {
+                    if install.install_kind == "official-installer" {
+                        "official".into()
+                    } else {
+                        "store".into()
+                    }
+                });
+            if let Some(track) = requested {
+                if !install.detected || track != active {
+                    return Err(WorkbenchError::precondition(
+                        "该 Claude 版本已不可用，请刷新后重新选择。",
+                    ));
+                }
+                if saved.as_deref() != Some(track) {
+                    crate::claude_protocol::write_preferred_claude_track(
+                        &self.shared_state,
+                        track,
+                    )?;
+                }
             }
-            "codex" => (
-                "store".to_string(),
-                report.codex.install_kind.clone(),
-                report.codex.install_root.clone(),
-                report.codex.exe_path.clone(),
-            ),
-            "antigravity" => {
-                let exe = report
-                    .antigravity
-                    .install_root
-                    .as_deref()
-                    .map(|r| Path::new(r).join("Antigravity.exe"))
-                    .filter(|p| p.is_file())
-                    .map(|p| p.display().to_string());
-                (
-                    "official".to_string(),
-                    report.antigravity.install_kind.clone(),
-                    report.antigravity.install_root.clone(),
-                    exe,
-                )
+            let binding = (
+                active,
+                install.install_kind.clone(),
+                install.install_root.clone(),
+                install.exe_path.clone(),
+            );
+            claude_snapshot = Some(snapshot);
+            binding
+        } else {
+            let report = crate::scan::scan_all_apps_discovery_only(self)?;
+            match normalized_app.as_str() {
+                "codex" => (
+                    "store".to_string(),
+                    report.codex.install_kind.clone(),
+                    report.codex.install_root.clone(),
+                    report.codex.exe_path.clone(),
+                ),
+                "antigravity" => {
+                    let exe = report
+                        .antigravity
+                        .install_root
+                        .as_deref()
+                        .map(|r| Path::new(r).join("Antigravity.exe"))
+                        .filter(|p| p.is_file())
+                        .map(|p| p.display().to_string());
+                    (
+                        "official".to_string(),
+                        report.antigravity.install_kind.clone(),
+                        report.antigravity.install_root.clone(),
+                        exe,
+                    )
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         };
 
         let display_name =
@@ -910,6 +941,7 @@ impl OperationCoordinator {
                 note: guidance.clone(),
             });
             return Ok(crate::ClaudeProtocolApplyResult {
+                claude_snapshot,
                 active_track,
                 display_name,
                 target_exe: exe_opt,
@@ -1002,6 +1034,7 @@ impl OperationCoordinator {
         });
 
         Ok(crate::ClaudeProtocolApplyResult {
+            claude_snapshot,
             active_track,
             display_name,
             target_exe: Some(bound_exe_str),

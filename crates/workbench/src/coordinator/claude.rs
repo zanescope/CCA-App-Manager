@@ -52,27 +52,6 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudeLocalizeResult, WorkbenchError> {
-        #[cfg(target_os = "macos")]
-        {
-            // Inspect live bundle entitlements before mutating macOS Claude.app: ad-hoc re-signing
-            // invalidates restricted Apple entitlements such as `com.apple.security.virtualization`
-            // (Cowork VM), causing AMFI to SIGKILL Claude Desktop on Apple Silicon launch.
-            let cfg = tx_engine::ProcessCaptureConfig::default()
-                .with_total_timeout(std::time::Duration::from_secs(5))
-                .with_max_bytes(64 * 1024, 64 * 1024);
-            let mut cmd = std::process::Command::new("codesign");
-            cmd.args(["-d", "--entitlements", ":-"])
-                .arg(&target.install_root)
-                .stdin(std::process::Stdio::null());
-            if let Ok(out) = tx_engine::run_command_captured(&mut cmd, &cfg) {
-                let text = format!("{}{}", out.stdout_text(), out.stderr_text());
-                if text.contains("com.apple.security.virtualization") {
-                    return Err(WorkbenchError::precondition(
-                        "检测到 macOS Claude.app 含有受限虚拟化权限（com.apple.security.virtualization），自签重包会导致 Apple Silicon 启动时被 AMFI 终止；已中止修改。",
-                    ));
-                }
-            }
-        }
         let session = self.begin_mutation(
             target,
             InstallMutation::Localize(TargetApp::Claude),
@@ -90,6 +69,13 @@ impl OperationCoordinator {
             session.adapter.kind,
             options.locale,
         )?;
+        let choice = crate::compatibility::Change::language(
+            options.locale,
+            crate::BrandTitleMode::English,
+            false,
+            options.override_pack_dir.as_deref(),
+            &pack_source_kind,
+        );
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
@@ -106,6 +92,24 @@ impl OperationCoordinator {
             &asar_core::spooled_replacements(scratch.path()),
         )?;
 
+        let preload = adapter_claude::CLAUDE_MAIN_VIEW_PRELOAD;
+        if primary.path != target.primary_asar {
+            if let Some(data) = plan.primary_spec.replacements.get(preload) {
+                let planned = String::from_utf8(data.read_bytes()?)
+                    .map_err(|_| WorkbenchError::precondition("Claude 界面脚本编码异常。"))?;
+                let live =
+                    asar_core::open_header(&target.primary_asar)?.read_entry_utf8(preload)?;
+                let merged =
+                    adapter_claude::portal_patch::preserve_live_preload_portal(&planned, &live)?;
+                if merged != planned {
+                    plan.primary_spec.replace_output(
+                        preload,
+                        merged.into_bytes(),
+                        &asar_core::spooled_replacements(scratch.path()),
+                    )?;
+                }
+            }
+        }
         primary.bind(&target.primary_asar, &mut plan.primary_spec)?;
         if let (Some(input), Some(path), Some(spec)) =
             (&secondary, &target.secondary_asar, &mut plan.secondary_spec)
@@ -214,6 +218,7 @@ impl OperationCoordinator {
                     block_reason: None,
                     files: vec![],
                 };
+                self.remember_compatibility(&session.target, choice);
                 return Ok(ClaudeLocalizeResult {
                     patch: VersionedPatchResult {
                         tx_id: tx_id.to_string(),
@@ -255,6 +260,7 @@ impl OperationCoordinator {
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
         session.enter_finishing()?;
 
+        self.remember_compatibility(&session.target, choice);
         Ok(ClaudeLocalizeResult {
             patch,
             primary_stats: plan.primary_stats,

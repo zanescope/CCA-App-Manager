@@ -142,7 +142,7 @@ export function CodexArchiveImportSection({
               disabled={codexBusy}
               onChange={(e) => setAutoRelocalize(e.target.checked)}
             />
-            <span>安装后自动重新汉化</span>
+            <span>本次导入后自动重新汉化</span>
           </label>
           <label className="checkbox-row" title="需同时填写 64 位 SHA-256 方可启用">
             <input

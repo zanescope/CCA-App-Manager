@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useOptionalBusyStore } from "../../shared/BusyButton";
 import {
   extractRunningProcessNames,
@@ -18,6 +18,8 @@ import {
   clearOverrideI18nPacks,
   closeAppProcesses,
   type ClaudeInstallTrack,
+  type ClaudeProtocolApplyResult,
+  type PackLocale,
   configureClaudeProtocolHandler,
   syncClientProtocolHandler,
   createAsarBackup,
@@ -39,7 +41,6 @@ import {
   removeClaudeInProcessPortal,
   resolveBlockedTransaction,
   restoreAntigravityLocalization,
-  restoreAsarBackup,
   restoreClaudeLocalization,
   restoreCodexLocalization,
   syncRemoteI18nPacks,
@@ -66,19 +67,42 @@ interface InternalUnverifiedVersionPrompt extends UnverifiedVersionPrompt {
 }
 
 interface LocalizationDependencies {
+  compatibilityRevision?: number;
   onStatus: (message: string) => void;
+  clearCloseFailure?: (client: ClientKey, message: string) => void;
   refreshAll: (manual?: boolean) => Promise<void>;
+  applyClaudeSnapshot?: (result: ClaudeProtocolApplyResult) => boolean;
   refreshAuditLogs?: (isCurrent?: () => boolean) => Promise<void>;
 }
 
 export function useLocalization({
+  compatibilityRevision,
   onStatus: setStatusMessage,
+  clearCloseFailure,
   refreshAll,
+  applyClaudeSnapshot,
   refreshAuditLogs,
 }: LocalizationDependencies) {
   const busyStore = useOptionalBusyStore();
+  const closeFailures = useRef<Partial<Record<ClientKey, string>>>({});
+  function startRetry(client: ClientKey) {
+    const message = closeFailures.current[client];
+    if (message) {
+      clearCloseFailure?.(client, message);
+      delete closeFailures.current[client];
+    }
+  }
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
+  const packRead = useRef(0);
   const [activePacks, setActivePacks] = useState<PackSummary[] | null>(null);
+  const [packLocales, setPackLocales] = useState<Record<ClientKey, PackLocale>>({
+    codex: "zh-CN", claude: "zh-CN", antigravity: "zh-CN",
+  });
+  function selectPackLocale(client: ClientKey, locale: PackLocale) {
+    if (activePacks?.some((pack) => pack.app === client && pack.locale === locale)) {
+      setPackLocales((previous) => ({ ...previous, [client]: locale }));
+    }
+  }
   const [processPromptQueue, setProcessPromptQueue] =
     useState<InternalRunningProcessPrompt[]>([]);
   const processPromptQueueRef = useRef<InternalRunningProcessPrompt[]>([]);
@@ -239,7 +263,9 @@ export function useLocalization({
           void refreshAuditLogs();
         }
       } catch (closeErr) {
-        setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr));
+        const message = formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr);
+        closeFailures.current[current.client] = message;
+        setStatusMessage(message);
         return;
       }
 
@@ -356,7 +382,8 @@ export function useLocalization({
     }
   }
 
-  async function handleBackup(app: string, asarPath: string | null, installRoot?: string | null) {
+  async function handleBackup(app: ClientKey, asarPath: string | null, installRoot?: string | null) {
+    startRetry(app);
     if (!asarPath) return;
     const execute = async () => {
       await createAsarBackup(app, asarPath);
@@ -367,7 +394,6 @@ export function useLocalization({
       await execute();
     } catch (err) {
       if (
-        (app === "codex" || app === "claude" || app === "antigravity") &&
         maybePromptActionRecovery(err, {
           client: app,
           asarPath,
@@ -384,7 +410,8 @@ export function useLocalization({
     }
   }
 
-  async function handleRestore(app: string, asarPath: string | null, installRoot?: string | null) {
+  async function handleRestore(app: ClientKey, asarPath: string | null, installRoot?: string | null) {
+    startRetry(app);
     if (!asarPath) return;
     const execute = async () => {
       if (app === "codex") {
@@ -393,12 +420,9 @@ export function useLocalization({
       } else if (app === "claude") {
         await restoreClaudeLocalization(asarPath);
         setStatusMessage("Claude 已还原为原版界面。");
-      } else if (app === "antigravity") {
+      } else {
         await restoreAntigravityLocalization(asarPath, true);
         setStatusMessage("Antigravity 已还原为原版界面并清理旧缓存。");
-      } else {
-        const rec = await restoreAsarBackup(app, asarPath);
-        setStatusMessage(`已还原备份：${rec.note}`);
       }
       await refreshAll();
     };
@@ -406,7 +430,6 @@ export function useLocalization({
       await execute();
     } catch (err) {
       if (
-        (app === "codex" || app === "claude" || app === "antigravity") &&
         maybePromptProcessClose(err, {
           client: app,
           installRoot: installRoot ?? null,
@@ -424,9 +447,14 @@ export function useLocalization({
 
   async function handleLocalizeCodex(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
+    startRetry("codex");
     const execute = async () => {
-      const res = await localizeCodex(asarPath);
-      setStatusMessage(`Codex 汉化完成（替换 ${res.menuStats.replacedCount} 处菜单文案）。`);
+      const res = await localizeCodex(asarPath, { locale: packLocales.codex });
+      const sealedBundle = /\.app\/Contents\//i.test(asarPath);
+      setStatusMessage(
+        `Codex 汉化完成（替换 ${res.menuStats.replacedCount} 处菜单文案）。` +
+          (sealedBundle ? "macOS 保留应用包内置插件清单原文。" : ""),
+      );
       await refreshAll();
     };
     try {
@@ -449,12 +477,13 @@ export function useLocalization({
   }
 
   async function handleOneClickLocalizeMsixCodex(sourceRoot: string | null) {
+    startRetry("codex");
     if (!sourceRoot) return;
     const executeFull = async () => {
       setStatusMessage("正在准备 Codex 汉化环境，请稍候…");
       const report = await prepareCodexPortableCopy(sourceRoot);
       const executeLocalizeOnly = async () => {
-        await localizeCodex(report.asarPath);
+        await localizeCodex(report.asarPath, { locale: packLocales.codex });
         setStatusMessage(`Codex 汉化完成（v${report.appVersion}）。`);
         await refreshAll(true);
       };
@@ -498,8 +527,9 @@ export function useLocalization({
 
   async function handleLocalizeClaude(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
+    startRetry("claude");
     const execute = async () => {
-      const res = await localizeClaude(asarPath);
+      const res = await localizeClaude(asarPath, { locale: packLocales.claude });
       setStatusMessage(`Claude 汉化完成（替换 ${res.totalStats.replacedCount} 处文案）。`);
       await refreshAll();
     };
@@ -523,13 +553,14 @@ export function useLocalization({
   }
 
   async function handleOneClickLocalizeMsixClaude(sourceRoot: string | null) {
+    startRetry("claude");
     if (!sourceRoot) return;
     const executeFull = async () => {
       setStatusMessage("正在准备 Claude 汉化环境，请稍候…");
       const report = await prepareClaudePortableCopy(sourceRoot);
       const targetAsar = report.secondaryAsarPath ?? report.primaryAsarPath;
       const executeLocalizeOnly = async () => {
-        const res = await localizeClaude(targetAsar);
+        const res = await localizeClaude(targetAsar, { locale: packLocales.claude });
         setStatusMessage(`Claude 汉化完成（v${report.appVersion}，替换 ${res.totalStats.replacedCount} 处文案）。`);
         await refreshAll(true);
       };
@@ -573,8 +604,10 @@ export function useLocalization({
 
   async function handleLocalizeAntigravity(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
+    startRetry("antigravity");
     const execute = async () => {
       const res = await localizeAntigravity(asarPath, {
+        locale: packLocales.antigravity,
         brandTitleMode: "english",
         clearCaches: true,
       });
@@ -757,7 +790,7 @@ export function useLocalization({
     try {
       const res = await configureClaudeProtocolHandler(targetTrack ?? null, openSystemSettings);
       setStatusMessage(res.guidance);
-      await refreshAll(false);
+      if (!applyClaudeSnapshot?.(res)) await refreshAll(false);
     } catch (err) {
       setStatusMessage(formatFailureBanner("调整 Claude 版本或登录回调失败", err));
     }
@@ -951,12 +984,19 @@ export function useLocalization({
     }
   }
 
-  async function handleRefreshActivePacks() {
+  // Keep an already opened pack view current without querying unused packs
+  // or producing toasts when a background refresh fails.
+  useEffect(() => {
+    if (compatibilityRevision !== undefined && packRead.current > 0) void handleRefreshActivePacks(true);
+  }, [compatibilityRevision]);
+
+  async function handleRefreshActivePacks(silent = false) {
+    const id = ++packRead.current;
     try {
       const packs = await getActivePackSummaries();
-      setActivePacks(packs);
+      if (id === packRead.current) setActivePacks(packs);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("读取词库版本失败", err));
+      if (!silent && id === packRead.current) setStatusMessage(formatFailureBanner("读取词库版本失败", err));
     }
   }
 
@@ -971,13 +1011,11 @@ export function useLocalization({
       const res = trimmedMirror
         ? await syncRemoteI18nPacks(manifestUrl, trimmedSha, trimmedMirror)
         : await syncRemoteI18nPacks(manifestUrl, trimmedSha);
-      setStatusMessage(`已同步 ${res.updatedPacks.length} 份远程词库。`);
-      try {
-        const packs = await getActivePackSummaries();
-        setActivePacks(packs);
-      } catch {
-        setActivePacks(res.updatedPacks);
-      }
+      const appCount = new Set(res.updatedPacks.map(pack => pack.app)).size;
+      setStatusMessage(`已同步 ${appCount} 个应用的中文词库。`);
+      // A downloaded pack can be older than the built-in one. Only report the effective set.
+      setActivePacks(null);
+      await handleRefreshActivePacks();
       await refreshAll();
     } catch (err) {
       setStatusMessage(formatFailureBanner("远程词库同步失败", err));
@@ -987,13 +1025,16 @@ export function useLocalization({
   async function handleClearOverridePacks() {
     try {
       const res = await clearOverrideI18nPacks();
+      packRead.current++;
       setActivePacks(res.activePacks);
       setStatusMessage(
-        res.removedFiles > 0 ? `已恢复内置离线词库（移除 ${res.removedFiles} 份覆盖文件）。` : "当前已在使用内置词库。",
+        res.removedFiles > 0
+          ? `已移除 ${res.removedFiles} 份手动覆盖文件，优先使用有效的签名渠道词库，否则使用内置词库。`
+          : "当前没有手动覆盖的词库。",
       );
       await refreshAll();
     } catch (err) {
-      setStatusMessage(formatFailureBanner("恢复内置词库失败", err));
+      setStatusMessage(formatFailureBanner("清除手动词库覆盖失败", err));
     }
   }
 
@@ -1024,6 +1065,8 @@ export function useLocalization({
   return {
     asarPreview,
     activePacks,
+    packLocales,
+    selectPackLocale,
     runningProcessPrompt: publicPrompt,
     confirmCloseAndContinue,
     dismissRunningProcessPrompt,

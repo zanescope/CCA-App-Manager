@@ -10,10 +10,11 @@ use installer::{
     import_local_package_controlled, list_managed_installs, path_contains_or_equals,
     upsert_managed_install, verify_managed_install_binding, CatalogAppKind, DirPublishFault,
     DirPublishOutcome, InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
-    UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection,
+    UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection, UninstallTier,
 };
 
 use super::*;
+use crate::deep_clean::roots::{profile_roots, HostDirs};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,9 +103,35 @@ fn normalized_cmp_key(path: &Path) -> String {
     }
 }
 
+/// Both Store clones may live beneath their own profile. A stale installation
+/// record must never turn a session or configuration subtree into an app body.
+fn allowed_profile_child(
+    record: &ManagedInstallRecord,
+    item: &installer::UninstallPlanItem,
+    profile: &Path,
+    codex_home: Option<&Path>,
+) -> bool {
+    let profile_key = normalized_cmp_key(profile);
+    let is_codex_home = record.app_id == "codex"
+        && codex_home.is_some_and(|home| normalized_cmp_key(home) == profile_key);
+    if item.tier == UninstallTier::L3CachesAndTemps {
+        return is_codex_home
+            && normalized_cmp_key(&profile.join("Cache")) == normalized_cmp_key(&item.path);
+    }
+    if record.install_method != InstallerKind::PortableZip || item.path != record.install_root {
+        return false;
+    }
+    let app = match record.app_id.as_str() {
+        "codex" if is_codex_home || profile_key.ends_with("/.codex") => TargetApp::Codex,
+        "claude" if profile_key.ends_with("/.claude") => TargetApp::Claude,
+        _ => return false,
+    };
+    crate::deep_clean::portable_child(app, profile, &item.path)
+}
+
 pub(super) struct PublishRecoveryOutcome {
     pub(super) recovered_any: bool,
-    pub(super) refreshed_codex_target: Option<InstallTargetFiles>,
+    pub(super) refreshed_target: Option<InstallTargetFiles>,
 }
 
 impl OperationCoordinator {
@@ -154,7 +181,7 @@ impl OperationCoordinator {
             )
         });
         let mut recovered_any = false;
-        let mut refreshed_codex_target: Option<InstallTargetFiles> = None;
+        let mut refreshed_target: Option<InstallTargetFiles> = None;
         let codex_sig_verifier = (app == "codex").then(|| self.signature_verifier_for("codex"));
         if app == "codex" {
             if let Some(report) = self.reconcile_existing_portable_staging(lock)? {
@@ -165,7 +192,7 @@ impl OperationCoordinator {
                         &dest_root,
                         codex_sig_verifier.as_deref().unwrap(),
                     ) {
-                        refreshed_codex_target = Some(InstallTargetFiles {
+                        refreshed_target = Some(InstallTargetFiles {
                             app: "codex".into(),
                             install_root: dest_root,
                             primary_asar: validated.payload_root.join("resources").join("app.asar"),
@@ -177,9 +204,23 @@ impl OperationCoordinator {
                 }
             }
         }
+        if app == "claude" && has_pending_marker {
+            let report = self.recover_claude_publish(lock)?;
+            return Ok(PublishRecoveryOutcome {
+                recovered_any: true,
+                refreshed_target: report.map(|r| InstallTargetFiles {
+                    app: "claude".into(),
+                    install_root: PathBuf::from(r.dest_root),
+                    primary_asar: PathBuf::from(r.primary_asar_path),
+                    secondary_asar: r.secondary_asar_path.map(PathBuf::from),
+                    exe_path: Some(PathBuf::from(r.exe_path)),
+                    explicit_app_version: Some(r.app_version),
+                }),
+            });
+        }
         let (outcome, store_clone) = self.recover_directory_generation(lock)?;
         if let Some(report) = store_clone {
-            refreshed_codex_target = Some(InstallTargetFiles {
+            refreshed_target = Some(InstallTargetFiles {
                 app: "codex".into(),
                 install_root: PathBuf::from(report.dest_root),
                 primary_asar: PathBuf::from(report.asar_path),
@@ -190,7 +231,7 @@ impl OperationCoordinator {
         }
         if let Some(outcome) = outcome {
             recovered_any = true;
-            if app == "codex" && refreshed_codex_target.is_none() && outcome.dest_root.is_dir() {
+            if app == "codex" && refreshed_target.is_none() && outcome.dest_root.is_dir() {
                 if let Ok(validated) = self.validate_published_codex_dir(
                     &outcome.dest_root,
                     codex_sig_verifier.as_deref().unwrap(),
@@ -206,21 +247,21 @@ impl OperationCoordinator {
                     self.persist_registered_portable_installation(&target)?;
                     self.path_guard
                         .register_writable_installation(target.clone())?;
-                    refreshed_codex_target = Some(target);
+                    refreshed_target = Some(target);
                 }
             }
         }
         Ok(PublishRecoveryOutcome {
             recovered_any,
-            refreshed_codex_target,
+            refreshed_target,
         })
     }
 
-    pub(super) fn apply_recovered_codex_target(
+    pub(super) fn apply_recovered_target(
         original: &InstallTargetFiles,
         recovery: PublishRecoveryOutcome,
     ) -> InstallTargetFiles {
-        if let Some(mut refreshed) = recovery.refreshed_codex_target {
+        if let Some(mut refreshed) = recovery.refreshed_target {
             if refreshed.explicit_app_version.is_none() {
                 refreshed.explicit_app_version = original.explicit_app_version.clone();
             }
@@ -304,6 +345,17 @@ impl OperationCoordinator {
     ) -> Result<Option<(ManagedInstallRecord, bool)>, WorkbenchError> {
         let existing = list_managed_installs(&self.shared_state)?;
         if let Some(rec) = existing.iter().find(|r| r.install_id == install_id) {
+            #[cfg(target_os = "macos")]
+            if rec.install_method == InstallerKind::NativeInstaller
+                || rec.install_root.ancestors().any(|p| {
+                    p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                })
+            {
+                return Err(WorkbenchError::precondition(
+                    "请在“卸载与清理”中按应用副本移到废纸篓。无法识别的应用请在 Finder 中处理。",
+                ));
+            }
             return Ok(Some((rec.clone(), false)));
         }
         let synthesized = self.synthesize_missing_claude_portable_records(&existing)?;
@@ -376,12 +428,7 @@ impl OperationCoordinator {
         // yet (`!plan.files_already_deleted`); if an interrupted uninstall already completed file
         // deletion, allow finalizing its audit, unregistration, and record cleanup without touching disk!
         if !plan.files_already_deleted {
-            self.assert_no_other_installs_under_deletion(
-                &record,
-                &plan.effective_selection,
-                &caches,
-                &user_data,
-            )?;
+            self.validate_uninstall_targets(&record, &plan, &caches, &user_data)?;
         }
         Ok(plan)
     }
@@ -518,36 +565,83 @@ impl OperationCoordinator {
             .is_empty())
     }
 
-    /// Guard against deleting a directory (L1/L3/L4) that contains another co-existing
-    /// installation — e.g. uninstalling a ZIP Codex install with L4 checked when an M2.1 Store
-    /// portable copy lives inside `<codex_home>/zh-cn-patched`.
-    fn assert_no_other_installs_under_deletion(
+    /// An interrupted uninstall uses the original plan, which may refer to a different
+    /// CODEX_HOME or to cache paths no longer authorized by this installation.
+    fn validate_uninstall_targets(
         &self,
         record: &ManagedInstallRecord,
-        selection: &UninstallSelection,
+        plan: &UninstallPlan,
         caches: &[PathBuf],
         user_data: &[PathBuf],
     ) -> Result<(), WorkbenchError> {
+        let dirs =
+            HostDirs::from_system(self.shared_state.base_dir().into(), vec![], vec![], vec![]);
+        // These roots only constrain removal. Never add another client's profile to L4.
+        let codex_home = self.codex_config_path.as_deref().and_then(Path::parent);
+        let mut protected = profile_roots(&dirs);
+        protected.extend(codex_home.map(Path::to_path_buf));
+        protected.extend_from_slice(user_data);
+        protected.extend_from_slice(&plan.preserved_user_data);
         let other_roots =
             self.other_known_install_roots(&record.install_id, &record.install_root, None)?;
-        if other_roots.is_empty() {
-            return Ok(());
-        }
-        let mut slated: Vec<&Path> = Vec::new();
-        if record.install_method == installer::InstallerKind::PortableZip {
-            slated.push(&record.install_root);
-        }
-        if selection.include_l3_caches {
-            for c in caches {
-                slated.push(c.as_path());
+        for item in plan.items.iter().filter(|i| i.will_remove) {
+            let del = &item.path;
+            let current_paths = match item.tier {
+                UninstallTier::L3CachesAndTemps => Some(caches),
+                UninstallTier::L4UserDataAndChats => Some(user_data),
+                UninstallTier::L1AppBody => None,
+                UninstallTier::L2ToolState => continue,
+            };
+            if let Some(paths) = current_paths {
+                let key = normalized_cmp_key(del);
+                // Discovery only lists existing caches. A crash after the cache was
+                // deleted but before the phase was persisted must remain resumable.
+                let missing_cache = plan.resuming_interrupted_tx
+                    && item.tier == UninstallTier::L3CachesAndTemps
+                    && record.app_id == "codex"
+                    && codex_home.is_some_and(|p| normalized_cmp_key(&p.join("Cache")) == key)
+                    && !del.try_exists()?;
+                if !missing_cache && !paths.iter().any(|p| normalized_cmp_key(p) == key) {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::UnsafePath,
+                        "卸载事务中的缓存或用户数据路径与当前授权不符，已停止删除。",
+                    ));
+                }
+                self.path_guard.validate_allowed(del)?;
             }
-        }
-        if selection.include_l4_user_data {
-            for u in user_data {
-                slated.push(u.as_path());
+            self.path_guard.reject_read_only_overlap(del)?;
+            if path_contains_or_equals(del, self.shared_state.base_dir()) {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "不能删除含有管理器共享状态与恢复记录的目录。",
+                ));
             }
-        }
-        for del in slated {
+            // A partially completed replay may have removed the portable directory
+            // already. There is then no executable left to identify the profile child.
+            if plan.resuming_interrupted_tx
+                && item.tier == UninstallTier::L1AppBody
+                && del == &record.install_root
+                && !del.try_exists()?
+            {
+                continue;
+            }
+            for profile in &protected {
+                let allow_l4 = item.tier == UninstallTier::L4UserDataAndChats;
+                if (path_contains_or_equals(del, profile)
+                    && !(allow_l4 && normalized_cmp_key(del) == normalized_cmp_key(profile)))
+                    || (!allow_l4
+                        && path_contains_or_equals(profile, del)
+                        && !allowed_profile_child(record, item, profile, codex_home))
+                {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::UnsafePath,
+                        format!(
+                            "待卸载路径 {} 与个人配置或聊天记录重叠，已停止删除。",
+                            del.display()
+                        ),
+                    ));
+                }
+            }
             for other in &other_roots {
                 if path_contains_or_equals(del, other) {
                     return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, format!(
@@ -622,10 +716,6 @@ impl OperationCoordinator {
         locale_revert_crash_point: CrashPoint,
     ) -> Result<UninstallExecutionReport, WorkbenchError> {
         let tx_id = tx_engine::next_tx_id("uninstall");
-        let phase_guard =
-            self.operation_tracker
-                .enter("managed-uninstall", &tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
         if expected_plan.install_id != install_id {
             return Err(WorkbenchError::new(
                 ErrorCode::PreconditionFailed,
@@ -639,6 +729,21 @@ impl OperationCoordinator {
             })?;
 
         let _ = self.path_guard.validate_allowed(&record.install_root)?;
+        let phase_guard = self.enter_install_operation(
+            &record.app_id,
+            &record.install_root,
+            "managed-uninstall",
+            &tx_id,
+        )?;
+        if phase_guard.was_queued {
+            let current = self.resolve_managed_install_record(install_id)?;
+            if current.as_ref().map(|(entry, _)| entry) != Some(&record) {
+                return Err(WorkbenchError::precondition(
+                    "排队期间安装记录已变化，请重新预览后再确认卸载。",
+                ));
+            }
+            self.path_guard.validate_allowed(&record.install_root)?;
+        }
         let proc_report = check_app_processes_for_target_with_probe(
             &record.app_id,
             Some(&record.install_root),
@@ -674,16 +779,6 @@ impl OperationCoordinator {
 
         let (caches, user_data) =
             self.resolve_tier_paths_for_record(&record, extra_cache_paths, extra_user_data_paths);
-        if selection.include_l3_caches {
-            for p in &caches {
-                let _ = self.path_guard.validate_allowed(p)?;
-            }
-        }
-        if selection.include_l4_user_data {
-            for p in &user_data {
-                let _ = self.path_guard.validate_allowed(p)?;
-            }
-        }
 
         // P1-B & P1-E: ALWAYS verify live plan (or pending interrupted `uninstall-tx.json` plan)
         // matches BOTH `expected_plan.plan_digest` AND `selection` tiers strictly!
@@ -698,7 +793,7 @@ impl OperationCoordinator {
         // been deleted (`!live_plan.files_already_deleted`); inside `execute_uninstall_plan_with_hooks`,
         // `pre_delete_guard` is likewise invoked strictly when `!existing.files_deleted`!
         if !live_plan.files_already_deleted {
-            self.assert_no_other_installs_under_deletion(&record, selection, &caches, &user_data)?;
+            self.validate_uninstall_targets(&record, &live_plan, &caches, &user_data)?;
         }
 
         // Re-check coexisting installations strictly INSIDE the held `install_root` + L4 locks
@@ -711,8 +806,28 @@ impl OperationCoordinator {
                         .map_err(|e| InstallerError::Hook(Box::new(WorkbenchError::from(e))))?;
                 }
             }
-            self.assert_no_other_installs_under_deletion(&record, selection, &caches, &user_data)
-                .map_err(|e| InstallerError::Hook(Box::new(e)))
+            self.validate_uninstall_targets(&record, &live_plan, &caches, &user_data)
+                .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+            // A client can restart while we wait for locks or inspect the journal.
+            // Cache/data directories may be shared with a different running copy.
+            let processes = if selection.include_l3_caches || selection.include_l4_user_data {
+                if record.app_id == "codex" {
+                    self.check_shared_codex_processes_with_probe(Some(&record.install_root), probe)
+                } else {
+                    crate::process_guard::check_app_processes_with_probe(&record.app_id, probe)
+                }
+            } else {
+                check_app_processes_for_target_with_probe(
+                    &record.app_id,
+                    Some(&record.install_root),
+                    record.binary_path.as_deref(),
+                    probe,
+                )
+            };
+            if let Some(blocked) = processes.into_blocking_error() {
+                return Err(InstallerError::Hook(Box::new(blocked)));
+            }
+            Ok(())
         };
 
         // P1-C: Execute portable unregistration and conditional WAL-atomic Codex `localeOverride`
@@ -966,13 +1081,13 @@ impl OperationCoordinator {
         fault: DirPublishFault,
     ) -> Result<CodexArchiveInstallResult, WorkbenchError> {
         let publish_tx_id = tx_engine::next_tx_id("install");
-        let phase_guard = self.operation_tracker.enter(
+        let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
+        let phase_guard = self.enter_install_operation(
+            "codex",
+            &validated_dest,
             "codex-archive-install",
             &publish_tx_id,
-            OperationPhase::Preparing,
-        );
-        phase_guard.checkpoint()?;
-        let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
+        )?;
 
         let proc_report =
             check_app_processes_for_target_with_probe("codex", Some(&validated_dest), None, probe);
@@ -1325,6 +1440,7 @@ impl OperationCoordinator {
         let baseline_state_after_publish = classification.state;
 
         let (relocalize_status, relocalize_detail, localize_result) = if !options.auto_relocalize {
+            self.remember_compatibility(&target, crate::compatibility::Change::ForgetLanguage);
             (
                 RelocalizeHandoffStatus::NotRequested,
                 format!("已完成版本 {detected_version} 的安装与登记（未开启自动重新汉化）。"),
@@ -1341,6 +1457,7 @@ impl OperationCoordinator {
                 None,
             )
         } else {
+            phase_guard.begin_synchronous_handoff();
             if baseline_state_after_publish == InstallBaselineState::UnverifiedVersionChange
                 && options.accept_unverified_upgrade
             {

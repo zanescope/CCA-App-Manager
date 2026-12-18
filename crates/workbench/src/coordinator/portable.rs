@@ -231,22 +231,57 @@ fn collect_relative_files(
     Ok(())
 }
 
-fn compute_full_tree_snapshot(
-    root: &Path,
-) -> Result<(BTreeMap<PathBuf, String>, String), WorkbenchError> {
-    let mut rel_files = Vec::new();
-    collect_relative_files(root, root, &mut rel_files)?;
-    let mut hashes = BTreeMap::new();
-    let mut digest_map = BTreeMap::new();
-    for rel in rel_files {
-        let full = root.join(&rel);
-        let sha = file_sha256_hex(&full)?;
-        let key = rel.to_string_lossy().replace('\\', "/");
-        digest_map.insert(key, sha.clone());
-        hashes.insert(rel, sha);
+pub(super) fn snapshot_files(root: &Path) -> Result<BTreeMap<PathBuf, String>, WorkbenchError> {
+    let mut files = Vec::new();
+    collect_relative_files(root, root, &mut files)?;
+    files
+        .into_iter()
+        .map(|rel| {
+            let hash = file_sha256_hex(&root.join(&rel))?;
+            Ok((rel, hash))
+        })
+        .collect()
+}
+
+/// Copy from a single observed release. Check both complete trees after copying
+/// so changes to auxiliary files or the set of filenames cannot go unnoticed.
+pub(super) fn copy_verified_tree(
+    source: &Path,
+    stage: &Path,
+    expected: &BTreeMap<PathBuf, String>,
+    mid_copy_hook: Option<&MidCopyHook<'_>>,
+) -> Result<(), WorkbenchError> {
+    for (rel, expected_sha) in expected {
+        let src = source.join(rel);
+        let dst = stage.join(rel);
+        if tx_engine::copy_synced_with_hash(&src, &dst)? != *expected_sha {
+            return Err(WorkbenchError::precondition(format!(
+                "复制期间源文件发生变化，已拒绝发布混版目录: {}",
+                src.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&src)?.permissions().mode() & 0o777;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
+        }
     }
-    let serialized = serde_json::to_vec(&digest_map)?;
-    Ok((hashes, sha256_hex(&serialized)))
+    if let Some(hook) = mid_copy_hook {
+        hook(source).map_err(WorkbenchError::unknown)?;
+    }
+    if &snapshot_files(source)? != expected {
+        return Err(WorkbenchError::precondition(
+            "复制期间源安装目录发生版本变更或文件改动，已中止发布以避免生成混版副本。请重试。",
+        ));
+    }
+    if &snapshot_files(stage)? != expected {
+        return Err(WorkbenchError::new(
+            ErrorCode::IntegrityMismatch,
+            "暂存目录完整文件摘要与源快照不一致，已中止发布。",
+        ));
+    }
+    Ok(())
 }
 
 fn expected_digest_from_record(
@@ -502,7 +537,7 @@ impl OperationCoordinator {
             )
         })?;
         if let Some(ref expected_tree) = record.expected_full_tree_digest {
-            let (_, actual_tree) = compute_full_tree_snapshot(&canonical_dest)?;
+            let actual_tree = installer::compute_dir_tree_fingerprint(&canonical_dest)?;
             if &actual_tree != expected_tree {
                 return Err(WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                     "已发布的便携副本目录 {} 在收尾前发生变化，已保留目标目录与恢复记录供人工核查。",
@@ -657,7 +692,10 @@ impl OperationCoordinator {
         payload: &StoreClonePayload,
     ) -> Result<CodexPortableCloneReport, WorkbenchError> {
         let expected_id = format!("codex-portable-{}", &lock.root_id()[..12]);
-        if journal.install_id != expected_id || payload.copied_file_count == 0 {
+        if journal.app_id != "codex"
+            || journal.install_id != expected_id
+            || payload.copied_file_count == 0
+        {
             return Err(WorkbenchError::new(
                 ErrorCode::ManualReviewRequired,
                 "Store 克隆的安装标识或文件计数与已验证的发布记录不一致。",
@@ -837,7 +875,7 @@ impl OperationCoordinator {
                 ))
             })?;
             if let Some(ref expected_tree) = record.expected_full_tree_digest {
-                let (_, actual_tree) = compute_full_tree_snapshot(lock.install_root())?;
+                let actual_tree = installer::compute_dir_tree_fingerprint(lock.install_root())?;
                 if &actual_tree != expected_tree {
                     return Err(WorkbenchError::new(ErrorCode::ManualReviewRequired, format!(
                         "检测到便携目录重命名后目标目录 {} 的文件集合已发生变化，已保留目标目录与恢复记录供人工核查。",
@@ -1158,9 +1196,7 @@ impl OperationCoordinator {
         // 1. Acquire TargetLock on the normalized destination path BEFORE touching the filesystem!
         let tx_id = tx_engine::next_tx_id("portable");
         let phase_guard =
-            self.operation_tracker
-                .enter("codex-portable-clone", &tx_id, OperationPhase::Preparing);
-        phase_guard.checkpoint()?;
+            self.enter_install_operation("codex", &validated_dest, "codex-portable-clone", &tx_id)?;
         let lock = self.shared_state.try_acquire_lock(
             &validated_dest,
             &self.flavor_id,
@@ -1195,22 +1231,42 @@ impl OperationCoordinator {
             return Err(blocked);
         }
 
-        // If a prior attempt already published `dest_root` and crashed before registration/audit,
-        // finish that exact publish idempotently instead of failing with "non-empty directory"!
+        // Finish the previous publication even when the Store has already replaced
+        // its source. Only reuse the report for the same requested payload.
+        let mut recovered = None;
         if lock
             .install_state_dir()
             .join("dir-publish.json")
             .try_exists()?
         {
             phase_guard.transition(OperationPhase::Committing)?;
-            if let (_, Some(report)) = self.recover_directory_generation(&lock)? {
+            recovered = self.recover_directory_generation(&lock)?.1;
+        }
+        if recovered.is_none() && staging_marker_path(&lock).try_exists()? {
+            phase_guard.transition(OperationPhase::Committing)?;
+            recovered = self.reconcile_existing_portable_staging(&lock)?;
+        }
+        if let Some(report) = recovered {
+            // Recovery has already authenticated the published files against the
+            // saved journal. The original AppxBlockMap may no longer be available.
+            // Compare bytes only to decide whether this request needs a new clone.
+            let root = checked_path(&detected.path)?;
+            let payload = checked_path(&resolve_codex_payload_root(&root)?)?;
+            let asar = checked_path(&payload.join("resources/app.asar"))?;
+            let exe = adapter_codex::resolve_codex_main_exe(&root, &payload)
+                .map(|path| file_sha256_hex(&checked_path(&path)?).map_err(WorkbenchError::from))
+                .transpose()?;
+            if checked_path(Path::new(&report.source_root))? == root
+                && report.asar_sha256 == file_sha256_hex(&asar)?
+                && report.exe_sha256 == exe
+                && report.unpacked_tree_digest == asar_core::compute_unpacked_tree_digest(&asar)?
+            {
                 return Ok(report);
             }
-        }
-        if staging_marker_path(&lock).try_exists()? {
-            phase_guard.transition(OperationPhase::Committing)?;
-            if let Some(finalized) = self.reconcile_existing_portable_staging(&lock)? {
-                return Ok(finalized);
+            if !allow_managed_upgrade {
+                return Err(WorkbenchError::precondition(
+                    "已恢复上次 Codex 便携副本。本次来源不同，请选择其他目录或更新已登记的副本。",
+                ));
             }
         }
 
@@ -1347,27 +1403,18 @@ impl OperationCoordinator {
             verified_store_credential: None,
         };
         phase_guard.transition(OperationPhase::Committing)?;
-        write_atomic_json(&marker_path, &journal, &tx_id)?;
-
-        if let Err(err) = fs::create_dir(&staging_dir) {
-            cleanup_owned_staging(&staging_dir, &marker_path);
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                format!("创建便携副本暂存目录失败: {err}"),
-            ));
-        }
+        installer::portable_publish::begin_directory_staging(&lock, &journal)?;
 
         // Snapshot EVERY regular file's SHA-256 (including DLLs, PAKs, ASAR, EXE) BEFORE copying,
         // so any concurrent source upgrade during copy is detected and rejected instead of
         // producing a mixed-version directory!
-        let (pre_copy_hashes, pre_copy_tree_digest) =
-            match compute_full_tree_snapshot(canonical_payload) {
-                Ok(v) => v,
-                Err(err) => {
-                    cleanup_owned_staging(&staging_dir, &marker_path);
-                    return Err(err);
-                }
-            };
+        let pre_copy_hashes = match snapshot_files(canonical_payload) {
+            Ok(v) => v,
+            Err(err) => {
+                cleanup_owned_staging(&staging_dir, &marker_path);
+                return Err(err);
+            }
+        };
 
         let copy_and_verify: Result<
             (usize, adapter_codex::VerifiedCodexDestination, String),
@@ -1398,54 +1445,12 @@ impl OperationCoordinator {
                 ));
             }
 
-            for (rel, expected_sha) in &pre_copy_hashes {
-                let src = canonical_payload.join(rel);
-                let dst = staging_dir.join(rel);
-                let read_sha = tx_engine::copy_synced_with_hash(&src, &dst)?;
-                if &read_sha != expected_sha {
-                    return Err(WorkbenchError::new(
-                        ErrorCode::PreconditionFailed,
-                        format!(
-                            "复制期间源文件发生变化，已拒绝发布混版目录: {}",
-                            src.display()
-                        ),
-                    ));
-                }
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = fs::metadata(&src)?.permissions().mode() & 0o7777;
-                    fs::set_permissions(&dst, fs::Permissions::from_mode(mode))?;
-                }
-                let actual_sha = file_sha256_hex(&dst)?;
-                if &actual_sha != expected_sha {
-                    return Err(WorkbenchError::new(
-                        ErrorCode::IntegrityMismatch,
-                        format!("复制文件校验失败（SHA-256 不一致）: {}", dst.display()),
-                    ));
-                }
-            }
-
-            if let Some(hook) = mid_copy_hook {
-                hook(canonical_payload).map_err(WorkbenchError::unknown)?;
-            }
-
-            // Re-snapshot source directory AFTER copying to guarantee no DLL/PAK/binary changed
-            // or appeared/disappeared while copying, and verify staging tree digest matches!
-            let (post_copy_hashes, post_copy_tree_digest) =
-                compute_full_tree_snapshot(canonical_payload)?;
-            if post_copy_hashes != pre_copy_hashes || post_copy_tree_digest != pre_copy_tree_digest
-            {
-                return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, "复制期间源安装目录发生版本变更或文件改动，已中止发布以避免生成混版副本；请重试。"));
-            }
-            let (_, staged_tree_digest) = compute_full_tree_snapshot(&staging_dir)?;
-            if staged_tree_digest != pre_copy_tree_digest {
-                return Err(WorkbenchError::new(
-                    ErrorCode::IntegrityMismatch,
-                    "暂存目录完整文件摘要与源快照不一致，已中止发布。",
-                ));
-            }
+            copy_verified_tree(
+                canonical_payload,
+                &staging_dir,
+                &pre_copy_hashes,
+                mid_copy_hook,
+            )?;
 
             // ONLY when the source passed official Windows Store verification, preserve the exact
             // verified `AppxBlockMap.xml` bytes (bound by `expected_blockmap_sha256` -> `store-provenance.json`)

@@ -11,53 +11,11 @@
 //! - Unrelated keys in `config.json` (`plugins`, `sidecars`, `skills`, `user_settings`,
 //!   `conversation_groups`, etc.) are preserved across both directions.
 
+use super::json::{merge_field, object, set, store_restored, Object};
 use super::{file, ProfileError, ProfileFiles, ProviderProfile};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub(super) const CONFIG: &str = "config.json";
-
-type Object = Map<String, Value>;
-
-fn object(bytes: Option<&[u8]>, path: &'static str) -> Result<Object, ProfileError> {
-    bytes
-        .map(|v| serde_json::from_slice(v).map_err(|_| ProfileError::Invalid(path)))
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-fn encode(obj: &Object) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec_pretty(obj).expect("serializing a JSON object into memory");
-    bytes.push(b'\n');
-    bytes
-}
-
-fn set(files: &mut ProfileFiles, name: &str, obj: &Object) {
-    files.insert(name.into(), Some(encode(obj)));
-}
-
-fn merge_field(
-    current: &mut Object,
-    name: &str,
-    old: &Object,
-    applied: &Object,
-    path: &'static str,
-) -> Result<(), ProfileError> {
-    if current.get(name) == old.get(name) {
-        return Ok(());
-    }
-    if current.get(name) != applied.get(name) {
-        return Err(ProfileError::Conflict(path));
-    }
-    match old.get(name) {
-        Some(v) => {
-            current.insert(name.into(), v.clone());
-        }
-        None => {
-            current.remove(name);
-        }
-    }
-    Ok(())
-}
 
 pub(super) fn normalize_wire_protocol(raw: Option<&str>) -> Result<&'static str, ProfileError> {
     match raw.map(str::trim) {
@@ -68,18 +26,10 @@ pub(super) fn normalize_wire_protocol(raw: Option<&str>) -> Result<&'static str,
 }
 
 pub(super) fn normalize_gateway_url(raw: &str, wire_protocol: &str) -> String {
-    let clean = raw.trim_end_matches('/');
     if wire_protocol == "genai" {
-        if let Some(stripped) = clean.strip_suffix("/v1beta") {
-            return stripped.trim_end_matches('/').to_owned();
-        }
-        return clean.to_owned();
-    }
-    let after_scheme = clean.split_once("://").map(|(_, r)| r).unwrap_or_default();
-    if after_scheme.contains('/') {
-        clean.to_owned()
+        endpoint_policy::genai_gateway(raw).to_owned()
     } else {
-        format!("{clean}/v1")
+        endpoint_policy::openai_gateway(raw)
     }
 }
 
@@ -208,11 +158,9 @@ pub(super) fn official(
     merge_field(&mut config, "models", original, &after, CONFIG)?;
 
     let mut out = current.clone();
-    if config == object(prior, CONFIG)? {
-        out.insert(CONFIG.into(), prior.map(<[u8]>::to_vec));
-    } else {
-        set(&mut out, CONFIG, &config);
+    if has_gateway_route(&config)? {
+        return Err(ProfileError::Conflict(CONFIG));
     }
-    validate_official(&out)?;
+    store_restored(&mut out, CONFIG, prior, &old, &config);
     Ok(out)
 }

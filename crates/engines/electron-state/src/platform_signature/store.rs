@@ -761,8 +761,7 @@ fn discover_windows_store_package_roots_via_registry(
         };
         if status != ERROR_SUCCESS
             || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
-            || byte_len < 2
-            || byte_len > 32 * 1024
+            || !(2..=32 * 1024).contains(&byte_len)
         {
             return None;
         }

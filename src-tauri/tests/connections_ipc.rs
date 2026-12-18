@@ -390,12 +390,14 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
     listener.set_nonblocking(true).unwrap();
     let other = format!("http://{}/v1", listener.local_addr().unwrap());
     let id = profiles()[0]["id"].clone();
+    let revision = profiles()[0]["verificationRevision"].clone();
+    assert!(revision.is_string());
     let rejected = invoke(
         &view,
         "verify_endpoint_models",
         json!({
             "baseUrl": other, "protocol": "openai", "apiKey": "",
-            "profileClient": "codex", "profileId": id
+            "profileClient": "codex", "profileId": id, "profileRevision": revision
         }),
     )
     .unwrap_err();
@@ -403,7 +405,8 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
     let rejected_deep = invoke(&view, "run_model_verification", json!({
         "selection": { "baseUrl": other, "protocol": "open-ai", "model": "synthetic-model",
             "checks": ["longContext"], "contextLength": "standard", "samplesPerGroup": 12, "baseline": null },
-        "planId": "invalid", "apiKey": "", "profileClient": "codex", "profileId": id
+        "planId": "invalid", "apiKey": "", "profileClient": "codex", "profileId": id,
+        "profileRevision": revision
     })).unwrap_err();
     assert_eq!(rejected_deep, rejected);
     assert_eq!(
@@ -543,6 +546,51 @@ fn locked_build_returns_directly_to_official_from_a_disallowed_pending_provider(
 }
 
 #[test]
+fn direct_apply_saves_new_and_edited_provider_without_a_separate_save() {
+    let f = Fixture::new();
+    let (_app, view) = f.open(&["gateway.fixture.test"]);
+    let list = || invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    let config = || fs::read_to_string(f.home.join("config.toml")).unwrap();
+    let mut request = selection("gateway.fixture.test");
+    request["profileName"] = json!("Original");
+    let first = preview(&view, request.clone());
+    assert_eq!(list(), json!([]));
+    assert_eq!(confirm(&view, &first).unwrap(), "Provider");
+    let original = list();
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    assert_eq!(original[0]["isActive"], true);
+    assert_eq!(original[0]["name"], "Original");
+    let id = &original[0]["id"];
+    assert!(id.is_string());
+    let before = config();
+    assert!(before.contains(KEY));
+
+    request["profileId"] = id.clone();
+    request["model"] = json!("edited-model");
+    request["apiKey"] = json!(OTHER_KEY);
+    // A rejected library edit must not change the active client or the saved row.
+    request["profileName"] = json!("x".repeat(121));
+    assert!(confirm(&view, &preview(&view, request.clone())).is_err());
+    assert_eq!(list(), original);
+    assert!(config() == before);
+
+    request["profileName"] = json!("Edited");
+    assert_eq!(
+        confirm(&view, &preview(&view, request)).unwrap(),
+        "Provider"
+    );
+    let edited = list();
+    assert_eq!(edited.as_array().unwrap().len(), 1);
+    assert_eq!(&edited[0]["id"], id);
+    assert_eq!(edited[0]["name"], "Edited");
+    assert_eq!(edited[0]["profile"]["model"], "edited-model");
+    assert_eq!(edited[0]["isActive"], true);
+    assert_eq!(edited[0]["hasPendingChanges"], false);
+    let after = config();
+    assert!(after.contains("edited-model") && after.contains(OTHER_KEY) && !after.contains(KEY));
+}
+
+#[test]
 fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
     for custom in [false, true] {
         let f = Fixture::new();
@@ -567,11 +615,11 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
                 "save_connection_provider",
                 json!({"client":"codex","confirmation":ticket["confirmation"]}),
             )
-            .unwrap();
+            .unwrap()
         };
         assert_eq!(list(), json!([]));
-        save(request("Primary", KEY, &Value::Null));
-        save(request("Secondary", OTHER_KEY, &Value::Null));
+        let primary = save(request("Primary", KEY, &Value::Null));
+        let secondary = save(request("Secondary", OTHER_KEY, &Value::Null));
         assert_eq!(
             fs::read(f.home.join("config.toml")).unwrap(),
             CONFIG.as_bytes()
@@ -589,7 +637,10 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
         let a = id("Primary");
         let b = id("Secondary");
         assert_ne!(a, b);
-        save(request("Renamed", "", &a));
+        assert_eq!(primary["savedProfileId"], a);
+        assert_eq!(secondary["savedProfileId"], b);
+        assert!(status(&view).get("savedProfileId").is_none());
+        assert_eq!(save(request("Renamed", "", &a))["savedProfileId"], a);
         for (name, selected, expected, other) in [
             ("Renamed", &a, KEY, OTHER_KEY),
             ("Secondary", &b, OTHER_KEY, KEY),
@@ -615,7 +666,30 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
         assert_eq!(list()[0]["isActive"], true);
         assert_eq!(list()[0]["hasPendingChanges"], false);
         let rotated = "fixture-rotated-provider-key";
+        let previous = list()[0].clone();
         save(request("Live", rotated, &a));
+        let current = list()[0].clone();
+        assert_ne!(
+            previous["verificationRevision"],
+            current["verificationRevision"]
+        );
+        // Even with an unchanged endpoint and row ID a stale key selection
+        // must fail before evaluating the plan. Neither path can issue HTTP.
+        let check = |row: &Value| {
+            invoke(&view, "run_model_verification", json!({
+            "selection": { "baseUrl": row["profile"]["base_url"], "protocol": "open-ai",
+                "model": "synthetic-model", "checks": ["tokenCount"], "contextLength": "standard",
+                "samplesPerGroup": 8, "baseline": null },
+            "planId": "invalid", "apiKey": "", "profileClient": "codex",
+            "profileId": a, "profileRevision": row["verificationRevision"]
+        })).unwrap_err()
+        };
+        let stale = check(&previous);
+        let valid = check(&current);
+        assert_eq!(stale["code"], "precondition_failed");
+        assert!(!stale.to_string().contains(rotated));
+        assert_ne!(stale, valid);
+        assert!(valid["message"].as_str().unwrap().contains("预算"));
         assert_eq!(list()[0]["hasPendingChanges"], true);
         save(request("Live", KEY, &a));
         assert_eq!(status(&view)["hasStagedProvider"], false);

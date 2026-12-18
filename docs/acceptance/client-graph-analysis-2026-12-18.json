@@ -1,0 +1,2199 @@
+{
+  "date": "2026-12-18",
+  "platform": "Windows x64",
+  "profile": "release",
+  "inputs": {
+    "Antigravity 2.40.0 app.asar": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+    "Codex 26.1209.22210 app.asar": "69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6",
+    "Claude 19.9903.1 app.asar": "85c7ed7770a4ccd6fe24ce6f4daffc78106717f267ad9fd986f5862fa4162201",
+    "Claude 19.9903.1 ion-dist.asar": "1677f0f5732ab8b874d5631f8e207e721f4c9b6ccc7e194fa963851dc42fb86a"
+  },
+  "programSha256": {
+    "before": "b94ee01a65e355ca9fedc29dcd0bd506713b0240a9549894d8349ef52548153c",
+    "final": "ff87531747deb219d7b6f2e16a09a4e45bc063ca6ad6d2570a9adc1b17f74ae1",
+    "regional": "f6d5151c9656171cb8f2a7e426f2c91f6f287ed29b9508a63764a801bdc4b35b"
+  },
+  "packManifest": {
+    "schemaVersion": 1,
+    "publishedAt": "2026-12-17T12:50:25Z",
+    "files": [
+      {
+        "app": "antigravity",
+        "locale": "zh-CN",
+        "filename": "antigravity.zh-CN.json",
+        "packVersion": "0.4.4-builtin",
+        "sha256": "95a15796d8d545381c75f44303fb9a947a176fcfb526f91a4b709b22f891f660"
+      },
+      {
+        "app": "antigravity",
+        "locale": "zh-TW",
+        "filename": "antigravity.zh-TW.json",
+        "packVersion": "0.4.4-builtin",
+        "sha256": "f82482bd476432867c579bd540e049d083653afd47c2397a93f7cbb59675d1f0"
+      },
+      {
+        "app": "claude",
+        "locale": "zh-CN",
+        "filename": "claude.zh-CN.json",
+        "packVersion": "0.4.4-builtin",
+        "sha256": "a36e934927fdebb9787b3064b983d6828b03b6be6cde36443898b1e327f3e5dd"
+      },
+      {
+        "app": "claude",
+        "locale": "zh-TW",
+        "filename": "claude.zh-TW.json",
+        "packVersion": "0.4.4-builtin",
+        "sha256": "38e564671c0b67cf6bfe240a8d6b2d6d339973d7ee1ff528616bc726fcb44d07"
+      },
+      {
+        "app": "codex",
+        "locale": "zh-CN",
+        "filename": "codex.zh-CN.json",
+        "packVersion": "0.4.4-builtin",
+        "sha256": "e45422e4a70e45a8078d45d194875f3464a7d464a6fd52b4eaaaf18dfc6fd9b5"
+      },
+      {
+        "app": "codex",
+        "locale": "zh-TW",
+        "filename": "codex.zh-TW.json",
+        "packVersion": "0.4.4-builtin",
+        "sha256": "5cf5573c295423c3f163c56b13da7cff5f345ff08d51334c7a2cbbf4ec4c86ab"
+      }
+    ]
+  },
+  "units": {
+    "elapsedMs": "wall-clock ms, excluding process startup and shutdown",
+    "cpuMs": "process CPU ms",
+    "peakBytes": "phase working set sampled every 20 ms",
+    "diskBytes": "sealed analysis payloads on disk"
+  },
+  "idle": {
+    "profiling": [
+      {
+        "stage": "profiling",
+        "stamp": "2026-12-17T17:36:15.112Z",
+        "busy": 38,
+        "idleCores": 0,
+        "freeGiB": 3.22
+      },
+      {
+        "stage": "profiling",
+        "stamp": "2026-12-17T17:36:25.114Z",
+        "busy": 37,
+        "idleCores": 0,
+        "freeGiB": 3.18
+      },
+      {
+        "stage": "profiling",
+        "stamp": "2026-12-17T17:36:35.121Z",
+        "busy": 36,
+        "idleCores": 0,
+        "freeGiB": 3.21,
+        "ready": true
+      }
+    ],
+    "before": [
+      {
+        "stage": "before",
+        "stamp": "2026-12-17T17:37:17.395Z",
+        "busy": 34,
+        "idleCores": 0,
+        "freeGiB": 3.93
+      },
+      {
+        "stage": "before",
+        "stamp": "2026-12-17T17:37:27.406Z",
+        "busy": 34,
+        "idleCores": 0,
+        "freeGiB": 3.92
+      },
+      {
+        "stage": "before",
+        "stamp": "2026-12-17T17:37:37.408Z",
+        "busy": 38,
+        "idleCores": 0,
+        "freeGiB": 3.89,
+        "ready": true
+      }
+    ],
+    "final": [
+      {
+        "stage": "final",
+        "stamp": "2026-12-17T17:42:44.377Z",
+        "busy": 39,
+        "idleCores": 0,
+        "freeGiB": 3.87
+      },
+      {
+        "stage": "final",
+        "stamp": "2026-12-17T17:42:54.387Z",
+        "busy": 37,
+        "idleCores": 0,
+        "freeGiB": 3.83
+      },
+      {
+        "stage": "final",
+        "stamp": "2026-12-17T17:43:04.389Z",
+        "busy": 38,
+        "idleCores": 0,
+        "freeGiB": 3.84,
+        "ready": true
+      }
+    ],
+    "dual": [
+      {
+        "stage": "dual",
+        "stamp": "2026-12-17T17:47:34.024Z",
+        "busy": 31,
+        "idleCores": 2,
+        "freeGiB": 5.09
+      },
+      {
+        "stage": "dual",
+        "stamp": "2026-12-17T17:47:44.033Z",
+        "busy": 37,
+        "idleCores": 0,
+        "freeGiB": 5.03
+      },
+      {
+        "stage": "dual",
+        "stamp": "2026-12-17T17:47:54.043Z",
+        "busy": 33,
+        "idleCores": 0,
+        "freeGiB": 5.07,
+        "ready": true
+      }
+    ],
+    "hk": [
+      {
+        "stage": "hk",
+        "stamp": "2026-12-17T17:50:16.914Z",
+        "busy": 37,
+        "idleCores": 0,
+        "freeGiB": 5.34
+      },
+      {
+        "stage": "hk",
+        "stamp": "2026-12-17T17:50:26.924Z",
+        "busy": 40,
+        "idleCores": 0,
+        "freeGiB": 5.34
+      },
+      {
+        "stage": "hk",
+        "stamp": "2026-12-17T17:50:36.938Z",
+        "busy": 40,
+        "idleCores": 0,
+        "freeGiB": 5.34,
+        "ready": true
+      }
+    ],
+    "regression": [
+      {
+        "stage": "regression",
+        "stamp": "2026-12-17T17:52:02.254Z",
+        "busy": 29,
+        "idleCores": 2,
+        "freeGiB": 5.24
+      },
+      {
+        "stage": "regression",
+        "stamp": "2026-12-17T17:52:12.255Z",
+        "busy": 40,
+        "idleCores": 0,
+        "freeGiB": 5.19
+      },
+      {
+        "stage": "regression",
+        "stamp": "2026-12-17T17:52:22.258Z",
+        "busy": 31,
+        "idleCores": 3,
+        "freeGiB": 5.19,
+        "ready": true
+      }
+    ],
+    "native": [
+      {
+        "stage": "native",
+        "stamp": "2026-12-17T17:55:57.182Z",
+        "busy": 35,
+        "idleCores": 0,
+        "freeGiB": 4.9
+      },
+      {
+        "stage": "native",
+        "stamp": "2026-12-17T17:56:07.195Z",
+        "busy": 31,
+        "idleCores": 3,
+        "freeGiB": 4.92
+      },
+      {
+        "stage": "native",
+        "stamp": "2026-12-17T17:56:17.203Z",
+        "busy": 31,
+        "idleCores": 1,
+        "freeGiB": 4.91,
+        "ready": true
+      }
+    ],
+    "final2": [
+      {
+        "stage": "final2",
+        "stamp": "2026-12-17T17:57:57.649Z",
+        "busy": 35,
+        "idleCores": 0,
+        "freeGiB": 4.84
+      },
+      {
+        "stage": "final2",
+        "stamp": "2026-12-17T17:58:07.651Z",
+        "busy": 32,
+        "idleCores": 1,
+        "freeGiB": 4.89
+      },
+      {
+        "stage": "final2",
+        "stamp": "2026-12-17T17:58:17.652Z",
+        "busy": 31,
+        "idleCores": 0,
+        "freeGiB": 4.86,
+        "ready": true
+      }
+    ],
+    "before2": [
+      {
+        "stage": "before2",
+        "stamp": "2026-12-17T17:59:39.224Z",
+        "busy": 38,
+        "idleCores": 0,
+        "freeGiB": 4.76
+      },
+      {
+        "stage": "before2",
+        "stamp": "2026-12-17T17:59:49.225Z",
+        "busy": 35,
+        "idleCores": 0,
+        "freeGiB": 4.76
+      },
+      {
+        "stage": "before2",
+        "stamp": "2026-12-17T17:59:59.227Z",
+        "busy": 37,
+        "idleCores": 0,
+        "freeGiB": 4.77,
+        "ready": true
+      }
+    ],
+    "before3": [
+      {
+        "stage": "before3",
+        "stamp": "2026-12-17T18:01:22.490Z",
+        "busy": 33,
+        "idleCores": 0,
+        "freeGiB": 4.83
+      },
+      {
+        "stage": "before3",
+        "stamp": "2026-12-17T18:01:32.499Z",
+        "busy": 32,
+        "idleCores": 0,
+        "freeGiB": 4.8
+      },
+      {
+        "stage": "before3",
+        "stamp": "2026-12-17T18:01:42.500Z",
+        "busy": 27,
+        "idleCores": 4,
+        "freeGiB": 4.77,
+        "ready": true
+      }
+    ],
+    "final3": [
+      {
+        "stage": "final3",
+        "stamp": "2026-12-17T18:03:05.922Z",
+        "busy": 35,
+        "idleCores": 0,
+        "freeGiB": 4.77
+      },
+      {
+        "stage": "final3",
+        "stamp": "2026-12-17T18:03:15.934Z",
+        "busy": 33,
+        "idleCores": 0,
+        "freeGiB": 4.78
+      },
+      {
+        "stage": "final3",
+        "stamp": "2026-12-17T18:03:25.940Z",
+        "busy": 31,
+        "idleCores": 0,
+        "freeGiB": 4.8,
+        "ready": true
+      }
+    ]
+  },
+  "results": {
+    "before": {
+      "controlTests": 0,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "claude zh-CN app": "69d00d14e6daf0c5087fcf8b9cec0a723bec810dd0e0f174a67abec29896c015",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 609,
+            "elapsedMs": 1324,
+            "peakBytes": 75722752,
+            "pid": 31504
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 312,
+            "elapsedMs": 373,
+            "peakBytes": 22597632,
+            "pid": 18080
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 28437,
+            "elapsedMs": 28710,
+            "peakBytes": 1325989888,
+            "pid": 33388
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 38421,
+            "elapsedMs": 31555,
+            "peakBytes": 1330253824,
+            "pid": 29804
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 640,
+            "elapsedMs": 1289,
+            "peakBytes": 75567104,
+            "pid": 31504
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 265,
+            "elapsedMs": 319,
+            "peakBytes": 20946944,
+            "pid": 18080
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 5453,
+            "elapsedMs": 5991,
+            "peakBytes": 163545088,
+            "pid": 33388
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 7640,
+            "elapsedMs": 6638,
+            "peakBytes": 176521216,
+            "pid": 29804
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 734,
+            "elapsedMs": 1530,
+            "peakBytes": 75046912,
+            "pid": 32612
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 281,
+            "elapsedMs": 428,
+            "peakBytes": 20914176,
+            "pid": 17836
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 5625,
+            "elapsedMs": 5880,
+            "peakBytes": 115224576,
+            "pid": 23540
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 8062,
+            "elapsedMs": 7552,
+            "peakBytes": 138125312,
+            "pid": 22168
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729356,
+        "all": 20729356
+      }
+    },
+    "final": {
+      "controlTests": 5,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "claude zh-CN app": "69d00d14e6daf0c5087fcf8b9cec0a723bec810dd0e0f174a67abec29896c015",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 812,
+            "elapsedMs": 1687,
+            "peakBytes": 75669504,
+            "pid": 34680
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 515,
+            "elapsedMs": 735,
+            "peakBytes": 20107264,
+            "pid": 24564
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 33718,
+            "elapsedMs": 29071,
+            "peakBytes": 944680960,
+            "pid": 21700
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 43375,
+            "elapsedMs": 40834,
+            "peakBytes": 949641216,
+            "pid": 16012
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 687,
+            "elapsedMs": 1495,
+            "peakBytes": 75722752,
+            "pid": 34680
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 390,
+            "elapsedMs": 551,
+            "peakBytes": 21286912,
+            "pid": 24564
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 6046,
+            "elapsedMs": 6384,
+            "peakBytes": 148709376,
+            "pid": 21700
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 7578,
+            "elapsedMs": 6665,
+            "peakBytes": 177356800,
+            "pid": 16012
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 828,
+            "elapsedMs": 1614,
+            "peakBytes": 74899456,
+            "pid": 32584
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 421,
+            "elapsedMs": 605,
+            "peakBytes": 19591168,
+            "pid": 24928
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 6953,
+            "elapsedMs": 7766,
+            "peakBytes": 122331136,
+            "pid": 19452
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 7890,
+            "elapsedMs": 6983,
+            "peakBytes": 137916416,
+            "pid": 35280
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729356,
+        "all": 20729356
+      }
+    },
+    "dual": {
+      "controlTests": 5,
+      "files": 122,
+      "verifiedPlans": 8,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "antigravity zh-TW app": "5510f3d94b4d061120b0d23c3dddfac7abd5d291d1eb45a4a61325d9919cfd40",
+        "claude zh-CN app": "c691b52d79d83173040221e12a2fba90fcf2f33d13da05d5382144b3f66ac58d",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "claude zh-TW app": "402849cd10d74033730e3b74117177011a6a9cd23654767a884b5d51ebe01556",
+        "claude zh-TW ion-dist": "dd5416a60b43cf021b96d5a092d752c77149421ee73767811634b96ef7c1cd51",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4",
+        "codex zh-TW app": "5140e67dbdbaecad4dc170ff0c758777aa4f51cbffe1bc2ff868e8faba295b4f"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "AG ZhTw: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Claude ZhTw: JsLiteralPatchStats { replaced_count: 55650, already_localized_count: 43, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Codex ZhTw: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 130, already_localized_count: 267, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible",
+        "ZhTw i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhTw i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhTw resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 1375,
+            "elapsedMs": 2758,
+            "peakBytes": 75358208,
+            "pid": 29392
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 593,
+            "elapsedMs": 705,
+            "peakBytes": 22360064,
+            "pid": 4044
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 15462
+            },
+            "client": "claude",
+            "cpuMs": 41812,
+            "elapsedMs": 31068,
+            "peakBytes": 948207616,
+            "pid": 29488
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 15462
+            },
+            "client": "all",
+            "cpuMs": 46843,
+            "elapsedMs": 32218,
+            "peakBytes": 956305408,
+            "pid": 6488
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 1390,
+            "elapsedMs": 2561,
+            "peakBytes": 75952128,
+            "pid": 29392
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 515,
+            "elapsedMs": 656,
+            "peakBytes": 22798336,
+            "pid": 4044
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 2,
+              "graph_misses": 0,
+              "module_disk_hits": 11132,
+              "module_hits": 4330,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 10218,
+            "elapsedMs": 9950,
+            "peakBytes": 188633088,
+            "pid": 29488
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 2,
+              "graph_misses": 0,
+              "module_disk_hits": 11137,
+              "module_hits": 4325,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 13343,
+            "elapsedMs": 11604,
+            "peakBytes": 230768640,
+            "pid": 6488
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 1406,
+            "elapsedMs": 2738,
+            "peakBytes": 75251712,
+            "pid": 25724
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 578,
+            "elapsedMs": 716,
+            "peakBytes": 22323200,
+            "pid": 33636
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 15462,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 11359,
+            "elapsedMs": 11731,
+            "peakBytes": 133795840,
+            "pid": 36316
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 15462,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 13781,
+            "elapsedMs": 11839,
+            "peakBytes": 148791296,
+            "pid": 33988
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 26882530,
+        "all": 26882530
+      }
+    },
+    "hk": {
+      "controlTests": 5,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-HK app": "9ebb38e400e7dba955d8cbee2e1660da3758cc3f8050f1dcdb3baa67e6cfc894",
+        "claude zh-HK app": "763141366e7431253f7c7c34eb1c2bf9be1475cad7dac1c8474d82c909897c6d",
+        "claude zh-HK ion-dist": "85a2cc85490cc5db3c1bf45b3148e9ca5ba23cbb0f6bf8d0fe55eac19b46e91b",
+        "codex zh-HK app": "e5d954a9790a1d25858863932e2f3909739985b1861c921a42d07e064a628870"
+      },
+      "statistics": [
+        "AG ZhHk: 9739 entries, 11 files",
+        "Claude ZhHk: JsLiteralPatchStats { replaced_count: 55650, already_localized_count: 43, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhHk: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 132, already_localized_count: 265, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhHk i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhHk i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhHk resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 578,
+            "elapsedMs": 1231,
+            "peakBytes": 76144640,
+            "pid": 7572
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 343,
+            "elapsedMs": 676,
+            "peakBytes": 22323200,
+            "pid": 35408
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 26437,
+            "elapsedMs": 22275,
+            "peakBytes": 950775808,
+            "pid": 8612
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 27453,
+            "elapsedMs": 22977,
+            "peakBytes": 954810368,
+            "pid": 23988
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 671,
+            "elapsedMs": 1464,
+            "peakBytes": 76689408,
+            "pid": 7572
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 281,
+            "elapsedMs": 341,
+            "peakBytes": 23138304,
+            "pid": 35408
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4437,
+            "elapsedMs": 4966,
+            "peakBytes": 158887936,
+            "pid": 8612
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 6750,
+            "elapsedMs": 5393,
+            "peakBytes": 184647680,
+            "pid": 23988
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 609,
+            "elapsedMs": 1233,
+            "peakBytes": 76218368,
+            "pid": 21416
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 328,
+            "elapsedMs": 384,
+            "peakBytes": 20787200,
+            "pid": 29664
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4187,
+            "elapsedMs": 4882,
+            "peakBytes": 121180160,
+            "pid": 30036
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 6843,
+            "elapsedMs": 5657,
+            "peakBytes": 140791808,
+            "pid": 15216
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729420,
+        "all": 20729420
+      }
+    },
+    "final2": {
+      "controlTests": 0,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "claude zh-CN app": "69d00d14e6daf0c5087fcf8b9cec0a723bec810dd0e0f174a67abec29896c015",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 640,
+            "elapsedMs": 1316,
+            "peakBytes": 75567104,
+            "pid": 16224
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 328,
+            "elapsedMs": 395,
+            "peakBytes": 20627456,
+            "pid": 12292
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 26406,
+            "elapsedMs": 21307,
+            "peakBytes": 943730688,
+            "pid": 20868
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 27250,
+            "elapsedMs": 21299,
+            "peakBytes": 948228096,
+            "pid": 14932
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 609,
+            "elapsedMs": 1258,
+            "peakBytes": 75681792,
+            "pid": 16224
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 265,
+            "elapsedMs": 343,
+            "peakBytes": 21028864,
+            "pid": 12292
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4546,
+            "elapsedMs": 4255,
+            "peakBytes": 154304512,
+            "pid": 20868
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 5687,
+            "elapsedMs": 4875,
+            "peakBytes": 186753024,
+            "pid": 14932
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 687,
+            "elapsedMs": 1380,
+            "peakBytes": 74788864,
+            "pid": 7360
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 375,
+            "elapsedMs": 538,
+            "peakBytes": 20918272,
+            "pid": 23136
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4890,
+            "elapsedMs": 4970,
+            "peakBytes": 133566464,
+            "pid": 32384
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 5859,
+            "elapsedMs": 5317,
+            "peakBytes": 139509760,
+            "pid": 16232
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729356,
+        "all": 20729356
+      }
+    },
+    "before2": {
+      "controlTests": 0,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "claude zh-CN app": "69d00d14e6daf0c5087fcf8b9cec0a723bec810dd0e0f174a67abec29896c015",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 578,
+            "elapsedMs": 1223,
+            "peakBytes": 75198464,
+            "pid": 27008
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 281,
+            "elapsedMs": 387,
+            "peakBytes": 19648512,
+            "pid": 35308
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 24031,
+            "elapsedMs": 21872,
+            "peakBytes": 1327853568,
+            "pid": 36312
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 28718,
+            "elapsedMs": 22539,
+            "peakBytes": 1330540544,
+            "pid": 4140
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 515,
+            "elapsedMs": 1130,
+            "peakBytes": 75599872,
+            "pid": 27008
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 218,
+            "elapsedMs": 337,
+            "peakBytes": 21065728,
+            "pid": 35308
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4484,
+            "elapsedMs": 4339,
+            "peakBytes": 164757504,
+            "pid": 36312
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 6171,
+            "elapsedMs": 5052,
+            "peakBytes": 188416000,
+            "pid": 4140
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 562,
+            "elapsedMs": 1283,
+            "peakBytes": 74715136,
+            "pid": 8264
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 234,
+            "elapsedMs": 316,
+            "peakBytes": 19623936,
+            "pid": 28104
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4875,
+            "elapsedMs": 4868,
+            "peakBytes": 131809280,
+            "pid": 32608
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 6828,
+            "elapsedMs": 6041,
+            "peakBytes": 139390976,
+            "pid": 29404
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729356,
+        "all": 20729356
+      }
+    },
+    "before3": {
+      "controlTests": 0,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "claude zh-CN app": "69d00d14e6daf0c5087fcf8b9cec0a723bec810dd0e0f174a67abec29896c015",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 593,
+            "elapsedMs": 1131,
+            "peakBytes": 75386880,
+            "pid": 30280
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 281,
+            "elapsedMs": 362,
+            "peakBytes": 21016576,
+            "pid": 22368
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 27343,
+            "elapsedMs": 22197,
+            "peakBytes": 1327878144,
+            "pid": 20044
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 29234,
+            "elapsedMs": 23130,
+            "peakBytes": 1329844224,
+            "pid": 17268
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 687,
+            "elapsedMs": 1219,
+            "peakBytes": 75976704,
+            "pid": 30280
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 281,
+            "elapsedMs": 356,
+            "peakBytes": 20967424,
+            "pid": 22368
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4546,
+            "elapsedMs": 4242,
+            "peakBytes": 160604160,
+            "pid": 20044
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 6062,
+            "elapsedMs": 4809,
+            "peakBytes": 186503168,
+            "pid": 17268
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 671,
+            "elapsedMs": 1391,
+            "peakBytes": 74743808,
+            "pid": 14036
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 328,
+            "elapsedMs": 400,
+            "peakBytes": 20856832,
+            "pid": 22524
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4921,
+            "elapsedMs": 4900,
+            "peakBytes": 130244608,
+            "pid": 29004
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 6406,
+            "elapsedMs": 5436,
+            "peakBytes": 137469952,
+            "pid": 12032
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729356,
+        "all": 20729356
+      }
+    },
+    "final3": {
+      "controlTests": 0,
+      "files": 61,
+      "verifiedPlans": 4,
+      "planSha256": {
+        "antigravity zh-CN app": "61ec565abc3da94fafe82127ab27585ca0ad3922e417a3dede620479594fb4ac",
+        "claude zh-CN app": "69d00d14e6daf0c5087fcf8b9cec0a723bec810dd0e0f174a67abec29896c015",
+        "claude zh-CN ion-dist": "285134124aee1ac051b643cd6b3d470b3231ed8059b9054d3522fcdffcdc2ffd",
+        "codex zh-CN app": "e60ca7b9afa54f67e50d32c0f6eaf419d118ed4df00fbbc9c3993f02cb6138b4"
+      },
+      "statistics": [
+        "AG ZhCn: 9739 entries, 11 files",
+        "Claude ZhCn: JsLiteralPatchStats { replaced_count: 55631, already_localized_count: 62, skipped_trap_count: 15153 }, 16+25 files",
+        "Codex ZhCn: I18nGateResult { status: Missing, changed_count: 0, recognized_count: 0, ambiguous_count: 0 }, JsLiteralPatchStats { replaced_count: 131, already_localized_count: 266, skipped_trap_count: 0 }, 9 files",
+        "Skipped keyed values 0 []",
+        "ZhCn i18n/dynamic/en-US.json: 52/52 mapped, 0 incompatible",
+        "ZhCn i18n/en-US.json: 52659/53085 mapped, 0 incompatible",
+        "ZhCn resources/i18n/en-US.json: 129/2344 mapped, 0 incompatible"
+      ],
+      "metrics": {
+        "cold": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 640,
+            "elapsedMs": 1190,
+            "peakBytes": 75141120,
+            "pid": 32864
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 296,
+            "elapsedMs": 377,
+            "peakBytes": 19595264,
+            "pid": 22640
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "claude",
+            "cpuMs": 25703,
+            "elapsedMs": 20788,
+            "peakBytes": 943616000,
+            "pid": 18408
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 1,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 7731
+            },
+            "client": "all",
+            "cpuMs": 26734,
+            "elapsedMs": 21754,
+            "peakBytes": 948170752,
+            "pid": 12008
+          }
+        ],
+        "warm": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 609,
+            "elapsedMs": 1295,
+            "peakBytes": 75988992,
+            "pid": 32864
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 265,
+            "elapsedMs": 292,
+            "peakBytes": 21749760,
+            "pid": 22640
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4484,
+            "elapsedMs": 4288,
+            "peakBytes": 149385216,
+            "pid": 18408
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 1,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 7731,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 5734,
+            "elapsedMs": 4978,
+            "peakBytes": 183427072,
+            "pid": 12008
+          }
+        ],
+        "restart": [
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "codex",
+            "cpuMs": 593,
+            "elapsedMs": 1156,
+            "peakBytes": 74711040,
+            "pid": 880
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 0,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 0,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "antigravity",
+            "cpuMs": 250,
+            "elapsedMs": 322,
+            "peakBytes": 21094400,
+            "pid": 5172
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "claude",
+            "cpuMs": 4843,
+            "elapsedMs": 5111,
+            "peakBytes": 115634176,
+            "pid": 9400
+          },
+          {
+            "cache": {
+              "graph_disk_hits": 1,
+              "graph_hits": 0,
+              "graph_misses": 0,
+              "module_disk_hits": 7731,
+              "module_hits": 0,
+              "module_misses": 0
+            },
+            "client": "all",
+            "cpuMs": 5734,
+            "elapsedMs": 5482,
+            "peakBytes": 137695232,
+            "pid": 21740
+          }
+        ]
+      },
+      "diskBytes": {
+        "codex": 0,
+        "antigravity": 0,
+        "claude": 20729356,
+        "all": 20729356
+      }
+    }
+  },
+  "medians": {
+    "before": {
+      "cold": {
+        "codex": {
+          "elapsedMs": 1223,
+          "cpuMs": 593,
+          "peakBytes": 75386880
+        },
+        "antigravity": {
+          "elapsedMs": 373,
+          "cpuMs": 281,
+          "peakBytes": 21016576
+        },
+        "claude": {
+          "elapsedMs": 22197,
+          "cpuMs": 27343,
+          "peakBytes": 1327853568
+        },
+        "all": {
+          "elapsedMs": 23130,
+          "cpuMs": 29234,
+          "peakBytes": 1330253824
+        }
+      },
+      "warm": {
+        "codex": {
+          "elapsedMs": 1219,
+          "cpuMs": 640,
+          "peakBytes": 75599872
+        },
+        "antigravity": {
+          "elapsedMs": 337,
+          "cpuMs": 265,
+          "peakBytes": 20967424
+        },
+        "claude": {
+          "elapsedMs": 4339,
+          "cpuMs": 4546,
+          "peakBytes": 163545088
+        },
+        "all": {
+          "elapsedMs": 5052,
+          "cpuMs": 6171,
+          "peakBytes": 186503168
+        }
+      },
+      "restart": {
+        "codex": {
+          "elapsedMs": 1391,
+          "cpuMs": 671,
+          "peakBytes": 74743808
+        },
+        "antigravity": {
+          "elapsedMs": 400,
+          "cpuMs": 281,
+          "peakBytes": 20856832
+        },
+        "claude": {
+          "elapsedMs": 4900,
+          "cpuMs": 4921,
+          "peakBytes": 130244608
+        },
+        "all": {
+          "elapsedMs": 6041,
+          "cpuMs": 6828,
+          "peakBytes": 138125312
+        }
+      }
+    },
+    "final": {
+      "cold": {
+        "codex": {
+          "elapsedMs": 1316,
+          "cpuMs": 640,
+          "peakBytes": 75567104
+        },
+        "antigravity": {
+          "elapsedMs": 395,
+          "cpuMs": 328,
+          "peakBytes": 20107264
+        },
+        "claude": {
+          "elapsedMs": 21307,
+          "cpuMs": 26406,
+          "peakBytes": 943730688
+        },
+        "all": {
+          "elapsedMs": 21754,
+          "cpuMs": 27250,
+          "peakBytes": 948228096
+        }
+      },
+      "warm": {
+        "codex": {
+          "elapsedMs": 1295,
+          "cpuMs": 609,
+          "peakBytes": 75722752
+        },
+        "antigravity": {
+          "elapsedMs": 343,
+          "cpuMs": 265,
+          "peakBytes": 21286912
+        },
+        "claude": {
+          "elapsedMs": 4288,
+          "cpuMs": 4546,
+          "peakBytes": 149385216
+        },
+        "all": {
+          "elapsedMs": 4978,
+          "cpuMs": 5734,
+          "peakBytes": 183427072
+        }
+      },
+      "restart": {
+        "codex": {
+          "elapsedMs": 1380,
+          "cpuMs": 687,
+          "peakBytes": 74788864
+        },
+        "antigravity": {
+          "elapsedMs": 538,
+          "cpuMs": 375,
+          "peakBytes": 20918272
+        },
+        "claude": {
+          "elapsedMs": 5111,
+          "cpuMs": 4890,
+          "peakBytes": 122331136
+        },
+        "all": {
+          "elapsedMs": 5482,
+          "cpuMs": 5859,
+          "peakBytes": 137916416
+        }
+      }
+    }
+  }
+}

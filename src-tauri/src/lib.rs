@@ -39,11 +39,15 @@ impl AppState {
     fn production() -> Result<Self, String> {
         Ok(Self {
             coordinator: {
+                let flavor = flavor::BuildFlavor::embedded();
                 let mut coordinator = OperationCoordinator::new(
                     workbench::SharedStateRoot::default_persistent().map_err(|e| e.to_string())?,
                     path_guard::PathGuard::new(),
                     audit_store::AuditStore::open(audit_store::AuditStore::default_log_path()?),
-                    flavor::BuildFlavor::embedded().flavor_id.clone(),
+                    flavor.flavor_id.clone(),
+                )
+                .with_antigravity_route_mirror(
+                    portal::enabled_portal(flavor, portal::PortalClient::Antigravity).is_some(),
                 )
                 .with_signature_verifiers(workbench::SignatureVerifierRegistry::production())
                 .with_host_integration(std::sync::Arc::new(
@@ -85,11 +89,14 @@ pub fn configure_with_connections<R: tauri::Runtime>(
     connections: connections::ConnectionIpcState,
 ) -> tauri::Builder<R> {
     let privacy = workbench::PrivacyMode::new(state.coordinator.shared_state.base_dir());
+    let connections =
+        connections.with_import_preferences(state.coordinator.shared_state.base_dir());
     builder
         .manage(privacy)
         .manage(state)
         .manage(connections)
         .manage(codex_sidebar::CodexSidebarReviews::default())
+        .manage(workbench::compatibility::CompatibilityRuntime::default())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 let embedded = flavor::BuildFlavor::embedded();
@@ -125,6 +132,13 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             if app.try_state::<portal::PortalDesktop>().is_none() {
                 app.manage(portal::PortalDesktop::system(app));
             }
+            let notifications = app.handle().clone();
+            app.state::<AppState>()
+                .coordinator
+                .observe_antigravity_portal_warnings(move |message| {
+                    let _ =
+                        notifications.emit_to("main", "cca://antigravity-portal-warning", message);
+                });
             let handle = app.handle().clone();
             app.state::<AppState>()
                 .coordinator
@@ -145,12 +159,14 @@ pub fn configure_with_connections<R: tauri::Runtime>(
         })
         .invoke_handler(tauri::generate_handler![
             commands::scan_all_apps,
+            commands::reconcile_client_compatibility,
             commands::inspect_asar_summary,
             commands::create_asar_backup,
             commands::restore_asar_backup,
             commands::accept_unverified_version,
             commands::prepare_codex_portable_copy,
             commands::prepare_claude_portable_copy,
+            commands::inspect_config_plugin,
             commands::preview_codex_account_sidebar,
             commands::apply_codex_account_sidebar,
             commands::localize_codex,
@@ -215,6 +231,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::get_connection_status,
             commands::stage_connection_provider,
             commands::list_connection_profiles,
+            commands::balance_window_active,
             commands::query_profile_balance,
             commands::delete_connection_profile,
             commands::save_connection_provider,
@@ -224,6 +241,14 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::discard_connection_preview,
             commands::recover_connection_switch,
             commands::get_pending_connection_import,
+            commands::discover_connection_profiles,
+            commands::import_provided_profile,
+            commands::save_pending_connection_profile,
+            commands::get_cc_switch_import_enabled,
+            commands::get_cc_switch_default_status,
+            commands::open_cc_switch_default_apps,
+            commands::set_cc_switch_import_enabled,
+            commands::queue_cc_switch_import,
             commands::preview_connection_import,
             commands::discard_connection_import,
             commands::get_config_health,
@@ -253,7 +278,17 @@ pub fn run() {
         }
     }
     let state = AppState::production().expect("unable to locate persistent CCA state directories");
-    let connections = connections::ConnectionIpcState::production();
+    // Only the manager owns this cache. An unavailable cache must not block startup.
+    workbench::configure_analysis_cache(
+        &state
+            .coordinator
+            .shared_state
+            .base_dir()
+            .join("js-analysis-cache"),
+    );
+    // A cold activation is processed before the builder manages the IPC state.
+    let connections = connections::ConnectionIpcState::production()
+        .with_import_preferences(state.coordinator.shared_state.base_dir());
     let builder = with_desktop_protocol(tauri::Builder::default(), &connections);
     #[cfg(cca_client_portal)]
     let builder = builder.on_page_load(|view, payload| {

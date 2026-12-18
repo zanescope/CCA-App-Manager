@@ -712,6 +712,21 @@ test("route changes, navigation and cancellation stop pending account requests",
   assert.deepEqual(requests.map(req => req.url), ["/balance", "/balance", "/balance", "/balance"]);
 });
 
+test("the brand website opens via a trusted frame with no account or balance probes", async t => {
+  const { client, requests, opened } = await fixture(t);
+  const website = "https://brand.example.test/";
+  const sidebar = client({ validationOnly: true, webActions: [
+    { id: "website", label: "品牌官网", url: website },
+    { id: "homepage", label: "密钥帮助", url: "https://account.example.test/help" },
+  ] });
+  assert.equal(await sidebar.read("open-link", "homepage"), false);
+  assert.equal(await sidebar.read("open-link", "website"), true);
+  sidebar.frame.url = "https://other.example.test/";
+  assert.deepEqual(await sidebar.read("open-link", "website"), unavailable);
+  assert.deepEqual(opened, [website]);
+  assert.equal(requests.length, 0);
+});
+
 test("native web actions keep L1 available and require fresh same-route evidence to open the homepage", async t => {
   const { client, requests, opened, wire } = await fixture(t);
   const homepage = "https://account.example.test/";

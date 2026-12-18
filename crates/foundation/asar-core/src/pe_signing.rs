@@ -17,7 +17,9 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
+#[cfg(test)]
 use sha2::{Digest, Sha256};
+use tx_engine::hash::Sha256Hasher;
 
 use crate::parser::{copy_verified, AsarEntryMeta};
 
@@ -207,7 +209,7 @@ fn hash_file_range(
     file: &mut File,
     start: usize,
     end: usize,
-    hasher: &mut Sha256,
+    hasher: &mut Sha256Hasher,
 ) -> io::Result<()> {
     if start >= end {
         return Ok(());
@@ -228,7 +230,7 @@ fn compute_pe_authenticode_sha256(
     file: &mut File,
     layout: &PeSecurityLayout,
 ) -> io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::default();
     hash_file_range(file, 0, layout.checksum_off, &mut hasher)?;
     hash_file_range(
         file,
@@ -237,7 +239,7 @@ fn compute_pe_authenticode_sha256(
         &mut hasher,
     )?;
     hash_file_range(file, layout.sec_dd_off + 8, layout.cert_off, &mut hasher)?;
-    Ok(hasher.finalize().into())
+    Ok(hasher.finish_bytes())
 }
 
 fn apply_patch(buf: &mut [u8], window_start: usize, patch_start: usize, patch: &[u8]) {

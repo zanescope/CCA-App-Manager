@@ -147,12 +147,14 @@ fn standalone_app_prefers_exact_anchor_and_falls_back_structurally_with_app_bran
             r#"
             const electron_1 = require("electron");
             const path_1 = { default: require("path") };
-            function createWindow() {
+            function createWindow(options, additionalArguments = []) {
                 const windowOptions = {
                     webPreferences: {
                         nodeIntegration: false,
                         contextIsolation: true,
                         preload: path_1.default.join(__dirname, 'preload.js'),
+                        ...(options?.partition ? { partition: options.partition } : {}),
+                        ...(additionalArguments.length > 0 ? { additionalArguments } : {}),
                     },
                 };
                 const catcherWcv = new electron_1.WebContentsView({
@@ -311,4 +313,43 @@ fn standalone_app_prefers_exact_anchor_and_falls_back_structurally_with_app_bran
         build_antigravity_asar_patch_plan(&no_window_ctor, &pack, mode),
         Err(AntigravityError::UnverifiedAppBuild)
     ));
+}
+
+#[test]
+fn standalone_spreads_must_not_be_able_to_override_the_preload() {
+    let pack = builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    for (preferences, window) in [
+        ("...options", ""),
+        ("...{ [key]: value }", ""),
+        ("...{ ...options }", ""),
+        ("...(flag ? { preload: other } : {})", ""),
+        ("...(flag ? {} : { preload: other })", ""),
+        ("", "...{ webPreferences: replacement }"),
+    ] {
+        let main = format!(
+            r#"const path = require('path');
+            new BrowserWindow({{
+                webPreferences: {{ preload: path.join(__dirname, 'preload.js'), {preferences} }},
+                {window}
+            }});"#
+        );
+        let (archive, _) = AsarFixtureBuilder::new()
+            .add_text(
+                "package.json",
+                r#"{"name":"antigravity","version":"2.99.0","main":"dist/main.js"}"#,
+            )
+            .add_text("dist/main.js", &main)
+            .add_text("dist/preload.js", "// main")
+            .add_text("dist/mcpAppViews.js", "// mcp")
+            .add_text("dist/desktopHost/main.js", "// host")
+            .build_bytes()
+            .unwrap();
+        assert!(
+            matches!(
+                build_antigravity_asar_patch_plan(&archive, &pack, BrandTitleMode::English),
+                Err(AntigravityError::UnverifiedAppBuild)
+            ),
+            "{main}"
+        );
+    }
 }

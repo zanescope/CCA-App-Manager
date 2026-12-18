@@ -1,12 +1,13 @@
-//! User-initiated remote localization pack SHA-256 hot-update and verified local override store.
+//! Remote localization pack SHA-256 hot-update and verified local override store.
 //!
 //! Security & reliability guarantees:
-//! - Strictly user-initiated: never performs background polling or startup network calls.
+//! - Manual updates take precedence. Signed compatibility feeds can also stage
+//!   an isolated, pinned set of packs when the user enables automatic sync.
 //! - Production transport enforces `AddressPolicy::PublicHttps` with zero redirects.
-//! - Requires a pinned 64-hex SHA-256 digest of `manifest.json` before parsing or fetching packs.
+//! - Verifies a supplied SHA-256 pin before parsing the manifest or fetching packs.
 //! - Resolves every pack file strictly within the manifest's exact HTTPS origin and safe single-segment filename.
 //! - Verifies SHA-256, metadata (`app`, `locale`, `packVersion`), and `i18n_pack::lint_pack` for
-//!   ALL pack files BEFORE touching disk; publishes atomically under cross-process lock with
+//!   all selected packs BEFORE touching disk; publishes atomically under cross-process lock with
 //!   `manifest.json` committed last so crashes never leave half-updated overrides.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
@@ -25,7 +26,8 @@ use i18n_pack::{
 use installer::{fetch_bounded_bytes_with_policy, AddressPolicy};
 use serde::{Deserialize, Serialize};
 use tx_engine::{
-    atomic_replace_file_with_tx_id, create_synced_directories, next_tx_id, sha256_hex, AuditRecord,
+    atomic_replace_file_with_tx_id, create_synced_directories, is_sha256_hex, next_tx_id,
+    sha256_hex, AuditRecord,
 };
 use url::Url;
 
@@ -34,6 +36,8 @@ use crate::operation_guard::OperationPhase;
 use crate::{ErrorCode, WorkbenchError};
 
 pub const OVERRIDE_PACKS_SUBDIR: &str = "i18n-packs";
+pub(crate) const SIGNED_CHANNEL: &str = "signed-channel";
+const MANUAL_OVERRIDE: &str = "verified-override";
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PACK_FILE_BYTES: usize = 8 * 1024 * 1024;
 const REMOTE_PACK_TIMEOUT_SECS: u64 = 20;
@@ -56,7 +60,7 @@ pub struct ClearOverridePacksReport {
 
 fn validate_sha256_pin(raw: &str) -> Result<String, WorkbenchError> {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_sha256_hex(&trimmed) {
         return Err(WorkbenchError::precondition(
             "词库清单 SHA-256 摘要必须为 64 位十六进制字符。",
         ));
@@ -76,16 +80,64 @@ fn sanitize_published_at(raw: &str) -> String {
 
 fn is_safe_manifest_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !name.is_empty()
-        && lower.ends_with(".json")
+    lower.ends_with(".json")
         && lower != "manifest.json"
-        && !name.contains('/')
-        && !name.contains('\\')
         && !name.contains("..")
-        && !name.contains(':')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && tx_engine::validate_id(name).is_ok()
+}
+
+fn is_managed_payload(name: &str) -> bool {
+    name.strip_prefix("pack-")
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(is_sha256_hex)
+}
+
+fn pack_release(version: &str) -> &str {
+    // Pack suffixes identify distribution channels, not prereleases.
+    version.split(['-', '+']).next().unwrap_or_default()
+}
+
+// Validate the complete remote index before filtering it. Only fetch and publish
+// slots supported by this build. Never replace a good local index with an empty one.
+pub(crate) fn select_bundled_packs(manifest: &mut PackManifest) -> Result<(), WorkbenchError> {
+    let mut seen_slots = HashSet::new();
+    let mut seen_files_lower = HashSet::new();
+    for entry in &manifest.files {
+        if !is_safe_manifest_filename(&entry.filename) {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                format!("词库清单包含不安全的文件名：{}", entry.filename),
+            ));
+        }
+        if !is_sha256_hex(entry.sha256.trim()) {
+            return Err(WorkbenchError::precondition(format!(
+                "词库文件 '{}' 的 SHA-256 摘要格式无效。",
+                entry.filename
+            )));
+        }
+        if !seen_slots.insert((entry.app, entry.locale)) {
+            return Err(WorkbenchError::precondition(format!(
+                "词库清单包含重复的应用与语言槽位：{:?}/{:?}",
+                entry.app, entry.locale
+            )));
+        }
+        if !seen_files_lower.insert(entry.filename.to_ascii_lowercase()) {
+            return Err(WorkbenchError::precondition(format!(
+                "词库清单包含重复的文件名：{}",
+                entry.filename
+            )));
+        }
+    }
+    // Publish only real, verified slots. Legacy snapshots may have zh-TW
+    // without zh-HK. Fallback happens on lookup so the source payload's
+    // locale, bytes and digest always agree with its manifest entry.
+    manifest.files.retain(|entry| entry.locale.is_bundled());
+    if manifest.files.is_empty() {
+        return Err(WorkbenchError::precondition(
+            "词库清单未包含当前构建支持的语言。",
+        ));
+    }
+    Ok(())
 }
 
 fn check_no_symlink_file(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
@@ -156,22 +208,20 @@ impl OperationCoordinator {
         self.shared_state.base_dir().join(OVERRIDE_PACKS_SUBDIR)
     }
 
-    /// Resolve effective override directory for localization: explicit caller override wins,
-    /// otherwise falls back to the managed verified override directory if a valid manifest is present.
-    pub fn resolve_effective_pack_dir(&self, explicit_override: Option<&Path>) -> Option<PathBuf> {
-        if let Some(dir) = explicit_override {
-            return Some(dir.to_path_buf());
-        }
+    fn manual_pack_dir(&self) -> Option<PathBuf> {
         let managed = self.managed_override_packs_dir();
-        if !matches!(check_no_symlink_dir(&managed), Ok(true)) {
-            return None;
-        }
         let manifest = managed.join("manifest.json");
-        if matches!(check_no_symlink_file(&manifest, "manifest.json"), Ok(true)) {
-            Some(managed)
-        } else {
-            None
-        }
+        (matches!(check_no_symlink_dir(&managed), Ok(true))
+            && matches!(check_no_symlink_file(&manifest, "manifest.json"), Ok(true)))
+        .then_some(managed)
+    }
+
+    /// The first available directory. Actual pack selection is per app and locale.
+    pub fn resolve_effective_pack_dir(&self, explicit_override: Option<&Path>) -> Option<PathBuf> {
+        explicit_override
+            .map(Path::to_path_buf)
+            .or_else(|| self.manual_pack_dir())
+            .or_else(|| crate::compatibility_feed::active_pack_dir(self))
     }
 
     pub(crate) fn resolve_localization_pack(
@@ -180,38 +230,72 @@ impl OperationCoordinator {
         app: TargetApp,
         locale: PackLocale,
     ) -> Result<(LocalizationPack, String), WorkbenchError> {
-        let dir = self.resolve_effective_pack_dir(explicit);
-        match resolve_pack(dir.as_deref(), app, locale) {
+        if explicit.is_some() {
+            return Ok(resolve_pack(explicit, app, locale)?);
+        }
+        Self::resolve_cached_pack(
+            self.manual_pack_dir().as_deref(),
+            crate::compatibility_feed::active_pack_dir(self).as_deref(),
+            app,
+            locale,
+        )
+    }
+
+    /// A partial manual snapshot should not hide other apps' signed packs.
+    fn resolve_cached_pack(
+        manual: Option<&Path>,
+        signed: Option<&Path>,
+        app: TargetApp,
+        locale: PackLocale,
+    ) -> Result<(LocalizationPack, String), WorkbenchError> {
+        let mut fallback = None;
+        for (dir, source) in [(manual, MANUAL_OVERRIDE), (signed, SIGNED_CHANNEL)] {
+            let Some(dir) = dir else { continue };
+            let candidate = match resolve_pack(Some(dir), app, locale) {
+                Ok((pack, kind)) if kind == MANUAL_OVERRIDE => pack,
+                Ok((builtin, _)) => {
+                    fallback = Some(builtin);
+                    continue;
+                }
+                // A missing optional region is resolved by resolve_pack. Never
+                // substitute another region when its integrity check failed.
+                Err(_) if locale.fallback().is_none() => continue,
+                Err(e) => return Err(e.into()),
+            };
             // A previous installation may have cached a complete, signed-off
             // snapshot that predates the bundled UI. Never let it hide newer
             // built-in messages. Same-version hotfixes and explicit paths win.
-            Ok((candidate, source)) if explicit.is_none() && source == "verified-override" => {
-                let builtin = i18n_pack::builtin_pack(app, locale)?;
-                if crate::store_upgrade::compare_dotted_versions(
-                    &candidate.pack_version,
-                    &builtin.pack_version,
-                ) == Some(std::cmp::Ordering::Less)
-                {
-                    Ok((builtin, "builtin".into()))
-                } else {
-                    Ok((candidate, source))
-                }
+            let builtin = match fallback {
+                Some(builtin) => builtin,
+                None => i18n_pack::builtin_pack(app, locale)?,
+            };
+            if installer::compare_dotted_versions(
+                pack_release(&candidate.pack_version),
+                pack_release(&builtin.pack_version),
+            )
+            .is_some_and(|order| !order.is_lt())
+            {
+                return Ok((candidate, source.to_owned()));
             }
-            Ok(found) => Ok(found),
-            Err(_) if explicit.is_none() && dir.is_some() => Ok(resolve_pack(None, app, locale)?),
-            Err(e) => Err(e.into()),
+            fallback = Some(builtin);
+        }
+        match fallback {
+            Some(pack) => Ok((pack, "builtin".into())),
+            None => Ok(resolve_pack(None, app, locale)?),
         }
     }
 
-    /// Return active localization pack summaries for all three clients (`verified-override` or `builtin`).
-    /// If a managed override entry is corrupted on disk, gracefully degrades to the builtin pack
-    /// instead of permanently breaking the localization overview page.
+    /// Report each selectable region, including HK derived from verified TW snapshots.
     pub fn get_active_pack_summaries(&self) -> Result<Vec<PackSummary>, WorkbenchError> {
-        let mut out = Vec::with_capacity(3);
-        for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
-            let (pack, source_kind) =
-                self.resolve_localization_pack(None, app, PackLocale::ZhCn)?;
-            out.push(pack.summarize(&source_kind)?);
+        let manual = self.manual_pack_dir();
+        let signed = crate::compatibility_feed::active_pack_dir(self);
+        let mut out = Vec::with_capacity(3 * PackLocale::bundled().len());
+        for &locale in PackLocale::bundled() {
+            for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
+                let (pack, source_kind) =
+                    Self::resolve_cached_pack(manual.as_deref(), signed.as_deref(), app, locale)?;
+                out.push(pack.summarize(&source_kind)?);
+            }
         }
         Ok(out)
     }
@@ -277,6 +361,24 @@ impl OperationCoordinator {
         mirror_prefix: Option<&str>,
         address_policy: AddressPolicy,
     ) -> Result<RemotePackSyncReport, WorkbenchError> {
+        self.sync_remote_i18n_packs_into(
+            manifest_url,
+            expected_manifest_sha256,
+            mirror_prefix,
+            address_policy,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn sync_remote_i18n_packs_into(
+        &self,
+        manifest_url: &str,
+        expected_manifest_sha256: Option<&str>,
+        mirror_prefix: Option<&str>,
+        address_policy: AddressPolicy,
+        signed_generation: Option<&Path>,
+    ) -> Result<RemotePackSyncReport, WorkbenchError> {
         let pinned_sha = match expected_manifest_sha256
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -322,7 +424,7 @@ impl OperationCoordinator {
             }
         }
 
-        let manifest: PackManifest = serde_json::from_slice(&manifest_bytes)
+        let mut manifest: PackManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| WorkbenchError::precondition(format!("词库清单 JSON 格式无效：{e}")))?;
         if manifest.schema_version != 1 {
             return Err(WorkbenchError::precondition(format!(
@@ -330,37 +432,14 @@ impl OperationCoordinator {
                 manifest.schema_version
             )));
         }
-        if manifest.files.is_empty() {
-            return Err(WorkbenchError::precondition("词库清单未包含任何词库文件。"));
-        }
+        select_bundled_packs(&mut manifest)?;
         let published_at = sanitize_published_at(&manifest.published_at);
 
-        let mut seen_slots = HashSet::new();
-        let mut seen_files_lower = HashSet::new();
         let mut staged_packs: Vec<(String, Vec<u8>, PackSummary)> =
             Vec::with_capacity(manifest.files.len());
 
         for entry in &manifest.files {
             guard.checkpoint()?;
-            if !is_safe_manifest_filename(&entry.filename) {
-                return Err(WorkbenchError::new(
-                    ErrorCode::UnsafePath,
-                    format!("词库清单包含不安全的文件名：{}", entry.filename),
-                ));
-            }
-            if !seen_slots.insert((entry.app, entry.locale)) {
-                return Err(WorkbenchError::precondition(format!(
-                    "词库清单包含重复的应用与语言槽位：{:?}/{:?}",
-                    entry.app, entry.locale
-                )));
-            }
-            if !seen_files_lower.insert(entry.filename.to_ascii_lowercase()) {
-                return Err(WorkbenchError::precondition(format!(
-                    "词库清单包含重复的文件名：{}",
-                    entry.filename
-                )));
-            }
-
             let pack_url = parsed_manifest_url
                 .join(&entry.filename)
                 .map_err(|e| WorkbenchError::precondition(format!("无法构造词库文件地址：{e}")))?;
@@ -408,12 +487,17 @@ impl OperationCoordinator {
                     entry.filename, lint.error_count
                 )));
             }
-            let summary = pack.summarize("verified-override")?;
+            let summary = pack.summarize(if signed_generation.is_some() {
+                SIGNED_CHANNEL
+            } else {
+                MANUAL_OVERRIDE
+            })?;
             staged_packs.push((entry.filename.clone(), pack_bytes, summary));
         }
 
         guard.transition(OperationPhase::Committing)?;
-        let packs_dir = self.managed_override_packs_dir();
+        let packs_dir =
+            signed_generation.map_or_else(|| self.managed_override_packs_dir(), Path::to_path_buf);
         let _lock = self.shared_state.try_acquire_lock(
             &packs_dir,
             &self.flavor_id,
@@ -423,10 +507,9 @@ impl OperationCoordinator {
         check_no_symlink_dir(&packs_dir)?;
         create_synced_directories(&packs_dir)?;
 
-        // Publish immutable payloads. The pinned network manifest stays the audit source;
-        // only the local filenames change. Until the atomic index swap every old digest
-        // continues to resolve, including when another process is reading the old index.
-        let mut local = manifest.clone();
+        // For manual downloads, only local filenames change. Signed generations
+        // retain exact manifest bytes for re-verification against the signed pin.
+        let mut local = manifest;
         let index = packs_dir.join("manifest.json");
         let mut retained = HashSet::new();
         if check_no_symlink_file(&index, "manifest.json")?
@@ -443,23 +526,28 @@ impl OperationCoordinator {
         }
         for (entry, (remote_name, bytes, _)) in local.files.iter_mut().zip(&staged_packs) {
             check_no_symlink_file(&packs_dir.join(remote_name), remote_name)?;
-            let name = format!("pack-{}.json", sha256_hex(bytes));
+            let digest = entry.sha256.trim().to_ascii_lowercase();
+            let name = if signed_generation.is_some() {
+                remote_name.clone()
+            } else {
+                format!("pack-{digest}.json")
+            };
             let file = packs_dir.join(&name);
             if !check_no_symlink_file(&file, &name)?
                 || file.metadata()?.len() != bytes.len() as u64
-                || sha256_hex(&fs::read(&file)?) != sha256_hex(bytes)
+                || sha256_hex(&fs::read(&file)?) != digest
             {
                 write_verified_temp_and_replace(&packs_dir, &name, bytes, &tx_id)?;
             }
             retained.insert(name.clone());
             entry.filename = name;
         }
-        write_verified_temp_and_replace(
-            &packs_dir,
-            "manifest.json",
-            &serde_json::to_vec(&local)?,
-            &tx_id,
-        )?;
+        let index_bytes = if signed_generation.is_some() {
+            manifest_bytes
+        } else {
+            serde_json::to_vec(&local)?
+        };
+        write_verified_temp_and_replace(&packs_dir, "manifest.json", &index_bytes, &tx_id)?;
         // Keep the preceding generation; only collect our own unreferenced payloads.
         if let Ok(entries) = fs::read_dir(&packs_dir) {
             for item in entries.flatten() {
@@ -467,11 +555,7 @@ impl OperationCoordinator {
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let owned = name
-                    .strip_prefix("pack-")
-                    .and_then(|s| s.strip_suffix(".json"))
-                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-                if owned
+                if is_managed_payload(name)
                     && !retained.contains(name)
                     && matches!(check_no_symlink_file(&path, name), Ok(true))
                 {
@@ -514,7 +598,7 @@ impl OperationCoordinator {
         })
     }
 
-    /// Remove locally cached remote override packs and revert all three clients cleanly to builtin packs.
+    /// Clear manual overrides, revealing the signed channel or built-in packs.
     pub fn clear_override_i18n_packs(&self) -> Result<ClearOverridePacksReport, WorkbenchError> {
         let tx_id = next_tx_id("i18n-pack-clear");
         let guard =
@@ -537,23 +621,17 @@ impl OperationCoordinator {
                 fs::remove_file(&manifest_path)?;
                 removed_files += 1;
             }
-            if let Ok(entries) = fs::read_dir(&packs_dir) {
-                for item in entries.flatten() {
-                    let path = item.path();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if metadata_is_link(&meta) || !meta.is_file() {
-                        continue;
-                    }
-                    if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                    {
-                        fs::remove_file(&path)?;
-                        removed_files += 1;
-                    }
+            // Old named files and unrelated JSON have no provable ownership.
+            for item in fs::read_dir(&packs_dir)? {
+                let item = item?;
+                if !item.file_name().to_str().is_some_and(is_managed_payload) {
+                    continue;
+                }
+                let path = item.path();
+                let meta = fs::symlink_metadata(&path)?;
+                if !metadata_is_link(&meta) && meta.is_file() {
+                    fs::remove_file(path)?;
+                    removed_files += 1;
                 }
             }
         }
@@ -571,7 +649,7 @@ impl OperationCoordinator {
             after_sha256: None,
             backup_path: None,
             files: Vec::new(),
-            note: format!("已清理 {removed_files} 个外部覆盖词库文件，恢复使用内置离线词库"),
+            note: format!("已清理 {removed_files} 个手动下载的覆盖词库文件"),
         };
         self.audit_store.try_push(record)?;
 
@@ -579,5 +657,144 @@ impl OperationCoordinator {
             removed_files,
             active_packs,
         })
+    }
+}
+
+#[test]
+fn hot_updates_publish_only_supported_languages_and_validate_the_full_index() {
+    let original: PackManifest = serde_json::from_str(include_str!(
+        "../../foundation/i18n-pack/packs/manifest.json"
+    ))
+    .unwrap();
+    let mut complete = original.clone();
+    assert_eq!(complete.files.len(), 9);
+    select_bundled_packs(&mut complete).unwrap();
+    assert_eq!(complete.files.len(), 3 * PackLocale::bundled().len());
+    // A complete historic snapshot has only two physical locales per client.
+    let mut selected = original.clone();
+    selected
+        .files
+        .retain(|entry| entry.locale != PackLocale::ZhHk);
+    select_bundled_packs(&mut selected).unwrap();
+    let expected_locales = PackLocale::bundled()
+        .iter()
+        .filter(|locale| locale.fallback().is_none())
+        .count();
+    assert_eq!(selected.files.len(), 3 * expected_locales);
+    assert!(selected.files.iter().all(|entry| entry.locale.is_bundled()));
+
+    let mut unsupported = original.clone();
+    unsupported.files.retain(|entry| !entry.locale.is_bundled());
+    assert!(select_bundled_packs(&mut unsupported).is_err());
+
+    let mut malformed = original;
+    malformed
+        .files
+        .iter_mut()
+        .find(|entry| entry.locale == PackLocale::ZhTw)
+        .unwrap()
+        .filename = "../untrusted.json".into();
+    assert_eq!(
+        select_bundled_packs(&mut malformed).unwrap_err().code,
+        ErrorCode::UnsafePath
+    );
+
+    // Even a locale excluded from a release build must have a safe, valid
+    // descriptor. A repeated slot cannot shadow a previously verified one.
+    let mut hk = selected.files[0].clone();
+    hk.locale = PackLocale::ZhHk;
+    hk.filename = "regional.zh-HK.json".into();
+    hk.sha256 = "invalid".into();
+    selected.files.push(hk.clone());
+    assert!(select_bundled_packs(&mut selected).is_err());
+    selected.files.pop();
+    hk.sha256 = "a".repeat(64);
+    selected.files.push(hk.clone());
+    hk.filename = "duplicate.zh-HK.json".into();
+    selected.files.push(hk);
+    assert!(select_bundled_packs(&mut selected).is_err());
+}
+
+#[test]
+fn hot_updates_respect_explicit_versions_and_do_not_reconvert_hong_kong() {
+    use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
+    use i18n_pack::{builtin_pack, PackManifestFile};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(root.join("state")),
+        PathGuard::empty(),
+        AuditStore::open(root.join("audit.jsonl")),
+        "community",
+    );
+    let managed = coord.managed_override_packs_dir();
+    let explicit = root.join("explicit");
+    let app = TargetApp::Codex;
+    let publish = |dir: &Path, mut pack: LocalizationPack, label: &str| {
+        fs::create_dir_all(dir).unwrap();
+        pack.description = label.into();
+        let bytes = serde_json::to_vec(&pack).unwrap();
+        let manifest = PackManifest {
+            schema_version: 1,
+            published_at: String::new(),
+            files: vec![PackManifestFile {
+                app: pack.app,
+                locale: pack.locale,
+                filename: "pack.json".into(),
+                sha256: sha256_hex(&bytes),
+                pack_version: pack.pack_version,
+            }],
+        };
+        fs::write(dir.join("pack.json"), bytes).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+    let signed = root.join("signed");
+    for &locale in PackLocale::bundled() {
+        let resolve = |dir: Option<&Path>| coord.resolve_localization_pack(dir, app, locale);
+        let combined = || {
+            OperationCoordinator::resolve_cached_pack(Some(&managed), Some(&signed), app, locale)
+                .unwrap()
+        };
+        let builtin = builtin_pack(app, locale).unwrap();
+        publish(&signed, builtin.clone(), "channel");
+        publish(
+            &managed,
+            builtin_pack(TargetApp::Claude, locale).unwrap(),
+            "other app",
+        );
+        let (channel, kind) = combined();
+        assert_eq!(kind, SIGNED_CHANNEL);
+        assert_eq!(channel.description, "channel");
+        let mut older = builtin.clone();
+        older.pack_version = "0.0.1-legacy".into();
+        publish(&managed, older.clone(), "old");
+        assert_eq!(combined().1, SIGNED_CHANNEL);
+        assert_eq!(resolve(None).unwrap(), (builtin.clone(), "builtin".into()));
+        publish(&managed, builtin, "hotfix 網際網路");
+        assert_eq!(combined().1, MANUAL_OVERRIDE);
+        let (same_version, kind) = resolve(None).unwrap();
+        assert_eq!(kind, "verified-override");
+        assert_eq!(same_version.description, "hotfix 網際網路");
+        publish(&explicit, older, "explicit");
+        assert_eq!(resolve(Some(&explicit)).unwrap().0.description, "explicit");
+        fs::write(explicit.join("pack.json"), b"bad").unwrap();
+        assert!(resolve(Some(&explicit)).is_err());
+    }
+    if PackLocale::ZhHk.is_bundled() {
+        let resolve = || coord.resolve_localization_pack(None, app, PackLocale::ZhHk);
+        let hk = builtin_pack(app, PackLocale::ZhHk).unwrap();
+        let tw = builtin_pack(app, PackLocale::ZhTw).unwrap();
+        publish(&managed, hk, "港版");
+        fs::write(managed.join("pack.json"), b"bad").unwrap();
+        assert!(resolve().is_err());
+        publish(&managed, tw, "舊版網際網路");
+        assert_eq!(resolve().unwrap().0.description, "舊版互聯網");
+        fs::write(managed.join("pack.json"), b"bad").unwrap();
+        assert!(resolve().is_err());
     }
 }

@@ -18,6 +18,42 @@ pub(super) fn flavor() -> BuildFlavor {
     })).unwrap()
 }
 
+#[test]
+fn plugin_logo_uses_only_the_allowed_brand_website() {
+    use crate::portal::plugin_web_actions;
+
+    for client in [
+        PortalClient::Codex,
+        PortalClient::Claude,
+        PortalClient::Antigravity,
+    ] {
+        let mut config = flavor();
+        let website = |flavor: &BuildFlavor| {
+            plugin_web_actions(flavor, client)
+                .find(|(id, _, _)| *id == "website")
+                .map(|(_, _, url)| url.to_owned())
+        };
+        // The ordinary reports link must never become the logo destination.
+        assert_eq!(website(&config), None);
+        config
+            .branding
+            .support_links
+            .push(crate::flavor::SupportLink {
+                id: "website".into(),
+                label: "官网".into(),
+                url: "https://service.example/".into(),
+            });
+        assert_eq!(
+            website(&config).as_deref(),
+            Some("https://service.example/")
+        );
+        for invalid in ["https://elsewhere.example/", "http://service.example/"] {
+            config.branding.support_links[0].url = invalid.into();
+            assert_eq!(website(&config), None);
+        }
+    }
+}
+
 pub(super) fn flavor_with_saved_provider() -> BuildFlavor {
     let mut fixture = flavor();
     fixture
@@ -60,6 +96,14 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+fn exported_scheme() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cca"
+    } else {
+        "cca-portal"
+    }
+}
+
 #[test]
 fn codex_marketplace_resolves_optional_local_plugin_and_explicit_only_skill() {
     let dir = unpack(&flavor(), PortalClient::Codex, "codex.zip");
@@ -80,9 +124,10 @@ fn codex_marketplace_resolves_optional_local_plugin_and_explicit_only_skill() {
     let text = fs::read_to_string(skill.join("SKILL.md")).unwrap();
     assert!(!text.contains("switch_saved_provider"));
     assert!(text.contains("[对账 \\[明细\\]](<https://service.example/reports/(current)>)"));
-    assert!(text.contains(
-        "cca-portal://portal?flavor=North_1&portal=my-portal&app=codex&action=switch_official"
-    ));
+    assert!(text.contains(&format!(
+        "{}://portal?flavor=North_1&portal=my-portal&app=codex&action=switch_official",
+        exported_scheme()
+    )));
     assert!(!text.contains("private-"));
     assert_eq!(fs::read_dir(root).unwrap().count(), 3);
 }
@@ -256,9 +301,10 @@ fn claude_bundle_serves_only_a_user_selected_mcp_prompt_over_stdio() {
     assert_eq!(manifest["version"], CLAUDE_MCPB_VERSION);
     let text = manifest["prompts"][0]["text"].as_str().unwrap();
     assert!(!text.contains("switch_saved_provider"));
-    assert!(text.contains(
-        "cca-portal://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official"
-    ));
+    assert!(text.contains(&format!(
+        "{}://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official",
+        exported_scheme()
+    )));
     assert!(text.contains("https://service.example/reports/(current)"));
     assert!(!text.contains("private-"));
 }
@@ -286,7 +332,8 @@ fn saved_provider_directory_entries_bind_the_client_and_describe_the_matching_fa
         ("claude", manifest["prompts"][0]["text"].as_str().unwrap()),
     ] {
         let url = format!(
-            "cca-portal://portal?flavor=North_1&portal=my-portal&app={app}&action=switch_saved_provider"
+            "{}://portal?flavor=North_1&portal=my-portal&app={app}&action=switch_saved_provider",
+            exported_scheme()
         );
         let (_, fallback) = text.split_once(&url).unwrap();
         assert!(fallback

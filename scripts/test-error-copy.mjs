@@ -21,6 +21,38 @@ async function loadTsModule(relPath) {
   return import(`data:text/javascript;base64,${encoded}`);
 }
 
+test("shutdown feedback distinguishes a background hold, restart and unverified PID", async () => {
+  const { parseStatusBanner, formatFailureBanner, inferClientFromProcessError } = await loadTsModule("src/shared/errorCopy.ts");
+  for (const [raw, expected] of [
+    ["窗口已关闭，后台进程仍在运行", /后台进程/],
+    ["关闭期间出现了新的目标进程", /重新启动/],
+    ["无法确认同名进程的安装位置", /同名进程/],
+  ]) {
+    const cause = {code:"process_running",message:raw+"（Claude.exe (PID 1240)）。"};
+    const message = formatFailureBanner("关闭 Claude 失败", cause);
+    const parsed = parseStatusBanner(message);
+    assert.match(parsed.primary, expected);
+    assert.match(parsed.primary, /^Claude /);
+    assert.doesNotMatch(parsed.primary, /关闭 Claude 失败|目录权限/);
+    assert.match(parsed.detail, /PID 1240/);
+    assert.equal(inferClientFromProcessError(message), null);
+    assert.equal(inferClientFromProcessError(formatFailureBanner("汉化 Claude 失败", cause)), "claude");
+  }
+});
+
+test("closing a client is not a directory permission failure", async () => {
+  const { parseStatusBanner, formatFailureBanner, resolveFailure } = await loadTsModule("src/shared/errorCopy.ts");
+  const permission = message => ({code:"permission", message});
+  const cause = permission("未能关闭目标进程（Claude.exe）：权限不足，请手动退出后重试。");
+  const banner = parseStatusBanner(formatFailureBanner("关闭 Claude 失败", cause));
+  assert.equal(banner.code, "permission");
+  assert.match(banner.primary, /关闭进程/);
+  assert.doesNotMatch(banner.primary, /读写|目录|管理员/);
+  assert.match(banner.detail, /Claude.exe/);
+  assert.match(resolveFailure(permission("检测到疑似目标进程正在运行（Codex.exe）")).message, /安装位置/);
+  assert.match(resolveFailure(permission("写入备份被拒绝")).message, /读写目标目录/);
+});
+
 test("resolveFailure maps raw backend failures to localized primary copy and collapsible detail", async () => {
   const { resolveFailure, parseStatusBanner, formatFailureBanner } = await loadTsModule(
     "src/shared/errorCopy.ts",
@@ -73,6 +105,24 @@ test("resolveFailure maps raw backend failures to localized primary copy and col
   assert.equal(okBanner.isError, false);
   assert.equal(okBanner.detail, null);
   assert.equal(okBanner.code, null);
+});
+
+test("only structured cancellations produce a neutral notice without technical details", async () => {
+  const { formatFailureBanner, parseStatusBanner } = await loadTsModule("src/shared/errorCopy.ts");
+  const cancelled = { code: "operation_cancelled", message: "cancelled while waiting for the target" };
+  for (const [prefix, primary] of [
+    ["Claude 汉化失败", "Claude 汉化已取消。"],
+    ["安装 Claude Desktop 配置插件失败", "安装 Claude Desktop 配置插件已取消。"],
+    ["关闭 Codex 失败", "关闭 Codex 已取消。"],
+    ["环境已就绪，请重试一键汉化", "操作已取消。"],
+  ]) {
+    assert.deepEqual(parseStatusBanner(formatFailureBanner(prefix, cancelled)), {
+      isError: false, primary, detail: null, code: "operation_cancelled",
+    });
+  }
+  for (const error of ["操作已取消。", { code: "permission", message: "failed while cancelling" }]) {
+    assert.equal(parseStatusBanner(formatFailureBanner("Claude 汉化失败", error)).isError, true);
+  }
 });
 
 test("explicit IPC codes control direct and serialized banners despite misleading diagnostic words", async () => {
@@ -171,4 +221,31 @@ test("isUnverifiedVersionChangeError and isSignatureFailedError detect baseline 
     }),
     false,
   );
+});
+test("all clients separate shutdown, residual processes and ordinary file permissions", async () => {
+  const { formatFailureBanner, parseStatusBanner, resolveFailure, inferClientFromProcessError } =
+    await loadTsModule("src/shared/errorCopy.ts");
+  for (const name of ["Claude", "Codex", "Antigravity", "Codex Desktop / CLI"]) {
+    const prefix = "关闭 " + name + " 失败";
+    for (const [code, message, expected] of [
+      ["process_running", "窗口已关闭，后台进程仍在运行", /后台进程/],
+      ["process_running", "关闭期间出现了新的目标进程", /重新启动/],
+      ["process_running", "无法确认同名进程的安装位置", /同名进程/],
+      ["process_running", "目标窗口尚未退出", /待确认/],
+      ["permission", "未能关闭目标进程：系统拒绝了关闭请求，复查时进程仍在运行。", /关闭进程/],
+      ["permission", "Access is denied", /访问限制/],
+    ]) {
+      const raw = message + " (PID 1400) private-data";
+      for (const cause of [raw, { code, message: raw }]) {
+        const banner = formatFailureBanner(prefix, cause);
+        const parsed = parseStatusBanner(banner);
+        assert.equal(parsed.code, code);
+        assert.match(parsed.primary, expected);
+        assert.doesNotMatch(parsed.primary, /凭据库|目录|private-data/);
+        assert.equal(inferClientFromProcessError(banner), null);
+        assert.equal(parsed.primary, resolveFailure(cause, prefix).message);
+      }
+    }
+    assert.match(resolveFailure({code:"permission",message:"写入被拒绝"}, "汉化 " + name + " 失败").message, /读写目标目录/);
+  }
 });

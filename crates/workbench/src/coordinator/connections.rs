@@ -174,6 +174,29 @@ impl OperationCoordinator {
         Ok(home)
     }
 
+    /// A read-only discovery request can name one source, never a path supplied by the WebView.
+    pub fn discover_connection_profiles(
+        &self,
+        client: Client,
+        source: &str,
+    ) -> Result<Vec<connections::ProviderProfile>, WorkbenchError> {
+        let result = match source {
+            "local" => {
+                let home = self.connection_home(client)?;
+                // The readers must inspect each ancestor before any canonicalization.
+                connections::local_profiles(&home, client)
+            }
+            "ccSwitch" => {
+                let dirs = directories::UserDirs::new()
+                    .ok_or_else(|| WorkbenchError::precondition("无法定位当前用户目录。"))?;
+                let home = dirs.home_dir().join(".cc-switch");
+                connections::compatible_profiles(&home, client)
+            }
+            _ => return Err(WorkbenchError::precondition("不支持这个配置来源。")),
+        };
+        result.map_err(|_| WorkbenchError::precondition("无法安全读取此来源的公开配置。"))
+    }
+
     fn connection_client_closed(
         &self,
         client: Client,
@@ -259,19 +282,62 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
         persist_secret: bool,
     ) -> Result<bool, WorkbenchError> {
+        // Only the Windows in-process portal consumes this mirror. Avoid
+        // reading the vault or touching route state on other platforms.
+        if !self.antigravity_route_mirror {
+            return Ok(false);
+        }
         let home = self.connection_home(Client::Antigravity)?;
         let engine = self.connection_engine(policy, vault);
-        let Some((slot, profile, key)) =
-            engine.saved_provider_credentials(&home, Client::Antigravity)?
-        else {
-            return Ok(false);
-        };
-        let slot_str = match slot {
-            Slot::Provider => "provider",
-            Slot::Official => "official",
-        };
-        self.sync_antigravity_portal_route_from_profile(slot_str, &profile, &key, persist_secret)?;
-        Ok(true)
+        let result = engine.with_antigravity_portal_profile(&home, |slot, profile, key| {
+            let slot_str = match slot {
+                Slot::Provider => "provider",
+                Slot::Official => "official",
+            };
+            self.sync_antigravity_portal_route_from_profile(slot_str, profile, key, persist_secret)
+        })?;
+        Ok(result.transpose()?.is_some())
+    }
+
+    pub fn observe_antigravity_portal_warnings(
+        &self,
+        notify: impl Fn(&'static str) + Send + Sync + 'static,
+    ) {
+        let _ = self.antigravity_portal_warning.set(Box::new(notify));
+    }
+
+    // The primary transaction has committed. Returning an IPC error here
+    // would invite retrying an already consumed confirmation or installation.
+    fn mirror_committed_antigravity_profile(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        warning: &'static str,
+    ) {
+        if self
+            .sync_antigravity_portal_from_saved_with_services(
+                policy,
+                vault,
+                vault.is_system_vault(),
+            )
+            .is_err()
+        {
+            if let Some(notify) = self.antigravity_portal_warning.get() {
+                notify(warning);
+            }
+        }
+    }
+
+    pub fn sync_installed_antigravity_portal(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) {
+        self.mirror_committed_antigravity_profile(
+            policy,
+            vault,
+            "插件已安装，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。",
+        );
     }
 
     pub fn connection_status_with_services(
@@ -284,7 +350,8 @@ impl OperationCoordinator {
         let engine = self.connection_engine(policy, vault);
         if client == Client::ClaudeDesktop {
             let _ = engine.sync_desktop_dormant_provider(&home, client);
-        } else if client == Client::Antigravity
+        } else if self.antigravity_route_mirror
+            && client == Client::Antigravity
             && !self.antigravity_portal_route_state_path().exists()
         {
             let _ = self.sync_antigravity_portal_from_saved_with_services(
@@ -355,41 +422,57 @@ impl OperationCoordinator {
             .list_provider_profiles(&home, client)?)
     }
 
+    /// Import is library-only. The client configuration and active slot are untouched.
+    pub fn import_provided_profile(
+        &self,
+        client: Client,
+        selection: Selection<'_>,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<String, WorkbenchError> {
+        let Selection::Provider(profile, key) = selection else {
+            return Err(WorkbenchError::precondition("未提供服务商配置。"));
+        };
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .import_provider_profile(&home, client, profile, key)?)
+    }
+
+    pub fn profile_balance_credential(
+        &self,
+        client: Client,
+        profile_id: Option<&str>,
+        endpoint_url: &str,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<Option<::connections::PortalProbeCredential>, WorkbenchError> {
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let home = self.connection_home(client)?;
+        Ok(self
+            .connection_engine(policy, vault)
+            .profile_balance_credential(&home, client, profile_id, endpoint_url)?)
+    }
+
     pub fn connection_profile_key(
         &self,
         client: Client,
         id: &str,
         base_url: &str,
+        verification: Option<(&str, bool)>,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) -> Result<zeroize::Zeroizing<String>, WorkbenchError> {
         let home = self.connection_home(client)?;
-        Ok(self
-            .connection_engine(policy, vault)
-            .provider_profile_key(&home, client, id, base_url)?)
-    }
-
-    pub fn with_connection_profile<T>(
-        &self,
-        client: Client,
-        id: Option<&str>,
-        name: Option<&str>,
-        applying: bool,
-        selection: Selection<'_>,
-        policy: &EndpointPolicy,
-        vault: &dyn CredentialVault,
-        apply: impl FnOnce() -> Result<T, WorkbenchError>,
-    ) -> Result<T, WorkbenchError> {
-        let Selection::Provider(profile, key) = selection else {
-            return Err(WorkbenchError::precondition("请选择服务商配置。"));
-        };
-        let home = self.connection_home(client)?;
-        let publish = self
-            .connection_engine(policy, vault)
-            .prepare_provider_profile(&home, client, id, name, profile, key)?;
-        let result = apply()?;
-        publish(applying)?;
-        Ok(result)
+        Ok(self.connection_engine(policy, vault).checked_profile_key(
+            &home,
+            client,
+            id,
+            base_url,
+            verification,
+        )?)
     }
 
     pub fn delete_connection_profile(
@@ -420,13 +503,14 @@ impl OperationCoordinator {
             .stage_provider(profile, api_key)?)
     }
 
-    pub fn save_connection_provider_with_services(
+    pub fn save_connection_provider_with_services<'s>(
         &self,
         client: Client,
-        selection: Selection<'_>,
+        choice: impl Into<::connections::ProfileChoice<'s>>,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
+        let ::connections::ProfileChoice { selection, entry } = choice.into();
         let Selection::Provider(profile, api_key) = selection else {
             return Err(WorkbenchError::precondition(
                 "仅第三方服务商配置支持直接保存。",
@@ -442,17 +526,12 @@ impl OperationCoordinator {
             .enter("connection-save", tx, OperationPhase::Applying);
         let status = self
             .connection_engine(policy, vault)
-            .save_provider(&home, client, profile, api_key)?;
-        if client == Client::Antigravity {
-            let slot_str = match status.slot {
-                Some(Slot::Provider) => "provider",
-                _ => "official",
-            };
-            let _ = self.sync_antigravity_portal_route_from_profile(
-                slot_str,
-                profile,
-                api_key,
-                vault.is_system_vault(),
+            .save_provider_with_entry(&home, client, profile, api_key, entry)?;
+        if client == Client::Antigravity && self.antigravity_route_mirror {
+            self.mirror_committed_antigravity_profile(
+                policy,
+                vault,
+                "配置已保存，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。",
             );
         }
         Ok(status)
@@ -475,10 +554,10 @@ impl OperationCoordinator {
         )
     }
 
-    pub fn confirm_connection_with_services(
+    pub fn confirm_connection_with_services<'s>(
         &self,
         client: Client,
-        selection: Selection<'_>,
+        choice: impl Into<::connections::ProfileChoice<'s>>,
         policy: &EndpointPolicy,
         confirmation: &str,
         vault: &dyn CredentialVault,
@@ -503,25 +582,26 @@ impl OperationCoordinator {
         let slot = self.connection_engine(policy, vault).confirm_with_gate(
             &home,
             client,
-            selection,
+            choice,
             confirmation,
             &closed,
             &commit,
         )?;
-        if client == Client::Antigravity {
-            let _ = self.sync_antigravity_portal_from_saved_with_services(
+        if client == Client::Antigravity && self.antigravity_route_mirror {
+            self.mirror_committed_antigravity_profile(
                 policy,
                 vault,
-                vault.is_system_vault(),
+                "线路已切换，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。",
             );
-        } else if client == Client::ClaudeDesktop && vault.is_system_vault() {
+        }
+        // Only Windows has a verified mapping between the 1P and 3P desktop
+        // session buckets. Keep the macOS account histories separate.
+        #[cfg(windows)]
+        if client == Client::ClaudeDesktop && vault.is_system_vault() {
             if let Ok(claude_code_home) = self.connection_home(Client::ClaudeCode) {
-                #[cfg(windows)]
                 let first_party_root = std::env::var_os("APPDATA")
                     .map(PathBuf::from)
                     .map(|p| p.join("Claude"));
-                #[cfg(not(windows))]
-                let first_party_root: Option<PathBuf> = None;
                 if let Some(root_1p) = first_party_root {
                     let sync_tx = tx_engine::next_tx_id("claude-code-sync");
                     let _ = ::connections::claude_history::sync_claude_desktop_code_sessions(

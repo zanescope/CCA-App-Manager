@@ -105,6 +105,138 @@
   opacity: 0.65;
 }
 
+.compatibility-panel {
+  container-type: inline-size;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.compatibility-embedded + .compatibility-embedded {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 14px;
+}
+
+.compatibility-list {
+  padding: 0;
+  margin: 10px 0 0;
+  list-style: none;
+}
+
+.compatibility-row {
+  display: grid;
+  grid-template-columns: 33% minmax(120px, 1fr) 250px;
+  gap: 6px 16px;
+  align-items: center;
+  border-top: 1px solid var(--border-hairline);
+  padding: 11px 0;
+}
+
+.compatibility-row:last-child {
+  padding-bottom: 2px;
+}
+
+.compatibility-identity,
+.compatibility-match {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+}
+
+.compatibility-identity strong {
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.compatibility-row > .row-wrap {
+  justify-content: flex-end;
+}
+
+.compatibility-diagnostic {
+  grid-column: 1 / -1;
+  margin: 0 0 0 25px;
+}
+
+.compatibility-warning {
+  margin: 10px 0 0;
+  color: var(--warning);
+}
+
+.compatibility-setting-hint {
+  padding-left: 24px;
+}
+
+.compatibility-plugins {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 10px 24px;
+}
+
+.compatibility-plugin-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.compatibility-plugin-label input {
+  appearance: none;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  margin: 0 0 0 auto;
+  border-radius: 9px;
+  background: var(--text-muted);
+  cursor: pointer;
+}
+
+.compatibility-plugin-label input::before {
+  content: "";
+  display: block;
+  margin: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+
+.compatibility-plugin-label input:checked {
+  background: var(--success);
+}
+
+.compatibility-plugin-label input:checked::before {
+  transform: translateX(14px);
+}
+
+.compatibility-plugin-label input:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+.compatibility-plugin-label input:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .compatibility-plugin-label input { appearance: auto; }
+  .compatibility-plugin-label input::before { display: none; }
+}
+
+@container (max-width: 650px) {
+  .compatibility-row {
+    grid-template-columns: 1fr;
+  }
+  .compatibility-row > :not(.compatibility-identity) {
+    margin-left: 25px;
+    justify-content: flex-start;
+  }
+}
+
 /* 3-Step Vertical Task Stack */
 .step-stack {
   display: flex;

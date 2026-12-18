@@ -7,10 +7,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const widgetSrc = fs.readFileSync(
-  path.join(__dirname, "../crates/adapters/shared/portal-widget.js"),
-  "utf8"
-);
+const { runPortalPreload, widgetSrc } = require("./portal-preload-fixture.cjs");
 const claudePreloadSrc = fs.readFileSync(
   path.join(__dirname, "../crates/adapters/claude/src/portal/preload.js"),
   "utf8"
@@ -64,6 +61,300 @@ function trustedClick(win, el) {
   Object.defineProperty(evt, "isTrusted", { value: true });
   el.dispatchEvent(evt);
 }
+
+async function mountWidget(t, options = {}) {
+  const { Window } = await import("happy-dom");
+  const win = new Window({ width: 224, height: 265 });
+  const mount = vm.runInNewContext(widgetSrc + "\ncreateCcaUnifiedPortalWidget", {
+    window: win, document: win.document, NodeFilter: win.NodeFilter,
+    MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
+    setTimeout: win.setTimeout.bind(win), clearTimeout: win.clearTimeout.bind(win),
+  });
+  let api;
+  const widget = mount({ ...options, onMounted(value) { api = value; } });
+  widget.ensureMounted();
+  const shadow = api.host.shadowRoot;
+  t.after(async () => {
+    widget.getInstance().destroy();
+    await win.happyDOM.close();
+  });
+  return { win, api, shadow, trigger: shadow.querySelector(".trigger"), panel: shadow.querySelector(".panel") };
+}
+
+test("only the panel logo and name open the configured brand website without adding a row", async t => {
+  const opened = [];
+  const { win, api, trigger, panel } = await mountWidget(t, {
+    onOpenAction: id => opened.push(id),
+  });
+  const state = { brandName: "Fixture", activeSlot: "official", actions: regularActions() };
+  const brand = panel.querySelector(".panel-brand");
+  api.render(state);
+  trustedClick(win, trigger);
+  assert.equal(brand.disabled, true);
+  trustedClick(win, brand);
+  assert.deepEqual(opened, []);
+  api.render({ ...state, actions: [...state.actions, { id: "website", label: "官网" }] });
+  assert.equal(brand.getAttribute("aria-label"), "打开 Fixture 官网");
+  assert.equal(panel.querySelectorAll(".link-btn").length, 3);
+  brand.click();
+  assert.deepEqual(opened, [], "synthetic clicks cannot open external URLs");
+  trustedClick(win, brand.querySelector("img"));
+  await Promise.resolve();
+  trustedClick(win, brand.lastElementChild);
+  assert.deepEqual(opened, ["website", "website"]);
+  api.render(state);
+  await Promise.resolve();
+  assert.equal(brand.disabled, true);
+});
+
+test("native and keyboard opening respect hidden layouts, unknown routes and the viewport", async t => {
+  let hidden = true;
+  let opens = 0;
+  const { win, api, shadow, trigger, panel } = await mountWidget(t, {
+    isHidden: () => hidden, onOpen: () => { opens++; },
+  });
+  api.openPopover();
+  assert.equal(opens, 0);
+  hidden = false;
+  api.render({ activeSlot: "unknown", noteText: "旧确认", errorText: "旧错误", conversationText: "旧对话" });
+  api.openPopover();
+  api.openPopover();
+  assert.equal(opens, 1);
+  assert.equal(trigger.getAttribute("aria-controls"), panel.id);
+  assert.equal(trigger.getAttribute("data-cca-portal-slot"), "unknown");
+  assert.equal(trigger.getAttribute("data-cca-portal-state"), "unknown");
+  assert.equal(shadow.activeElement, panel);
+  assert.equal(panel.querySelector(".actions button").style.display, "none");
+  assert.equal(panel.style.left, "8px");
+  assert.equal(parseFloat(panel.style.maxHeight) + parseFloat(panel.style.bottom), win.innerHeight - 8);
+  const state = { activeSlot: "official", actions: [{ id: "keys", label: "密钥" }] };
+  api.render(state);
+  assert.doesNotMatch(panel.innerHTML, /旧确认|旧错误|旧对话/);
+  panel.querySelector(".link-btn").focus();
+  api.render(state);
+  assert.equal(shadow.activeElement, panel.querySelector(".link-btn"));
+  panel.querySelector(".actions button").focus();
+  api.render({ ...state, confirmPending: true });
+  assert.equal(shadow.activeElement.textContent, "取消");
+  const esc = new win.KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+  win.dispatchEvent(esc);
+  assert.ok(esc.defaultPrevented);
+  assert.equal(api.isOpen(), false);
+  assert.equal(shadow.activeElement, trigger);
+});
+
+test("shared balance schedule keeps its deadline on cache hits and separates manual and turn cooldowns", () => {
+  let now = 0;
+  const schedule = vm.runInNewContext(widgetSrc + "\ncreateCcaPortalBalanceSchedule()", {
+    Date: { now: () => now },
+  });
+  assert.equal(schedule.remaining(), 0);
+  schedule.record();
+  assert.equal(schedule.remaining(), 300_000);
+  assert.equal(schedule.remaining("manual"), 5_000);
+  assert.equal(schedule.turnDelay(), 15_000);
+  now += 5_000;
+  schedule.record("auto");
+  assert.equal(schedule.remaining(), 295_000);
+  assert.equal(schedule.remaining("manual"), 0);
+  schedule.record("manual");
+  assert.equal(schedule.remaining(), 300_000);
+  now += 2_000;
+  schedule.observeResult(now);
+  assert.equal(schedule.turnDelay(), 15_000);
+  now += 15_000;
+  assert.equal(schedule.remaining("turn"), 0);
+  assert.equal(schedule.turnDelay(), 1_500);
+  schedule.record("turn");
+  now += 300_000;
+  assert.equal(schedule.remaining(), 0);
+  assert.equal(schedule.retryDelay(), 1_000);
+});
+
+function regularActions() {
+  return [
+    { id: "balance", label: "查余额 · 充值" },
+    { id: "usage", label: "用量记录" },
+    { id: "keys", label: "密钥管理" },
+  ];
+}
+
+for (const handoff of [false, true]) {
+  test(`Regular panel height is preserved during ${handoff ? "old conversation choices" : "ordinary switch confirmation"}`, async t => {
+    const state = { activeSlot: "official", actions: regularActions() };
+    const { win, api, panel } = await mountWidget(t, {
+      onCancelSwitch: () => api.render(state),
+    });
+    let regularHeight = 227.5;
+    panel.getBoundingClientRect = () => ({
+      height: panel.classList.contains("confirming") ? 146 : regularHeight,
+    });
+    win.happyDOM.setViewport({ width: 500, height: 600 });
+    api.render(state);
+    api.openPopover();
+    const confirm = {
+      ...state, confirmPending: true,
+      ...(handoff && { confirmLabel: "复制当前对话并切换", confirmSecondaryLabel: "仅切换线路" }),
+    };
+    assert.equal(panel.style.minHeight, "");
+    api.render(confirm);
+    assert.equal(panel.style.minHeight, "227.5px");
+    api.render({ ...confirm, noteText: "请确认目标线路" });
+    assert.equal(panel.style.minHeight, "227.5px", "a second render must not measure the shorter confirmation");
+    win.happyDOM.setViewport({ height: 180 });
+    api.positionLayout();
+    const limit = parseFloat(panel.style.maxHeight);
+    assert.ok(limit > 0 && limit < regularHeight);
+    assert.equal(parseFloat(panel.style.minHeight), limit);
+    win.happyDOM.setViewport({ height: 600 });
+    api.positionLayout();
+    assert.equal(panel.style.minHeight, "227.5px");
+    trustedClick(win, panel.querySelector(".actions .cancel"));
+    assert.equal(panel.style.minHeight, "");
+    regularHeight = 203.25;
+    api.render(state);
+    api.render(confirm);
+    assert.equal(panel.style.minHeight, "203.25px", "each new switch measures the current regular panel");
+  });
+}
+
+test("transient portal states keep the previous height until the regular link list returns", async t => {
+  const { win, api, panel } = await mountWidget(t);
+  const state = { activeSlot: "official", actions: regularActions() };
+  let height = 227.5;
+  panel.getBoundingClientRect = () => ({ height });
+  win.happyDOM.setViewport({ width: 500, height: 600 });
+  api.render(state);
+  api.openPopover();
+  for (const change of [
+    { actions: [] },
+    { busy: true },
+    { recoverPending: true },
+    { errorText: "请刷新重试" },
+    { noteText: "正在核对线路" },
+    { busy: true, switchHint: "正在重启语言服务，请勿关闭 Antigravity。" },
+  ]) {
+    api.render({ ...state, ...change });
+    assert.equal(panel.style.minHeight, "227.5px");
+    height = 152;
+  }
+  api.render(state);
+  assert.equal(panel.style.minHeight, "");
+});
+
+test("header feedback leaves the three actions available and discloses details without invoking a switch", async t => {
+  const { win, api, panel } = await mountWidget(t);
+  const base = { activeSlot: "official", actions: regularActions() };
+  api.render(base);
+  api.openPopover();
+  const status = panel.querySelector("span.feedback");
+  const more = panel.querySelector("button.feedback");
+  const detail = panel.querySelector(".feedback-detail");
+  const badge = panel.querySelector(".badge");
+  const links = () => [...panel.querySelectorAll(".link-btn")].map(b => b.textContent);
+  const originalLinks = links();
+  assert.equal(originalLinks.length, 3);
+  api.render({ ...base, noteText: "对话已复制" });
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "对话已复制");
+  assert.equal(status.dataset.tone, "ok");
+  assert.equal(more.hidden, true);
+  assert.deepEqual(links(), originalLinks);
+  const pending = { ...base, recoverPending: true, noteText: "切换结果待核对，请点击“核对结果”。" };
+  api.render(pending);
+  assert.equal(more.textContent, "切换待核对");
+  assert.equal(more.dataset.tone, "warn");
+  assert.equal(more.hidden, false);
+  assert.equal(badge.hidden, true);
+  assert.equal(detail.hidden, true);
+  assert.equal(more.getAttribute("aria-controls"), detail.id);
+  trustedClick(win, more);
+  assert.equal(more.getAttribute("aria-expanded"), "true");
+  assert.equal(detail.textContent, pending.noteText);
+  assert.equal(detail.hidden, false);
+  assert.deepEqual(links(), originalLinks);
+  win.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+  assert.equal(api.isOpen(), true);
+  assert.equal(detail.hidden, true);
+  assert.equal(api.host.shadowRoot.activeElement, more);
+  trustedClick(win, more);
+  const errorText = "系统凭据库读取超时，请稍后重试";
+  api.render({ ...pending, errorText });
+  assert.equal(detail.hidden, true);
+  assert.equal(more.dataset.tone, "error");
+  assert.equal(more.textContent, "系统凭据库读取超时");
+  assert.equal(detail.textContent, errorText + "\n" + pending.noteText);
+  api.render({ ...base, errorText, errorTitle: "读取密钥超时" });
+  assert.equal(more.textContent, "读取密钥超时");
+  assert.equal(detail.textContent, errorText);
+  assert.deepEqual(links(), originalLinks);
+  trustedClick(win, more);
+  api.render({ ...base, confirmPending: true, noteText: "确认前需查看这段说明" });
+  assert.equal(detail.hidden, true);
+  assert.equal(more.hidden, true);
+  assert.equal(badge.hidden, false);
+  assert.equal(panel.querySelector(".note-line").style.display, "block");
+  api.render(base);
+  assert.doesNotMatch(panel.innerHTML, /读取超时|切换结果待核对|对话已复制|确认前需查看/);
+});
+
+test("refresh does not claim success on failure or supersession, or unlock another operation", async t => {
+  const results = [false, null, new Error("private failure"), true];
+  const { win, api, panel } = await mountWidget(t, {
+    onRefresh: async () => {
+      const result = results.shift();
+      if (result instanceof Error) throw result;
+      return result;
+    },
+  });
+  api.openPopover();
+  const refresh = panel.querySelector(".actions button:last-child");
+  for (const [feedback, expected] of [["error", "刷新失败"], ["idle", "刷新"], ["error", "刷新失败"], ["success", "已刷新"]]) {
+    api.render({ activeSlot: "provider" });
+    trustedClick(win, refresh);
+    trustedClick(win, refresh);
+    assert.equal(refresh.textContent, "刷新");
+    assert.equal(refresh.getAttribute("aria-busy"), "true");
+    assert.equal(refresh.dataset.feedback, "busy");
+    assert.equal(refresh.getAttribute("aria-label"), "刷新中");
+    api.render({ activeSlot: "provider", busy: true });
+    await new Promise(resolve => setTimeout(resolve, 210));
+    assert.equal(refresh.textContent, "刷新");
+    assert.equal(refresh.getAttribute("aria-label"), expected);
+    assert.equal(refresh.dataset.feedback, feedback);
+    assert.equal(refresh.getAttribute("aria-busy"), "false");
+    assert.ok(refresh.disabled);
+    assert.doesNotMatch(panel.innerHTML, /private failure/);
+  }
+});
+
+test("conversation repairs are collapsed by default and separated from the switch choices", async t => {
+  const { win, api, panel } = await mountWidget(t);
+  const state = {
+    activeSlot: "provider", conversationText: "官方订阅", secondaryActionLabel: "迁移旧会话",
+    tertiaryActionLabel: "分支当前对话", confirmLabel: "迁移并切换", confirmSecondaryLabel: "仅切换线路",
+  };
+  api.render(state);
+  api.openPopover();
+  const row = panel.querySelector(".conversation-toggle");
+  const tools = panel.querySelector(".sub-actions");
+  assert.equal(row.getAttribute("aria-expanded"), "false");
+  assert.equal(tools.style.display, "none");
+  trustedClick(win, row);
+  assert.equal(tools.style.display, "flex");
+  api.render({ ...state, confirmPending: true });
+  assert.equal(tools.style.display, "none");
+  assert.equal(panel.querySelector(".choice-title").textContent, "如何处理旧会话？");
+  assert.ok(panel.classList.contains("confirming"));
+  const visible = [...panel.querySelectorAll(".actions button")].filter(btn => btn.style.display !== "none");
+  assert.deepEqual(visible.map(btn => btn.textContent), ["迁移并切换", "仅切换线路", "取消"]);
+  api.render(state);
+  assert.equal(tools.style.display, "none");
+  trustedClick(win, row);
+  api.closePopover();
+  api.openPopover();
+  assert.equal(tools.style.display, "none");
+});
 
 test("Claude footer avoids right-side official icon button and collapsed rail avatar", async () => {
   const { Window } = await import("happy-dom");
@@ -122,7 +413,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
     ResizeObserver: win.ResizeObserver,
     setTimeout,
     clearTimeout,
-    __ccaClaudePortalTestIpc: {
+    ipcRenderer: {
       invoke: async (ch, arg) => {
         ipcCalls.push([ch, arg]);
         if (ch === "cca-claude-portal:get-state") {
@@ -139,7 +430,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
     },
   };
   sandbox.globalThis = sandbox;
-  vm.runInNewContext(`${widgetSrc}\n${claudePreloadSrc}`, sandbox);
+  const reposition = runPortalPreload(claudePreloadSrc, sandbox);
   await new Promise((r) => setTimeout(r, 30));
 
   const host = doc.getElementById("cca-claude-portal-host");
@@ -157,7 +448,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
   // 2. Wider 310px sidebar -> expands to full Fixture pill, still zero overlap with right icon
   sidebarWidth = 310;
   rightBtnRect = { left: 274, top: 644, right: 302, bottom: 672, width: 28, height: 28 };
-  sandbox.__ccaClaudePortalReposition();
+  reposition();
   assert.equal(toggle.getAttribute("data-cca-claude-layout"), "expanded");
   const rWide = getToggleRect(toggle, 682, 93);
   assert.equal(rectsOverlap(rWide, chevronRect), false);
@@ -166,7 +457,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
     // 3. Very narrow 150px sidebar (gap < 26px) -> never overlaps official icons, docks outside sidebar
   sidebarWidth = 150;
   rightBtnRect = { left: 120, top: 644, right: 146, bottom: 672, width: 26, height: 26 };
-  sandbox.__ccaClaudePortalReposition();
+  reposition();
   assert.equal(toggle.getAttribute("data-cca-claude-layout"), "collapsed");
   const rNarrow = getToggleRect(toggle, 682);
   assert.equal(rectsOverlap(rNarrow, rightBtnRect), false);
@@ -175,7 +466,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
   // 4. Collapsed 52px icon rail -> docks to the right of the rail, never covers (M) avatar
   railMode = true;
   sidebarWidth = 52;
-  sandbox.__ccaClaudePortalReposition();
+  reposition();
   assert.equal(toggle.getAttribute("data-cca-claude-layout"), "collapsed");
   const rRail = getToggleRect(toggle, 682);
   assert.equal(rectsOverlap(rRail, userBtn.getBoundingClientRect()), false);
@@ -186,7 +477,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
   sidebarWidth = 0;
   nav.style.overflow = "hidden";
   rightBtnRect = { left: 208, top: 644, right: 236, bottom: 672, width: 28, height: 28 };
-  sandbox.__ccaClaudePortalReposition();
+  reposition();
   assert.equal(toggle.getAttribute("data-cca-claude-layout"), "collapsed");
   assert.equal(toggle.style.left, "12px");
   assert.equal(toggle.style.bottom, "10px");
@@ -269,7 +560,7 @@ test("Codex footer avoids trailing official circular button (both sibling button
     }),
   };
   sandbox.globalThis = sandbox;
-  vm.runInNewContext(`${widgetSrc}\n${codexPreloadSrc}`, sandbox);
+  const reposition = runPortalPreload(codexPreloadSrc, sandbox);
   await new Promise((r) => setTimeout(r, 30));
 
   const host = doc.getElementById("cca-codex-portal-host");
@@ -284,7 +575,7 @@ test("Codex footer avoids trailing official circular button (both sibling button
 
   // Case B: trailing SVG inside full-width profile button (justify-content: space-between)
   useSibling = false;
-  sandbox.__ccaCodexPortalReposition();
+  reposition();
   const rB = getToggleRect(toggle, 720);
   assert.equal(rectsOverlap(rB, labelRect), false);
   assert.equal(rectsOverlap(rB, circleRect), false);
@@ -293,7 +584,7 @@ test("Codex footer avoids trailing official circular button (both sibling button
   await win.happyDOM.close();
 });
 
-test("All 3 clients share unified unconfigured error and inline 2-step switch confirmation without OS dialog", async () => {
+test("All 3 clients share inline switch confirmation and Antigravity keeps progress visible while switching", async t => {
   const { Window } = await import("happy-dom");
 
   // --- 1. Claude Desktop: unconfigured error + inline confirm + skips OS dialog on confirmed:true ---
@@ -310,7 +601,7 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
       ResizeObserver: win.ResizeObserver,
       setTimeout,
       clearTimeout,
-      __ccaClaudePortalTestIpc: {
+      ipcRenderer: {
         invoke: async (ch, arg) => {
           if (ch === "cca-claude-portal:get-state") {
             return { brandName: "Fixture", mode: "1p", hasSaved3pProfile: saved3p, allowModeRelaunch: true, actions: [] };
@@ -324,7 +615,7 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
       },
     };
     sandbox.globalThis = sandbox;
-    vm.runInNewContext(`${widgetSrc}\n${claudePreloadSrc}`, sandbox);
+    runPortalPreload(claudePreloadSrc, sandbox);
     await new Promise((r) => setTimeout(r, 30));
 
     const shadow = doc.getElementById("cca-claude-portal-host").shadowRoot;
@@ -410,9 +701,13 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
   // --- 2. Antigravity App: same exact unconfigured error (no "切换失败：" prefix) + inline 2-step confirm ---
   {
     const win = new Window({ url: "http://127.0.0.1:52345/", width: 1200, height: 720 });
+    t.after(() => win.happyDOM.close());
     const doc = win.document;
     let configured = false;
     let slot = "official";
+    let finishSwitch;
+    let progressTimers = 0;
+    const listeners = new Map();
     const switchCalls = [];
     const sandbox = {
       window: win,
@@ -420,9 +715,13 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
       NodeFilter: win.NodeFilter,
       MutationObserver: win.MutationObserver,
       ResizeObserver: win.ResizeObserver,
-      setTimeout,
+      setTimeout(fn, delay, ...args) {
+        if (delay === 1000) progressTimers++;
+        return setTimeout(fn, delay, ...args);
+      },
       clearTimeout,
-      __ccaAgPortalTestIpc: {
+      ipcRenderer: {
+        on: (channel, handler) => listeners.set(channel, handler),
         invoke: async (ch, arg) => {
           if (ch === "cca:ag-portal:snapshot") {
             return {
@@ -433,11 +732,13 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
               amountMasked: !arg.includeAmount,
               amountDisplay: arg.includeAmount ? "¥0.00" : null,
               allowRouteSwitch: true,
-              actions: [{ id: "balance", label: "查余额 · 充值" }],
+              actions: [...regularActions(), { id: "website", label: "官网" }],
             };
           }
+          if (ch === "cca:ag-portal:open-action") sandbox.opened = arg;
           if (ch === "cca:ag-portal:switch-route") {
             switchCalls.push(arg);
+            await new Promise(resolve => { finishSwitch = resolve; });
             slot = arg;
             return { ok: true, activeSlot: arg };
           }
@@ -446,10 +747,20 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
       },
     };
     sandbox.globalThis = sandbox;
-    vm.runInNewContext(`${widgetSrc}\n${agPreloadSrc}`, sandbox);
+    runPortalPreload(agPreloadSrc, sandbox);
     await new Promise((r) => setTimeout(r, 30));
 
     const shadow = doc.getElementById("cca-ag-portal-host").shadowRoot;
+    const panel = shadow.querySelector(".panel");
+    trustedClick(win, panel.querySelector(".panel-brand"));
+    assert.equal(sandbox.opened, "website");
+    assert.equal(panel.querySelectorAll(".link-btn").length, 3);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    panel.getBoundingClientRect = () => ({
+      height: panel.classList.contains("confirming") ? 145 : panel.classList.contains("switching") ? 176 : 227.5,
+    });
+    const toggle = shadow.querySelector('[data-cca-ag-toggle="1"]');
+    const label = shadow.querySelector(".brand-label");
     const badge = shadow.querySelector(".badge");
     const switchBtn = shadow.querySelector(".actions .pill:not(.primary):not(.compact)");
     const confirmBtn = shadow.querySelector(".actions .pill.primary");
@@ -466,19 +777,75 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
 
     // Configured on official -> badge "未启用", enters inline 2-step confirm before switching
     configured = true;
-    trustedClick(win, shadow.querySelector('[data-cca-ag-toggle="1"]'));
+    trustedClick(win, toggle);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(badge.textContent, "未启用");
     assert.equal(badge.getAttribute("data-state"), "standby");
     trustedClick(win, switchBtn);
     assert.equal(confirmBtn.style.display, "");
     assert.match(noteLine.textContent, /^官方订阅 → Fixture 网关，/);
+    assert.equal(panel.style.minHeight, "227.5px");
     assert.equal(switchCalls.length, 0);
 
     trustedClick(win, confirmBtn);
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(switchCalls, ["provider"]);
-    const label = shadow.querySelector(".brand-label");
+    const assertCompactPanel = () => {
+      assert.equal(noteLine.style.display, "none");
+      assert.equal(noteLine.textContent, "");
+      const links = shadow.querySelector(".links");
+      assert.notEqual(win.getComputedStyle(links).display, "none");
+      assert.ok(links.querySelector(".link-btn"));
+    };
+    const assertSwitching = phase => {
+      assert.equal(toggle.getAttribute("aria-expanded"), "true");
+      assert.equal(badge.textContent, "切换中");
+      assert.equal(progressTimers, 0);
+      assert.equal(panel.style.minHeight, "227.5px");
+      assert.equal(label.textContent, "切换中");
+      assert.notEqual(switchBtn.style.display, "none");
+      assert.equal(switchBtn.disabled, true);
+      assert.equal(switchBtn.getAttribute("aria-busy"), "true");
+      assert.equal(switchBtn.textContent, "正在切换，请勿关闭");
+      for (const attr of ["title", "aria-label"]) {
+        assert.match(switchBtn.getAttribute(attr), phase);
+        assert.match(switchBtn.getAttribute(attr), /请勿关闭 Antigravity/);
+      }
+      assert.ok(switchBtn.classList.contains("switching"));
+      // happy-dom does not paint pseudo-elements. Check the leading spinner rule.
+      assert.match(shadow.querySelector("style").textContent,
+        /\.pill\.switching::before[^{]*\{[^}]*animation:\s*cca-refresh-spin/);
+      assertCompactPanel();
+    };
+    const restarting = listeners.get("cca:ag-portal:restarting");
+    try {
+      assertSwitching(/正在读取网关密钥/);
+      assert.equal(typeof restarting, "function");
+      restarting({}, "official");
+      assertSwitching(/正在读取网关密钥/);
+      trustedClick(win, toggle);
+      assert.equal(toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(label.textContent, "切换中");
+      restarting({}, "provider");
+      trustedClick(win, toggle);
+      await new Promise(resolve => setImmediate(resolve));
+      assertSwitching(/正在重启语言服务/);
+      assert.deepEqual(switchCalls, ["provider"]);
+    } finally {
+      finishSwitch();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    restarting({}, "provider");
+    assert.equal(switchBtn.disabled, false);
+    assert.equal(switchBtn.getAttribute("aria-busy"), "false");
+    assert.equal(switchBtn.textContent, "切回官方订阅");
+    assert.equal(switchBtn.hasAttribute("title"), false);
+    assert.equal(switchBtn.hasAttribute("aria-label"), false);
+    assert.equal(switchBtn.classList.contains("switching"), false);
+    assert.equal(progressTimers, 0);
+    assert.equal(panel.style.minHeight, "");
+    assert.equal(badge.textContent, "使用中");
+    assertCompactPanel();
     const reveal = shadow.querySelector(".balance-action .pill");
     assert.equal(label.textContent, "Fixture");
     trustedClick(win, reveal);
@@ -489,10 +856,9 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
     trustedClick(win, reveal);
     assert.equal(shadow.querySelector(".link-amount"), null);
     assert.equal(label.textContent, "Fixture");
-    assert.match(noteLine.textContent, /^已切换至 Fixture 网关：原对话可直接发下一轮/);
+    assertCompactPanel();
     assert.equal(badge.textContent, "使用中");
     assert.equal(badge.getAttribute("data-state"), "active");
-    await win.happyDOM.close();
   }
 
   // --- 3. Codex Desktop: unified brand gateway label & committed note ---
@@ -517,6 +883,7 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
             if (ch === "cca:codex-account:read" && action === "meta") return { brandName: "Fixture" };
             if (ch === "cca:codex-account:read" && action === "account") return { mode: "official", keyStatus: "not-applicable" };
             if (ch === "cca:codex-route:switch" && action === "status") return { status: "ready", from: "Official" };
+            if (ch === "cca:codex-route:switch" && action === "thread-info") return { status: "ok", canSyncLive: true, totalThreads: 1 };
             if (ch === "cca:codex-route:switch" && action === "preview") {
               return { status: "preview", id: "t-1", from: "Official", to: "Provider", providerHost: "api.fixture.test" };
             }
@@ -529,7 +896,7 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
       }),
     };
     sandbox.globalThis = sandbox;
-    vm.runInNewContext(`${widgetSrc}\n${enabledCodexSrc}`, sandbox);
+    runPortalPreload(enabledCodexSrc, sandbox);
     await new Promise((r) => setTimeout(r, 30));
 
     const shadow = doc.getElementById("cca-codex-portal-host").shadowRoot;
@@ -543,7 +910,8 @@ test("All 3 clients share unified unconfigured error and inline 2-step switch co
     trustedClick(win, switchBtn);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(confirmBtn.style.display, "");
-    assert.ok(noteLine.textContent.startsWith("官方订阅 → Fixture 网关 · api.fixture.test。推荐「切换并迁移旧会话」"));
+    assert.match(noteLine.textContent, /^官方订阅 → Fixture 网关 · api\.fixture\.test。迁移旧会话会重启后端/);
+    assert.equal(shadow.querySelector("[data-cca-codex-confirm-secondary]").textContent, "仅切换线路");
     assert.match(confirmBtn.textContent, /切换并迁移旧会话/);
 
     trustedClick(win, confirmBtn);
@@ -585,7 +953,7 @@ test("Claude Chat relays visible turns in both directions without submitting the
         MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
         setTimeout, clearTimeout,
         navigator: { clipboard: { writeText: async (text) => { clipboard = text; } } },
-        __ccaClaudePortalTestIpc: { invoke: async (channel, arg) => {
+        ipcRenderer: { invoke: async (channel, arg) => {
           const action = channel.split(":").pop();
           if (action === "get-state") return {
             brandName: "Fixture", mode, hasSaved3pProfile: true, allowModeRelaunch: true,
@@ -599,11 +967,19 @@ test("Claude Chat relays visible turns in both directions without submitting the
           return { ok: true };
         } },
       };
-      vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
+      runPortalPreload(claudePreloadSrc, sandbox);
       await new Promise((resolve) => setTimeout(resolve, 30));
       const shadow = doc.getElementById("cca-claude-portal-host").shadowRoot;
-      const action = [...shadow.querySelectorAll("button")].find((btn) =>
-        /打包对话|打包进展|填入跨线路/.test(btn.textContent));
+      if (from === mode) {
+        assert.equal(shadow.querySelector(".sub-actions").style.display, "none");
+        trustedClick(win, shadow.querySelector(".actions .pill:not(.primary):not(.compact)"));
+        assert.equal(shadow.querySelector(".choice-title").textContent, "如何处理旧会话？");
+        assert.equal(shadow.querySelector(".actions .primary").textContent, "带上当前对话并切换");
+        assert.equal(shadow.querySelector("[data-cca-claude-confirm-secondary]").textContent, "仅切换线路");
+        assert.deepEqual(calls, []);
+      }
+      const action = from === mode ? shadow.querySelector(".actions .primary")
+        : [...shadow.querySelectorAll("button")].find(btn => /填入跨线路/.test(btn.textContent));
       assert.ok(action);
       trustedClick(win, action);
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -638,19 +1014,21 @@ for (const [scenario, account, expected] of [
     const sandbox = {
       window: win, document: win.document, setTimeout, clearTimeout,
       NodeFilter: win.NodeFilter, MutationObserver: win.MutationObserver, ResizeObserver: win.ResizeObserver,
-      __ccaClaudePortalTestIpc: { invoke: async (ch, id) => {
+      ipcRenderer: { invoke: async (ch, id) => {
         if (ch.endsWith(":open-action")) sandbox.opened = id;
         if (ch.endsWith(":get-state")) return {mode:"3p", brandName:"Fixture", balanceEnabled:true,
-          actions:[{id:"balance",label:"查余额 · 充值"},{id:"usage",label:"使用记录对账"},{id:"keys",label:"API 密钥与分组"}]};
+          actions:[{id:"balance",label:"查余额 · 充值"},{id:"usage",label:"使用记录对账"},{id:"keys",label:"API 密钥与分组"},{id:"website",label:"官网"}]};
         if (ch.endsWith(":balance")) return account;
         return true;
       }},
     };
-    vm.runInNewContext(widgetSrc + "\n" + claudePreloadSrc, sandbox);
+    runPortalPreload(claudePreloadSrc, sandbox);
     await new Promise(resolve => setTimeout(resolve, 40));
     const shadow = win.document.getElementById("cca-claude-portal-host").shadowRoot;
     assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
     assert.equal(shadow.querySelector(".balance-row").style.display, "none");
+    trustedClick(win, shadow.querySelector(".panel-brand"));
+    assert.equal(sandbox.opened, "website");
     const links = Array.from(shadow.querySelectorAll(".link-btn"));
     assert.deepEqual(links.map(link => Array.from(link.children, node => node.textContent)), expected);
     for (const [index, link] of links.entries()) {

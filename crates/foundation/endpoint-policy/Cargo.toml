@@ -1,0 +1,9 @@
+[package]
+name = "endpoint-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure endpoint path and public address rules for desktop clients and transports."
+
+[dependencies]
+url.workspace = true

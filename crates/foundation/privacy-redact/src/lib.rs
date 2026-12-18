@@ -131,6 +131,36 @@ fn segment_matches_secret(raw_seg: &str, dec_seg: &str, secret: &str, dec_secret
     false
 }
 
+/// Check a request destination before connecting. Redirect queries may be legitimate,
+/// so unlike audit redaction this compares their contents instead of dropping them.
+pub fn endpoint_contains_known_secret(url: &url::Url, secrets: &[&str]) -> bool {
+    secrets.iter().any(|secret| {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return false;
+        }
+        let decoded = percent_decode_lossy(secret);
+        let matches =
+            |raw: &str| segment_matches_secret(raw, &percent_decode_lossy(raw), secret, &decoded);
+        // Short local credentials must match a whole field. Never match a digit
+        // in the loopback IP or port, or a letter inside an unrelated path.
+        if secret.len() < 3 {
+            return url
+                .domain()
+                .is_some_and(|host| host.split('.').any(|s| s.eq_ignore_ascii_case(secret)))
+                || url.path().split('/').any(matches)
+                || url
+                    .query()
+                    .is_some_and(|query| query.split(['&', '=']).any(matches));
+        }
+        // Match the entire path so a key containing a literal slash is detected too.
+        url.domain()
+            .is_some_and(|host| host.contains(&secret.to_ascii_lowercase()))
+            || matches(url.path())
+            || url.query().is_some_and(matches)
+    })
+}
+
 /// Strip URL credentials, query parameters, fragments, AND any known request secrets (including
 /// 1–2 byte exact path segments as well as raw, WHATWG path-encoded, RFC 3986 percent-encoded,
 /// double-encoded, and multi-segment forms) from URL path segments before writing to disk
@@ -1585,6 +1615,28 @@ pub fn sanitize_content_type(raw: &str, secrets: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn destination_checks_distinguish_pasted_credentials_from_short_substrings() {
+        let ordinary =
+            url::Url::parse("http://127.0.0.1:41234/tenant/QZ-bridge?temporary=one").unwrap();
+        assert!(!endpoint_contains_known_secret(
+            &ordinary,
+            &["", "1", "41", "QZ", "on", "t"]
+        ));
+        for (raw, key) in [
+            ("https://api.test/Q%5a", "QZ"),
+            ("https://api.test/same?temporary=%2551Z", "QZ"),
+            ("https://api.test/route/ab%2fc%2bd", "ab/c+d"),
+            ("https://api.test/no?next=ab/c+d", "ab/c+d"),
+            ("https://MixedCaseKey.test/", "MixedCaseKey"),
+        ] {
+            assert!(endpoint_contains_known_secret(
+                &url::Url::parse(raw).unwrap(),
+                &["unrelated", key]
+            ));
+        }
+    }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Use the same reviewed labels on the subscription web UI and local gateway.
+//! This block belongs to localization, independently of the optional account widget.
+use super::{BTreeMap, ClaudeError, JsLiteralPatchStats, PackLocale, Result};
+
+const START: &str = "/* CCA_CLAUDE_SUBSCRIPTION_BEGIN */";
+const END: &str = "/* CCA_CLAUDE_SUBSCRIPTION_END */";
+const SCRIPT: &str = include_str!("subscription.js");
+
+pub(super) fn align(
+    source: &str,
+    locale: PackLocale,
+    catalog: &BTreeMap<String, String>,
+    originals: Option<&str>,
+    stats: &mut JsLiteralPatchStats,
+) -> Result<Option<String>> {
+    if !source.contains("contextBridge") || !catalog.contains_key("vWw9vwL+Z/") {
+        return Ok(None);
+    }
+    let mut body = source.to_owned();
+    match (source.find(START), source.find(END)) {
+        (None, None) => (),
+        (Some(a), Some(b))
+            if a < b && source.matches(START).count() == 1 && source.matches(END).count() == 1 =>
+        {
+            let start = if source[..a].ends_with('\n') {
+                a - 1
+            } else {
+                a
+            };
+            body.replace_range(start..b + END.len(), "");
+        }
+        _ => {
+            return Err(ClaudeError::InvalidPack(
+                "Claude 订阅界面汉化标记不完整".into(),
+            ))
+        }
+    }
+    // Link templates travel as JSON strings, never HTML. The renderer checks
+    // paired tag names and actual link boundaries before touching text nodes.
+    let linked = regex::Regex::new(
+        r"^(?:[^<>{}]| > |</?[a-zA-Z][a-zA-Z0-9_]{0,47}>|\{privacy(?:Center|Policy)\})+$",
+    )
+    .expect("static subscription link pattern");
+    // Only reviewed IDs qualify. Keep older regional wording as a fallback
+    // when the subscription page has evicted its locale cache.
+    let mut sources: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("subscription_dynamic.json"))
+            .expect("reviewed Claude subscription templates");
+    sources.retain(|id, _| catalog.contains_key(id));
+    // The web account language can differ from the manager's selected
+    // region. Reuse just these templates, never install another full pack.
+    for &other in PackLocale::bundled() {
+        if other == locale || sources.is_empty() {
+            continue;
+        }
+        let mut pack = i18n_pack::builtin_pack(i18n_pack::TargetApp::Claude, other)
+            .map_err(|err| ClaudeError::InvalidPack(err.to_string()))?;
+        for (id, variants) in &mut sources {
+            if let Some(text) = pack.json_catalog.remove(id) {
+                if text != catalog[id] && !variants.contains(&text) {
+                    variants.push(text);
+                }
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(mut entries)) =
+        originals.and_then(|raw| serde_json::from_str(raw).ok())
+    {
+        for (id, variants) in &mut sources {
+            if let Some(serde_json::Value::String(text)) = entries.remove(id) {
+                if text.len() <= 4096
+                    && text.contains("</")
+                    && text != catalog[id]
+                    && !variants.contains(&text)
+                {
+                    variants.push(text);
+                }
+            }
+        }
+    }
+    let dynamic =
+        serde_json::to_string(&sources).map_err(|err| ClaudeError::InvalidPack(err.to_string()))?;
+    let labels: BTreeMap<_, _> = catalog
+        .iter()
+        .filter(|(id, value)| {
+            id.len() == 10
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b))
+                && !value.is_empty()
+                && ((value.len() <= 512 && !value.contains(['{', '}', '<', '>', '\r', '\n']))
+                    || (value.len() <= 4096
+                        && (value.contains("</") || value.contains("{privacyCenter}"))
+                        && (linked.is_match(value) || sources.contains_key(*id))))
+        })
+        .collect();
+    let json = serde_json::to_string(&labels)
+        .and_then(|data| serde_json::to_string(&data))
+        .map_err(|err| ClaudeError::InvalidPack(err.to_string()))?;
+    let serialized =
+        serde_json::to_string(&locale).map_err(|err| ClaudeError::InvalidPack(err.to_string()))?;
+    let at = body
+        .find(crate::CCA_CLAUDE_PORTAL_BEGIN)
+        .map(|pos| body[..pos].trim_end_matches('\n').len())
+        .unwrap_or(body.len());
+    body.insert_str(
+        at,
+        &format!(
+            "\n{START}\n;(()=>{{\n{}\n;({SCRIPT}\n)({serialized}, {json},\n{dynamic});\n}})();\n{END}",
+            super::token_count::FORMATTER
+        ),
+    );
+    if body == source {
+        stats.already_localized_count += 1;
+        Ok(None)
+    } else {
+        stats.replaced_count += 1;
+        Ok(Some(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_regions_keep_the_same_link_ids_and_literal_paths() {
+        for &locale in PackLocale::bundled() {
+            let pack = i18n_pack::builtin_pack(i18n_pack::TargetApp::Claude, locale).unwrap();
+            let result = align(
+                "const bridge = contextBridge;",
+                locale,
+                &pack.json_catalog,
+                None,
+                &mut JsLiteralPatchStats::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let prefix = format!(")(\"{}\", ", locale.as_str());
+            let args = result.rsplit_once(&prefix).unwrap().1;
+            let json: String = serde_json::from_str(args.split_once(",\n").unwrap().0).unwrap();
+            let actual: BTreeMap<String, String> = serde_json::from_str(&json).unwrap();
+            for id in [
+                "T/mYgn/tX0",
+                "4Ra8/3GqME",
+                "zI4J/bY/sY",
+                "+thx9BbGTB",
+                "kqcCIkBixG",
+                "dkGD/7G772",
+                "7qU7P9ErV3",
+                "ZH6tk+i+u/",
+                "ApZ+pPbl3l",
+                "+kt/K7MgfU",
+                "dkucOJblFB",
+            ] {
+                assert_eq!(actual[id], pack.json_catalog[id]);
+            }
+            assert!(!actual["ZH6tk+i+u/"].contains("<link></link>"));
+            assert!(actual["dkGD/7G772"].contains(&actual["2gBYQxSkhh"]));
+        }
+    }
+
+    #[test]
+    fn carries_link_templates_as_data_and_does_not_expand_icu_or_html() {
+        let labels = BTreeMap::from([
+            ("vWw9vwL+Z/".to_owned(), "极致".to_owned()),
+            ("T/mYgn/tX0".into(), "查看<a>域名</a>和<b>风险</b>".into()),
+            (
+                "4Ra8/3GqME".into(),
+                "访问{privacyCenter}和{privacyPolicy}".into(),
+            ),
+            (
+                "unsafeHref".into(),
+                "不要注入<a href='external'>外部链接</a>".into(),
+            ),
+            (
+                "dynamicMsg".into(),
+                "{count, plural, other {<a>动态参数</a>}}".into(),
+            ),
+        ]);
+        let output = align(
+            "const bridge = contextBridge;",
+            PackLocale::ZhCn,
+            &labels,
+            None,
+            &mut JsLiteralPatchStats::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let packed = output.rsplit_once(")(\"zh-CN\", ").unwrap().1;
+        let data: String = serde_json::from_str(packed.split_once(",\n").unwrap().0).unwrap();
+        let actual: BTreeMap<String, String> = serde_json::from_str(&data).unwrap();
+        assert_eq!(actual.len(), 3);
+        for id in ["T/mYgn/tX0", "4Ra8/3GqME", "vWw9vwL+Z/"] {
+            assert_eq!(actual[id], labels[id]);
+        }
+    }
+
+    #[test]
+    fn stable_across_reapply_and_portal_removal() {
+        let labels = BTreeMap::from([("vWw9vwL+Z/".to_owned(), "极致".to_owned())]);
+        let mut stats = JsLiteralPatchStats::default();
+        let orig = format!(
+            "const x = contextBridge;\n{}\nwidget();\n{}",
+            crate::CCA_CLAUDE_PORTAL_BEGIN,
+            crate::CCA_CLAUDE_PORTAL_END
+        );
+        let patched = align(&orig, PackLocale::ZhCn, &labels, None, &mut stats)
+            .unwrap()
+            .unwrap();
+        assert!(align(&patched, PackLocale::ZhCn, &labels, None, &mut stats)
+            .unwrap()
+            .is_none());
+        let stripped = crate::strip_claude_portal_from_preload(&patched).unwrap();
+        assert!(stripped.contains(START) && !stripped.contains("widget();"));
+        let localized = align(&stripped, PackLocale::ZhHk, &labels, None, &mut stats)
+            .unwrap()
+            .unwrap();
+        assert_eq!(localized.matches(START).count(), 1);
+        assert!(localized.contains("\"zh-HK\""));
+        assert!(align(
+            &localized.replace(END, ""),
+            PackLocale::ZhCn,
+            &labels,
+            None,
+            &mut stats
+        )
+        .is_err());
+        assert!(
+            align("unrelated", PackLocale::ZhCn, &labels, None, &mut stats)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

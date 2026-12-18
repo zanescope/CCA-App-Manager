@@ -2417,14 +2417,19 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         msix_path.display()
     );
 
-    let base = fresh_base("live_official_codex_msix");
+    // Also release the extracted package and backups on a failed assertion.
+    let temp = tempfile::Builder::new()
+        .prefix("cca-msix-")
+        .tempdir()
+        .unwrap();
+    let base = temp.path();
     let dest_root = base.join("Apps").join("codex");
     let codex_home = base.join("codex-home");
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(codex_home.join("config.toml"), "model = \"o3\"\n").unwrap();
 
     let guard = PathGuard::empty();
-    guard.allow_root(&base).unwrap();
+    guard.allow_root(base).unwrap();
     let shared_root = SharedStateRoot::with_base_dir(base.join("shared"));
     let coord = OperationCoordinator::new(
         shared_root.clone(),
@@ -2497,8 +2502,6 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         );
         eprintln!("RESTORED {} {}", file.relative_path, file.original_sha256);
     }
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 // Optional because the native bridge is produced separately by the desktop build.

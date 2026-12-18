@@ -1,3 +1,4 @@
+import { cleanDisplayPath } from "../../shared/format";
 import type {
   AllAppsScanReport,
   CachedCatalogArtifact,
@@ -6,10 +7,8 @@ import type {
   FetchedCatalogManifest,
   ManagedInstallRecord,
 } from "../../shared/ipc";
-import { installedClientVersion } from "../localization/clientMetadata";
+import { installedClientVersion, type ClientKey } from "../localization/clientMetadata";
 import { isGitHubHostedUrl, type CatalogPlatform } from "./catalogSources";
-
-export type ClientKeyId = "codex" | "claude" | "antigravity";
 
 export type ClientUpdateStatus =
   | "update-available"
@@ -28,7 +27,7 @@ export function hasNoClientUpdate(status?: ClientUpdateStatus | null): boolean {
 }
 
 export interface ClientUpdateInfo {
-  client: ClientKeyId;
+  client: ClientKey;
   displayName: string;
   installed: boolean;
   installKind: string | null;
@@ -43,12 +42,12 @@ export interface ClientUpdateInfo {
 
 export interface ClientUpdateEvalOptions {
   managedInstalls?: ManagedInstallRecord[];
-  confirmedUpToDateShas?: Partial<Record<ClientKeyId, string>>;
+  confirmedUpToDateShas?: Partial<Record<ClientKey, string>>;
   cachedArtifacts?: CachedCatalogArtifact[];
 }
 
 export interface AllClientUpdatesSummary {
-  byClient: Record<ClientKeyId, ClientUpdateInfo>;
+  byClient: Record<ClientKey, ClientUpdateInfo>;
   availableUpdates: ClientUpdateInfo[];
   availableCount: number;
 }
@@ -60,12 +59,9 @@ interface ParsedVersion {
 
 function parseVersion(raw: string | null | undefined): ParsedVersion | null {
   if (!raw) return null;
-  const cleaned = raw.trim().replace(/^[vV]/, "").split("+")[0]?.trim() ?? "";
-  if (!cleaned) return null;
-  const dashIdx = cleaned.indexOf("-");
-  const core = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
-  const prerelease = dashIdx >= 0 ? cleaned.slice(dashIdx + 1).trim() || null : null;
-  if (!/^\d+(?:\.\d+)*$/.test(core)) return null;
+  const match = /^[vV]?(\d+(?:\.\d+)*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.exec(raw.trim());
+  if (!match) return null;
+  const [, core, prerelease = null] = match;
   const nums = core.split(".").map((seg) => Number.parseInt(seg, 10));
   if (nums.some((n) => !Number.isSafeInteger(n))) return null;
   return { nums, prerelease };
@@ -82,7 +78,10 @@ export function compareVersions(
 ): -1 | 0 | 1 | null {
   const a = parseVersion(local);
   const b = parseVersion(remote);
-  if (!a || !b) return null;
+  return a && b ? compareParsedVersions(a, b) : null;
+}
+
+function compareParsedVersions(a: ParsedVersion, b: ParsedVersion): -1 | 0 | 1 {
   const maxLen = Math.max(a.nums.length, b.nums.length);
   for (let i = 0; i < maxLen; i += 1) {
     const na = a.nums[i] ?? 0;
@@ -101,11 +100,14 @@ export function compareVersions(
     const sb = bParts[i];
     if (sa === undefined) return -1;
     if (sb === undefined) return 1;
-    const aNum = /^\d+$/.test(sa) ? Number.parseInt(sa, 10) : null;
-    const bNum = /^\d+$/.test(sb) ? Number.parseInt(sb, 10) : null;
-    if (aNum !== null && bNum !== null) {
-      if (aNum < bNum) return -1;
-      if (aNum > bNum) return 1;
+    const aNum = /^\d+$/.test(sa);
+    const bNum = /^\d+$/.test(sb);
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    if (aNum) {
+      const x = sa.replace(/^0+/, "");
+      const y = sb.replace(/^0+/, "");
+      if (x.length !== y.length) return x.length < y.length ? -1 : 1;
+      if (x !== y) return x < y ? -1 : 1;
     } else if (sa !== sb) {
       return sa < sb ? -1 : 1;
     }
@@ -118,7 +120,7 @@ export function isCurrentHostPlatform(
   artifactPlatform: string,
 ): boolean {
   const os = (scan?.os ?? "").toLowerCase();
-  if (!os || os === "browser-preview") return true;
+  if (!os || os === "browser-preview") return false;
   const arch = scan?.arch?.toLowerCase();
   const family = os === "darwin" ? "macos" : os;
   const cpu = arch === "aarch64" ? "arm64" : arch === "x86_64" || arch === "amd64" ? "x64" : arch;
@@ -126,35 +128,28 @@ export function isCurrentHostPlatform(
     (cpu ? artifactPlatform === `${family}-${cpu}` : artifactPlatform.startsWith(family + "-"));
 }
 
-export function isDirectlyLaunchableInstaller(fileName: string, osRaw?: string): boolean {
-  const lower = fileName.toLowerCase();
-  const os = (osRaw ?? "").toLowerCase();
-  if (!os || os === "browser-preview" || os === "windows") {
-    return (
-      lower.endsWith(".exe") ||
-      lower.endsWith(".msi") ||
-      lower.endsWith(".msix") ||
-      lower.endsWith(".msixbundle")
-    );
-  }
-  if (os === "macos" || os === "darwin") {
-    return lower.endsWith(".dmg") || lower.endsWith(".pkg");
-  }
-  if (os === "linux") {
-    return lower.endsWith(".deb") || lower.endsWith(".rpm");
-  }
-  return false;
+// The backend checks host, format, source trust and client identity. Re-evaluate
+// the version gate against the current scan even for an already downloaded file.
+export function catalogInstallActions(
+  entry: CatalogArtifactSummary,
+  status: ClientUpdateStatus | undefined,
+  downloaded?: CatalogDownloadResult,
+) {
+  const allowed = status === "not-installed" || status === "update-available";
+  const actions = downloaded ? downloaded.actions : entry.actions;
+  const eligible = allowed && Boolean(entry.actions && actions);
+  return {
+    portable: eligible && (entry.actions.portable || entry.actions.store) && actions.portable,
+    native: eligible && entry.actions.native && actions.native && (!downloaded || Boolean(downloaded.exportedPath)),
+    store: eligible && entry.actions.store && actions.store,
+  };
 }
 
 export function matchesDesktopClientEntry(
-  client: ClientKeyId,
+  client: ClientKey,
   entry: CatalogArtifactSummary,
 ): boolean {
-  if (entry.kind !== "desktop") return false;
-  const id = entry.id.toLowerCase();
-  if (client === "codex") return id === "codex-desktop" || id === "codex";
-  if (client === "claude") return id === "claude-desktop" || id === "claude";
-  return id === "antigravity-desktop" || id === "antigravity";
+  return entry.kind === "desktop" && clientKeyForAppId(entry.id) === client;
 }
 
 export function isCodexStoreCatalogEntry(entry: CatalogArtifactSummary): boolean {
@@ -179,7 +174,8 @@ export function matchesCatalogDownload(
   entry: CatalogArtifactSummary,
   artifact: CatalogDownloadResult | undefined,
 ): artifact is CatalogDownloadResult {
-  return artifact?.sha256?.toLowerCase() === entry.sha256.toLowerCase() &&
+  return artifact?.appId === entry.id && artifact.platform === entry.platform &&
+    artifact.version === entry.version && artifact.sha256?.toLowerCase() === entry.sha256.toLowerCase() &&
     artifact.sizeBytes === entry.sizeBytes;
 }
 
@@ -193,7 +189,7 @@ export function catalogVersionForDisplay(
   return entry.version.trim() || null;
 }
 
-export function clientKeyForAppId(appId: string): ClientKeyId | null {
+export function clientKeyForAppId(appId: string): ClientKey | null {
   const id = appId.toLowerCase();
   if (id === "codex-desktop" || id === "codex") return "codex";
   if (id === "claude-desktop" || id === "claude") return "claude";
@@ -206,69 +202,59 @@ export function selectPreferredSourceUrl(
   mirrorPrefix?: string | null,
   overrideUrl?: string | null,
 ): string | null {
-  if (overrideUrl && entry.sources.some((src) => src.url === overrideUrl)) {
-    return overrideUrl;
-  }
-  const ordered = [...entry.sources].sort((a, b) => a.priority - b.priority);
-  if (mirrorPrefix) {
-    const githubFirst = ordered.find((src) => isGitHubHostedUrl(src.url));
-    if (githubFirst) {
-      return githubFirst.url;
+  let preferred: (typeof entry.sources)[number] | undefined;
+  let github: typeof preferred;
+  for (const source of entry.sources) {
+    if (overrideUrl && source.url === overrideUrl) return overrideUrl;
+    if (!preferred || source.priority < preferred.priority) preferred = source;
+    if (mirrorPrefix && (!github || source.priority < github.priority) && isGitHubHostedUrl(source.url)) {
+      github = source;
     }
   }
-  return ordered[0]?.url ?? null;
+  return (github ?? preferred)?.url ?? null;
 }
 
-const CLIENT_LABELS: Record<ClientKeyId, string> = {
+const CLIENT_LABELS: Record<ClientKey, string> = {
   codex: "Codex Desktop",
   claude: "Claude Desktop",
   antigravity: "Antigravity Desktop",
 };
 
-function selectHighestEntry(entries: CatalogArtifactSummary[]): CatalogArtifactSummary | null {
-  if (entries.length === 0) return null;
-  return [...entries].sort((a, b) => {
-    const cmp = compareVersions(a.version, b.version);
-    if (cmp !== null && cmp !== 0) return -cmp;
-    return b.version.localeCompare(a.version);
-  })[0];
-}
-
 export function selectClientCatalogEntry(
-  client: ClientKeyId,
+  client: ClientKey,
   catalog: FetchedCatalogManifest | null,
   platform: CatalogPlatform,
 ): CatalogArtifactSummary | null {
-  return selectHighestEntry(
-    catalog?.apps.filter(
-      (entry) => entry.platform === platform && matchesDesktopClientEntry(client, entry),
-    ) ?? [],
-  );
+  let best: CatalogArtifactSummary | null = null;
+  let bestVersion: ParsedVersion | null = null;
+  for (const entry of catalog?.apps ?? []) {
+    if (entry.platform !== platform || !matchesDesktopClientEntry(client, entry)) continue;
+    const version = parseVersion(entry.version);
+    // Keep manifest order for equal or opaque labels, preferring a comparable version.
+    if (!best || (version && (!bestVersion || compareParsedVersions(version, bestVersion) > 0))) {
+      best = entry;
+      bestVersion = version;
+    }
+  }
+  return best;
 }
 
 export function normalizePathForCompare(raw: string | null | undefined): string {
   if (!raw) return "";
-  return raw
-    .trim()
-    .replace(/^\\\\\?\\/, "")
+  return cleanDisplayPath(raw.trim())
     .replace(/\\/g, "/")
     .replace(/\/+$/, "")
     .toLowerCase();
 }
 
 export function evaluateClientUpdate(
-  client: ClientKeyId,
+  client: ClientKey,
   scan: AllAppsScanReport | null,
   catalog: FetchedCatalogManifest | null,
   platform: CatalogPlatform,
   options?: ClientUpdateEvalOptions,
 ): ClientUpdateInfo {
-  const info =
-    client === "codex"
-      ? scan?.codex
-      : client === "claude"
-        ? scan?.claude
-        : scan?.antigravity;
+  const info = scan?.[client];
   const installed = Boolean(info?.detected);
   const appVersion = info?.appVersion?.trim() || null;
   const installKind = info?.installKind ?? null;
@@ -339,11 +325,10 @@ export function evaluateClientUpdate(
     const isStoreBacked = Boolean(remoteEntry.systemProductId) || isCodexStoreEntry;
     const sameManagedSha =
       !isStoreBacked &&
-      Boolean(options?.managedInstalls?.length) &&
-      options!.managedInstalls!.some((rec) => {
+      Boolean(activeRoot) &&
+      options?.managedInstalls?.some((rec) => {
         if (clientKeyForAppId(rec.appId) !== client) return false;
         if ((rec.artifactSha256 ?? "").toLowerCase() !== remoteSha) return false;
-        if (!activeRoot) return true;
         return normalizePathForCompare(rec.installRoot) === activeRoot;
       });
     if (packageOrder === null && (confirmedSha === remoteSha || sameManagedSha)) {
@@ -386,7 +371,7 @@ export function evaluateAllClientUpdates(
   const codex = evaluateClientUpdate("codex", scan, catalog, platform, options);
   const claude = evaluateClientUpdate("claude", scan, catalog, platform, options);
   const antigravity = evaluateClientUpdate("antigravity", scan, catalog, platform, options);
-  const byClient: Record<ClientKeyId, ClientUpdateInfo> = { codex, claude, antigravity };
+  const byClient: Record<ClientKey, ClientUpdateInfo> = { codex, claude, antigravity };
   const availableUpdates = [codex, claude, antigravity].filter(
     (item) => item.status === "update-available",
   );

@@ -34,6 +34,20 @@ async function click(name) {
   expect(target).toBeTruthy();
   await act(async () => target.click());
 }
+async function openImportTool(name) {
+  const trigger = button("更多配置操作");
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(button(name)).toBeUndefined();
+  await click("更多配置操作");
+  const item = button(name);
+  expect(item.closest('[role="menu"]')?.getAttribute("aria-label")).toBe("更多配置操作");
+  expect(item.getAttribute("role")).toBe("menuitem");
+  expect(item.getAttribute("aria-haspopup")).toBe("dialog");
+  await click(name);
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(element.querySelector('[role="menu"][aria-label="更多配置操作"]')).toBeNull();
+  expect(element.querySelector('[role="dialog"]')).toBeTruthy();
+}
 async function openPortal(label = portal.displayName) {
   await click("高级工具");
   await click(label);
@@ -54,16 +68,23 @@ beforeEach(() => {
   latest = null;
   refreshAudit = vi.fn();
   useWorkbench.mockReturnValue({
-    notifications: [], lifecycle: { scan: null }, localization: {}, verification: { apiKey: "" },
+    notifications: [], lifecycle: { scan: null }, localization: {},
+    verification: { apiKey: "", baseUrl: "", protocol: "openai", allowSameOriginRedirects: false },
     audit: { auditLogs: [], refreshAuditLogs: refreshAudit },
   });
   ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.checkAppProcesses.mockResolvedValue({ blocking: false, runningProcesses: [], guidance: "" });
   ipc.getPrivacyMode.mockResolvedValue(false);
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(false);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(null);
+  ipc.openCcSwitchDefaultApps.mockResolvedValue();
+  ipc.setCcSwitchImportEnabled.mockResolvedValue();
   ipc.setPrivacyMode.mockResolvedValue();
   ipc.listenOperationProgress.mockResolvedValue(() => {});
   ipc.getOperationSnapshot.mockResolvedValue({ busy: false });
   ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: false, allowedEndpointHosts: [host], presets: [] });
   ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: false, recoveryPending: false });
+  ipc.listConnectionProfiles.mockResolvedValue([]);
   ipc.listenConnectionImport.mockImplementation(async callback => { wake = callback; return () => {}; });
   ipc.getPendingConnectionImport.mockImplementation(async () => latest);
   ipc.discardConnectionImport.mockImplementation(async id => {
@@ -81,6 +102,452 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   element.remove();
+});
+
+test("the connection step opts in to CC Switch imports and hands only public fields to the native preview", async () => {
+  const toggle = () => element.querySelector('[role="switch"][aria-label="接管CC Switch配置导入"]');
+  const link = () => element.querySelector('input[aria-label="CC Switch 供应商链接"]');
+  let enabled = false;
+  ipc.getCcSwitchImportEnabled.mockImplementation(async () => enabled);
+  ipc.setCcSwitchImportEnabled.mockImplementation(async value => { enabled = value; });
+  ipc.queueCcSwitchImport.mockImplementation(async () => { latest = provider; wake(); });
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  expect(button("更多配置操作").closest('[aria-label="第 3 步：配置接口"]')).toBeTruthy();
+  expect(toggle()).toBeNull();
+  await openImportTool("接管CC Switch导入");
+  expect(toggle().checked).toBe(false);
+  expect(link()).toBeNull();
+  await act(async () => toggle().click());
+  expect(ipc.setCcSwitchImportEnabled).toHaveBeenCalledWith(true);
+  const pasted = link();
+  expect(pasted.type).toBe("password");
+  pasted.value = "ccswitch://v1/import?" + new URLSearchParams({
+    resource: "provider", app: "claude", endpoint: "https://" + host, model: "test-model",
+    usageScript: "ignored-script", enabled: "true",
+  });
+  await click("导入配置");
+  expect(pasted.value).toBe("");
+  expect(ipc.queueCcSwitchImport.mock.calls).toEqual([[{
+    app: "claude", endpoint: "https://" + host, model: "test-model",
+  }]]);
+  expect(external().textContent).toContain("Claude Code · 服务商 API");
+  expect(password().value).toBe("");
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(button("预览变更").disabled).toBe(true);
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await click("关闭导入");
+  await openImportTool("接管CC Switch导入");
+  expect(toggle().checked).toBe(true);
+  const field = link();
+  field.value = apiKey;
+  await click("导入配置");
+  expect(field.value).toBe("");
+  expect(element.textContent).toContain("链接无效");
+  expect(ipc.queueCcSwitchImport).toHaveBeenCalledTimes(1);
+  field.value = apiKey;
+  await act(async () => toggle().click());
+  expect(ipc.setCcSwitchImportEnabled).toHaveBeenLastCalledWith(false);
+  expect(field.value).toBe("");
+  expect(link()).toBeNull();
+});
+
+test("startup warns once about a lost CC Switch association and rechecks after returning from settings", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: null, branding: { ...brand, appName: "Demo 工作台" } });
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(true);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  await render();
+  expect(element.textContent).toContain("CC Switch");
+  expect(element.textContent.match(/接管已失效/g)).toHaveLength(1);
+  expect(element.textContent).toContain("「链接类型」中搜 CCSWITCH（无空格），选择「Demo 工作台」");
+  expect(element.textContent).toContain("链接可能含密钥");
+  expect(ipc.getCcSwitchImportEnabled).toHaveBeenCalledTimes(1);
+  expect(ipc.getCcSwitchDefaultStatus).toHaveBeenCalledTimes(1);
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+  await click("重新设置");
+  expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(1);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(element.textContent).toContain("接管已失效");
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(true);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(element.textContent).not.toContain("接管已失效");
+  expect(button("重新设置")).toBeUndefined();
+  expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(1);
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["disabled", false, false],
+  ["current", true, true],
+  ["unsupported", true, null],
+  ["status read failed", true, new Error(apiKey)],
+  ["preference read failed", new Error(apiKey), false],
+])("startup skips the CC Switch warning when %s", async (_case, enabled, status) => {
+  if (enabled instanceof Error) ipc.getCcSwitchImportEnabled.mockRejectedValue(enabled);
+  else ipc.getCcSwitchImportEnabled.mockResolvedValue(enabled);
+  if (status instanceof Error) ipc.getCcSwitchDefaultStatus.mockRejectedValue(status);
+  else ipc.getCcSwitchDefaultStatus.mockResolvedValue(status);
+  await render();
+  expect(element.textContent).not.toContain("接管已失效");
+  expect(button("重新设置")).toBeUndefined();
+  expect(element.innerHTML).not.toContain(apiKey);
+  if (enabled !== true) expect(ipc.getCcSwitchDefaultStatus).not.toHaveBeenCalled();
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+});
+
+test("a failed settings launch is safe to retry and dismissing the warning lasts until restart", async () => {
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(true);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  ipc.openCcSwitchDefaultApps.mockRejectedValueOnce(new Error(apiKey));
+  await render();
+  await click("重新设置");
+  expect(element.textContent).toContain("无法打开设置");
+  expect(element.textContent).toContain("选择「CCA-App-Manager」");
+  expect(element.innerHTML).not.toContain(apiKey);
+  await click("重新设置");
+  expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(2);
+  expect(element.textContent).not.toContain("无法打开设置");
+  await click("关闭本次接管提醒");
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(element.textContent).not.toContain("接管已失效");
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+  await act(async () => root.render(null));
+  await render();
+  expect(element.textContent).toContain("接管已失效");
+});
+
+test("a slow association check cannot revive the warning after a newer check finds the manager", async () => {
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(true);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  await render();
+  const late = Promise.withResolvers();
+  ipc.getCcSwitchDefaultStatus.mockReturnValueOnce(late.promise).mockResolvedValue(true);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(element.textContent).not.toContain("接管已失效");
+  await act(async () => late.resolve(false));
+  expect(element.textContent).not.toContain("接管已失效");
+});
+
+test("disabling CC Switch import clears the startup warning without opening Windows settings", async () => {
+  let enabled = true;
+  ipc.getCcSwitchImportEnabled.mockImplementation(async () => enabled);
+  ipc.setCcSwitchImportEnabled.mockImplementation(async value => { enabled = value; });
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  expect(element.textContent).toContain("接管已失效");
+  await click("Codex");
+  await openImportTool("接管CC Switch导入");
+  const toggle = element.querySelector('[role="switch"][aria-label="接管CC Switch配置导入"]');
+  expect(toggle.checked).toBe(true);
+  await act(async () => toggle.click());
+  expect(ipc.setCcSwitchImportEnabled).toHaveBeenCalledWith(false);
+  expect(element.textContent).not.toContain("接管已失效");
+  expect(button("重新设置")).toBeUndefined();
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+});
+
+test("Windows default-app selection is separate from consent and reflects the OS choice on return", async () => {
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  await openImportTool("接管CC Switch导入");
+  const dialog = element.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("ccswitch://v1/import");
+  expect(dialog.textContent).toContain("cca://v1/import");
+  expect(dialog.textContent).toContain("「搜索应用」中输入 CCA-App-Manager");
+  expect(button("设置默认应用")).toBeUndefined();
+  await act(async () => dialog.querySelector('[role="switch"]').click());
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+  await click("设置默认应用");
+  expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(1);
+  expect(dialog.textContent).toContain("尚未设为本管理器");
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(true);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(dialog.textContent).toContain("已设为本管理器");
+  expect(button("更改默认应用")).toBeTruthy();
+  await act(async () => dialog.querySelector('[role="switch"]').click());
+  expect(button("更改默认应用")).toBeUndefined();
+  expect(ipc.openCcSwitchDefaultApps).toHaveBeenCalledTimes(1);
+  expect(ipc.importProvidedProfile).not.toHaveBeenCalled();
+});
+
+test("Windows guidance distinguishes the branded application name from the link type", async () => {
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  ipc.getBuildFlavor.mockResolvedValue({
+    ...locked, allowCustomEndpoints: true, clientPortal: null, branding: { ...brand, appName: "Demo 工作台" },
+  });
+  await render();
+  await click("Codex");
+  await openImportTool("接管CC Switch导入");
+  const dialog = element.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("「搜索应用」中输入 Demo 工作台");
+  expect(dialog.textContent).toContain("「链接类型」中输入 CCSWITCH（连续输入，不加空格）");
+  expect(dialog.textContent).toContain("选择「Demo 工作台」并确认，无需更改 CCA");
+  expect(dialog.textContent).toContain("链接可能含 API 密钥");
+  expect(dialog.textContent).not.toContain("CCA-App-Manager");
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+  expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+});
+
+test("a failed CC Switch preference write keeps the toggle off without reflecting private errors", async () => {
+  ipc.setCcSwitchImportEnabled.mockRejectedValue(new Error(apiKey));
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  await openImportTool("接管CC Switch导入");
+  const toggle = element.querySelector('[role="switch"][aria-label="接管CC Switch配置导入"]');
+  await act(async () => toggle.click());
+  expect(toggle.checked).toBe(false);
+  expect(element.textContent).toContain("未能保存 CC Switch 导入设置");
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(button("导入配置")).toBeUndefined();
+});
+
+test("sync reads the checked sources only, deduplicates routes and never reuses the current key", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  const one = { base_url: "https://first.fixture.test/v1", model: "model-one" };
+  const two = { base_url: "https://second.fixture.test/v1", model: "model-two" };
+  ipc.discoverConnectionProfiles.mockImplementation(async (_client, source) =>
+    source === "local" ? [one] : [{ ...one }, two]);
+  await render();
+  await click("Codex");
+  await enterKey();
+  await openImportTool("同步已有配置");
+  const sources = () => [...element.querySelectorAll('[aria-label="同步来源"] input')];
+  expect(sources().map(input => input.closest("label").textContent)).toEqual(["本地配置文件", "CC Switch兼容配置"]);
+  expect(sources().map(input => input.checked)).toEqual([true, true]);
+  expect(ipc.discoverConnectionProfiles).not.toHaveBeenCalled();
+  await act(async () => sources().forEach(input => input.click()));
+  expect(button("开始同步").disabled).toBe(true);
+  await click("取消");
+  expect(document.activeElement === button("更多配置操作")).toBe(true);
+  await openImportTool("同步已有配置");
+  expect(sources().map(input => input.checked)).toEqual([true, true]);
+  await click("开始同步");
+  expect(ipc.discoverConnectionProfiles.mock.calls).toEqual([["codex", "local"], ["codex", "ccSwitch"]]);
+  expect(element.querySelector("#connection-url").value).toBe(one.base_url);
+  expect(element.querySelector("#connection-model").value).toBe(one.model);
+  expect(password().value).toBe("");
+  expect(button("保存配置").disabled).toBe(true);
+  await click("已保存的配置列表");
+  const drafts = [...element.querySelectorAll('[role="option"]')].filter(b => b.textContent.includes("待补密钥"));
+  expect(drafts.length).toBe(2);
+  await act(async () => drafts[1].click());
+  expect(element.querySelector("#connection-model").value).toBe(two.model);
+  await click("隐私模式：已关闭");
+  expect(element.innerHTML).not.toContain("second.fixture.test");
+  expect(element.innerHTML).not.toContain(two.model);
+  await openImportTool("同步已有配置");
+  await act(async () => sources()[1].click());
+  await click("开始同步");
+  expect(ipc.discoverConnectionProfiles.mock.calls.slice(2)).toEqual([["codex", "local"]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+});
+
+test("cancelled discovery is ignored and a partial sync takes one action", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  const pending = Promise.withResolvers();
+  const routes = [{ base_url: "https://preview.fixture.test/v1", model: "preview-model" }];
+  ipc.discoverConnectionProfiles.mockImplementation(async (_client, source) => {
+    if (source === "ccSwitch") throw new Error(apiKey);
+    return pending.promise;
+  });
+  await render();
+  await click("Codex");
+  await openImportTool("同步已有配置");
+  await click("开始同步");
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+  expect(document.activeElement === button("更多配置操作")).toBe(true);
+  await act(async () => pending.resolve(routes));
+  expect(element.querySelector("#connection-url").value).toBe("");
+  await openImportTool("同步已有配置");
+  await click("开始同步");
+  expect(element.querySelector('[aria-label="同步来源"]')).toBeNull();
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(element.querySelector("#connection-url").value).toBe(routes[0].base_url);
+});
+
+test("sync clears cancelled and mismatched links without saving or reading other sources", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  await openImportTool("同步已有配置");
+  const field = element.querySelector('input[aria-label="带密钥的 CC Switch 供应商链接"]');
+  await act(async () => element.querySelectorAll('[aria-label="同步来源"] input').forEach(input => input.click()));
+  expect(button("开始同步").disabled).toBe(true);
+  field.value = "ccswitch://v1/import?" + new URLSearchParams({
+    resource: "provider", app: "claude", endpoint: "https://import.fixture.test", model: "demo", apiKey,
+  });
+  await act(async () => field.dispatchEvent(new Event("input", { bubbles: true })));
+  expect(button("开始同步").disabled).toBe(false);
+  await click("开始同步");
+  expect(field.value).toBe("");
+  expect(element.textContent).toContain("请切换到 Claude Code");
+  expect(element.innerHTML).not.toContain(apiKey);
+  field.value = apiKey;
+  await click("取消");
+  expect(field.value).toBe("");
+  expect(ipc.importProvidedProfile).not.toHaveBeenCalled();
+  expect(ipc.discoverConnectionProfiles).not.toHaveBeenCalled();
+});
+
+test.each(["link", "file", "sync-paste"])("a user-supplied %s with a key saves once without a switch or a second confirmation", async source => {
+  const endpoint = "https://import.fixture.test/v1";
+  const supplied = { app: "codex", endpoint, model: "chosen-model" };
+  const profile = { base_url: endpoint, model: supplied.model };
+  const saved = { profile, id: "imported", name: "User route", keyHint: "••••", isActive: false, hasPendingChanges: false };
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(source === "link");
+  ipc.discoverConnectionProfiles.mockResolvedValue([profile]);
+  ipc.importProvidedProfile.mockImplementation(async () => {
+    ipc.listConnectionProfiles.mockResolvedValue([saved]);
+    return saved.id;
+  });
+  await render();
+  await click("Codex");
+  if (source === "link") {
+    await openImportTool("接管CC Switch导入");
+    const field = element.querySelector('input[aria-label="CC Switch 供应商链接"]');
+    field.value = "ccswitch://v1/import?" + new URLSearchParams({ resource: "provider", ...supplied, apiKey });
+    await click("导入配置");
+    expect(field.value).toBe("");
+  } else if (source === "sync-paste") {
+    await openImportTool("同步已有配置");
+    const field = element.querySelector('input[aria-label="带密钥的 CC Switch 供应商链接"]');
+    expect(field.type).toBe("password");
+    field.value = "ccswitch://v1/import?" + new URLSearchParams({ resource: "provider", ...supplied, apiKey });
+    await act(async () => field.dispatchEvent(new Event("input", { bubbles: true })));
+    expect(button("选择 JSON 配置包").disabled).toBe(true);
+    expect(ipc.importProvidedProfile).not.toHaveBeenCalled();
+    await click("开始同步");
+    expect(field.value).toBe("");
+    expect(ipc.setCcSwitchImportEnabled).not.toHaveBeenCalled();
+    expect(ipc.discoverConnectionProfiles.mock.calls).toEqual([["codex", "local"], ["codex", "ccSwitch"]]);
+  } else {
+    await openImportTool("同步已有配置");
+    const input = element.querySelector('input[type="file"]');
+    const file = new File([JSON.stringify([{ ...supplied, apiKey }])], "routes.json", { type: "application/json" });
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+    expect(ipc.importProvidedProfile).not.toHaveBeenCalled();
+    await click("开始同步");
+  }
+  expect(ipc.importProvidedProfile.mock.calls).toEqual([["codex", supplied, apiKey]]);
+  expect(ipc.queueCcSwitchImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(element.querySelector('[role="dialog"]')).toBeNull();
+  expect(element.querySelector("#connection-model").value).toBe(supplied.model);
+  expect(element.querySelector("#connection-api-key").value).toBe("");
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(element.textContent).toContain(saved.name);
+  expect(element.textContent).not.toContain("待补密钥");
+  await openImportTool("同步已有配置");
+  await click("开始同步");
+  expect(element.textContent).toContain(saved.name);
+  expect(ipc.importProvidedProfile).toHaveBeenCalledTimes(1);
+});
+
+const keyedImport = { ...provider, id: "keyed-request", hasApiKey: true, previewOnOpen: true };
+
+test("a provider with a native key needs an explicit save and can be cancelled without showing secrets", async () => {
+  latest = keyedImport;
+  await render();
+  expect(external().textContent).toContain("Claude Code · 服务商 API");
+  expect(external().textContent).toContain(host);
+  expect(external().textContent).toContain("可信来源");
+  expect(external().textContent).toContain("系统凭据库");
+  expect(external().textContent).toContain("当前连接保持不变");
+  expect(button("导入配置和密钥")).toBeTruthy();
+  expect(button("预览变更")).toBeUndefined();
+  expect(password()).toBeNull();
+  await click("隐私模式：已关闭");
+  expect(external().textContent).toContain("目标主机　已隐藏");
+  expect(element.innerHTML).not.toContain(host);
+  expect(element.innerHTML).not.toContain(keyedImport.id);
+  await click("取消");
+  expect(external()).toBeNull();
+  expect(ipc.discardConnectionImport).toHaveBeenCalledWith(keyedImport.id);
+  expect(ipc.savePendingConnectionProfile).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("a confirmed native key saves once without applying, verifying or querying the new account", async () => {
+  const preset = { id: "test", baseUrl: "https://" + host, model: "test-model", name: "Preset" };
+  const saved = { id: "imported-profile", name: "Imported route", isActive: false,
+    profile: { base_url: preset.baseUrl + "/v1", model: preset.model } };
+  ipc.getBuildFlavor.mockResolvedValue({
+    flavorId: "custom", allowCustomEndpoints: true, presets: [preset], defaultPresetId: preset.id,
+    clientPortal: { ...portal, balanceEnabled: true, clients: { codex: true } },
+  });
+  ipc.balanceWindowActive.mockResolvedValue(true);
+  ipc.queryProfileBalance.mockResolvedValue(1);
+  const late = Promise.withResolvers();
+  ipc.savePendingConnectionProfile.mockImplementationOnce(() => { latest = null; return late.promise; });
+  latest = { ...keyedImport, client: "codex" };
+  await render();
+  ipc.listConnectionProfiles.mockClear();
+  expect(ipc.savePendingConnectionProfile).not.toHaveBeenCalled();
+  const confirm = button("导入配置和密钥");
+  await act(async () => { confirm.click(); confirm.click(); window.dispatchEvent(new Event("focus")); });
+  expect(ipc.savePendingConnectionProfile.mock.calls).toEqual([[keyedImport.id]]);
+  expect(button("正在导入…").disabled).toBe(true);
+  expect(button("取消").disabled).toBe(true);
+  ipc.listConnectionProfiles.mockResolvedValue([saved]);
+  await act(async () => late.resolve(saved.id));
+  expect(external()).toBeNull();
+  expect(element.textContent).toContain("已导入配置和密钥");
+  expect(ipc.listConnectionProfiles).toHaveBeenCalledWith("codex");
+  expect(element.querySelector("#connection-mode").textContent).toContain("新建");
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+  expect(ipc.checkAppProcesses).not.toHaveBeenCalled();
+  expect(ipc.verifyConnectionPreview).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(refreshAudit).not.toHaveBeenCalled();
+  await click("已保存的配置列表");
+  await click(saved.name);
+  expect(ipc.queryProfileBalance).toHaveBeenCalledWith("codex", saved.id);
+});
+
+test("keyed import errors never expose the request or a native error message", async () => {
+  ipc.savePendingConnectionProfile.mockRejectedValueOnce(new Error(apiKey));
+  latest = { ...keyedImport, providerHost: null };
+  await render();
+  await click("导入配置和密钥");
+  expect(external()).toBeNull();
+  expect(element.textContent).toContain("未能保存配置和密钥");
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(element.innerHTML).not.toContain(keyedImport.id);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("a late native save cannot dismiss or submit a newer external request", async () => {
+  const late = Promise.withResolvers();
+  ipc.savePendingConnectionProfile.mockReturnValueOnce(late.promise);
+  latest = keyedImport;
+  await render();
+  await click("导入配置和密钥");
+  const next = { ...provider, id: "next-unkeyed", hasApiKey: false };
+  await arrive(next);
+  await act(async () => late.resolve("previous-profile"));
+  expect(external().textContent).toContain("Claude Code · 服务商 API");
+  expect(password().value).toBe("");
+  expect(button("导入配置和密钥")).toBeUndefined();
+  expect(button("预览变更").disabled).toBe(true);
+  expect(element.textContent).not.toContain("已导入配置和密钥");
+  expect(ipc.discardConnectionImport).not.toHaveBeenCalledWith(next.id);
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.savePendingConnectionProfile.mock.calls).toEqual([[keyedImport.id]]);
 });
 
 test("cold activation subscribes before discovery; a locked provider import requires local key, preview and explicit confirmation", async () => {
@@ -725,9 +1192,9 @@ test("the Windows Codex portal goes to the integrated config plugin without star
   expect(button("保存入口安装包")).toBeUndefined();
   await click("前往设置 Codex 原侧栏");
   expect(element.querySelector(".client-portal")).toBeNull();
-  expect(element.querySelector("#connection-install-plugin")).toBeTruthy();
-  expect(element.querySelector("#connection-install-plugin").checked).toBe(true);
-  await act(async () => element.querySelector('[aria-label="配置插件管理"][aria-haspopup="menu"]').click());
+  expect(element.querySelector("#connection-install-plugin")).toBeNull();
+  expect(element.querySelector(".connection-plugin-badge")?.textContent).toBe("配置插件未安装");
+  await act(async () => element.querySelector('[aria-label="更多配置操作"][aria-haspopup="menu"]').click());
   expect(button("插件安装")).toBeTruthy();
   expect(clone).not.toHaveBeenCalled();
   expect(installPlugin).not.toHaveBeenCalled();
@@ -1189,12 +1656,33 @@ test("live balance and its warning respect privacy; transient L2 failure leaves 
   await click("刷新状态");
   expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["codex", true]]);
   await act(async () => refresh.reject(new Error("unauthorized response body " + apiKey)));
-  expect(portalStatus().textContent).toContain("实时余额暂不可用");
+  expect(portalStatus().textContent).toContain("余额查询失败");
   expect(element.querySelector(".client-portal [role=alert]")).toBeNull();
   expect(element.innerHTML).not.toContain(apiKey);
   expect(button("访问官网首页")).toBeUndefined();
   await click("查看套餐");
   expect(ipc.activateClientPortalAction.mock.calls).toEqual([["codex", "balance"]]);
+});
+
+test("the provider summary hides the amount on blur and ignores a late refresh", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
+  const pending = Promise.withResolvers();
+  const live = { ...directStatus, mode: "live", balanceCny: 41.25, lowBalance: true };
+  ipc.getClientPortalStatus.mockResolvedValueOnce(live)
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce({ ...live, balanceCny: 31.95 });
+  await render();
+  await openPortal();
+  expect(portalStatus().textContent).toContain("41.25");
+  await click("刷新状态");
+  await act(async () => window.dispatchEvent(new Event("blur")));
+  await act(async () => pending.resolve(live));
+  expect(portalStatus().textContent).toContain("余额已隐藏");
+  expect(portalStatus().innerHTML).not.toMatch(/41\.25|余额较低/);
+  await focusWindow();
+  expect(portalStatus().textContent).toContain("31.95");
+  await act(async () => window.dispatchEvent(new Event("blur")));
+  expect(portalStatus().innerHTML).not.toMatch(/31\.95|余额较低/);
 });
 
 test("only confirmed invalid status exposes the homepage; rechecking and returning to official hide it", async () => {
@@ -1212,10 +1700,14 @@ test("only confirmed invalid status exposes the homepage; rechecking and returni
   expect(button("访问官网首页")).toBeUndefined();
   await act(async () => next.resolve({ ...directStatus, homepageLabel: "访问官网首页" }));
   expect(button("访问官网首页")).toBeUndefined();
+  await focusWindow();
+  expect(ipc.getClientPortalStatus).toHaveBeenCalledTimes(3);
   ipc.getClientPortalStatus.mockResolvedValueOnce(invalidStatus);
+  await act(async () => window.dispatchEvent(new Event("blur")));
   await focusWindow();
   expect(button("访问官网首页")).toBeTruthy();
   ipc.getClientPortalStatus.mockResolvedValueOnce({ ...invalidStatus, mode: "official" });
+  await act(async () => window.dispatchEvent(new Event("blur")));
   await focusWindow();
   expect(portalStatus().textContent).toContain("当前使用官方订阅");
   expect(button("访问官网首页")).toBeUndefined();
@@ -1237,7 +1729,7 @@ test("a late status result cannot reveal a previous client's homepage and Antigr
   await choosePortalClient("claude");
   await act(async () => latest.resolve(directStatus));
   await act(async () => first.resolve(invalidStatus));
-  expect(portalStatus().textContent).toContain("实时余额暂不可用");
+  expect(portalStatus().textContent).toContain("余额查询失败");
   expect(button("访问官网首页")).toBeUndefined();
   await choosePortalClient("antigravity");
   await act(async () => agStatus.resolve({ ...directStatus, mode: "official" }));
@@ -1253,7 +1745,7 @@ test("a late status result cannot reveal a previous client's homepage and Antigr
   expect(ipc.getClientPortalStatus).toHaveBeenCalledTimes(4);
 });
 
-test("returning to the same client during a probe discards its late invalid result and rechecks the current key once", async () => {
+test("duplicate focus notifications do not requeue a status read, real blur invalidates the old response", async () => {
   ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: monitoredPortal });
   const previous = Promise.withResolvers(), current = Promise.withResolvers();
   ipc.getClientPortalStatus.mockResolvedValueOnce(directStatus)
@@ -1264,6 +1756,9 @@ test("returning to the same client during a probe discards its late invalid resu
   await focusWindow();
   await focusWindow();
   expect(ipc.getClientPortalStatus.mock.calls).toEqual([["codex", false], ["codex", true]]);
+  await act(async () => window.dispatchEvent(new Event("blur")));
+  await focusWindow();
+  await focusWindow();
   await act(async () => previous.resolve(invalidStatus));
   expect(button("访问官网首页")).toBeUndefined();
   expect(portalStatus().textContent).not.toContain("密钥未生效");

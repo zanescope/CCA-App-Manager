@@ -1,6 +1,181 @@
 use super::*;
 use serde_json::Value;
 
+const THREAD: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+const OTHER: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab1";
+
+fn thread_fixture() -> (tempfile::TempDir, Fixture, PathBuf) {
+    let (tmp, f) = configured();
+    let file = f.rollout("sessions/one.jsonl", THREAD, "openai");
+    let db = f.db();
+    db.execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1, 'openai', 'one', 1, ?2)",
+        params![THREAD, file.to_str().unwrap()],
+    )
+    .unwrap();
+    let commit = prepare(&f.engine(), &f.home, Slot::Provider);
+    app_server_write(&f.home, &commit);
+    f.engine().recover_codex_live(&f.home, None).unwrap();
+    (tmp, f, file)
+}
+
+#[test]
+fn sync_thread_only_changes_the_selected_conversation_in_both_directions() {
+    let (_tmp, f, file) = thread_fixture();
+    let engine = f.engine();
+    let db = f.db();
+    let custom = f.rollout("sessions/custom.jsonl", OTHER, "third-party");
+    db.execute(
+        "INSERT INTO threads VALUES (?1, 'third-party', 'custom', 1, ?2)",
+        params![OTHER, custom.to_str().unwrap()],
+    )
+    .unwrap();
+    let before = fs::read(f.home.join("config.toml")).unwrap();
+    let sync = |slot| engine.sync_codex_thread(&f.home, THREAD, slot);
+    assert!(matches!(
+        sync(Slot::Official),
+        Err(ConnectionError::Conflict)
+    ));
+    assert!(matches!(
+        engine.sync_codex_thread(&f.home, OTHER, Slot::Provider),
+        Err(ConnectionError::Conflict)
+    ));
+    let result = sync(Slot::Provider).unwrap();
+    assert_eq!(result.slot, Slot::Provider);
+    assert_eq!(
+        (result.migrated_databases, result.migrated_rollouts),
+        (1, 1)
+    );
+    assert_file(&f.home.join("config.toml"), &before);
+    f.check_thread(THREAD, CODEX_PROVIDER_ID, "one");
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
+    assert!(matches!(
+        sync(Slot::Provider),
+        Err(ConnectionError::Conflict)
+    ));
+    f.check_thread("original", "openai", "original title");
+    assert_jsonl(
+        &f.home.join("sessions/original.jsonl"),
+        "original",
+        "openai",
+    );
+
+    let back = prepare(&engine, &f.home, Slot::Official);
+    assert!(matches!(
+        sync(Slot::Provider),
+        Err(ConnectionError::Pending)
+    ));
+    app_server_write(&f.home, &back);
+    engine.recover_codex_live(&f.home, None).unwrap();
+    assert_eq!(sync(Slot::Official).unwrap().slot, Slot::Official);
+    f.check_thread(THREAD, "openai", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    f.check_thread(OTHER, "third-party", "custom");
+    assert_jsonl(&custom, OTHER, "third-party");
+    assert_file(&f.home.join("auth.json"), AUTH);
+}
+
+#[test]
+fn sync_thread_refuses_missing_or_ambiguous_identity_and_conflicting_metadata() {
+    let (_tmp, f, file) = thread_fixture();
+    let engine = f.engine();
+    let refuse = |id| {
+        assert!(matches!(
+            engine.sync_codex_thread(&f.home, id, Slot::Provider),
+            Err(ConnectionError::Conflict)
+        ));
+        f.check_thread(THREAD, "openai", "one");
+        assert_jsonl(&file, THREAD, "openai");
+        f.check_thread("original", "openai", "original title");
+    };
+    for id in ["", "../original", "original", OTHER] {
+        refuse(id);
+    }
+    let branch = f.rollout("archived_sessions/branch.jsonl", THREAD, CODEX_PROVIDER_ID);
+    refuse(THREAD);
+    assert_jsonl(&branch, THREAD, CODEX_PROVIDER_ID);
+    fs::remove_file(branch).unwrap();
+    let db = f.db();
+    db.execute(
+        "UPDATE threads SET rollout_path='sessions/original.jsonl' WHERE id=?1",
+        [THREAD],
+    )
+    .unwrap();
+    refuse(THREAD);
+    db.execute(
+        "UPDATE threads SET rollout_path=?1 WHERE id=?2",
+        params![file.to_str().unwrap(), THREAD],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE threads SET model_provider='third-party' WHERE id=?1",
+        [THREAD],
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.sync_codex_thread(&f.home, THREAD, Slot::Provider),
+        Err(ConnectionError::Conflict)
+    ));
+    f.check_thread(THREAD, "third-party", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    db.execute(
+        "UPDATE threads SET model_provider='openai' WHERE id=?1",
+        [THREAD],
+    )
+    .unwrap();
+    fs::create_dir_all(f.home.join("sqlite")).unwrap();
+    let duplicate = Connection::open(f.home.join("sqlite/state_5.sqlite")).unwrap();
+    duplicate
+        .execute_batch("CREATE TABLE threads(id TEXT, model_provider TEXT, rollout_path TEXT);")
+        .unwrap();
+    duplicate
+        .execute(
+            "INSERT INTO threads VALUES(?1, 'openai', ?2)",
+            params![THREAD, file.to_str().unwrap()],
+        )
+        .unwrap();
+    refuse(THREAD);
+}
+
+#[test]
+fn sync_thread_does_not_write_when_the_database_is_busy() {
+    let (_tmp, f, file) = thread_fixture();
+    let db = f.db();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(matches!(
+        f.engine()
+            .sync_codex_thread(&f.home, THREAD, Slot::Provider),
+        Err(ConnectionError::Busy)
+    ));
+    db.execute_batch("ROLLBACK").unwrap();
+    f.check_thread(THREAD, "openai", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let work = root.join("connection-codex/sync-work");
+    assert!(fs::read_dir(work).unwrap().next().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_thread_refuses_a_live_writer_but_leaves_unrelated_writers_alone() {
+    let (_tmp, f, file) = thread_fixture();
+    let other = f.home.join("sessions/original.jsonl");
+    let _active = fs::OpenOptions::new().append(true).open(&other).unwrap();
+    let writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    let sync = || {
+        f.engine()
+            .sync_codex_thread(&f.home, THREAD, Slot::Provider)
+    };
+    assert!(matches!(sync(), Err(ConnectionError::Busy)));
+    f.check_thread(THREAD, "openai", "one");
+    drop(writer);
+    assert_eq!(sync().unwrap().slot, Slot::Provider);
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
+    assert_jsonl(&other, "original", "openai");
+}
+
 fn configured() -> (tempfile::TempDir, Fixture) {
     let tmp = tempfile::tempdir().unwrap();
     let fixture = Fixture::at(tmp.path());

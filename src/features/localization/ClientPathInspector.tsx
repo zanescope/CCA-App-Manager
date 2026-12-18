@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
+import { cleanDisplayPath } from "../../shared/format";
 import { maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { CheckIcon, CopyIcon } from "../../ui/Icons";
@@ -10,7 +11,7 @@ import {
   formatClientInstallKind,
   formatClientInstallKindTooltip,
   installedClientVersion,
-  needsPortableCopy,
+  localizationTarget,
   type ClientKey,
 } from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
@@ -21,13 +22,6 @@ interface ClientPathInspectorProps {
   actions: LocalizationController;
   onCodexPortableClone?: (sourceRoot: string | null) => Promise<void>;
   onClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
-}
-
-function cleanDisplayPath(raw: string | null): string | null {
-  if (!raw) return null;
-  if (raw.startsWith("\\\\?\\UNC\\")) return `\\\\${raw.slice(8)}`;
-  if (raw.startsWith("\\\\?\\")) return raw.slice(4);
-  return raw;
 }
 
 export function ClientPathInspector({
@@ -43,37 +37,15 @@ export function ClientPathInspector({
   const isCodex = client === "codex";
   const isClaude = client === "claude";
 
-  const detected = isCodex
-    ? Boolean(scan?.codex.detected)
-    : isClaude
-      ? Boolean(scan?.claude.detected)
-      : Boolean(scan?.antigravity.detected);
-
-  const installRoot = isCodex
-    ? (scan?.codex.installRoot ?? null)
-    : isClaude
-      ? (scan?.claude.installRoot ?? null)
-      : (scan?.antigravity.installRoot ?? null);
-
-  const asarPath = isCodex
-    ? (scan?.codex.asarPath ?? null)
-    : isClaude
-      ? (scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-      : (scan?.antigravity.asarPath ?? null);
-
+  const {
+    detected, installRoot, asarPath, hasBackup, autoPortable: showPortableClone, canBackup,
+  } = localizationTarget(client, scan);
   const version = installedClientVersion(client, scan);
-
-  const hasBackup = isCodex
-    ? Boolean(scan?.codex.hasBackup)
-    : isClaude
-      ? Boolean(scan?.claude.hasBackup)
-      : Boolean(scan?.antigravity.hasBackup);
 
   const maskedRoot = maskUrlOrPathField(cleanDisplayPath(installRoot), privacyMode);
   const maskedAsar = maskUrlOrPathField(cleanDisplayPath(asarPath), privacyMode);
   const preview =
     actions.asarPreview && asarPath && actions.asarPreview.path === asarPath ? actions.asarPreview : null;
-  const showPortableClone = needsPortableCopy(client, scan);
 
   return (
     <section className="card card-compact" aria-label="路径与 ASAR 详情">
@@ -166,8 +138,8 @@ export function ClientPathInspector({
         <BusyButton
           busyKey={`${client}:Backup`}
           className="btn btn-sm"
-          disabled={!asarPath || (isClaude && scan?.claude.installKind === "msix-store")}
-          onAction={() => actions.handleBackup(client, asarPath)}
+          disabled={!canBackup}
+          onAction={() => actions.handleBackup(client, asarPath, installRoot)}
         >
           手动备份原版
         </BusyButton>

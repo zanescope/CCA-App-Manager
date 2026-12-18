@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -184,6 +185,56 @@ pub fn prepare(
         previous,
         HistoryOrigin::default(),
     )
+}
+
+// The sidebar calls this operation synchronously in the Electron main process.
+// Bound discovery and backup together. Once publishing, always finish or roll back.
+const THREAD_PREPARE_BUDGET: Duration = Duration::from_secs(2);
+
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+    }
+    Ok(())
+}
+
+/// Migrate exactly one unloaded local thread. Do not reuse the all-history plan:
+/// it permits sibling rollouts and follows moved files during recovery.
+pub(crate) fn sync_thread(home: &Path, work: &Path, id: &str, from: &str, to: &str) -> Result<()> {
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return Err(HistoryError::Conflict);
+    }
+    let deadline = Instant::now() + THREAD_PREPARE_BUDGET;
+    let path = rollout::unique_thread_path(home, id, deadline)?;
+    let header = rollout::read_header(&path)?.ok_or(HistoryError::Conflict)?;
+    if header.id != id || header.provider.value()?.as_deref().unwrap_or("openai") != from {
+        return Err(HistoryError::Conflict);
+    }
+    let change = Change {
+        id: header.id,
+        before: header.provider,
+        after: JsonProvider(Some(
+            serde_json::to_string(to).map_err(|_| HistoryError::Format)?,
+        )),
+    };
+    let tag = tx_engine::next_tx_id("history");
+    let mut replaced = false;
+    let result = database::update_thread(home, work, id, &path, (from, to), deadline, || {
+        rollout::apply(&path, &change, true, &tag)?;
+        replaced = true;
+        Ok(())
+    });
+    if replaced && result.is_err() {
+        // SQLite commit failed after the atomic rename. Restore only this
+        // provider token; never overwrite other threads from the snapshot.
+        rollout::apply(&path, &change, false, &tag)?;
+    }
+    result
 }
 
 /// Prepare a separately sealed, replayable delta for sessions created while a committed

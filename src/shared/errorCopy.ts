@@ -30,7 +30,7 @@ const FAILURE_COPY: Record<FailureCode, string> = {
   integrity_mismatch: "安装包或关键文件完整性校验未通过，请核对文件后重试。",
   unsafe_path: "目标路径存在符号链接或不在受信任目录范围内，已拦截操作。",
   permission: "缺少读写目标目录的权限，请检查目录归属或改选可写路径。",
-  timeout: "网络连接超时，请检查网络或代理设置后重试。",
+  timeout: "操作超时，请稍后重试。如涉及网络请求，请检查网络或代理设置。",
   network: "网络请求失败或重定向被安全策略拦截，请检查网络后重试。",
   precondition_failed: "当前安装状态不满足操作前提，请刷新扫描或查看详情。",
   unknown: "操作未能完成，请展开技术详情排查后重试。",
@@ -105,7 +105,11 @@ export function formatFailureBanner(actionPrefix: string, cause: unknown): strin
 /** Compatibility for legacy plain text. Structured IPC responses carry their own code. */
 export function classifyFailureCode(raw: string): FailureCode {
   const lower = raw.toLowerCase();
+  if (/未能关闭目标进程/.test(raw) && /权限不足|系统拒绝|拒绝访问/.test(raw)) {
+    return "permission";
+  }
   if (
+    /窗口已关闭，后台进程|关闭期间出现了新的目标进程|目标窗口尚未退出|无法确认同名进程的安装位置|仍有目标进程未能自动关闭/.test(raw) ||
     raw.includes("正在运行") ||
     raw.includes("请先完全退出") ||
     (lower.includes("process") && raw.includes("退出"))
@@ -203,7 +207,24 @@ export function classifyFailureCode(raw: string): FailureCode {
 export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSurface {
   const { code: structuredCode, raw } = extractStructuredError(cause);
   const code = structuredCode ?? classifyFailureCode(raw);
-  const baseMessage = FAILURE_COPY[code];
+  if (code === "process_running" && actionPrefix?.startsWith("关闭 ")) {
+    const client = actionPrefix.slice(3).replace(/ 失败$/, "");
+    const reason = raw.includes("无法确认同名进程")
+      ? "无法确认同名进程属于此安装，未对它执行关闭操作。"
+      : raw.includes("关闭期间出现了新的目标进程")
+        ? "退出时检测到新进程，请检查是否有程序重新启动了客户端。"
+        : raw.includes("窗口已关闭")
+          ? "窗口已关闭，后台进程还未退出。请稍后重试。"
+          : "尚未完全退出，请检查客户端是否有待确认的提示。";
+    return { code, message: client + " " + reason, detail: raw, recoverable: true };
+  }
+  const baseMessage = code === "permission" && /(?:未能关闭目标进程|疑似目标进程正在运行)/.test(raw)
+    ? (raw.includes("疑似目标进程")
+      ? "无法确认进程所属的安装位置。请从客户端退出后重试。"
+      : "系统拒绝了关闭进程的请求。请从客户端退出后重试。")
+    : code === "permission" && actionPrefix?.startsWith("关闭 ")
+      ? "退出流程遇到访问限制，请核对技术详情后重试。"
+      : FAILURE_COPY[code];
   const message = actionPrefix ? `${actionPrefix}：${baseMessage}` : baseMessage;
   const detail = raw && raw !== baseMessage && raw !== message ? raw : null;
   return {
@@ -265,6 +286,9 @@ export function isSignatureFailedError(cause: unknown): boolean {
 export function inferClientFromProcessError(
   cause: unknown,
 ): "claude" | "codex" | "antigravity" | null {
+  // The user already requested shutdown. A second close-only prompt cannot
+  // resume their original operation or identify an unverified process.
+  if (typeof cause === "string" && /^关闭 [^：:\n]+失败[：:]/.test(cause)) return null;
   const surface = resolveFailure(cause);
   const names = extractRunningProcessNames(cause).map((name) => name.toLowerCase());
   const hay = `${names.join(" ")} ${surface.message} ${surface.detail ?? ""}`.toLowerCase();
@@ -284,12 +308,23 @@ export function parseStatusBanner(statusMessage: string): {
   detail: string | null;
   code: FailureCode | null;
 } {
-  const match = statusMessage.match(/^([^：:\n]{2,24}失败)[：:]\s*([\s\S]+)$/);
-  if (!match) {
-    return { isError: false, primary: statusMessage, detail: null, code: null };
-  }
+  const info = { isError: false, primary: statusMessage, detail: null, code: null };
+  const match = statusMessage.match(/^([^：:\n]+)[：:]\s*([\s\S]+)$/);
+  if (!match) return info;
   const [, prefix, rawDetail] = match;
+  const action = prefix.match(/^(.{2,24})失败$/)?.[1];
+  // A portable copy can finish before localization is cancelled, leaving a retry hint as the prefix.
+  if (!action && !rawDetail.startsWith("{")) return info;
   const surface = resolveFailure(rawDetail, prefix);
+  if (surface.code === "operation_cancelled") {
+    return {
+      isError: false,
+      primary: action ? `${action}已取消。` : FAILURE_COPY.operation_cancelled,
+      detail: null,
+      code: surface.code,
+    };
+  }
+  if (!action) return info;
   return {
     isError: true,
     primary: surface.message,

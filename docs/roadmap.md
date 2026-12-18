@@ -2,6 +2,8 @@
 
 [架构设计](ARCHITECTURE.md) · [安装生命周期](design/lifecycle.md) · [文件事务与恢复](design/transactions.md) · [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · [M2.5 架构整固](design/architecture-review-m2.5.md) · [模型核验](design/verification.md)
 
+M4 的下一步见 [macOS 实机交接（2026-12-18）](acceptance/macos-handoff-2026-12-18.md)。CCA 管理器 1.x.x 没有 Apple Developer ID，先验收真实下载、首启和升级。2.x.x 计划接入 Developer ID Application 签名、公证和装订，增验从 1.x.x 升级后的凭据访问。[初始盘点与 29 项用例](acceptance/macos-readiness-2026-12-18.md)保留处理前的依据。
+
 ## 自动化回归测试套件
 
 套件 A、B、C 在隔离的临时目录中使用模拟的 Electron 客户端环境运行，绝不改动开发者本机的真实软件；套件 D、E 的联网与安装测试使用本机回环模拟服务，系统安装程序则使用可模拟不同退出状态的测试替身。各套件按对应里程碑逐步交付：
@@ -31,7 +33,7 @@
 - 套件 C 状态机与跨进程移交测试：[electron-state/src/tests.rs](../crates/engines/electron-state/src/tests.rs) · [electron-state/tests/multiprocess_lock.rs](../crates/engines/electron-state/tests/multiprocess_lock.rs)
 - 通用事务与路径锁边界测试：[tx-engine/src/journal.rs](../crates/foundation/tx-engine/src/journal.rs) · [tx-engine/src/shared_state.rs](../crates/foundation/tx-engine/src/shared_state.rs)
 - 审计日志持久化写入、去重与损坏尾部修复测试：[workbench/src/audit_store.rs](../crates/workbench/src/audit_store.rs)
-- 套件 D 模型核验：[L0 防重定向与响应结构](../crates/engines/verifier/src/lib.rs) · [L1–L3 回环协议与统计](../crates/engines/verifier/tests/evidence.rs) · [Tab 4 的 Windows WebView2 整链](../src-tauri/tests/deep_verification_webview.rs)
+- 套件 D 模型核验：[L0 防重定向与响应结构](../crates/engines/verifier/src/lib.rs) · [L1–L3 回环协议与统计](../crates/engines/verifier/tests/evidence.rs) · [模型核验的 Windows WebView2 整链](../src-tauri/tests/deep_verification_webview.rs)
 
 ## 分阶段交付计划
 

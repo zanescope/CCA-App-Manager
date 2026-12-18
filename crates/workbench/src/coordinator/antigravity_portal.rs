@@ -18,7 +18,7 @@ use adapter_antigravity::portal_patch::{
     plan_antigravity_portal_strip_file, AntigravityPortalConfig,
 };
 use adapter_antigravity::{
-    validate_https_endpoint, AntigravityGatewayRoute, AntigravityGatewayWireProtocol,
+    gateway::normalize_gateway_url, AntigravityGatewayRoute, AntigravityGatewayWireProtocol,
 };
 use fs_guard::is_symlink_or_reparse;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,7 @@ pub struct AntigravityPortalRemoveResult {
 /// Optional brand visuals and allowlisted web links compiled from the build flavor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AntigravityPortalExtras {
+    pub balance_helper: Option<(String, String)>,
     pub badge_icon_data_url: Option<String>,
     pub theme_accent: Option<String>,
     pub actions: Vec<AntigravityPortalWebAction>,
@@ -89,34 +90,6 @@ impl OperationCoordinator {
             &tx_id,
             OperationPhase::Committing,
         );
-        let state_path = self.antigravity_portal_route_state_path();
-        if let Some(parent) = state_path.parent() {
-            if fs::symlink_metadata(parent).is_ok() && is_symlink_or_reparse(parent).unwrap_or(true)
-            {
-                return Err(WorkbenchError::new(
-                    ErrorCode::UnsafePath,
-                    "Antigravity 路由状态目录为符号链接或重解析点，已拒绝写入。",
-                ));
-            }
-            tx_engine::create_synced_directories(parent)?;
-        }
-        let lock_root = state_path
-            .parent()
-            .unwrap_or_else(|| self.shared_state.base_dir());
-        let _lock = self.shared_state.try_acquire_lock(
-            lock_root,
-            &self.flavor_id,
-            &tx_id,
-            "antigravity-route-save",
-        )?;
-        if fs::symlink_metadata(&state_path).is_ok()
-            && is_symlink_or_reparse(&state_path).unwrap_or(true)
-        {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
-            ));
-        }
         let state = match route {
             None => AntigravityPortalRouteState {
                 slot: "official".into(),
@@ -130,21 +103,7 @@ impl OperationCoordinator {
                 tier_flash_lite: String::new(),
             },
             Some(r) => {
-                let clean_url = validate_https_endpoint(&r.base_url)?;
-                let normalized_url = match r.wire_protocol {
-                    AntigravityGatewayWireProtocol::OpenAi => {
-                        let after = clean_url.split_once("://").map(|(_, s)| s).unwrap_or("");
-                        if after.contains('/') {
-                            clean_url
-                        } else {
-                            format!("{clean_url}/v1")
-                        }
-                    }
-                    AntigravityGatewayWireProtocol::GenAi => clean_url
-                        .strip_suffix("/v1beta")
-                        .map(|s| s.trim_end_matches('/').to_string())
-                        .unwrap_or(clean_url),
-                };
+                let normalized_url = normalize_gateway_url(&r.base_url, r.wire_protocol)?;
                 if secret_ref.trim().is_empty() || secret_ref.chars().any(char::is_control) {
                     return Err(WorkbenchError::precondition(
                         "网关密钥引用不能为空或包含控制字符。",
@@ -163,7 +122,7 @@ impl OperationCoordinator {
                 }
             }
         };
-        tx_engine::write_atomic_json(&state_path, &state, &tx_id)?;
+        let state_path = self.write_antigravity_route(&state, &tx_id, None)?;
         guard.transition(OperationPhase::Finishing)?;
         Ok(state_path)
     }
@@ -183,59 +142,14 @@ impl OperationCoordinator {
             Some("genai") => AntigravityGatewayWireProtocol::GenAi,
             _ => AntigravityGatewayWireProtocol::OpenAi,
         };
-        let clean_url = validate_https_endpoint(&profile.base_url)?;
-        let normalized_url = match wire_protocol {
-            AntigravityGatewayWireProtocol::OpenAi => {
-                let after = clean_url.split_once("://").map(|(_, s)| s).unwrap_or("");
-                if after.contains('/') {
-                    clean_url.clone()
-                } else {
-                    format!("{clean_url}/v1")
-                }
-            }
-            AntigravityGatewayWireProtocol::GenAi => clean_url
-                .strip_suffix("/v1beta")
-                .map(|s| s.trim_end_matches('/').to_string())
-                .unwrap_or_else(|| clean_url.clone()),
-        };
-        let host_label = clean_url
+        let normalized_url = normalize_gateway_url(&profile.base_url, wire_protocol)?;
+        let host_label = normalized_url
             .split_once("://")
             .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
             .unwrap_or("")
             .trim()
             .to_string();
-        if persist_secret {
-            ::connections::vault::write_antigravity_portal_secret(api_key)?;
-        }
         let tx_id = tx_engine::next_tx_id("ag-route-sync");
-        let state_path = self.antigravity_portal_route_state_path();
-        if let Some(parent) = state_path.parent() {
-            if fs::symlink_metadata(parent).is_ok() && is_symlink_or_reparse(parent).unwrap_or(true)
-            {
-                return Err(WorkbenchError::new(
-                    ErrorCode::UnsafePath,
-                    "Antigravity 路由状态目录为符号链接或重解析点，已拒绝写入。",
-                ));
-            }
-            tx_engine::create_synced_directories(parent)?;
-        }
-        let lock_root = state_path
-            .parent()
-            .unwrap_or_else(|| self.shared_state.base_dir());
-        let _lock = self.shared_state.try_acquire_lock(
-            lock_root,
-            &self.flavor_id,
-            &tx_id,
-            "antigravity-route-save",
-        )?;
-        if fs::symlink_metadata(&state_path).is_ok()
-            && is_symlink_or_reparse(&state_path).unwrap_or(true)
-        {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
-            ));
-        }
         let state = AntigravityPortalRouteState {
             slot: if slot == "provider" {
                 "provider".into()
@@ -255,7 +169,53 @@ impl OperationCoordinator {
             tier_flash: String::new(),
             tier_flash_lite: String::new(),
         };
-        tx_engine::write_atomic_json(&state_path, &state, &tx_id)?;
+        self.write_antigravity_route(&state, &tx_id, persist_secret.then_some(api_key))
+    }
+
+    fn write_antigravity_route(
+        &self,
+        state: &AntigravityPortalRouteState,
+        tx_id: &str,
+        secret: Option<&str>,
+    ) -> Result<PathBuf, WorkbenchError> {
+        if !self.antigravity_route_mirror {
+            return Err(WorkbenchError::precondition(
+                "当前平台或发行版未启用 Antigravity 进程内插件的线路同步。",
+            ));
+        }
+        let state_path = self.antigravity_portal_route_state_path();
+        if let Some(parent) = state_path.parent() {
+            if fs::symlink_metadata(parent).is_ok() && is_symlink_or_reparse(parent).unwrap_or(true)
+            {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "Antigravity 路由状态目录为符号链接或重解析点，已拒绝写入。",
+                ));
+            }
+            tx_engine::create_synced_directories(parent)?;
+        }
+        let lock_root = state_path
+            .parent()
+            .unwrap_or_else(|| self.shared_state.base_dir());
+        let _lock = self.shared_state.try_acquire_lock(
+            lock_root,
+            &self.flavor_id,
+            tx_id,
+            "antigravity-route-save",
+        )?;
+        if fs::symlink_metadata(&state_path).is_ok()
+            && is_symlink_or_reparse(&state_path).unwrap_or(true)
+        {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
+            ));
+        }
+        // Never update a shared credential before path checks and the route lock.
+        if let Some(key) = secret {
+            ::connections::vault::write_antigravity_portal_secret(key)?;
+        }
+        tx_engine::write_atomic_json(&state_path, state, tx_id)?;
         Ok(state_path)
     }
 
@@ -294,6 +254,39 @@ impl OperationCoordinator {
         extras: AntigravityPortalExtras,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
+        let route_state_path = self.antigravity_portal_route_state_path();
+        let config = AntigravityPortalConfig {
+            brand_name: brand_name.trim().to_string(),
+            route_state_path: route_state_path.display().to_string(),
+            balance_endpoint_url,
+            balance_helper: extras.balance_helper,
+            website_url,
+            allow_route_switch,
+            badge_icon_data_url: extras.badge_icon_data_url,
+            theme_accent: extras.theme_accent,
+            actions: extras.actions,
+        };
+
+        self.apply_antigravity_portal_config(asar_path, config, probe)
+    }
+
+    /// Use the same distribution configuration as the read-only plugin check.
+    pub fn apply_antigravity_portal_config(
+        &self,
+        asar_path: &Path,
+        config: AntigravityPortalConfig,
+        probe: &dyn ProcessProbe,
+    ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
+        if config.route_state_path
+            != self
+                .antigravity_portal_route_state_path()
+                .display()
+                .to_string()
+        {
+            return Err(WorkbenchError::precondition(
+                "Antigravity 线路状态路径不匹配。",
+            ));
+        }
         if self.flavor_id.eq_ignore_ascii_case("community") {
             return Err(WorkbenchError::precondition(
                 "社区开源版禁止植入进程内客户端入口。",
@@ -329,18 +322,6 @@ impl OperationCoordinator {
         )?;
         let lock = &session.locks.install;
         let pure_target = &session.target;
-
-        let route_state_path = self.antigravity_portal_route_state_path();
-        let config = AntigravityPortalConfig {
-            brand_name: brand_name.trim().to_string(),
-            route_state_path: route_state_path.display().to_string(),
-            balance_endpoint_url,
-            website_url,
-            allow_route_switch,
-            badge_icon_data_url: extras.badge_icon_data_url,
-            theme_accent: extras.theme_accent,
-            actions: extras.actions,
-        };
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
@@ -383,11 +364,15 @@ impl OperationCoordinator {
                     files: vec![],
                     note: "Antigravity 进程内固定底栏幂等复核通过（零字节重写）".into(),
                 })?;
+                self.remember_compatibility(
+                    &session.target,
+                    crate::compatibility::Change::Plugin(true),
+                );
                 return Ok(AntigravityPortalApplyResult {
                     tx_id,
                     already_up_to_date: true,
                     touched_entries: plan.touched_entries,
-                    route_state_path: route_state_path.display().to_string(),
+                    route_state_path: config.route_state_path,
                 });
             }
             return Err(WorkbenchError::new(
@@ -420,11 +405,12 @@ impl OperationCoordinator {
         .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
 
         session.enter_finishing()?;
+        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(true));
         Ok(AntigravityPortalApplyResult {
             tx_id,
             already_up_to_date: false,
             touched_entries: plan.touched_entries,
-            route_state_path: route_state_path.display().to_string(),
+            route_state_path: config.route_state_path,
         })
     }
 
@@ -471,6 +457,10 @@ impl OperationCoordinator {
         let (has_portal, has_i18n) = inspect_antigravity_portal_state(&pure_target.primary_asar)?;
         if !has_portal {
             session.enter_finishing()?;
+            self.remember_compatibility(
+                &session.target,
+                crate::compatibility::Change::Plugin(false),
+            );
             return Ok(AntigravityPortalRemoveResult {
                 tx_id,
                 preserved_localization: has_i18n,
@@ -504,6 +494,10 @@ impl OperationCoordinator {
                 .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
             }
             session.enter_finishing()?;
+            self.remember_compatibility(
+                &session.target,
+                crate::compatibility::Change::Plugin(false),
+            );
             return Ok(AntigravityPortalRemoveResult {
                 tx_id,
                 preserved_localization: true,
@@ -525,6 +519,7 @@ impl OperationCoordinator {
         .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
 
         session.enter_finishing()?;
+        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(false));
         Ok(AntigravityPortalRemoveResult {
             tx_id,
             preserved_localization: false,
@@ -538,6 +533,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn route_mirror_requires_a_supported_platform_and_explicit_build_capability() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (flavor, enabled) in [("community", true), ("fixture", false), ("fixture", true)] {
+            let c = OperationCoordinator::new(
+                SharedStateRoot::with_base_dir(tmp.path().join("shared")),
+                PathGuard::empty(),
+                AuditStore::open(tmp.path().join("audit.jsonl")),
+                flavor,
+            )
+            .with_antigravity_route_mirror(enabled);
+            assert_eq!(
+                c.antigravity_route_mirror,
+                cfg!(windows) && flavor == "fixture" && enabled
+            );
+            if !c.antigravity_route_mirror {
+                assert!(c
+                    .save_antigravity_gateway_route_state(None, "", "")
+                    .is_err());
+                assert!(!c.antigravity_portal_route_state_path().exists());
+            }
+        }
+    }
+
+    #[test]
     fn sync_antigravity_portal_route_writes_non_secret_metadata_for_official_and_provider_slots() {
         let tmp = tempfile::tempdir().unwrap();
         let coordinator = OperationCoordinator::new(
@@ -545,7 +564,8 @@ mod tests {
             PathGuard::empty(),
             AuditStore::open(tmp.path().join("audit.jsonl")),
             "fixture",
-        );
+        )
+        .with_antigravity_route_mirror(true);
         let secret = "sk-fixture-secret-must-never-hit-json";
         let profile = ::connections::ProviderProfile {
             base_url: "https://gateway.example.com".into(),
@@ -557,6 +577,16 @@ mod tests {
             wire_protocol: Some("openai".into()),
         };
 
+        if !cfg!(windows) {
+            assert!(coordinator
+                .sync_antigravity_portal_route_from_profile("official", &profile, secret, false)
+                .is_err());
+            assert!(coordinator
+                .save_antigravity_gateway_route_state(None, "", "")
+                .is_err());
+            assert!(!coordinator.antigravity_portal_route_state_path().exists());
+            return;
+        }
         let path = coordinator
             .sync_antigravity_portal_route_from_profile("official", &profile, secret, false)
             .unwrap();

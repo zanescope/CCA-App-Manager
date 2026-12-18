@@ -23,9 +23,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tx_engine::{
     atomic_replace_file_with_tx_id, checked_path, create_synced_directories,
-    discover_pending_journals_readonly, file_sha256_hex, retry_transient_fs, sha256_hex,
-    sync_parent, tx_scoped_sibling_path, validate_id, write_atomic_json, write_synced_bytes,
-    AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard,
+    discover_pending_journals_readonly, file_sha256_hex, is_sha256_hex, retry_transient_fs,
+    sha256_hex, sync_parent, tx_scoped_sibling_path, validate_id, write_atomic_json,
+    write_synced_bytes, AuditRecord, AuditSink, SharedStateRoot, TargetLockGuard,
 };
 
 use crate::archive::{extract_zip_file_safely, ExtractLimits};
@@ -154,6 +154,12 @@ pub struct DirPublishJournal {
     pub verified_store_credential: Option<VerifiedStoreCredential>,
 }
 
+impl VerifiedStoreCredential {
+    fn is_well_formed(&self) -> bool {
+        !self.publisher.trim().is_empty() && is_sha256_hex(&self.blockmap_sha256)
+    }
+}
+
 impl DirPublishJournal {
     /// Upgrade only the original ZIP format; a missing kind in v2 is corruption.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -198,21 +204,12 @@ impl DirPublishJournal {
                 if jrn
                     .verified_store_credential
                     .as_ref()
-                    .is_none_or(|verified| {
-                        !verified.publisher.trim().is_empty()
-                            && verified.blockmap_sha256.len() == 64
-                            && verified
-                                .blockmap_sha256
-                                .bytes()
-                                .all(|byte| byte.is_ascii_hexdigit())
-                    }) => {}
+                    .is_none_or(VerifiedStoreCredential::is_well_formed) => {}
             (2, Some(PublishKind::StoreClone { provenance_payload }), previous)
-                if jrn.app_id == "codex"
+                if matches!(jrn.app_id.as_str(), "codex" | "claude")
                     && (previous || jrn.phase != DirPublishPhase::OldMovedAside)
                     && match (&jrn.previous_old_fingerprint, previous) {
-                        (Some(fp), true) => {
-                            fp.len() == 64 && fp.bytes().all(|c| c.is_ascii_hexdigit())
-                        }
+                        (Some(fp), true) => is_sha256_hex(fp),
                         (None, false) => true,
                         _ => false,
                     }
@@ -223,14 +220,7 @@ impl DirPublishJournal {
                     && provenance_payload
                         .verified_credential
                         .as_ref()
-                        .is_none_or(|verified| {
-                            !verified.publisher.trim().is_empty()
-                                && verified.blockmap_sha256.len() == 64
-                                && verified
-                                    .blockmap_sha256
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_hexdigit())
-                        }) => {}
+                        .is_none_or(VerifiedStoreCredential::is_well_formed) => {}
             _ => {
                 return Err(InstallerError::ManualReviewRequired(
                     "目录发布日志的 schemaVersion、publishKind 或安装代际不一致，已保留恢复记录。"
@@ -404,8 +394,10 @@ pub fn write_owned_files_manifest(staging_dir: &Path) -> Result<()> {
 
 fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
     let manifest_path = dir.join(OWNED_FILES_MANIFEST_NAME);
-    if fs::symlink_metadata(&manifest_path).is_err() {
-        return Ok(None);
+    match fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
     }
     if is_symlink_or_reparse(&manifest_path)? {
         return Err(InstallerError::UnsafePath(format!(
@@ -414,7 +406,9 @@ fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
         )));
     }
     if !manifest_path.is_file() {
-        return Ok(None);
+        return Err(InstallerError::UnsafePath(
+            manifest_path.display().to_string(),
+        ));
     }
     let raw = fs::read_to_string(&manifest_path)?;
     let mut set = BTreeSet::new();
@@ -436,6 +430,68 @@ fn load_owned_files_manifest(dir: &Path) -> Result<Option<BTreeSet<String>>> {
         set.insert(normalize_manifest_key(&normalized));
     }
     Ok(Some(set))
+}
+
+// Windows shortcuts install this pair *after* the ZIP ownership manifest is sealed.
+// Recognize only the CCA wrapper and its two-line descriptor pointing at an owned GUI.
+// The filenames alone are insufficient and a preview must never rewrite the manifest.
+fn has_codex_launcher_pair(dir: &Path, owned: &BTreeSet<String>) -> Result<bool> {
+    const MARKER: &[u8] = b"CCA_PORTABLE_LAUNCHER_V1_4e7b9a21";
+    let launcher = dir.join("LaunchCodex.exe");
+    let config = dir.join("cca-portable-launch.txt");
+    for (path, limit) in [(&launcher, 2 * 1024 * 1024), (&config, 128)] {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(false);
+        };
+        if !meta.is_file() || meta.len() > limit || is_symlink_or_reparse(path)? {
+            return Ok(false);
+        }
+    }
+    let config = fs::read(config)?;
+    let Ok(text) = std::str::from_utf8(&config) else {
+        return Ok(false);
+    };
+    let Some((target, flag)) = text.split_once('\n') else {
+        return Ok(false);
+    };
+    if !matches!(flag, "require-cli=0\n" | "require-cli=1\n")
+        || !matches!(
+            target.to_ascii_lowercase().as_str(),
+            "codex.exe" | "chatgpt.exe" | "app/codex.exe" | "app/chatgpt.exe"
+        )
+        || !owned.contains(&normalize_manifest_key(target))
+    {
+        return Ok(false);
+    }
+    let bytes = fs::read(launcher)?;
+    Ok(bytes.starts_with(b"MZ") && bytes.windows(MARKER.len()).any(|w| w == MARKER))
+}
+
+/// Uninstall has no replacement tree or user-file migration step. For packages
+/// carrying an ownership manifest, fail before removing any newly added files.
+/// Legacy copies predate the manifest and still rely on the install-root guards.
+pub fn ensure_no_unowned_files(dir: &Path, app_id: &str) -> Result<()> {
+    checked_path(dir)?;
+    let Some(mut owned) = load_owned_files_manifest(dir)? else {
+        return Ok(());
+    };
+    let mut files = Vec::new();
+    collect_relative_regular_files(dir, dir, &mut files)?;
+    if app_id == "codex" && has_codex_launcher_pair(dir, &owned)? {
+        owned.insert(normalize_manifest_key("LaunchCodex.exe"));
+        owned.insert(normalize_manifest_key("cca-portable-launch.txt"));
+    }
+    let extra = files
+        .iter()
+        .filter(|rel| !owned.contains(&normalize_manifest_key(rel)))
+        .count();
+    if extra > 0 {
+        return Err(InstallerError::PreconditionFailed(format!(
+            "便携应用目录 {} 内有 {extra} 个文件未列入安装清单。为保护个人文件，已中止卸载，请将这些文件移出后重新预览。",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Before removing `old_backup_dir` after a successful upgrade, inspect `cca-owned-files.txt`
@@ -487,8 +543,7 @@ fn preserve_unowned_user_files_before_cleanup(
         if let Some(dst_parent) = dst.parent() {
             create_synced_directories(dst_parent)?;
         }
-        let bytes = fs::read(&src)?;
-        let src_sha = sha256_hex(&bytes);
+
         if fs::symlink_metadata(&dst).is_ok() {
             if is_symlink_or_reparse(&dst)? || !dst.is_file() {
                 return Err(InstallerError::UnsafePath(format!(
@@ -496,7 +551,7 @@ fn preserve_unowned_user_files_before_cleanup(
                     dst.display()
                 )));
             }
-            if file_sha256_hex(&dst)? == src_sha {
+            if file_sha256_hex(&dst)? == file_sha256_hex(&src)? {
                 continue;
             }
         }
@@ -507,7 +562,7 @@ fn preserve_unowned_user_files_before_cleanup(
             }
             let _ = retry_transient_fs(|| fs::remove_file(&tmp));
         }
-        write_synced_bytes(&tmp, &bytes)?;
+        tx_engine::copy_synced_with_hash(&src, &tmp)?;
         atomic_replace_file_with_tx_id(&tmp, &dst, tx_id)?;
     }
     Ok(Some(preserved_root))
@@ -541,6 +596,33 @@ fn validate_journal_paths(
         ));
     }
     Ok((expected_new, expected_old))
+}
+
+/// Reserve only a fresh staging sibling. Never adopt an existing directory
+/// as transaction-owned, even if the caller reused a transaction ID.
+pub fn begin_directory_staging(lock: &TargetLockGuard, journal: &DirPublishJournal) -> Result<()> {
+    let (stage, old) = validate_journal_paths(lock, journal)?;
+    let marker = dir_publish_marker(lock);
+    if journal.phase != DirPublishPhase::Staging
+        || marker.try_exists()?
+        || stage.try_exists()?
+        || old.try_exists()?
+    {
+        return Err(InstallerError::PreconditionFailed(
+            "发布记录或暂存、备份目录已存在，已停止以保留原文件。".into(),
+        ));
+    }
+    if let Some(parent) = stage.parent() {
+        create_synced_directories(parent)?;
+    }
+    write_atomic_json(&marker, journal, &format!("pub-{}", journal.tx_id))?;
+    if let Err(err) = fs::create_dir(&stage) {
+        // Creation failed. This operation does not own anything at this path.
+        remove_marker(&marker)?;
+        return Err(err.into());
+    }
+    sync_parent(&stage)?;
+    Ok(())
 }
 
 fn retire_previous_generation(
@@ -1377,7 +1459,7 @@ pub fn publish_portable_zip_controlled_with_hooks(
         preserved_user_files_dir: None,
         verified_store_credential: None,
     };
-    write_atomic_json(&marker, &jrn, &format!("pub-{tx_id}"))?;
+    begin_directory_staging(&lock, &jrn)?;
 
     // Extract safely into `staging_dir` and run optional client-specific validation (which may also
     // return the real detected app version and any cryptographically verified MSIX Store credential

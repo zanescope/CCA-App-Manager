@@ -2,10 +2,11 @@ import { memo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
-  isGitHubHostedUrl,
-  resolveI18nPackMirrorPrefix,
+  resolveI18nPackRoute,
   type DownloadSourceProfile,
 } from "../lifecycle/catalogSources";
+import { CLIENT_DISPLAY_NAMES } from "./clientMetadata";
+import { describePackSources, groupPackVersions, packSourceLabel } from "./packVersions";
 import type { LocalizationController } from "./useLocalization";
 
 export interface PackUpdaterCardProps {
@@ -30,19 +31,9 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
   const [manifestUrlInput, setManifestUrlInput] = useState(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL);
   const [manifestShaInput, setManifestShaInput] = useState("");
   const { activePacks, handleRefreshActivePacks, handleSyncRemotePacks, handleClearOverridePacks } = actions;
-  const overrideCount = activePacks?.filter((p) => p.sourceKind === "verified-override").length ?? 0;
+  const sources = describePackSources(activePacks);
   const trimmedUrl = manifestUrlInput.trim();
-  const mirrorPrefix = resolveI18nPackMirrorPrefix(trimmedUrl, activeSource);
-  const routeLabel = !trimmedUrl
-    ? null
-    : !isGitHubHostedUrl(trimmedUrl)
-      ? "直连自定义地址"
-      : mirrorPrefix && activeSource
-        ? privacyMode && activeSource.kind === "custom"
-          ? `${activeSource.label}（已隐藏）`
-          : activeSource.label
-        : "GitHub 直连";
-
+  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode);
   return (
     <section
       className={embedded ? "pack-updater-embedded" : "card card-compact"}
@@ -51,12 +42,8 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
       <div className={`card-header ${showPackUpdater ? "" : "card-header-tight"}`}>
         <div className="row-wrap">
           <h3 className={embedded ? "extension-title m-0" : "card-title"}>中文词库更新</h3>
-          <span className={`status-badge ${overrideCount > 0 ? "status-accent" : "status-missing"}`}>
-            {activePacks && activePacks.length > 0
-              ? overrideCount > 0
-                ? `已启用 ${overrideCount} 份远程词库`
-                : `内置词库 · ${activePacks.length} 个应用`
-              : "内置词库"}
+          <span className={`status-badge ${sources.remoteCount > 0 ? "status-accent" : "status-missing"}`}>
+            {sources.label}
           </span>
           {routeLabel && <span className="inline-tip">线路：{routeLabel}</span>}
         </div>
@@ -83,16 +70,16 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
         <div className="divider-top stack-sm">
           {activePacks && activePacks.length > 0 && (
             <div className="pack-status-grid">
-              {activePacks.map((p) => (
-                <div key={`${p.app}-${p.locale}`} className="pack-status-tile">
+              {groupPackVersions(activePacks).map((p) => (
+                <div key={p.key} className="pack-status-tile">
                   <div className="pack-status-top">
-                    <strong>{p.app}</strong>
-                    <span className={`status-badge ${p.sourceKind === "verified-override" ? "status-accent" : "status-missing"}`}>
-                      {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置词库"}
+                    <strong>{CLIENT_DISPLAY_NAMES[p.app]}</strong>
+                    <span className={`status-badge ${p.sourceKind === "builtin" ? "status-missing" : "status-accent"}`}>
+                      {packSourceLabel(p.sourceKind)}
                     </span>
                   </div>
                   <div className="inline-tip">
-                    v{p.packVersion} · {p.locale} · {p.entryCount} 条
+                    v{p.packVersion} · {p.locales}
                   </div>
                 </div>
               ))}
@@ -131,7 +118,7 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
               <input
                 type="text"
                 className="input mono verify-input-sm"
-                value={manifestShaInput}
+                value={privacyMode ? "" : manifestShaInput}
                 disabled={privacyMode}
                 placeholder="留空则逐一校验各词库 SHA-256"
                 onChange={(e) => setManifestShaInput(e.target.value)}
@@ -153,9 +140,11 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
             <BusyButton
               busyKey="packs:ClearOverride"
               className="btn btn-sm"
+              disabled={!sources.canClear}
+              title={sources.clearHint}
               onAction={() => handleClearOverridePacks()}
             >
-              恢复内置离线词库
+              清除手动覆盖
             </BusyButton>
           </div>
         </div>

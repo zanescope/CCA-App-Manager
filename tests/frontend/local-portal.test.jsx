@@ -68,7 +68,7 @@ test("balance and independently verified key status are rendered separately; fai
   expect(element.textContent).toContain("服务商密钥已验证");
   handlers.status = () => ({ ...direct, keyStatus: "valid", homepageLabel: "官网" });
   await click("刷新状态");
-  expect(element.textContent).toContain("实时余额暂不可用");
+  expect(element.textContent).toContain("余额查询失败");
   expect(element.textContent).toContain("服务商密钥已验证");
   expect(button("官网")).toBeUndefined();
   handlers.status = () => { throw Error("test-secret-provider-key"); };

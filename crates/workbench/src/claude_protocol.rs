@@ -141,6 +141,9 @@ impl From<&ClientProtocolStatus> for ClaudeProtocolStatus {
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeProtocolApplyResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub claude_snapshot: Option<crate::scan::ClaudeTrackSnapshot>,
     pub active_track: String,
     pub display_name: String,
     pub target_exe: Option<String>,

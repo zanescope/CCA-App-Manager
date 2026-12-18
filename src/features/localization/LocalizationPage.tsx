@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useFlavor } from "../../app/FlavorContext";
+import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   installAntigravityAppPlugin,
@@ -11,6 +12,8 @@ import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu } from "../../ui/StepMoreMenu";
 import { ConnectionsPage } from "../connections/ConnectionsPage";
 import { resolveConfigPluginOption } from "../connections/configPlugin";
+import type { Client } from "../connections/ProviderFields";
+import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
@@ -20,6 +23,7 @@ import { ClientLocalizationCard } from "./ClientLocalizationCard";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
+  currentCompatibility,
   firstDetectedClient,
   formatClientInstallKind,
   isClientLocalized,
@@ -55,24 +59,6 @@ export interface LocalizationPageProps {
   renderDialogs?: boolean;
 }
 
-function handleTabListKeyDown<T extends string>(
-  event: KeyboardEvent<HTMLElement>,
-  order: readonly T[],
-  current: T,
-  onSelect: (next: T) => void,
-) {
-  const idx = order.indexOf(current);
-  if (idx < 0) return;
-  let nextIdx: number | null = null;
-  if (event.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
-  else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
-  else if (event.key === "Home") nextIdx = 0;
-  else if (event.key === "End") nextIdx = order.length - 1;
-  if (nextIdx === null) return;
-  event.preventDefault();
-  onSelect(order[nextIdx]);
-}
-
 export function LocalizationPage({
   scan,
   privacyMode,
@@ -91,7 +77,7 @@ export function LocalizationPage({
 }: LocalizationPageProps) {
   const uid = useId();
   const { flavor } = useFlavor();
-  const codexPluginCheckbox = useRef<HTMLInputElement>(null);
+  const codexPluginControl = useRef<HTMLSpanElement>(null);
   const codexTabBtn = useRef<HTMLButtonElement>(null);
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
   const [routeMenuOpen, setRouteMenuOpen] = useState(false);
@@ -100,6 +86,12 @@ export function LocalizationPage({
   const [agPluginResult, setAgPluginResult] = useState<AntigravityAppPluginInstallResult | null>(null);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
+  const compatibility = currentCompatibility(focusedClient, scan, lifecycle?.compatibility?.report);
+
+  function resolvePlugin(clientId: Client) {
+    const plugin = resolveConfigPluginOption(clientId, scan, flavor, actions, codexPluginControl);
+    return plugin && { ...plugin, status: compatibility?.plugin };
+  }
 
   function selectClient(next: ClientKey) {
     setRouteMenuOpen(false);
@@ -119,11 +111,8 @@ export function LocalizationPage({
       } else {
         setLocalSelected("codex");
       }
-      if (codexPluginCheckbox.current) {
-        codexPluginCheckbox.current.focus();
-      } else {
-        codexTabBtn.current?.focus();
-      }
+      const control = codexPluginControl.current;
+      (control?.querySelector<HTMLInputElement>("input:enabled") ?? control ?? codexTabBtn.current)?.focus();
       onFocusCodexHandled?.();
     }
   }, [focusCodex, onFocusCodexHandled, onSelectClient]);
@@ -209,9 +198,7 @@ export function LocalizationPage({
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
-    ? privacyMode && activeSource.kind === "custom"
-      ? `${activeSource.label}（已隐藏）`
-      : activeSource.label
+    ? downloadSourceLabel(activeSource, privacyMode)
     : null;
   const clientName = CLIENT_DISPLAY_NAMES[focusedClient];
   const canInstallOneClick = Boolean(lifecycle?.handleOneClickInstallClient && activeSource);
@@ -439,6 +426,7 @@ export function LocalizationPage({
         <ClientLocalizationCard
           client={focusedClient}
           scan={scan}
+          compatibility={compatibility}
           actions={actions}
           stepState={step2State}
           onOpenPackUpdater={() => setPackDialogOpen(true)}
@@ -497,14 +485,13 @@ export function LocalizationPage({
               const claudeOnlyCode = Boolean(scan && !desktopInstalled && codeInstalled);
               return (
                 <ConnectionsPage
+                  os={scan?.os}
                   embedded
                   prominent={step3Active}
                   privacyMode={privacyMode}
                   headerPrefix={step3Prefix}
                   headerActions={step3ExtraActions}
-                  resolvePlugin={(clientId) =>
-                    resolveConfigPluginOption(clientId, scan, flavor, actions, codexPluginCheckbox)
-                  }
+                  resolvePlugin={resolvePlugin}
                   lockedClient={
                     claudeOnlyDesktop
                       ? "claude-desktop"
@@ -530,14 +517,13 @@ export function LocalizationPage({
             if (focusedClient === "codex") {
               return (
                 <ConnectionsPage
+                  os={scan?.os}
                   embedded
                   prominent={step3Active}
                   privacyMode={privacyMode}
                   headerPrefix={step3Prefix}
                   headerActions={step3ExtraActions}
-                  resolvePlugin={(clientId) =>
-                    resolveConfigPluginOption(clientId, scan, flavor, actions, codexPluginCheckbox)
-                  }
+                  resolvePlugin={resolvePlugin}
                   lockedClient="codex"
                   pendingImport={
                     pendingImport &&
@@ -557,14 +543,13 @@ export function LocalizationPage({
 
             return (
               <ConnectionsPage
+                os={scan?.os}
                 embedded
                 prominent={step3Active}
                 privacyMode={privacyMode}
                 headerPrefix={step3Prefix}
                 headerActions={step3ExtraActions}
-                resolvePlugin={(clientId) =>
-                  resolveConfigPluginOption(clientId, scan, flavor, actions, codexPluginCheckbox)
-                }
+                resolvePlugin={resolvePlugin}
                 lockedClient="antigravity"
                 pendingImport={
                   pendingImport &&

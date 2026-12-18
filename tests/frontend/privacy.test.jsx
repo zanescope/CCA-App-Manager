@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { listen } from "@tauri-apps/api/event";
 import React, { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -15,6 +16,7 @@ import { maskSensitive } from "../../src/shared/privacy";
 import * as ipc from "../../src/shared/ipc";
 
 vi.mock("../../src/shared/ipc");
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const roots = [];
 const writeClipboard = vi.fn();
@@ -75,6 +77,7 @@ async function begin(action) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  listen.mockResolvedValue(() => {});
   ipc.getAuditLogs.mockResolvedValue([]);
   ipc.listManagedInstallations.mockResolvedValue([]);
   ipc.scanAllApps.mockResolvedValue({});
@@ -542,6 +545,41 @@ test("clearing an unsent key removes it from the input, remounting starts with e
   expect(next.current.verification.apiKey).toBe("");
 });
 
+test("Antigravity sync warnings remain dismissible alongside a successful connection change", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  const dispose = vi.fn();
+  listen.mockResolvedValue(dispose);
+  const h = await mount(useWorkbench, false);
+  expect(listen).toHaveBeenCalledWith("cca://antigravity-portal-warning", expect.any(Function), { target: "main" });
+  const warn = listen.mock.calls[0][1];
+  const message = "Antigravity 插件同步失败，请重试。";
+  await act(async () => {
+    warn({ payload: message });
+    warn({ payload: {} });
+    warn({ payload: " " });
+    h.current.publishNotice("connections", "已保存配置", { scope: "antigravity" });
+  });
+  expect(h.current.notifications).toMatchObject([
+    { source: "antigravity-portal", message, level: "warning" },
+    { source: "connections:antigravity", message: "已保存配置", level: "info" },
+  ]);
+  await act(async () => h.current.dismissNotice("antigravity-portal", message));
+  expect(h.current.notifications.map(n => n.message)).toEqual(["已保存配置"]);
+  await act(async () => roots.pop().unmount());
+  expect(dispose).toHaveBeenCalledOnce();
+});
+
+test("late Antigravity listener registration is disposed after unmount", async () => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  const registration = deferred();
+  const dispose = vi.fn();
+  listen.mockReturnValue(registration.promise);
+  await mount(useWorkbench, false);
+  await act(async () => roots.pop().unmount());
+  await act(async () => registration.resolve(dispose));
+  expect(dispose).toHaveBeenCalledOnce();
+});
+
 test("editing verification settings clears its own error and preserves other features' banners", async () => {
   let quit;
   ipc.listenQuitBlocked.mockImplementation(async (cb) => {
@@ -648,9 +686,9 @@ test.each(
     );
     await act(async () => h.current.verification.handleVerifyModels());
   }
-  scan.resolve({});
-  await started.promise;
   await act(async () => {
+    scan.resolve({});
+    await started.promise;
     if (outcome === "success") read.resolve(maskedRows);
     else read.reject(new Error("read failed"));
     await task.done;
@@ -788,7 +826,8 @@ test("verification shortcuts bind each client to its own profile, never expose t
   const verify = () => [...h.element.querySelectorAll("button")].find(b => b.textContent.includes("开始核验"));
   const click = item => act(async () => { item.click(); });
   for (const [label, client, protocol] of [
-    ["Claude", "claude-desktop", "anthropic"], ["Codex", "codex", "openai"], ["Antigravity", "antigravity", "gemini"],
+    ["Claude Desktop", "claude-desktop", "anthropic"], ["Claude Code", "claude-code", "anthropic"],
+    ["Codex", "codex", "openai"], ["Antigravity", "antigravity", "gemini"],
   ]) {
     await click(trigger());
     await click([...h.element.querySelectorAll('[role="option"]')].find(o => o.textContent.includes(label + " · Gateway")));

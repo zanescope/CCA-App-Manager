@@ -1,6 +1,7 @@
+use super::json::{merge_field, object, set, store_restored, Object};
 use super::{base_url_without_v1, file, Client, ProfileError, ProfileFiles, ProviderProfile};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub(super) const SETTINGS: &str = "settings.json";
 pub(super) const DESKTOP: &str = "claude_desktop_config.json";
@@ -17,62 +18,6 @@ const ENV: [&str; 8] = [
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
 ];
-
-type Object = Map<String, Value>;
-fn object(bytes: Option<&[u8]>, path: &'static str) -> Result<Object, ProfileError> {
-    bytes
-        .map(|v| serde_json::from_slice(v).map_err(|_| ProfileError::Invalid(path)))
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-fn encode(obj: &Object) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec_pretty(obj).expect("serializing a JSON object into memory");
-    bytes.push(b'\n');
-    bytes
-}
-
-fn set(files: &mut ProfileFiles, name: &str, obj: &Object) {
-    files.insert(name.into(), Some(encode(obj)));
-}
-
-fn merge_field(
-    current: &mut Object,
-    name: &str,
-    old: &Object,
-    applied: &Object,
-    path: &'static str,
-) -> Result<(), ProfileError> {
-    if current.get(name) == old.get(name) {
-        return Ok(());
-    }
-    if current.get(name) != applied.get(name) {
-        return Err(ProfileError::Conflict(path));
-    }
-    match old.get(name) {
-        Some(v) => {
-            current.insert(name.into(), v.clone());
-        }
-        None => {
-            current.remove(name);
-        }
-    }
-    Ok(())
-}
-
-fn store_restored(
-    out: &mut ProfileFiles,
-    path: &'static str,
-    original: Option<&[u8]>,
-    restored: &Object,
-) -> Result<(), ProfileError> {
-    if *restored == object(original, path)? {
-        out.insert(path.into(), original.map(<[u8]>::to_vec));
-    } else {
-        set(out, path, restored);
-    }
-    Ok(())
-}
 
 fn env(settings: &Object) -> Result<Object, ProfileError> {
     settings
@@ -196,7 +141,8 @@ fn code_official(
     } else {
         settings.insert("env".into(), Value::Object(vars));
     }
-    store_restored(out, SETTINGS, prior, &settings)
+    store_restored(out, SETTINGS, prior, &old, &settings);
+    Ok(())
 }
 
 fn models(profile: &ProviderProfile) -> Result<Vec<Value>, ProfileError> {
@@ -710,7 +656,7 @@ pub(crate) fn interrupted_desktop_official(
                 now.insert("entries".into(), list.into());
             }
         }
-        store_restored(&mut out, path, saved, &now)?;
+        store_restored(&mut out, path, saved, &official, &now);
     }
     validate_official_with_entry(Client::ClaudeDesktop, &out, applied_entry)?;
     Ok(out)
@@ -775,7 +721,7 @@ fn desktop_official(
                 }
             }
         }
-        store_restored(out, path, prior, &obj)?;
+        store_restored(out, path, prior, &old, &obj);
     }
     Ok(())
 }

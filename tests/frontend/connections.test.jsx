@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as ipc from "../../src/shared/ipc";
 import { ConnectionsPage } from "../../src/features/connections/ConnectionsPage";
+import { useAutoInstallPlugin } from "../../src/features/connections/configPlugin";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { BusyProvider } from "../../src/shared/BusyButton";
 
 vi.mock("../../src/shared/ipc");
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: vi.fn() }));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const fakeKey = "synthetic-private-value-119907";
@@ -44,6 +47,26 @@ const preset = {
 let root, container, applied;
 const byId = id => container.querySelector("#" + id);
 const button = label => [...container.querySelectorAll("button")].find(b => b.textContent === label);
+const moreMenu = () => container.querySelector('.connection-status-actions [aria-label="更多配置操作"][aria-haspopup="menu"]');
+async function restoreFromMenu() {
+  expect(button("无损还原")).toBeUndefined();
+  const trigger = moreMenu();
+  expect(trigger?.disabled).toBe(false);
+  await act(async () => trigger.click());
+  const restore = button("无损还原");
+  expect(restore?.getAttribute("role")).toBe("menuitem");
+  expect(restore.disabled).toBe(false);
+  await click("无损还原");
+  expect(button("无损还原")).toBeUndefined();
+}
+function expectSwitchDisabled(disabled) {
+  const switches = [...container.querySelectorAll("button")].filter(b => b.textContent === "应用配置");
+  expect(switches).toHaveLength(1);
+  expect(switches[0].closest(".connection-status-actions")).not.toBeNull();
+  expect(switches[0].disabled).toBe(disabled);
+  expect(button("应用修改")).toBeUndefined();
+  expect(button("应用新配置")).toBeUndefined();
+}
 async function render(privacyMode = false) {
   await act(async () => root.render(<FlavorProvider><BusyProvider><ConnectionsPage privacyMode={privacyMode} onApplied={applied} /></BusyProvider></FlavorProvider>));
 }
@@ -109,6 +132,20 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  window.localStorage.removeItem("cca.ui.autoInstallPlugin.codex");
+});
+
+test("only macOS Claude Desktop explains the separate Code histories before switching", async () => {
+  for (const [os, client, expected] of [
+    ["macos", "claude-desktop", true],
+    ["macos", "claude-code", false],
+    ["windows", "claude-desktop", false],
+  ]) {
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage key={os + client} privacyMode={false} os={os} lockedClient={client} />
+    </BusyProvider></FlavorProvider>));
+    expect(container.textContent.includes("各自保留 Code 会话历史，不会自动同步")).toBe(expected);
+  }
 });
 
 test("custom save clears the password before the reply, verifies the key, and saves to credential vault without switching", async () => {
@@ -117,10 +154,10 @@ test("custom save clears the password before the reply, verifies the key, and sa
   ipc.stageConnectionProvider.mockReturnValue(stageDeferred.promise);
   ipc.verifyConnectionPreview.mockReturnValue(verifyDeferred.promise);
   await render();
-  // On official slot with no saved provider, 切换配置 is shown disabled and 无损还原 is omitted.
+  // On official slot with no saved provider, 应用配置 is shown disabled and 无损还原 is omitted.
   expect(byId("connection-mode")).toBeNull();
   expect(button("无损还原")).toBeUndefined();
-  expect(button("切换配置")?.disabled).toBe(true);
+  expect(button("应用配置")?.disabled).toBe(true);
   await customForm();
   expect(byId("connection-api-key").type).toBe("password");
   expect(container.innerHTML).not.toContain(fakeKey);
@@ -137,6 +174,10 @@ test("custom save clears the password before the reply, verifies the key, and sa
   expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("codex", staged.confirmation);
   expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
   expect(container.innerHTML).not.toContain(staged.confirmation);
+  const saved = { id: "profile-new", name: "New route", keyHint: "sk-abcd...wxyz",
+    profile: { base_url: preset.baseUrl, model: preset.model } };
+  ipc.saveConnectionProvider.mockResolvedValue({ ...officialSaved, savedProfileId: saved.id });
+  ipc.listConnectionProfiles.mockResolvedValue([saved]);
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
   await act(async () => verifyDeferred.resolve(verifyOk));
   expect(ipc.saveConnectionProvider.mock.calls).toEqual([["codex", staged.confirmation]]);
@@ -144,8 +185,11 @@ test("custom save clears the password before the reply, verifies the key, and sa
   expect(applied).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("密钥验证通过（88 ms）");
   expect(container.textContent).toContain("已保存网关配置到系统凭据库");
-  expect(container.textContent).toContain("无需关闭客户端");
-  expect(button("切换配置")?.disabled).toBe(false);
+  expect(container.textContent).toMatch(/当前线路未变.*「应用配置」/);
+  expect(byId("connection-mode").textContent).toContain(saved.name);
+  expect(byId("connection-profile-name").value).toBe(saved.name);
+  expect(byId("connection-api-key").value).toBe("");
+  expectSwitchDisabled(false);
   expect(container.innerHTML).not.toContain(fakeKey);
 });
 
@@ -193,6 +237,29 @@ test("failed key verification blocks saving and opens a confirmation dialog with
   expect(applied).toHaveBeenCalledTimes(1);
 });
 
+test("applying a configuration uses apply wording for verification, progress and completion", async () => {
+  const confirmation = Promise.withResolvers();
+  ipc.verifyConnectionPreview.mockResolvedValueOnce(verifyAuthFailed);
+  ipc.confirmConnectionSwitch.mockReturnValueOnce(confirmation.promise);
+  await render();
+  await customForm();
+  expect(button("应用配置").title).toBe("验证通过后自动保存并应用配置");
+  await click("应用配置");
+  const warning = container.querySelector('[role="alertdialog"]');
+  expect(warning.textContent).toContain("接口验证未通过，是否仍要应用？");
+  expect(warning.textContent).toContain("点击「仍然应用」");
+  expect(warning.textContent).toContain("保存并应用此配置");
+  expect(warning.textContent).not.toContain("仍然保存");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await click("仍然应用");
+  expect(button("正在应用…").disabled).toBe(true);
+  expect(button("正在保存…")).toBeUndefined();
+  await act(async () => confirmation.resolve("Provider"));
+  expect(container.textContent).toContain("已保存并应用网关配置");
+  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", preview.confirmation]]);
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+});
+
 test("locked release locks host, hides saved-config list and single-line selector, allows editing model fields, and keeps official slot keyless", async () => {
   ipc.getBuildFlavor.mockResolvedValue({...community, allowCustomEndpoints:false, defaultPresetId:preset.id, presets:[preset]});
   ipc.getConnectionStatus.mockResolvedValue(provider);
@@ -217,9 +284,9 @@ test("locked release locks host, hides saved-config list and single-line selecto
   }));
   await click("返回修改");
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(staged.confirmation);
-  // On Provider slot, 无损还原 lives on the status bar rather than as a fake dropdown mode.
-  expect(button("切换配置")).toBeUndefined();
-  await click("无损还原");
+  // Cancelling verification cleared the key. The incomplete form cannot switch.
+  expectSwitchDisabled(true);
+  await restoreFromMenu();
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-code",{kind:"official"});
 });
 
@@ -348,12 +415,12 @@ test("empty locked release and a failed policy read both permit official with an
   await render();
   expect(container.textContent).toContain("外部配置未识别");
   expect(byId("connection-mode")).toBeNull();
-  expect(button("无损还原").disabled).toBe(false);
+  expect(moreMenu()?.disabled).toBe(false);
   expect(container.innerHTML).not.toContain(fakeKey);
   await click("重新读取线路");
-  expect(button("无损还原").disabled).toBe(false);
+  expect(moreMenu()?.disabled).toBe(false);
   await select("connection-client","claude-desktop");
-  await click("无损还原");
+  await restoreFromMenu();
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("claude-desktop",{kind:"official"});
 });
 
@@ -373,18 +440,22 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(container.textContent).toContain("恢复完成");
   expect(container.textContent).toContain("原有配置");
   expect(button("无损还原")).toBeUndefined();
-  expect(button("切换配置")?.disabled).toBe(false);
+  expectSwitchDisabled(false);
   expect(container.querySelector('[role="alert"]')).toBeNull();
+  // This policy has no editable form. The only saved route still needs a preview.
+  await click("应用配置");
+  expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", { kind: "savedProvider" });
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
 test("switching clients or editing a route disposes stale native previews even when the reply arrives later", async () => {
   const old = Promise.withResolvers();
   ipc.stageConnectionProvider.mockReturnValueOnce(old.promise);
   await render();
-  // On official slot with no saved provider, 切换配置 is shown disabled and 无损还原 is omitted.
+  // On official slot with no saved provider, 应用配置 is shown disabled and 无损还原 is omitted.
   expect(byId("connection-mode")).toBeNull();
   expect(button("无损还原")).toBeUndefined();
-  expect(button("切换配置")?.disabled).toBe(true);
+  expect(button("应用配置")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
   await select("connection-client","claude-desktop");
@@ -414,7 +485,7 @@ test("an abandoned tab discards its outstanding preview and ignores a stale asyn
   await act(async () => stale.resolve(pending));
   expect(container.textContent).toContain("网关配置");
   expect(button("恢复未完成的切换")).toBeUndefined();
-  await click("无损还原");
+  await restoreFromMenu();
   await act(async () => root.render(null));
   expect(ipc.discardConnectionPreview).toHaveBeenCalledWith(preview.confirmation);
 });
@@ -423,10 +494,10 @@ test("failed stage and expired save confirmation never expose raw transport deta
   ipc.stageConnectionProvider.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue(staged);
   ipc.saveConnectionProvider.mockRejectedValue(JSON.stringify({code:"precondition_failed",message:fakeKey}));
   await render();
-  // On official slot with no saved provider, 切换配置 is shown disabled and 无损还原 is omitted.
+  // On official slot with no saved provider, 应用配置 is shown disabled and 无损还原 is omitted.
   expect(byId("connection-mode")).toBeNull();
   expect(button("无损还原")).toBeUndefined();
-  expect(button("切换配置")?.disabled).toBe(true);
+  expect(button("应用配置")?.disabled).toBe(true);
   await customForm();
   await click("保存配置");
   expect(container.querySelector('[role="alert"]')).toBeTruthy();
@@ -450,10 +521,16 @@ test("a write finishing after navigation refreshes the remounted view and publis
   await act(async () => root.render(null));
   await render();
   expect(container.textContent).toContain("原有配置");
-  expect(button("切换配置")?.disabled).toBe(true);
+  expect(button("应用配置")?.disabled).toBe(true);
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);
-  await act(async () => committed.resolve(officialSaved));
-  expect(button("切换配置")?.disabled).toBe(false);
+  const saved = { id: "background-save", name: "Background route",
+    profile: { base_url: preset.baseUrl, model: preset.model } };
+  ipc.listConnectionProfiles.mockResolvedValue([saved]);
+  await act(async () => committed.resolve({ ...officialSaved, savedProfileId: saved.id }));
+  // The remounted form learns about the saved item but owns a separate selection.
+  expect((await readOptions("connection-mode")).map(row => row.dataset.value)).toContain(saved.id);
+  expect(byId("connection-mode").textContent).toContain("新建");
+  expectSwitchDisabled(true);
   expect(applied).toHaveBeenCalledTimes(1);
 });
 
@@ -659,47 +736,252 @@ test("Claude Desktop companion sync verifies, cancels via dialog on failure, sav
   expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("claude-desktop", expect.any(Object));
 });
 
-test("status bar route toggle adapts between 切换配置, 应用新配置, and 无损还原 based on active slot", async () => {
-  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+test.each([officialSaved, providerStaged])("a new route on $slot cannot fall back to an unrelated saved route", async status => {
+  ipc.getConnectionStatus.mockResolvedValue(status);
   await render();
-  expect(button("无损还原")).toBeUndefined();
-  expect(button("切换配置")?.disabled).toBe(false);
+  expect(moreMenu()?.disabled).toBe(false);
+  expectSwitchDisabled(true);
+  await click("应用配置");
+  await input("connection-url", preset.baseUrl);
+  await input("connection-model", preset.model);
+  expectSwitchDisabled(true);
+  await click("应用配置");
+  expect(ipc.checkAppProcesses).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 
-  // Clicking 切换配置 with a saved route and empty form previews the saved provider route.
-  await click("切换配置");
-  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "savedProvider" });
-  await click("取消预览");
-
-  // Filling a fresh provider config makes 切换配置 validate & commit that direct provider config.
-  await customForm();
+  await input("connection-api-key", fakeKey);
+  expectSwitchDisabled(false);
   ipc.getConnectionStatus.mockResolvedValue(provider);
-  await click("切换配置");
-  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith(
-    "codex",
-    expect.objectContaining({ kind: "provider", baseUrl: preset.baseUrl, model: "test-model", apiKey: fakeKey }),
-  );
-  expect(ipc.confirmConnectionSwitch).toHaveBeenLastCalledWith("codex", preview.confirmation);
-
-  // Once switched to Provider slot, the toggle flips to 无损还原.
-  expect(button("切换配置")).toBeUndefined();
-  expect(button("应用新配置")).toBeUndefined();
-  expect(button("无损还原")?.disabled).toBe(false);
-
-  // Saving a new provider config while already on Provider stages it and surfaces 应用新配置.
-  ipc.saveConnectionProvider.mockResolvedValueOnce(providerStaged);
-  ipc.getConnectionStatus.mockResolvedValue(providerStaged);
-  await customForm();
-  await click("保存配置");
-  expect(button("应用新配置")?.disabled).toBe(false);
-  await click("应用新配置");
-  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "savedProvider" });
-  await click("取消预览");
-
-  await click("无损还原");
+  await click("应用配置");
+  expect(ipc.previewConnectionSwitch.mock.calls).toEqual([["codex", expect.objectContaining({
+    kind: "provider", baseUrl: preset.baseUrl, model: preset.model, apiKey: fakeKey,
+  })]]);
+  expect(ipc.previewConnectionSwitch.mock.calls[0][1]).not.toHaveProperty("profileId");
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledWith("codex", preview.confirmation);
+  expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([["codex", preview.confirmation]]);
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+  expectSwitchDisabled(true);
+  await restoreFromMenu();
   expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", { kind: "official" });
 });
 
-test("integrated 安装配置插件 option defaults checked, runs on save, and supports independent install/remove", async () => {
+test("saving a new gateway profile selects the returned ID despite duplicate public fields", async () => {
+  const saved = { id: "new-id", name: "New gateway", profile: { base_url: preset.baseUrl, model: preset.model } };
+  const existing = { ...saved, id: "existing-id", name: "Existing gateway" };
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  ipc.listConnectionProfiles.mockResolvedValue([existing]);
+  await render();
+  await customForm();
+  await input("connection-profile-name", saved.name);
+  ipc.saveConnectionProvider.mockResolvedValue({ ...providerStaged, savedProfileId: saved.id });
+  ipc.getConnectionStatus.mockResolvedValue(providerStaged);
+  ipc.listConnectionProfiles.mockResolvedValue([existing, saved, { ...saved, id: "another-id" }]);
+  await click("保存配置");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(byId("connection-mode").textContent).toContain(saved.name);
+  const rows = await readOptions("connection-mode");
+  expect(rows.filter(row => row.textContent.includes("待应用")).map(row => row.dataset.value)).toEqual([saved.id]);
+  expect(container.textContent).not.toMatch(/应用新配置|应用修改/);
+  expectSwitchDisabled(false);
+  await click("应用配置");
+  expect(ipc.previewConnectionSwitch.mock.calls).toEqual([["codex", expect.objectContaining({
+    kind: "provider", profileId: saved.id, apiKey: "", model: preset.model,
+  })]]);
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ["missing ID", undefined, true],
+  ["unknown ID", "missing", true],
+  ["empty library", "known", false],
+])("a save with %s never guesses the profile to switch to", async (_, savedProfileId, hasEntries) => {
+  await render();
+  await customForm();
+  const saved = { id: "known", name: "Existing route", profile: { base_url: preset.baseUrl, model: preset.model } };
+  ipc.saveConnectionProvider.mockResolvedValue({ ...officialSaved, savedProfileId });
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  ipc.listConnectionProfiles.mockResolvedValue(hasEntries ? [saved] : []);
+  await click("保存配置");
+  expect(ipc.saveConnectionProvider).toHaveBeenCalledTimes(1);
+  if (hasEntries) expect(byId("connection-mode").textContent).toContain("新建");
+  else expect(byId("connection-mode")).toBeNull();
+  expectSwitchDisabled(true);
+  await click("应用配置");
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["codex", "supported"], ["claude-desktop", "supported"], ["antigravity", "supported"],
+  ["claude-desktop", "unsupported"], ["codex", "absent"], ["codex", "blocked"], ["antigravity", "outdated"],
+])("%s gateway has a single restore menu with the plugin %s", async (client, kind) => {
+  const onInstall = vi.fn(), onRemove = vi.fn();
+  const proc = Promise.withResolvers();
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  ipc.checkAppProcesses.mockReturnValueOnce(proc.promise);
+  const plugin = kind === "absent" ? null : {
+    available: true, supported: kind !== "unsupported", installed: true, status: kind,
+    busyKey: "plugin:" + client, onInstall, onRemove,
+  };
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient={client} embedded={Boolean(plugin)} privacyMode={false} resolvePlugin={() => plugin} />
+  </BusyProvider></FlavorProvider>));
+  const actions = container.querySelector(".connection-status-actions");
+  expect(actions.querySelectorAll(".step-more-btn")).toHaveLength(1);
+  const trigger = moreMenu();
+  expect(actions.lastElementChild.contains(trigger)).toBe(true);
+  expect(button("无损还原")).toBeUndefined();
+  await act(async () => trigger.click());
+  const menu = actions.querySelector('[role="menu"]');
+  expect(menu.getAttribute("aria-label")).toBe("更多配置操作");
+  const items = [...menu.querySelectorAll('[role="menuitem"]')].map(item => item.textContent);
+  expect(items.slice(0, 3)).toEqual(["无损还原", "同步已有配置", "接管CC Switch导入"]);
+  expect(items.slice(3)).toEqual(plugin ? ["插件安装", "插件更新", "插件卸载"] : []);
+  expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(plugin ? 2 : 1);
+  expect(menu.contains(button("无损还原"))).toBe(true);
+  expect(button("无损还原").getAttribute("aria-description")).toContain("保留已保存的网关配置");
+  if (plugin) {
+    expect(button("插件安装").disabled).toBe(true);
+    expect(button("插件更新").disabled).toBe(!plugin.supported || kind === "blocked");
+    expect(button("插件卸载").disabled).toBe(!plugin.supported);
+    if (kind === "outdated") expect(container.textContent).toContain("配置插件可更新");
+  }
+  await click("无损还原");
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(trigger.disabled).toBe(true);
+  expect(button("应用配置").disabled).toBe(true);
+  expect(ipc.checkAppProcesses).toHaveBeenCalledWith(client === "claude-desktop" ? "claude" : client);
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  await act(async () => proc.resolve({ runningProcesses: [], blocking: false }));
+  expect(ipc.previewConnectionSwitch.mock.calls).toEqual([[client, { kind: "official" }]]);
+  expect(onInstall).not.toHaveBeenCalled();
+  expect(onRemove).not.toHaveBeenCalled();
+});
+
+// Exercise the same hook as the separate advanced tools panel.
+function PluginPreference({ client }) {
+  const [enabled, setEnabled] = useAutoInstallPlugin(client);
+  return <input type="checkbox" id="advanced-plugin" checked={enabled} onChange={e => setEnabled(e.target.checked)} />;
+}
+
+async function renderPluginPanel(client, overrides = {}) {
+  const plugin = {
+    available: true, supported: true, installed: true, status: "installed",
+    busyKey: "plugin:" + client,
+    onInspect: vi.fn().mockResolvedValue("update"),
+    onInstall: vi.fn().mockResolvedValue(true),
+    onRemove: vi.fn(),
+    ...overrides,
+  };
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <PluginPreference client={client} />
+    <ConnectionsPage lockedClient={client} privacyMode={false} onApplied={applied}
+      resolvePlugin={target => target === client ? plugin : null} />
+  </BusyProvider></FlavorProvider>));
+  return plugin;
+}
+
+for (const client of ["claude-desktop", "codex", "antigravity"]) {
+  test.each([
+    ["install", false, "available", false],
+    ["update", true, "installed", true],
+    ["current", true, "outdated", null],
+  ])(`${client} inspects the plugin after the gateway commit and follows the fresh %s result`,
+    async (result, installed, status, update) => {
+      const commit = Promise.withResolvers();
+      ipc.confirmConnectionSwitch.mockReturnValueOnce(commit.promise);
+      const plugin = await renderPluginPanel(client, {
+        installed, status, onInspect: vi.fn().mockResolvedValue(result),
+      });
+      await customForm();
+      await click("应用配置");
+      expect(ipc.confirmConnectionSwitch.mock.calls).toEqual([[client, preview.confirmation]]);
+      expect(plugin.onInspect).not.toHaveBeenCalled();
+      expect(plugin.onInstall).not.toHaveBeenCalled();
+      await act(async () => commit.resolve("Provider"));
+      expect(plugin.onInspect).toHaveBeenCalledTimes(1);
+      expect(plugin.onInstall.mock.calls).toEqual(update === null ? [] : [[update]]);
+      expect(plugin.onRemove).not.toHaveBeenCalled();
+      expect(applied).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("已保存并应用网关配置");
+    });
+}
+
+test("the plugin preference updates a mounted connection panel and persists only for that client", async () => {
+  await renderPluginPanel("codex");
+  const badge = () => container.querySelector(".connection-plugin-badge");
+  expect(byId("advanced-plugin").checked).toBe(true);
+  expect(badge().title).toContain("自动更新已开启");
+  await act(async () => byId("advanced-plugin").click());
+  expect(badge().title).toContain("自动更新已关闭");
+  expect(window.localStorage.getItem("cca.ui.autoInstallPlugin.codex")).toBe("false");
+  await renderPluginPanel("antigravity");
+  expect(byId("advanced-plugin").checked).toBe(true);
+  await act(async () => root.render(null));
+  const plugin = await renderPluginPanel("codex");
+  expect(byId("advanced-plugin").checked).toBe(false);
+  await customForm();
+  await click("应用配置");
+  expect(applied).toHaveBeenCalledTimes(1);
+  expect(plugin.onInspect).not.toHaveBeenCalled();
+  expect(plugin.onInstall).not.toHaveBeenCalled();
+  await act(async () => byId("advanced-plugin").click());
+  expect(badge().title).toContain("自动更新已开启");
+  expect(window.localStorage.getItem("cca.ui.autoInstallPlugin.codex")).toBe("true");
+});
+
+test.each(["disabled", "save only", "failed commit", "restore official"])(
+  "automatic plugin inspection skips %s", async scenario => {
+    if (scenario === "restore official") {
+      ipc.getConnectionStatus.mockResolvedValue(provider);
+      ipc.previewConnectionSwitch.mockResolvedValue({ ...preview, from: "Provider", to: "Official" });
+      ipc.confirmConnectionSwitch.mockResolvedValue("Official");
+    }
+    const plugin = await renderPluginPanel("codex", { installed: scenario !== "disabled" });
+    if (scenario === "restore official") {
+      await restoreFromMenu();
+      await click("确认还原");
+      expect(container.textContent).toContain("已还原连接配置");
+    } else {
+      await customForm();
+      if (scenario === "disabled") {
+        await act(async () => byId("advanced-plugin").click());
+        expect(byId("advanced-plugin").checked).toBe(false);
+      }
+      if (scenario === "failed commit") ipc.confirmConnectionSwitch.mockRejectedValueOnce(new Error("failed"));
+      await click(scenario === "save only" ? "保存配置" : "应用配置");
+    }
+    expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(scenario === "save only" ? 0 : 1);
+    expect(applied).toHaveBeenCalledTimes(scenario === "failed commit" ? 0 : 1);
+    expect(plugin.onInspect).not.toHaveBeenCalled();
+    expect(plugin.onInstall).not.toHaveBeenCalled();
+  },
+);
+
+test.each([
+  ["inspection failure", "配置插件检查未完成"],
+  ["update rejection", "配置插件更新未完成"],
+  ["incomplete update", "配置插件更新未完成"],
+  ["blocked", "当前版本暂不支持自动处理配置插件"],
+])("a plugin %s preserves the completed gateway switch", async (scenario, warning) => {
+  const plugin = await renderPluginPanel("antigravity");
+  if (scenario === "inspection failure") plugin.onInspect.mockRejectedValueOnce(new Error(fakeKey));
+  if (scenario === "blocked") plugin.onInspect.mockResolvedValueOnce("blocked");
+  if (scenario === "update rejection") plugin.onInstall.mockRejectedValueOnce(new Error(fakeKey));
+  if (scenario === "incomplete update") plugin.onInstall.mockResolvedValueOnce(false);
+  await customForm();
+  await click("应用配置");
+  expect(plugin.onInspect).toHaveBeenCalledTimes(1);
+  expect(plugin.onInstall.mock.calls).toEqual(scenario.includes("update") ? [[true]] : []);
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(1);
+  expect(applied).toHaveBeenCalledTimes(1);
+  expect(container.textContent).toContain("已保存并应用网关配置");
+  expect(container.textContent).toContain(warning);
+  expect(container.innerHTML).not.toContain(fakeKey);
+});
+
+test("plugin automation defaults on, respects advanced settings and supports independent install/remove", async () => {
   const onInstall = vi.fn().mockResolvedValue(true);
   const onRemove = vi.fn().mockResolvedValue(true);
   const renderWithPlugin = async (pluginOverrides = {}) => {
@@ -707,6 +989,7 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
       root.render(
         <FlavorProvider>
           <BusyProvider>
+            <PluginPreference client="codex" />
             <ConnectionsPage
               privacyMode={false}
               onApplied={applied}
@@ -727,12 +1010,14 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   };
 
   await renderWithPlugin();
-  expect(byId("connection-install-plugin").closest(".connection-toolbar-left")).not.toBeNull();
-  expect(byId("connection-install-plugin")?.checked).toBe(true);
-  const menu = container.querySelector('.connection-status-actions > :last-child > [aria-label="配置插件管理"]');
+  expect(byId("connection-install-plugin")).toBeNull();
+  expect(container.querySelector(".connection-toolbar-left .connection-plugin-badge").textContent).toBe("配置插件未安装");
+  expect(byId("advanced-plugin").checked).toBe(true);
+  const menu = moreMenu();
   expect(menu.getAttribute("aria-expanded")).toBe("false");
   expect(button("插件安装")).toBeUndefined();
   await act(async () => menu.click());
+  expect(button("无损还原")).toBeUndefined();
   expect(button("插件安装").disabled).toBe(false);
   expect(button("插件更新").disabled).toBe(true);
   expect(button("插件卸载").disabled).toBe(true);
@@ -754,6 +1039,14 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   expect(onInstall).toHaveBeenCalledTimes(1);
   expect(container.textContent).toContain("并已安装配置插件");
 
+  onInstall.mockRejectedValueOnce(new Error(fakeKey));
+  await input("connection-api-key", fakeKey);
+  await click("保存配置");
+  expect(container.textContent).toContain("已保存网关配置");
+  expect(container.textContent).toContain("配置插件安装未完成");
+  expect(container.textContent).not.toContain(fakeKey);
+  expect(applied).toHaveBeenCalledTimes(2);
+
   // Saving config while the target client is running skips plugin install without prompting to close.
   onInstall.mockClear();
   ipc.checkAppProcesses.mockResolvedValueOnce({ app: "codex", runningProcesses: ["Codex.exe"], blocking: true, guidance: "" });
@@ -762,17 +1055,18 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   expect(onInstall).not.toHaveBeenCalled();
   expect(container.textContent).toContain("客户端运行中，已跳过插件安装");
 
-  // Unchecking 安装配置插件 skips plugin install on save.
+  // Turning the advanced preference off skips plugin install on save.
   onInstall.mockClear();
-  await act(async () => byId("connection-install-plugin").click());
-  expect(byId("connection-install-plugin").checked).toBe(false);
+  await act(async () => byId("advanced-plugin").click());
+  expect(byId("advanced-plugin").checked).toBe(false);
   await input("connection-api-key", fakeKey);
   await click("保存配置");
   expect(onInstall).not.toHaveBeenCalled();
 
   // Updating an installed plugin must not remove it or switch the route.
   await renderWithPlugin({ installed: true });
-  expect(container.textContent).toContain("已安装");
+  expect(container.textContent).toContain("配置插件已安装");
+  expect(byId("connection-install-plugin")).toBeNull();
   expect(button("移除")).toBeUndefined();
   await act(async () => menu.click());
   expect(button("插件安装").disabled).toBe(true);
@@ -786,9 +1080,28 @@ test("integrated 安装配置插件 option defaults checked, runs on save, and s
   expect(onRemove).not.toHaveBeenCalled();
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   await act(async () => updating.resolve(true));
+  expect(byId("advanced-plugin").checked).toBe(false);
+  // An explicit uninstall must not be undone by the next save, including after remount.
+  await renderWithPlugin();
+  await act(async () => byId("advanced-plugin").click());
+  expect(byId("advanced-plugin").checked).toBe(true);
+  await renderWithPlugin({ installed: true });
   await act(async () => menu.click());
   await click("插件卸载");
   expect(onRemove).toHaveBeenCalledTimes(1);
+  expect(byId("advanced-plugin").checked).toBe(false);
+  await act(async () => root.render(null));
+  await renderWithPlugin();
+  expect(byId("advanced-plugin").checked).toBe(false);
+  onInstall.mockClear();
+  await customForm();
+  await click("保存配置");
+  expect(onInstall).not.toHaveBeenCalled();
+  await renderWithPlugin({ supported: false, unsupportedReason: "未找到应用文件，请重新检测" });
+  expect(container.textContent).toContain("未找到应用文件，请重新检测");
+  expect(container.textContent).not.toContain("需先建副本");
+  await act(async () => moreMenu().click());
+  expect(button("插件安装").disabled).toBe(true);
 });
 
 test("applying a selected profile while on a gateway never substitutes a different staged route", async () => {
@@ -799,7 +1112,7 @@ test("applying a selected profile while on a gateway never substitutes a differe
   await input("connection-profile-name", "sk-abcdefghij0123456789");
   expect(byId("connection-profile-name").value).toBe("");
   await select("connection-mode", "profile-two");
-  await click("切换配置");
+  await click("应用配置");
   expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", expect.objectContaining({
     profileId: "profile-two", apiKey: "", model: "other-model",
   }));
@@ -834,7 +1147,7 @@ test.each([true, false])("saved profile round trip, custom endpoints %s", async 
   expect(byId("connection-mode")).toBeNull();
 });
 
-test("community saved-config list sits before 切换配置, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
+test("community saved-config list sits before 应用配置, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
   const onNotify = vi.fn();
   const savedWithHint = { ...officialSaved, savedKeyHint: "sk-abcd...wxyz" };
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-one", name: "Private name", keyHint: savedWithHint.savedKeyHint,
@@ -851,10 +1164,10 @@ test("community saved-config list sits before 切换配置, key field shows mask
     ),
   );
 
-  // Community edition renders #connection-mode in the top-right status actions before 切换配置.
+  // Community edition renders #connection-mode in the top-right status actions before 应用配置.
   const actionsBar = container.querySelector(".connection-status-actions");
   const modeSelect = byId("connection-mode");
-  const switchBtn = button("切换配置");
+  const switchBtn = button("应用配置");
   expect(actionsBar?.contains(modeSelect)).toBe(true);
   expect(modeSelect.compareDocumentPosition(switchBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
@@ -928,13 +1241,15 @@ test.each(["antigravity", "claude-desktop", "codex"])("switching %s prompts befo
     <ConnectionsPage lockedClient={client} privacyMode={false} />
   </BusyProvider></FlavorProvider>));
   await select("connection-mode", "one");
-  await click("切换配置");
+  expect(button("应用配置").title).toBe("验证并应用所选配置");
+  await click("应用配置");
   expect(container.querySelector('[role="alertdialog"]').textContent).toContain(target + ".exe");
+  expect(container.querySelector('[role="alertdialog"]').textContent).toContain("应用配置需要读写");
   expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
   expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
   await click("取消");
   expect(byId("connection-mode").textContent).toContain("Selected");
-  await click("切换配置");
+  await click("应用配置");
   await click("关闭并继续");
   expect(ipc.closeAppProcesses).toHaveBeenCalledWith(target, null);
   expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith(client, expect.objectContaining({profileId: "one", apiKey: ""}));
@@ -942,12 +1257,33 @@ test.each(["antigravity", "claude-desktop", "codex"])("switching %s prompts befo
   expect(container.querySelector('[role="alertdialog"]')).toBeNull();
 });
 
+test.each(["antigravity", "claude-desktop", "codex"])("switching %s does not mislabel shutdown or scan failures", async client => {
+  ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Selected", profile: { base_url: preset.baseUrl, model: preset.model } }]);
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  const target = client === "claude-desktop" ? "claude" : client;
+  ipc.checkAppProcesses.mockResolvedValueOnce({ runningProcesses: [], blocking: true })
+    .mockResolvedValue({ runningProcesses: [target + ".exe"], blocking: true });
+  ipc.closeAppProcesses.mockRejectedValueOnce({code: "permission", message: "未能关闭目标进程：系统拒绝了关闭请求。private-detail"});
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient={client} privacyMode={false} />
+  </BusyProvider></FlavorProvider>));
+  await select("connection-mode", "one");
+  await click("应用配置");
+  expect(container.textContent).toContain("无法确认客户端进程状态");
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  await click("应用配置");
+  await click("关闭并继续");
+  expect(container.textContent).toContain("系统拒绝了关闭进程");
+  expect(container.textContent).not.toMatch(/private-detail|读写目标目录|无法访问本机配置或凭据库/);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
 test("a process started during verification needs a new ticket and an explicit confirmation", async () => {
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Saved", profile: { base_url: preset.baseUrl, model: preset.model } }]);
   ipc.confirmConnectionSwitch.mockRejectedValueOnce({code:"process_running"});
   await render();
   await select("connection-mode", "one");
-  await click("切换配置");
+  await click("应用配置");
   expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
   ipc.previewConnectionSwitch.mockResolvedValue({...preview,confirmation:"new-ticket"});
   await click("关闭并继续");
@@ -960,46 +1296,95 @@ test("a changed local configuration retains the selected profile and reports a c
   ipc.previewConnectionSwitch.mockRejectedValue({code:"precondition_failed",message:"配置在预览后发生变化，请重新预览或核对未决切换。"});
   await render();
   await select("connection-mode", "one");
-  await click("切换配置");
+  await click("应用配置");
   expect(byId("connection-mode").textContent).toContain("Saved");
   expect(container.textContent).toContain("本地配置与上次记录不一致");
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
-test("saved changes to the live profile apply beside Save, independently of switching", async () => {
+test("applying a complete edit saves it directly while a separate save still leaves the route pending", async () => {
   const live = { id: "live", name: "Live", isActive: true,
     profile: { base_url: preset.baseUrl, model: "old-model" } };
   ipc.getConnectionStatus.mockResolvedValue(provider);
   ipc.listConnectionProfiles.mockResolvedValue([live]);
   await render();
   await select("connection-mode", "live");
-  expect(button("切换配置")).toBeUndefined();
-  expect(button("无损还原")).toBeTruthy();
-  expect(button("应用修改")).toBeUndefined();
+  expectSwitchDisabled(true);
+  expect(moreMenu()?.disabled).toBe(false);
+  await click("应用配置");
   await input("connection-model", "updated-model");
-  expect(button("应用修改")).toBeUndefined();
-  expect(button("切换配置")).toBeUndefined();
+  expectSwitchDisabled(false);
+  expect(button("应用配置").title).toBe("验证通过后自动保存并应用配置");
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  // Older save responses omit savedProfileId. The selected entry already has an ID.
   ipc.saveConnectionProvider.mockResolvedValue(providerStaged);
   ipc.getConnectionStatus.mockResolvedValue(providerStaged);
   ipc.listConnectionProfiles.mockResolvedValue([{ ...live, isActive: false, hasPendingChanges: true,
     profile: { ...live.profile, model: "updated-model" } }]);
   await click("保存配置");
-  expect(button("切换配置")).toBeUndefined();
-  expect(button("应用修改")?.disabled).toBe(false);
-  expect(button("保存配置").nextElementSibling).toBe(button("应用修改"));
-  expect(button("应用修改").nextElementSibling).toBe(button("删除配置"));
+  expectSwitchDisabled(false);
+  expect(container.textContent).not.toMatch(/应用修改|应用新配置/);
+  expect(container.querySelector(".connection-applied").textContent).toBe("生效中 · Live（修改未应用）");
+  expect(button("保存配置").nextElementSibling).toBe(button("删除配置"));
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  await render(true);
+  expectSwitchDisabled(true);
+  expect(button("应用配置").title).toBe("请关闭隐私模式后再应用配置");
+  await click("应用配置");
+  expect(container.innerHTML).not.toContain("updated-model");
+  await render(false);
+  expectSwitchDisabled(false);
   await input("connection-model", "unsaved");
-  expect(button("应用修改").disabled).toBe(true);
+  expectSwitchDisabled(false);
   await input("connection-model", "updated-model");
+  await input("connection-api-key", fakeKey);
+  expectSwitchDisabled(false);
+  await input("connection-api-key", "");
+  expectSwitchDisabled(false);
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   ipc.listConnectionProfiles.mockResolvedValue([{ ...live, profile: { ...live.profile, model: "updated-model" } }]);
   ipc.getConnectionStatus.mockResolvedValue(provider);
-  await click("应用修改");
+  await click("应用配置");
   expect(ipc.previewConnectionSwitch).toHaveBeenCalledWith("codex", expect.objectContaining({
     profileId: "live", model: "updated-model", apiKey: "",
   }));
   expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(1);
-  expect(button("应用修改")).toBeUndefined();
+  expectSwitchDisabled(true);
+  expect(container.querySelector(".connection-applied").textContent).toBe("生效中 · Live");
+});
+
+test("direct application selects the committed account and edits that ID without a second save or verification", async () => {
+  const live = { id: "committed", name: "My gateway", isActive: true,
+    profile: { base_url: preset.baseUrl, model: "test-model" } };
+  const other = { ...live, id: "other", name: "Another account", isActive: false };
+  await render();
+  await customForm();
+  await input("connection-profile-name", live.name);
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  ipc.listConnectionProfiles.mockResolvedValue([other, live]);
+  await click("应用配置");
+  expect(byId("connection-mode").textContent).toContain(live.name);
+  expectSwitchDisabled(true);
+  await input("connection-model", "   ");
+  expectSwitchDisabled(true);
+  await input("connection-model", "direct-edit");
+  expectSwitchDisabled(false);
+  await input("connection-profile-name", "Renamed");
+  await input("connection-api-key", fakeKey);
+  expectSwitchDisabled(false);
+  ipc.listConnectionProfiles.mockResolvedValue([other, { ...live, name: "Renamed", profile: { ...live.profile, model: "direct-edit" } }]);
+  await click("应用配置");
+  expect(ipc.previewConnectionSwitch).toHaveBeenLastCalledWith("codex", expect.objectContaining({
+    profileId: live.id, profileName: "Renamed", model: "direct-edit", apiKey: fakeKey,
+  }));
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledTimes(2);
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledTimes(2);
+  expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+  expect(byId("connection-mode").textContent).toContain("Renamed");
+  expect(byId("connection-api-key").value).toBe("");
+  expectSwitchDisabled(true);
 });
 
 test("gateway indicator follows the live desktop route, independent of the edited profile", async () => {
@@ -1014,13 +1399,12 @@ test("gateway indicator follows the live desktop route, independent of the edite
   await panel(false);
   expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("网关配置");
   expect(byId("connection-mode").textContent).toContain("新建");
-  expect(button("应用新配置")).toBeTruthy();
+  expectSwitchDisabled(true);
   await select("connection-mode","test-0");
-  expect(button("切换配置")).toBeUndefined();
-  expect(button("应用新配置")).toBeUndefined();
-  expect(button("无损还原")).toBeTruthy();
+  expectSwitchDisabled(true);
+  expect(moreMenu()?.disabled).toBe(false);
   await select("connection-mode","test-1");
-  expect(button("切换配置")).toBeTruthy();
+  expectSwitchDisabled(false);
   expect(container.querySelector(".connection-applied").textContent).toContain("生效中 · Live profile");
   expect(byId("connection-profile-name").value).toBe("Other profile");
   const rows = await readOptions("connection-mode");
@@ -1032,8 +1416,12 @@ test("gateway indicator follows the live desktop route, independent of the edite
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("原有配置");
   expect(container.querySelector(".connection-applied")).toBeNull();
+  expect(moreMenu()?.disabled).toBe(false);
+  await act(async () => moreMenu().click());
   expect(button("无损还原")).toBeUndefined();
-  expect(button("切换配置")).toBeTruthy();
+  expect(button("同步已有配置")?.disabled).toBe(false);
+  expect(button("接管CC Switch导入")?.disabled).toBe(false);
+  expectSwitchDisabled(false);
   expect(byId("connection-profile-name").value).toBe("Other profile");
 });
 
@@ -1053,11 +1441,11 @@ test.each(["closed","running","restarted","history"])("Claude official return ha
   await act(async () => root.render(<FlavorProvider><BusyProvider>
     <ConnectionsPage lockedClient="claude-desktop" privacyMode={false} />
   </BusyProvider></FlavorProvider>));
-  await click("无损还原");
+  await restoreFromMenu();
   if (scenario === "running") {
     await click("取消");
     expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
-    await click("无损还原");
+    await restoreFromMenu();
   }
   if (scenario === "running" || scenario === "restarted") await click("关闭并继续");
   if (scenario === "history") {
@@ -1070,27 +1458,256 @@ test.each(["closed","running","restarted","history"])("Claude official return ha
   expect(container.querySelector(".connection-toolbar .status-badge").textContent).toBe("原有配置");
 });
 
-test("balance is an explicit query for the active saved profile and clears on blur or privacy", async () => {
-  ipc.getBuildFlavor.mockResolvedValue({...community,flavorId:"custom",clientPortal:{balanceEnabled:true,clients:{claude:true}}});
-  ipc.getConnectionStatus.mockResolvedValue(provider);
-  ipc.listConnectionProfiles.mockResolvedValue([{id:"live",name:"Active",isActive:true,profile:{base_url:preset.baseUrl,model:"fixture"}}]);
-  const panel = privacy => act(async () => root.render(<FlavorProvider><BusyProvider>
-    <ConnectionsPage lockedClient="claude-desktop" privacyMode={privacy} />
-  </BusyProvider></FlavorProvider>));
-  await panel(false);
-  expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+const savedBalanceProfile = {
+  id: "saved", name: "Saved route", profile: { base_url: preset.baseUrl + "/v1", model: "fixture" },
+};
+function prepareBalance(status = officialSaved, entries = [savedBalanceProfile]) {
+  ipc.getBuildFlavor.mockResolvedValue({
+    ...community, flavorId: "custom", presets: [preset], defaultPresetId: preset.id,
+    clientPortal: { balanceEnabled: true, clients: { claude: true, codex: true, antigravity: true } },
+  });
+  ipc.getConnectionStatus.mockResolvedValue(status);
+  ipc.listConnectionProfiles.mockResolvedValue(entries);
   ipc.queryProfileBalance.mockResolvedValue(0);
-  await click("查余额");
-  expect(ipc.queryProfileBalance).toHaveBeenCalledWith("claude","live");
+}
+const balancePanel = (privacy = false, client = "codex") => act(async () => root.render(
+  <React.StrictMode><FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient={client} privacyMode={privacy} />
+  </BusyProvider></FlavorProvider></React.StrictMode>,
+));
+const balanceButton = label => container.querySelector(`.connection-balance button[aria-label="${label}"]`);
+const clickBalance = label => act(async () => balanceButton(label).click());
+const windowEvent = name => act(async () => { window.dispatchEvent(new Event(name)); });
+
+test("official balance tracks the selected saved profile, never the unsaved form or a late response", async () => {
+  const first = Promise.withResolvers();
+  const other = { ...savedBalanceProfile, id: "second", name: "Other route" };
+  prepareBalance(officialSaved, [
+    { ...savedBalanceProfile, id: "foreign", profile: { base_url: "https://other.fixture.test", model: "fixture" } },
+    savedBalanceProfile, other,
+  ]);
+  ipc.queryProfileBalance.mockReturnValueOnce(first.promise);
+  await balancePanel();
+  expect(ipc.queryProfileBalance.mock.calls).toEqual([["codex", "saved"]]);
+  expect(container.querySelector(".connection-balance-owner").textContent).toBe("Saved route");
+  await input("connection-api-key", fakeKey);
+  expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
+  await select("connection-mode", "second");
+  expect(ipc.queryProfileBalance.mock.calls).toEqual([["codex", "saved"], ["codex", "second"]]);
+  expect(container.querySelector(".connection-balance-owner").textContent).toBe("Other route");
   expect(container.textContent).toContain("余额 ¥0.00");
-  await act(async () => {window.dispatchEvent(new Event("blur"));});
-  expect(container.textContent).not.toContain("¥0.00");
-  let finish;
-  ipc.queryProfileBalance.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
-  await click("查余额");
-  await panel(true);
-  await act(async () => {finish(123.45);});
-  await panel(false);
-  expect(container.textContent).not.toContain("123.45");
-  expect(button("查余额")).toBeTruthy();
+  await act(async () => first.resolve(123.45));
+  expect(container.innerHTML).not.toContain("123.45");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test.each(["active", "pending"])("Claude gateway balance uses only the %s saved revision", async kind => {
+  prepareBalance(provider, [
+    savedBalanceProfile,
+    { ...savedBalanceProfile, id: "live", name: "Current", isActive: kind === "active", hasPendingChanges: kind === "pending" },
+  ]);
+  await balancePanel(false, "claude-desktop");
+  await select("connection-mode", "saved");
+  expect(ipc.queryProfileBalance.mock.calls).toEqual([["claude", "live"]]);
+  expect(container.querySelector(".connection-applied").textContent).toContain("Current");
+  expect(container.textContent).toContain("余额 ¥0.00");
+  await balancePanel(false, "claude-code");
+  expect(container.querySelector(".connection-balance")).toBeNull();
+  expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
+});
+
+test.each([officialSaved, provider, pending])("no balance fallback for an unmatched profile on $slot", async status => {
+  prepareBalance(status, [{
+    ...savedBalanceProfile, profile: { base_url: "https://api.fixture.test:8443", model: "different-origin" },
+  }]);
+  await balancePanel();
+  expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+});
+
+test("privacy, manual masking and blur conceal amounts and invalidate outstanding balance reads", async () => {
+  prepareBalance();
+  const late = Promise.withResolvers();
+  ipc.queryProfileBalance.mockReturnValueOnce(late.promise);
+  await balancePanel(true);
+  expect(container.textContent).toContain("余额已隐藏");
+  expect(container.innerHTML).not.toContain("Saved route");
+  expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+  await balancePanel();
+  await windowEvent("blur");
+  await act(async () => late.resolve(123.45));
+  expect(container.innerHTML).not.toContain("123.45");
+  await windowEvent("focus");
+  expect(container.textContent).toContain("余额 ¥0.00");
+  await clickBalance("隐藏余额");
+  expect(container.innerHTML).not.toContain("¥0.00");
+  await windowEvent("blur");
+  await windowEvent("focus");
+  expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(2);
+  await clickBalance("显示余额");
+  expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(3);
+  await balancePanel(true);
+  expect(container.innerHTML).not.toContain("¥0.00");
+  expect(container.textContent).toContain("余额已隐藏");
+});
+
+test("balances never poll, request forced refresh only on click and retain the last result on failure", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const advance = ms => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    prepareBalance();
+    const refreshing = Promise.withResolvers();
+    ipc.queryProfileBalance.mockResolvedValueOnce(12.34).mockReturnValueOnce(refreshing.promise);
+    await balancePanel();
+    expect(balanceButton("刷新余额").title).toBe("刷新余额");
+    await advance(180_000);
+    await windowEvent("focus");
+    expect(ipc.queryProfileBalance.mock.calls).toEqual([["codex", "saved"]]);
+    await clickBalance("刷新余额");
+    expect(balanceButton("刷新余额").disabled).toBe(true);
+    expect(container.textContent).toContain("余额 ¥12.34");
+    await act(async () => refreshing.resolve(null));
+    expect(container.textContent).toContain("上次 ¥12.34");
+    await advance(4_999);
+    expect(balanceButton("重试查询余额").disabled).toBe(true);
+    await advance(1);
+    await clickBalance("重试查询余额");
+    expect(container.textContent).toContain("余额 ¥0.00");
+    await advance(180_000);
+    expect(ipc.queryProfileBalance.mock.calls).toEqual([
+      ["codex", "saved"], ["codex", "saved", true], ["codex", "saved", true],
+    ]);
+    await windowEvent("blur");
+    await advance(120_000);
+    expect(container.innerHTML).not.toContain("¥0.00");
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(3);
+    await windowEvent("focus");
+    await windowEvent("focus");
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(4);
+    expect(ipc.queryProfileBalance.mock.calls.at(-1)).toEqual(["codex", "saved"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed first read can be retried without exposing failure details", async () => {
+  prepareBalance();
+  ipc.queryProfileBalance.mockRejectedValueOnce(new Error(fakeKey));
+  await balancePanel(false, "antigravity");
+  expect(container.textContent).toContain("余额查询失败");
+  expect(container.innerHTML).not.toContain(fakeKey);
+  await clickBalance("重试查询余额");
+  expect(ipc.queryProfileBalance.mock.calls).toEqual([["antigravity", "saved"], ["antigravity", "saved", true]]);
+  expect(container.textContent).toContain("余额 ¥0.00");
+});
+
+test("a restored balance waits for the new profile list and never queries the old profile", async () => {
+  prepareBalance();
+  ipc.queryProfileBalance.mockResolvedValueOnce(19.87);
+  await balancePanel();
+  const previous = container.querySelector('.connection-balance [role="status"]');
+  expect(previous.title).toContain("19.87");
+  await windowEvent("blur");
+  expect(previous.isConnected).toBe(false);
+  expect(container.innerHTML).not.toContain("19.87");
+  const refreshed = Promise.withResolvers();
+  ipc.listConnectionProfiles.mockReturnValueOnce(refreshed.promise);
+  await windowEvent("focus");
+  expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
+  await act(async () => refreshed.resolve([{ ...savedBalanceProfile, id: "new", name: "New route" }]));
+  expect(ipc.queryProfileBalance.mock.calls).toEqual([["codex", "saved"], ["codex", "new"]]);
+  expect(container.textContent).toContain("余额 ¥0.00");
+});
+
+test("a hidden workspace or document conceals the balance until both are visible", async () => {
+  prepareBalance();
+  await balancePanel();
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  const setVisibility = value => act(async () => {
+    visibility.mockReturnValue(value);
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const setHidden = hidden => act(async () => {
+    await new Promise(resolve => {
+      const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+      observer.observe(container, { attributes: true, attributeFilter: ["hidden"] });
+      container.hidden = hidden;
+    });
+  });
+  try {
+    await setVisibility("hidden");
+    expect(container.innerHTML).not.toContain("¥0.00");
+    await setHidden(true);
+    await setVisibility("visible");
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
+    await setHidden(false);
+    expect(container.textContent).toContain("余额 ¥0.00");
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(2);
+    await setHidden(true);
+    expect(container.innerHTML).not.toContain("¥0.00");
+  } finally {
+    visibility.mockRestore();
+  }
+});
+
+test("the native foreground check conceals accessible values on minimize, missed focus and stale replies", async () => {
+  prepareBalance();
+  const hooks = {};
+  const stopFocus = vi.fn(), stopResize = vi.fn();
+  getCurrentWindow.mockReturnValue({
+    onFocusChanged: async fn => { hooks.focus = fn; return stopFocus; },
+    onResized: async fn => { hooks.resize = fn; return stopResize; },
+  });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const advance = () => act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+  try {
+    ipc.balanceWindowActive.mockResolvedValue(false);
+    ipc.queryProfileBalance.mockResolvedValue(42.17);
+    await balancePanel();
+    await vi.dynamicImportSettled();
+    expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("余额已隐藏");
+    hasFocus.mockReturnValue(false);
+    ipc.balanceWindowActive.mockResolvedValue(true);
+    await act(async () => hooks.focus({ payload: true }));
+    expect(container.textContent).toContain("余额 ¥42.17");
+    const oldCheck = Promise.withResolvers();
+    ipc.balanceWindowActive.mockReturnValueOnce(oldCheck.promise);
+    await act(async () => hooks.resize());
+    await act(async () => hooks.focus({ payload: false }));
+    expect(container.innerHTML).not.toContain("42.17");
+    expect(container.querySelector(".connection-balance")).toBeNull();
+    await act(async () => oldCheck.resolve(true));
+    expect(container.textContent).toContain("余额已隐藏");
+    const late = Promise.withResolvers();
+    ipc.queryProfileBalance.mockReturnValueOnce(late.promise);
+    await advance();
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(2);
+    ipc.balanceWindowActive.mockResolvedValue(false);
+    await act(async () => hooks.resize());
+    await act(async () => late.resolve(73.92));
+    expect(container.innerHTML).not.toContain("73.92");
+    await windowEvent("focus");
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(2);
+    ipc.balanceWindowActive.mockResolvedValue(true);
+    await advance();
+    await advance();
+    expect(container.textContent).toContain("余额 ¥42.17");
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(3);
+    ipc.balanceWindowActive.mockRejectedValueOnce(new Error(fakeKey));
+    await advance();
+    expect(container.innerHTML).not.toContain(fakeKey);
+    expect(container.innerHTML).not.toContain("42.17");
+    await balancePanel(true);
+    const probes = ipc.balanceWindowActive.mock.calls.length;
+    await advance();
+    expect(ipc.balanceWindowActive).toHaveBeenCalledTimes(probes);
+    expect(stopFocus).toHaveBeenCalled();
+    expect(stopResize).toHaveBeenCalled();
+  } finally {
+    hasFocus.mockRestore();
+    delete window.__TAURI_INTERNALS__;
+    vi.useRealTimers();
+  }
 });

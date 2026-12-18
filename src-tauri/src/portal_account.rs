@@ -3,8 +3,10 @@ use crate::flavor::PortalAccountPolicy;
 use crate::portal::PortalClient;
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -44,6 +46,8 @@ type Probe = dyn for<'a> Fn(&'a str, &'a str, PortalProbeKind) -> ProbeFuture<'a
 
 pub(crate) enum Read {
     Automatic,
+    /// Reopening the manager or one of its tabs only reads this identity's cache.
+    Workbench,
     Manual,
     Cached,
 }
@@ -89,12 +93,34 @@ struct Reading {
     transient: bool,
 }
 
+#[derive(Default)]
+struct SavedBalance {
+    attempted: Option<Instant>,
+    last_success: Option<f64>,
+}
+
+impl SavedBalance {
+    fn should_query(&self, manual: bool, requested: Instant) -> bool {
+        self.attempted.is_none_or(|at| {
+            manual && requested.saturating_duration_since(at) >= Duration::from_secs(5)
+        })
+    }
+
+    fn record(&mut self, result: Option<f64>, at: Instant) {
+        self.attempted = Some(at);
+        self.last_success = result.or(self.last_success);
+    }
+}
+
 pub struct PortalAccount {
     pub(crate) policy: PortalAccountPolicy,
     probe: Box<Probe>,
     codex: Mutex<Session>,
     claude: Mutex<Session>,
     antigravity: Mutex<Session>,
+    // Workbench only. Native identities include the actual credential and route
+    // revision in their digest. Neither keys nor identities reach the renderer.
+    saved_balances: Mutex<HashMap<String, Arc<Mutex<SavedBalance>>>>,
     local_cooldown: Option<(std::path::PathBuf, String)>,
 }
 
@@ -112,6 +138,7 @@ impl PortalAccount {
             codex: Mutex::default(),
             claude: Mutex::default(),
             antigravity: Mutex::default(),
+            saved_balances: Mutex::default(),
             local_cooldown: None,
         }
     }
@@ -131,6 +158,44 @@ impl PortalAccount {
             PortalProbeResult::Balance { amount_cny } if amount_cny.is_finite() => Some(amount_cny),
             _ => None,
         }
+    }
+
+    pub(crate) async fn saved_profile_balance(
+        &self,
+        url: &str,
+        manual: bool,
+        resolve: impl Fn() -> Option<PortalProbeCredential>,
+    ) -> Option<(String, Option<f64>)> {
+        let requested = Instant::now();
+        let credential = resolve()?;
+        let identity = credential.identity().to_owned();
+        let entry = self
+            .saved_balances
+            .lock()
+            .await
+            .entry(identity.clone())
+            .or_default()
+            .clone();
+        // Serialize only matching identities. A waiter must recheck consent
+        // and the current route before it can use the first request's result.
+        let (mut cached, credential) = match entry.try_lock() {
+            Ok(cached) => (cached, credential),
+            Err(_) => {
+                drop(credential);
+                let cached = entry.lock().await;
+                let current = resolve().filter(|current| current.identity() == identity)?;
+                (cached, current)
+            }
+        };
+        if cached.should_query(manual, requested) {
+            let amount = self.profile_balance(url, credential.key()).await;
+            drop(credential);
+            if !resolve().is_some_and(|current| current.identity() == identity) {
+                return None;
+            }
+            cached.record(amount, Instant::now());
+        }
+        Some((identity, cached.last_success))
     }
 
     fn status(&self, mode: PortalAccountMode) -> PortalAccountStatus {
@@ -198,7 +263,10 @@ impl PortalAccount {
             let automatic_fresh = matches!(intent, Read::Automatic)
                 && (status.mode == PortalAccountMode::InvalidKey
                     || at.elapsed() < session.cooldown);
-            if matches!(intent, Read::Cached) || automatic_fresh || *at >= requested {
+            if matches!(intent, Read::Cached | Read::Workbench)
+                || automatic_fresh
+                || *at >= requested
+            {
                 return status.clone();
             }
         }
@@ -320,6 +388,24 @@ impl PortalAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_balance_has_no_automatic_expiration_and_throttles_manual_attempts() {
+        let mut cached = SavedBalance::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(24 * 3600);
+        assert!(cached.should_query(false, now));
+        cached.record(None, now);
+        assert!(!cached.should_query(false, later));
+        assert!(!cached.should_query(true, now + Duration::from_millis(4999)));
+        assert!(cached.should_query(true, now + Duration::from_secs(5)));
+        cached.record(Some(0.0), now + Duration::from_secs(5));
+        assert!(!cached.should_query(true, now)); // queued before the first result
+        assert!(!cached.should_query(false, later));
+        cached.record(None, later);
+        assert_eq!(cached.last_success, Some(0.0));
+        assert!(!cached.should_query(true, later));
+    }
 
     #[test]
     fn temporary_failures_back_off_and_a_success_resets_the_cooldown() {

@@ -17,7 +17,9 @@ use std::fs;
 use std::sync::Arc;
 
 use asar_core::fixture::AsarFixtureBuilder;
-use i18n_pack::{builtin_pack, PackEntry, PackLocale, PackManifest, PackManifestFile, TargetApp};
+use i18n_pack::{
+    builtin_pack, resolve_pack, PackEntry, PackLocale, PackManifest, PackManifestFile, TargetApp,
+};
 use installer::AddressPolicy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -126,6 +128,164 @@ async fn production_sync_rejects_non_https_loopback_and_invalid_pin_before_netwo
         .is_err());
 }
 
+// Separate the manifest locale from the actual payload locale so a valid
+// digest cannot hide a mislabeled regional pack. Excluded locales have no
+// HTTP route, making a release build fail if it tries to fetch one.
+async fn sync_regional_snapshot(
+    coord: &OperationCoordinator,
+    slots: &[(PackLocale, PackLocale)],
+) -> Result<workbench::RemotePackSyncReport, workbench::WorkbenchError> {
+    let mut routes = HashMap::new();
+    let mut manifest = PackManifest {
+        schema_version: 1,
+        published_at: "2026-12-16T00:00:00Z".into(),
+        files: Vec::new(),
+    };
+    for &(declared, actual) in slots {
+        let filename = format!("codex.{}.json", declared.as_str());
+        let pack_version = format!("9.9.0-{}", actual.as_str());
+        let sha256 = if declared.is_bundled() {
+            let mut pack = builtin_pack(TargetApp::Codex, actual).unwrap();
+            pack.pack_version = pack_version.clone();
+            let bytes = serde_json::to_vec(&pack).unwrap();
+            let digest = sha256_hex(&bytes);
+            routes.insert(format!("/{filename}"), (200, Vec::new(), bytes));
+            digest
+        } else {
+            "a".repeat(64)
+        };
+        manifest.files.push(PackManifestFile {
+            app: TargetApp::Codex,
+            locale: declared,
+            filename,
+            pack_version,
+            sha256,
+        });
+    }
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let pin = sha256_hex(&bytes);
+    routes.insert("/manifest.json".into(), (200, Vec::new(), bytes));
+    let base = start_loopback_server(routes).await;
+    coord
+        .sync_remote_i18n_packs_with_policy(
+            &format!("{base}/manifest.json"),
+            &pin,
+            AddressPolicy::PublicHttpsOrLocalService,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn compiled_packs_round_trip_through_legacy_and_complete_hot_update_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let coord = make_coordinator(&tmp.path().canonicalize().unwrap(), Vec::new());
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../foundation/i18n-pack/packs");
+    let index: PackManifest =
+        serde_json::from_slice(&fs::read(source.join("manifest.json")).unwrap()).unwrap();
+    let overrides = coord.managed_override_packs_dir();
+    for legacy in [true, false] {
+        let mut manifest = index.clone();
+        if legacy {
+            manifest.files.retain(|f| f.locale != PackLocale::ZhHk);
+        }
+        assert_eq!(manifest.files.len(), if legacy { 6 } else { 9 });
+        let mut routes = HashMap::new();
+        for entry in &manifest.files {
+            if entry.locale.is_bundled() {
+                let bytes = fs::read(source.join(&entry.filename)).unwrap();
+                routes.insert(format!("/{}", entry.filename), (200, vec![], bytes));
+            }
+        }
+        let expected_count = routes.len();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let pin = sha256_hex(&bytes);
+        routes.insert("/manifest.json".into(), (200, vec![], bytes));
+        let base = start_loopback_server(routes).await;
+        let report = coord
+            .sync_remote_i18n_packs_with_policy(
+                &format!("{base}/manifest.json"),
+                &pin,
+                AddressPolicy::PublicHttpsOrLocalService,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.updated_packs.len(), expected_count);
+        for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
+            for &locale in PackLocale::bundled() {
+                let (pack, kind) = resolve_pack(Some(&overrides), app, locale).unwrap();
+                assert_eq!(kind, "verified-override");
+                assert_eq!(pack.locale, locale);
+                if !legacy || locale != PackLocale::ZhHk {
+                    assert!(
+                        pack == builtin_pack(app, locale).unwrap(),
+                        "{app:?}/{locale:?}"
+                    );
+                }
+            }
+        }
+    }
+    let cleared = coord.clear_override_i18n_packs().unwrap();
+    assert!(cleared
+        .active_packs
+        .iter()
+        .all(|p| p.source_kind == "builtin"));
+}
+
+#[tokio::test]
+async fn regional_hot_updates_keep_verified_fallback_distinct_from_explicit_hong_kong() {
+    use PackLocale::{ZhCn, ZhHk, ZhTw};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let coord = make_coordinator(&tmp.path().canonicalize().unwrap(), Vec::new());
+    let dir = coord.managed_override_packs_dir();
+    let index = dir.join("manifest.json");
+    let resolve = |locale| resolve_pack(Some(&dir), TargetApp::Codex, locale);
+    let legacy = [(ZhCn, ZhCn), (ZhTw, ZhTw)];
+    let report = sync_regional_snapshot(&coord, &legacy).await.unwrap();
+    assert!(report.updated_packs.iter().all(|p| p.locale != ZhHk));
+    if ZhHk.is_bundled() {
+        let (fallback, source) = resolve(ZhHk).unwrap();
+        assert_eq!(source, "verified-override");
+        assert_eq!(fallback.locale, ZhHk);
+        assert_eq!(fallback.pack_version, "9.9.0-zh-TW");
+    }
+
+    let report = sync_regional_snapshot(&coord, &[(ZhCn, ZhCn), (ZhTw, ZhTw), (ZhHk, ZhHk)])
+        .await
+        .unwrap();
+    assert_eq!(report.updated_packs.len(), PackLocale::bundled().len());
+    let published = fs::read(&index).unwrap();
+    let manifest: PackManifest = serde_json::from_slice(&published).unwrap();
+    assert!(manifest.files.iter().all(|entry| entry.locale.is_bundled()));
+    if !ZhHk.is_bundled() {
+        assert!(resolve(ZhHk).is_err() && resolve(ZhTw).is_err());
+        assert!(sync_regional_snapshot(&coord, &[(ZhHk, ZhHk)])
+            .await
+            .is_err());
+        assert_eq!(fs::read(&index).unwrap(), published);
+        return;
+    }
+
+    assert_eq!(resolve(ZhHk).unwrap().0.pack_version, "9.9.0-zh-HK");
+    assert_eq!(resolve(ZhTw).unwrap().0.pack_version, "9.9.0-zh-TW");
+    assert!(sync_regional_snapshot(&coord, &[(ZhHk, ZhTw)])
+        .await
+        .is_err());
+    assert_eq!(fs::read(&index).unwrap(), published);
+
+    let hk = manifest.files.iter().find(|p| p.locale == ZhHk).unwrap();
+    fs::write(dir.join(&hk.filename), b"corrupted").unwrap();
+    assert!(resolve(ZhHk).is_err());
+    assert_eq!(resolve(ZhTw).unwrap().0.pack_version, "9.9.0-zh-TW");
+    let report = sync_regional_snapshot(&coord, &[(ZhHk, ZhHk)])
+        .await
+        .unwrap();
+    assert_eq!(report.updated_packs.len(), 1);
+    assert_eq!(report.updated_packs[0].locale, ZhHk);
+    assert_eq!(resolve(ZhHk).unwrap().0.pack_version, "9.9.0-zh-HK");
+}
+
 #[tokio::test]
 async fn remote_pack_hot_update_verifies_sha256_lint_redirects_applies_and_reverts_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
@@ -155,7 +315,7 @@ async fn remote_pack_hot_update_verifies_sha256_lint_redirects_applies_and_rever
 
     // Baseline summaries are all builtin.
     let before = coord.get_active_pack_summaries().unwrap();
-    assert_eq!(before.len(), 3);
+    assert_eq!(before.len(), 3 * PackLocale::bundled().len());
     assert!(before.iter().all(|p| p.source_kind == "builtin"));
 
     // Prepare a valid updated Claude pack.
@@ -373,8 +533,13 @@ async fn remote_pack_hot_update_verifies_sha256_lint_redirects_applies_and_rever
     assert!(patched_js.contains("热更新菜单标题"));
 
     // 6. Clearing overrides reverts cleanly to offline builtin packs.
+    let packs = coord.managed_override_packs_dir();
+    let unrelated = packs.join("pack-notes.json");
+    fs::write(&unrelated, b"user notes").unwrap();
     let cleared = coord.clear_override_i18n_packs().unwrap();
-    assert!(cleared.removed_files >= 2);
+    assert_eq!(cleared.removed_files, 2);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"user notes");
+    assert_eq!(fs::read_dir(&packs).unwrap().count(), 1);
     assert!(cleared
         .active_packs
         .iter()

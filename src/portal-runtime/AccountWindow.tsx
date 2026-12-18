@@ -6,10 +6,10 @@ const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "
 
 function balanceText(status: PortalAccountStatus | null, hidden: boolean) {
   if (status?.mode === "official") return "当前使用官方订阅";
-  if (status?.mode !== "live") return "实时余额暂不可用";
+  if (status?.mode !== "live") return "余额查询失败";
   if (hidden) return "余额已隐藏";
   return typeof status.balanceCny === "number" && Number.isFinite(status.balanceCny)
-    ? `${currency.format(status.balanceCny)}${status.lowBalance ? "（余额较低）" : ""}` : "实时余额暂不可用";
+    ? `${currency.format(status.balanceCny)}${status.lowBalance ? "（余额较低）" : ""}` : "余额查询失败";
 }
 
 export function AccountWindow({ context, hidden }: { context: LocalPortalContext; hidden: boolean }) {

@@ -32,6 +32,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("preview_connection_import", "importId apiKey?"),
     ("discard_connection_import", "importId"),
     ("scan_all_apps", "manual? onDiscovery?"),
+    ("inspect_config_plugin", "client asarPath"),
     ("inspect_asar_summary", "asarPath"),
     ("create_asar_backup", "app asarPath"),
     ("restore_asar_backup", "app asarPath"),
@@ -60,7 +61,7 @@ const LEGACY: &[(&str, &str)] = &[
     ),
     (
         "verify_endpoint_models",
-        "baseUrl apiKey protocol allowSameOriginRedirects? profileClient? profileId?",
+        "baseUrl apiKey protocol allowSameOriginRedirects? profileClient? profileId? profileRevision?",
     ),
     ("get_audit_logs", "privacyMode?"),
     ("export_audit_logs", "privacyMode"),
@@ -150,6 +151,21 @@ fn generated_types_and_command_signatures_match_the_checked_in_file() {
         contract::generated(),
         "Regenerate with cargo run -p cca-app-manager --example export_ipc"
     );
+}
+
+#[test]
+fn provider_request_rejects_fields_outside_the_generated_contract() {
+    use cca_app_manager_lib::connections::ConnectionRequestWire;
+
+    let mut request = json!({
+        "kind": "provider",
+        "baseUrl": "https://provider.example",
+        "model": "fixture-model",
+        "apiKey": "fixture-key"
+    });
+    assert!(serde_json::from_value::<ConnectionRequestWire>(request.clone()).is_ok());
+    request["unexpected"] = json!(true);
+    assert!(serde_json::from_value::<ConnectionRequestWire>(request).is_err());
 }
 
 struct Stopped;
@@ -280,8 +296,18 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
     assert_eq!(registered_commands(), signatures.keys().cloned().collect());
     let connection_commands = [
         "get_build_flavor",
+        "discover_connection_profiles",
+        "import_provided_profile",
+        "save_pending_connection_profile",
+        "get_cc_switch_import_enabled",
+        "get_cc_switch_default_status",
+        "open_cc_switch_default_apps",
+        "set_cc_switch_import_enabled",
+        "queue_cc_switch_import",
         "get_connection_status",
         "list_connection_profiles",
+        "balance_window_active",
+        "reconcile_client_compatibility",
         "query_profile_balance",
         "delete_connection_profile",
         "stage_connection_provider",
@@ -340,6 +366,23 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
                 e["code"].is_string() && e["message"].is_string(),
                 "{name}: {e}"
             );
+        }
+        if name == "scan_all_apps" {
+            // The renderer can only request a native scan and change switches.
+            // Keep this dispatch offline and read-only even for a branded build.
+            let options = Map::from_iter([
+                ("autoRestore".into(), json!(false)),
+                ("syncEnabled".into(), json!(false)),
+            ]);
+            let report = invoke(&view, "reconcile_client_compatibility", &options).unwrap();
+            assert_eq!(report["autoRestore"], false);
+            assert_eq!(report["syncEnabled"], false);
+            let clients = report["clients"].as_array().unwrap();
+            assert_eq!(clients.len(), 3);
+            for (client, expected) in clients.iter().zip(["codex", "claude", "antigravity"]) {
+                assert_eq!(client["app"], expected);
+                assert!(client.get("installRoot").is_none() && client.get("asarPath").is_none());
+            }
         }
         if name == "execute_uninstall_plan" {
             let old = &required["expectedPlan"];

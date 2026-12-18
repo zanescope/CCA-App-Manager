@@ -2,10 +2,12 @@ import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
+import { cleanDisplayPath } from "../../shared/format";
 import { maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { CheckIcon, ClientBrandLogo, CopyIcon } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
+import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import {
@@ -13,18 +15,11 @@ import {
   formatClientInstallKindTooltip,
   installedClientVersion,
   isBackupPending,
-  isClientLocalized,
-  needsPortableCopy,
+  localizationAction,
+  currentCompatibility,
   type ClientKey,
 } from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
-
-function cleanDisplayPath(raw: string | null): string | null {
-  if (!raw) return null;
-  if (raw.startsWith("\\\\?\\UNC\\")) return `\\\\${raw.slice(8)}`;
-  if (raw.startsWith("\\\\?\\")) return raw.slice(4);
-  return raw;
-}
 
 export interface SidebarClientHeroCardProps {
   client: ClientKey;
@@ -66,11 +61,6 @@ export function SidebarClientHeroCard({
     handleInspectAsar,
     handleBackup,
     handleRestore,
-    handleLocalizeCodex,
-    handleOneClickLocalizeMsixCodex,
-    handleLocalizeClaude,
-    handleOneClickLocalizeMsixClaude,
-    handleLocalizeAntigravity,
     handleLaunchCodexPortable,
     handleLaunchApp,
   } = actions;
@@ -79,30 +69,10 @@ export function SidebarClientHeroCard({
   const isClaude = client === "claude";
   const isAg = client === "antigravity";
 
-  const detected = isCodex
-    ? Boolean(scan?.codex.detected)
-    : isClaude
-      ? Boolean(scan?.claude.detected)
-      : Boolean(scan?.antigravity.detected);
-
-  const installRoot = isCodex
-    ? (scan?.codex.installRoot ?? null)
-    : isClaude
-      ? (scan?.claude.installRoot ?? null)
-      : (scan?.antigravity.installRoot ?? null);
-
-  const asarPath = isCodex
-    ? (scan?.codex.asarPath ?? null)
-    : isClaude
-      ? (scan?.claude.frontendAsarPath ?? scan?.claude.appAsarPath ?? null)
-      : (scan?.antigravity.asarPath ?? null);
-
-  const hasBackup = isCodex
-    ? Boolean(scan?.codex.hasBackup)
-    : isClaude
-      ? Boolean(scan?.claude.hasBackup)
-      : Boolean(scan?.antigravity.hasBackup);
-  const isLocalized = isClientLocalized(client, scan);
+  const {
+    detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable,
+    canLocalize, canRestore, canBackup, localizationHint, busyKey: localizeBusyKey, runLocalize,
+  } = localizationAction(client, scan, actions, currentCompatibility(client, scan, lifecycle?.compatibility?.report));
 
   const localVersion = installedClientVersion(client, scan);
   const updateInfo = lifecycle?.clientUpdates?.byClient?.[client] ?? null;
@@ -125,7 +95,6 @@ export function SidebarClientHeroCard({
         : hasBackup
           ? "原版 · 备份已就绪"
           : "暂无备份";
-  const autoPortable = needsPortableCopy(client, scan);
   const portableHintText =
     isClaude && !isCommunityFlavor && flavor?.clientPortal?.clients?.claude
       ? "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化，随后即可安装配置插件。"
@@ -133,49 +102,9 @@ export function SidebarClientHeroCard({
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
-    ? privacyMode && activeSource.kind === "custom"
-      ? `${activeSource.label}（已隐藏）`
-      : activeSource.label
+    ? downloadSourceLabel(activeSource, privacyMode)
     : null;
 
-  async function runLocalize() {
-    if (isCodex) {
-      if (autoPortable) {
-        await handleOneClickLocalizeMsixCodex?.(installRoot);
-      } else {
-        await handleLocalizeCodex(asarPath, installRoot);
-      }
-      return;
-    }
-    if (isClaude) {
-      if (autoPortable) {
-        await handleOneClickLocalizeMsixClaude?.(installRoot);
-      } else {
-        await handleLocalizeClaude(asarPath, installRoot);
-      }
-      return;
-    }
-    await handleLocalizeAntigravity(asarPath, installRoot);
-  }
-
-  const localizeBusyKey = isCodex
-    ? autoPortable
-      ? "codex:CodexPortableClone"
-      : "codex:LocalizeCodex"
-    : isClaude
-      ? autoPortable
-        ? "claude:ClaudePortableClone"
-        : "claude:LocalizeClaude"
-      : "antigravity:LocalizeAntigravity";
-
-  const canLocalize = detected && (autoPortable ? Boolean(installRoot) : Boolean(asarPath));
-  const canRestore =
-    detected &&
-    hasBackup &&
-    isLocalized &&
-    Boolean(asarPath) &&
-    !(isClaude && scan?.claude.installKind === "msix-store");
-  const canBackup = Boolean(asarPath) && !autoPortable && !(isClaude && scan?.claude.installKind === "msix-store");
   const canLaunchCodexPortable = Boolean(
     isCodex &&
       scan?.os === "windows" &&
@@ -211,6 +140,7 @@ export function SidebarClientHeroCard({
     moreItems.push({
       id: "relocalize",
       label: "重新汉化",
+      description: localizationHint,
       disabled: !canLocalize,
       onSelect: runLocalize,
     });
@@ -309,6 +239,7 @@ export function SidebarClientHeroCard({
               )}
             </div>
             <div className="client-hero-sub">
+              {localizationHint && <span className="text-warn">{localizationHint}</span>}
               {isCodex && (
                 <>
                   <span>Codex CLI：{scan?.codex.cliDetected ? "已就绪" : "未检测到"}</span>
@@ -344,7 +275,7 @@ export function SidebarClientHeroCard({
               busyKey={localizeBusyKey}
               className="btn btn-primary btn-sm"
               disabled={!canLocalize}
-              title={autoPortable ? "自动从微软商店版创建可写便携副本并立即完成汉化" : undefined}
+              title={localizationHint ?? (autoPortable ? "自动从微软商店版创建可写便携副本并立即完成汉化" : undefined)}
               onAction={runLocalize}
             >
               一键汉化
@@ -362,6 +293,7 @@ export function SidebarClientHeroCard({
               busyKey={localizeBusyKey}
               className="btn btn-sm"
               disabled={!canLocalize}
+              title={localizationHint}
               onAction={runLocalize}
             >
               重新汉化

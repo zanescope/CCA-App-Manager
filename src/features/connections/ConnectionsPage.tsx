@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ConnectionPreviewDetails, slotNames } from "./ConnectionPreviewDetails";
+import { CcSwitchImportDialog } from "./CcSwitchImportDialog";
+import { SyncProfilesDialog } from "./SyncProfilesDialog";
 import { ConnectionVerifyDialog, type ConnectionVerifyWarning } from "./ConnectionVerifyDialog";
-import type { ConfigPluginOption } from "./configPlugin";
+import { useAutoInstallPlugin, type ConfigPluginOption } from "./configPlugin";
+import { watchBalanceVisibility } from "./balanceVisibility";
 import { errorCodeOf, operationError } from "./operationError";
-import { StepMoreMenu } from "../../ui/StepMoreMenu";
+import { resolveFailure } from "../../shared/errorCopy";
+import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import {
   checkAppProcesses,
@@ -19,9 +23,11 @@ import {
   previewConnectionSwitch,
   recoverConnectionSwitch,
   saveConnectionProvider,
+  savePendingConnectionProfile,
   stageConnectionProvider,
   verifyConnectionPreview,
   type PendingConnectionImport,
+  type ProviderProfile,
 } from "../../shared/ipc";
 import {
   ApiKeyField,
@@ -35,11 +41,21 @@ import {
   type Selection,
 } from "./ProviderFields";
 import { useFlavor } from "../../app/FlavorContext";
+import { EyeIcon, EyeOffIcon, RefreshIcon } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { RunningProcessDialog, type RunningProcessPrompt } from "../localization/RunningProcessDialog";
 import "./connections.css";
 
 type Status = Awaited<ReturnType<typeof getConnectionStatus>>;
+type SavedProfile = Awaited<ReturnType<typeof listConnectionProfiles>>[number];
+function sameRoute(left: ProviderProfile, right: ProviderProfile): boolean {
+  return left.base_url === right.base_url && left.model === right.model &&
+    (left.wire_protocol ?? "openai") === (right.wire_protocol ?? "openai") &&
+    (left.sonnet_model ?? "") === (right.sonnet_model ?? "") &&
+    (left.opus_model ?? "") === (right.opus_model ?? "") &&
+    (left.haiku_model ?? "") === (right.haiku_model ?? "") &&
+    (left.subagent_model ?? "") === (right.subagent_model ?? "");
+}
 type Preview = Awaited<ReturnType<typeof previewConnectionSwitch>>;
 type PreviewBundle = {
   primary: Preview;
@@ -56,6 +72,7 @@ function isSwitchImport(request: PageProps["pendingImport"]): request is SwitchI
 
 export type PageProps = {
   privacyMode: boolean;
+  os?: string;
   onApplied?: () => void;
   /** Optional workbench toast notifier; when provided, verification/save/switch notices route to notifications instead of an inline card banner. */
   onNotify?: (notice: { text: string; error?: boolean; client: Client }) => void;
@@ -119,13 +136,15 @@ async function runningClient(client: Client): Promise<RunningProcessPrompt | nul
   const target = processTargetForClient(client);
   if (!target) return null;
   const report = await checkAppProcesses(target);
-  if (!report) return null;
+  if (!report || (report.blocking && !report.runningProcesses?.length)) {
+    throw new Error("无法确认客户端进程状态");
+  }
   const running = report.runningProcesses ?? [];
   const processes = running.filter(name => target !== "claude" || name.toLowerCase() !== "cowork-svc.exe");
   if (!processes.length && (!report.blocking || running.length)) return null;
   return {
     client: target, clientName: clientNames[client], installRoot: null, processes,
-    closing: false, actionLabel: "切换配置",
+    closing: false,
   };
 }
 
@@ -171,8 +190,61 @@ export function ConnectionsPage(props: PageProps) {
   );
 }
 
+// The native draft owns the secret. Only the opaque request ID crosses IPC
+// when the user chooses to add this entry to their library.
+function PendingProfileImport({
+  request, privacyMode, onBegin, onSaved, finish,
+}: {
+  request: SwitchImport;
+  privacyMode: boolean;
+  onBegin?: (id: string) => void;
+  onSaved: (id: string) => void;
+  finish: (result?: Notice) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const submitted = useRef(false);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  async function confirm() {
+    if (!active.current || submitted.current) return;
+    submitted.current = true;
+    setSaving(true);
+    onBegin?.(request.id);
+    let savedId: string;
+    try {
+      savedId = await savePendingConnectionProfile(request.id);
+    } catch {
+      if (active.current) finish({ text: "未能保存配置和密钥。请检查系统凭据库，重新打开导入链接后重试。", error: true });
+      return;
+    }
+    if (!active.current) return;
+    onSaved(savedId);
+    finish({ text: "已导入配置和密钥，当前连接保持不变。可从已保存的配置列表中选择使用。" });
+  }
+
+  return (
+    <div className="connection-diff banner" data-level="warning" aria-label="外部连接请求" aria-busy={saving}>
+      <strong>外部连接请求</strong>
+      <span>{clientNames[request.client!]} · 服务商 API</span>
+      {request.providerHost && <span>目标主机　{privacyMode ? "已隐藏" : request.providerHost}</span>}
+      <p className="m-0">链接中包含 API 密钥。请只导入可信来源的配置。密钥将保存到系统凭据库，当前连接保持不变。</p>
+      <div className="card-actions">
+        <button type="button" className="btn btn-sm" disabled={saving} onClick={() => finish()}>取消</button>
+        <button type="button" className="btn btn-primary step-cta-btn" disabled={saving} onClick={() => void confirm()}>
+          {saving ? "正在导入…" : "导入配置和密钥"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function DesktopConnectionsPage({
   privacyMode,
+  os,
   onApplied,
   onNotify,
   pendingImport: request,
@@ -194,6 +266,7 @@ function DesktopConnectionsPage({
   const initialClient = lockedClient ?? selectableClients[0] ?? "codex";
   const [client, setClient] = useState<Client>(initialClient);
   const [importResult, setImportResult] = useState<Notice | null>(null);
+  const [deferredBalanceIds, setDeferredBalanceIds] = useState<ReadonlySet<string>>(() => new Set());
   const { flavor, failed: loadError, retry } = useFlavor();
 
   useEffect(() => {
@@ -222,7 +295,8 @@ function DesktopConnectionsPage({
   );
 
   const selectedClient = pendingImport?.client ?? lockedClient ?? client;
-  if (pendingImport && (pendingImport.kind === "rejected" || !pendingImport.client)) {
+  const keyedProfile = pendingImport?.kind === "provider" && pendingImport.hasApiKey === true;
+  if (pendingImport && (pendingImport.kind === "rejected" || !pendingImport.client || keyedProfile)) {
     return (
       <>
         {(headerPrefix || headerActions) && (
@@ -232,12 +306,23 @@ function DesktopConnectionsPage({
           </div>
         )}
         <div className={embedded && headerPrefix ? "connection-embedded-body" : undefined}>
-          <div className="banner" data-level="error" role="alert">
-            <p style={{ margin: "0 0 8px" }}>外部连接请求无效或未获此发行版授权。</p>
-            <button type="button" className="btn btn-sm" onClick={() => finishImport()}>
-              关闭导入
-            </button>
-          </div>
+          {keyedProfile && pendingImport.client ? (
+            <PendingProfileImport
+              key={pendingImport.id}
+              request={pendingImport}
+              privacyMode={privacyMode}
+              onBegin={onBeginImportConfirm}
+              onSaved={id => setDeferredBalanceIds(previous => new Set(previous).add(id))}
+              finish={finishImport}
+            />
+          ) : (
+            <div className="banner" data-level="error" role="alert">
+              <p style={{ margin: "0 0 8px" }}>外部连接请求无效或未获此发行版授权。</p>
+              <button type="button" className="btn btn-sm" onClick={() => finishImport()}>
+                关闭导入
+              </button>
+            </div>
+          )}
         </div>
       </>
     );
@@ -295,7 +380,9 @@ function DesktopConnectionsPage({
       )}
       <ConnectionPanel
         key={pendingImport?.id ?? selectedClient}
+        deferredBalanceIds={deferredBalanceIds}
         client={selectedClient}
+        os={os}
         clientSelector={clientSelector}
         headerPrefix={headerPrefix}
         headerActions={headerActions}
@@ -317,8 +404,9 @@ function DesktopConnectionsPage({
   );
 }
 
-type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "onNotify" | "onBeginImportConfirm"> & {
+type PanelProps = Pick<PageProps, "os" | "privacyMode" | "onApplied" | "onNotify" | "onBeginImportConfirm"> & {
   pendingImport: SwitchImport | null;
+  deferredBalanceIds: ReadonlySet<string>;
   client: Client;
   clientSelector?: ReactNode;
   headerPrefix?: ReactNode;
@@ -333,48 +421,106 @@ type PanelProps = Pick<PageProps, "privacyMode" | "onApplied" | "onNotify" | "on
   prominent: boolean;
 };
 
-function ProfileBalance({ client, id }: { client: Parameters<typeof queryProfileBalance>[0]; id: string }) {
-  const [result, setResult] = useState<number | "reading" | "unavailable" | null>(null);
-  const version = useRef(0);
-  const hide = useCallback(() => {
-    version.current++;
-    setResult(null);
-  }, []);
-  useEffect(() => {
-    window.addEventListener("blur", hide);
-    document.addEventListener("visibilitychange", hide);
-    return () => {
-      version.current++;
-      window.removeEventListener("blur", hide);
-      document.removeEventListener("visibilitychange", hide);
-    };
-  }, [hide]);
-  useEffect(() => {
-    if (result === null || result === "reading") return;
-    const timer = window.setTimeout(hide, 30000);
-    return () => window.clearTimeout(timer);
-  }, [result, hide]);
-
-  async function query() {
-    if (typeof result === "number") return hide();
-    const request = ++version.current;
-    setResult("reading");
-    const amount = await queryProfileBalance(client, id).catch(() => null);
-    if (request === version.current) {
-      setResult(typeof amount === "number" && Number.isFinite(amount) ? amount : "unavailable");
-    }
+function balanceOrigin(value: string) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && !url.username && !url.password) return url.origin;
+  } catch {
+    // Malformed saved endpoints cannot be a fallback for the official slot.
   }
+  return null;
+}
 
-  return <button type="button" className="connection-balance" disabled={result === "reading"}
-    title={typeof result === "number" ? "点击隐藏余额" : "使用生效配置的已保存密钥，向同一服务商查询余额"}
-    onClick={() => void query()}>
-    {typeof result === "number" ? "余额 ¥" + result.toFixed(2) + " · 隐藏"
-      : result === "reading" ? "查询中…" : result === "unavailable" ? "暂不可用 · 重试" : "查余额"}
-  </button>;
+const manualBalanceInterval = 5_000;
+
+function ProfileBalance({ client, id, name, masked, onMask }: {
+  client: Parameters<typeof queryProfileBalance>[0];
+  id: string;
+  name: string;
+  masked: boolean;
+  onMask: (masked: boolean) => void;
+}) {
+  const [amount, setAmount] = useState<number | null>(null);
+  const [state, setState] = useState<"hidden" | "reading" | "ready" | "failed">("hidden");
+  const [cooling, setCooling] = useState(false);
+  const refresh = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (masked) {
+      setAmount(null);
+      setState("hidden");
+      return;
+    }
+    let active = true;
+    let reading = false;
+    let cooldown: number | undefined;
+
+    async function read(manual = false) {
+      if (!active || reading || (manual && cooldown !== undefined)) return;
+      if (manual) {
+        setCooling(true);
+        cooldown = window.setTimeout(() => {
+          cooldown = undefined;
+          setCooling(false);
+        }, manualBalanceInterval);
+      }
+      reading = true;
+      setState("reading");
+      // The native cache resolves the current credential. Only an explicit click forces a refresh.
+      const next = await (manual ? queryProfileBalance(client, id, true) : queryProfileBalance(client, id))
+        .catch(() => null);
+      if (!active) return;
+      reading = false;
+      if (typeof next === "number" && Number.isFinite(next)) {
+        setAmount(next);
+        setState("ready");
+      } else {
+        // Only a refresh of this same visible profile can retain a prior amount.
+        setState("failed");
+      }
+    }
+
+    refresh.current = () => void read(true);
+    setCooling(false);
+    // Defer past Strict Mode's immediate setup/cleanup pair.
+    void Promise.resolve().then(() => read());
+    return () => {
+      active = false;
+      refresh.current = null;
+      window.clearTimeout(cooldown);
+    };
+  }, [client, id, masked]);
+
+  const hidden = masked || state === "hidden";
+  const reading = state === "reading";
+  const failed = state === "failed";
+  const label = hidden ? "余额已隐藏"
+    : amount !== null ? (failed ? "上次 ¥" : "余额 ¥") + amount.toFixed(2)
+    : failed ? "余额查询失败" : "余额查询中…";
+  const retry = failed ? "重试查询余额" : "刷新余额";
+  return (
+    <span className="connection-balance" role="group" aria-label={name + " 的余额"}>
+      <span className="connection-balance-value" role="status" title={label}>{label}</span>
+      <button type="button" aria-label={masked ? "显示余额" : "隐藏余额"}
+        title={masked ? "显示余额" : "隐藏余额"} onClick={() => onMask(!masked)}>
+        {masked ? <EyeIcon /> : <EyeOffIcon />}
+      </button>
+      <button type="button" aria-label={retry} aria-busy={reading}
+        disabled={hidden || reading || cooling} data-failed={failed}
+        title={hidden ? "显示余额后可刷新" : reading ? "正在查询余额" : cooling ? "请稍后刷新"
+          : failed ? "未能更新余额，点击重试" : "刷新余额"}
+        onClick={() => refresh.current?.()}>
+        <RefreshIcon />
+      </button>
+    </span>
+  );
 }
 
 function ConnectionPanel({
   client,
+  deferredBalanceIds,
+  os,
   clientSelector,
   headerPrefix,
   headerActions,
@@ -393,8 +539,19 @@ function ConnectionPanel({
 }: PanelProps) {
   const [status, setStatus] = useState<Status | null>(null);
   const [statusError, setStatusError] = useState(false);
-  const [profiles, setProfiles] = useState<Awaited<ReturnType<typeof listConnectionProfiles>>>([]);
+  const [profiles, setProfiles] = useState<SavedProfile[]>([]);
+  const [profilesReady, setProfilesReady] = useState(false);
+  const [balanceVisible, setBalanceVisible] = useState(false);
+  const [balanceMasked, setBalanceMasked] = useState(false);
+  const balanceClient = client === "claude-desktop" ? "claude" : client === "claude-code" ? null : client;
+  const balanceSupported = Boolean(balanceClient && flavor?.clientPortal?.balanceEnabled &&
+    flavor.clientPortal.clients[balanceClient]);
+  const monitorBalance = balanceSupported && !privacyMode && !pendingImport;
+  const resumeNeedsProfiles = useRef(false);
   const [profileId, setProfileId] = useState("");
+  const [candidates, setCandidates] = useState<ProviderProfile[]>([]);
+  const [candidate, setCandidate] = useState<ProviderProfile | null>(null);
+  const [lastSavedId, setLastSavedId] = useState<string | null>(null);
   const [profileName, setProfileName] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -407,10 +564,12 @@ function ConnectionPanel({
       const entries = await listConnectionProfiles(client);
       if (version === libraryRead.current) {
         setProfiles(entries ?? []);
+        setProfilesReady(true);
         return entries;
       }
     } catch {
       if (version === libraryRead.current) {
+        setProfilesReady(false);
         setProfiles(previous => previous.map(item => ({ ...item, isActive: false, hasPendingChanges: false })));
         emitNotice({ text: "无法读取已保存的配置，请检查系统凭据库。", error: true });
       }
@@ -423,7 +582,10 @@ function ConnectionPanel({
   useEffect(() => {
     setSyncEnabled(Boolean(syncTarget));
   }, [syncTarget]);
-  const [installPlugin, setInstallPlugin] = useState(true);
+  const [installPlugin, setInstallPlugin] = useAutoInstallPlugin(client);
+  const [pluginProgress, setPluginProgress] = useState<string | null>(null);
+  const canInstallPlugin = plugin?.supported && plugin.status !== "blocked" && plugin.status !== "unsupported";
+  const pluginHint = plugin?.unsupportedReason ?? "此版本暂不支持安装或更新配置插件";
   const pluginAction = useBusyAction(plugin?.busyKey ?? "plugin-unavailable");
   const password = useRef<HTMLInputElement>(null);
   const [hasKey, setHasKey] = useState(false);
@@ -434,10 +596,9 @@ function ConnectionPanel({
   const readId = useRef(0);
   const writeInFlight = useRef(false);
   const retrySavedSwitch = useRef(false);
-  const verifyCommitMode = useRef<"save" | "switch">("save");
   const importStage = useRef<"new" | "previewRequested" | "confirming">("new");
   const lastStatus = useRef<Status | null>(null);
-  const [phase, setPhase] = useState<"preview" | "verify" | "confirm" | "recover" | null>(null);
+  const [phase, setPhase] = useState<"preview" | "verify" | "save" | "confirm" | "restore" | "recover" | null>(null);
   const [verifyWarning, setVerifyWarning] = useState<ConnectionVerifyWarning | null>(null);
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
@@ -463,12 +624,22 @@ function ConnectionPanel({
   const [exitPrompt, setExitPrompt] = useState<ExitPrompt | null>(null);
   const closing = useRef(false);
 
-  async function guardSwitch(retry: () => Promise<void>) {
+  const actionLabel = pendingImport ? "切换线路" : preview?.primary.to === "Official" ? "还原连接配置" : "应用配置";
+
+  async function guardSwitch(retry: () => Promise<void>, label = actionLabel) {
     const id = generation.current;
-    const prompt = await runningClient(client).catch(() => null);
+    let prompt;
+    try {
+      prompt = await runningClient(client);
+    } catch {
+      if (id === generation.current) {
+        emitNotice({ text: "无法确认客户端进程状态，请稍后重试。", error: true });
+      }
+      return;
+    }
     if (id !== generation.current || writeInFlight.current) return;
     if (prompt) {
-      setExitPrompt({ ...prompt, generation: id, retry });
+      setExitPrompt({ ...prompt, actionLabel: label, generation: id, retry });
       return;
     }
     await retry();
@@ -483,24 +654,36 @@ function ConnectionPanel({
     }
     closing.current = true;
     setExitPrompt({ ...current, closing: true });
+    let stage: "close" | "check" | "retry" = "close";
     try {
       await closeAppProcesses(current.client, current.installRoot);
       if (current.generation !== generation.current) return;
+      stage = "check";
       const remaining = await runningClient(client);
+      if (current.generation !== generation.current) return;
       if (remaining) {
-        emitNotice({ text: operationError({ code: "process_running" }), error: true });
+        emitNotice({ text: "仍检测到同名进程，请检查其他安装或命令行任务后重试。", error: true });
         return;
       }
-      if (current.generation === generation.current) await current.retry?.();
+      stage = "retry";
+      await current.retry?.();
     } catch (cause) {
-      emitNotice({ text: "关闭客户端失败。" + operationError(cause), error: true });
+      if (current.generation !== generation.current) return;
+      // Only expose localized summaries here. The raw detail can contain private data.
+      const text = stage === "close"
+        ? resolveFailure(cause, `关闭 ${current.clientName} 失败`).message
+        : stage === "check"
+          ? "退出后无法复查进程状态，请稍后重试。"
+          : operationError(cause);
+      emitNotice({ text, error: true });
     } finally {
       closing.current = false;
       setExitPrompt(previous => previous?.closing ? null : previous);
     }
   }
 
-  const mutating = pluginAction.pending || Boolean(exitPrompt) || deleting || phase === "confirm" || phase === "recover";
+  const writing = phase === "save" || phase === "confirm" || phase === "restore" || phase === "recover";
+  const mutating = pluginAction.pending || Boolean(exitPrompt) || deleting || writing;
   const presets = presetsForClient(flavor, client);
   const canUseNew = Boolean(flavor && (flavor.allowCustomEndpoints || presets.length > 0));
   const validChosen =
@@ -517,6 +700,7 @@ function ConnectionPanel({
   const pending = status?.recoveryPending === true;
   const savedPortal = pendingImport?.kind === "savedProvider" && pendingImport.previewOnOpen === true;
   const busyKey = `ConnectionSwitch:${client}`;
+  const switchAction = useBusyAction(busyKey);
   const primaryBtnClass = "btn btn-primary step-cta-btn";
 
   const clearKey = useCallback(() => {
@@ -553,6 +737,7 @@ function ConnectionPanel({
       ) {
         invalidate();
         clearKey();
+        setLastSavedId(null);
         if (pendingImport && importStage.current === "previewRequested") {
           finishImportRef.current({ text: "客户端状态已变化，原预览已失效。请重新打开链接查看最新变更。" });
           return;
@@ -561,10 +746,13 @@ function ConnectionPanel({
       lastStatus.current = result;
       setStatus(result);
       setStatusError(false);
-      const refreshLibrary = source !== "poll" || !prior || recoveryChanged ||
+      const refreshLibrary = source !== "poll" || resumeNeedsProfiles.current || !prior || recoveryChanged ||
         prior.slot !== result.slot || prior.activeModel !== result.activeModel ||
         prior.hasSavedProvider !== result.hasSavedProvider;
-      if (refreshLibrary && !pendingImport && !result.recoveryPending) void refreshProfiles();
+      if (refreshLibrary && !pendingImport && !result.recoveryPending) {
+        resumeNeedsProfiles.current = false;
+        void refreshProfiles();
+      }
     } catch {
       if (id !== readId.current) return;
       setStatusError(true);
@@ -580,11 +768,9 @@ function ConnectionPanel({
     const onCompletion = (event: Event) => {
       if ((event as CustomEvent<Client>).detail === client) void readStatus();
     };
-    window.addEventListener("focus", readStatus);
     window.addEventListener(switchCompleted, onCompletion);
     window.addEventListener(refreshRequested, readStatus);
     return () => {
-      window.removeEventListener("focus", readStatus);
       window.removeEventListener(switchCompleted, onCompletion);
       window.removeEventListener(refreshRequested, readStatus);
       generation.current += 1;
@@ -598,8 +784,31 @@ function ConnectionPanel({
     };
   }, [client, readStatus]);
 
+  useEffect(() => {
+    if (!monitorBalance) {
+      setBalanceVisible(false);
+      window.addEventListener("focus", readStatus);
+      return () => window.removeEventListener("focus", readStatus);
+    }
+    let resuming = false;
+    return watchBalanceVisibility(toolbarRef.current, visible => {
+      if (visible && resuming && !writeInFlight.current) {
+        // Another client may have switched routes. Wait for fresh saved profiles
+        // before mounting the amount, without racing the credential store.
+        libraryRead.current++;
+        resumeNeedsProfiles.current = true;
+        setProfilesReady(false);
+        void readStatus();
+      }
+      resuming = !visible;
+      // Unmount the amount, its accessible status and its title together.
+      setBalanceVisible(visible);
+    });
+  }, [monitorBalance, readStatus]);
+
   function edit(clearCredential = false) {
     invalidate();
+    setConfirmDelete(false);
     emitNotice(null);
     if (clearCredential) clearKey();
   }
@@ -615,14 +824,12 @@ function ConnectionPanel({
     return () => window.clearInterval(timer);
   }, [client, pendingImport, phase, preview, verifyWarning, mutating, readStatus]);
 
-  function chooseProfile(id: string) {
-    const entry = profiles.find((item) => item.id === id);
-    edit(true);
-    setConfirmDelete(false);
+  function loadProfile(entry: SavedProfile | undefined, draft: ProviderProfile | null = null) {
+    setCandidate(draft);
     setProfileId(entry?.id ?? "");
     setProfileName(entry?.name ?? "");
-    setSyncEnabled(Boolean(syncTarget && !entry));
-    const p = entry?.profile;
+    setSyncEnabled(Boolean(syncTarget && !entry && !draft));
+    const p = draft ?? entry?.profile;
     const match = presets.find((item) => item.baseUrl === p?.base_url &&
       (item.wireProtocol ?? "openai") === (p?.wire_protocol ?? "openai"));
     setChosenPreset(p ? (match?.id ?? "") : null);
@@ -633,6 +840,49 @@ function ConnectionPanel({
       sonnetModel: p.sonnet_model ?? "", opusModel: p.opus_model ?? "",
       haikuModel: p.haiku_model ?? "", subagentModel: p.subagent_model ?? "",
     } : blankRoute);
+  }
+
+  function chooseProfile(id: string) {
+    edit(true);
+    if (id.startsWith("draft:")) {
+      const draft = candidates[Number(id.slice(6))];
+      if (draft) loadProfile(undefined, draft);
+      return;
+    }
+    loadProfile(profiles.find((item) => item.id === id));
+  }
+
+  async function syncProfiles(found: ProviderProfile[], importedIds: string[], partial: boolean) {
+    if (!found.length && !importedIds.length) return;
+    const version = generation.current;
+    const saved = await refreshProfiles();
+    if (generation.current !== version || !saved) return;
+    // Never guess between multiple accounts on the same endpoint. A new import
+    // carries an exact vault ID, while public discoveries must match every field.
+    const imported = saved.filter(entry => importedIds.includes(entry.id));
+    const matches = new Set(imported);
+    const drafts = found.filter(route => {
+      const exact = saved.filter(entry => sameRoute(entry.profile, route));
+      if (exact.length === 1) matches.add(exact[0]);
+      return !exact.length || (exact.length > 1 && !exact.some(entry => matches.has(entry)));
+    });
+    if (!matches.size && !drafts.length) {
+      emitNotice({ text: "配置已导入，请刷新列表后查看。", error: true });
+      return;
+    }
+    edit(true);
+    setCandidates(drafts);
+    const first = matches.values().next().value;
+    if (first) loadProfile(first);
+    else loadProfile(undefined, drafts[0]);
+    const summary = [
+      matches.size && `${matches.size} 条配置已有密钥`,
+      drafts.length && `${drafts.length} 条待补密钥`,
+    ].filter(Boolean).join("，");
+    emitNotice({
+      text: `已同步，${summary}。${partial ? "部分配置未能读取或保存，请检查来源后重试。" : ""}`,
+      error: partial,
+    });
   }
 
   async function removeProfile() {
@@ -881,15 +1131,17 @@ function ConnectionPanel({
     return showPreview(() => sendPreview("official"), () => apply("confirm", { directOfficial: true }));
   }
 
-  function switchProvider(direct: boolean) {
-    return guardSwitch(() => direct ? saveDirectProvider("switch") : requestPreview("savedProvider"));
+  async function switchProvider() {
+    if (switchDisabledHint) return;
+    return guardSwitch(() => activeFormMode === "provider"
+      ? saveDirectProvider("switch")
+      : requestPreview("savedProvider"));
   }
 
   async function saveDirectProvider(commitMode: "save" | "switch" = "save") {
     invalidate();
     emitNotice(null);
     const id = generation.current;
-    verifyCommitMode.current = commitMode;
     retrySavedSwitch.current = commitMode === "switch" && reuseKey && !hasKey;
     setPhase("preview");
     let primaryConfirmation: string;
@@ -964,6 +1216,7 @@ function ConnectionPanel({
       }
       setPhase(null);
       setVerifyWarning({
+        commitMode,
         clientName: clientNames[client],
         syncedClientName: syncedClient ? clientNames[syncedClient] : null,
         providerHost,
@@ -982,6 +1235,7 @@ function ConnectionPanel({
       }
       setPhase(null);
       setVerifyWarning({
+        commitMode,
         clientName: clientNames[client],
         syncedClientName: syncedClient ? clientNames[syncedClient] : null,
         providerHost,
@@ -992,6 +1246,29 @@ function ConnectionPanel({
         saving: false,
       });
     }
+  }
+
+  // A plugin failure cannot undo the configuration that was just committed.
+  async function ensureConfigPlugin(mode: "save" | "apply"): Promise<string> {
+    if (pendingImport || !installPlugin || !plugin?.available || !canInstallPlugin) return "";
+    if (mode === "save" && plugin.installed) return "";
+    let step = "检查";
+    try {
+      setPluginProgress("正在检查插件…");
+      const action = mode === "apply" ? await plugin.onInspect() : "install";
+      if (action === "current") return "";
+      if (action === "blocked") return "（当前版本暂不支持自动处理配置插件）";
+      if (action !== "install" && action !== "update") throw new Error("未知的插件状态");
+      step = action === "update" ? "更新" : "安装";
+      if (await runningClient(client)) return `（客户端运行中，已跳过插件${step}）`;
+      setPluginProgress(`正在${step}插件…`);
+      if (await plugin.onInstall(action === "update")) return `，并已${step}配置插件`;
+    } catch {
+      // Do not echo raw plugin or process errors into the configuration panel.
+    } finally {
+      setPluginProgress(null);
+    }
+    return `（配置插件${step}未完成，可在「更多配置操作」中重试）`;
   }
 
   async function saveOnly(opts?: {
@@ -1009,7 +1286,7 @@ function ConnectionPanel({
     setPreview(null);
     setVerifyWarning(null);
     clearKey();
-    setPhase("confirm");
+    setPhase("save");
     emitNotice(null);
     try {
       const nextStatus = await saveConnectionProvider(client, confirmation);
@@ -1023,41 +1300,25 @@ function ConnectionPanel({
           companionFailure = operationError(companionCause);
         }
       }
-      let pluginInstalledNow = false;
-      let pluginSkippedRunning = false;
-      if (
-        !pendingImport &&
-        installPlugin &&
-        plugin?.available &&
-        plugin.supported &&
-        !plugin.installed
-      ) {
-        const appRunning = await runningClient(client).catch(() => null);
-        if (appRunning) {
-          pluginSkippedRunning = true;
-        } else {
-          pluginInstalledNow = await plugin.onInstall();
-        }
-      }
+      const pluginSuffix = await ensureConfigPlugin("save");
       if (id === generation.current) {
         lastStatus.current = nextStatus;
         setStatus(nextStatus);
         const entries = await refreshProfiles();
-        const updated = entries?.find(entry => entry.id === profileId);
+        // Use the ID from this save, even when several profiles share a name and endpoint.
+        const updated = entries?.find(entry => entry.id === (nextStatus.savedProfileId ?? profileId));
+        if (id === generation.current) {
+          setLastSavedId(updated && !updated.isActive ? updated.id : null);
+          if (updated) {
+            if (candidate) setCandidates(items => items.filter(item => item !== candidate));
+            loadProfile(updated);
+          }
+        }
         const verifiedPrefix =
           opts?.verifiedLatencyMs != null ? `密钥验证通过（${opts.verifiedLatencyMs} ms），` : "";
-        const pluginSuffix = pluginInstalledNow
-          ? "，并已安装配置插件"
-          : pluginSkippedRunning
-            ? "（客户端运行中，已跳过插件安装）"
-            : "";
         const switchHint = updated?.isActive ? "。"
-          : updated?.hasPendingChanges ? "。客户端仍在使用修改前的配置，点击「应用修改」后生效。"
-          : nextStatus.hasStagedProvider
-          ? selected ? "；如需应用变更，请点击「切换配置」。" : "；点击右上角「应用新配置」即可写入生效。"
-          : nextStatus.slot === "Official"
-            ? "（无需关闭客户端）；点击右上角「切换配置」即可切换生效。"
-            : "。";
+          : updated ? "。当前线路未变，点击「应用配置」后生效。"
+          : "。当前线路未变，请从列表中选择已保存的配置，再点击「应用配置」。";
         const result: Notice = companionSaved
           ? {
               text: `${verifiedPrefix}已保存 ${clientNames[client]}与 ${clientNames[companionSaved]} 的网关配置到系统凭据库${pluginSuffix}${switchHint}`,
@@ -1137,7 +1398,8 @@ function ConnectionPanel({
     setPreview(null);
     setVerifyWarning(null);
     clearKey();
-    setPhase(kind);
+    const restoring = !pendingImport && (opts?.directOfficial || preview?.primary.to === "Official");
+    setPhase(kind === "confirm" && restoring ? "restore" : kind);
     emitNotice(null);
     try {
       if (pendingImport && kind === "confirm") {
@@ -1158,18 +1420,7 @@ function ConnectionPanel({
           companionFailure = operationError(companionCause);
         }
       }
-      let pluginInstalledNow = false;
-      if (
-        kind === "confirm" &&
-        slot === "Provider" &&
-        !pendingImport &&
-        installPlugin &&
-        plugin?.available &&
-        plugin.supported &&
-        !plugin.installed
-      ) {
-        pluginInstalledNow = await plugin.onInstall();
-      }
+      const pluginSuffix = kind === "confirm" && slot === "Provider" ? await ensureConfigPlugin("apply") : "";
       if (id === generation.current) {
         const current = {
           slot,
@@ -1180,22 +1431,38 @@ function ConnectionPanel({
         };
         lastStatus.current = current;
         setStatus(current);
-        void refreshProfiles();
+        setLastSavedId(null);
+        // A provider confirmation commits the profile and the live route in one
+        // native transaction. Select the committed ID, never another account
+        // with the same public name or endpoint.
+        const savedAndApplied = kind === "confirm" && slot === "Provider" && !pendingImport && activeFormMode === "provider";
+        if (savedAndApplied) {
+          const entries = await refreshProfiles();
+          if (id === generation.current) {
+            const applied = entries?.find(entry => entry.isActive && (!selected || selected.id === entry.id));
+            if (applied) {
+              if (candidate) setCandidates(items => items.filter(item => item !== candidate));
+              loadProfile(applied);
+            }
+          }
+        } else {
+          void refreshProfiles();
+        }
+        const appliedText = savedAndApplied ? "已保存并应用网关配置" : "已应用网关配置";
         const verifiedPrefix =
           opts?.verifiedLatencyMs != null ? `密钥验证通过（${opts.verifiedLatencyMs} ms），` : "";
-        const pluginSuffix = pluginInstalledNow ? "，并已安装配置插件" : "";
         const result: Notice = companionApplied
           ? {
-              text: `${verifiedPrefix}已同步切换 ${clientNames[client]}与 ${clientNames[companionApplied]} 至${slotNames[slot]}${pluginSuffix}。`,
+              text: `${verifiedPrefix}${clientNames[client]} 和 ${clientNames[companionApplied]} ${appliedText}${pluginSuffix}。`,
             }
           : companionFailure && companion
             ? {
-                text: `${verifiedPrefix}${clientNames[client]} 已切换至${slotNames[slot]}${pluginSuffix}，但 ${clientNames[companion.client]} 同步失败：${companionFailure} 可切换至「${clientNames[companion.client]}」标签单独重试。`,
+                text: `${verifiedPrefix}${clientNames[client]} ${appliedText}${pluginSuffix}，但 ${clientNames[companion.client]} 同步失败。${companionFailure} 可在「${clientNames[companion.client]}」标签单独重试。`,
                 error: true,
               }
             : opts?.companionPreviewWarning && syncTarget
               ? {
-                  text: `${verifiedPrefix}${clientNames[client]} 已切换至${slotNames[slot]}${pluginSuffix}，但 ${clientNames[syncTarget]} 预检未通过（${opts.companionPreviewWarning}），可切至「${clientNames[syncTarget]}」标签单独处理。`,
+                  text: `${verifiedPrefix}${clientNames[client]} ${appliedText}${pluginSuffix}，但 ${clientNames[syncTarget]} 预检未通过（${opts.companionPreviewWarning}），可在「${clientNames[syncTarget]}」标签单独处理。`,
                   error: true,
                 }
               : {
@@ -1204,10 +1471,14 @@ function ConnectionPanel({
                       ? (kind === "recover" ? "恢复完成，当前使用原有配置。" : "已还原连接配置。")
                       : kind === "recover"
                         ? `恢复完成，当前槽位为${slotNames[slot]}。`
-                        : `${verifiedPrefix}已切换至${slotNames[slot]}${pluginSuffix}。`,
+                        : pendingImport
+                          ? `${verifiedPrefix}已切换至${slotNames[slot]}${pluginSuffix}。`
+                          : `${verifiedPrefix}${appliedText}${pluginSuffix}。`,
                 };
-        if (pendingImport) finishImport(result);
-        else emitNotice(result);
+        if (id === generation.current) {
+          if (pendingImport) finishImport(result);
+          else emitNotice(result);
+        }
       }
       writeInFlight.current = false;
       window.dispatchEvent(new CustomEvent(switchCompleted, { detail: client }));
@@ -1227,7 +1498,7 @@ function ConnectionPanel({
             : opts && selected && retrySavedSwitch.current ? () => saveDirectProvider("switch") : undefined;
           setExitPrompt({
             client: target, clientName: clientNames[client], installRoot: null, processes: [],
-            actionLabel: "切换配置", generation: id, closing: false,
+            actionLabel: restoring ? "还原连接配置" : "应用配置", generation: id, closing: false,
             mode: retry ? "continue" : "close-only",
             retry,
           });
@@ -1246,19 +1517,11 @@ function ConnectionPanel({
   const canSwitchToOfficial = Boolean(
     status && !statusError && !pending && !pendingImport && status.slot !== "Official",
   );
-  const showSwitchToGateway = Boolean(
-    status && !statusError && !pending && !pendingImport && status.slot === "Official",
-  );
-  const gatewayReady = Boolean(
-    status &&
-      !statusError &&
-      !pending &&
-      !pendingImport &&
-      status.slot === "Provider",
-  );
-  const showApplyStagedConfig = gatewayReady &&
-    (selected ? !selected.isActive && !selected.hasPendingChanges : status?.hasStagedProvider);
-  const showApplyChanges = gatewayReady && selected?.hasPendingChanges && !selected.isActive;
+  const gatewayActive = status?.slot === "Provider" && !pending && !statusError;
+  const showSwitchToGateway = !pendingImport && !statusError && !pending &&
+    (status?.slot === "Official" || status?.slot === "Provider");
+  const isPendingProfile = (entry: SavedProfile) => !entry.isActive &&
+    ((gatewayActive && entry.hasPendingChanges) || entry.id === lastSavedId);
   const saved = selected?.profile;
   const unsavedChanges = !saved || hasKey || !reuseKey ||
     (profileName.trim() !== "" && profileName.trim() !== selected.name) ||
@@ -1269,8 +1532,48 @@ function ConnectionPanel({
     activeRoute.haikuModel.trim() !== (saved.haiku_model ?? "") ||
     activeRoute.subagentModel.trim() !== (saved.subagent_model ?? "");
   const showPlugin = !preview && plugin?.available && !pendingImport && !pending;
+  const moreTrigger = useRef<HTMLButtonElement>(null);
+  const [importDialog, setImportDialog] = useState<"sync" | "ccSwitch" | null>(null);
+  const closeImportDialog = useCallback(() => setImportDialog(null), []);
+  const showImports = allowPreview && !preview && !pendingImport && !pending;
+  const canImport = showImports && !mutating && phase === null;
+  useEffect(() => {
+    if (!canImport || (importDialog === "sync" && !canUseNew)) closeImportDialog();
+  }, [canImport, canUseNew, importDialog, closeImportDialog]);
+  const moreItems: StepMoreMenuItem[] = [];
+  if (canSwitchToOfficial) {
+    moreItems.push({
+      id: "restore",
+      label: "无损还原",
+      description: "撤销工作台对连接配置的修改，保留已保存的网关配置",
+      onSelect: () => switchAction.run(() => guardSwitch(returnToOfficial, "还原连接配置")),
+    });
+  }
+  if (showImports) {
+    if (canUseNew) {
+      moreItems.push({
+        id: "sync-profiles", label: "同步已有配置", group: "import", opensDialog: true,
+        onSelect: () => setImportDialog("sync"),
+      });
+    }
+    moreItems.push({
+      id: "cc-switch-import", label: "接管CC Switch导入", group: "import", opensDialog: true,
+      onSelect: () => setImportDialog("ccSwitch"),
+    });
+  }
+  if (showPlugin) {
+    moreItems.push(
+      { id: "install", label: "插件安装", disabled: !canInstallPlugin || plugin.installed, onSelect: () => pluginAction.run(plugin.onInstall) },
+      { id: "update", label: "插件更新", disabled: !canInstallPlugin || !plugin.installed, onSelect: () => pluginAction.run(plugin.onInstall) },
+      { id: "remove", label: "插件卸载", disabled: !plugin.supported || !plugin.installed, onSelect: () => pluginAction.run(async () => {
+        // The actual removal may be deferred while the user closes the client.
+        setInstallPlugin(false);
+        await plugin.onRemove();
+      }) },
+    );
+  }
   const showModeSelector = Boolean(
-    profiles.length > 0 &&
+    (profiles.length > 0 || candidates.length > 0) &&
       canUseNew &&
       !pending &&
       !pendingImport &&
@@ -1288,11 +1591,6 @@ function ConnectionPanel({
         ? Boolean(status?.hasSavedProvider)
         : false;
 
-  const canSwitchToGatewayDirect = activeFormMode === "provider" && canPreview;
-  const canSwitchToGatewayNow = Boolean(
-    showSwitchToGateway && ((status?.hasSavedProvider && !selected) || canSwitchToGatewayDirect),
-  );
-
   const previewDisabledHint = pendingImport
     ? pendingImport.kind === "provider" && !hasKey
       ? "请输入 API 密钥后预览变更"
@@ -1308,6 +1606,18 @@ function ConnectionPanel({
               ? selected && syncEnabled ? "同步到其他客户端需重新输入 API 密钥" : "请输入 API 密钥"
               : null
       : null;
+
+  // Only editions without an editable form can switch via an implicit saved route.
+  // An incomplete "新建" form must never resolve to a different, staged profile.
+  function switchBlockReason() {
+    if (activeFormMode !== "provider") {
+      return canPreview && (!gatewayActive || status?.hasStagedProvider) ? null : "没有可应用的网关配置";
+    }
+    if (selected && privacyMode && (isPendingProfile(selected) || unsavedChanges)) return "请关闭隐私模式后再应用配置";
+    if (gatewayActive && selected?.isActive && !unsavedChanges) return "当前配置已生效";
+    return canPreview ? null : previewDisabledHint ?? "请先选择或填写完整配置";
+  }
+  const switchDisabledHint = switchBlockReason();
 
   const statusPillClass = pending
     ? "status-warn"
@@ -1331,14 +1641,21 @@ function ConnectionPanel({
             ? "外部配置未识别"
             : "检测中…";
 
-  const gatewayActive = status?.slot === "Provider" && !pending && !statusError;
   const activeProfile = gatewayActive ? profiles.find(item => item.isActive) : undefined;
-  const balanceClient = client === "claude-desktop" ? "claude" : client === "claude-code" ? null : client;
   const pendingEdit = profiles.find(item => item.hasPendingChanges);
+  const balanceEnabled = balanceSupported && !pendingImport && !pending && !statusError &&
+    (gatewayActive || status?.slot === "Official");
+  // A gateway still uses its previous revision while edits are pending. On
+  // official, prefer the user's explicit selection over a matching preset.
+  // Saving an external draft is not consent to query its balance.
+  const presetOrigin = balanceOrigin(preset?.baseUrl ?? presets[0]?.baseUrl ?? "");
+  const balanceProfile = gatewayActive ? activeProfile ?? pendingEdit
+    : selected ?? (presetOrigin && profiles.find(entry =>
+      !deferredBalanceIds.has(entry.id) && balanceOrigin(entry.profile.base_url) === presetOrigin));
   const appliedText = !gatewayActive ? null
     : privacyMode ? "生效中 · 已隐藏"
     : activeProfile ? "生效中 · " + activeProfile.name
-    : pendingEdit ? "生效中 · " + pendingEdit.name + "（修改前）"
+    : pendingEdit ? "生效中 · " + pendingEdit.name + "（修改未应用）"
     : status.activeModel ? "当前模型 · " + status.activeModel + "（未匹配保存项）"
     : null;
   const statusTitle =
@@ -1346,8 +1663,39 @@ function ConnectionPanel({
       ? "当前使用客户端原有配置，登录状态以客户端为准"
       : undefined;
 
+  const balance = balanceEnabled && balanceClient && (
+    privacyMode || !balanceVisible ? <span className="connection-balance-muted">余额已隐藏</span>
+    : profilesReady && balanceProfile && !mutating ? (
+      <>
+        {!gatewayActive && <span className="connection-balance-owner" title={balanceProfile.name}>
+          {balanceProfile.name}
+        </span>}
+        <ProfileBalance
+          key={JSON.stringify([client, status?.slot, balanceProfile.id, balanceProfile.hasPendingChanges,
+            balanceProfile.keyHint, balanceProfile.profile.base_url])}
+          client={balanceClient} id={balanceProfile.id} name={balanceProfile.name}
+          masked={balanceMasked} onMask={setBalanceMasked}
+        />
+      </>
+    ) : null
+  );
+  const profileHeading = (
+    <div className="connection-profile-heading">
+      {activeFormMode === "provider" && <label htmlFor="connection-profile-name">配置名称（可选）</label>}
+      {appliedText && (
+        <span className="connection-applied" title={appliedText} aria-live="polite">
+          {appliedText}
+        </span>
+      )}
+      {balance}
+    </div>
+  );
+
   const bodyContent = (
     <>
+      {os === "macos" && client === "claude-desktop" && (
+        <p className="inline-tip">在 Mac 上切换 Claude Desktop 线路时，官方和第三方模式各自保留 Code 会话历史，不会自动同步。请切回原模式查看原有会话。</p>
+      )}
       {pendingImport && pendingImport.kind !== "rejected" ? (
         <div className="connection-diff banner" data-level="warning" aria-label="外部连接请求">
           <strong>外部连接请求</strong>
@@ -1391,7 +1739,7 @@ function ConnectionPanel({
                 {phase === "recover" ? "正在恢复…" : "恢复未完成的切换"}
               </BusyButton>
               {status?.canReturnOfficial && (
-                <BusyButton busyKey={busyKey} className="btn" disabled={mutating} onAction={() => guardSwitch(() => requestPreview("official"))}>
+                <BusyButton busyKey={busyKey} className="btn" disabled={mutating} onAction={() => guardSwitch(() => requestPreview("official"), "还原连接配置")}>
                   预览还原配置
                 </BusyButton>
               )}
@@ -1400,22 +1748,11 @@ function ConnectionPanel({
         </div>
       ) : (
         <>
+          {activeFormMode !== "provider" && balance && profileHeading}
           {activeFormMode === "provider" && flavor && canUseNew && (
             <>
             <div className="field">
-              <div className="connection-profile-heading">
-                <label htmlFor="connection-profile-name">配置名称（可选）</label>
-                {appliedText && (
-                  <span className="connection-applied" title={appliedText} aria-live="polite">
-                    {appliedText}
-                  </span>
-                )}
-                {activeProfile && !privacyMode && !phase && !mutating && balanceClient &&
-                  flavor.clientPortal?.balanceEnabled && flavor.clientPortal.clients[balanceClient] && (
-                  <ProfileBalance key={JSON.stringify([client,activeProfile.id,activeProfile.keyHint,activeProfile.profile])}
-                    client={balanceClient} id={activeProfile.id} />
-                )}
-              </div>
+              {profileHeading}
               <input id="connection-profile-name" autoComplete="off" maxLength={120}
                 placeholder={privacyMode ? "已隐藏" : "留空时使用接口域名和模型"}
                 disabled={mutating || privacyMode} value={privacyMode ? "" : profileName}
@@ -1485,13 +1822,13 @@ function ConnectionPanel({
           )}
           {preview.syncWarning && syncTarget && (
             <p className="inline-tip m-0" role="status">
-              {clientNames[syncTarget]} 预检未通过（{preview.syncWarning}），本次确认仅切换{" "}
-              {clientNames[client]}；可稍后切到「{clientNames[syncTarget]}」标签单独处理。
+              {clientNames[syncTarget]} 预检未通过（{preview.syncWarning}），本次仅向 {clientNames[client]} 应用配置。
+              可稍后在「{clientNames[syncTarget]}」标签单独处理。
             </p>
           )}
           <div className="card-actions">
             <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn" onAction={() => guardSwitch(() => apply("confirm"))}>
-              {!pendingImport && preview.primary.to === "Official" ? "确认还原" : "确认切换"}
+              {pendingImport ? "确认切换" : preview.primary.to === "Official" ? "确认还原" : "确认应用"}
             </BusyButton>
             <button type="button" className="btn step-inline-btn" onClick={() => (pendingImport ? finishImport() : edit(true))}>
               取消预览
@@ -1504,37 +1841,26 @@ function ConnectionPanel({
             <BusyButton
               busyKey={busyKey}
               className={primaryBtnClass}
-              disabled={!canPreview || phase !== null}
+              disabled={mutating || !canPreview || phase !== null}
               title={(!canPreview && phase === null && previewDisabledHint) || undefined}
               onAction={() => handlePrimaryAction()}
             >
               {pendingImport || activeFormMode !== "provider"
                 ? phase === "preview"
                   ? "正在预览…"
-                  : phase === "confirm"
+                  : pendingImport && phase === "confirm"
                     ? "正在切换…"
                     : "预览变更"
                 : phase === "preview"
                   ? "准备配置…"
                   : phase === "verify"
                     ? "正在验证密钥…"
-                    : phase === "confirm"
+                    : phase === "save"
                       ? "正在保存…"
                       : "保存配置"}
             </BusyButton>
             {selected && activeFormMode === "provider" && flavor && canUseNew && !pendingImport && !pending && (
               <>
-                {showApplyChanges && (
-                  <BusyButton
-                    busyKey={busyKey}
-                    className="btn step-inline-btn"
-                    disabled={mutating || phase !== null || privacyMode || !canSwitchToGatewayDirect || unsavedChanges}
-                    title={unsavedChanges ? "请先保存最新修改" : "将已保存的修改应用到当前客户端"}
-                    onAction={() => switchProvider(true)}
-                  >
-                    应用修改
-                  </BusyButton>
-                )}
                 <button
                   type="button"
                   className="btn step-inline-btn"
@@ -1592,37 +1918,26 @@ function ConnectionPanel({
             {statusLabel}
           </span>
           {showPlugin && (
-            <span className="connection-plugin-inline" role="group" aria-label="安装配置插件">
-              <label
-                className={`checkbox-row connection-sync-toggle connection-plugin-toggle${!plugin.supported ? " is-disabled" : ""}`}
-                title={
-                  !plugin.supported
-                    ? (plugin.unsupportedReason ?? "当前安装方式暂不支持配置插件")
-                    : plugin.installed
-                      ? "配置插件已安装，保存配置时自动跳过重复安装"
-                      : "保存配置时自动安装客户端配置插件"
-                }
-              >
-                <input
-                  id="connection-install-plugin"
-                  ref={plugin.focusRef}
-                  type="checkbox"
-                  checked={plugin.supported ? installPlugin : false}
-                  disabled={!plugin.supported || mutating || phase !== null}
-                  onChange={(e) => setInstallPlugin(e.target.checked)}
-                />
-                <span>安装配置插件</span>
-                {plugin.installed && <span className="connection-plugin-badge">已安装</span>}
-                {!plugin.supported && <span className="connection-plugin-badge">需先建副本</span>}
-              </label>
+            <span className="connection-plugin-inline" ref={plugin.focusRef} tabIndex={-1}
+              role="group" aria-label="配置插件" aria-busy={pluginAction.pending || Boolean(pluginProgress)}>
+              {pluginProgress ? (
+                <span role="status" className="connection-plugin-badge">{pluginProgress}</span>
+              ) : (
+                <span className="connection-plugin-badge" title={canInstallPlugin
+                  ? `可在「更多配置操作」中管理插件。自动更新已${installPlugin ? "开启" : "关闭"}，可在「高级工具」中调整。`
+                  : pluginHint}>
+                  {!plugin.installed ? "配置插件未安装" : plugin.status === "outdated" ? "配置插件可更新"
+                    : plugin.status === "damaged" ? "配置插件需修复" : "配置插件已安装"}
+                </span>
+              )}
+              {!canInstallPlugin && <span className="inline-tip">{pluginHint}</span>}
+              {pluginAction.pending && <span role="status" className="inline-tip">正在处理插件…</span>}
             </span>
           )}
         </div>
         {(showModeSelector ||
-          showPlugin ||
-          canSwitchToOfficial ||
+          moreItems.length > 0 ||
           showSwitchToGateway ||
-          showApplyStagedConfig ||
           headerActions ||
           !embedded ||
           Boolean(pendingImport) ||
@@ -1636,55 +1951,34 @@ function ConnectionPanel({
                 size="sm"
                 className="connection-mode-select"
                 disabled={mutating || phase !== null}
-                value={selected?.id ?? "provider"}
+                value={candidate ? `draft:${candidates.indexOf(candidate)}` : selected?.id ?? "provider"}
                 options={[
                   { value: "provider", label: "新建" },
+                  ...candidates.map((draft, index) => ({
+                    value: `draft:${index}`,
+                    label: privacyMode ? `同步配置 ${index + 1}` : `${draft.base_url.replace(/^https:\/\//, "")} · ${draft.model}`,
+                    badge: "待补密钥",
+                  })),
                   ...profiles.map((entry, index) => ({
                     value: entry.id,
                     label: privacyMode ? "配置 " + (index + 1) : entry.name,
-                    badge: entry === activeProfile ? "生效中" : gatewayActive && entry.hasPendingChanges ? "待应用" : undefined,
+                    badge: entry === activeProfile ? "生效中" : isPendingProfile(entry) ? "待应用" : undefined,
                   })),
                 ]}
                 onChange={chooseProfile}
               />
             )}
-            {showApplyStagedConfig && (
-              <BusyButton
-                busyKey={busyKey}
-                className="btn btn-primary step-inline-btn"
-                disabled={mutating || phase !== null || Boolean(selected && !canSwitchToGatewayDirect)}
-                title={selected ? "验证并应用当前选中的配置" : "将已保存的新配置写入客户端并生效"}
-                onAction={() => switchProvider(Boolean(selected))}
-              >
-                {selected ? "切换配置" : "应用新配置"}
-              </BusyButton>
-            )}
-            {canSwitchToOfficial && (
-              <BusyButton
-                busyKey={busyKey}
-                className="btn step-inline-btn"
-                disabled={mutating || phase !== null}
-                title="撤销工作台对连接配置的修改，保留已保存的网关配置"
-                onAction={() => guardSwitch(returnToOfficial)}
-              >
-                无损还原
-              </BusyButton>
-            )}
             {showSwitchToGateway && (
               <BusyButton
                 busyKey={busyKey}
                 className="btn step-inline-btn"
-                disabled={mutating || phase !== null || !canSwitchToGatewayNow}
-                title={
-                  !canSwitchToGatewayNow
-                    ? "尚未保存网关线路，请先在下方填写配置与 API 密钥"
-                    : canSwitchToGatewayDirect
-                      ? "验证密钥并切换至当前网关线路"
-                      : "切换至已保存的网关线路"
-                }
-                onAction={() => switchProvider(canSwitchToGatewayDirect)}
+                disabled={mutating || phase !== null || Boolean(switchDisabledHint)}
+                title={switchDisabledHint ?? (activeFormMode === "provider" && unsavedChanges
+                  ? "验证通过后自动保存并应用配置"
+                  : selected ? "验证并应用所选配置" : "应用网关配置")}
+                onAction={switchProvider}
               >
-                切换配置
+                {phase === "confirm" ? "正在应用…" : "应用配置"}
               </BusyButton>
             )}
             {headerActions}
@@ -1698,21 +1992,35 @@ function ConnectionPanel({
                 刷新状态
               </BusyButton>
             )}
-            {showPlugin && (
+            {moreItems.length > 0 && (
               <StepMoreMenu
-                ariaLabel="配置插件管理"
-                disabled={!plugin.supported || mutating || phase !== null}
-                items={[
-                  { id: "install", label: "插件安装", disabled: plugin.installed, onSelect: () => pluginAction.run(plugin.onInstall) },
-                  { id: "update", label: "插件更新", disabled: !plugin.installed, onSelect: () => pluginAction.run(plugin.onInstall) },
-                  { id: "remove", label: "插件卸载", disabled: !plugin.installed, onSelect: () => pluginAction.run(plugin.onRemove) },
-                ]}
+                ariaLabel="更多配置操作"
+                triggerRef={moreTrigger}
+                disabled={mutating || phase !== null || switchAction.pending || moreItems.every(item => item.disabled)}
+                items={moreItems}
               />
             )}
           </div>
         )}
       </div>
       {indentBody ? <div className="connection-embedded-body">{bodyContent}</div> : bodyContent}
+      {canImport && canUseNew && importDialog === "sync" && (
+        <SyncProfilesDialog
+          trigger={moreTrigger}
+          onClose={closeImportDialog}
+          client={client}
+          clientName={clientNames[client]}
+          onSync={syncProfiles}
+        />
+      )}
+      {canImport && importDialog === "ccSwitch" && (
+        <CcSwitchImportDialog
+          trigger={moreTrigger}
+          onClose={closeImportDialog}
+          client={client}
+          onImported={ids => void syncProfiles([], ids, false)}
+        />
+      )}
       <RunningProcessDialog
         prompt={exitPrompt}
         onCancel={() => { if (!closing.current) setExitPrompt(null); }}
@@ -1722,15 +2030,17 @@ function ConnectionPanel({
         warning={verifyWarning}
         privacyMode={privacyMode}
         onCancel={invalidate}
-        onConfirmSave={() => {
+        onConfirm={() => {
+          if (!verifyWarning) return;
           if (!ticket.current || writeInFlight.current) {
             invalidate();
-            emitNotice({ text: "验证票据已失效，请重新输入 API 密钥并保存。", error: true });
+            const action = verifyWarning.commitMode === "save" ? "保存配置" : "应用配置";
+            emitNotice({ text: `验证已失效，请重新输入 API 密钥，再点击「${action}」。`, error: true });
             return;
           }
           const companionWarn = verifyWarning?.syncWarning ?? null;
           setVerifyWarning((w) => (w ? { ...w, saving: true } : null));
-          if (verifyCommitMode.current === "save") {
+          if (verifyWarning.commitMode === "save") {
             void saveOnly({ companionPreviewWarning: companionWarn });
           } else {
             void apply("confirm", { companionPreviewWarning: companionWarn });

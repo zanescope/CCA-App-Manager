@@ -88,6 +88,11 @@ pub trait ProcessProbe {
             .collect())
     }
 
+    /// Only live system probes can confirm a transient exit. Snapshots stay immutable.
+    fn can_refresh_processes(&self) -> bool {
+        false
+    }
+
     /// Connection profiles are shared with CLI hosts, including npm-installed clients.
     fn list_connection_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
         self.list_active_processes()
@@ -139,6 +144,10 @@ pub trait ProcessProbe {
 pub struct SystemProcessProbe;
 
 impl ProcessProbe for SystemProcessProbe {
+    fn can_refresh_processes(&self) -> bool {
+        cfg!(windows)
+    }
+
     fn list_active_process_names(&self) -> Result<Vec<String>, String> {
         list_system_process_names()
     }
@@ -671,17 +680,11 @@ fn process_list_capture_config() -> ProcessCaptureConfig {
 
 #[cfg(target_os = "windows")]
 fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> {
-    if let Ok(list) = enumerate_windows_process_entries_win32() {
-        if !list.is_empty() {
-            return Ok(list.into_iter().map(|e| e.as_active()).collect());
-        }
-    }
-    Ok(list_system_process_names()?
+    // A name-only fallback can both blame another installation and miss a
+    // bundled helper. Fail the check instead of presenting either as fact.
+    Ok(enumerate_windows_process_entries_win32()?
         .into_iter()
-        .map(|name| ActiveProcessInfo {
-            name,
-            executable_path: None,
-        })
+        .map(|entry| entry.as_active())
         .collect())
 }
 
@@ -714,6 +717,8 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
         fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn GetLastError() -> u32;
         fn QueryFullProcessImageNameW(
             h_process: isize,
             dw_flags: u32,
@@ -754,6 +759,11 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
             .to_string_lossy()
             .into_owned();
 
+        // A Toolhelp snapshot predates the image query. Never turn a PID
+        // that disappeared during enumeration into a name-only blocker.
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        let mut gone = false;
         let mut executable_path = if entry.th32_process_id != 0 {
             let proc_handle =
                 unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id) };
@@ -763,6 +773,9 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
                 let queried = unsafe {
                     QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut size)
                 };
+                let mut exit_code = STILL_ACTIVE;
+                gone = unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) } != 0
+                    && exit_code != STILL_ACTIVE;
                 unsafe { CloseHandle(proc_handle) };
                 if queried != 0 && size > 0 {
                     buf.truncate(size as usize);
@@ -771,6 +784,7 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
                     None
                 }
             } else {
+                gone = unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
                 None
             }
         } else {
@@ -793,7 +807,7 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
             }
         }
 
-        if !name.is_empty() {
+        if !gone && !name.is_empty() {
             out.push(RunningProcessEntry {
                 pid: entry.th32_process_id,
                 name,
@@ -802,7 +816,13 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
         }
         ok = unsafe { Process32NextW(snapshot, &mut entry) };
     }
+    // Never treat an interrupted walk as proof that all targets have exited.
+    let error = unsafe { GetLastError() };
     unsafe { CloseHandle(snapshot) };
+    const ERROR_NO_MORE_FILES: u32 = 18;
+    if error != ERROR_NO_MORE_FILES || out.is_empty() {
+        return Err(format!("进程列表不完整（系统错误 {error}），请稍后重试。"));
+    }
     Ok(out)
 }
 
@@ -898,15 +918,15 @@ mod win32_close {
         ctx.posted
     }
 
-    pub(super) fn terminate_pids(pids: &[u32]) -> bool {
-        let mut access_denied = false;
+    pub(super) fn terminate_pids(pids: &[u32]) -> HashSet<u32> {
+        let mut access_denied = HashSet::new();
         for &pid in pids {
             // SAFETY: Standard Win32 process handle lifecycle; closed before returning.
             let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
             if handle == 0 {
                 let err = unsafe { GetLastError() };
                 if err == ERROR_ACCESS_DENIED {
-                    access_denied = true;
+                    access_denied.insert(pid);
                 }
                 continue;
             }
@@ -915,7 +935,7 @@ mod win32_close {
                 let err = unsafe { GetLastError() };
                 let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
                 if !exited && err == ERROR_ACCESS_DENIED {
-                    access_denied = true;
+                    access_denied.insert(pid);
                 }
             } else {
                 unsafe {
@@ -928,6 +948,61 @@ mod win32_close {
         }
         access_denied
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn denied_survivors(
+    attempted: &[RunningProcessEntry],
+    denied: &HashSet<u32>,
+    remaining: &[RunningProcessEntry],
+) -> Vec<String> {
+    let survivors: Vec<_> = remaining
+        .iter()
+        .filter(|entry| denied.contains(&entry.pid) && attempted.contains(entry))
+        .cloned()
+        .collect();
+    survivors
+        .iter()
+        .map(|entry| format!("{} (PID {})", entry.name, entry.pid))
+        .collect()
+}
+
+// A process can disappear between taking a snapshot and looking up its image.
+// After a positive sample, require two clean reads, including at the deadline.
+fn wait_for_clear<T, E>(
+    mut last: T,
+    mut snapshot: impl FnMut() -> Result<T, E>,
+    blocking: impl Fn(&T) -> bool,
+    polls: usize,
+    mut pause: impl FnMut(),
+) -> Result<T, E> {
+    for _ in 0..polls {
+        let clear = !blocking(&last);
+        pause();
+        last = snapshot()?;
+        if clear && !blocking(&last) {
+            return Ok(last);
+        }
+    }
+    if !blocking(&last) {
+        pause();
+        last = snapshot()?;
+    }
+    Ok(last)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn settle_after_close<E>(
+    mut snapshot: impl FnMut() -> Result<(Vec<RunningProcessEntry>, ProcessCheckReport), E>,
+    pause: impl FnMut(),
+) -> Result<(Vec<RunningProcessEntry>, ProcessCheckReport), E> {
+    wait_for_clear(
+        snapshot()?,
+        snapshot,
+        |(_, report)| report.blocking,
+        40,
+        pause,
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -951,39 +1026,30 @@ fn close_system_processes_for_targets(
         current_pid,
     );
 
-    if initial_matched.is_empty() {
-        let active: Vec<ActiveProcessInfo> = initial_entries
+    let check_entries = |entries: &[RunningProcessEntry]| {
+        let active: Vec<ActiveProcessInfo> = entries
             .iter()
             .map(RunningProcessEntry::as_active)
             .filter(|p| !is_windowsapps_packaged_service_process(app, p))
             .collect();
-        let check =
-            evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active);
-        if !check.blocking {
-            return Ok(CloseAppProcessesReport {
-                app: app.to_string(),
-                closed_processes: vec![],
-                remaining_processes: vec![],
-                already_stopped: true,
-                used_force: false,
-                guidance: "目标应用当前未在运行。".into(),
-            });
-        }
-        return Err(crate::WorkbenchError::new(
-            crate::ErrorCode::Permission,
-            format!(
-                "检测到疑似目标进程正在运行（{}），但无法确认其安装路径或权限不足，请手动退出后再试。",
-                check.running_processes.join("、")
-            ),
-        ));
+        evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &active)
+    };
+    if initial_matched.is_empty() && !check_entries(&initial_entries).blocking {
+        return Ok(CloseAppProcessesReport {
+            app: app.to_string(),
+            closed_processes: vec![],
+            remaining_processes: vec![],
+            already_stopped: true,
+            used_force: false,
+            guidance: "目标应用当前未在运行。".into(),
+        });
     }
 
     let mut closed_names = collect_unique_names(&initial_matched);
     let initial_pids: HashSet<u32> = initial_matched.iter().map(|e| e.pid).collect();
 
     // Stage 1: Request graceful close on any visible top-level windows belonging to matched PIDs.
-    let posted = win32_close::post_wm_close_to_pids(&initial_pids);
-    if posted > 0 {
+    if !initial_pids.is_empty() && win32_close::post_wm_close_to_pids(&initial_pids) > 0 {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(150));
             let now = list_entries()?;
@@ -1003,8 +1069,12 @@ fn close_system_processes_for_targets(
     // Stage 2: Force-terminate remaining matched processes (e.g. tray-resident, service, or
     // headless orphan sidecar processes that do not close on WM_CLOSE).
     let mut used_force = false;
-    let mut access_denied = false;
+    let mut denied = HashSet::new();
+    let mut attempted = Vec::new();
     for _round in 0..2 {
+        if initial_pids.is_empty() {
+            break;
+        }
         let now = list_entries()?;
         let remaining = matching_target_process_entries(
             app,
@@ -1023,9 +1093,8 @@ fn close_system_processes_for_targets(
             }
         }
         let pids: Vec<u32> = remaining.iter().map(|e| e.pid).collect();
-        if win32_close::terminate_pids(&pids) {
-            access_denied = true;
-        }
+        denied = win32_close::terminate_pids(&pids);
+        attempted = remaining;
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(120));
             let after = list_entries()?;
@@ -1042,43 +1111,85 @@ fn close_system_processes_for_targets(
         }
     }
 
-    // Brief settle so Windows releases kernel file handles before immediate ASAR mutation.
-    std::thread::sleep(Duration::from_millis(150));
-
-    let final_entries = list_entries()?;
-    let final_active: Vec<ActiveProcessInfo> = final_entries
-        .iter()
-        .map(RunningProcessEntry::as_active)
-        .filter(|p| !is_windowsapps_packaged_service_process(app, p))
-        .collect();
-    let final_check =
-        evaluate_running_processes_for_targets(app, install_roots, target_exe_paths, &final_active);
+    let recheck = || {
+        let entries = list_entries()?;
+        let check = check_entries(&entries);
+        Ok::<_, crate::WorkbenchError>((entries, check))
+    };
+    let (final_entries, final_check) = settle_after_close(recheck, || {
+        std::thread::sleep(Duration::from_millis(250));
+    })?;
     if !final_check.blocking {
         return Ok(CloseAppProcessesReport {
             app: app.to_string(),
             closed_processes: closed_names.clone(),
             remaining_processes: vec![],
-            already_stopped: false,
+            already_stopped: initial_matched.is_empty(),
             used_force,
-            guidance: format!("已关闭目标应用进程（{}）。", closed_names.join("、")),
+            guidance: "已确认目标应用退出。".into(),
         });
     }
 
-    if access_denied {
+    let remaining = matching_target_process_entries(
+        app,
+        install_roots,
+        target_exe_paths,
+        &final_entries,
+        current_pid,
+    );
+    let denied_names = denied_survivors(&attempted, &denied, &remaining);
+    if !denied_names.is_empty() {
         return Err(crate::WorkbenchError::new(
             crate::ErrorCode::Permission,
             format!(
-                "未能关闭目标进程（{}）：权限不足（可能以管理员身份运行），请手动退出后重试。",
-                final_check.running_processes.join("、")
+                "未能关闭目标进程（{}）：系统拒绝了关闭请求，复查时进程仍在运行。请从客户端退出后重试。",
+                denied_names.join("、")
             ),
         ));
     }
 
+    let describe = |entry: &RunningProcessEntry| format!("{} (PID {})", entry.name, entry.pid);
+    if remaining.is_empty() {
+        let unknown = final_entries
+            .iter()
+            .filter(|entry| {
+                entry.executable_path.is_none()
+                    && final_check
+                        .running_processes
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&entry.name))
+            })
+            .map(describe)
+            .collect::<Vec<_>>();
+        return Err(crate::WorkbenchError::new(
+            crate::ErrorCode::ProcessRunning,
+            format!(
+                "无法确认同名进程的安装位置（{}）。未强制关闭该进程。",
+                unknown.join("、")
+            ),
+        ));
+    }
+    let ids = remaining.iter().map(|entry| entry.pid).collect();
+    let reason = if remaining
+        .iter()
+        .any(|entry| !initial_pids.contains(&entry.pid))
+    {
+        "关闭期间出现了新的目标进程"
+    } else if win32_close::has_visible_window_for_pids(&ids) {
+        "目标窗口尚未退出"
+    } else {
+        "窗口已关闭，后台进程仍在运行"
+    };
     Err(crate::WorkbenchError::new(
         crate::ErrorCode::ProcessRunning,
         format!(
-            "仍有目标进程未能自动关闭（{}），请在任务管理器中手动结束后重试。",
-            final_check.running_processes.join("、")
+            "{}（{}）。",
+            reason,
+            remaining
+                .iter()
+                .map(describe)
+                .collect::<Vec<_>>()
+                .join("、")
         ),
     ))
 }
@@ -1331,29 +1442,7 @@ pub fn check_app_processes_for_target_with_probe(
     target_exe_path: Option<&Path>,
     probe: &dyn ProcessProbe,
 ) -> ProcessCheckReport {
-    match probe.list_active_processes() {
-        Ok(active) => {
-            let mut report =
-                evaluate_running_processes_for_target(app, install_root, target_exe_path, &active);
-            if report.blocking
-                && !report.running_processes.is_empty()
-                && probe.has_visible_window_for_target(app, install_root, target_exe_path)
-                    == Some(false)
-            {
-                report.guidance = format!(
-                    "检测到目标进程正在运行（{}），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
-                    report.running_processes.join("、")
-                );
-            }
-            report
-        }
-        Err(err) => ProcessCheckReport {
-            app: app.into(),
-            running_processes: vec![],
-            blocking: true,
-            guidance: format!("无法检查目标进程，已暂停文件操作。{err}"),
-        },
-    }
+    check_before_operation(app, install_root, target_exe_path, probe, false)
 }
 
 pub fn check_app_processes_for_installer_launch(
@@ -1361,32 +1450,64 @@ pub fn check_app_processes_for_installer_launch(
     install_root: Option<&Path>,
     probe: &dyn ProcessProbe,
 ) -> ProcessCheckReport {
-    match probe.list_active_processes() {
-        Ok(active) => {
-            let filtered: Vec<ActiveProcessInfo> = active
-                .into_iter()
-                .filter(|p| !is_windowsapps_packaged_service_process(app, p))
-                .collect();
-            let mut report =
-                evaluate_running_processes_for_target(app, install_root, None, &filtered);
-            if report.blocking
-                && !report.running_processes.is_empty()
-                && probe.has_visible_window_for_target(app, install_root, None) == Some(false)
-            {
-                report.guidance = format!(
-                    "检测到目标进程正在运行（{}），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
-                    report.running_processes.join("、")
-                );
-            }
-            report
+    check_before_operation(app, install_root, None, probe, true)
+}
+
+fn check_before_operation(
+    app: &str,
+    root: Option<&Path>,
+    exe: Option<&Path>,
+    probe: &dyn ProcessProbe,
+    installer: bool,
+) -> ProcessCheckReport {
+    let read = || {
+        let mut active = probe.list_active_processes()?;
+        if installer {
+            active.retain(|p| !is_windowsapps_packaged_service_process(app, p));
         }
-        Err(err) => ProcessCheckReport {
-            app: app.into(),
-            running_processes: vec![],
-            blocking: true,
-            guidance: format!("无法检查目标进程，已暂停文件操作。{err}"),
-        },
+        Ok::<_, String>(evaluate_running_processes_for_target(
+            app, root, exe, &active,
+        ))
+    };
+    let unavailable = |err| ProcessCheckReport {
+        app: app.into(),
+        running_processes: vec![],
+        blocking: true,
+        guidance: format!("无法检查目标进程，已暂停文件操作。{err}"),
+    };
+    let mut report = match read() {
+        Ok(report) => report,
+        Err(err) => return unavailable(err),
+    };
+    if !report.blocking || report.running_processes.is_empty() {
+        return report;
     }
+    let mut visible = probe.has_visible_window_for_target(app, root, exe);
+    if visible != Some(true) && probe.can_refresh_processes() {
+        // A user may have just closed the window. Re-read the process list,
+        // never authorise a write merely because no window was found.
+        report = match wait_for_clear(
+            report,
+            read,
+            |r| r.blocking,
+            6,
+            || {
+                std::thread::sleep(Duration::from_millis(150));
+            },
+        ) {
+            Ok(report) if !report.blocking => return report,
+            Ok(report) => report,
+            Err(err) => return unavailable(err),
+        };
+        visible = probe.has_visible_window_for_target(app, root, exe);
+    }
+    if visible == Some(false) {
+        report.guidance = format!(
+            "检测到目标进程正在运行（{}），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
+            report.running_processes.join("、")
+        );
+    }
+    report
 }
 
 pub fn check_app_processes(app: &str) -> ProcessCheckReport {
@@ -1396,6 +1517,174 @@ pub fn check_app_processes(app: &str) -> ProcessCheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_preflight_requires_two_clear_scans_and_never_ignores_a_failed_scan() {
+        struct Exiting(&'static str, std::cell::Cell<u32>, bool);
+        impl ProcessProbe for Exiting {
+            fn can_refresh_processes(&self) -> bool {
+                true
+            }
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                let round = self.1.get();
+                self.1.set(round + 1);
+                match round {
+                    0 | 2 => Ok(vec![self.0.into()]),
+                    1 if self.2 => Err("snapshot failed".into()),
+                    _ => Ok(vec![]),
+                }
+            }
+        }
+        for (app, name) in [
+            ("claude", "Claude.exe"),
+            ("codex", "ChatGPT.exe"),
+            ("antigravity", "Antigravity.exe"),
+        ] {
+            let probe = Exiting(name, 0.into(), false);
+            let report = check_app_processes_for_target_with_probe(
+                app,
+                Some(Path::new("portable")),
+                Some(Path::new(name)),
+                &probe,
+            );
+            assert!(!report.blocking, "{app}");
+            assert_eq!(probe.1.get(), 5);
+            let failed = Exiting(name, 0.into(), true);
+            let report = check_app_processes_for_target_with_probe(
+                app,
+                Some(Path::new("portable")),
+                Some(Path::new(name)),
+                &failed,
+            );
+            assert!(report.blocking && report.running_processes.is_empty());
+            assert!(report.guidance.contains("snapshot failed"));
+        }
+    }
+
+    #[test]
+    fn shutdown_denials_and_installation_boundaries_apply_to_all_windows_clients() {
+        for (app, name) in [
+            ("claude", "Claude.exe"),
+            ("codex", "ChatGPT.exe"),
+            ("codex", "codex.exe"),
+            ("antigravity", "Antigravity.exe"),
+            ("antigravity", "language_server_windows_x64.exe"),
+        ] {
+            let root = PathBuf::from("portable");
+            let process = RunningProcessEntry {
+                pid: 1400,
+                name: name.into(),
+                executable_path: Some(root.join(name)),
+            };
+            let other = RunningProcessEntry {
+                executable_path: Some(Path::new("portable-other").join(name)),
+                ..process.clone()
+            };
+            let unknown = RunningProcessEntry {
+                executable_path: None,
+                ..process.clone()
+            };
+            let denied = HashSet::from([process.pid]);
+            let trial = std::slice::from_ref(&process);
+            assert!(denied_survivors(trial, &denied, &[other.clone(), unknown.clone()]).is_empty());
+            assert_eq!(
+                denied_survivors(trial, &denied, trial),
+                vec![format!("{name} (PID 1400)")]
+            );
+            assert_eq!(
+                matching_target_process_entries(
+                    app,
+                    &[root],
+                    &[],
+                    &[other, unknown, process.clone()],
+                    123
+                ),
+                vec![process],
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_delayed_exit_and_a_second_clear_sample() {
+        for (blocked, expected) in [(0, 2), (9, 11), (40, 42), (41, 41)] {
+            let mut calls = 0;
+            let (_, report) = settle_after_close(
+                || {
+                    calls += 1;
+                    let active = if calls <= blocked {
+                        vec!["Claude.exe".into()]
+                    } else {
+                        vec![]
+                    };
+                    Ok::<_, ()>((vec![], evaluate_running_processes("claude", &active)))
+                },
+                || {},
+            )
+            .unwrap();
+            assert_eq!(calls, expected);
+            assert_eq!(report.blocking, blocked >= 41);
+        }
+        let mut samples = [false, true, true, false, false].into_iter();
+        let (_, report) = settle_after_close(
+            || {
+                let active = if samples.next().unwrap() {
+                    vec!["Claude.exe".into()]
+                } else {
+                    vec![]
+                };
+                Ok::<_, ()>((vec![], evaluate_running_processes("claude", &active)))
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(samples.next().is_none());
+        assert!(!report.blocking);
+        assert_eq!(
+            settle_after_close(|| Err("probe failed"), || {}),
+            Err("probe failed")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_snapshot_keeps_live_process_and_ignores_exited_child_with_open_handle() {
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let entries = enumerate_windows_process_entries_win32().unwrap();
+        assert!(entries.iter().any(|entry| entry.pid == std::process::id()));
+        assert!(!entries.iter().any(|entry| entry.pid == child.id()));
+    }
+
+    #[test]
+    fn process_denial_only_applies_to_the_same_surviving_target() {
+        let first = RunningProcessEntry {
+            pid: 1200,
+            name: "Claude.exe".into(),
+            executable_path: Some(PathBuf::from("portable/Claude.exe")),
+        };
+        let other = RunningProcessEntry {
+            pid: 1201,
+            ..first.clone()
+        };
+        let reused = RunningProcessEntry {
+            executable_path: Some(PathBuf::from("other/Claude.exe")),
+            ..first.clone()
+        };
+        let denied = HashSet::from([first.pid]);
+        let initial = [first.clone(), other.clone()];
+        assert!(denied_survivors(&initial, &denied, &[other, reused]).is_empty());
+        assert!(denied_survivors(&initial, &denied, &[]).is_empty());
+        assert_eq!(
+            denied_survivors(&initial, &denied, &[first]),
+            vec!["Claude.exe (PID 1200)"]
+        );
+    }
 
     #[test]
     fn renamed_macos_codex_blocks_shared_writes_and_classic_is_ignored() {

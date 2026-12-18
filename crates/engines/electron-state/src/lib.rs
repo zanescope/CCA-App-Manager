@@ -6,7 +6,10 @@
 mod backup_gc;
 mod bundle_signing;
 pub use backup_gc::collect_archived_backups;
-pub use bundle_signing::{PlatformBundleSigner, PreCommitBundleSigner};
+pub use bundle_signing::{
+    macos_bundle_write_restriction, preflight_macos_bundle_write, PlatformBundleSigner,
+    PreCommitBundleSigner,
+};
 pub mod baseline;
 pub mod error;
 pub mod platform_signature;

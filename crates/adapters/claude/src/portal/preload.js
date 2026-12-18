@@ -12,13 +12,14 @@
   if (!isLocal3p && !isClaude1p) return;
 
   const electron = typeof require === "function" ? (() => { try { return require("electron"); } catch { return null; } })() : null;
-  const ipc = globalThis.__ccaClaudePortalTestIpc || (electron && electron.ipcRenderer);
+  const ipc = electron?.ipcRenderer;
   if (!ipc || typeof ipc.invoke !== "function") return;
   if (typeof createCcaUnifiedPortalWidget !== "function") return;
   globalThis.__ccaClaudePortalPreloadMounted = true;
 
   let busy = false;
-  let confirmPending = false;
+  let pendingSwitch = null;
+  let switchTarget = "";
   let noteText = "";
   let errorText = "";
   let lastState = null;
@@ -27,14 +28,21 @@
   let usageDisplay = "";
   let groupName = "";
   const hasDetails = () => Boolean(remaining || usageDisplay || groupName);
-  let refreshedAt = 0;
+  const balanceSchedule = createCcaPortalBalanceSchedule();
+  let balanceUpdatedAt = 0;
   let generation = 0;
+  let stateRequest = 0;
+  let linkRequest = 0;
   let monitor = 0;
   let expiry = 0;
   let focused = !document.hidden;
   let querying = false;
   let retry = 0;
-  let attempted = 0;
+
+  function clearError() {
+    ++linkRequest;
+    errorText = "";
+  }
 
   function conceal() {
     ++generation;
@@ -47,6 +55,7 @@
   }
 
   function watchDisplay(id) {
+    clearTimeout(monitor);
     clearTimeout(expiry);
     expiry = setTimeout(() => { if (id === generation) conceal(); }, 2000);
     monitor = setTimeout(async () => {
@@ -54,7 +63,6 @@
       const allowed = await ipc.invoke("cca-claude-portal:display").catch(() => false);
       if (id !== generation) return;
       if (allowed !== true || document.hidden || !focused) return conceal();
-      if (Date.now() - refreshedAt >= 60000) return void refresh(false, true);
       watchDisplay(id);
     }, 750);
   }
@@ -62,7 +70,7 @@
   window.addEventListener("blur", () => { focused = false; conceal(); });
   window.addEventListener("focus", () => {
     focused = true;
-    if (lastState?.balanceEnabled) void refresh(false);
+    if (!lastState || lastState.balanceEnabled) void refresh(false);
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) conceal();
@@ -75,6 +83,7 @@
     "untrusted-sender": "窗口来源校验未通过",
     "empty-handoff": "当前页面未检测到可接力的对话正文",
     "handoff-save-failed": "暂存接力上下文失败",
+    "switch-failed": "切换失败，请检查 Claude 配置文件和配置库是否可读写后重试",
   };
 
   const MAX_CHAT_HANDOFF_CHARS = 12000;
@@ -84,32 +93,24 @@
     return ERROR_LABELS[code] || String(code);
   }
 
-  function extractVisibleChatTurns() {
+  function extractVisibleChatTurns(checkOnly = false) {
     if (typeof document === "undefined" || !document.body) return "";
-    const isIgnored = (el) => {
-      if (!el || el.id === "cca-claude-portal-host") return true;
-      return Boolean(
-        el.closest &&
-          el.closest(
-            "#cca-claude-portal-host, nav, aside, header, footer, [role='navigation'], [role='dialog'], [role='menu'], [contenteditable='true'], textarea, input, button, [role='button'], [hidden], [aria-hidden='true'], .sr-only",
-          ),
-      );
-    };
-    const preferred = [
-      ...document.querySelectorAll(
-        '[data-testid="user-message"], [data-testid*="assistant-message"], [data-testid*="message"], .font-user-message, .font-claude-response, .font-claude-message, article',
-      ),
-    ].filter((el) => !isIgnored(el));
+    const chrome = "#cca-claude-portal-host, nav, aside, header, footer, [role='navigation'], [role='dialog'], [role='menu'], [contenteditable='true'], textarea, input, button, [role='button'], [hidden], [aria-hidden='true'], .sr-only, [role='toolbar'], time, svg, [data-testid*='message-actions'], [data-testid*='timestamp']";
+    const messages = '[data-testid="user-message"], [data-testid*="assistant-message"], [data-testid="message"], .font-user-message, .font-claude-response, .font-claude-message, article';
+    const fallback = "main p, main pre, main li";
+    let selector = messages;
+    let candidates = document.querySelectorAll(selector);
+    if (![...candidates].some((el) => !el.closest(chrome))) {
+      // Welcome and settings pages also contain paragraphs and lists.
+      if (!/\/chat\/[^/]+/.test(loc.pathname + loc.hash)) return "";
+      selector = fallback;
+      candidates = document.querySelectorAll(selector);
+    }
     const blocks = [];
-    const seen = new Set();
-    const candidates =
-      preferred.length > 0 ? preferred : [...document.querySelectorAll("main p, main pre, main li")];
     for (const el of candidates) {
-      if (isIgnored(el)) continue;
-      if (preferred.length > 0 && preferred.some((other) => other !== el && other.contains(el))) continue;
+      if (el.closest(chrome) || el.parentElement?.closest(selector)) continue;
       // Desktop wraps the body in an article with a duplicate screen-reader
       // heading and a toolbar. Never modify the live transcript.
-      const chrome = "button, [role='button'], [role='toolbar'], time, svg, [hidden], [aria-hidden='true'], .sr-only, [data-testid*='message-actions'], [data-testid*='timestamp']";
       let body = el;
       if (el.querySelector?.(chrome)) {
         body = el.cloneNode(true);
@@ -118,8 +119,8 @@
         body.querySelectorAll("p, div, li, pre, br, blockquote, h1, h2, h3").forEach((node) => node.after("\n"));
       }
       const text = (body.innerText || body.textContent || "").replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-      if (text.length < 2 || seen.has(text)) continue;
-      seen.add(text);
+      if (!text) continue;
+      if (checkOnly) return true;
       const testId = (el.getAttribute("data-testid") || "").toLowerCase();
       const cls = String(el.className || "").toLowerCase();
       const isUser = testId.includes("user") || cls.includes("user-message") || body.querySelector?.('[data-testid="user-message"], .font-user-message');
@@ -146,7 +147,7 @@
     ];
     for (const sel of selectors) {
       for (const el of document.querySelectorAll(sel)) {
-        if (!el || (el.closest && el.closest("#cca-claude-portal-host"))) continue;
+        if (el.disabled || el.readOnly || el.closest("#cca-claude-portal-host, aside, nav, [role='dialog'], [role='search'], [hidden], [aria-hidden='true']")) continue;
         const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
         if (r && r.width > 40 && r.height > 16) return el;
       }
@@ -159,29 +160,29 @@
     try {
       el.focus();
       if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        const next = el.value ? el.value + "\n\n" + text : text;
         const setter = Object.getOwnPropertyDescriptor(
           el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
           "value",
         )?.set;
-        if (setter) setter.call(el, text);
-        else el.value = text;
+        if (setter) setter.call(el, next);
+        else el.value = next;
         el.dispatchEvent(new Event("input", { bubbles: true }));
-        return true;
+        return el.value === next;
       }
-      if (typeof document.execCommand === "function") {
-        const sel = window.getSelection ? window.getSelection() : null;
-        if (sel) {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          range.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-        if (document.execCommand("insertText", false, text)) {
+      const sel = window.getSelection?.();
+      if (sel && typeof document.execCommand === "function") {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        if (document.execCommand("insertText", false, el.textContent ? "\n\n" + text : text)) {
           el.dispatchEvent(new Event("input", { bubbles: true }));
           return true;
         }
       }
+      if (el.textContent || el.querySelector("img, [contenteditable='false']")) return false;
       el.textContent = text;
       el.dispatchEvent(new Event("input", { bubbles: true }));
       return true;
@@ -197,22 +198,35 @@
         return true;
       }
     } catch {}
+    let ta;
     try {
-      const ta = document.createElement("textarea");
+      ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "1");
       ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
       document.body.appendChild(ta);
       ta.select();
       const ok = typeof document.execCommand === "function" && document.execCommand("copy");
-      ta.remove();
       return Boolean(ok);
     } catch {
       return false;
+    } finally {
+      ta?.remove();
     }
   }
 
+  // The official landing page and the local sign-in screen have no account
+  // footer. Use the floating trigger even in a narrow window. Read the current
+  // path each time because the host can navigate without loading a new page.
+  function isSignInView() {
+    const official = loc.origin === "https://claude.ai";
+    const local = loc.protocol === "app:" && loc.host === "localhost";
+    return (official && loc.pathname === "/" && !document.querySelector('nav, aside, [data-testid="user-menu-button"]')) ||
+      ((official || local) && /^\/login(?:\/|$)/.test(loc.pathname));
+  }
+
   function findClaudeSidebarAnchor(helpers) {
+    if (isSignInView()) return null;
     const vh = window.innerHeight || 720;
     const prefer = document.querySelector('[data-testid="user-menu-button"]');
     if (prefer && helpers.isElementVisible(prefer)) {
@@ -279,10 +293,7 @@
     const list = Array.isArray(st.actions) && st.actions.length > 0
       ? st.actions
       : (st.hasWebsiteUrl ? [{ id: "__website__", label: `打开 ${brand} 控制台` }] : []);
-    const canSwitchNow =
-      st.allowModeRelaunch !== false && (isProvider || hasConfig);
     const hasPendingHandoff = Boolean(st.hasPendingHandoff);
-    const hasVisibleChat = Boolean(extractVisibleChatTurns());
     let secondaryActionLabel = "";
     let secondaryActionHint = "";
     let secondaryActionHighlight = false;
@@ -293,12 +304,6 @@
           ? "将网关期间的对话进展填入当前输入框（打开原 1P 对话后点击即可续接）"
           : "将官方订阅对话上下文填入当前输入框，在网关线路继续处理";
       secondaryActionHighlight = true;
-    } else if (canSwitchNow && hasVisibleChat) {
-      secondaryActionLabel = isProvider
-        ? "打包进展并切回官方订阅"
-        : `打包对话并切至 ${brand} 网关`;
-      secondaryActionHint =
-        "提取当前可见 Chat 对话并同窗切换模式（Code 会话切换时自动双向同步）";
     }
     const effectiveNote =
       noteText ||
@@ -314,9 +319,13 @@
       activeSlot: isProvider ? "provider" : "official",
       gatewayState,
       slotBadge,
-      routeText: isProvider ? `${brand} 网关` : "官方订阅",
+      routeLabel: switchTarget ? "目标线路" : "当前线路",
+      routeText: switchTarget || (isProvider ? `${brand} 网关` : "官方订阅"),
+      switchHint: switchTarget ? "Claude 将重启，请勿关闭" : "",
       keyStatus: "",
-      showBalance: isProvider && Boolean(remaining),
+      showBalance: Boolean(remaining),
+      savedBalance: Boolean(remaining),
+      balanceUpdatedAt,
       balanceText: remaining ? "剩余额度 " + remaining : "",
       remainingText: remaining,
       usageDisplay,
@@ -324,111 +333,195 @@
       amountMasked: !hasDetails(),
       actions: list,
       allowSwitch: st.allowModeRelaunch !== false,
-      switchLabel: isProvider ? "切回官方订阅" : `切换至 ${brand} 网关`,
       secondaryActionLabel,
       secondaryActionHint,
       secondaryActionHighlight,
-      confirmPending,
-      noteText: effectiveNote,
+      confirmPending: Boolean(pendingSwitch),
+      confirmLabel: pendingSwitch?.chat ? "带上当前对话并切换"
+        : pendingSwitch?.code ? "带上任务进展并切换" : "确认切换",
+      confirmSecondaryLabel: pendingSwitch?.chat || pendingSwitch?.code ? "仅切换线路" : "",
+      confirmSecondaryHint: "不暂存当前对话，也不同步 Code 会话",
+      noteText: switchTarget ? "" : effectiveNote,
       busy,
       errorText,
     });
   }
 
-  async function refresh(reportMount, force = false) {
+  async function refresh(reportMount, manual = false) {
+    // Balance visibility can stay unchanged across overlapping state reads.
+    const request = ++stateRequest;
     const before = generation;
     const payload = reportMount
       ? { footerMounted: true, protocol: String(proto || "") }
       : undefined;
     const st = await ipc.invoke("cca-claude-portal:get-state", payload).catch(() => null);
-    if (before !== generation && lastState) return;
-    if (!st || st.ok === false || typeof st.mode !== "string") return conceal();
+    if (request !== stateRequest || before !== generation) return null;
+    if (!st || st.ok === false || !["1p", "3p"].includes(st.mode)) {
+      pendingSwitch = null;
+      noteText = "";
+      clearError();
+      const brandName = lastState?.brandName || "CCA";
+      lastState = null;
+      conceal();
+      widgetApi?.render({ brandName, activeSlot: "unknown", allowSwitch: false,
+        errorText: "无法读取线路状态，请刷新后重试" });
+      return false;
+    }
+    if (pendingSwitch && (st.mode !== lastState?.mode || !st.allowModeRelaunch || (st.mode === "1p" && !st.hasSaved3pProfile) ||
+        (pendingSwitch.chat && st.hasPendingHandoff) || (pendingSwitch.code && !st.hasCodeSessions))) {
+      pendingSwitch = null;
+      noteText = "";
+    }
+    if (lastState && st.mode !== lastState.mode) conceal();
     lastState = st;
-    if (st.mode !== "3p" || !st.balanceEnabled || !isLocal3p || !focused || document.hidden) return conceal();
+    if (!st.balanceEnabled || !focused || document.hidden) {
+      conceal();
+      return true;
+    }
     renderState(st);
-    if (querying || (hasDetails() && Date.now() - refreshedAt < (force ? 3000 : 60000))) return;
-    // Refocusing within the main process cooldown must not leave a blank label.
+    if (querying) return null;
+    if (hasDetails() && balanceSchedule.remaining(manual ? "manual" : "auto")) {
+      scheduleBalance();
+      return null;
+    }
     clearTimeout(retry);
-    const delay = 3200 - (Date.now() - attempted);
-    if (delay > 0) {
-      retry = setTimeout(() => void refresh(false, force), delay);
-      return;
-    }
-    attempted = Date.now();
     querying = true;
-    const id = ++generation;
-    clearTimeout(monitor);
-    clearTimeout(expiry);
-    if (hasDetails()) {
-      remaining = usageDisplay = groupName = "";
-      renderState(st);
-    }
-    const account = await ipc.invoke("cca-claude-portal:balance").catch(() => null);
-    if (id !== generation) return;
+    // Leave the previous amount and its privacy monitor intact during the read.
+    const id = generation;
+    const account = await ipc.invoke("cca-claude-portal:balance", manual ? "manual" : "auto").catch(() => null);
+    if (id !== generation) return null;
     querying = false;
-    if (!focused || document.hidden) return;
+    if (!focused || document.hidden) return null;
+    // A cache read on focus must not postpone a scheduled refresh.
+    const refreshedAt = balanceSchedule.record(manual ? "manual" : "auto");
+    scheduleBalance();
+    remaining = usageDisplay = groupName = "";
     const amount = typeof account === "number" ? account : account?.amountCny;
     if (Number.isFinite(amount) && amount >= 0) remaining = "¥" + amount.toFixed(2);
-    if (typeof account?.usageDisplay === "string") usageDisplay = account.usageDisplay;
-    if (typeof account?.groupName === "string") groupName = account.groupName;
-    if (!hasDetails()) return;
-    refreshedAt = Date.now();
+    if (typeof account?.usageDisplay === "string") usageDisplay = account.usageDisplay.trim();
+    if (typeof account?.groupName === "string") groupName = account.groupName.trim();
+    balanceUpdatedAt = account?.updatedAt || refreshedAt;
     renderState(lastState);
+    if (!hasDetails()) {
+      clearTimeout(monitor);
+      clearTimeout(expiry);
+      return true;
+    }
     watchDisplay(id);
+    return true;
+  }
+
+  function scheduleBalance() {
+    clearTimeout(retry);
+    if (!widgetApi?.isOpen?.() || !focused || document.hidden || !lastState?.balanceEnabled) return;
+    retry = setTimeout(() => void refresh(false), balanceSchedule.remaining());
+  }
+
+  async function confirmSwitch(carry) {
+    if (busy || !lastState || !pendingSwitch) return;
+    const { chat, code, page } = pendingSwitch;
+    if (!carry && !chat && !code) return;
+    const fromMode = lastState.mode;
+    const targetMode = fromMode === "3p" ? "1p" : "3p";
+    busy = true;
+    ++stateRequest;
+    switchTarget = pendingSwitch.toLabel;
+    pendingSwitch = null;
+    noteText = "";
+    clearError();
+    renderState(lastState);
+    try {
+      if (carry && chat) {
+        const content = loc.href === page ? extractVisibleChatTurns() : "";
+        if (!content) {
+          noteText = "";
+          errorText = "当前对话已变化或没有可用内容，请重新选择切换方式";
+          return;
+        }
+        const saved = await ipc.invoke("cca-claude-portal:save-handoff", {
+          fromMode, title: document.title || "", content,
+        });
+        if (!saved?.ok) {
+          noteText = "";
+          errorText = formatError(saved?.reason || "handoff-save-failed");
+          return;
+        }
+      }
+      const payload = { targetMode, confirmed: true };
+      if (carry && code) payload.syncCode = true;
+      const res = await ipc.invoke("cca-claude-portal:switch-mode", payload);
+      if (!res?.ok) {
+        noteText = "";
+        errorText = formatError(res?.reason || "switch-failed");
+      }
+    } catch {
+      noteText = "";
+      errorText = "线路切换暂不可用，请重试";
+    } finally {
+      switchTarget = "";
+      busy = false;
+      if (lastState) renderState(lastState);
+    }
   }
 
   createCcaUnifiedPortalWidget({
     hostId: "cca-claude-portal-host",
     attrPrefix: "cca-claude",
-    isHidden: () => (window.innerWidth || 0) < 460 && !document.querySelector("nav, aside"),
+    isHidden: () => (window.innerWidth || 0) < 460 && !isSignInView() && !document.querySelector("nav, aside"),
     findAnchor: findClaudeSidebarAnchor,
     onMounted: (api) => {
       widgetApi = api;
-      globalThis.__ccaClaudePortalReposition = api.positionLayout;
       void refresh(true);
     },
     onOpenChange: (open) => {
-      if (!open && confirmPending && !busy) {
-        confirmPending = false;
+      if (!open) {
+        ++linkRequest;
+        clearTimeout(retry);
+      }
+      if (!open && pendingSwitch && !busy) {
+        pendingSwitch = null;
         noteText = "";
         if (lastState) renderState(lastState);
       }
     },
     onOpen: () => {
-      confirmPending = false;
+      pendingSwitch = null;
       noteText = "";
-      errorText = "";
+      clearError();
       if (lastState) renderState(lastState);
       void refresh(false);
     },
     onRefresh: () => {
-      confirmPending = false;
+      pendingSwitch = null;
       noteText = "";
-      errorText = "";
+      clearError();
       if (lastState) renderState(lastState);
       return refresh(false, true);
     },
     onOpenAction: async (id) => {
-      if (id === "__website__") {
-        await ipc.invoke("cca-claude-portal:open-website");
-      } else {
-        await ipc.invoke("cca-claude-portal:open-action", id);
-      }
+      const request = ++linkRequest;
+      const result = await (id === "__website__"
+        ? ipc.invoke("cca-claude-portal:open-website")
+        : ipc.invoke("cca-claude-portal:open-action", id)).catch(() => null);
+      const failure = "无法打开链接，请检查默认浏览器后重试";
+      if (request !== linkRequest || (errorText && errorText !== failure)) return;
+      errorText = result?.ok ? "" : failure;
+      if (lastState) renderState(lastState);
     },
     onSwitch: () => {
       if (busy || !lastState) return;
       const brand = lastState.brandName || "CCA";
       const targetMode = lastState.mode === "3p" ? "1p" : "3p";
-      errorText = "";
+      clearError();
       if (lastState.allowModeRelaunch === false) {
-        confirmPending = false;
+        pendingSwitch = null;
         noteText = "";
         errorText = ERROR_LABELS["relaunch-disabled"];
         renderState(lastState);
         return;
       }
       if (targetMode === "3p" && lastState.hasSaved3pProfile === false) {
-        confirmPending = false;
+        pendingSwitch = null;
         noteText = "";
         errorText = ERROR_LABELS["no-saved-3p-profile"];
         renderState(lastState);
@@ -436,94 +529,53 @@
       }
       const fromLabel = lastState.mode === "3p" ? `${brand} 网关` : "官方订阅";
       const toLabel = targetMode === "3p" ? `${brand} 网关` : "官方订阅";
-      confirmPending = true;
-      noteText = `${fromLabel} → ${toLabel}，原窗口重启；Code 会话自动双向同步，Chat 对话可用下方按钮接力`;
+      const chat = !lastState.hasPendingHandoff && Boolean(extractVisibleChatTurns(true));
+      const code = Boolean(lastState.hasCodeSessions);
+      pendingSwitch = { chat, code, page: loc.href, toLabel };
+      noteText = `${fromLabel} → ${toLabel}，Claude 将重启。`;
+      if (chat) noteText += "带上对话会在本机暂存最近的可见内容，重启后可填入输入框，不会自动发送。";
+      if (code) noteText += chat ? "同时会尝试同步 Code 历史会话。" : "带上任务进展会尝试将 Code 历史会话同步到目标线路。";
       renderState(lastState);
     },
-    onConfirmSwitch: async () => {
-      if (busy || !lastState) return;
-      const targetMode = lastState.mode === "3p" ? "1p" : "3p";
-      busy = true;
-      confirmPending = false;
-      errorText = "";
-      noteText = "正在切换并重启…";
-      renderState(lastState);
-      try {
-        const res = await ipc.invoke("cca-claude-portal:switch-mode", { targetMode, confirmed: true });
-        if (res && res.ok === false) {
-          noteText = "";
-          errorText = formatError(res.reason);
-        }
-      } catch (err) {
-        noteText = "";
-        errorText = err instanceof Error ? err.message : "线路切换暂不可用";
-      } finally {
-        busy = false;
-        if (lastState) renderState(lastState);
-      }
-    },
+    onConfirmSwitch: () => confirmSwitch(true),
+    onConfirmSecondary: () => confirmSwitch(false),
     onCancelSwitch: () => {
       if (busy) return;
-      confirmPending = false;
+      pendingSwitch = null;
       noteText = "";
-      errorText = "";
+      clearError();
       if (lastState) renderState(lastState);
     },
     onSecondaryAction: async () => {
-      if (busy || !lastState) return;
+      if (busy || pendingSwitch || !lastState?.hasPendingHandoff) return;
       busy = true;
-      errorText = "";
+      clearError();
       renderState(lastState);
       try {
-        if (lastState.hasPendingHandoff) {
-          const taken = await ipc.invoke("cca-claude-portal:take-handoff");
-          const handoff = taken && taken.handoff;
-          if (!handoff || !handoff.content) {
-            noteText = "接力上下文已过期或已被使用";
-            await refresh(false);
-            return;
-          }
-          const header =
-            handoff.fromMode === "3p"
-              ? "[跨线路接力 · 来自网关线路进展]\n以下是在网关线路继续处理后的最新进展，请在此对话基础上接着处理：\n\n"
-              : "[跨线路接力 · 来自官方订阅对话]\n以下是此前在官方订阅中的对话上下文，请基于此继续处理，无需重复已完成步骤：\n\n";
-          const fullText = `${header}${handoff.content}`;
-          const composer = findChatComposer();
-          const inserted = insertTextIntoComposer(composer, fullText);
-          await copyToClipboard(fullText);
-          await ipc.invoke("cca-claude-portal:clear-handoff").catch(() => {});
-          lastState = { ...lastState, hasPendingHandoff: false, pendingHandoffFrom: null };
-          noteText = inserted
-            ? "已填入接力上下文（并备份至剪贴板），确认后即可直接发送"
-            : "已复制到剪贴板：打开目标对话后按 Ctrl+V 粘贴发送即可续聊";
+        const taken = await ipc.invoke("cca-claude-portal:take-handoff");
+        const handoff = taken && taken.handoff;
+        if (!handoff || !handoff.content) {
+          noteText = "接力上下文已过期或已被使用";
+          await refresh(false);
           return;
         }
-        const turns = extractVisibleChatTurns();
-        if (!turns) {
-          errorText = ERROR_LABELS["empty-handoff"];
+        const header =
+          handoff.fromMode === "3p"
+            ? "[跨线路接力 · 来自网关线路进展]\n以下是在网关线路继续处理后的最新进展，请在此对话基础上接着处理：\n\n"
+            : "[跨线路接力 · 来自官方订阅对话]\n以下是此前在官方订阅中的对话上下文，请基于此继续处理，无需重复已完成步骤：\n\n";
+        const fullText = `${header}${handoff.content}`;
+        const composer = findChatComposer();
+        const inserted = insertTextIntoComposer(composer, fullText);
+        const copied = await copyToClipboard(fullText);
+        if (!inserted && !copied) {
+          errorText = "无法填入或复制，接力内容已保留。请打开目标对话后重试";
           return;
         }
-        const targetMode = lastState.mode === "3p" ? "1p" : "3p";
-        noteText = "正在打包对话并切换线路…";
-        renderState(lastState);
-        const saved = await ipc.invoke("cca-claude-portal:save-handoff", {
-          fromMode: lastState.mode === "3p" ? "3p" : "1p",
-          title: document.title || "",
-          content: turns,
-        });
-        if (!saved || saved.ok === false) {
-          noteText = "";
-          errorText = formatError(saved && saved.reason);
-          return;
-        }
-        const res = await ipc.invoke("cca-claude-portal:switch-mode", {
-          targetMode,
-          confirmed: true,
-        });
-        if (res && res.ok === false) {
-          noteText = "";
-          errorText = formatError(res.reason);
-        }
+        await ipc.invoke("cca-claude-portal:clear-handoff").catch(() => {});
+        lastState = { ...lastState, hasPendingHandoff: false, pendingHandoffFrom: null };
+        noteText = inserted
+          ? (copied ? "已填入接力上下文并备份至剪贴板，请核对后发送" : "已填入接力上下文，未能备份到剪贴板，请核对后发送")
+          : "已复制到剪贴板，打开目标对话后按 Ctrl+V 粘贴，核对后发送";
       } catch (err) {
         noteText = "";
         errorText = err instanceof Error ? err.message : "接力操作失败，请重试";

@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use endpoint_policy::is_public_ip;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{header::HeaderMap, Client, Proxy, Response};
 pub use tokio_util::sync::CancellationToken;
@@ -27,37 +28,6 @@ pub enum AddressPolicy {
 /// whose TLS certificate is still verified end-to-end by rustls against the domain name.
 fn is_tun_fake_ip_v4(ip: Ipv4Addr) -> bool {
     matches!(ip.octets(), [198, 18 | 19, _, _])
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0 | 10 | 127 | 224..=255, _, _)
-            | (100, 64..=127, _)
-            | (169, 254, _)
-            | (172, 16..=31, _)
-            | (192, 0, 0 | 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-    ) && ip.octets() != [168, 63, 129, 16] // Azure virtual platform address
-}
-
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => {
-            let [a, b, ..] = v6.segments();
-            // Global unicast excluding transition, special-purpose and documentation space.
-            (a & 0xe000) == 0x2000
-                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
-                && a != 0x2002
-                && !(a == 0x3fff && b < 0x1000)
-        }
-    }
 }
 
 fn local_host(url: &Url) -> bool {
@@ -101,7 +71,7 @@ impl AddressPolicy {
         if local {
             self == Self::PublicHttpsOrLocalService && ip.is_loopback()
         } else {
-            is_public(ip)
+            is_public_ip(ip)
         }
     }
 
@@ -691,7 +661,7 @@ mod tests {
             "3fff::a",
         ] {
             let ip: IpAddr = raw.parse().unwrap();
-            assert!(!is_public(ip), "{raw}");
+            assert!(!is_public_ip(ip), "{raw}");
             let formatted = match ip {
                 IpAddr::V4(_) => raw.to_string(),
                 IpAddr::V6(_) => format!("[{raw}]"),
@@ -707,7 +677,7 @@ mod tests {
             );
         }
         for raw in ["1.1.1.1", "2606:4700:4700::1111"] {
-            assert!(is_public(raw.parse().unwrap()));
+            assert!(is_public_ip(raw.parse().unwrap()));
         }
     }
 

@@ -13,7 +13,7 @@ use std::sync::{
 };
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use tx_engine::hash::Sha256Hasher;
 
 use crate::parser::{
     compute_file_integrity, copy_hashed, encode_asar_header, parse_asar_bytes, sha256_hex,
@@ -229,17 +229,17 @@ pub struct AsarPatchOutcome {
 
 struct HashWriter<W> {
     inner: W,
-    hash: Sha256,
+    hash: Sha256Hasher,
 }
 impl<W: Write> HashWriter<W> {
     fn new(inner: W) -> Self {
         Self {
             inner,
-            hash: Sha256::new(),
+            hash: Sha256Hasher::default(),
         }
     }
     fn finish(self) -> String {
-        format!("{:x}", self.hash.finalize())
+        self.hash.finish()
     }
 }
 impl<W: Write> Write for HashWriter<W> {

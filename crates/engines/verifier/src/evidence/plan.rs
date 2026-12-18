@@ -110,6 +110,14 @@ fn normalize(url: &str, protocol: ApiProtocol) -> Result<Url> {
     Ok(parsed)
 }
 
+pub(super) fn gemini_model_id(value: &str) -> Result<&str> {
+    let id = value.strip_prefix("models/").unwrap_or(value);
+    if id.is_empty() || id.contains(['/', ':']) || matches!(id, "." | "..") {
+        return Err(VerifierError::InvalidPlan("Gemini 模型标识无效"));
+    }
+    Ok(id)
+}
+
 fn valid_model(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
@@ -155,6 +163,9 @@ pub(super) fn prepare(selection: &VerificationSelection) -> Result<Prepared> {
             "请选择核验项目并填写有效的模型标识",
         ));
     }
+    if selection.protocol == ApiProtocol::Gemini {
+        gemini_model_id(&selection.model)?;
+    }
     if selection.checks.contains(&ThinkingSignature) && selection.protocol != ApiProtocol::Anthropic
     {
         return Err(VerifierError::InvalidPlan(
@@ -170,6 +181,9 @@ pub(super) fn prepare(selection: &VerificationSelection) -> Result<Prepared> {
             .ok_or(VerifierError::InvalidPlan("请选择独立基线"))?;
         if !valid_model(&baseline.model) || !(8..=24).contains(&selection.samples_per_group) {
             return Err(VerifierError::InvalidPlan("基线模型或组内样本数无效"));
+        }
+        if selection.protocol == ApiProtocol::Gemini {
+            gemini_model_id(&baseline.model)?;
         }
         let base = normalize(&baseline.base_url, selection.protocol)?;
         if base.origin() == target.origin() {

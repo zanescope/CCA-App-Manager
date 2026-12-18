@@ -80,9 +80,22 @@
 .connection-status-actions {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
+  margin-left: auto;
+  max-width: 100%;
+}
+
+.connection-status-actions .step-more-menu {
+  max-height: min(296px, 50vh);
+}
+
+.connection-status-actions .step-more-menu [role="separator"] {
+  flex: none;
+  margin: 2px 8px;
+  border-top: 1px solid var(--border-hairline);
 }
 
 .connection-mode-row {
@@ -101,9 +114,9 @@
 
 .connection-profile-heading {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   min-width: 0;
-  gap: 10px;
+  gap: 4px 10px;
   font-size: 12.5px;
 }
 
@@ -112,22 +125,83 @@
 }
 
 .connection-balance {
-  flex: none;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 100%;
+  margin-left: auto;
+  gap: 2px;
+}
+
+.connection-balance-value {
+  width: 9em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.connection-balance button {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 24px;
+  height: 24px;
   padding: 0;
   border: none;
+  border-radius: 5px;
   background: transparent;
-  font: inherit;
-  color: var(--text-primary);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
+.connection-balance button:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.connection-balance button:disabled {
+  cursor: default;
+  color: var(--text-tertiary);
+}
+
+.connection-balance button[data-failed="true"]:not(:disabled) {
+  color: var(--danger);
+}
+
+.connection-balance button:focus-visible {
+  outline: 2px solid currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .connection-balance button[aria-busy="true"] svg {
+    animation: ccaSpin 800ms linear infinite;
+  }
+}
+
+.connection-balance-muted {
+  margin-left: auto;
+  color: var(--text-secondary);
+}
+
+.connection-balance-owner {
+  color: var(--text-secondary);
+}
+
+.connection-balance-value,
+.connection-balance-owner,
 .connection-applied {
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+@container workspace (max-width: 440px) {
+  .connection-profile-heading {
+    flex-wrap: wrap;
+  }
+}
+
+.connection-applied {
   color: var(--success);
   font-weight: 500;
 }
@@ -332,15 +406,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.connection-plugin-toggle.is-disabled {
-  opacity: 0.65;
-  cursor: not-allowed;
-}
-
-.connection-plugin-toggle.is-disabled input[type="checkbox"] {
-  cursor: not-allowed;
 }
 
 .connection-plugin-badge {

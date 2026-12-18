@@ -157,6 +157,7 @@ impl ConnectionEngine<'_> {
         let _outer = self
             .shared
             .try_acquire_lock(&scope.home, self.flavor, &tx, ACTION)?;
+        self.require_settled_library(&scope)?;
         let (mut plan, before, after) = self.plan_codex_live(&scope, to)?;
         if plan.preview.confirmation != confirmation {
             return Err(Error::Conflict);
@@ -338,6 +339,25 @@ impl ConnectionEngine<'_> {
     /// so every existing conversation follows the currently active route.
     /// Caller must ensure `codex.exe` App Server is stopped before invoking.
     pub fn sync_codex_history(&self, home: &Path) -> Result<CodexHistorySyncResult> {
+        self.sync_history_scope(home, None)
+    }
+
+    /// The host must first confirm that this local thread is unloaded. Keep its
+    /// expected destination bound to the user's click even if the route changes.
+    pub fn sync_codex_thread(
+        &self,
+        home: &Path,
+        thread_id: &str,
+        to: Slot,
+    ) -> Result<CodexHistorySyncResult> {
+        self.sync_history_scope(home, Some((thread_id, to)))
+    }
+
+    fn sync_history_scope(
+        &self,
+        home: &Path,
+        thread: Option<(&str, Slot)>,
+    ) -> Result<CodexHistorySyncResult> {
         let scope = Scope::new(self.shared, home, Client::Codex)?;
         let tx = tx_engine::next_tx_id("history-sync");
         let _outer =
@@ -349,7 +369,9 @@ impl ConnectionEngine<'_> {
         }
         let active = scope.active()?;
         let observed = codex_live_route(&scope.read_profiles()?)?;
-        if !route_matches_slot(&observed, active.slot) {
+        if !route_matches_slot(&observed, active.slot)
+            || thread.is_some_and(|(_, to)| to != active.slot)
+        {
             return Err(Error::Conflict);
         }
         let (from, to) = match active.slot {
@@ -359,21 +381,38 @@ impl ConnectionEngine<'_> {
         let work_dir = scope.dir.join("sync-work").join(&tx);
         fs::create_dir_all(&work_dir)?;
         let _guard = SyncWorkGuard(work_dir.clone());
-        let (plan, _) = history::prepare(&scope.home, &work_dir, from, to, None)?;
-        if plan.is_empty() {
-            return Ok(CodexHistorySyncResult {
-                slot: active.slot,
-                migrated_databases: 0,
-                migrated_rollouts: 0,
-            });
-        }
-        if let Err(err) = history::apply(&scope.home, &work_dir, &plan) {
-            let _ = history::rollback(&scope.home, &work_dir, &plan);
-            let _ = history::discard_stages(&scope.home, &plan);
-            return Err(err.into());
-        }
-        let migrated_databases = plan.database_change_count() as u32;
-        let migrated_rollouts = plan.rollout_change_count() as u32;
+        let (migrated_databases, migrated_rollouts) = if let Some((id, _)) = thread {
+            match history::sync_thread(&scope.home, &work_dir, id, from, to) {
+                Err(history::HistoryError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) || cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) =>
+                {
+                    return Err(Error::Busy);
+                }
+                result => result?,
+            }
+            (1, 1)
+        } else {
+            let (plan, _) = history::prepare(&scope.home, &work_dir, from, to, None)?;
+            if plan.is_empty() {
+                return Ok(CodexHistorySyncResult {
+                    slot: active.slot,
+                    migrated_databases: 0,
+                    migrated_rollouts: 0,
+                });
+            }
+            if let Err(err) = history::apply(&scope.home, &work_dir, &plan) {
+                let _ = history::rollback(&scope.home, &work_dir, &plan);
+                let _ = history::discard_stages(&scope.home, &plan);
+                return Err(err.into());
+            }
+            (
+                plan.database_change_count() as u32,
+                plan.rollout_change_count() as u32,
+            )
+        };
         let _ = self.audit.append_idempotent(AuditRecord {
             timestamp: chrono::Utc::now().to_rfc3339(),
             app: "connections".into(),

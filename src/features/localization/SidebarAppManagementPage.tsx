@@ -1,10 +1,13 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
+import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
+import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
 import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
@@ -28,8 +31,8 @@ import { SidebarClientHeroCard } from "./SidebarClientHeroCard";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
-export type SidebarClientSubTab = "overview" | "install" | "clean";
-const SUBTAB_ORDER: readonly SidebarClientSubTab[] = ["overview", "install", "clean"];
+const SUBTAB_ORDER = ["overview", "install", "compatibility", "clean"] as const;
+export type SidebarClientSubTab = typeof SUBTAB_ORDER[number];
 
 export interface SidebarAppManagementPageProps {
   scan: AllAppsScanReport | null;
@@ -45,24 +48,6 @@ export interface SidebarAppManagementPageProps {
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
   renderDialogs?: boolean;
-}
-
-function handleTabListKeyDown<T extends string>(
-  event: KeyboardEvent<HTMLElement>,
-  order: readonly T[],
-  current: T,
-  onSelect: (next: T) => void,
-) {
-  const idx = order.indexOf(current);
-  if (idx < 0) return;
-  let nextIdx: number | null = null;
-  if (event.key === "ArrowRight") nextIdx = (idx + 1) % order.length;
-  else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + order.length) % order.length;
-  else if (event.key === "Home") nextIdx = 0;
-  else if (event.key === "End") nextIdx = order.length - 1;
-  if (nextIdx === null) return;
-  event.preventDefault();
-  onSelect(order[nextIdx]);
 }
 
 export function SidebarAppManagementPage({
@@ -256,7 +241,7 @@ export function SidebarAppManagementPage({
                 <span className="status-badge status-ok">已装客户端均为最新</span>
               )
             ) : (
-              <span className="status-badge status-missing">手动检查 · 不会在后台自动联网</span>
+              <span className="status-badge status-missing">手动检查客户端更新</span>
             )}
           </div>
           <div className="catalog-source-controls">
@@ -266,9 +251,9 @@ export function SidebarAppManagementPage({
               className="catalog-platform-select"
               value={lifecycle.activeDownloadSource?.id ?? ""}
               disabled={lifecycle.busyAction}
-              options={quickSources.map((src) => ({
+              options={quickSources.map((src, index) => ({
                 value: src.id,
-                label: privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label,
+                label: downloadSourceLabel(src, privacyMode, index),
               }))}
               onChange={(next) => lifecycle.selectDownloadSource?.(next)}
             />
@@ -402,6 +387,19 @@ export function SidebarAppManagementPage({
                   )}
                 </button>
                 <button
+                  id={`${uid}-subtab-compatibility`}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeSubTab === "compatibility"}
+                  aria-controls={`${uid}-subpanel-compatibility`}
+                  tabIndex={activeSubTab === "compatibility" ? 0 : -1}
+                  data-app-subtab="compatibility"
+                  className={`seg-tab app-subtab ${activeSubTab === "compatibility" ? "active" : ""}`}
+                  onClick={() => selectSubTab("compatibility")}
+                >
+                  <span>版本兼容性</span>
+                </button>
+                <button
                   id={`${uid}-subtab-clean`}
                   type="button"
                   role="tab"
@@ -521,6 +519,21 @@ export function SidebarAppManagementPage({
                       </div>
                     </details>
                   )}
+                </div>
+              )}
+
+              {activeSubTab === "compatibility" && (
+                <div
+                  id={`${uid}-subpanel-compatibility`}
+                  role="tabpanel"
+                  aria-labelledby={`${uid}-subtab-compatibility`}
+                >
+                  <ClientCompatibilityPanel
+                    controller={lifecycle.compatibility}
+                    scan={scan}
+                    privacyMode={privacyMode}
+                    embedded
+                  />
                 </div>
               )}
 

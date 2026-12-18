@@ -1,0 +1,102 @@
+//! Opt-in provider import. Only the OS can select a default.
+use super::connection_import::{CcSwitchProvider, ImportDraft};
+use super::ConnectionIpcState;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use workbench::{IpcError, WorkbenchError};
+
+#[cfg(windows)]
+#[path = "cc_switch_windows.rs"]
+mod windows;
+
+impl ConnectionIpcState {
+    pub(crate) fn cc_switch_is_default(&self) -> Option<bool> {
+        #[cfg(windows)]
+        return Some(windows::is_default(&self.flavor));
+        #[cfg(not(windows))]
+        None
+    }
+
+    pub(crate) fn open_cc_switch_defaults(&self) -> Result<(), IpcError> {
+        if !self.cc_switch_enabled() {
+            return Err(WorkbenchError::precondition("请先开启 CC Switch 配置导入。").into());
+        }
+        #[cfg(windows)]
+        return windows::choose_default(&self.flavor)
+            .map_err(|_| WorkbenchError::precondition("无法打开 Windows 默认应用设置。").into());
+        #[cfg(not(windows))]
+        Err(WorkbenchError::precondition("当前系统不支持在此设置默认应用。").into())
+    }
+
+    pub(crate) fn with_import_preferences(mut self, root: &Path) -> Self {
+        // Editions can share a state directory, but opting in applies to just this edition.
+        let id = workbench::sha256_hex(self.flavor.flavor_id.as_bytes());
+        self.cc_switch_preference = Some(root.join(format!("cc-switch-import-{id}.json")));
+        self
+    }
+
+    pub(crate) fn cc_switch_enabled(&self) -> bool {
+        self.cc_switch_preference
+            .as_deref()
+            .is_some_and(|path| read_preference(path).unwrap_or(false))
+    }
+
+    pub(crate) fn set_cc_switch_enabled(&self, enabled: bool) -> Result<(), IpcError> {
+        // Serialize preference changes with native delivery, including preview revocation.
+        let mut queue = self.tickets.lock();
+        let path = self
+            .cc_switch_preference
+            .as_deref()
+            .ok_or_else(|| WorkbenchError::precondition("当前窗口不支持设置 CC Switch 导入。"))?;
+        save_preference(path, enabled)
+            .map_err(|_| WorkbenchError::precondition("无法保存 CC Switch 导入设置。"))?;
+        if !enabled
+            && queue
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.draft.from_cc_switch)
+        {
+            queue.clear_pending();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_cc_switch_import(
+        &self,
+        provider: CcSwitchProvider,
+    ) -> Result<(), IpcError> {
+        let mut queue = self.tickets.lock();
+        if !self.cc_switch_enabled() {
+            return Err(WorkbenchError::precondition("未开启 CC Switch 配置导入。").into());
+        }
+        let draft = ImportDraft::from_cc_switch(provider, &self.flavor)
+            .ok_or_else(|| WorkbenchError::precondition("配置无效，或此发行版不允许该接口。"))?;
+        self.enqueue_draft(&mut queue, draft);
+        Ok(())
+    }
+}
+
+fn read_preference(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() != 4 || workbench::is_symlink_or_reparse(path)? {
+        return Ok(false);
+    }
+    let mut bytes = [0; 4];
+    std::fs::File::open(path)?.read_exact(&mut bytes)?;
+    Ok(&bytes == b"true")
+}
+
+fn save_preference(path: &Path, enabled: bool) -> io::Result<()> {
+    let root = path.parent().expect("preference has a parent");
+    std::fs::create_dir_all(root)?;
+    if workbench::is_symlink_or_reparse(root)?
+        || path.try_exists()? && workbench::is_symlink_or_reparse(path)?
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    write!(file, "{enabled}")?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}

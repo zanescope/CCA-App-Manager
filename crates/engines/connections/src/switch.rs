@@ -47,6 +47,25 @@ pub enum Selection<'a> {
     SavedProvider,
 }
 
+pub struct ProfileEntry<'a> {
+    pub id: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+pub struct ProfileChoice<'a> {
+    pub selection: Selection<'a>,
+    pub entry: Option<ProfileEntry<'a>>,
+}
+
+impl<'a> From<Selection<'a>> for ProfileChoice<'a> {
+    fn from(selection: Selection<'a>) -> Self {
+        Self {
+            selection,
+            entry: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct EndpointPolicy {
     pub allow_custom_endpoints: bool,
@@ -102,6 +121,11 @@ pub struct ConnectionStatus {
     pub has_staged_provider: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_key_hint: Option<String>,
+    // Only a successful library save identifies the row it published. This is
+    // independent of the active slot and must not persist across status reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub saved_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
     pub recovery_pending: bool,
@@ -137,6 +161,30 @@ fn mask_saved_key_hint(raw: &str) -> Option<String> {
 }
 
 impl ConnectionEngine<'_> {
+    // Restoring the window can start a list refresh and several balance/status
+    // reads together. Wait only for the home lock, never replay vault access,
+    // library settlement or a transaction. Writers still fail fast.
+    fn acquire_read_lock(
+        &self,
+        scope: &Scope,
+        tx: &str,
+        operation: &str,
+    ) -> Result<tx_engine::TargetLockGuard> {
+        let acquire = || {
+            self.shared
+                .try_acquire_lock(&scope.home, self.flavor, tx, operation)
+        };
+        for delay_ms in [10, 20, 40, 80, 120, 160] {
+            match acquire() {
+                Err(tx_engine::TxError::TargetLocked { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                result => return Ok(result?),
+            }
+        }
+        Ok(acquire()?)
+    }
+
     fn observed_desktop_slot(&self, scope: &Scope, saved: Option<&Saved>) -> Result<Option<Slot>> {
         let live = scope.read_profiles()?;
         let entry = scope.read_desktop_applied_entry(&live)?;
@@ -161,12 +209,18 @@ impl ConnectionEngine<'_> {
             has_saved_provider: false,
             has_staged_provider: false,
             saved_key_hint: None,
+            saved_profile_id: None,
             active_model: None,
             recovery_pending: true,
             can_return_official: self.interrupted_provider(&scope).is_ok(),
         };
         if scope.has_pending()? {
             return Ok(unsettled());
+        }
+        if read(&scope.publication_path())?.is_some() {
+            let tx = tx_engine::next_tx_id("connection-library");
+            let _lock = self.acquire_read_lock(&scope, &tx, "connection-library")?;
+            self.require_settled_library(&scope)?;
         }
         let active = scope.active()?;
         let applied = active
@@ -217,6 +271,7 @@ impl ConnectionEngine<'_> {
             has_saved_provider: active.provider.is_some() || active.staged_provider.is_some(),
             has_staged_provider: active.staged_provider.is_some(),
             saved_key_hint,
+            saved_profile_id: None,
             active_model,
             recovery_pending: false,
             can_return_official: false,
@@ -244,6 +299,17 @@ impl ConnectionEngine<'_> {
         profile: &ProviderProfile,
         api_key: &str,
     ) -> Result<ConnectionStatus> {
+        self.save_provider_with_entry(home, client, profile, api_key, None)
+    }
+
+    pub fn save_provider_with_entry(
+        &self,
+        home: &Path,
+        client: Client,
+        profile: &ProviderProfile,
+        api_key: &str,
+        entry: Option<ProfileEntry<'_>>,
+    ) -> Result<ConnectionStatus> {
         let public_host = self.stage_provider(profile, api_key)?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection");
@@ -251,10 +317,19 @@ impl ConnectionEngine<'_> {
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-save")?;
         scope.require_other_idle()?;
-        if scope.has_pending()? {
-            return Err(Error::Pending);
-        }
+        self.require_settled_library(&scope)?;
         let active = scope.active()?;
+        let before = active.clone();
+        let edit = entry
+            .map(|entry| self.plan_library_edit(&scope, entry, profile, api_key, false))
+            .transpose()?;
+        let saved_profile_id = edit.as_ref().map(|edit| edit.id.clone());
+        let saved_status = || {
+            Ok(ConnectionStatus {
+                saved_profile_id,
+                ..self.status(home, client)?
+            })
+        };
         // A label-only save must not stage a redundant switch.
         let unchanged = active.slot == Slot::Provider
             && active
@@ -263,7 +338,8 @@ impl ConnectionEngine<'_> {
                 .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok())
                 .is_some_and(|saved| saved.profile == *profile && saved.key == api_key);
         if unchanged && !self.staged_is_pending_edit(&scope, &active)? {
-            return self.status(home, client);
+            self.stage_library(&scope, &tx, &before, &active, edit)?;
+            return saved_status();
         }
         let previous_provider = active.provider.clone();
         let previous_staged = active.staged_provider.clone();
@@ -368,6 +444,7 @@ impl ConnectionEngine<'_> {
             }
         };
         tx_engine::create_synced_directories(&scope.dir)?;
+        self.stage_library(&scope, &tx, &before, &next_active, edit)?;
         tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
         if next_active.slot == Slot::Official {
             if let Some(old_id) = previous_provider.as_deref() {
@@ -393,7 +470,8 @@ impl ConnectionEngine<'_> {
             files: vec![],
             note: format!("已保存 {client:?} 服务商配置到系统凭据库（主机：{host_label}，未改动运行中客户端文件）"),
         });
-        self.status(home, client)
+        self.settle_library(&scope, None)?;
+        saved_status()
     }
 
     /// Read the active or staged provider profile + API key from the credential vault for
@@ -454,9 +532,7 @@ impl ConnectionEngine<'_> {
             "connection-sync-dormant",
         )?;
         scope.require_other_idle()?;
-        if scope.has_pending()? {
-            return Ok(false);
-        }
+        self.require_settled_library(&scope)?;
         let active = scope.active()?;
         if active.slot != Slot::Official || active.format == Format::DesktopOfficialV3 {
             return Ok(false);
@@ -938,11 +1014,11 @@ impl ConnectionEngine<'_> {
     ) -> Result<Slot> {
         self.confirm_with_gate(home, client, selection, confirmation, closed, &|| Ok(()))
     }
-    pub fn confirm_with_gate(
+    pub fn confirm_with_gate<'s>(
         &self,
         home: &Path,
         client: Client,
-        selection: Selection<'_>,
+        choice: impl Into<ProfileChoice<'s>>,
         confirmation: &str,
         closed: &dyn Fn() -> Result<()>,
         commit: &dyn Fn() -> Result<()>,
@@ -953,14 +1029,26 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-switch")?;
+        if !scope.has_pending()? {
+            self.settle_library(&scope, None)?;
+        }
+        let ProfileChoice { selection, entry } = choice.into();
         let mut planned = self.plan(&scope, selection, false)?;
         if planned.preview.confirmation != confirmation {
             return Err(Error::Conflict);
         }
+        let edit = match (entry, selection) {
+            (Some(entry), Selection::Provider(profile, key)) => {
+                Some(self.plan_library_edit(&scope, entry, profile, key, true)?)
+            }
+            (Some(_), _) => return Err(Error::Invalid),
+            _ => None,
+        };
         if planned.active.slot == planned.preview.to
             && planned.current == planned.desired
             && planned.active.staged_provider.is_none()
         {
+            self.stage_library(&scope, &tx, &planned.active, &planned.active, edit)?;
             return Ok(planned.active.slot);
         }
         let supersedes = planned.interrupted.take().map(|p| PriorSwitch {
@@ -1079,6 +1167,7 @@ impl ConnectionEngine<'_> {
                     commit()
                 })
             };
+            self.stage_library(&scope, &tx, &planned.active, &result, edit)?;
             TxRequest::new(&tx, "connections", "switch", self.flavor, &writes)
                 .expected_sources(&expected_sources)
                 .before_commit(&mut gate)
@@ -1126,6 +1215,7 @@ impl ConnectionEngine<'_> {
                 .try_acquire_lock(&scope.home, self.flavor, &id, "connection-recover")?;
         scope.require_other_idle()?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
+            self.settle_library(&scope, None)?;
             return Ok(scope.active()?.slot);
         };
         let pending = Pending::parse(&bytes)?;

@@ -133,8 +133,9 @@ pub fn write_antigravity_portal_secret(api_key: &str) -> Result<(), ConnectionEr
     }
     #[cfg(not(windows))]
     {
-        let _ = trimmed;
-        Ok(())
+        Err(ConnectionError::Vault(
+            "Antigravity in-process portal requires Windows".into(),
+        ))
     }
 }
 
@@ -146,7 +147,9 @@ pub fn delete_antigravity_portal_secret() -> Result<(), ConnectionError> {
     }
     #[cfg(not(windows))]
     {
-        Ok(())
+        Err(ConnectionError::Vault(
+            "Antigravity in-process portal requires Windows".into(),
+        ))
     }
 }
 

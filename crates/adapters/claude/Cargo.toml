@@ -6,9 +6,14 @@ license.workspace = true
 description = "Pure Claude Desktop & Claude Code detector, structural JS literal guard, and settings patch planner."
 
 [dependencies]
+endpoint-policy.workspace = true
 ts-rs.workspace = true
 asar-core = { path = "../../foundation/asar-core" }
 i18n-pack = { path = "../../foundation/i18n-pack" }
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
 directories.workspace = true
 regex.workspace = true
 serde.workspace = true

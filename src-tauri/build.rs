@@ -75,13 +75,13 @@ fn decode_png_to_rgba_bin(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     match frame.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(raw),
         png::ColorType::Rgb => {
-            for px in raw.chunks_exact(3) {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            for &[r, g, b] in raw.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[r, g, b, 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in raw.chunks_exact(2) {
-                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            for &[gray, alpha] in raw.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[gray, gray, gray, alpha]);
             }
         }
         png::ColorType::Grayscale => {

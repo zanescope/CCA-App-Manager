@@ -1,0 +1,4 @@
+# PackManifest hashes are computed over the exact UTF-8 bytes on disk.
+packs/*.json text eol=lf
+catalog/*.json text eol=lf
+catalog/**/*.jsonl text eol=lf

@@ -26,7 +26,9 @@ use workbench::{
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
 use crate::connections::{
-    connection_import::{ImportApiKey, PendingConnectionImport},
+    connection_import::{
+        allow_discovered_profile, CcSwitchProvider, ImportApiKey, PendingConnectionImport,
+    },
     public_error, ConnectionIpcState, ConnectionRequest,
 };
 use crate::coordinator::{
@@ -52,9 +54,41 @@ use workbench::WorkbenchError;
 
 pub type IpcResult<T> = Result<T, IpcError>;
 
+/// Only report whether the calling workbench is in front. WebView2 can keep
+/// DOM focus when its top-level window is obscured by another application.
+#[tauri::command]
+pub fn balance_window_active<R: tauri::Runtime>(webview: tauri::Webview<R>) -> bool {
+    let window = webview.window();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsIconic, IsWindowVisible,
+        };
+        let Ok(handle) = window.hwnd() else {
+            return false;
+        };
+        let hwnd = handle.0;
+        // SAFETY: the handle belongs to this Tauri window. These read-only
+        // queries neither dereference a pointer nor retain the handle.
+        unsafe {
+            !hwnd.is_null()
+                && GetForegroundWindow() == hwnd
+                && IsIconic(hwnd) == 0
+                && IsWindowVisible(hwnd) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        window.is_focused().unwrap_or(false)
+            && window.is_visible().unwrap_or(false)
+            && !window.is_minimized().unwrap_or(true)
+    }
+}
+
 #[tauri::command(async)]
 pub fn scan_all_apps<R: tauri::Runtime>(
     state: State<'_, AppState>,
+    compatibility: State<'_, workbench::compatibility::CompatibilityRuntime>,
     webview: tauri::Webview<R>,
     manual: Option<bool>,
     on_discovery: Option<tauri::ipc::JavaScriptChannelId>,
@@ -67,7 +101,7 @@ pub fn scan_all_apps<R: tauri::Runtime>(
         pending_backups: &'a [&'a str],
     }
     let channel = on_discovery.map(|id| id.channel_on::<R, serde_json::Value>(webview));
-    workbench::scan::scan_all_apps_with_progress(
+    let mut report = workbench::scan::scan_all_apps_with_progress(
         &state.coordinator,
         manual.unwrap_or(false),
         |report, pending_backups| {
@@ -80,8 +114,235 @@ pub fn scan_all_apps<R: tauri::Runtime>(
                 }
             }
         },
+    )?;
+    state.coordinator.reconcile_macos_handoffs(&mut report);
+    compatibility.scanned(&report);
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn reconcile_client_compatibility<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    force_sync: Option<bool>,
+    auto_restore: Option<bool>,
+    sync_enabled: Option<bool>,
+) -> IpcResult<workbench::CompatibilityReport> {
+    use tauri::Manager;
+    use workbench::compatibility::{self, CompatibilityRuntime};
+    let snapshot = compatibility::refresh(
+        &state.coordinator,
+        force_sync.unwrap_or(false),
+        auto_restore,
+        sync_enabled,
     )
+    .await?;
+    let handle = webview.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = DesktopPlugins {
+            state: handle.state(),
+            connections: handle.state(),
+        };
+        handle.state::<CompatibilityRuntime>().reconcile(
+            &host.state.coordinator,
+            host.state.process_probe.as_ref(),
+            snapshot,
+            &host,
+        )
+    })
+    .await
+    .map_err(|_| WorkbenchError::precondition("兼容性检查任务未完成。"))?
     .map_err(Into::into)
+}
+
+struct DesktopPlugins<'a> {
+    state: State<'a, AppState>,
+    connections: State<'a, ConnectionIpcState>,
+}
+
+impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
+    fn enabled(&self, app: TargetApp) -> bool {
+        let flavor = &self.connections.flavor;
+        match app {
+            TargetApp::Codex => {
+                installation_assets().is_some()
+                    && portal::enabled_portal(flavor, PortalClient::Codex).is_some_and(|portal| {
+                        portal.codex_in_process_sidebar
+                            && portal.presentations.codex == Some(PortalPresentation::Sidebar)
+                    })
+            }
+            TargetApp::Claude => portal::enabled_portal(flavor, PortalClient::Claude).is_some(),
+            TargetApp::Antigravity => {
+                portal::enabled_portal(flavor, PortalClient::Antigravity).is_some()
+            }
+        }
+    }
+
+    fn codex_assets(&self) -> Option<workbench::AccountSidebarAssets<'_>> {
+        installation_assets()
+    }
+
+    fn install(&self, app: TargetApp, path: &std::path::Path) -> Result<(), WorkbenchError> {
+        let asar = path
+            .to_str()
+            .ok_or_else(|| WorkbenchError::precondition("无法读取安装路径。"))?;
+        match app {
+            TargetApp::Codex => {
+                // Compute and consume the same preview digest natively, scoped to
+                // the previously opted-in copy. No renderer confirmation is reused.
+                let action = CodexAccountSidebarAction::Install;
+                let policy = installation_policy(&self.connections, action)?;
+                let preview = self.state.coordinator.preview_codex_account_sidebar(
+                    path,
+                    action,
+                    policy.as_ref(),
+                )?;
+                self.state.coordinator.apply_codex_account_sidebar(
+                    path,
+                    action,
+                    &preview.confirmation,
+                    policy.as_ref().zip(installation_assets()),
+                    self.state.process_probe.as_ref(),
+                )?;
+                return Ok(());
+            }
+            TargetApp::Claude => apply_claude_in_process_portal(
+                asar.to_owned(),
+                None,
+                self.state.clone(),
+                self.connections.clone(),
+            )
+            .map(|_| ()),
+            TargetApp::Antigravity => apply_antigravity_in_process_portal(
+                asar.to_owned(),
+                None,
+                self.state.clone(),
+                self.connections.clone(),
+            )
+            .map(|_| ()),
+        }
+        .map_err(|error| WorkbenchError::new(error.code, error.message))
+    }
+}
+
+#[cfg(any(cca_client_portal, test))]
+fn antigravity_portal_config(
+    state: &AppState,
+    connections: &ConnectionIpcState,
+) -> IpcResult<workbench::AntigravityPortalConfig> {
+    let flavor = &connections.flavor;
+    let Some(portal) = portal::enabled_portal(flavor, PortalClient::Antigravity) else {
+        return Err(
+            WorkbenchError::precondition("此发行版未启用 Antigravity 进程内固定底栏。").into(),
+        );
+    };
+    let balance_endpoint_url = connections
+        .account
+        .policy
+        .balance
+        .as_ref()
+        .map(|b| b.endpoint.url.clone());
+    let website_url = always_visible_portal_website(flavor, PortalClient::Antigravity);
+    let actions = portal::plugin_web_actions(flavor, PortalClient::Antigravity)
+        .map(|(id, label, url)| workbench::AntigravityPortalWebAction {
+            id: id.into(),
+            label: label.into(),
+            url: url.into(),
+        })
+        .collect();
+    // Offer the official subscription unconditionally. Only the native host
+    // supplies portal settings, allowed links and the balance helper identity.
+    Ok(workbench::AntigravityPortalConfig {
+        brand_name: portal.display_name.trim().to_owned(),
+        website_url,
+        route_state_path: state
+            .coordinator
+            .antigravity_portal_route_state_path()
+            .display()
+            .to_string(),
+        balance_endpoint_url,
+        allow_route_switch: true,
+        balance_helper: pinned_balance_helper(connections)?,
+        badge_icon_data_url: portal
+            .badge_icon_data_url
+            .clone()
+            .or_else(|| flavor.branding.logo_data_url.clone()),
+        theme_accent: flavor.branding.theme_accent.clone(),
+        actions,
+    })
+}
+
+#[cfg(any(cca_client_portal, test))]
+fn claude_portal_config(
+    connections: &ConnectionIpcState,
+) -> IpcResult<workbench::ClaudePortalConfig> {
+    let flavor = &connections.flavor;
+    let Some(portal) = portal::enabled_portal(flavor, PortalClient::Claude) else {
+        return Err(
+            WorkbenchError::precondition("此发行版未启用 Claude Desktop 进程内入口。").into(),
+        );
+    };
+    let website_url = always_visible_portal_website(flavor, PortalClient::Claude);
+    let actions = portal::plugin_web_actions(flavor, PortalClient::Claude)
+        .map(|(id, label, url)| workbench::ClaudePortalWebAction {
+            id: id.into(),
+            label: label.into(),
+            url: url.into(),
+        })
+        .collect();
+    // Offer the official subscription unconditionally. Only the native host
+    // supplies portal settings, allowed links and the balance helper identity.
+    Ok(workbench::ClaudePortalConfig {
+        brand_name: portal.display_name.trim().to_owned(),
+        website_url,
+        allow_mode_relaunch: true,
+        balance_helper: pinned_balance_helper(connections)?,
+        badge_icon_data_url: portal
+            .badge_icon_data_url
+            .clone()
+            .or_else(|| flavor.branding.logo_data_url.clone()),
+        theme_accent: flavor.branding.theme_accent.clone(),
+        actions,
+    })
+}
+
+#[tauri::command(async)]
+pub fn inspect_config_plugin(
+    client: PortalClient,
+    asar_path: String,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<workbench::ConfigPluginAction> {
+    #[cfg(not(any(cca_client_portal, test)))]
+    {
+        let _ = (client, asar_path, state, connections);
+        Err(portal::unavailable())
+    }
+    #[cfg(any(cca_client_portal, test))]
+    {
+        use workbench::compatibility::ExpectedPlugin;
+        let path = std::path::Path::new(&asar_path);
+        let inspect = |plugin| {
+            state
+                .coordinator
+                .inspect_config_plugin(path, plugin)
+                .map_err(IpcError::from)
+        };
+        match client {
+            PortalClient::Claude => {
+                inspect(ExpectedPlugin::Claude(&claude_portal_config(&connections)?))
+            }
+            PortalClient::Antigravity => inspect(ExpectedPlugin::Antigravity(
+                &antigravity_portal_config(&state, &connections)?,
+            )),
+            PortalClient::Codex => {
+                let assets = installation_assets().ok_or_else(portal::unavailable)?;
+                let policy = installation_policy(&connections, CodexAccountSidebarAction::Install)?
+                    .ok_or_else(portal::unavailable)?;
+                inspect(ExpectedPlugin::Codex(assets, &policy))
+            }
+        }
+    }
 }
 
 #[tauri::command(async)]
@@ -212,6 +473,29 @@ pub fn apply_codex_account_sidebar(
         .map_err(Into::into)
 }
 
+fn parse_pack_locale(locale: Option<&str>) -> IpcResult<PackLocale> {
+    let requested = locale.unwrap_or("zh-CN");
+    PackLocale::bundled()
+        .iter()
+        .copied()
+        .find(|locale| locale.as_str() == requested)
+        .ok_or_else(|| {
+            WorkbenchError::precondition(format!("当前构建不支持语言标识「{requested}」。")).into()
+        })
+}
+
+#[test]
+fn localization_commands_accept_only_bundled_locales() {
+    assert_eq!(parse_pack_locale(None).unwrap(), PackLocale::ZhCn);
+    assert!(parse_pack_locale(Some("xx")).is_err());
+    for locale in [PackLocale::ZhTw, PackLocale::ZhHk] {
+        assert_eq!(
+            parse_pack_locale(Some(locale.as_str())).ok(),
+            locale.is_bundled().then_some(locale)
+        );
+    }
+}
+
 #[tauri::command(async)]
 pub fn localize_codex(
     asar_path: String,
@@ -221,15 +505,7 @@ pub fn localize_codex(
     override_pack_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<CodexLocalizeResult> {
-    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
-        "zh-CN" => PackLocale::ZhCn,
-        "zh-TW" => PackLocale::ZhTw,
-        other => {
-            return Err(
-                WorkbenchError::precondition(format!("不支持的 Codex 语言标识: {other}")).into(),
-            )
-        }
-    };
+    let parsed_locale = parse_pack_locale(locale.as_deref())?;
     let target = state
         .coordinator
         .resolve_install_target_from_asar("codex", &PathBuf::from(&asar_path))?;
@@ -335,19 +611,21 @@ pub fn resolve_blocked_transaction(
 fn verification_key(
     api_key: String,
     client: Option<ConnectionClient>,
-    profile_id: Option<String>,
+    profile: (Option<String>, Option<String>),
     base_url: &str,
+    gemini: bool,
     state: &AppState,
     connections: &ConnectionIpcState,
 ) -> IpcResult<String> {
-    match (client, profile_id) {
-        (None, None) => Ok(api_key),
-        (Some(client), Some(id)) if api_key.is_empty() => state
+    match (client, profile) {
+        (None, (None, None)) => Ok(api_key),
+        (Some(client), (Some(id), Some(revision))) if api_key.is_empty() => state
             .coordinator
             .connection_profile_key(
                 client,
                 &id,
                 base_url,
+                Some((&revision, gemini)),
                 &connections.flavor.endpoint_policy(),
                 connections.vault.as_ref(),
             )
@@ -358,6 +636,10 @@ fn verification_key(
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the flat IPC arguments and injected Tauri state"
+)]
 pub async fn verify_endpoint_models(
     base_url: String,
     api_key: String,
@@ -365,14 +647,16 @@ pub async fn verify_endpoint_models(
     allow_same_origin_redirects: Option<bool>,
     profile_client: Option<ConnectionClient>,
     profile_id: Option<String>,
+    profile_revision: Option<String>,
     connections: State<'_, ConnectionIpcState>,
     state: State<'_, AppState>,
 ) -> IpcResult<ModelsCheckReport> {
     let api_key = verification_key(
         api_key,
         profile_client,
-        profile_id,
+        (profile_id, profile_revision),
         &base_url,
+        protocol == "gemini",
         &state,
         &connections,
     )?;
@@ -381,6 +665,7 @@ pub async fn verify_endpoint_models(
         api_key,
         protocol,
         allow_same_origin_redirects.unwrap_or(false),
+        profile_client,
         &state.coordinator,
     )
     .await
@@ -405,6 +690,10 @@ pub fn estimate_model_verification(
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the flat IPC arguments and injected Tauri state"
+)]
 pub async fn run_model_verification(
     selection: VerificationInput,
     api_key: String,
@@ -412,14 +701,16 @@ pub async fn run_model_verification(
     plan_id: String,
     profile_client: Option<ConnectionClient>,
     profile_id: Option<String>,
+    profile_revision: Option<String>,
     connections: State<'_, ConnectionIpcState>,
     state: State<'_, AppState>,
 ) -> IpcResult<workbench::VerificationEvidence> {
     let api_key = verification_key(
         api_key,
         profile_client,
-        profile_id,
+        (profile_id, profile_revision),
         &selection.0.base_url,
+        selection.0.protocol == workbench::ApiProtocol::Gemini,
         &state,
         &connections,
     )?;
@@ -428,6 +719,7 @@ pub async fn run_model_verification(
         api_key,
         baseline_api_key,
         plan_id,
+        profile_client,
         &state.coordinator,
     )
     .await
@@ -527,7 +819,6 @@ pub fn list_managed_installations(
 }
 
 #[tauri::command(async)]
-#[allow(clippy::too_many_arguments)]
 pub fn import_local_codex_archive(
     archive_path: String,
     dest_root: Option<String>,
@@ -538,25 +829,16 @@ pub fn import_local_codex_archive(
     state: State<'_, AppState>,
 ) -> IpcResult<CodexArchiveInstallResult> {
     if accept_unverified_upgrade == Some(true)
-        && !expected_sha256.as_deref().is_some_and(|sha| {
-            let sha = sha.trim();
-            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+        && !expected_sha256
+            .as_deref()
+            .is_some_and(|sha| workbench::is_sha256_hex(sha.trim()))
     {
         return Err(WorkbenchError::precondition(
             "确认未验证的升级前，请先填写该安装包的 SHA-256。",
         )
         .into());
     }
-    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
-        "zh-CN" => PackLocale::ZhCn,
-        "zh-TW" => PackLocale::ZhTw,
-        other => {
-            return Err(
-                WorkbenchError::precondition(format!("不支持的 Codex 语言标识: {other}")).into(),
-            )
-        }
-    };
+    let parsed_locale = parse_pack_locale(locale.as_deref())?;
     let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
         Some(path) => PathBuf::from(path),
         None => default_managed_app_dir("codex")
@@ -862,15 +1144,7 @@ pub fn localize_claude(
     override_pack_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<ClaudeLocalizeResult> {
-    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
-        "zh-CN" => PackLocale::ZhCn,
-        "zh-TW" => PackLocale::ZhTw,
-        other => {
-            return Err(
-                WorkbenchError::precondition(format!("不支持的 Claude 语言标识: {other}")).into(),
-            )
-        }
-    };
+    let parsed_locale = parse_pack_locale(locale.as_deref())?;
     let target = state
         .coordinator
         .resolve_install_target_from_asar("claude", &PathBuf::from(&asar_path))?;
@@ -924,16 +1198,7 @@ pub fn localize_antigravity(
     override_pack_dir: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<AntigravityLocalizeResult> {
-    let parsed_locale = match locale.as_deref().unwrap_or("zh-CN") {
-        "zh-CN" => PackLocale::ZhCn,
-        "zh-TW" => PackLocale::ZhTw,
-        other => {
-            return Err(WorkbenchError::precondition(format!(
-                "不支持的 Antigravity 语言标识: {other}"
-            ))
-            .into())
-        }
-    };
+    let parsed_locale = parse_pack_locale(locale.as_deref())?;
     let target = state
         .coordinator
         .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
@@ -1092,7 +1357,7 @@ pub async fn get_client_portal_status<R: tauri::Runtime>(
     let intent = if refresh {
         Read::Manual
     } else {
-        Read::Automatic
+        Read::Workbench
     };
     use tauri::Manager;
     read_portal_account(client, intent, webview.app_handle(), &connections).await
@@ -1165,14 +1430,18 @@ pub fn get_connection_status(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionStatus> {
-    state
-        .coordinator
-        .connection_status_with_services(
-            client,
-            &connections.flavor.endpoint_policy(),
-            connections.vault.as_ref(),
-        )
-        .map_err(public_error)
+    // Let Tauri's multi-thread runtime schedule other tasks during file-lock
+    // contention or a synchronous system vault read.
+    tokio::task::block_in_place(|| {
+        state
+            .coordinator
+            .connection_status_with_services(
+                client,
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )
+            .map_err(public_error)
+    })
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -1188,75 +1457,100 @@ pub fn list_connection_profiles(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<Vec<SavedConnectionProfile>> {
-    state
-        .coordinator
-        .list_connection_profiles(
-            client,
-            &connections.flavor.endpoint_policy(),
-            connections.vault.as_ref(),
-        )
-        .map_err(public_error)
+    tokio::task::block_in_place(|| {
+        state
+            .coordinator
+            .list_connection_profiles(
+                client,
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )
+            .map_err(public_error)
+    })
 }
 
-/// Manual query for the named, active saved profile. In particular, Claude's
-/// live gateway may contain an opaque token. Never send that token or accept
-/// a URL or credential from the renderer.
+/// Query once per native identity, then only on an explicit refresh.
+/// Never accept a URL or credential from the renderer.
 #[tauri::command]
 pub async fn query_profile_balance(
     client: PortalClient,
     profile_id: String,
+    force_refresh: Option<bool>,
     privacy: State<'_, workbench::PrivacyMode>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<Option<f64>> {
-    active_profile_balance(client, Some(&profile_id), &privacy, &state, &connections).await
+    let snapshot = read_profile_balance(
+        client,
+        Some(&profile_id),
+        Some(force_refresh.unwrap_or(false)),
+        &privacy,
+        &state,
+        &connections,
+    )
+    .await?;
+    Ok(snapshot.and_then(|(_, amount)| amount))
 }
 
-pub(crate) async fn active_profile_balance(
+/// CLI helpers manage their own refresh policy and always need a fresh snapshot.
+pub(crate) async fn profile_balance_snapshot(
     client: PortalClient,
     profile_id: Option<&str>,
     privacy: &workbench::PrivacyMode,
     state: &AppState,
     connections: &ConnectionIpcState,
-) -> IpcResult<Option<f64>> {
+) -> IpcResult<Option<(String, Option<f64>)>> {
+    read_profile_balance(client, profile_id, None, privacy, state, connections).await
+}
+
+/// Native callers may keep a previous amount only for the same validated identity.
+/// A failed probe preserves the identity. Loss of consent or a switch discards both.
+async fn read_profile_balance(
+    client: PortalClient,
+    profile_id: Option<&str>,
+    workbench_refresh: Option<bool>,
+    privacy: &workbench::PrivacyMode,
+    state: &AppState,
+    connections: &ConnectionIpcState,
+) -> IpcResult<Option<(String, Option<f64>)>> {
     portal::enabled_portal(&connections.flavor, client).ok_or_else(portal::unavailable)?;
     let account = &connections.account;
     let Some(balance) = &account.policy.balance else {
         return Ok(None);
     };
     let policy = connections.flavor.endpoint_policy();
-    let endpoint = policy
-        .validated_endpoint(&balance.endpoint.url)
-        .map_err(|_| portal::unavailable())?;
+    let endpoint = &balance.endpoint.url;
     let target = client.status_connection();
     let vault = connections.vault.as_ref();
-    let active_key = || {
-        if privacy.read().ok()? {
-            return None;
-        }
-        let saved = state
-            .coordinator
-            .list_connection_profiles(target, &policy, vault)
-            .ok()?
-            .into_iter()
-            .find(|entry| entry.is_active && profile_id.is_none_or(|id| entry.id == id))?;
-        let base = &saved.profile.base_url;
-        if policy.validated_endpoint(base).ok()?.origin() != endpoint.origin() {
-            return None;
-        }
-        let key = state
-            .coordinator
-            .connection_profile_key(target, &saved.id, base, &policy, vault)
-            .ok()?;
-        Some((saved.id, key))
+    let resolve = || {
+        tokio::task::block_in_place(|| {
+            if privacy.read().ok()? {
+                return None;
+            }
+            let credential = state
+                .coordinator
+                .profile_balance_credential(target, profile_id, endpoint, &policy, vault)
+                .ok()??;
+            // Consent can change while a competing reader holds the home lock.
+            (!privacy.read().ok()?).then_some(credential)
+        })
     };
-    let Some(identity) = active_key() else {
+    if let Some(manual) = workbench_refresh {
+        return Ok(account
+            .saved_profile_balance(endpoint, manual, resolve)
+            .await);
+    }
+    let Some(credential) = resolve() else {
         return Ok(None);
     };
-    let amount = account
-        .profile_balance(&balance.endpoint.url, &identity.1)
-        .await;
-    Ok(amount.filter(|_| active_key().as_ref() == Some(&identity)))
+    let identity = credential.identity().to_owned();
+    let amount = account.profile_balance(endpoint, credential.key()).await;
+    drop(credential);
+    if resolve().is_some_and(|current| current.identity() == identity) {
+        Ok(Some((identity, amount)))
+    } else {
+        Ok(None)
+    }
 }
 
 #[tauri::command(async)]
@@ -1277,30 +1571,16 @@ pub fn delete_connection_profile(
         .map_err(public_error)
 }
 
-fn with_profile_entry<T>(
-    client: ConnectionClient,
-    applying: bool,
-    selection: &ConnectionRequest,
-    state: &AppState,
-    connections: &ConnectionIpcState,
-    apply: impl FnOnce() -> Result<T, WorkbenchError>,
-) -> IpcResult<T> {
-    let Some(identity) = selection.profile_identity() else {
-        return apply().map_err(public_error);
-    };
-    state
-        .coordinator
-        .with_connection_profile(
-            client,
-            identity.id.as_deref(),
-            identity.name.as_deref(),
-            applying,
-            selection.selection(),
-            &connections.flavor.endpoint_policy(),
-            connections.vault.as_ref(),
-            apply,
-        )
-        .map_err(public_error)
+fn profile_choice(request: &ConnectionRequest) -> workbench::ProfileChoice<'_> {
+    workbench::ProfileChoice {
+        selection: request.selection(),
+        entry: request
+            .profile_identity()
+            .map(|identity| workbench::ProfileEntry {
+                id: identity.id.as_deref(),
+                name: identity.name.as_deref(),
+            }),
+    }
 }
 
 #[tauri::command(async)]
@@ -1339,14 +1619,15 @@ pub fn save_connection_provider(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionStatus> {
     let (selection, _) = connections.take(client, &confirmation)?;
-    with_profile_entry(client, false, &selection, &state, &connections, || {
-        state.coordinator.save_connection_provider_with_services(
+    state
+        .coordinator
+        .save_connection_provider_with_services(
             client,
-            selection.selection(),
+            profile_choice(&selection),
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
         )
-    })
+        .map_err(public_error)
 }
 
 #[tauri::command(async)]
@@ -1365,6 +1646,128 @@ pub fn get_pending_connection_import(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<Option<PendingConnectionImport>> {
     Ok(connections.pending_import())
+}
+
+fn require_import_window<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> IpcResult<()> {
+    if webview.label() != "main" {
+        return Err(WorkbenchError::precondition("请在管理器主窗口操作。").into());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn discover_connection_profiles<R: tauri::Runtime>(
+    client: ConnectionClient,
+    source: String,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<Vec<workbench::ProviderProfile>> {
+    require_import_window(&webview)?;
+    let mut profiles = state
+        .coordinator
+        .discover_connection_profiles(client, &source)
+        .map_err(public_error)?;
+    profiles.retain(|profile| allow_discovered_profile(profile, client, &connections.flavor));
+    Ok(profiles)
+}
+
+#[tauri::command(async)]
+pub fn import_provided_profile<R: tauri::Runtime>(
+    client: ConnectionClient,
+    provider: CcSwitchProvider,
+    api_key: ImportApiKey,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<String> {
+    require_import_window(&webview)?;
+    let request = crate::connections::connection_import::provided_profile(
+        provider,
+        client,
+        api_key,
+        &connections.flavor,
+    )?;
+    save_imported_profile(client, request, &state, &connections)
+}
+
+#[tauri::command(async)]
+pub fn save_pending_connection_profile<R: tauri::Runtime>(
+    import_id: String,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<String> {
+    require_import_window(&webview)?;
+    let (client, request) = connections.take_library_import(&import_id)?;
+    save_imported_profile(client, request, &state, &connections)
+}
+
+fn save_imported_profile(
+    client: ConnectionClient,
+    request: ConnectionRequest,
+    state: &AppState,
+    connections: &ConnectionIpcState,
+) -> IpcResult<String> {
+    state
+        .coordinator
+        .import_provided_profile(
+            client,
+            request.selection(),
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        )
+        .map_err(public_error)
+}
+
+#[tauri::command(async)]
+pub fn get_cc_switch_import_enabled<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<bool> {
+    require_import_window(&webview)?;
+    Ok(connections.cc_switch_enabled())
+}
+
+#[tauri::command(async)]
+pub fn get_cc_switch_default_status<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<Option<bool>> {
+    require_import_window(&webview)?;
+    Ok(connections.cc_switch_is_default())
+}
+
+#[tauri::command(async)]
+pub fn open_cc_switch_default_apps<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    require_import_window(&webview)?;
+    connections.open_cc_switch_defaults()
+}
+
+#[tauri::command(async)]
+pub fn set_cc_switch_import_enabled<R: tauri::Runtime>(
+    enabled: bool,
+    webview: tauri::Webview<R>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    require_import_window(&webview)?;
+    connections.set_cc_switch_enabled(enabled)
+}
+
+#[tauri::command]
+pub fn queue_cc_switch_import<R: tauri::Runtime>(
+    provider: CcSwitchProvider,
+    webview: tauri::Webview<R>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<()> {
+    use tauri::Manager;
+    require_import_window(&webview)?;
+    connections.queue_cc_switch_import(provider)?;
+    crate::protocol_activation::wake_main(webview.app_handle());
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -1453,38 +1856,16 @@ pub async fn verify_connection_preview(
 ) -> IpcResult<ModelsCheckReport> {
     let (base_url, api_key, protocol) =
         connections.peek_provider_verification(client, &confirmation)?;
-    let report = workbench::verification::verify_endpoint_models_with_redirects(
-        base_url.clone(),
+    workbench::verification::verify_endpoint_models_with_redirects(
+        base_url,
         api_key.as_str().to_owned(),
         protocol.to_owned(),
         false,
+        Some(client),
         &state.coordinator,
     )
-    .await?;
-    // Claude Code (`ANTHROPIC_AUTH_TOKEN`) and Claude Desktop (`inferenceGatewayAuthScheme: "bearer"`)
-    // send Bearer tokens at runtime. When a third-party Claude relay rejects `x-api-key` on `/v1/models`,
-    // retry once with `Authorization: Bearer` against the same `/v1/models` endpoint.
-    if matches!(
-        client,
-        ConnectionClient::ClaudeCode | ConnectionClient::ClaudeDesktop
-    ) && !report.ok
-        && report.auth_evidence == workbench::AuthEvidence::AuthRejected
-    {
-        if let Ok(bearer_report) = workbench::verification::verify_endpoint_models_with_redirects(
-            base_url,
-            api_key.as_str().to_owned(),
-            "openai".to_owned(),
-            false,
-            &state.coordinator,
-        )
-        .await
-        {
-            if bearer_report.ok {
-                return Ok(bearer_report);
-            }
-        }
-    }
-    Ok(report)
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command(async)]
@@ -1495,16 +1876,17 @@ pub fn confirm_connection_switch(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
     let (selection, digest) = connections.take(client, &confirmation)?;
-    with_profile_entry(client, true, &selection, &state, &connections, || {
-        state.coordinator.confirm_connection_with_services(
+    state
+        .coordinator
+        .confirm_connection_with_services(
             client,
-            selection.selection(),
+            profile_choice(&selection),
             &connections.flavor.endpoint_policy(),
             &digest,
             connections.vault.as_ref(),
             state.process_probe.as_ref(),
         )
-    })
+        .map_err(public_error)
 }
 
 #[tauri::command]
@@ -1549,6 +1931,64 @@ pub fn prepare_claude_portable_copy(
             state.process_probe.as_ref(),
         )
         .map_err(Into::into)
+}
+
+pub(crate) fn pinned_balance_helper(
+    connections: &ConnectionIpcState,
+) -> Result<Option<(String, String)>, WorkbenchError> {
+    if !cfg!(windows) || connections.account.policy.balance.is_none() {
+        return Ok(None);
+    }
+    // An absent pin selects legacy balance handling in older plugins. Never
+    // downgrade a configured installation when the current executable is unreadable.
+    let exe = std::env::current_exe()
+        .map_err(|_| WorkbenchError::precondition("无法定位用于查询余额的工作台程序。"))?;
+    pin_balance_executable(&exe).map(Some)
+}
+
+fn pin_balance_executable(exe: &std::path::Path) -> Result<(String, String), WorkbenchError> {
+    // Explorer and shortcuts can launch the same Windows file with different
+    // casing. Pin its on-disk path so a subsequent check sees the same helper.
+    #[cfg(windows)]
+    let canonical = std::fs::canonicalize(exe)
+        .map_err(|_| WorkbenchError::precondition("无法定位用于查询余额的工作台程序。"))?;
+    #[cfg(windows)]
+    let exe = canonical.as_path();
+    let path = exe
+        .to_str()
+        .ok_or_else(|| WorkbenchError::precondition("余额助手路径包含非 UTF-8 字符。"))?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let digest = workbench::file_sha256_hex(exe).map_err(|_| {
+        WorkbenchError::precondition("无法校验余额助手，请确认工作台程序可读取后重试。")
+    })?;
+    Ok((path.to_owned(), digest))
+}
+
+#[test]
+fn balance_helper_requires_a_readable_manager() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("工作台 兼容测试.exe");
+    assert!(pin_balance_executable(&exe).is_err());
+    std::fs::write(&exe, b"fixture only").unwrap();
+    let (path, digest) = pin_balance_executable(&exe).unwrap();
+    assert!(path.ends_with("工作台 兼容测试.exe"));
+    assert!(!path.starts_with(r"\\?\"));
+    assert_eq!(digest, workbench::sha256_hex(b"fixture only"));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn balance_helper_pin_is_independent_of_launch_casing() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("Workbench.exe");
+    std::fs::write(&exe, b"fixture only").unwrap();
+    let alternate = temp.path().join("workbench.exe");
+    if alternate.exists() {
+        assert_eq!(
+            pin_balance_executable(&exe).unwrap(),
+            pin_balance_executable(&alternate).unwrap()
+        );
+    }
 }
 
 #[cfg(any(cca_client_portal, test))]
@@ -1624,61 +2064,16 @@ pub fn apply_antigravity_in_process_portal(
     }
     #[cfg(any(cca_client_portal, test))]
     {
-        let flavor = &connections.flavor;
-        let Some(portal) = portal::enabled_portal(flavor, PortalClient::Antigravity) else {
-            return Err(WorkbenchError::precondition(
-                "此发行版未启用 Antigravity 进程内固定底栏。",
-            )
-            .into());
-        };
-        let balance_endpoint_url = connections
-            .account
-            .policy
-            .balance
-            .as_ref()
-            .map(|b| b.endpoint.url.clone());
-        let website_url = always_visible_portal_website(flavor, PortalClient::Antigravity);
-        let actions: Vec<workbench::AntigravityPortalWebAction> = portal
-            .actions
-            .iter()
-            .filter_map(|action| match action {
-                crate::flavor::PortalAction::OpenUrl { id, label, url } if id != "homepage" => {
-                    Some(workbench::AntigravityPortalWebAction {
-                        id: id.clone(),
-                        label: label.clone(),
-                        url: url.clone(),
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-        let extras = workbench::AntigravityPortalExtras {
-            badge_icon_data_url: portal
-                .badge_icon_data_url
-                .clone()
-                .or_else(|| flavor.branding.logo_data_url.clone()),
-            theme_accent: flavor.branding.theme_accent.clone(),
-            actions,
-        };
-        // Official subscription escape hatch is mandatory and cannot be disabled by renderer input.
-        let result = state
-            .coordinator
-            .apply_antigravity_in_process_portal_with_extras(
-                &PathBuf::from(&asar_path),
-                &portal.display_name,
-                balance_endpoint_url,
-                website_url,
-                true,
-                extras,
-                state.process_probe.as_ref(),
-            )?;
-        let _ = state
-            .coordinator
-            .sync_antigravity_portal_from_saved_with_services(
-                &connections.flavor.endpoint_policy(),
-                connections.vault.as_ref(),
-                connections.vault.is_system_vault(),
-            );
+        let config = antigravity_portal_config(&state, &connections)?;
+        let result = state.coordinator.apply_antigravity_portal_config(
+            &PathBuf::from(&asar_path),
+            config,
+            state.process_probe.as_ref(),
+        )?;
+        state.coordinator.sync_installed_antigravity_portal(
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+        );
         Ok(result)
     }
 }
@@ -1735,52 +2130,12 @@ pub fn apply_claude_in_process_portal(
     }
     #[cfg(any(cca_client_portal, test))]
     {
-        let flavor = &connections.flavor;
-        let Some(portal) = portal::enabled_portal(flavor, PortalClient::Claude) else {
-            return Err(
-                WorkbenchError::precondition("此发行版未启用 Claude Desktop 进程内入口。").into(),
-            );
-        };
-        let website_url = always_visible_portal_website(flavor, PortalClient::Claude);
-        let actions: Vec<workbench::ClaudePortalWebAction> = portal
-            .actions
-            .iter()
-            .filter_map(|action| match action {
-                crate::flavor::PortalAction::OpenUrl { id, label, url } if id != "homepage" => {
-                    Some(workbench::ClaudePortalWebAction {
-                        id: id.clone(),
-                        label: label.clone(),
-                        url: url.clone(),
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-        let extras = workbench::ClaudePortalExtras {
-            balance_helper: connections.account.policy.balance.as_ref().and_then(|_| {
-                let exe = std::env::current_exe().ok()?;
-                let path = exe.to_str()?;
-                let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-                Some((path.to_owned(), workbench::file_sha256_hex(&exe).ok()?))
-            }),
-            badge_icon_data_url: portal
-                .badge_icon_data_url
-                .clone()
-                .or_else(|| flavor.branding.logo_data_url.clone()),
-            theme_accent: flavor.branding.theme_accent.clone(),
-            actions,
-        };
-        // Official 1P subscription relaunch escape hatch is mandatory and cannot be disabled by IPC.
-        let result = state
-            .coordinator
-            .apply_claude_in_process_portal_with_extras(
-                &PathBuf::from(&asar_path),
-                &portal.display_name,
-                website_url,
-                true,
-                extras,
-                state.process_probe.as_ref(),
-            )?;
+        let config = claude_portal_config(&connections)?;
+        let result = state.coordinator.apply_claude_portal_config(
+            &PathBuf::from(&asar_path),
+            config,
+            state.process_probe.as_ref(),
+        )?;
         let _ = state
             .coordinator
             .sync_claude_desktop_dormant_provider_with_services(

@@ -17,6 +17,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/locale.rs"]
+mod locale;
+
 use adapter_codex::{
     read_current_locale_override, validate_codex_portable_source,
     verify_codex_portable_destination, I18nGateStatus, LocaleFieldPatch,
@@ -2089,6 +2092,71 @@ fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
 }
 
 #[test]
+fn macos_codex_keeps_sealed_plugin_metadata_out_of_generic_extra_writes() {
+    for (case, resources, plugin) in [
+        ("standard", "Resources", true),
+        ("lowercase", "resources", true),
+        ("absent", "Resources", false),
+    ] {
+        let base = new_test_base(&format!("mac_plugins_{case}"));
+        let bundle = base.join("Codex.app");
+        let contents = bundle.join("Contents");
+        let resources = contents.join(resources);
+        let asar = resources.join("app.asar");
+        let mut builder = AsarFixtureBuilder::new();
+        builder
+            .with_package_version("codex-desktop", "26.1201.5006.0")
+            .add_text("dist/main.js", CODEX_SYNTHETIC_MAIN_JS);
+        builder.write_to_disk(&asar).unwrap();
+        fs::write(contents.join("Info.plist"), "<plist><dict/></plist>").unwrap();
+        let marketplace = resources.join("plugins/openai-bundled/.agents/plugins/marketplace.json");
+        if plugin {
+            fs::create_dir_all(marketplace.parent().unwrap()).unwrap();
+            fs::write(
+                &marketplace,
+                r#"{"name":"openai-bundled","interface":{"displayName":"OpenAI Bundled"}}"#,
+            )
+            .unwrap();
+        }
+        let target = InstallTargetFiles {
+            app: "codex".into(),
+            install_root: bundle.clone(),
+            primary_asar: asar,
+            secondary_asar: None,
+            exe_path: None,
+            explicit_app_version: None,
+        };
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let coordinator = make_codex_coordinator(&base, &target, &home, "community");
+        let original = snapshot_dir_sha256(&bundle, false).unwrap();
+        let before = fs::read(&marketplace).ok();
+        let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+        let stopped = StaticProbe(vec![]);
+        let result = coordinator
+            .execute_guarded_codex_localize(
+                &target,
+                &CodexLocalizeOptions {
+                    patch_config_toml: false,
+                    ..Default::default()
+                },
+                "mac-plugins",
+                &sig,
+                &stopped,
+            )
+            .unwrap();
+        assert!(result.locale_detail.contains("保留应用包内置插件清单"));
+        assert_ne!(snapshot_dir_sha256(&bundle, false).unwrap(), original);
+        assert_eq!(fs::read(&marketplace).ok(), before);
+        coordinator
+            .execute_guarded_codex_restore(&target, "mac-restore", &sig, &stopped)
+            .unwrap();
+        assert_eq!(snapshot_dir_sha256(&bundle, false).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[test]
 fn codex_bundled_plugins_localize_switch_and_restore_byte_identically() {
     let base = new_test_base("codex_bundled_plugins");
     let install_root = base.join("CodexPortable");
@@ -2153,20 +2221,38 @@ fn codex_bundled_plugins_localize_switch_and_restore_byte_identically() {
     );
 
     // Switch to zh-TW cleanly updates plugin metadata while preserving original English backup!
+    let packs = locale::codex_override(&base);
+    coordinator.path_guard.allow_root(&packs).unwrap();
     let tw_opts = CodexLocalizeOptions {
         locale: i18n_pack::PackLocale::ZhTw,
+        override_pack_dir: Some(packs),
         patch_config_toml: false,
         ..Default::default()
     };
-    coordinator
-        .execute_guarded_codex_localize(&target, &tw_opts, "tx-plugins-tw-1", &sig, &stopped)
-        .unwrap();
-    let mkt_tw: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&mkt_path).unwrap()).unwrap();
-    let plugin_tw: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
-    assert_eq!(mkt_tw["interface"]["displayName"], "OpenAI 內建");
-    assert_eq!(plugin_tw["interface"]["displayName"], "瀏覽器");
+    let switched = coordinator.execute_guarded_codex_localize(
+        &target,
+        &tw_opts,
+        "tx-plugins-tw-1",
+        &sig,
+        &stopped,
+    );
+    if tw_opts.locale.is_bundled() {
+        switched.unwrap();
+        let mkt_tw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mkt_path).unwrap()).unwrap();
+        let plugin_tw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&plugin_path).unwrap()).unwrap();
+        assert_eq!(mkt_tw["interface"]["displayName"], "OpenAI 內建");
+        assert_eq!(plugin_tw["interface"]["displayName"], "瀏覽器");
+    } else {
+        let error = switched.expect_err("unsupported locale must be rejected");
+        assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+        assert!(error.message.contains(tw_opts.locale.as_str()));
+        assert_eq!(
+            snap_after_cn,
+            snapshot_dir_sha256(&install_root, false).unwrap()
+        );
+    }
 
     // Restore brings ASAR, EXE, marketplace.json, and plugin.json back 100% byte-identical!
     coordinator

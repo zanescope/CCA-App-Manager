@@ -2,11 +2,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import {
   DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
-  isGitHubHostedUrl,
-  resolveI18nPackMirrorPrefix,
+  resolveI18nPackRoute,
   type DownloadSourceProfile,
 } from "../lifecycle/catalogSources";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
+import { describePackSources, groupPackVersions, packSourceLabel } from "./packVersions";
 import type { LocalizationController } from "./useLocalization";
 
 export interface PackUpdaterDialogProps {
@@ -18,6 +18,7 @@ export interface PackUpdaterDialogProps {
   actions: Pick<
     LocalizationController,
     "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
+    | "packLocales" | "selectPackLocale"
   >;
   onClose: () => void;
 }
@@ -58,23 +59,13 @@ export function PackUpdaterDialog({
 
   const clientName = CLIENT_DISPLAY_NAMES[client];
   const clientPacks = (activePacks ?? []).filter((p) => p.app.toLowerCase() === client);
-  const overrideCount = (activePacks ?? []).filter((p) => p.sourceKind === "verified-override").length;
+  const sources = describePackSources(activePacks);
 
   const trimmedUrl = manifestUrlInput.trim();
   const isDefaultUrl = trimmedUrl === DEFAULT_REPO_I18N_PACKS_MANIFEST_URL;
-  const mirrorPrefix = resolveI18nPackMirrorPrefix(trimmedUrl, activeSource);
+  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode);
   const isCustomRoute = Boolean(activeSource && activeSource.kind === "custom");
   const maskUrl = privacyMode && (!isDefaultUrl || isCustomRoute);
-
-  const routeLabel = !trimmedUrl
-    ? null
-    : !isGitHubHostedUrl(trimmedUrl)
-      ? "直连自定义地址"
-      : mirrorPrefix && activeSource
-        ? privacyMode && isCustomRoute
-          ? `${activeSource.label}（已隐藏）`
-          : activeSource.label
-        : "GitHub 直连";
 
   return (
     <div
@@ -97,8 +88,8 @@ export function PackUpdaterDialog({
             <h2 id={titleId} className="modal-title">
               更新中文词库
             </h2>
-            <span className={`status-badge ${overrideCount > 0 ? "status-accent" : "status-missing"}`}>
-              {overrideCount > 0 ? `已启用 ${overrideCount} 份远程词库` : "当前使用内置词库"}
+            <span className={`status-badge ${sources.remoteCount > 0 ? "status-accent" : "status-missing"}`}>
+              {sources.label}
             </span>
           </div>
           <button
@@ -114,12 +105,30 @@ export function PackUpdaterDialog({
         <div id={descId} className="modal-body">
           <div className="modal-process-box">
             <span className="modal-process-label">{clientName} 当前词库</span>
+            {clientPacks.length > 1 && (
+              <label className="stack-sm">
+                下次汉化语言（本次运行有效）
+                <select
+                  aria-label="下次汉化语言"
+                  value={actions.packLocales[client]}
+                  onChange={(event) => {
+                    const pack = clientPacks.find((p) => p.locale === event.target.value);
+                    if (pack) actions.selectPackLocale(client, pack.locale);
+                  }}
+                >
+                  {clientPacks.map(({ locale }) => (
+                    <option key={locale} value={locale}>
+                      {{ "zh-CN": "简体中文", "zh-TW": "繁體中文（台灣）", "zh-HK": "繁體中文（香港）" }[locale]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             {clientPacks.length > 0 ? (
               <div className="pack-dialog-summary">
-                {clientPacks.map((p) => (
-                  <span key={`${p.app}-${p.locale}`}>
-                    v{p.packVersion}（{p.locale} · {p.entryCount} 条 ·{" "}
-                    {p.sourceKind === "verified-override" ? "远程已校验覆盖" : "内置离线"}）
+                {groupPackVersions(clientPacks).map((p) => (
+                  <span key={p.key}>
+                    v{p.packVersion} · {p.locales} · {packSourceLabel(p.sourceKind, "内置离线")}
                   </span>
                 ))}
               </div>
@@ -189,11 +198,11 @@ export function PackUpdaterDialog({
           <BusyButton
             busyKey="packs:ClearOverride"
             className="btn"
-            disabled={overrideCount === 0}
-            title={overrideCount === 0 ? "当前已在使用内置离线词库" : "清除远程覆盖并恢复内置词库"}
+            disabled={!sources.canClear}
+            title={sources.clearHint}
             onAction={() => handleClearOverridePacks()}
           >
-            恢复内置词库
+            清除手动覆盖
           </BusyButton>
           <div className="modal-actions-end">
             <button type="button" className="btn" onClick={onClose}>

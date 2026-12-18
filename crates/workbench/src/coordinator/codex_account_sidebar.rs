@@ -104,9 +104,10 @@ impl OperationCoordinator {
         Ok(launcher)
     }
 
-    fn has_coexisting_codex_localization(
+    pub(crate) fn has_coexisting_codex_localization(
         &self,
-        lock: &TargetLockGuard,
+        root_id: &str,
+        backups_dir: &Path,
         target: &InstallTargetFiles,
         external_codex_files: Option<&(PathBuf, PathBuf)>,
         main_chunk: Option<&str>,
@@ -115,14 +116,13 @@ impl OperationCoordinator {
             return true;
         }
         if self
-            .codex_plugin_backup_path(lock.root_id())
+            .codex_plugin_backup_path(root_id)
             .ok()
             .is_some_and(|path| path.is_file())
         {
             return true;
         }
-        let backups_dir = lock.backups_dir();
-        let Ok(Some(backup)) = load_active_backup(&backups_dir) else {
+        let Ok(Some(backup)) = load_active_backup(backups_dir) else {
             return false;
         };
         let Some(entry) = backup
@@ -340,7 +340,8 @@ impl OperationCoordinator {
                 })?;
                 let keep_localization = installed.schema_version >= 3
                     && self.has_coexisting_codex_localization(
-                        lock,
+                        lock.root_id(),
+                        &lock.backups_dir(),
                         &session.target,
                         session.locks.codex_external_files.as_ref(),
                         installed.main_chunk.as_deref(),
@@ -407,6 +408,10 @@ impl OperationCoordinator {
         }
         .map_err(|error| self.baseline_error(&session.phase, lock, &session.target, error))?;
         session.enter_finishing()?;
+        self.remember_compatibility(
+            &session.target,
+            crate::compatibility::Change::Plugin(action == CodexAccountSidebarAction::Install),
+        );
         Ok(result)
     }
 }

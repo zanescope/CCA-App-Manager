@@ -7,6 +7,10 @@ authors.workspace = true
 repository.workspace = true
 description = "Auditable open-source Tauri v2 manager for Codex, Claude, and Antigravity desktop apps."
 
+[features]
+traditional = ["workbench/traditional"]
+macos-webview-test = ["tauri/custom-protocol"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cca_client_portal)', 'cfg(cca_codex_account_sidebar)', 'cfg(cca_codex_route_switch)', 'cfg(cca_flavor_window_icon)', 'cfg(cca_codex_portable_launcher)'] }
 
@@ -59,6 +63,7 @@ installer = { path = "../crates/engines/installer" }
 tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 webview2-com = "0.39"
 windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
@@ -69,3 +74,8 @@ rustix = { version = "1", features = ["process"] }
 [[test]]
 name = "desktop_protocol_delivery"
 harness = false
+
+[[test]]
+name = "macos_verification_webview"
+harness = false
+required-features = ["macos-webview-test"]

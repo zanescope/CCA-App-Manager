@@ -91,6 +91,9 @@ jobs:
             ulimit -n 8192 || true
           fi
           cargo test --workspace --locked
+      - name: Verify the community feed, signed downloads and offline cache
+        if: github.event_name == 'push' && github.repository == 'zanescope/CCA-App-Manager'
+        run: cargo test --locked -p workbench --lib github_signed_compatibility_roundtrip -- --ignored --nocapture
       - name: Verify the compiled locked distribution and optional client portal
         shell: bash
         env:
@@ -102,9 +105,24 @@ jobs:
           fi
           cargo clippy -p cca-app-manager --all-targets --locked -- -D warnings
           cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract
+      - name: Check locked macOS bundle and URL registration
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CCA_FLAVOR_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/portal-locked.json
+        run: |
+          set -euo pipefail
+          npm run tauri:build -- --bundles app --ci -- --locked
+          node scripts/check-macos-bundle.mjs --arch "$(uname -m)" target/release/bundle/macos/*.app
+      - name: Check the opt-in WKWebView main-thread harness
+        if: runner.os == 'macOS'
+        run: cargo check --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview
       - name: Test Antigravity DOM in headless Edge
         if: runner.os == 'Windows'
         run: npm run test:dom-edge
+      - name: Test deep clean preview in an isolated Edge profile
+        if: runner.os == 'Windows'
+        run: node scripts/test-deep-clean-edge.mjs
       - name: Test exported Codex sidebar pointer navigation in headless Edge
         if: runner.os == 'Windows'
         run: cargo test -p cca-app-manager --locked --lib codex_sidebar_pointer_keeps_its_target -- --ignored

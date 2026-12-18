@@ -65,28 +65,8 @@ impl SignatureVerifier for VerifiedStoreMock {
     }
 }
 
-fn mock_antigravity_238_asar() -> Vec<u8> {
-    let mut builder = AsarFixtureBuilder::new();
-    builder
-        .add_text("package.json", r#"{"main":"dist/main.js"}"#)
-        .add_text(
-            "dist/preload.js",
-            "const electron_1 = require('electron');\nelectron_1.contextBridge.exposeInMainWorld('electronNative', {});\n",
-        )
-        .add_text(
-            "dist/languageServer.js",
-            "async function startLanguageServer() {\n    const env = { ...process.env, ...loginShellEnv };\n}\nasync function startAndMonitorLanguageServer(port, csrf, options = {}) {\n    return startLanguageServer();\n}\nasync function killLanguageServer() {}\n",
-        )
-        .add_text(
-            "dist/main.js",
-            "const electron = require('electron');\nconst path = require('path');\nconst tray_1 = require('./tray');\nconst languageServer_1 = require('./languageServer');\nnew electron.BrowserWindow({ webPreferences: { preload: path.join(__dirname, 'preload.js') } });\n    (0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;\n",
-        )
-        .add_text(
-            "dist/tray.js",
-            "exports.insertTrayMenuItem = insertTrayMenuItem;\nfunction insertTrayMenuItem() {}\n",
-        );
-    builder.build_bytes().unwrap().0
-}
+#[path = "support/antigravity_fixture.rs"]
+mod antigravity_fixture;
 
 #[test]
 fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly() {
@@ -95,7 +75,7 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
     let resources = app_root.join("resources");
     fs::create_dir_all(&resources).unwrap();
     let asar_path = resources.join("app.asar");
-    let original_bytes = mock_antigravity_238_asar();
+    let original_bytes = antigravity_fixture::antigravity_asar("2.38.0");
     fs::write(&asar_path, &original_bytes).unwrap();
     let exe_path = app_root.join("Antigravity.exe");
     fs::write(&exe_path, b"ORIGINAL_ANTIGRAVITY_EXE_BYTES").unwrap();
@@ -118,27 +98,31 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
         guard,
         AuditStore::open(tmp.path().join("audit.jsonl")),
         "locked-test",
-    );
+    )
+    .with_antigravity_route_mirror(true);
 
     // 1. Save gateway route state (OpenAI) -> never persists API keys
-    let route_file = coordinator
-        .save_antigravity_gateway_route_state(
-            Some(&AntigravityGatewayRoute {
-                base_url: "https://gateway.example.com".into(),
-                wire_protocol: AntigravityGatewayWireProtocol::OpenAi,
-                models: vec!["gpt-5".into()],
-                tier_pro: Some("gpt-5".into()),
-                tier_flash: None,
-                tier_flash_lite: None,
-            }),
-            "DemoGW",
-            "vault:ag-gw-key",
-        )
-        .unwrap();
-    let saved_json = fs::read_to_string(&route_file).unwrap();
-    assert!(saved_json.contains("\"slot\": \"provider\""));
-    assert!(saved_json.contains("https://gateway.example.com/v1"));
-    assert!(saved_json.contains("vault:ag-gw-key"));
+    let route_file = coordinator.save_antigravity_gateway_route_state(
+        Some(&AntigravityGatewayRoute {
+            base_url: "https://gateway.example.com".into(),
+            wire_protocol: AntigravityGatewayWireProtocol::OpenAi,
+            models: vec!["gpt-5".into()],
+            tier_pro: Some("gpt-5".into()),
+            tier_flash: None,
+            tier_flash_lite: None,
+        }),
+        "DemoGW",
+        "vault:ag-gw-key",
+    );
+    if cfg!(windows) {
+        let saved_json = fs::read_to_string(route_file.unwrap()).unwrap();
+        assert!(saved_json.contains("\"slot\": \"provider\""));
+        assert!(saved_json.contains("https://gateway.example.com/v1"));
+        assert!(saved_json.contains("vault:ag-gw-key"));
+    } else {
+        assert!(route_file.is_err());
+        assert!(!coordinator.antigravity_portal_route_state_path().exists());
+    }
 
     // 2. Platform gate: in-process portal is Windows-only; non-Windows must refuse cleanly.
     #[cfg(not(windows))]
@@ -414,10 +398,8 @@ fn claude_store_msix_portable_clone_registers_dual_asar_and_localizes() {
     }
 }
 
-#[test]
-fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_restores_cleanly() {
-    let tmp = tempdir().unwrap();
-    let store_src = tmp.path().join("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
+fn claude_portal_fixture(base: &Path) -> (OperationCoordinator, std::path::PathBuf) {
+    let store_src = base.join("Claude_18.35363.2.0_x64__pzs8sxrjxfjjc");
     let src_res = store_src.join("app").join("resources");
     fs::create_dir_all(&src_res).unwrap();
     fs::write(
@@ -458,20 +440,117 @@ fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_res
     ]);
     fs::write(store_src.join("app").join("Claude.exe"), &fake_exe).unwrap();
 
-    let dest_portable = tmp.path().join("claude-portable-portal");
     let guard = PathGuard::empty();
-    guard.allow_root(tmp.path()).unwrap();
+    guard.allow_root(base).unwrap();
 
     let coordinator = OperationCoordinator::new(
-        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        SharedStateRoot::with_base_dir(base.join("state")),
         guard,
-        AuditStore::open(tmp.path().join("audit.jsonl")),
+        AuditStore::open(base.join("audit.jsonl")),
         "locked-test",
     )
     .with_signature_verifiers(
         workbench::SignatureVerifierRegistry::conservative()
             .with_verifier_override("claude", std::sync::Arc::new(VerifiedStoreMock)),
     );
+    (coordinator, store_src)
+}
+
+#[cfg(windows)]
+#[test]
+fn claude_localization_queues_behind_portal_install_and_preserves_both() {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    use workbench::OperationPhase;
+
+    let tmp = tempdir().unwrap();
+    let (coordinator, store_src) = claude_portal_fixture(tmp.path());
+    let report = coordinator
+        .prepare_claude_portable_copy(&store_src, Some(&tmp.path().join("portable")), &NoProcesses)
+        .unwrap();
+    let asar = Path::new(&report.primary_asar_path);
+    let target = coordinator
+        .resolve_install_target_from_asar("claude", asar)
+        .unwrap();
+    let ion = target.secondary_asar.as_ref().unwrap();
+    let original_ion = fs::read(ion).unwrap();
+
+    // Pause inside the real commit gate with the install lock held. Never rely on
+    // timing the two worker threads against each other.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let (send, events) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    coordinator
+        .operation_tracker
+        .set_progress_observer(move |op| {
+            if op.operation_kind == "claude-claude-portal-install"
+                && op.phase == OperationPhase::Committing
+            {
+                send.send(op).unwrap();
+                wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            } else if op.operation_kind == "claude-localize" {
+                send.send(op).unwrap();
+            }
+        });
+    std::thread::scope(|scope| {
+        let portal = scope.spawn(|| {
+            coordinator.apply_claude_in_process_portal(
+                asar,
+                "Demo Claude",
+                None,
+                true,
+                &NoProcesses,
+            )
+        });
+        assert_eq!(
+            events.recv_timeout(TIMEOUT).unwrap().phase,
+            OperationPhase::Committing
+        );
+        let localization = scope.spawn(|| {
+            coordinator.execute_guarded_claude_localize(
+                &target,
+                &ClaudeLocalizeOptions::default(),
+                "tx-claude-queued",
+                &VerifiedStoreMock,
+                &NoProcesses,
+            )
+        });
+        let queued = events.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(queued.phase, OperationPhase::Queued);
+        assert!(queued.cancellable);
+        assert_eq!(
+            coordinator.operation_snapshot().phase,
+            OperationPhase::Committing
+        );
+        resume.send(()).unwrap();
+        let started = events.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(started.operation_id, queued.operation_id);
+        assert_eq!(started.phase, OperationPhase::Preparing);
+        portal.join().unwrap().unwrap();
+        localization.join().unwrap().unwrap();
+    });
+    assert!(!coordinator.operation_snapshot().busy);
+    assert!(adapter_claude::inspect_claude_portal_installed(asar).unwrap());
+    assert_ne!(fs::read(ion).unwrap(), original_ion);
+}
+
+#[test]
+fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_restores_cleanly() {
+    let tmp = tempdir().unwrap();
+    let (coordinator, store_src) = claude_portal_fixture(tmp.path());
+    let dest_portable = tmp.path().join("claude-portable-portal");
+    let src_res = store_src.join("app").join("resources");
+    #[cfg(not(target_os = "macos"))]
+    let app_asar_bytes = fs::read(src_res.join("app.asar")).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    let fake_exe = fs::read(store_src.join("app").join("Claude.exe")).unwrap();
+    #[cfg(windows)]
+    let ion_asar_bytes = fs::read(src_res.join("ion-dist.asar")).unwrap();
+    #[cfg(windows)]
+    let ion_header_sha = asar_core::open_header(&src_res.join("ion-dist.asar"))
+        .unwrap()
+        .header_sha256();
 
     #[cfg(target_os = "macos")]
     {
@@ -799,6 +878,7 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
             .env("APPDATA", &appdata)
             .env("LOCALAPPDATA", &localappdata)
             .env("USERPROFILE", &home)
+            .env("HOME", &home)
             .env("GEMINI_CLI_HOME", home.join(".gemini"))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -953,7 +1033,7 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
     } else {
         let appdata = tmp.path().join("claude-appdata");
         let localappdata = tmp.path().join("claude-localappdata");
-        for d in [&userdata, &appdata, &localappdata] {
+        for d in [&userdata, &appdata, &localappdata, &home] {
             fs::create_dir_all(d).unwrap();
         }
 
@@ -962,6 +1042,8 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
             .env("CLAUDE_USER_DATA_DIR", &userdata)
             .env("APPDATA", &appdata)
             .env("LOCALAPPDATA", &localappdata)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1026,6 +1108,9 @@ fn live_isolated_claude_18_store_clone_portal_pe_boot_and_restore() {
 fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
     let dir = tempfile::tempdir().unwrap();
     let shared = SharedStateRoot::with_base_dir(dir.path().join("state"));
+    // The official installer wins by default when both channels are present.
+    // Select the Store channel only in this test's temporary state.
+    workbench::claude_protocol::write_preferred_claude_track(&shared, "store").unwrap();
     let audit = AuditStore::open(dir.path().join("audit.jsonl"));
     let coordinator = OperationCoordinator::new(shared, PathGuard::new(), audit, "community")
         .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
@@ -1051,6 +1136,7 @@ fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
         report.claude.notes
     );
     assert_eq!(report.claude.install_kind, "msix-store");
+    assert_eq!(report.claude.install_root, report.claude_msix_install_root);
     assert!(report.claude.app_asar_path.is_some());
     assert!(report.claude.exe_path.is_some());
 
@@ -1137,11 +1223,45 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
     assert_eq!(err_unreg.code, workbench::ErrorCode::PreconditionFailed);
     assert!(unregistered.join("keep.txt").is_file());
 
+    // A higher MSIX version must not hide a downgrade of the Electron payload.
+    let stale = build_store(tmp.path(), "20.0.0.0", "18.0.0");
+    assert!(coordinator
+        .sync_claude_portable_from_store_root(&stale, &dest_portable, &NoProcesses)
+        .is_err());
+    fs::write(dest_portable.join("extra.txt"), b"user data").unwrap();
+
+    // Simulate an unavailable audit sink after both renames. Recovery must keep
+    // both generations until registration and audit finish, then preserve extras.
+    let guard = PathGuard::empty();
+    guard.allow_root(tmp.path()).unwrap();
+    let failed = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        guard,
+        AuditStore::open(tmp.path().to_path_buf()),
+        "community",
+    );
+    assert!(failed
+        .sync_claude_portable_from_store_root(&store_v2, &dest_portable, &NoProcesses)
+        .is_err());
+    let (_, state_dir) = SharedStateRoot::with_base_dir(tmp.path().join("state"))
+        .install_dir_for(&dest_portable)
+        .unwrap();
+    let marker = state_dir.join("dir-publish.json");
+    let journal = installer::DirPublishJournal::decode(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(journal.phase, installer::DirPublishPhase::NewPublished);
+    let old = Path::new(&journal.old_backup_dir);
+    assert_eq!(fs::read(old.join("extra.txt")).unwrap(), b"user data");
+
     // 3. Sync atomically upgrades registered portable copy from v18 -> v19
     let sync_report = coordinator
         .sync_claude_portable_from_store_root(&store_v2, &dest_portable, &NoProcesses)
         .expect("sync must upgrade existing registered Claude portable copy");
     assert_eq!(sync_report.app_version, "19.100.0.0");
+    assert!(!marker.exists() && !old.exists());
+    let preserved = tmp
+        .path()
+        .join(format!("claude-portable-Preserved-Files-{}", journal.tx_id));
+    assert_eq!(fs::read(preserved.join("extra.txt")).unwrap(), b"user data");
     let synced_ver = asar_core::open_header(Path::new(&sync_report.primary_asar_path))
         .unwrap()
         .extract_package_version()
@@ -1153,6 +1273,19 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
         .sync_claude_portable_from_store_root(&store_v1, &dest_portable, &NoProcesses)
         .expect_err("must refuse downgrading a newer Claude portable copy");
     assert_eq!(err_downgrade.code, workbench::ErrorCode::PreconditionFailed);
+
+    // A different release requested during recovery must also be installed.
+    let store_v3 = build_store(tmp.path(), "20.100.0.0", "20.100.0");
+    let store_v4 = build_store(tmp.path(), "21.100.0.0", "21.100.0");
+    assert!(failed
+        .sync_claude_portable_from_store_root(&store_v3, &dest_portable, &NoProcesses)
+        .is_err());
+    assert!(marker.is_file());
+    let latest = coordinator
+        .sync_claude_portable_from_store_root(&store_v4, &dest_portable, &NoProcesses)
+        .unwrap();
+    assert_eq!(latest.app_version, "21.100.0.0");
+    assert!(!marker.exists());
 }
 
 #[cfg(not(target_os = "macos"))]

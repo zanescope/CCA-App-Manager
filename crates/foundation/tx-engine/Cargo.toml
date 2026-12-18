@@ -12,6 +12,6 @@ chrono.workspace = true
 directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+ring.workspace = true
 uuid = { version = "1", features = ["v4"] }
 thiserror.workspace = true

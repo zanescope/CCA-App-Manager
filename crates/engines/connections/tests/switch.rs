@@ -38,7 +38,14 @@ const BODY: &[u8] =
 const CLOSED: &dyn Fn() -> Result<(), ConnectionError> = &|| Ok(());
 
 #[derive(Default)]
-struct Vault(Mutex<BTreeMap<String, Vec<u8>>>);
+struct Vault(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<LibraryFault>);
+
+#[derive(Default)]
+struct LibraryFault {
+    fail_publish: bool,
+    fail_cleanup: bool,
+    writes: usize,
+}
 impl CredentialVault for Vault {
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
         Ok(self
@@ -50,10 +57,20 @@ impl CredentialVault for Vault {
             .map(SecretBytes::new))
     }
     fn put(&self, id: &str, data: &[u8]) -> Result<(), ConnectionError> {
+        if id.ends_with("-provider-library") {
+            let mut fault = self.1.lock().unwrap();
+            if std::mem::take(&mut fault.fail_publish) {
+                return Err(ConnectionError::Vault("publication interrupted".into()));
+            }
+            fault.writes += 1;
+        }
         self.0.lock().unwrap().insert(id.into(), data.into());
         Ok(())
     }
     fn remove(&self, id: &str) -> Result<(), ConnectionError> {
+        if id.ends_with("-library") && std::mem::take(&mut self.1.lock().unwrap().fail_cleanup) {
+            return Err(ConnectionError::Vault("cleanup interrupted".into()));
+        }
         self.0.lock().unwrap().remove(id);
         Ok(())
     }
@@ -185,6 +202,324 @@ fn assert_jsonl(path: &Path, id: &str, provider: &str) {
 }
 
 #[test]
+fn restricted_flavor_cannot_reuse_a_hidden_profile_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let open = EndpointPolicy {
+        allow_custom_endpoints: true,
+        allowed_hosts: Default::default(),
+    };
+    let mut p = profile();
+    p.base_url = "https://custom.fixture.test/v1".into();
+    for client in [
+        Client::Codex,
+        Client::ClaudeDesktop,
+        Client::ClaudeCode,
+        Client::Antigravity,
+    ] {
+        let id = f
+            .with_policy(&open)
+            .save_provider_profile(&f.home, client, None, Some("Custom"), &p, KEY)
+            .unwrap();
+        assert!(f
+            .engine()
+            .list_provider_profiles(&f.home, client)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            f.engine()
+                .provider_profile_key(&f.home, client, &id, &p.base_url),
+            Err(ConnectionError::Endpoint)
+        ));
+    }
+}
+
+#[test]
+fn restart_completes_library_publication_exactly_once_for_save_and_confirm() {
+    for switching in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let client = Client::Codex;
+        let p = profile();
+        let entry = Some(connections::ProfileEntry {
+            id: None,
+            name: Some("interrupted"),
+        });
+        f.vault.1.lock().unwrap().fail_publish = true;
+        let e = f.engine();
+        if switching {
+            let selection = Selection::Provider(&p, KEY);
+            let preview = e.preview(&f.home, client, selection).unwrap();
+            let choice = connections::ProfileChoice { selection, entry };
+            assert!(matches!(
+                e.confirm_with_gate(
+                    &f.home,
+                    client,
+                    choice,
+                    &preview.confirmation,
+                    CLOSED,
+                    CLOSED
+                ),
+                Err(ConnectionError::Vault(_))
+            ));
+        } else {
+            assert!(matches!(
+                e.save_provider_with_entry(&f.home, client, &p, KEY, entry),
+                Err(ConnectionError::Vault(_))
+            ));
+        }
+        assert_eq!(f.vault.1.lock().unwrap().writes, 0);
+        let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+        let dir = root.join("connection-codex");
+        assert!(!dir.join("pending.json").exists());
+        let marker = fs::read_to_string(dir.join("library-publish.json")).unwrap();
+        assert!(!marker.contains(KEY) && !marker.contains("interrupted"));
+        f.vault.1.lock().unwrap().fail_cleanup = true;
+        assert!(matches!(
+            f.engine().status(&f.home, client),
+            Err(ConnectionError::Vault(_))
+        ));
+        for _ in 0..2 {
+            let e = f.engine();
+            if switching {
+                e.recover(&f.home, client, CLOSED).unwrap();
+            }
+            let rows = e.list_provider_profiles(&f.home, client).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "interrupted");
+            assert_eq!(rows[0].is_active, switching);
+            assert!(!e.status(&f.home, client).unwrap().recovery_pending);
+            assert_eq!(f.vault.1.lock().unwrap().writes, 1);
+        }
+        assert!(!f
+            .vault
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|id| !id.ends_with("-provider-library") && id.ends_with("-library")));
+    }
+}
+
+#[test]
+fn library_recovery_never_overwrites_a_concurrent_edit_or_publishes_a_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let client = Client::Codex;
+    let p = profile();
+    let entry = || {
+        Some(connections::ProfileEntry {
+            id: None,
+            name: Some("pending"),
+        })
+    };
+    let e = f.engine();
+    let selection = Selection::Provider(&p, KEY);
+    let preview = e.preview(&f.home, client, selection).unwrap();
+    let choice = connections::ProfileChoice {
+        selection,
+        entry: entry(),
+    };
+    assert!(e
+        .confirm_with_gate(
+            &f.home,
+            client,
+            choice,
+            &preview.confirmation,
+            CLOSED,
+            &|| Err(ConnectionError::Conflict)
+        )
+        .is_err());
+    assert!(e
+        .list_provider_profiles(&f.home, client)
+        .unwrap()
+        .is_empty());
+    e.save_provider_profile(&f.home, client, None, Some("first"), &p, KEY)
+        .unwrap();
+    f.vault.1.lock().unwrap().fail_publish = true;
+    assert!(e
+        .save_provider_with_entry(&f.home, client, &p, KEY, entry())
+        .is_err());
+    let id = f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .find(|k| k.ends_with("-provider-library"))
+        .unwrap()
+        .clone();
+    let changed = br#"{"entries":[]}"#;
+    f.vault.put(&id, changed).unwrap();
+    assert!(matches!(
+        f.engine().recover(&f.home, client, CLOSED),
+        Err(ConnectionError::Conflict)
+    ));
+    assert_eq!(f.vault.get(&id).unwrap().unwrap().as_slice(), changed);
+}
+
+fn switch_with_entry(
+    e: &ConnectionEngine<'_>,
+    home: &Path,
+    client: Client,
+    p: &ProviderProfile,
+) -> String {
+    let selection = Selection::Provider(p, KEY);
+    let preview = e.preview(home, client, selection).unwrap();
+    let choice = connections::ProfileChoice {
+        selection,
+        entry: Some(connections::ProfileEntry {
+            id: None,
+            name: Some("A"),
+        }),
+    };
+    e.confirm_with_gate(home, client, choice, &preview.confirmation, CLOSED, CLOSED)
+        .unwrap();
+    e.list_provider_profiles(home, client)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.is_active)
+        .unwrap()
+        .id
+}
+
+#[test]
+fn save_returns_the_exact_library_id_even_for_identical_profiles() {
+    for client in [
+        Client::Codex,
+        Client::ClaudeDesktop,
+        Client::ClaudeCode,
+        Client::Antigravity,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        if client == Client::ClaudeDesktop {
+            fixture_file(
+                &f.home,
+                "claude_desktop_config.json",
+                br#"{"deploymentMode":"1p"}"#,
+            );
+            fixture_file(&f.home, "configLibrary/_meta.json", br#"{"entries":[]}"#);
+        }
+        let e = f.engine();
+        let p = profile();
+        let save = |id: Option<&str>, name: Option<&str>| {
+            let entry = Some(connections::ProfileEntry { id, name });
+            let status = e
+                .save_provider_with_entry(&f.home, client, &p, KEY, entry)
+                .unwrap();
+            let wire = serde_json::to_value(&status).unwrap();
+            let id = status.saved_profile_id.unwrap();
+            assert_eq!(wire["savedProfileId"], id);
+            assert!(!wire.to_string().contains(KEY));
+            id
+        };
+        let first = save(None, None);
+        let second = save(None, None);
+        assert_ne!(first, second);
+        let rows = e.list_provider_profiles(&f.home, client).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, rows[1].name);
+        assert_eq!(rows[0].id, first);
+        assert_eq!(rows[1].id, second);
+        assert_eq!(save(Some(&first), Some("Renamed")), first);
+        let current = serde_json::to_value(e.status(&f.home, client).unwrap()).unwrap();
+        assert!(current.get("savedProfileId").is_none());
+    }
+}
+
+#[test]
+fn renaming_the_active_row_returns_its_id_without_staging_a_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let p = profile();
+    let client = Client::Codex;
+    let id = switch_with_entry(&e, &f.home, client, &p);
+    let entry = Some(connections::ProfileEntry {
+        id: Some(&id),
+        name: Some("Renamed"),
+    });
+    let result = e
+        .save_provider_with_entry(&f.home, client, &p, KEY, entry)
+        .unwrap();
+    assert_eq!(result.saved_profile_id.as_deref(), Some(id.as_str()));
+    assert!(!result.has_staged_provider);
+    let rows = e.list_provider_profiles(&f.home, client).unwrap();
+    assert!(rows[0].is_active);
+    assert_eq!(rows[0].name, "Renamed");
+}
+
+#[test]
+fn editing_the_live_profile_does_not_activate_an_identical_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Codex;
+    let mut p = profile();
+    let a = switch_with_entry(&e, &f.home, client, &p);
+    let b = e
+        .save_provider_profile(&f.home, client, None, Some("B"), &p, KEY)
+        .unwrap();
+    for id in [&a, &b] {
+        p.model = format!("edited-{id}");
+        e.save_provider_profile(&f.home, client, Some(id), None, &p, KEY)
+            .unwrap();
+        let rows = e.list_provider_profiles(&f.home, client).unwrap();
+        assert!(rows.iter().all(|r| !r.is_active));
+        assert!(rows[0].has_pending_changes && !rows[1].has_pending_changes);
+    }
+}
+
+#[test]
+fn verification_revision_rejects_credential_rotation_with_the_same_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let p = profile();
+    let client = Client::Codex;
+    let first = "sk-test-credential-before-1234";
+    let second = "sk-test-credential-after-1234";
+    let id = engine
+        .save_provider_profile(&f.home, client, None, Some("Demo"), &p, first)
+        .unwrap();
+    let read = || {
+        engine
+            .list_provider_profiles(&f.home, client)
+            .unwrap()
+            .remove(0)
+    };
+    let lookup = |revision: &str| {
+        engine.checked_profile_key(&f.home, client, &id, &p.base_url, Some((revision, false)))
+    };
+    let before = read();
+    assert_eq!(before.verification_revision, read().verification_revision);
+    assert_eq!(
+        lookup(&before.verification_revision).unwrap().as_str(),
+        first
+    );
+    engine
+        .save_provider_profile(&f.home, client, Some(&id), Some("Demo"), &p, second)
+        .unwrap();
+    let after = read();
+    assert_eq!(before.key_hint, after.key_hint);
+    assert_ne!(before.verification_revision, after.verification_revision);
+    assert!(lookup(&before.verification_revision).is_err());
+    assert_eq!(
+        lookup(&after.verification_revision).unwrap().as_str(),
+        second
+    );
+    assert!(!serde_json::to_string(&after).unwrap().contains(second));
+}
+
+#[test]
 fn provider_library_import_edit_isolation_and_deletion() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
@@ -194,7 +529,8 @@ fn provider_library_import_edit_isolation_and_deletion() {
     let mut p = profile();
     let list = || engine.list_provider_profiles(&f.home, client).unwrap();
     assert!(list().is_empty());
-    engine.save_provider(&f.home, client, &p, KEY).unwrap();
+    let legacy = engine.save_provider(&f.home, client, &p, KEY).unwrap();
+    assert!(legacy.saved_profile_id.is_none());
     let imported = list()[0].id.clone();
     let id = engine
         .save_provider_profile(&f.home, client, None, Some("Secondary"), &p, KEY)
@@ -2217,11 +2553,7 @@ fn desktop_plugin_switches_override_the_recorded_slot_and_preserve_the_applied_i
     );
     let meta = fixture_file(&f.home, "configLibrary/_meta.json", br#"{"entries":[]}"#);
     let p = profile();
-    let publish = e
-        .prepare_provider_profile(&f.home, client, None, Some("A"), &p, KEY)
-        .unwrap();
-    select_on(&e, &f.home, client, Selection::Provider(&p, KEY));
-    let id = publish(true).unwrap();
+    let id = switch_with_entry(&e, &f.home, client, &p);
     e.save_provider_profile(&f.home, client, None, Some("B"), &p, KEY)
         .unwrap();
     let active_ids = || {
@@ -2316,7 +2648,8 @@ fn desktop_plugin_and_workbench_share_routes_and_code_history() {
         let status=std::process::Command::new("node").arg("-e").arg(r#"
             const [file,rootDir,firstPartyRootDir,claudeHome,targetMode]=process.argv.slice(1);
             const portal=require(file);
-            const result=portal.switchClaudeModeAndRelaunch({targetMode,rootDir,firstPartyRootDir,claudeHome,skipRelaunch:true});
+            // Exercise the user's explicit choice to continue old sessions.
+            const result=portal.switchClaudeModeAndRelaunch({targetMode,rootDir,firstPartyRootDir,claudeHome,skipRelaunch:true,syncCode:true});
             require('node:assert/strict').equal(portal.readCurrentClaudeMode(rootDir),targetMode);
             require('node:assert/strict').equal(result.codeSync.synced,1);
         "#).arg(js).arg(&f.home).arg(&official_home).arg(&cli).arg(mode).status().unwrap();

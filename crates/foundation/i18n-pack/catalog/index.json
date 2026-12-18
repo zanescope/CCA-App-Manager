@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "packVersion": "1.0.0",
+  "publishedAt": "2026-12-18T09:24:04Z",
+  "clients": {
+    "antigravity": {
+      "clientVersions": "2.37.0–2.40.0",
+      "description": {
+        "zh-CN": "Antigravity 桌面端简体中文词库，覆盖 2.37 至 2.40 的主窗口、设置、插件和工作区。",
+        "zh-TW": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.40 的主視窗、設定、外掛程式與工作區。",
+        "zh-HK": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.40 的主視窗、設定、插件與工作區。"
+      },
+      "contentSkipSelectors": [
+        "script",
+        "style",
+        "noscript",
+        "[data-testid='automation-instructions-text']",
+        "[data-testid='automation-command-text']",
+        "[data-testid='automation-name']",
+        "[data-testid='sidebar-agent-hover-card-title']",
+        "[data-testid='sidebar-agent-hover-card-description']",
+        "[data-testid='chat-composer-context-files']",
+        "[data-testid='chat-composer-attachment']",
+        "pre",
+        "code",
+        "kbd",
+        "samp",
+        "textarea",
+        "input",
+        "[contenteditable='']",
+        "[contenteditable='true']",
+        "[contenteditable='plaintext-only']",
+        "[contenteditable]:not([contenteditable='false'])",
+        "[role='textbox']",
+        ".monaco-editor",
+        ".xterm",
+        ".cm-editor",
+        "[data-message-content]",
+        "[data-message-id]",
+        "[data-message-role]",
+        "user-input-step",
+        ".user-input-step",
+        "[data-user-input-step]",
+        "[data-testid='user-input-step']",
+        "[data-testid*='user-input-step']",
+        ".user-message-content",
+        "planner-response-text",
+        ".planner-response-text",
+        "[data-planner-response-text]",
+        "[data-testid='planner-response-text']",
+        "[data-testid*='planner-response-text']",
+        "user-message",
+        ".user-message",
+        "assistant-message",
+        ".assistant-message",
+        ".message-content",
+        ".chat-message",
+        ".prose",
+        ".markdown-body",
+        "[data-markdown-root]",
+        "[data-file-tree]",
+        "[role='tree']",
+        "[role='treeitem']",
+        "[data-breadcrumb]",
+        ".breadcrumb-segment",
+        "[data-project-label]",
+        ".conversation-row-sidebar",
+        "[data-uri][data-quotable-inline]",
+        "[data-cca-no-i18n]",
+        "[data-testid='conversation-row-sidebar']",
+        "[data-testid='conversation-row-history']",
+        "[data-project-name]",
+        "[data-testid='project-header-name']",
+        "[data-testid='project-header-machine']",
+        "[data-testid='user-message']",
+        "[data-testid='user-message-bubble']",
+        "[data-testid='user-message-content']",
+        ".agy-user-bubble",
+        "[data-testid='agent-message-bubble']",
+        "[data-testid='agent-response']",
+        "[data-testid='progress-update-response-text']",
+        "[data-testid='teammate-message-bubble']",
+        "[data-testid='voice-transcript-card']",
+        "[data-testid='topic-route-thought-summary']",
+        "[data-testid='breadcrumb-segment']",
+        "[data-testid='breadcrumb-collapsible-label']",
+        "[data-testid='standalone-terminal-view']",
+        "[data-testid='terminal-tab-surface']",
+        "[data-testid='csv-file-viewer']",
+        "[data-testid='code-gutter-diff']",
+        "[data-testid='vcs-commit-message']",
+        "[data-testid='automation-instructions-markdown']"
+      ],
+      "preloadAnchors": [
+        {
+          "clientVersion": "2.37.0",
+          "asarSha256": "7781b2aa00300902a2a3e2e5f6722eedc32216c290f426b47b767c7ce8c08e5f",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.38.0",
+          "asarSha256": "2c503f76478789fdb3eb6d50fbcaa679ce3ad953fe7ac2c08a93d368981ef192",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.39.0",
+          "asarSha256": "5648860bfb7c4ed5fca02c94a1f5bc3b373efd906c9b91f11eeab5b605610677",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.40.0",
+          "asarSha256": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+          "preloadEntryPath": "dist/preload.js"
+        }
+      ],
+      "sections": [
+        "dynamicPatterns",
+        "entries"
+      ]
+    },
+    "claude": {
+      "clientVersions": "19.9903.1",
+      "description": {
+        "zh-CN": "Claude 桌面版简体中文词库，合并官方 zh-Hans 资源并补齐 19.9903.1 主程序、前端和动态消息。",
+        "zh-TW": "Claude 桌面版繁體中文詞庫，合併官方 zh-Hant 資源並補齊 19.9903.1 主程式、前端及動態訊息。",
+        "zh-HK": "Claude 桌面版繁體中文詞庫，合併官方 zh-Hant 資源並補齊 19.9903.1 主程式、前端及動態訊息。"
+      },
+      "contentSkipSelectors": [],
+      "sections": [
+        "entries",
+        "jsonCatalog"
+      ]
+    },
+    "codex": {
+      "clientVersions": "26.1209, 26.1212",
+      "description": {
+        "zh-CN": "Codex 桌面版简体中文词库，补充 26.1209 和 26.1212 用量菜单、原生菜单、浏览器、工作树、诊断和插件显示信息。",
+        "zh-TW": "Codex 桌面版繁體中文詞庫，補充 26.1209 與 26.1212 用量選單、原生選單、瀏覽器、工作樹、診斷與外掛程式顯示資訊。",
+        "zh-HK": "Codex 桌面版繁體中文詞庫，補充 26.1209 與 26.1212 用量選單、原生選單、瀏覽器、工作樹、診斷與插件顯示資訊。"
+      },
+      "contentSkipSelectors": [],
+      "sections": [
+        "entries",
+        "pluginMetadata",
+        "jsonCatalog"
+      ]
+    }
+  }
+}

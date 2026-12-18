@@ -61,8 +61,11 @@ fn client_dir(client: Client) -> &'static str {
 }
 /// Called under the same profile lock by writers of shared client configuration.
 pub fn require_no_pending_switch(home_state_dir: &Path, client: Client) -> Result<()> {
-    if safe(&home_state_dir.join(client_dir(client)).join("pending.json"))?.try_exists()? {
-        return Err(Error::Pending);
+    let dir = home_state_dir.join(client_dir(client));
+    for name in ["pending.json", "library-publish.json"] {
+        if safe(&dir.join(name))?.try_exists()? {
+            return Err(Error::Pending);
+        }
     }
     Ok(())
 }
@@ -269,7 +272,7 @@ impl Scope {
     }
     fn extension(&self, id: &str, hash: &str) -> Result<PathBuf> {
         valid_revision(id)?;
-        if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !tx_engine::is_sha256_hex(hash) {
             return Err(Error::Invalid);
         }
         safe(&self.dir.join("extensions").join(id).join(hash))

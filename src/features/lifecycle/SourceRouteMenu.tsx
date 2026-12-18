@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { CheckIcon, GlobeIcon } from "../../ui/Icons";
-import type { DownloadSourceProfile } from "./catalogSources";
+import { downloadSourceLabel, type DownloadSourceProfile } from "./catalogSources";
 
 export interface SourceRouteMenuProps {
   sources: DownloadSourceProfile[];
@@ -87,8 +87,8 @@ export function SourceRouteMenu({
           <div className="custom-select-group-label" role="presentation">
             下载线路
           </div>
-          {sources.map((src) => {
-            const label = privacyMode && src.kind === "custom" ? `${src.label}（已隐藏）` : src.label;
+          {sources.map((src, index) => {
+            const label = downloadSourceLabel(src, privacyMode, index);
             const selected = src.id === activeSourceId;
             return (
               <button

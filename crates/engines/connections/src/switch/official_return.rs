@@ -242,9 +242,15 @@ impl ConnectionEngine<'_> {
                     "tmp",
                 ))?;
             }
+            // Only the superseding WAL proves why the active cursor differs
+            // from the original target. Settle it while that proof is present.
+            self.settle_library(scope, Some(&old.tx))?;
             scope.clean_resources(self.vault, &prior)?;
         }
         scope.clean_resources(self.vault, request)?;
-        unlink(&marker)
+        unlink(&marker)?;
+        // Client effects are settled. A vault error from here only leaves a
+        // library marker, recoverable by status/list without closing the app.
+        self.settle_library(scope, None)
     }
 }

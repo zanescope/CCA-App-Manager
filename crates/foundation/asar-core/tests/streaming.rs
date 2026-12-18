@@ -43,6 +43,72 @@ fn overwrite(path: &Path, pos: u64, byte: u8) {
 }
 
 #[test]
+fn direct_and_streaming_reads_enforce_the_same_block_and_whole_hashes() {
+    let dir = Directory::new();
+    let path = dir.path("one.asar");
+    let check = |data: &[u8], integrity: &asar_core::AsarFileIntegrity, valid: bool| {
+        let header = serde_json::json!({
+            "files": {"entry": {"offset": "0", "size": data.len(), "integrity": integrity}}
+        });
+        let mut bytes = asar_core::encode_asar_header(&header.to_string());
+        bytes.extend_from_slice(data);
+        fs::write(&path, bytes).unwrap();
+        let archive = open_header(&path).unwrap();
+        assert_eq!(archive.verify_integrity().is_ok(), valid);
+        assert_eq!(archive.read_entry_bytes("entry").is_ok(), valid);
+    };
+    let empty = asar_core::sha256_hex(&[]);
+    let mut integrity = asar_core::compute_file_integrity(&[]);
+    check(&[], &integrity, true);
+    integrity.blocks.push(empty.clone());
+    check(&[], &integrity, false);
+    let data = b"test";
+    let mut integrity = asar_core::compute_file_integrity(data);
+    check(data, &integrity, true);
+    integrity.blocks[0] = empty.clone();
+    check(data, &integrity, false);
+    integrity.blocks[0] = integrity.hash.to_ascii_uppercase();
+    integrity.hash = empty.clone();
+    check(data, &integrity, false);
+    integrity.hash = asar_core::sha256_hex(data);
+    integrity.blocks.push(empty.clone());
+    check(data, &integrity, false);
+    // Electron 3.x appended one empty digest only at a nonzero block boundary.
+    integrity.block_size = data.len();
+    check(data, &integrity, true);
+    integrity.blocks.push(empty);
+    check(data, &integrity, false);
+    integrity.blocks.clear();
+    check(data, &integrity, false);
+}
+
+#[test]
+fn direct_reads_revalidate_changed_and_truncated_files() {
+    let dir = Directory::new();
+    let path = dir.path("reread.asar");
+    AsarFixtureBuilder::new()
+        .add_text("dist/main.js", "test")
+        .write_to_disk(&path)
+        .unwrap();
+    let archive = open_header(&path).unwrap();
+    let tail = fs::metadata(&path).unwrap().len() - 1;
+    let original = archive.archive_sha256().unwrap();
+    assert_eq!(archive.read_entry_utf8(r"dist\main.js").unwrap(), "test");
+    overwrite(&path, tail, b'!');
+    assert!(archive.read_entry_bytes("dist/main.js").is_err());
+    assert_ne!(archive.archive_sha256().unwrap(), original);
+    overwrite(&path, tail, b't');
+    assert_eq!(archive.read_entry_utf8("dist/main.js").unwrap(), "test");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(tail)
+        .unwrap();
+    assert!(archive.read_entry_bytes("dist/main.js").is_err());
+}
+
+#[test]
 fn lazy_reads_verify_requested_ranges_and_commit_rejects_unmodified_multiblock_tampering() {
     let dir = Directory::new();
     let input = dir.path("app.asar");

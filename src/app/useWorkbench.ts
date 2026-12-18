@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { useAuditLogs } from "../features/audit/useAuditLogs";
 import { useLifecycle } from "../features/lifecycle/useLifecycle";
 import { useLocalization } from "../features/localization/useLocalization";
 import { useVerification } from "../features/verification/useVerification";
 import { parseStatusBanner } from "../shared/errorCopy";
-import { listenQuitBlocked } from "../shared/ipc";
+import { isTauriRuntime, listenQuitBlocked } from "../shared/ipc";
 
 export interface StatusNoticeOptions {
   persist?: boolean;
@@ -80,8 +81,16 @@ export function useWorkbench(privacyMode = false) {
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const localization = useLocalization({
+    compatibilityRevision: lifecycle.compatibility?.report?.revision,
     onStatus: (msg) => publishStatus("localization", msg, { scope: inferLocalizationScope(msg) }),
+    clearCloseFailure: (client, message) => clearOwnedStatus(`localization:${client}`, message),
     refreshAll: lifecycle.refreshAll,
+    applyClaudeSnapshot: (result) => {
+      if (!lifecycle.applyClaudeSnapshot(result)) return false;
+      // Audit errors have their own notice and must not hold the channel switch open.
+      void audit.refreshAuditLogs(undefined, true);
+      return true;
+    },
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
   });
   const verification = useVerification({
@@ -111,6 +120,26 @@ export function useWorkbench(privacyMode = false) {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("cca://antigravity-portal-warning", ({ payload }) => {
+      if (!active || typeof payload !== "string" || !payload.trim()) return;
+      // A successful save, switch or installation publishes its own notice.
+      publishStatus("antigravity-portal", payload.trim(), { level: "warning" });
+    }, { target: "main" }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    }).catch(() => {
+      // This optional event is unavailable on older desktop runtimes.
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [publishStatus]);
 
   const priority = { error: 0, warning: 1, info: 2 };
   const notifications = [...notices].reverse().sort((a, b) => priority[a.level] - priority[b.level]);

@@ -7,6 +7,51 @@ const FRAMEWORK: &str =
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework";
 const SEAL: &str = "Contents/_CodeSignature/CodeResources";
 
+#[test]
+fn framework_discovery_checks_non_a_and_refuses_multiple_versions() {
+    let sample = Bundle::new();
+    let root = &sample.target.install_root;
+    let versions = root.join("Contents/Frameworks/Electron Framework.framework/Versions");
+    let renamed = versions.join("B");
+    fs::rename(versions.join("A"), &renamed).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("B", versions.join("Current")).unwrap();
+    let discover = |mode| crate::baseline::discover_macos_bundle_sync_targets(&sample.target, mode);
+    assert_eq!(
+        discover(MacosBundleSyncMode::PlistAndFramework)
+            .unwrap()
+            .unwrap()
+            .electron_framework
+            .unwrap(),
+        renamed.join("Electron Framework")
+    );
+    assert!(discover(MacosBundleSyncMode::PlistOnly).is_err());
+    fs::create_dir(versions.join("A")).unwrap();
+    assert!(discover(MacosBundleSyncMode::PlistAndFramework).is_err());
+    fs::remove_dir(versions.join("A")).unwrap();
+    fs::remove_file(renamed.join("Electron Framework")).unwrap();
+    assert!(discover(MacosBundleSyncMode::PlistAndFramework).is_err());
+    assert!(discover(MacosBundleSyncMode::PlistOnly).is_err());
+    fs::remove_dir_all(&sample.base).unwrap();
+}
+
+#[test]
+fn every_macos_architecture_requires_signing_for_executable_bundles() {
+    let sample = Bundle::new();
+    fs::create_dir(sample.target.install_root.join("Contents/MacOS")).unwrap();
+    assert_eq!(
+        PlatformBundleSigner
+            .applies_to(&sample.target.install_root)
+            .unwrap(),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        macos_bundle_write_restriction(&sample.target).is_some(),
+        cfg!(target_os = "macos")
+    );
+    fs::remove_dir_all(&sample.base).unwrap();
+}
+
 struct Bundle {
     base: PathBuf,
     target: InstallTargetFiles,

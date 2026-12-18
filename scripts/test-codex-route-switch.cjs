@@ -1,5 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const test = require("node:test");
 const path = require("node:path");
 const { install } = require("../crates/adapters/codex/src/account_portal/route-switch.cjs");
@@ -27,7 +28,7 @@ function fixture(t) {
   const state = { from: "Official", version: "sha256:first", write: "ok", reads: 0,
     writes: 0, staged: 0, recoveries: 0, hidden: true, extraLayers: [], connectionState: "connected",
     mismatchedThreads: 2, totalThreads: 3, threadProvider: "cca_managed", threadActive: false,
-    syncCalls: 0, stopCalls: 0, restartCalls: 0, syncError: null };
+    syncCalls: 0, stopCalls: 0, restartCalls: 0, syncError: null, singleWrites: [] };
   const route = () => state.activeProvider ?? (state.from === "Provider" ? "cca_managed" : "openai");
   const local = {
     connection: { proc: { exitCode: 0 } },
@@ -36,13 +37,18 @@ function fixture(t) {
     restart: async () => { state.restartCalls++; },
     async sendAppServerRequest(method, params) {
       if (method === "thread/read") {
+        assert.equal(params.includeTurns, false);
+        if (state.readUnavailable) throw Error("offline");
         return {
           thread: {
-            id: params.threadId,
+            id: state.otherId ?? params.threadId,
             modelProvider: state.threadProvider,
-            status: { type: state.threadActive ? "active" : "idle" },
+            status: { type: state.threadActive ? "active" : state.threadState ?? "idle" },
           },
         };
+      }
+      if (method === "thread/loaded/list") {
+        return state.pages?.[params.cursor ?? "first"] ?? { data: [], nextCursor: null };
       }
       if (method === "config/read") {
         assert.deepEqual(params, { includeLayers: true });
@@ -53,7 +59,7 @@ function fixture(t) {
             version: state.version, config: { model_provider: route() } }, ...state.extraLayers],
         };
       }
-      if (method === "modelProvider/list") return { defaultProviderId: route() };
+      if (method === "modelProvider/list") return { defaultProviderId: state.defaultProvider ?? route() };
       assert.equal(method, "config/batchWrite");
       assert.equal(params.filePath, file);
       assert.equal(params.expectedVersion, state.version);
@@ -77,6 +83,7 @@ function fixture(t) {
       assert.deepEqual(scope, { home, flavor: "fixture", allowCustomEndpoints: false, allowedHosts: ["example.test"] });
       switch (operation.kind) {
         case "status":
+          if (state.statusError) return JSON.stringify({ error: state.statusError });
           return JSON.stringify({ value: { hasSavedProvider: true, slot: state.from, recoveryPending: Boolean(state.target) } });
         case "preview":
           return JSON.stringify({ value: { from: state.from, to: operation.to,
@@ -108,6 +115,12 @@ function fixture(t) {
               totalThreads: state.totalThreads,
             },
           });
+        case "syncThread":
+          state.singleWrites.push(operation);
+          if (state.syncError) return JSON.stringify({ error: state.syncError });
+          state.threadProvider = route();
+          state.readUnavailable = state.lostReadback;
+          return JSON.stringify({ value: { slot: state.from, migratedDatabases: 1, migratedRollouts: 1 } });
         case "syncHistory":
           state.syncCalls++;
           if (state.syncError) return JSON.stringify({ error: state.syncError });
@@ -125,8 +138,51 @@ function fixture(t) {
     assert.doesNotMatch(JSON.stringify(result), /synthetic-save-key|internal-confirmation-digest|connection-fixture/);
     return result;
   };
-  return { invoke, state, event, sentMessages, getReloadCount: () => reloadCount };
+  return { invoke, state, event, local, sentMessages, getReloadCount: () => reloadCount };
 }
+
+test("native route status keeps read errors distinct from a missing gateway", async t => {
+  const { invoke, state } = fixture(t);
+  state.statusError = "unavailable";
+  assert.deepEqual(await invoke("status"), { status: "unavailable" });
+  state.statusError = "pending";
+  assert.deepEqual(await invoke("status"), { status: "pending" });
+});
+
+test("history sync requires an observable App Server exit even on timeout", async t => {
+  const { invoke, state, local, getReloadCount } = fixture(t);
+  local.connection.proc = null;
+  assert.equal((await invoke("thread-info")).canSyncLive, false);
+  assert.deepEqual(await invoke("sync-history"), { status: "unavailable" });
+  assert.equal(state.stopCalls, 0);
+  const child = local.connection.proc = new EventEmitter();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const result = invoke("sync-history");
+  t.mock.timers.tick(4000);
+  assert.deepEqual(await result, { status: "stop-timeout" });
+  assert.equal(child.listenerCount("exit") + child.listenerCount("close"), 0);
+  assert.equal(state.stopCalls, 1);
+  assert.equal(state.restartCalls, 1);
+  assert.equal(state.syncCalls, 0);
+  assert.equal(getReloadCount(), 0);
+  const retry = invoke("sync-history");
+  child.emit("exit");
+  t.mock.timers.tick(150);
+  assert.equal((await retry).status, "synced");
+  assert.equal(state.syncCalls, 1);
+});
+
+test("an unexpected migration failure does not lose the committed route", async t => {
+  const { invoke, state, local } = fixture(t);
+  local.stopProcess = () => { throw Error("host unavailable"); };
+  const review = await invoke("preview");
+  assert.deepEqual(await invoke("confirm-sync", review.id), {
+    status: "committed", to: "Provider", syncStatus: "unavailable",
+  });
+  assert.equal(state.writes, 1);
+  assert.equal(state.restartCalls, 1);
+  assert.equal(state.syncCalls, 0);
+});
 
 test("native route preview only authorizes one confirmation in its window and version", async t => {
   const { invoke, state, event } = fixture(t);
@@ -192,6 +248,67 @@ test("fork action dispatches Codex native forkThread command only when connected
   state.connectionState = "disconnected";
   assert.deepEqual(await invoke("fork"), { status: "unavailable" });
   assert.equal(sentMessages.length, 1);
+});
+
+const oldThread = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+test("provider block migrates only the reviewed thread in either direction without restarting", async t => {
+  const { invoke, state, local, event, getReloadCount } = fixture(t);
+  delete local.connection; // Desktop RPC proxy has no process handle.
+  state.threadState = "notLoaded";
+  for (const to of ["Official", "Provider"]) {
+    state.from = to;
+    const review = await invoke("preview-thread", oldThread);
+    assert.equal(review.status, "preview");
+    assert.equal(review.to, to);
+    assert.notEqual(review.from, to);
+    const other = { ...event.sender, mainFrame: { ...event.senderFrame } };
+    assert.deepEqual(await invoke("confirm-thread", review.id, { sender: other, senderFrame: other.mainFrame }), { status: "unavailable" });
+    assert.deepEqual(await invoke("confirm-thread", review.id), { status: "synced", to });
+    assert.deepEqual(state.singleWrites.pop(), { kind: "syncThread", threadId: oldThread, to });
+    assert.deepEqual(await invoke("confirm-thread", review.id), { status: "unavailable" });
+  }
+  assert.equal(state.singleWrites.length + state.writes + state.syncCalls + state.stopCalls + state.restartCalls + getReloadCount(), 0);
+});
+
+test("a single-thread review cannot authorize a stale, loaded or unrelated conversation", async t => {
+  const { invoke, state, event } = fixture(t);
+  state.threadState = "notLoaded";
+  assert.deepEqual(await invoke("preview-thread", "../session-abcd"), { status: "unavailable" });
+  assert.deepEqual(await invoke("preview-thread", oldThread, { ...event, senderFrame: {} }), { status: "unavailable" });
+  const cancel = await invoke("preview-thread", oldThread);
+  assert.deepEqual(await invoke("cancel-thread", cancel.id), { status: "cancelled" });
+  assert.deepEqual(await invoke("confirm-thread", cancel.id), { status: "unavailable" });
+  for (const [key, value, expected] of [
+    ["threadProvider", "third-party", "stale"], ["threadProvider", "openai", "stale"],
+    ["otherId", "different-thread", "stale"], ["version", "changed", "stale"],
+    ["defaultProvider", "cca_managed", "stale"], ["threadState", "idle", "loaded"],
+    ["pages", { first: { data: [], nextCursor: "p2" }, p2: { data: [oldThread] } }, "loaded"],
+    ["pages", { first: { data: [], nextCursor: "first" } }, "unavailable"],
+    ["threadState", "systemError", "unavailable"],
+    ["threadActive", true, "loaded"], ["readUnavailable", true, "unavailable"],
+    ["target", "Provider", "pending"],
+  ]) {
+    const { id } = await invoke("preview-thread", oldThread);
+    assert.ok(id);
+    const prior = state[key];
+    state[key] = value;
+    assert.deepEqual(await invoke("confirm-thread", id), { status: expected }, key);
+    state[key] = prior;
+  }
+  assert.equal(state.singleWrites.length + state.syncCalls + state.stopCalls + state.restartCalls, 0);
+});
+
+test("a native conflict never triggers full sync and uncertain readback never reports success", async t => {
+  const { invoke, state } = fixture(t);
+  state.threadState = "notLoaded";
+  state.syncError = "conflict";
+  const ticket = async () => (await invoke("preview-thread", oldThread)).id;
+  assert.deepEqual(await invoke("confirm-thread", await ticket()), { status: "stale" });
+  state.syncError = null;
+  state.lostReadback = true;
+  assert.deepEqual(await invoke("confirm-thread", await ticket()), { status: "recheck" });
+  assert.equal(state.singleWrites.length, 2);
+  assert.equal(state.syncCalls + state.stopCalls + state.restartCalls, 0);
 });
 
 test("thread-info reports live conversation route and mismatched count", async t => {

@@ -14,6 +14,7 @@ import type {
   CachedCatalogArtifact,
   CancelOutcome,
   CatalogDownloadResult,
+  CcSwitchProvider,
   ClaudeLocalizeResult,
   ClaudePortalApplyResult,
   ClaudePortalRemoveResult,
@@ -40,6 +41,7 @@ import type {
   ManagedInstallRecord,
   ModelsCheckReport,
   OperationProgress,
+  PackLocale,
   PackSummary,
   PortalClient,
   PortalPresentation,
@@ -57,6 +59,14 @@ import type {
 } from "./generated";
 
 export type * from "./generated";
+
+export function reconcileClientCompatibility(options: {
+  forceSync?: boolean;
+  autoRestore?: boolean;
+  syncEnabled?: boolean;
+} = {}) {
+  return invokeCommand("reconcile_client_compatibility", options);
+}
 
 // The pending flag is local display state on a streamed discovery; the Rust wire DTO is shared.
 export type AllAppsScanReport = WireScanReport & { backupCheckPending?: boolean; pendingBackups?: string[] };
@@ -130,6 +140,38 @@ export function getPendingConnectionImport() {
   return invokeCommand("get_pending_connection_import");
 }
 
+export function getCcSwitchImportEnabled() {
+  return invokeCommand("get_cc_switch_import_enabled");
+}
+
+export function getCcSwitchDefaultStatus() {
+  return invokeCommand("get_cc_switch_default_status");
+}
+
+export function openCcSwitchDefaultApps() {
+  return invokeCommand("open_cc_switch_default_apps");
+}
+
+export function discoverConnectionProfiles(client: ConnectionClient, source: "local" | "ccSwitch") {
+  return invokeCommand("discover_connection_profiles", { client, source });
+}
+
+export function importProvidedProfile(client: ConnectionClient, provider: CcSwitchProvider, apiKey: string) {
+  return invokeCommand("import_provided_profile", { client, provider, apiKey });
+}
+
+export function savePendingConnectionProfile(importId: string) {
+  return invokeCommand("save_pending_connection_profile", { importId });
+}
+
+export async function setCcSwitchImportEnabled(enabled: boolean): Promise<void> {
+  await invokeCommand("set_cc_switch_import_enabled", { enabled });
+}
+
+export async function queueCcSwitchImport(provider: CcSwitchProvider): Promise<void> {
+  await invokeCommand("queue_cc_switch_import", { provider });
+}
+
 export function previewConnectionImport(importId: string, apiKey?: string) {
   return invokeCommand("preview_connection_import", { importId, apiKey });
 }
@@ -143,8 +185,12 @@ export async function listenConnectionImport(onWake: () => void): Promise<() => 
   return listen<null>("cca://connection-import", () => onWake(), { target: "main" });
 }
 
-export function queryProfileBalance(client: PortalClient, profileId: string) {
-  return invokeCommand("query_profile_balance", { client, profileId });
+export function balanceWindowActive() {
+  return invokeCommand("balance_window_active");
+}
+
+export function queryProfileBalance(client: PortalClient, profileId: string, forceRefresh = false) {
+  return invokeCommand("query_profile_balance", { client, profileId, forceRefresh });
 }
 
 export function listConnectionProfiles(client: ConnectionClient) {
@@ -360,7 +406,7 @@ export async function clearOverrideI18nPacks(): Promise<ClearOverridePacksReport
 export async function localizeCodex(
   asarPath: string,
   options?: {
-    locale?: "zh-CN" | "zh-TW";
+    locale?: PackLocale;
     forceLocaleOverride?: boolean;
     patchConfigToml?: boolean;
     overridePackDir?: string;
@@ -389,7 +435,7 @@ export async function resolveCodexLocaleConflict(
   });
 }
 
-export type VerificationProfileRef = { profileClient: ConnectionClient; profileId: string };
+export type VerificationProfileRef = { profileClient: ConnectionClient; profileId: string; profileRevision?: string };
 
 export async function verifyEndpointModels(
   baseUrl: string,
@@ -420,7 +466,7 @@ export async function importLocalCodexArchive(params: {
   expectedSha256?: string;
   autoRelocalize?: boolean;
   acceptUnverifiedUpgrade?: boolean;
-  locale?: "zh-CN" | "zh-TW";
+  locale?: PackLocale;
 }): Promise<CodexArchiveInstallResult> {
   return invokeCommand("import_local_codex_archive", {
     archivePath: params.archivePath,
@@ -486,7 +532,7 @@ export async function exportAuditLogs(privacyMode: boolean): Promise<string> {
 
 export async function localizeClaude(
   asarPath: string,
-  options?: { locale?: "zh-CN" | "zh-TW"; overridePackDir?: string },
+  options?: { locale?: PackLocale; overridePackDir?: string },
 ): Promise<ClaudeLocalizeResult> {
   return invokeCommand("localize_claude", {
     asarPath,
@@ -502,7 +548,7 @@ export async function restoreClaudeLocalization(asarPath: string): Promise<TxJou
 export async function localizeAntigravity(
   asarPath: string,
   options?: {
-    locale?: "zh-CN" | "zh-TW";
+    locale?: PackLocale;
     brandTitleMode?: BrandTitleMode;
     clearCaches?: boolean;
     overridePackDir?: string;

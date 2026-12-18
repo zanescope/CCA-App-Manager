@@ -18,6 +18,7 @@ async fn exact_https_origin_is_opt_in_and_preserves_protocol_header_on_the_accep
         &base,
         "fixture-key",
         ApiProtocol::Anthropic,
+        AuthMode::ProtocolDefault,
         RedirectMode::None,
         &pool,
     )
@@ -31,6 +32,7 @@ async fn exact_https_origin_is_opt_in_and_preserves_protocol_header_on_the_accep
         &base,
         "fixture-key",
         ApiProtocol::Anthropic,
+        AuthMode::ProtocolDefault,
         RedirectMode::SameHttpsOrigin,
         &pool,
     )
@@ -48,6 +50,33 @@ async fn exact_https_origin_is_opt_in_and_preserves_protocol_header_on_the_accep
 }
 
 #[tokio::test]
+async fn same_origin_redirects_cannot_replay_the_key_in_the_url() {
+    let key = "fixture-key";
+    for location in [
+        "/tenant/fixture-key",
+        "/tenant/fixture%252Dkey",
+        "/same?temporary=fixture%2dkey",
+    ] {
+        let (base, pool, server) = tls_origin(vec![redirect(location)]);
+        let report = verify(
+            &base,
+            key,
+            ApiProtocol::Gemini,
+            AuthMode::ProtocolDefault,
+            RedirectMode::SameHttpsOrigin,
+            &pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.auth_evidence, AuthEvidence::RedirectBlocked);
+        assert_eq!(report.final_url, format!("{base}/v1beta/models"));
+        assert_eq!(server.join().unwrap().len(), 1);
+        let wire = serde_json::to_string(&report).unwrap();
+        assert!(!wire.contains(key) && !wire.contains("fixture%"));
+    }
+}
+
+#[tokio::test]
 async fn different_https_port_downgrade_and_fourth_redirect_are_refused() {
     let sink = TcpListener::bind("127.0.0.1:0").unwrap();
     sink.set_nonblocking(true).unwrap();
@@ -58,6 +87,7 @@ async fn different_https_port_downgrade_and_fourth_redirect_are_refused() {
             &base,
             "fixture-key",
             ApiProtocol::Gemini,
+            AuthMode::ProtocolDefault,
             RedirectMode::SameHttpsOrigin,
             &pool,
         )
@@ -80,6 +110,7 @@ async fn different_https_port_downgrade_and_fourth_redirect_are_refused() {
         &base,
         "fixture-key",
         ApiProtocol::OpenAi,
+        AuthMode::ProtocolDefault,
         RedirectMode::SameHttpsOrigin,
         &pool,
     )

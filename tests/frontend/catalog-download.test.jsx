@@ -15,13 +15,22 @@ import {
   buildDefaultDownloadSources,
   isGitHubHostedUrl,
   resolveStandaloneManifestUrl,
+  resolveI18nPackRoute,
   validateCustomSourceInput,
 } from "../../src/features/lifecycle/catalogSources";
-import { compareVersions, evaluateAllClientUpdates, hasNoClientUpdate } from "../../src/features/lifecycle/clientUpdates";
+import {
+  compareVersions, evaluateAllClientUpdates, hasNoClientUpdate, normalizePathForCompare,
+  selectClientCatalogEntry, selectPreferredSourceUrl,
+} from "../../src/features/lifecycle/clientUpdates";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
+import versionCases from "../fixtures/client_versions.json";
 import * as ipc from "../../src/shared/ipc";
 
 vi.mock("../../src/shared/ipc");
+test.each(versionCases)("client version order for %s and %s", (a, b, order) => {
+  expect(compareVersions(a, b)).toBe(order);
+  expect(compareVersions(b, a)).toBe(order ? -order : order);
+});
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 let root;
@@ -54,6 +63,44 @@ function CatalogHarness({ privacyMode = false, onStatus = vi.fn() }) {
   });
   return <InstallerCatalogSection privacyMode={privacyMode} lifecycle={lifecycle} />;
 }
+
+const DOWNLOAD_ONLY = { native: false, portable: false, store: false };
+const PORTABLE = { ...DOWNLOAD_ONLY, portable: true };
+const NATIVE = { ...DOWNLOAD_ONLY, native: true };
+const MSIX = { native: true, portable: true, store: true };
+
+test("catalog keeps source order on priority ties and prefers a numbered release over opaque labels", () => {
+  const first = "https://first.example/file";
+  const second = "https://second.example/file";
+  const git = "https://github.com/example/releases/file";
+  const sources = [first, second, git].map((url) => ({ url, priority: 1 }));
+  expect(selectPreferredSourceUrl({ sources })).toBe(first);
+  expect(selectPreferredSourceUrl({ sources }, "https://proxy.example/")).toBe(git);
+  expect(selectPreferredSourceUrl({ sources }, "https://proxy.example/", second)).toBe(second);
+  expect(selectPreferredSourceUrl({ sources: [] })).toBeNull();
+
+  const apps = ["latest", "1.0", "2.0", "2.0.0", "1.9"].map((version) => ({
+    id: "codex-desktop", kind: "desktop", platform: "windows-x64", version,
+  }));
+  expect(selectClientCatalogEntry("codex", { apps }, "windows-x64")).toBe(apps[2]);
+  expect(normalizePathForCompare(String.raw`\\?\UNC\Share\Apps\Codex`))
+    .toBe(normalizePathForCompare("//share/apps/codex/"));
+});
+
+test("pack route masks custom names and never proxies a third-party manifest", () => {
+  const source = { kind: "custom", label: "私有源代号", mirrorPrefix: "https://proxy.example/" };
+  const github = "https://raw.githubusercontent.com/org/project/main/manifest.json";
+  const custom = "https://private.example/manifest.json";
+  expect(resolveI18nPackRoute(github, source, false)).toEqual({
+    mirrorPrefix: source.mirrorPrefix, routeLabel: source.label,
+  });
+  expect(resolveI18nPackRoute(github, source, true)).toEqual({
+    mirrorPrefix: source.mirrorPrefix, routeLabel: "自定义源",
+  });
+  expect(resolveI18nPackRoute(custom, source, true)).toEqual({
+    mirrorPrefix: null, routeLabel: "直连自定义地址",
+  });
+});
 
 test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone manifests without proxy concatenation", () => {
   const pin = "e".repeat(64);
@@ -164,6 +211,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
         kind: "desktop",
         platform: "windows-x64",
         version: "1.5.0",
+        actions: PORTABLE,
         installerKind: "portable-zip",
         sizeBytes: 120 * 1024 * 1024,
         sha256: codexSha,
@@ -191,6 +239,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
         kind: "desktop",
         platform: "windows-x64",
         version: "1.2.0",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 110 * 1024 * 1024,
         sha256: claudeSha,
@@ -211,6 +260,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
         kind: "desktop",
         platform: "windows-x64",
         version: "2.38.0",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 180 * 1024 * 1024,
         sha256: agSha,
@@ -234,6 +284,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     appId: params.appId,
     version: params.version,
     platform: params.platform,
+    actions: params.appId === "codex-desktop" ? PORTABLE : NATIVE,
     installerKind: params.appId === "codex-desktop" ? "portable-zip" : "native-installer",
     verifiedPath: `C:/state/downloads/${params.appId === "codex-desktop" ? codexSha : claudeSha}.verified`,
     exportedPath: `C:/Users/demo/Downloads/${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "zip" : "exe"}`,
@@ -252,6 +303,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
     launchMode: fileName.endsWith(".msix") ? "system-open" : "direct-exe",
     exitCode: fileName.endsWith(".msix") ? null : 0,
     waited: !fileName.endsWith(".msix"),
+    status: fileName.endsWith(".msix") ? "launched" : "verified",
   }));
   ipc.importLocalCodexArchive.mockResolvedValue({
     installId: "codex-1",
@@ -433,6 +485,7 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
         kind: "desktop",
         platform: "windows-x64",
         version: "26.1201.41126",
+        actions: MSIX,
         installerKind: "native-installer",
         sizeBytes: 727816422,
         sha256: msixSha,
@@ -453,6 +506,7 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
         kind: "desktop",
         platform: "macos-arm64",
         version: "18.35363.2",
+        actions: DOWNLOAD_ONLY,
         installerKind: "native-installer",
         sizeBytes: 120000000,
         sha256: dmgSha,
@@ -475,6 +529,7 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
     version: params.version,
     msixPackageVersion: params.platform === "windows-x64" ? msixPackageVersion : undefined,
     platform: params.platform,
+    actions: params.platform === "windows-x64" ? MSIX : DOWNLOAD_ONLY,
     installerKind: "native-installer",
     verifiedPath: `C:/state/downloads/${params.platform === "windows-x64" ? msixSha : dmgSha}.verified`,
     exportedPath: `C:/Users/demo/Downloads/${params.platform === "windows-x64" ? msixFileName : "claude-desktop-18.35363.2-macos-arm64.dmg"}`,
@@ -501,7 +556,7 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
     sha256: msixSha,
     launchMode: "system-open",
     exitCode: null,
-    waited: false,
+    waited: false, status: "launched",
   });
 
   await act(async () =>
@@ -590,12 +645,13 @@ test("InstallerCatalogSection keeps built-in source fetch unlocked in privacy mo
     ]),
   );
   window.localStorage.setItem("cca.ui.selectedCatalogSource.v1", "custom-secret-1");
+  const onStatus = vi.fn();
 
   await act(async () =>
     root.render(
       <FlavorProvider>
         <BusyProvider>
-          <CatalogHarness privacyMode={true} />
+          <CatalogHarness privacyMode={true} onStatus={onStatus} />
         </BusyProvider>
       </FlavorProvider>,
     ),
@@ -609,6 +665,33 @@ test("InstallerCatalogSection keeps built-in source fetch unlocked in privacy mo
   const addCustomBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "添加自定义源");
   expect(addCustomBtn.disabled).toBe(true);
   expect(container.innerHTML).not.toContain("secret-internal.corp.example");
+  expect(container.innerHTML).not.toContain("内网私有源");
+  const host = "secret-internal.corp.example";
+  const sources = [2, 1].map((priority) => ({
+    priority, host, kind: "mirror", url: `https://${host}/dl/${priority}`,
+  }));
+  ipc.fetchCatalogManifest.mockResolvedValue({
+    manifestSource: `https://${host}/catalog.json`, manifestSha256: "e".repeat(64),
+    rawCatalog: "{}", apps: [{
+      id: "codex-cli", kind: "cli", version: "1.0", platform: "windows-x64", sizeBytes: 10,
+      actions: DOWNLOAD_ONLY, installerKind: "cli-binary", sha256: "b".repeat(64), sources,
+    }],
+  });
+  await act(async () => fetchBtn.click());
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalled();
+  expect(JSON.stringify(onStatus.mock.calls)).not.toContain("内网私有源");
+  const nodes = container.querySelector('[aria-label="选择 Codex CLI 节点"]');
+  await act(async () => nodes.click());
+  expect(container.innerHTML).not.toContain(host);
+  const options = nodes.closest(".custom-select").querySelectorAll('[role="option"]');
+  expect(options[0].getAttribute("aria-selected")).toBe("true");
+  await act(async () => options[1].click());
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({ appId: "codex-cli", fileName: "codex.exe" });
+  const download = [...container.querySelectorAll("button")].find((b) => b.textContent.trim() === "下载安装包");
+  await act(async () => download.click());
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledWith(expect.objectContaining({
+    selectedSourceUrl: sources[0].url,
+  }));
 });
 
 test("compareVersions and client update check drive one-click update across LocalizationPage and InstallerCatalogSection", async () => {
@@ -619,6 +702,10 @@ test("compareVersions and client update check drive one-click update across Loca
   expect(compareVersions("not-a-ver", "2.38.0")).toBeNull();
 
   ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.reconcileClientCompatibility.mockResolvedValue({
+    configured: false, syncEnabled: false, autoRestore: true, changed: false, revision: 0,
+    clients: [{ app: "codex", version: "26.1201.10000", localization: "installed", plugin: "unsupported", matchKind: "dynamic" }],
+  });
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
@@ -701,6 +788,7 @@ test("compareVersions and client update check drive one-click update across Loca
         kind: "desktop",
         platform: "windows-x64",
         version: "26.1201.41126",
+        actions: MSIX,
         installerKind: "native-installer",
         sizeBytes: 727816422,
         sha256: codexSha,
@@ -721,6 +809,7 @@ test("compareVersions and client update check drive one-click update across Loca
         kind: "desktop",
         platform: "windows-x64",
         version: "18.35363.2",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 289163936,
         sha256: claudeSha,
@@ -741,6 +830,7 @@ test("compareVersions and client update check drive one-click update across Loca
         kind: "desktop",
         platform: "windows-x64",
         version: "2.38.0",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 173276120,
         sha256: agSha,
@@ -763,12 +853,13 @@ test("compareVersions and client update check drive one-click update across Loca
     appId: params.appId,
     version: params.version,
     platform: params.platform,
+    actions: params.appId === "codex-desktop" ? MSIX : NATIVE,
     installerKind: "native-installer",
     verifiedPath: `C:/state/downloads/${params.appId === "codex-desktop" ? codexSha : agSha}.verified`,
     exportedPath: `C:/Users/demo/Downloads/${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "msix" : "exe"}`,
     fileName: `${params.appId}-${params.version}-windows-x64.${params.appId === "codex-desktop" ? "msix" : "exe"}`,
     sourceUrl: params.selectedSourceUrl,
-    sizeBytes: 1024,
+    sizeBytes: params.appId === "codex-desktop" ? 727816422 : 173276120,
     sha256: params.appId === "codex-desktop" ? codexSha : agSha,
     resumedFromBytes: 0,
   }));
@@ -792,7 +883,7 @@ test("compareVersions and client update check drive one-click update across Loca
     sha256: agSha,
     launchMode: "direct-exe",
     exitCode: 0,
-    waited: true,
+    waited: true, status: "verified", expectedVersion: "2.38.0", observedVersion: "2.38.0",
   });
 
   const noopActions = {
@@ -966,6 +1057,7 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
         kind: "desktop",
         platform: "macos-arm64",
         version: "1.2.3",
+        actions: DOWNLOAD_ONLY,
         installerKind: "native-installer",
         sizeBytes: 100 * 1024 * 1024,
         sha256: claudeSha,
@@ -987,6 +1079,7 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
     appId: "claude-desktop",
     version: "1.2.3",
     platform: "macos-arm64",
+    actions: DOWNLOAD_ONLY,
     installerKind: "native-installer",
     verifiedPath: `/tmp/downloads/${claudeSha}.verified`,
     exportedPath: "/Users/demo/Downloads/Claude-1.2.3-macos-arm64.dmg",
@@ -1003,7 +1096,7 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
     sha256: claudeSha,
     launchMode: "system-open",
     exitCode: null,
-    waited: false,
+    waited: false, status: "launched",
   });
 
   const noopActions = {
@@ -1150,6 +1243,7 @@ test("Codex one-click update opens RunningProcessDialog on process_running, clos
         kind: "desktop",
         platform: "windows-x64",
         version: "26.1209.21055",
+        actions: PORTABLE,
         installerKind: "portable-zip",
         sizeBytes: 1024,
         sha256: codexSha,
@@ -1163,6 +1257,7 @@ test("Codex one-click update opens RunningProcessDialog on process_running, clos
     appId: "codex-desktop",
     version: "26.1209.21055",
     platform: "windows-x64",
+    actions: PORTABLE,
     installerKind: "portable-zip",
     verifiedPath: `C:/state/downloads/${codexSha}.verified`,
     exportedPath: "C:/Downloads/Codex.msix",
@@ -1280,6 +1375,7 @@ test.each([
         kind: "desktop",
         platform: "windows-x64",
         version: catalogVersion,
+        actions: isStore ? MSIX : PORTABLE,
         installerKind,
         sizeBytes: 727000000,
         sha256: codexSha,
@@ -1443,6 +1539,7 @@ test("Windows Codex one-click update fetches the latest catalog before trying it
         kind: "desktop",
         platform: "windows-x64",
         version: "26.1209.21055",
+        actions: MSIX,
         installerKind: "native-installer",
         systemProductId: "9PLM9XGG6VKS",
         sizeBytes: 727000000,
@@ -1562,6 +1659,7 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
         kind: "desktop",
         platform: "windows-x64",
         version: "26.1209.21055",
+        actions: PORTABLE,
         installerKind: "portable-zip",
         sizeBytes: 727000000,
         sha256: sha,
@@ -1609,7 +1707,7 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
   // remains update-available so the user can still trigger the winget/Store fallback upgrade!
   const storeManifestWithoutId = {
     ...manifest,
-    apps: [{ ...manifest.apps[0], installerKind: "native-installer" }],
+    apps: [{ ...manifest.apps[0], actions: MSIX, installerKind: "native-installer" }],
   };
   const storeEval = evaluateAllClientUpdates(scan, storeManifestWithoutId, "windows-x64", {
     managedInstalls: [
@@ -1690,6 +1788,7 @@ test("updating Antigravity keeps Codex buttons enabled, completes both concurren
         kind: "desktop",
         platform: "windows-x64",
         version: "2.39.0",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 180 * 1024 * 1024,
         sha256: agSha,
@@ -1710,6 +1809,7 @@ test("updating Antigravity keeps Codex buttons enabled, completes both concurren
         kind: "desktop",
         platform: "windows-x64",
         version: "26.1209.21055",
+        actions: MSIX,
         installerKind: "native-installer",
         systemProductId: "9PLM9XGG6VKS",
         sizeBytes: 700 * 1024 * 1024,
@@ -1747,7 +1847,7 @@ test("updating Antigravity keeps Codex buttons enabled, completes both concurren
       sha256,
       launchMode: "direct-exe",
       exitCode: 0,
-      waited: true,
+      waited: true, status: "verified", expectedVersion: "2.38.0", observedVersion: "2.38.0",
     };
   });
   ipc.upgradeCodexMsixStore.mockImplementation(async () => {
@@ -1842,6 +1942,7 @@ test("updating Antigravity keeps Codex buttons enabled, completes both concurren
       appId: "codex-desktop",
       version: "26.1209.21055",
       platform: "windows-x64",
+      actions: MSIX,
       installerKind: "native-installer",
       verifiedPath: "C:/state/downloads/codex.verified",
       exportedPath: "C:/Users/demo/Downloads/Codex.msix",
@@ -1862,6 +1963,7 @@ test("updating Antigravity keeps Codex buttons enabled, completes both concurren
       appId: "antigravity-desktop",
       version: "2.39.0",
       platform: "windows-x64",
+      actions: NATIVE,
       installerKind: "native-installer",
       verifiedPath: "C:/state/downloads/ag.verified",
       exportedPath: "C:/Users/demo/Downloads/Antigravity-Setup.exe",
@@ -1922,6 +2024,7 @@ test("concurrent process_running failures queue running-process dialogs instead 
         kind: "desktop",
         platform: "windows-x64",
         version: "2.0.0",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 100,
         sha256: agSha,
@@ -1932,6 +2035,7 @@ test("concurrent process_running failures queue running-process dialogs instead 
         kind: "desktop",
         platform: "windows-x64",
         version: "2.0.0",
+        actions: MSIX,
         installerKind: "native-installer",
         systemProductId: "9PLM9XGG6VKS",
         sizeBytes: 100,
@@ -1945,6 +2049,7 @@ test("concurrent process_running failures queue running-process dialogs instead 
     appId: params.appId,
     version: params.version,
     platform: params.platform,
+    actions: params.appId === "codex-desktop" ? MSIX : NATIVE,
     installerKind: "native-installer",
     verifiedPath: `C:/state/${params.appId}.verified`,
     exportedPath: `C:/Downloads/${params.appId === "antigravity-desktop" ? "AG.exe" : "Codex.msix"}`,
@@ -2047,6 +2152,7 @@ test("confirmCloseAndContinue in useLifecycle dismisses dialog immediately and s
         kind: "desktop",
         platform: "windows-x64",
         version: "2.0.0",
+        actions: NATIVE,
         installerKind: "native-installer",
         sizeBytes: 100,
         sha256: agSha,
@@ -2059,6 +2165,7 @@ test("confirmCloseAndContinue in useLifecycle dismisses dialog immediately and s
     appId: "antigravity-desktop",
     version: "2.0.0",
     platform: "windows-x64",
+    actions: NATIVE,
     installerKind: "native-installer",
     verifiedPath: "C:/state/ag.verified",
     exportedPath: "C:/Downloads/AG.exe",
@@ -2076,7 +2183,7 @@ test("confirmCloseAndContinue in useLifecycle dismisses dialog immediately and s
     .mockResolvedValueOnce({
       appId: "antigravity-desktop",
       fileName: "AG.exe",
-      waited: false,
+      waited: false, status: "launched",
       exitCode: null,
       portableSyncNote: null,
     });

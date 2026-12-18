@@ -1,4 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Renderer deadlines only. The host independently limits balance requests
+// across windows. Reading its cache on focus must not move these deadlines.
+function createCcaPortalBalanceSchedule() {
+  const intervals = { auto: 5 * 60_000, manual: 5_000, turn: 15_000 };
+  const settleMs = 1_500;
+  let lastRead = -Infinity;
+  let lastResult = -Infinity;
+  function remaining(reason = "auto", since = lastRead) {
+    const start = reason === "turn" ? Math.max(since, lastResult) : since;
+    const elapsed = Date.now() - start;
+    return elapsed < 0 ? 0 : Math.max(0, intervals[reason] - elapsed);
+  }
+  return {
+    remaining,
+    record(reason) {
+      if (reason === "manual" || reason === "turn" || !remaining()) lastRead = Date.now();
+      return lastRead;
+    },
+    observeResult(time) {
+      if (Number.isFinite(time) && time <= Date.now()) lastResult = time;
+    },
+    turnDelay: () => Math.max(settleMs, remaining("turn")),
+    retryDelay: () => Math.max(1_000, remaining()),
+  };
+}
+
 // Shared Shadow DOM bottom-of-sidebar + bottom-left fallback config plugin widget
 // used identically by Antigravity App, Claude Desktop, and Codex Desktop.
 function createCcaUnifiedPortalWidget(adapter) {
@@ -7,6 +33,8 @@ function createCcaUnifiedPortalWidget(adapter) {
 
   const hostId = adapter.hostId || "cca-portal-host";
   const attrPrefix = adapter.attrPrefix || "cca-portal";
+  const panelWidth = 244;
+  const compactButtonWidth = 44;
 
   let popoverOpen = false;
   let layoutRaf = 0;
@@ -246,7 +274,9 @@ function createCcaUnifiedPortalWidget(adapter) {
     style.textContent = [
       ":host{--cca-accent:#f59e0b;--cca-fg:#181a18;--cca-fg-muted:#52564f;--cca-surface:#ffffff;--cca-subtle:#f3f2ee;--cca-hover:rgba(24,26,24,0.07);--cca-active:rgba(24,26,24,0.12);--cca-border:rgba(24,26,24,0.12);--cca-border-strong:rgba(24,26,24,0.24);--cca-pill-bg:#f4f3ef;--cca-pill-hover:#e6e4de;--cca-pill-active:#dad7cf;--cca-shadow:0 10px 28px rgba(0,0,0,0.12),0 2px 6px rgba(0,0,0,0.06);--cca-chip-shadow:0 2px 8px rgba(0,0,0,0.08);--cca-ok:#10b981;--cca-off:#9ca3af;--cca-err:#dc2626;}",
       '.root[data-theme="dark"]{--cca-fg:#eef1f6;--cca-fg-muted:#9ca3af;--cca-surface:#1c1e22;--cca-subtle:rgba(255,255,255,0.07);--cca-hover:rgba(255,255,255,0.11);--cca-active:rgba(255,255,255,0.17);--cca-border:rgba(255,255,255,0.14);--cca-border-strong:rgba(255,255,255,0.26);--cca-pill-bg:rgba(255,255,255,0.07);--cca-pill-hover:rgba(255,255,255,0.15);--cca-pill-active:rgba(255,255,255,0.22);--cca-shadow:0 12px 32px rgba(0,0,0,0.48);--cca-chip-shadow:0 2px 10px rgba(0,0,0,0.34);--cca-err:#f87171;}',
-      ".root{position:fixed;inset:0;pointer-events:none;color:var(--cca-fg);}",
+      ".root{position:fixed;inset:0;pointer-events:none;color:var(--cca-fg);line-height:1.45;--cca-warning:#904600;--cca-ok-text:#08734e;}",
+      '.root[data-theme="dark"]{--cca-warning:#ffc069;--cca-ok-text:#53dca3;}',
+      "button:focus-visible{outline:2px solid var(--cca-fg);outline-offset:1px;}",
       ".trigger{position:fixed;pointer-events:auto;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 7px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--cca-fg-muted);font-family:inherit;font-size:12px;font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;user-select:none;box-sizing:border-box;overflow:hidden;-webkit-app-region:no-drag;transition:background-color 140ms ease,color 140ms ease,border-color 140ms ease,box-shadow 140ms ease;}",
       ".trigger:hover{background:var(--cca-hover);color:var(--cca-fg);}",
       '.trigger[aria-expanded="true"]{background:var(--cca-active);color:var(--cca-fg);}',
@@ -269,20 +299,32 @@ function createCcaUnifiedPortalWidget(adapter) {
       '.slot-dot[data-state="standby"]{background:var(--cca-accent);}',
       '.slot-dot[data-state="unconfigured"]{background:var(--cca-off);}',
       '.slot-dot[data-status="invalid"],.slot-dot[data-status="missing"]{background:var(--cca-err);}',
-      ".panel{display:none;position:fixed;pointer-events:auto;width:244px;padding:10px 12px;border-radius:11px;background:var(--cca-surface);color:var(--cca-fg);border:1px solid var(--cca-border);box-shadow:var(--cca-shadow);font-size:12px;box-sizing:border-box;-webkit-app-region:no-drag;}",
-      ".panel.open{display:flex;flex-direction:column;gap:8px;}",
+      `.panel{display:none;position:fixed;pointer-events:auto;width:${panelWidth}px;padding:10px 12px;border-radius:11px;background:var(--cca-surface);color:var(--cca-fg);border:1px solid var(--cca-border);box-shadow:var(--cca-shadow);font-size:12px;box-sizing:border-box;-webkit-app-region:no-drag;}`,
+      ".panel.open{display:flex;flex-direction:column;gap:8px;max-width:calc(100vw - 16px);overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere;}",
+      ".panel>*{flex-shrink:0;min-width:0;}",
+      ".panel:focus{outline:none;}",
       ".panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:8px;border-bottom:1px solid var(--cca-border);}",
-      ".panel-brand{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13px;min-width:0;}",
+      ".panel-brand{display:inline-flex;align-items:center;gap:6px;border:0;padding:0;background:transparent;color:inherit;font:inherit;font-weight:600;font-size:13px;min-width:0;border-radius:4px;}",
+      ".panel-brand:enabled{cursor:pointer;}",
+      ".panel-brand:enabled:hover span:last-child{text-decoration:underline;text-underline-offset:2px;}",
       ".panel-brand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
       ".badge{font-size:11px;font-weight:500;padding:2px 7px;border-radius:999px;background:var(--cca-subtle);color:var(--cca-fg-muted);flex-shrink:0;}",
-      '.badge[data-state="active"]{color:var(--cca-ok);}',
-      '.badge[data-state="standby"]{color:var(--cca-accent);}',
+      '.badge[data-state="active"]{color:var(--cca-ok-text);}',
+      '.badge[data-state="standby"]{color:var(--cca-warning);}',
       '.badge[data-state="unconfigured"]{color:var(--cca-fg-muted);}',
+      ".panel-head .feedback{flex:none;box-sizing:border-box;max-width:64%;font-family:inherit;font-weight:500;font-size:11px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:0;border-radius:999px;background:var(--cca-subtle);color:var(--cca-fg);padding:2px 7px;}",
+      ".panel-head button.feedback{min-height:0;cursor:pointer;}",
+      ".panel-head button.feedback::after{content:'';display:inline-block;width:5px;height:5px;margin:0 2px 3px 6px;border:solid currentColor;border-width:0 1.4px 1.4px 0;transform:rotate(45deg);}",
+      '.panel-head button.feedback[aria-expanded="true"]::after{transform:rotate(225deg);margin-bottom:0;}',
+      '.feedback[data-tone="ok"]{background:rgba(16,185,129,.1);color:var(--cca-ok-text);}',
+      '.feedback[data-tone="warn"]{background:rgba(245,158,11,.11);color:var(--cca-warning);}',
+      '.feedback[data-tone="error"]{background:rgba(220,38,38,.09);color:var(--cca-err);}',
+      ".feedback-detail{position:absolute;z-index:1;inset:42px 10px auto;max-height:calc(100% - 52px);box-sizing:border-box;overflow:auto;padding:9px 10px;border:1px solid var(--cca-border);border-radius:8px;background:var(--cca-surface);box-shadow:var(--cca-chip-shadow);font-size:12px;line-height:1.5;white-space:pre-line;}",
       ".row{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;}",
       ".muted{color:var(--cca-fg-muted);flex-shrink:0;}",
       ".val{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;}",
-      '.val[data-tone="ok"]{color:var(--cca-ok);}',
-      '.val[data-tone="warn"]{color:var(--cca-accent);font-weight:600;}',
+      '.val[data-tone="ok"]{color:var(--cca-ok-text);}',
+      '.val[data-tone="warn"]{color:var(--cca-warning);font-weight:600;}',
       '.val[data-tone="muted"]{color:var(--cca-fg-muted);font-weight:400;}',
       ".links{display:flex;flex-direction:column;gap:4px;}",
       ".link-btn{display:flex;align-items:center;justify-content:space-between;width:100%;padding:6px 8px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--cca-fg);font-family:inherit;font-size:12px;cursor:pointer;text-align:left;transition:background-color 120ms ease,transform 80ms ease;}",
@@ -294,7 +336,18 @@ function createCcaUnifiedPortalWidget(adapter) {
       ".link-amount{font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}",
       ".link-caption{margin-left:auto;padding:0 6px;white-space:nowrap;flex-shrink:0;}",
       ".link-arrow{color:var(--cca-fg-muted);font-size:11px;flex-shrink:0;}",
-      ".actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:6px;border-top:1px solid var(--cca-border);}",
+      ".actions{display:flex;gap:6px;margin-top:auto;padding-top:6px;border-top:1px solid var(--cca-border);}",
+      `.actions.choices{display:grid;grid-template-columns:minmax(0,1fr) ${compactButtonWidth}px;gap:4px 6px;}`,
+      ".actions.choices .primary{grid-column:1/-1;}",
+      ".actions.choices .cancel{background:transparent;border-color:transparent;color:var(--cca-fg-muted);}",
+      ".panel.confirming .links,.panel.confirming .row{display:none!important;}",
+      ".choice-title{font-size:13px;font-weight:600;margin-top:auto;}",
+      ".panel.confirming:has(.actions.choices){gap:4px;}",
+      ".conversation-toggle{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;min-width:0;padding:0;border:0;border-radius:5px;color:inherit;font:inherit;background:none;cursor:pointer;}",
+      ".conversation-toggle:hover{background:var(--cca-hover);}",
+      ".conversation-toggle .val{margin-left:auto;}",
+      ".conversation-toggle::after{content:'';flex:none;width:5px;height:5px;margin:0 4px 3px 0;border:solid currentColor;border-width:0 1.4px 1.4px 0;transform:rotate(45deg);}",
+      '.conversation-toggle[aria-expanded="true"]::after{transform:rotate(225deg);margin-bottom:-3px;}',
       ".sub-actions{display:none;flex-direction:column;gap:4px;}",
       ".sub-btn{width:100%;padding:6px 9px;border-radius:7px;border:1px solid var(--cca-border);background:var(--cca-pill-bg);color:var(--cca-fg);font-family:inherit;font-size:11.5px;font-weight:500;cursor:pointer;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background-color 120ms ease,border-color 120ms ease,transform 80ms ease;}",
       ".sub-btn:hover:not(:disabled){background:var(--cca-pill-hover);border-color:var(--cca-border-strong);}",
@@ -308,9 +361,26 @@ function createCcaUnifiedPortalWidget(adapter) {
       ".pill.primary{border-color:var(--cca-accent);color:var(--cca-fg);font-weight:600;}",
       ".pill.primary:hover:not(:disabled){background:rgba(245,158,11,0.14);border-color:var(--cca-accent);}",
       ".pill.primary:active:not(:disabled){background:rgba(245,158,11,0.22);border-color:var(--cca-accent);transform:translateY(0.5px) scale(0.985);}",
-      ".pill.full{flex:1 1 100%;}",
       ".pill.compact{flex:0 0 auto;padding:5px 9px;}",
       ".pill:disabled{opacity:0.55;cursor:default;}",
+      ".actions .pill:not(.compact),.sub-btn{white-space:normal;overflow-wrap:anywhere;line-height:1.4;}",
+      `.actions .refresh{position:relative;box-sizing:border-box;flex:0 0 ${compactButtonWidth}px;width:${compactButtonWidth}px;padding:0;}`,
+      '.refresh[data-feedback="busy"]:disabled{opacity:1;cursor:progress;}',
+      '.refresh:not([data-feedback="idle"]){color:transparent;}',
+      '.refresh:not([data-feedback="idle"])::after{content:"";position:absolute;inset:0;margin:auto;box-sizing:border-box;}',
+      '.refresh[data-feedback="busy"]::after{width:14px;height:14px;border:2px solid var(--cca-border-strong);border-top-color:var(--cca-fg);border-radius:50%;animation:cca-refresh-spin .7s linear infinite;}',
+      '@keyframes cca-refresh-spin{to{transform:rotate(360deg)}}',
+      '.actions .pill.switching:disabled{display:inline-flex;align-items:center;justify-content:center;gap:6px;opacity:1;cursor:progress;border-color:var(--cca-accent);color:var(--cca-fg);background:rgba(245,158,11,.11);font-weight:600;white-space:nowrap;}',
+      '.actions .pill.switching::before,.trigger.switching .slot-dot{content:"";flex:none;width:12px;height:12px;box-sizing:border-box;border:2px solid var(--cca-border-strong);border-top-color:var(--cca-accent);background:none;border-radius:50%;animation:cca-refresh-spin .75s linear infinite;}',
+      '.trigger.switching:is([data-cca-layout="collapsed"],[data-cca-layout="expanded-compact"]) .slot-dot{inset:0;margin:auto;width:23px;height:23px;box-shadow:none;}',
+      '.trigger.switching,.panel.switching .badge{color:var(--cca-warning);background:rgba(245,158,11,.11);}',
+      '.switch-stage,.panel:not(.confirming) :is(.note-line,.error-line){position:absolute;overflow:hidden;clip-path:inset(50%);width:1px;height:1px;white-space:nowrap;}',
+      '@media (prefers-reduced-motion:reduce){.actions .pill.switching::before,.trigger.switching .slot-dot{animation:none;}}',
+      '@media (prefers-reduced-motion:reduce){.refresh[data-feedback="busy"]::after{animation:none;}}',
+      '.refresh[data-feedback="success"]::after{width:7px;height:12px;border:solid var(--cca-ok-text);border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg);}',
+      '.refresh[data-feedback="error"]::after{content:"!";width:16px;height:16px;border:1.5px solid currentColor;border-radius:50%;color:var(--cca-err);font:bold 12px/13px sans-serif;}',
+      ".panel button{min-height:28px;}",
+      ".link-btn>span:first-child{min-width:0;}",
       ".note-line{color:var(--cca-fg-muted);font-size:11.5px;line-height:1.4;display:none;}",
       ".error-line{color:var(--cca-err);font-size:11.5px;line-height:1.4;display:none;}",
     ].join("");
@@ -321,28 +391,58 @@ function createCcaUnifiedPortalWidget(adapter) {
 
     const panel = document.createElement("div");
     panel.className = "panel";
+    panel.id = "cca-portal-panel";
+    panel.tabIndex = -1;
     panel.setAttribute(`data-${attrPrefix}-panel`, "1");
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-label", "快捷入口面板");
 
     const panelHead = document.createElement("div");
     panelHead.className = "panel-head";
-    const panelBrand = document.createElement("div");
+    const panelBrand = document.createElement("button");
+    panelBrand.type = "button";
+    panelBrand.disabled = true;
     panelBrand.className = "panel-brand";
     const panelIcon = document.createElement("img");
     panelIcon.className = "brand-icon";
     panelIcon.alt = "";
     const panelGlyph = document.createElement("span");
     panelGlyph.className = "brand-glyph";
+    panelGlyph.setAttribute("aria-hidden", "true");
     panelGlyph.textContent = "C";
     const panelBrandText = document.createElement("span");
     panelBrandText.textContent = "CCA";
     panelBrand.append(panelIcon, panelGlyph, panelBrandText);
     const slotBadge = document.createElement("span");
     slotBadge.className = "badge";
-    slotBadge.setAttribute("data-state", "unconfigured");
-    slotBadge.textContent = "未配置";
-    panelHead.append(panelBrand, slotBadge);
+    slotBadge.setAttribute("data-state", "unknown");
+    slotBadge.textContent = "读取中";
+    const feedback = document.createElement("span");
+    feedback.className = "feedback";
+    feedback.hidden = true;
+    const feedbackBtn = document.createElement("button");
+    feedbackBtn.type = "button";
+    feedbackBtn.className = "feedback";
+    feedbackBtn.hidden = true;
+    const feedbackDetail = document.createElement("div");
+    feedbackDetail.id = "cca-portal-feedback";
+    feedbackDetail.className = "feedback-detail";
+    feedbackDetail.hidden = true;
+    feedbackDetail.tabIndex = 0;
+    feedbackBtn.setAttribute("aria-controls", feedbackDetail.id);
+    feedbackBtn.setAttribute("aria-describedby", feedbackDetail.id);
+    function expandFeedback(open) {
+      feedbackDetail.hidden = !open;
+      feedbackBtn.setAttribute("aria-expanded", String(open));
+    }
+    feedbackBtn.addEventListener("click", () => expandFeedback(feedbackDetail.hidden));
+    panel.addEventListener("pointerdown", e => {
+      if (!feedbackDetail.hidden && e.target !== feedbackBtn && !feedbackDetail.contains(e.target)) expandFeedback(false);
+    });
+    panel.addEventListener("focusout", e => {
+      if (!feedbackDetail.hidden && e.relatedTarget !== feedbackBtn && !feedbackDetail.contains(e.relatedTarget)) expandFeedback(false);
+    });
+    panelHead.append(panelBrand, slotBadge, feedback, feedbackBtn, feedbackDetail);
 
     const routeRow = document.createElement("div");
     routeRow.className = "row";
@@ -351,7 +451,7 @@ function createCcaUnifiedPortalWidget(adapter) {
     routeLabel.textContent = "当前线路";
     const routeText = document.createElement("span");
     routeText.className = "val";
-    routeText.textContent = "官方订阅";
+    routeText.textContent = "正在读取…";
     routeRow.append(routeLabel, routeText);
 
     const conversationRow = document.createElement("div");
@@ -364,6 +464,10 @@ function createCcaUnifiedPortalWidget(adapter) {
     const conversationText = document.createElement("span");
     conversationText.className = "val";
     conversationRow.append(conversationLabel, conversationText);
+    const conversationToggle = document.createElement("button");
+    conversationToggle.type = "button";
+    conversationToggle.className = "conversation-toggle";
+    conversationToggle.setAttribute("aria-expanded", "false");
 
     const balanceRow = document.createElement("div");
     balanceRow.className = "row balance-row";
@@ -380,15 +484,34 @@ function createCcaUnifiedPortalWidget(adapter) {
     linksBox.className = "links";
     linksBox.style.display = "none";
 
+    const choiceTitle = document.createElement("div");
+    choiceTitle.className = "choice-title";
+    choiceTitle.style.display = "none";
     const noteLine = document.createElement("div");
+    noteLine.id = "cca-switch-note";
     noteLine.className = "note-line";
     noteLine.setAttribute("role", "status");
+    const switchStage = document.createElement("span");
+    switchStage.className = "switch-stage";
+    switchStage.setAttribute("role", "status");
+    switchStage.setAttribute("aria-atomic", "true");
+    routeRow.appendChild(switchStage);
 
     const errorLine = document.createElement("div");
     errorLine.className = "error-line";
+    errorLine.setAttribute("role", "alert");
 
     const subActionsBar = document.createElement("div");
     subActionsBar.className = "sub-actions";
+    subActionsBar.id = "cca-conversation-actions";
+    conversationToggle.setAttribute("aria-controls", subActionsBar.id);
+    function expandConversation(expanded) {
+      conversationToggle.setAttribute("aria-expanded", String(expanded));
+      subActionsBar.style.display = expanded ? "flex" : "none";
+    }
+    conversationToggle.addEventListener("click", () => {
+      expandConversation(conversationToggle.getAttribute("aria-expanded") !== "true");
+    });
     const secondaryBtn = document.createElement("button");
     secondaryBtn.type = "button";
     secondaryBtn.className = "sub-btn";
@@ -406,20 +529,22 @@ function createCcaUnifiedPortalWidget(adapter) {
     switchBtn.type = "button";
     switchBtn.className = "pill";
     switchBtn.textContent = "切换网关线路";
+    switchBtn.style.display = "none";
     const confirmBtn = document.createElement("button");
     confirmBtn.type = "button";
     confirmBtn.className = "pill primary";
+    confirmBtn.setAttribute("aria-describedby", noteLine.id);
     confirmBtn.textContent = "确认切换";
     confirmBtn.style.display = "none";
     const confirmSecondaryBtn = document.createElement("button");
     confirmSecondaryBtn.type = "button";
-    confirmSecondaryBtn.className = "pill compact";
-    confirmSecondaryBtn.textContent = "";
+    confirmSecondaryBtn.className = "pill";
+    confirmSecondaryBtn.setAttribute("aria-describedby", noteLine.id);
     confirmSecondaryBtn.style.display = "none";
     confirmSecondaryBtn.setAttribute(`data-${attrPrefix}-confirm-secondary`, "1");
     const cancelBtn = document.createElement("button");
     cancelBtn.type = "button";
-    cancelBtn.className = "pill compact";
+    cancelBtn.className = "pill compact cancel";
     cancelBtn.textContent = "取消";
     cancelBtn.style.display = "none";
     const recoverBtn = document.createElement("button");
@@ -429,20 +554,32 @@ function createCcaUnifiedPortalWidget(adapter) {
     recoverBtn.style.display = "none";
     const refreshBtn = document.createElement("button");
     refreshBtn.type = "button";
-    refreshBtn.className = "pill compact";
+    refreshBtn.className = "pill compact refresh";
     refreshBtn.textContent = "刷新";
+    refreshBtn.setAttribute("aria-live", "polite");
+    function refreshFeedback(feedback) {
+      const label = { idle: "刷新", busy: "刷新中", success: "已刷新", error: "刷新失败" }[feedback];
+      refreshBtn.setAttribute("data-feedback", feedback);
+      refreshBtn.setAttribute("aria-label", label);
+      refreshBtn.setAttribute("aria-busy", String(feedback === "busy"));
+      refreshBtn.title = label;
+    }
+    refreshFeedback("idle");
     actionsBar.append(switchBtn, confirmBtn, confirmSecondaryBtn, cancelBtn, recoverBtn, refreshBtn);
 
-    panel.append(panelHead, routeRow, conversationRow, balanceRow, linksBox, noteLine, errorLine, subActionsBar, actionsBar);
+    panel.append(panelHead, routeRow, conversationRow, balanceRow, linksBox, choiceTitle, noteLine, errorLine, subActionsBar, actionsBar);
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "trigger";
     toggleBtn.setAttribute(`data-${attrPrefix}-toggle`, "1");
-    toggleBtn.setAttribute(`data-${attrPrefix}-slot`, "official");
+    toggleBtn.setAttribute(`data-${attrPrefix}-slot`, "unknown");
     toggleBtn.setAttribute(`data-${attrPrefix}-layout`, "collapsed");
     toggleBtn.setAttribute("data-cca-layout", "collapsed");
     toggleBtn.setAttribute("aria-expanded", "false");
+    toggleBtn.setAttribute("aria-haspopup", "dialog");
+    toggleBtn.setAttribute("aria-controls", panel.id);
+    toggleBtn.setAttribute("aria-label", "账户与线路");
     const triggerIcon = document.createElement("img");
     triggerIcon.className = "brand-icon";
     triggerIcon.alt = "";
@@ -454,8 +591,8 @@ function createCcaUnifiedPortalWidget(adapter) {
     triggerLabel.textContent = "CCA";
     const triggerDot = document.createElement("span");
     triggerDot.className = "slot-dot";
-    triggerDot.setAttribute("data-slot", "official");
-    triggerDot.setAttribute("data-state", "unconfigured");
+    triggerDot.setAttribute("data-slot", "unknown");
+    triggerDot.setAttribute("data-state", "unknown");
     toggleBtn.append(triggerIcon, triggerGlyph, triggerLabel, triggerDot);
 
     root.append(panel, toggleBtn);
@@ -474,7 +611,19 @@ function createCcaUnifiedPortalWidget(adapter) {
 
     function closePopover() {
       if (!popoverOpen) return;
+      expandFeedback(false);
+      if (conversationToggle.isConnected) expandConversation(false);
       notifyOpen(false);
+    }
+
+    function openPopover() {
+      if (destroyed || popoverOpen || !host.isConnected) return;
+      positionLayout();
+      if (currentLayout === "hidden") return;
+      notifyOpen(true);
+      panel.scrollTop = 0;
+      panel.focus({ preventScroll: true });
+      if (typeof adapter.onOpen === "function") void adapter.onOpen();
     }
 
     function applyLayoutAttr(layout) {
@@ -794,6 +943,27 @@ function createCcaUnifiedPortalWidget(adapter) {
       return computeGapsWithMargin(3).filter((g) => g.width >= 26);
     }
 
+    // A renderer may start mid-switch, before it has shown the regular three-link panel.
+    let regularHeight = 225;
+    let keepHeight = false;
+    let availableHeight = Infinity;
+    function fitPanelHeight() {
+      panel.style.minHeight = keepHeight ? Math.min(regularHeight, availableHeight) + "px" : "";
+    }
+
+    // Keep the entire panel reachable even in a zoomed or very short host window.
+    function placePanel(left, triggerTop, triggerBottom, vw, vh) {
+      const above = triggerTop - 8;
+      const below = vh - triggerBottom - 8;
+      const useAbove = above >= below;
+      panel.style.left = Math.max(8, Math.min(left, vw - panelWidth - 8)) + "px";
+      panel.style.bottom = useAbove ? (vh - above) + "px" : "auto";
+      panel.style.top = useAbove ? "auto" : (vh - below) + "px";
+      availableHeight = Math.max(0, Math.max(above, below) - 8);
+      panel.style.maxHeight = availableHeight + "px";
+      fitPanelHeight();
+    }
+
     function placeCollapsedChip(candidates, anchorBtn, vw, vh) {
       applyLayoutAttr("collapsed");
       toggleBtn.style.maxWidth = "";
@@ -819,14 +989,8 @@ function createCcaUnifiedPortalWidget(adapter) {
       }
       toggleBtn.style.right = "auto";
 
-      const panelLeft = Math.max(8, Math.min(leftPx, Math.max(8, vw - 252)));
-      const panelBottom = chosen.useBottom
-        ? Math.max(48, Math.round(chosen.bottom + 38))
-        : Math.max(48, Math.round(vh - topPx + 8));
-      panel.style.left = `${panelLeft}px`;
-      panel.style.bottom = `${panelBottom}px`;
-      panel.style.top = "auto";
-      panel.style.right = "auto";
+      const top = chosen.useBottom ? vh - Math.max(8, Math.round(chosen.bottom)) - 32 : topPx;
+      placePanel(leftPx, top, top + 32, vw, vh);
     }
 
     function positionLayoutInner() {
@@ -883,12 +1047,8 @@ function createCcaUnifiedPortalWidget(adapter) {
           toggleBtn.style.bottom = "auto";
           toggleBtn.style.right = "auto";
 
-          const panelLeft = Math.max(8, Math.round(anchor.sidebarRect.left + 8));
-          const panelBottom = Math.max(44, Math.round(vh - Math.min(anchor.rect.top, topPx) + 8));
-          panel.style.left = `${Math.min(panelLeft, Math.max(8, vw - 252))}px`;
-          panel.style.bottom = `${panelBottom}px`;
-          panel.style.top = "auto";
-          panel.style.right = "auto";
+          placePanel(Math.round(anchor.sidebarRect.left + 8), Math.min(anchor.rect.top, topPx),
+            Math.max(anchor.rect.bottom, topPx + triggerH), vw, vh);
           return;
         }
 
@@ -950,26 +1110,25 @@ function createCcaUnifiedPortalWidget(adapter) {
       toggleBtn.style.top = "auto";
       toggleBtn.style.right = "auto";
 
-      panel.style.left = "12px";
-      panel.style.bottom = "48px";
-      panel.style.top = "auto";
-      panel.style.right = "auto";
+      placePanel(baseLeft, baseTop, baseTop + 32, vw, vh);
     }
 
     function positionLayout() {
-      layoutRaf = 0;
       try {
         positionLayoutInner();
       } catch {}
       if (!destroyed && trackUntil > Date.now() && typeof window.requestAnimationFrame === "function") {
-        layoutRaf = window.requestAnimationFrame(positionLayout);
+        scheduleLayout();
       }
     }
 
     function scheduleLayout() {
       if (layoutRaf || destroyed) return;
       if (typeof window.requestAnimationFrame === "function") {
-        layoutRaf = window.requestAnimationFrame(positionLayout);
+        layoutRaf = window.requestAnimationFrame(() => {
+          layoutRaf = 0;
+          positionLayout();
+        });
       } else {
         positionLayout();
       }
@@ -982,18 +1141,96 @@ function createCcaUnifiedPortalWidget(adapter) {
       scheduleLayout();
     }
 
+    // Keep the normal route and the three links in place. Only confirmations
+    // need the complete explanation inline before the user makes a decision.
+    function showFeedback(state, inRecover) {
+      const error = state?.errorText || "";
+      const note = state?.noteText || "";
+      const full = [error, note].filter(Boolean).join("\n");
+      const summary = error || note;
+      const first = summary.split(/[，。；：！\n]/, 1)[0];
+      const labelOverride = error ? state.errorTitle : state?.feedbackTitle || (inRecover && "切换待核对");
+      const title = labelOverride || (first.length <= 9 ? first : error ? "查看错误详情" : "查看操作提示");
+      const tone = error ? "error" : inRecover || state?.feedbackWarning ? "warn"
+        : note === "对话已复制" ? "ok" : "info";
+      const expandable = Boolean(full && full !== title);
+      if (!expandable || feedbackDetail.textContent !== full) expandFeedback(false);
+      slotBadge.hidden = Boolean(full);
+      feedback.hidden = !full || expandable;
+      feedbackBtn.hidden = !expandable;
+      const label = expandable ? feedbackBtn : feedback;
+      label.dataset.tone = tone;
+      feedback.textContent = expandable ? "" : title;
+      feedbackBtn.textContent = expandable ? title : "";
+      const detail = expandable ? full : "";
+      if (feedbackDetail.textContent !== detail) feedbackDetail.textContent = detail;
+      feedbackBtn.title = expandable ? full : "";
+    }
+
+    function setMessage(line, text) {
+      const message = text || "";
+      if (line.textContent !== message) line.textContent = message;
+      line.style.display = message ? "block" : "none";
+    }
+
+    function setAction(button, label, hint, disabled) {
+      button.textContent = label || "";
+      button.title = hint || "";
+      button.disabled = disabled;
+      button.style.display = label ? "" : "none";
+    }
+
+    // The brand destination is fixed by the distribution, independent of the
+    // conditional account "homepage" action. Never pass a URL from the DOM.
+    let hasWebsite = false;
+    function bindWebAction(button, id) {
+      let opening = false;
+      button.addEventListener("click", async (event) => {
+        if (!event.isTrusted || opening || button.disabled || typeof adapter.onOpenAction !== "function") return;
+        opening = true;
+        button.disabled = true;
+        try {
+          await adapter.onOpenAction(id);
+        } finally {
+          opening = false;
+          button.disabled = button === panelBrand && !hasWebsite;
+        }
+      });
+    }
+    bindWebAction(panelBrand, "website");
+
     function render(state) {
       if (destroyed || !state) return;
+      const actions = Array.isArray(state.actions) ? state.actions : [];
+      const list = actions.filter(item => item.id !== "website");
+      hasWebsite = actions.length !== list.length && typeof adapter.onOpenAction === "function";
+      const busy = Boolean(state.busy);
+      const switching = Boolean(busy && state.switchHint);
+      const inConfirm = !switching && Boolean(state.confirmPending);
+      const inRecover = !switching && !inConfirm && Boolean(state.recoverPending);
+      const hasMessage = Boolean(state.noteText || state.errorText);
+      const transient = inConfirm || inRecover || busy || hasMessage || !list.length || state.activeSlot === "unknown";
+      // Measure before changing the DOM. Never promote a notice, expanded menu or
+      // viewport-clipped panel to the baseline for subsequent steps.
+      if (transient && !keepHeight && popoverOpen && linksBox.childElementCount &&
+          conversationToggle.getAttribute("aria-expanded") !== "true") {
+        const height = panel.getBoundingClientRect().height;
+        if (height > 0 && height < availableHeight) regularHeight = height;
+      }
+      keepHeight = transient;
+      fitPanelHeight();
       const brand = state.brandName || "CCA";
-      const slot = state.activeSlot === "provider" ? "provider" : "official";
+      const slot = state.activeSlot === "provider" || state.activeSlot === "official" ? state.activeSlot : "unknown";
       const gatewayState =
+        slot === "unknown" || state.gatewayState === "unknown" ? "unknown" :
         state.gatewayState === "active" || state.gatewayState === "standby" || state.gatewayState === "unconfigured"
           ? state.gatewayState
           : (slot === "provider" ? "active" : "unconfigured");
       const defaultBadge =
-        gatewayState === "active" ? "使用中" : gatewayState === "standby" ? "未启用" : "未配置";
-      const badgeText = state.slotBadge || defaultBadge;
-      const routeDisplay = state.routeText || (slot === "provider" ? `${brand} 网关` : "官方订阅");
+        gatewayState === "active" ? "使用中" : gatewayState === "standby" ? "未启用" :
+        gatewayState === "unknown" ? "待核实" : "未配置";
+      const badgeText = switching ? "切换中" : state.slotBadge || defaultBadge;
+      const routeDisplay = state.routeText || (slot === "provider" ? `${brand} 网关` : slot === "official" ? "官方订阅" : "暂不可用");
 
       if (state.themeAccent) {
         host.style.setProperty("--cca-accent", state.themeAccent);
@@ -1017,31 +1254,47 @@ function createCcaUnifiedPortalWidget(adapter) {
       // Only display explicitly supplied, unmasked account fields. Never infer usage
       // from remaining credit or the current key's group from a profile nickname.
       const canDisplay = slot === "provider" && gatewayState === "active" && state.amountMasked === false;
+      // Saved account credit is independent of the route. Never use this
+      // exception to reveal the route's usage or key group.
+      const savedBalance = state.savedBalance === true && state.amountMasked === false;
+      const updated = Number.isFinite(state.balanceUpdatedAt) && state.balanceUpdatedAt > 0
+        ? "上次更新 " + new Date(state.balanceUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false }) : "";
       const details = new Map([
-        ["balance", [state.showBalance && !state.separateBalance && state.remainingText, "充值", "剩余额度"]],
+        ["balance", [state.showBalance && !state.separateBalance && state.remainingText,
+          "充值", "剩余额度"]],
         ["usage", [state.usageDisplay, "记录", "用量"]],
         ["keys", [state.groupName, "密钥", "当前分组"]],
       ]);
-      triggerLabel.textContent = brand;
+      triggerLabel.textContent = switching ? "切换中" : brand;
+      toggleBtn.classList.toggle("switching", switching);
+      panel.classList.toggle("switching", switching);
       panelBrandText.textContent = brand;
+      panelBrand.disabled = !hasWebsite;
+      panelBrand.title = hasWebsite ? `打开 ${brand} 官网` : "";
+      panelBrand.setAttribute("aria-label", panelBrand.title || brand);
       slotBadge.textContent = badgeText;
+      showFeedback(inConfirm || switching ? null : state, inRecover);
       slotBadge.setAttribute("data-slot", slot);
       slotBadge.setAttribute("data-state", gatewayState);
       routeLabel.textContent = state.routeLabel || "当前线路";
       routeText.textContent = routeDisplay;
+      routeText.title = routeDisplay;
       triggerDot.setAttribute("data-slot", slot);
       triggerDot.setAttribute("data-state", gatewayState);
       triggerDot.setAttribute("data-status", state.keyStatus || "");
       toggleBtn.setAttribute(`data-${attrPrefix}-slot`, slot);
       toggleBtn.setAttribute(`data-${attrPrefix}-state`, gatewayState);
-      toggleBtn.title = `${brand} · ${badgeText}（${routeDisplay}）`;
+      toggleBtn.title = switching ? `${brand} · ${state.switchHint}` : `${brand} · ${badgeText}（${routeDisplay}）`;
       toggleBtn.setAttribute("aria-label", brand + "（" + badgeText + "）");
 
-      const list = Array.isArray(state.actions) ? state.actions : [];
+      const previousFocus = shadow.activeElement;
+      const actionAttr = `data-${attrPrefix}-action`;
+      const focusedAction = previousFocus?.getAttribute(actionAttr);
       const inlineBalance = list.some(item => item.id === "balance") && !state.separateBalance;
       if (state.showBalance && !inlineBalance) {
         if (revealBtn.parentNode !== balanceRow) balanceRow.appendChild(revealBtn);
         balanceText.textContent = state.balanceText || "账户余额：****";
+        balanceText.title = updated;
         if (state.canToggleMask) {
           revealBtn.textContent = state.amountMasked ? "显示" : "隐藏";
           revealBtn.style.display = "";
@@ -1060,11 +1313,11 @@ function createCcaUnifiedPortalWidget(adapter) {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "link-btn";
-          btn.setAttribute(`data-${attrPrefix}-action`, item.id);
+          btn.setAttribute(actionAttr, item.id);
           const lbl = document.createElement("span");
           const isBalance = inlineBalance && item.id === "balance";
           const [value, caption, description] = details.get(item.id) || [];
-          const text = canDisplay && typeof value === "string" ? value.trim() : "";
+          const text = (canDisplay || (isBalance && savedBalance)) && typeof value === "string" ? value.trim() : "";
           if (text && text.length <= 100 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|sk-|bearer\s|:\/\//i.test(text)) {
             lbl.className = "link-amount";
             lbl.textContent = text;
@@ -1073,6 +1326,10 @@ function createCcaUnifiedPortalWidget(adapter) {
             suffix.className = "link-caption";
             suffix.textContent = caption;
             btn.setAttribute("aria-label", description + " " + text + "，" + caption);
+            if (isBalance && updated) {
+              lbl.title = btn.title = text + " · " + updated;
+              btn.setAttribute("aria-label", btn.getAttribute("aria-label") + "，" + updated);
+            }
             btn.append(lbl, suffix);
           } else {
             lbl.textContent = item.label;
@@ -1080,19 +1337,10 @@ function createCcaUnifiedPortalWidget(adapter) {
           }
           const arrow = document.createElement("span");
           arrow.className = "link-arrow";
+          arrow.setAttribute("aria-hidden", "true");
           arrow.textContent = "↗";
           btn.appendChild(arrow);
-          btn.addEventListener("click", async (e) => {
-            if (e && e.isTrusted === false) return;
-            if (typeof adapter.onOpenAction === "function") {
-              btn.disabled = true;
-              try {
-                await adapter.onOpenAction(item.id);
-              } finally {
-                btn.disabled = false;
-              }
-            }
-          });
+          bindWebAction(btn, item.id);
           if (isBalance && slot === "provider" && state.showBalance && state.canToggleMask) {
             const group = document.createElement("div");
             group.className = "balance-action";
@@ -1109,107 +1357,91 @@ function createCcaUnifiedPortalWidget(adapter) {
         linksBox.style.display = "none";
       }
 
-      if (state.noteText) {
-        noteLine.textContent = state.noteText;
-        noteLine.style.display = "block";
-      } else {
-        noteLine.style.display = "none";
+      if (popoverOpen && (focusedAction || previousFocus === revealBtn)) {
+        const next = focusedAction
+          ? Array.from(linksBox.querySelectorAll("button")).find(btn => btn.getAttribute(actionAttr) === focusedAction)
+          : revealBtn;
+        (next?.isConnected && next.style.display !== "none" ? next : panel).focus({ preventScroll: true });
       }
+
+      setMessage(noteLine, state.noteText);
+      setMessage(errorLine, state.errorText);
 
       if (state.conversationText) {
         conversationLabel.textContent = state.conversationLabel || "当前对话";
         conversationText.textContent = state.conversationText;
+        conversationText.title = state.conversationText;
         conversationText.setAttribute("data-tone", state.conversationTone || "");
         conversationRow.style.display = "flex";
       } else {
+        conversationText.textContent = "";
+        conversationText.title = "";
         conversationRow.style.display = "none";
       }
 
-      if (state.errorText) {
-        errorLine.textContent = state.errorText;
-        errorLine.style.display = "block";
-      } else {
-        errorLine.style.display = "none";
-      }
+      adapterBusy = busy;
+      const canSwitch = slot !== "unknown" && state.allowSwitch !== false;
 
-      const busy = Boolean(state.busy);
-      const inConfirm = Boolean(state.confirmPending);
-      const inRecover = Boolean(state.recoverPending);
-      const canSwitch = state.allowSwitch !== false;
-
-      if (!inConfirm && !inRecover && (state.secondaryActionLabel || state.tertiaryActionLabel)) {
-        if (state.secondaryActionLabel) {
-          secondaryBtn.textContent = state.secondaryActionLabel;
-          secondaryBtn.title = state.secondaryActionHint || "";
-          secondaryBtn.classList.toggle("highlight", Boolean(state.secondaryActionHighlight));
-          secondaryBtn.disabled = busy || Boolean(state.secondaryActionDisabled);
-          secondaryBtn.style.display = "";
+      const hasSubActions = !inConfirm && !inRecover && Boolean(state.secondaryActionLabel || state.tertiaryActionLabel);
+      const hasConversationMenu = hasSubActions && Boolean(state.conversationText);
+      if (hasConversationMenu !== conversationToggle.isConnected) {
+        expandConversation(false);
+        if (hasConversationMenu) {
+          conversationToggle.append(conversationLabel, conversationText);
+          conversationRow.replaceChildren(conversationToggle);
+          conversationRow.after(subActionsBar);
         } else {
-          secondaryBtn.style.display = "none";
+          conversationRow.replaceChildren(conversationLabel, conversationText);
+          actionsBar.before(subActionsBar);
         }
-        if (state.tertiaryActionLabel) {
-          tertiaryBtn.textContent = state.tertiaryActionLabel;
-          tertiaryBtn.title = state.tertiaryActionHint || "";
-          tertiaryBtn.disabled = busy || Boolean(state.tertiaryActionDisabled);
-          tertiaryBtn.style.display = "";
-        } else {
-          tertiaryBtn.style.display = "none";
-        }
-        subActionsBar.style.display = "flex";
-      } else {
-        subActionsBar.style.display = "none";
       }
+      setAction(secondaryBtn, state.secondaryActionLabel, state.secondaryActionHint, busy);
+      setAction(tertiaryBtn, state.tertiaryActionLabel, state.tertiaryActionHint, busy);
+      secondaryBtn.classList.toggle("highlight", Boolean(state.secondaryActionHighlight));
+      subActionsBar.style.display = hasSubActions && (!hasConversationMenu ||
+        conversationToggle.getAttribute("aria-expanded") === "true") ? "flex" : "none";
 
-      if (inConfirm) {
-        switchBtn.style.display = "none";
-        recoverBtn.style.display = "none";
-        confirmBtn.style.display = "";
-        confirmBtn.textContent = state.confirmLabel || "确认切换";
-        confirmBtn.title = state.confirmHint || "";
-        confirmBtn.disabled = busy;
-        if (state.confirmSecondaryLabel) {
-          confirmBtn.classList.add("full");
-          confirmSecondaryBtn.textContent = state.confirmSecondaryLabel;
-          confirmSecondaryBtn.title = state.confirmSecondaryHint || "";
-          confirmSecondaryBtn.classList.remove("compact");
-          confirmSecondaryBtn.style.display = "";
-          confirmSecondaryBtn.disabled = busy;
-        } else {
-          confirmBtn.classList.remove("full");
-          confirmSecondaryBtn.style.display = "none";
-        }
-        cancelBtn.style.display = "";
-        cancelBtn.disabled = busy;
-      } else if (inRecover) {
-        switchBtn.style.display = "none";
-        confirmBtn.style.display = "none";
-        confirmSecondaryBtn.style.display = "none";
-        cancelBtn.style.display = "none";
-        recoverBtn.style.display = "";
-        recoverBtn.disabled = busy;
+      const hasChoices = inConfirm && Boolean(state.confirmSecondaryLabel);
+      panel.classList.toggle("confirming", inConfirm);
+      actionsBar.classList.toggle("choices", hasChoices);
+      choiceTitle.style.display = inConfirm ? "" : "none";
+      choiceTitle.textContent = inConfirm ? (hasChoices ? "如何处理旧会话？" : "确认切换线路？") : "";
+      setAction(confirmBtn, inConfirm && (state.confirmLabel || "确认切换"), state.confirmHint, busy);
+      setAction(confirmSecondaryBtn, hasChoices && state.confirmSecondaryLabel, state.confirmSecondaryHint, busy);
+      cancelBtn.style.display = inConfirm ? "" : "none";
+      cancelBtn.disabled = busy;
+      recoverBtn.style.display = inRecover ? "" : "none";
+      recoverBtn.disabled = busy;
+      switchBtn.style.display = !inConfirm && !inRecover && (canSwitch || switching) ? "" : "none";
+      switchBtn.textContent = switching ? "正在切换，请勿关闭"
+        : slot === "provider" ? "切回官方订阅" : `切换至 ${brand} 网关`;
+      switchBtn.disabled = busy;
+
+      switchBtn.classList.toggle("switching", switching);
+      switchBtn.setAttribute("aria-busy", String(switching));
+      // Announce phase changes without adding a visible row.
+      const hint = switching ? state.switchHint : "";
+      if (switchStage.textContent !== hint) switchStage.textContent = hint;
+      if (switching) {
+        switchBtn.title = hint;
+        switchBtn.setAttribute("aria-label", `正在切换至${routeDisplay}，${hint}`);
       } else {
-        confirmBtn.style.display = "none";
-        confirmSecondaryBtn.style.display = "none";
-        cancelBtn.style.display = "none";
-        recoverBtn.style.display = "none";
-        switchBtn.style.display = canSwitch ? "" : "none";
-        switchBtn.textContent = state.switchLabel || (slot === "provider" ? "切回官方订阅" : `切换至 ${brand} 网关`);
-        switchBtn.disabled = busy || Boolean(state.switchDisabled);
+        switchBtn.removeAttribute("aria-label");
+        switchBtn.removeAttribute("title");
       }
-
       refreshBtn.disabled = busy || refreshingLocal;
       refreshBtn.style.display = inConfirm ? "none" : "";
+      if (popoverOpen && !busy && previousFocus && actionsBar.contains(previousFocus) && previousFocus.style.display === "none") {
+        // When the set of actions changes, keep Enter from immediately committing a switch.
+        (inConfirm ? cancelBtn : inRecover ? recoverBtn : canSwitch && !switchBtn.disabled ? switchBtn : panel).focus();
+      }
       scheduleLayout();
     }
 
     toggleBtn.addEventListener("click", (e) => {
       if (e && e.isTrusted === false) return;
-      const next = !popoverOpen;
-      notifyOpen(next);
-      if (next) {
-        positionLayout();
-        if (typeof adapter.onOpen === "function") void adapter.onOpen();
-      }
+      if (popoverOpen) closePopover();
+      else openPopover();
     });
 
     revealBtn.addEventListener("click", (e) => {
@@ -1219,18 +1451,21 @@ function createCcaUnifiedPortalWidget(adapter) {
 
     let refreshFeedbackTimer = 0;
     let refreshingLocal = false;
+    let adapterBusy = false;
 
     refreshBtn.addEventListener("click", async (e) => {
       if (e && e.isTrusted === false) return;
-      if (refreshingLocal) return;
+      if (refreshingLocal || adapterBusy) return;
       refreshingLocal = true;
       clearTimeout(refreshFeedbackTimer);
       refreshBtn.disabled = true;
-      refreshBtn.textContent = "刷新中…";
+      refreshFeedback("busy");
       const started = Date.now();
+      // A superseded request (null) should not announce success or failure.
+      let result = false;
       try {
         if (typeof adapter.onRefresh === "function") {
-          await Promise.resolve(adapter.onRefresh());
+          result = await adapter.onRefresh();
         }
       } catch {}
       const elapsed = Date.now() - started;
@@ -1239,11 +1474,11 @@ function createCcaUnifiedPortalWidget(adapter) {
       }
       if (destroyed) return;
       refreshingLocal = false;
-      refreshBtn.disabled = false;
-      refreshBtn.textContent = "已刷新";
+      refreshBtn.disabled = adapterBusy;
+      refreshFeedback(result === null ? "idle" : result === false ? "error" : "success");
       refreshFeedbackTimer = setTimeout(() => {
         if (!destroyed && !refreshingLocal) {
-          refreshBtn.textContent = "刷新";
+          refreshFeedback("idle");
         }
       }, 900);
     });
@@ -1295,7 +1530,15 @@ function createCcaUnifiedPortalWidget(adapter) {
     const onTransition = () => trackLayoutWindow(480);
     const onKeyDown = (e) => {
       if (e && e.key === "Escape" && popoverOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!feedbackDetail.hidden) {
+          expandFeedback(false);
+          feedbackBtn.focus({ preventScroll: true });
+          return;
+        }
         closePopover();
+        toggleBtn.focus({ preventScroll: true });
       }
       if (e && (e.ctrlKey || e.metaKey || e.altKey)) {
         trackLayoutWindow(480);
@@ -1340,12 +1583,13 @@ function createCcaUnifiedPortalWidget(adapter) {
 
     positionLayout();
     if (typeof adapter.onMounted === "function") {
-      adapter.onMounted({ render, positionLayout, closePopover, isOpen: () => popoverOpen, host });
+      adapter.onMounted({ render, positionLayout, openPopover, closePopover, isOpen: () => popoverOpen, host });
     }
 
     return {
       render,
       positionLayout,
+      openPopover,
       closePopover,
       destroy() {
         destroyed = true;

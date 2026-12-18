@@ -17,6 +17,7 @@ fn main() {
         match arg.as_str() {
             "--standalone-app" => standalone_app = true,
             "--zh-tw" => locale = PackLocale::ZhTw,
+            "--zh-hk" => locale = PackLocale::ZhHk,
             "--brand-mode" => {
                 let value = args.next().expect("missing value after --brand-mode");
                 brand_mode = match value.as_str() {

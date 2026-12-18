@@ -770,8 +770,7 @@ fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
     assert_eq!(mismatch.code, ErrorCode::PreconditionFailed);
     assert!(probe.calls.lock().unwrap().is_empty());
 
-    let observed_phases: std::sync::Arc<Mutex<Vec<(Option<String>, OperationPhase, QuitPolicy)>>> =
-        std::sync::Arc::new(Mutex::new(Vec::new()));
+    let observed_phases = std::sync::Arc::new(Mutex::new(Vec::new()));
     let observed_ref = std::sync::Arc::clone(&observed_phases);
     coord.operation_tracker.set_phase_observer(Some(
         move |snap: &ActiveOperationSnapshot, policy: &QuitPolicy| {

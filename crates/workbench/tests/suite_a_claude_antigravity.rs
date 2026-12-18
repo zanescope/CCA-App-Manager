@@ -1582,7 +1582,15 @@ fn guarded_localization_keeps_signing_cancellable_and_cleans_up_failed_preparati
                     b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict></dict></plist>",
                 )
                 .unwrap();
-                fs::remove_file(target.install_root.join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework")).unwrap();
+                // A complete Framework without an integrity slot can still be
+                // signed. Removing just its executable models a damaged bundle.
+                fs::write(
+                    target.install_root.join(
+                        "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework",
+                    ),
+                    b"fixture framework without an active slot",
+                )
+                .unwrap();
             }
             let original = snapshot_dir_sha256(&target.install_root, false).unwrap();
             let coordinator = Arc::new_cyclic(|weak| {

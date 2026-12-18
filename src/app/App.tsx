@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import { FlavorProvider, useFlavor } from "./FlavorContext";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
+import { CcSwitchImportWarning } from "../features/connections/CcSwitchImportWarning";
 import { availablePortalClients, ClientPortalPage } from "../features/connections/ClientPortalPage";
 import { OperationProgressBar } from "./OperationProgressBar";
 import { AdvancedToolsPage, type AdvancedSectionKey } from "../features/advanced/AdvancedToolsPage";
@@ -505,6 +506,7 @@ function Workbench() {
 
   const floatingToasts = (
     <div className="toast-stack" aria-label="系统通知" aria-live="polite">
+      <CcSwitchImportWarning />
       <OperationProgressBar />
       {notifications.length > 2 && (
         <div className="toast-clear-row">

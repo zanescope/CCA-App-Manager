@@ -6,10 +6,8 @@
 
 import crypto from "node:crypto";
 
-export const ALLOWED_APP_KINDS = new Set(["desktop", "cli"]);
-export const ALLOWED_INSTALLER_KINDS = new Set(["portable-zip", "native-installer", "cli-binary"]);
-export const ALLOWED_PLATFORMS = new Set(["windows-x64", "macos-arm64", "macos-x64", "linux-x64"]);
-export const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+import { ALLOWED_APP_KINDS, ALLOWED_INSTALLER_KINDS, ALLOWED_PLATFORMS, SHA256_RE, catalogEntry, catalogSource, addReleaseHosts } from "./catalog-entry.mjs";
+export { ALLOWED_APP_KINDS, ALLOWED_INSTALLER_KINDS, ALLOWED_PLATFORMS, SHA256_RE, catalogEntry, catalogSource };
 
 export function normalizeBaseUrl(rawUrl) {
   const trimmed = String(rawUrl || "").trim();
@@ -100,61 +98,18 @@ export function buildCatalogArtifacts({
   const checksumRows = [];
 
   for (const raw of entries) {
-    const id = String(raw.id || "").trim();
-    const version = String(raw.version || "").trim();
-    const kind = String(raw.kind || "").trim();
-    const platform = String(raw.platform || "").trim();
-    const installerKind = String(raw.installerKind || "").trim();
-    const sizeBytes = Number(raw.sizeBytes);
-    const sha256 = String(raw.sha256 || "").trim().toLowerCase();
+    const appEntry = catalogEntry({ ...raw, sizeBytes: Number(raw.sizeBytes) }, seenSlots);
+    const { id, version, platform, sha256, sources } = appEntry;
     const fileName = String(raw.fileName || "").trim();
     const objectKey = raw.objectKey ? sanitizeObjectKey(raw.objectKey) : null;
     const releaseTag = String(raw.releaseTag || `${id}-${version}`).trim();
 
-    if (!id || !version) throw new Error("Artifact entry missing id or version.");
-    if (!ALLOWED_APP_KINDS.has(kind)) throw new Error(`Invalid app kind for ${id}: ${kind}`);
-    if (!ALLOWED_PLATFORMS.has(platform)) throw new Error(`Unsupported platform for ${id}: ${platform}`);
-    if (!ALLOWED_INSTALLER_KINDS.has(installerKind)) {
-      throw new Error(`Invalid installerKind for ${id}: ${installerKind}`);
-    }
-    if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) {
-      throw new Error(`Invalid sizeBytes for ${id}: ${raw.sizeBytes}`);
-    }
-    if (!SHA256_RE.test(sha256)) {
-      throw new Error(`Invalid 64-hex sha256 for ${id}: ${raw.sha256}`);
-    }
-    const slotKey = `${id}:${version}:${platform}`;
-    if (seenSlots.has(slotKey)) {
-      throw new Error(`Duplicate catalog slot: ${slotKey}`);
-    }
-    seenSlots.add(slotKey);
-
-    const sources = [];
     let nextPriority = 1;
 
     // Explicit custom sources provided directly on the entry take priority if caller specifies them
     if (Array.isArray(raw.sources) && raw.sources.length > 0) {
-      for (const src of raw.sources) {
-        const parsed = new URL(String(src.url || "").trim());
-        if (parsed.protocol !== "https:") {
-          throw new Error(`Source URL for ${id} must use https://: ${src.url}`);
-        }
-        const entrySrc = {
-          kind: String(src.kind || "mirror").trim() || "mirror",
-          priority: Number.isInteger(src.priority) ? src.priority : nextPriority++,
-          url: parsed.toString(),
-        };
-        if (src.regionHint) entrySrc.regionHint = String(src.regionHint).trim();
-        sources.push(entrySrc);
-        const hostLower = parsed.hostname.toLowerCase();
-        if (hostLower === "github.com") {
-          redirectHosts.add("objects.githubusercontent.com");
-          redirectHosts.add("release-assets.githubusercontent.com");
-        } else if (hostLower === "gitcode.com" || hostLower === "api.gitcode.com") {
-          redirectHosts.add("api.gitcode.com");
-          redirectHosts.add("gitcode.com");
-          redirectHosts.add("file-cdn.gitcode.com");
-        }
+      for (const [index, src] of raw.sources.entries()) {
+        sources.push(catalogSource(src, index, "mirror", id, redirectHosts));
       }
     } else {
       // Track 2: Self-hosted Cloudflare Worker geo-routed mirror (CN -> OSS/COS 302, global -> R2)
@@ -174,9 +129,7 @@ export function buildCatalogArtifacts({
           priority: nextPriority++,
           url: `https://api.gitcode.com/api/v5/repos/${cleanGitcodeRepo}/releases/${encodeURIComponent(releaseTag)}/attach_files/${encodeURIComponent(fileName)}/download`,
         });
-        redirectHosts.add("api.gitcode.com");
-        redirectHosts.add("gitcode.com");
-        redirectHosts.add("file-cdn.gitcode.com");
+        addReleaseHosts(redirectHosts, "api.gitcode.com");
       }
       // Track 1: Public GitHub Mirror Releases (works direct globally AND with GitHub proxy prefixes)
       if (cleanGithubRepo && fileName) {
@@ -186,8 +139,7 @@ export function buildCatalogArtifacts({
           priority: nextPriority++,
           url: `https://github.com/${cleanGithubRepo}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(fileName)}`,
         });
-        redirectHosts.add("objects.githubusercontent.com");
-        redirectHosts.add("release-assets.githubusercontent.com");
+        addReleaseHosts(redirectHosts, "github.com");
       }
       // Optional direct official upstream fallback URL
       if (includeOfficialFallback && raw.upstreamUrl) {
@@ -205,23 +157,10 @@ export function buildCatalogArtifacts({
 
     if (sources.length === 0) {
       throw new Error(
-        `Entry ${slotKey} produced zero download sources (configure workerBaseUrl+objectKey, githubRepo+fileName, or explicit sources).`,
+        `Entry ${id}:${version}:${platform} produced zero download sources (configure workerBaseUrl+objectKey, githubRepo+fileName, or explicit sources).`,
       );
     }
 
-    const appEntry = {
-      id,
-      kind,
-      platform,
-      version,
-      installerKind,
-      sizeBytes,
-      sha256,
-      sources,
-    };
-    if (raw.releaseNotesUrl) appEntry.releaseNotesUrl = String(raw.releaseNotesUrl).trim();
-    if (raw.systemProductId) appEntry.systemProductId = String(raw.systemProductId).trim();
-    if (raw.binaryName) appEntry.binaryName = String(raw.binaryName).trim();
     apps.push(appEntry);
 
     checksumRows.push(`${sha256}  ${objectKey || fileName || `${id}-${version}-${platform}`}`);

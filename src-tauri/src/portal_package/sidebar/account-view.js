@@ -16,7 +16,7 @@
   let statusId, statusDeadline = 0, validUntil = 0, nextRead = 0;
   // The local server advertises its route on account replies. Before the first
   // heartbeat, keep the existing external-link behavior for other platforms.
-  let statusViaTool = !/mac|linux/i.test(globalThis.navigator?.platform ?? '');
+  let statusViaTool = !/linux/i.test(globalThis.navigator?.platform ?? '');
 
   const now = () => performance.now();
   const visible = () => document.visibilityState === 'visible' && document.hasFocus();

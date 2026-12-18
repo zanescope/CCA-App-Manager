@@ -148,14 +148,61 @@ impl PathGuard {
 
     pub fn set_scan(
         &self,
-        mut roots: Vec<DetectedRoot>,
-        mut targets: Vec<InstallTargetFiles>,
+        roots: Vec<DetectedRoot>,
+        targets: Vec<InstallTargetFiles>,
     ) -> Result<(), WorkbenchError> {
         let mut inventory = self
             .installations
             .lock()
             .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
         *inventory = ScanInventory::default();
+        *inventory = Self::normalized_scan(roots, targets)?;
+        Ok(())
+    }
+
+    /// Replace only the native detector's inventory for one client. Revoke
+    /// stale bindings even when the new scan fails validation.
+    pub(crate) fn set_app_scan(
+        &self,
+        app: &str,
+        roots: Vec<DetectedRoot>,
+        targets: Vec<InstallTargetFiles>,
+    ) -> Result<(), WorkbenchError> {
+        let mut inventory = self
+            .installations
+            .lock()
+            .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
+        inventory.roots.retain(|r| r.app != app);
+        inventory.targets.retain(|t| t.app != app);
+        if roots.iter().any(|r| r.app != app) || targets.iter().any(|t| t.app != app) {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "安装目录清单中包含其他客户端",
+            ));
+        }
+        let next = Self::normalized_scan(roots, targets)?;
+        // Check both directions under the same lock as publication. An
+        // earlier portable-path preflight may race another client's scan.
+        for root in &next.roots {
+            if inventory.roots.iter().chain(&next.roots).any(|other| {
+                root.read_only != other.read_only
+                    && (root.path.starts_with(&other.path) || other.path.starts_with(&root.path))
+            }) {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "目标目录与只读商店安装目录重叠，已拒绝写入。",
+                ));
+            }
+        }
+        inventory.roots.extend(next.roots);
+        inventory.targets.extend(next.targets);
+        Ok(())
+    }
+
+    fn normalized_scan(
+        mut roots: Vec<DetectedRoot>,
+        mut targets: Vec<InstallTargetFiles>,
+    ) -> Result<ScanInventory, WorkbenchError> {
         for root in &mut roots {
             root.path = normalize_for_prefix(&root.path)?;
         }
@@ -183,8 +230,7 @@ impl PathGuard {
                 }
             }
         }
-        *inventory = ScanInventory { roots, targets };
-        Ok(())
+        Ok(ScanInventory { roots, targets })
     }
 
     /// Register a newly prepared writable installation (such as a Codex portable copy cloned
@@ -422,6 +468,81 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn installation(app: &str, path: PathBuf) -> (DetectedRoot, InstallTargetFiles) {
+        let root = DetectedRoot {
+            app: app.into(),
+            path: path.clone(),
+            read_only: false,
+        };
+        let files = InstallTargetFiles {
+            app: app.into(),
+            primary_asar: path.join("resources/app.asar"),
+            secondary_asar: None,
+            exe_path: Some(path.join("client.exe")),
+            install_root: path,
+            explicit_app_version: None,
+        };
+        (root, files)
+    }
+
+    #[test]
+    fn app_scan_replaces_only_that_clients_roots_and_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = PathGuard::empty();
+        let (old, a) = installation("claude", dir.path().join("old"));
+        let (other, b) = installation("codex", dir.path().join("codex"));
+        let (new, c) = installation("claude", dir.path().join("new"));
+        guard
+            .set_scan(vec![old.clone(), other], vec![a.clone(), b.clone()])
+            .unwrap();
+        guard
+            .set_app_scan("claude", vec![new.clone()], vec![c.clone()])
+            .unwrap();
+        assert!(guard.validate_allowed(&old.path).is_err());
+        assert!(guard
+            .installation_by_asar("claude", &a.primary_asar)
+            .is_err());
+        assert!(guard
+            .installation_by_asar("claude", &c.primary_asar)
+            .is_ok());
+        assert!(guard.installation_by_asar("codex", &b.primary_asar).is_ok());
+
+        let mut escaped = c;
+        escaped.exe_path = Some(dir.path().join("outside.exe"));
+        assert!(guard
+            .set_app_scan("claude", vec![new.clone()], vec![escaped])
+            .is_err());
+        assert!(guard.validate_allowed(&new.path).is_err());
+        assert!(guard.installation_by_root("claude", &new.path).is_none());
+        assert!(guard.installation_by_asar("codex", &b.primary_asar).is_ok());
+    }
+
+    #[test]
+    fn app_scan_rejects_foreign_entries_and_read_only_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = PathGuard::empty();
+        let store = dir.path().join("store/codex");
+        guard.register_read_only_root("codex", &store).unwrap();
+        let (foreign, files) = installation("codex", dir.path().join("foreign"));
+        assert!(guard.set_app_scan("claude", vec![foreign], vec![]).is_err());
+        let (local, _) = installation("claude", files.install_root.clone());
+        assert!(guard
+            .set_app_scan("claude", vec![local], vec![files])
+            .is_err());
+        for path in [
+            store.clone(),
+            store.join("nested"),
+            dir.path().join("store"),
+        ] {
+            let (root, target) = installation("claude", path);
+            assert!(guard
+                .set_app_scan("claude", vec![root], vec![target])
+                .is_err());
+        }
+        assert_eq!(guard.snapshot_roots().len(), 1);
+        assert!(guard.install_root(&store).unwrap().read_only);
+    }
 
     #[test]
     fn path_guard_allows_registered_subtree_and_blocks_traversal_and_outside_paths() {

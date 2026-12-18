@@ -149,10 +149,34 @@ impl TreeStamp {
     }
 }
 
+// Only the static byte checks are reusable. These paths are never persisted
+// and every OS trust decision must be requested again on the current files.
+struct SignedTree {
+    stamp: TreeStamp,
+    digest: String,
+    files: Vec<PathBuf>,
+}
+
+impl SignedTree {
+    fn matches(&self, path: &Path, verify: &dyn Fn(&Path) -> bool) -> bool {
+        let sidecar = asar_core::parser::unpacked_sidecar_dir(path);
+        let Ok(root) = fs::canonicalize(&sidecar) else {
+            return false;
+        };
+        self.files.iter().all(|file| {
+            let Ok(relative) = file.strip_prefix(&root) else {
+                return false;
+            };
+            self.stamp.files.contains_key(&sidecar.join(relative)) && verify(file)
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct ScanDigestCache {
     files: Mutex<HashMap<PathBuf, FileFacts>>,
     trees: Mutex<HashMap<PathBuf, (TreeStamp, String)>>,
+    signed_trees: Mutex<HashMap<PathBuf, std::sync::Arc<SignedTree>>>,
     #[cfg(windows)]
     disk: persistent::Storage,
 }
@@ -169,10 +193,11 @@ impl ScanDigestCache {
         path: &Path,
         header: &str,
         blockmap: Option<(&Path, &str)>,
-        check: impl FnOnce() -> asar_core::Result<(Option<String>, bool)>,
+        verify_pe: &dyn Fn(&Path) -> bool,
+        check: impl FnOnce(&dyn Fn(&Path) -> bool) -> asar_core::Result<(Option<String>, bool)>,
     ) -> asar_core::Result<Option<String>> {
         let Some(before) = TreeStamp::read(path, header, blockmap) else {
-            return check().map(|v| v.0);
+            return check(verify_pe).map(|v| v.0);
         };
         {
             let trees = self.trees.lock().unwrap_or_else(|e| e.into_inner());
@@ -182,9 +207,43 @@ impl ScanDigestCache {
                 }
             }
         }
-        let (digest, reusable) = check()?;
+        let existing = self
+            .signed_trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned();
+        if let Some(tree) = existing {
+            if tree.stamp == before
+                && tree.matches(path, verify_pe)
+                && TreeStamp::read(path, header, blockmap).as_ref() == Some(&before)
+            {
+                return Ok(Some(tree.digest.clone()));
+            }
+        }
+        let signed = std::cell::RefCell::new(Vec::new());
+        let (digest, reusable) = check(&|file| {
+            signed.borrow_mut().push(file.to_owned());
+            verify_pe(file)
+        })?;
         if let Some(value) = &digest {
             if reusable && TreeStamp::read(path, header, blockmap).as_ref() == Some(&before) {
+                let files = signed.into_inner();
+                if !files.is_empty() {
+                    let mut trees = self.signed_trees.lock().unwrap_or_else(|e| e.into_inner());
+                    if trees.len() >= 12 && !trees.contains_key(path) {
+                        trees.clear();
+                    }
+                    trees.insert(
+                        path.to_owned(),
+                        std::sync::Arc::new(SignedTree {
+                            stamp: before,
+                            digest: value.clone(),
+                            files,
+                        }),
+                    );
+                    return Ok(digest);
+                }
                 let mut trees = self.trees.lock().unwrap_or_else(|e| e.into_inner());
                 if trees.len() >= 12 && !trees.contains_key(path) {
                     trees.clear();
@@ -281,6 +340,53 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     #[test]
+    fn signed_tree_reuses_only_static_checks_and_rechecks_trust_and_stamps() {
+        use std::cell::Cell;
+        let root = std::env::temp_dir().join(tx_engine::next_tx_id("cca-signed-tree"));
+        let path = root.join("app.asar");
+        let folder = asar_core::parser::unpacked_sidecar_dir(&path);
+        fs::create_dir_all(&folder).unwrap();
+        let member = folder.join("binding.node");
+        fs::write(&member, b"one").unwrap();
+        let canonical = fs::canonicalize(&member).unwrap();
+        let cache = ScanDigestCache::default();
+        let scans = Cell::new(0);
+        let trust_calls = Cell::new(0);
+        let verify = |valid: bool, change: bool| {
+            let mutate = Cell::new(change);
+            cache.verified_tree(
+                &path,
+                "header",
+                None,
+                &|p| {
+                    assert_eq!(p, canonical);
+                    trust_calls.set(trust_calls.get() + 1);
+                    if mutate.replace(false) {
+                        fs::write(&member, b"changed").unwrap();
+                    }
+                    valid
+                },
+                |check| {
+                    scans.set(scans.get() + 1);
+                    if !check(&canonical) {
+                        return Err(asar_core::AsarError::InvalidArchive("trust denied".into()));
+                    }
+                    Ok((asar_core::compute_unpacked_tree_digest(&path)?, true))
+                },
+            )
+        };
+        let first = verify(true, false).unwrap();
+        assert_eq!(first, verify(true, false).unwrap());
+        assert_eq!((scans.get(), trust_calls.get()), (1, 2));
+        assert!(verify(false, false).is_err());
+        assert_eq!(scans.get(), 2);
+        assert_ne!(first, verify(true, true).unwrap());
+        assert_eq!(scans.get(), 3);
+        assert!(cache.trees.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tree_cache_requires_unchanged_files_header_and_store_proof() {
         let root = std::env::temp_dir().join(tx_engine::next_tx_id("cca-tree-scan"));
         let path = root.join("app.asar");
@@ -292,7 +398,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let verify = |header, xml, reusable| {
             cache
-                .verified_tree(&path, header, Some((&root, xml)), || {
+                .verified_tree(&path, header, Some((&root, xml)), &|_| false, |_| {
                     calls.set(calls.get() + 1);
                     Ok((asar_core::compute_unpacked_tree_digest(&path)?, reusable))
                 })

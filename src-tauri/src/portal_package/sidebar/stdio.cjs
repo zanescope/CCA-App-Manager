@@ -15,7 +15,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line =
     if (response?.result && request.method === 'tools/call' && account && request.params.name === account.tool.name) {
       account.read(catalog.bridgeId, account.intent(request.params.arguments)).then(reply => {
         response.result._meta = { ...response.result._meta, 'cca/portalAccount': reply?.value ?? null,
-          'cca/portalSession': reply?.session ?? null, 'cca/statusPageViaTool': process.platform === 'win32' };
+          'cca/portalSession': reply?.session ?? null, 'cca/statusPageViaTool': routes.some(r => r.tool.name === 'open_codex_status_page') };
         write(response);
       });
       return;

@@ -5,9 +5,14 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+mod analysis_cache;
+pub use analysis_cache::configure_analysis_cache;
 pub mod audit_store;
 pub mod claude_protocol;
 mod client_adapter;
+pub mod compatibility;
+pub mod compatibility_feed;
+pub use compatibility::{ClientCompatibility, CompatibilityReport, ConfigPluginAction};
 pub mod config_health;
 pub mod coordinator;
 pub mod deep_clean;
@@ -30,9 +35,11 @@ pub mod signature_registry;
 pub mod store_upgrade;
 pub mod verification;
 
+pub use adapter_antigravity::portal_patch::AntigravityPortalConfig;
 pub use adapter_antigravity::{
     AntigravityGatewayRoute, AntigravityGatewayWireProtocol, BrandTitleMode,
 };
+pub use adapter_claude::ClaudePortalConfig;
 pub use adapter_claude::{format_claude_statusline, ClaudeStatusLineInput, CCA_STATUSLINE_MARKER};
 pub use adapter_codex::account_portal::{
     AccountSidebarAssets, AccountSidebarBalanceCurrency, AccountSidebarBalanceFormat,
@@ -60,8 +67,9 @@ pub use config_health::{
 pub use connections::{
     vault::{CredentialVault, SystemVault},
     Client as ConnectionClient, ConnectionError, ConnectionStatus, EndpointPolicy, OfficialProfile,
-    PortalProbeContext, PortalProbeCredential, ProviderProfile, SavedConnectionProfile,
-    SecretBytes, Selection as ConnectionSelection, Slot as ConnectionSlot, SwitchPreview,
+    PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry, ProviderProfile,
+    SavedConnectionProfile, SecretBytes, Selection as ConnectionSelection, Slot as ConnectionSlot,
+    SwitchPreview,
 };
 pub use coordinator::{
     default_claude_portable_dir, AcceptUnverifiedVersionReport, AntigravityAppPluginInstallResult,
@@ -81,8 +89,9 @@ pub use diagnostics::{
 pub use download::{
     allowed_installer_extension_for_platform, validate_app_id_for_launch,
     validate_verified_download_file, validate_verified_installer_for_execution,
-    CachedCatalogArtifact, CatalogArtifactSummary, CatalogDownloadResult, CatalogSourceInfo,
-    FetchedCatalogManifest, VerifiedInstallerFile, VerifiedInstallerLaunchResult,
+    CachedCatalogArtifact, CatalogArtifactSummary, CatalogDownloadResult, CatalogInstallActions,
+    CatalogSourceInfo, FetchedCatalogManifest, InstallStepStatus, NativeInstallStatus,
+    VerifiedInstallerFile, VerifiedInstallerLaunchResult,
 };
 pub use electron_state::{
     ConservativeDefaultSignatureVerifier, InstallTargetFiles, OfficialPublisherPin,
@@ -112,10 +121,11 @@ pub use store_upgrade::{
     CodexStoreUpgradeResult, DEFAULT_CODEX_STORE_PRODUCT_ID,
 };
 pub use tx_engine::{
-    file_sha256_hex, next_tx_id, sha256_hex, AuditRecord, CrashPoint, RecoveryOutcome,
-    SharedStateRoot, TxJournal,
+    file_sha256_hex, is_sha256_hex, next_tx_id, sha256_hex, AuditRecord, CrashPoint,
+    RecoveryOutcome, SharedStateRoot, TxJournal,
 };
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{
-    probe_portal_account, AuthEvidence, ModelsCheckReport, PortalProbeKind, PortalProbeResult,
+    probe_portal_account, ApiProtocol, AuthEvidence, ModelsCheckReport, PortalProbeKind,
+    PortalProbeResult,
 };

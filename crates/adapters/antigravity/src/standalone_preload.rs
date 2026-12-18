@@ -243,6 +243,27 @@ fn is_window_ctor_callee(callee: &Expression<'_>) -> bool {
     }
 }
 
+// A later spread can override the field. Accept only plain object literals
+// (including both arms of a conditional) with known, unrelated keys.
+fn spread_excludes_field(expr: &Expression<'_>, name: &str) -> bool {
+    let excludes = |value: &Expression<'_>| {
+        let Expression::ObjectExpression(obj) = unwrap_paren(value) else {
+            return false;
+        };
+        obj.properties.iter().all(|prop| {
+            matches!(prop, ObjectPropertyKind::ObjectProperty(p)
+                if p.key.as_expression().is_none() && p.kind == PropertyKind::Init
+                    && property_key_name(&p.key).is_some_and(|key| key != name))
+        })
+    };
+    match unwrap_paren(expr) {
+        Expression::ConditionalExpression(cond) => {
+            excludes(&cond.consequent) && excludes(&cond.alternate)
+        }
+        other => excludes(other),
+    }
+}
+
 // Only extract a preload through the actual constructor argument. Unrelated
 // configuration objects in the same bundle must not influence the patch target.
 fn object_field<'a, 'b>(expr: &'b Expression<'a>, name: &str) -> Option<&'b Expression<'a>> {
@@ -250,11 +271,17 @@ fn object_field<'a, 'b>(expr: &'b Expression<'a>, name: &str) -> Option<&'b Expr
         return None;
     };
     for prop in obj.properties.iter().rev() {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return None;
-        };
-        if property_key_name(&p.key)? == name {
-            return Some(&p.value);
+        match prop {
+            ObjectPropertyKind::SpreadProperty(spread) => {
+                if !spread_excludes_field(&spread.argument, name) {
+                    return None;
+                }
+            }
+            ObjectPropertyKind::ObjectProperty(p) => {
+                if property_key_name(&p.key)? == name {
+                    return Some(&p.value);
+                }
+            }
         }
     }
     None

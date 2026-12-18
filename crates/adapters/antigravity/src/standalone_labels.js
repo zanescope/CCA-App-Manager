@@ -47,6 +47,7 @@ const EXEMPTIONS = {
   answerMarker: ["[data-testid='agent-response']", ".prose", ".markdown-body", "[data-markdown-root]",
     "[data-testid='planner-response-text']", "[data-testid*='planner-response-text']"],
   builtinReadme: [".prose", ".markdown-body", "[data-markdown-root]"],
+  updateNotice: [".prose", ".markdown-body", "[data-markdown-root]"],
   table: ["[data-testid='agent-response']", "[data-testid='planner-response-text']",
     "[data-testid*='planner-response-text']", ".prose", ".markdown-body", "[data-markdown-root]"],
 };
@@ -109,8 +110,14 @@ function readmeLabel(node) {
   return node === parts.find(n => n.nodeType === 3 && originalText(n).trim()) ? CCA_DICT[source] : "";
 }
 const EXIT_LABEL = /(?:^|[·•]\s*)Exited with code -?\d+$/;
+const OUTPUT_TOKENS = "[data-step-index] span.ml-1.flex.items-center.text-sm.text-gray-500";
+const UPDATE_NOTICE = /^(?:Upgrade to (?:Antigravity\b|v?\d)|Antigravity (?:is now available to Google Workspace accounts\.|Backend v?\d)|today to get all of the capabilities!$)/;
 function labelScope(el, text, attr) {
   if (!el?.matches || !el.closest) return "";
+  if (!attr && /^(?:tokens|\d+)$/.test(text) && el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return "response";
+  // Only allow the release notice through the notification's Markdown wrapper.
+  // Message, editor, filename and code protections still apply.
+  if (!attr && UPDATE_NOTICE.test(text) && el.closest("[data-testid='toast-notification']")) return "updateNotice";
   if (attr) {
     const field = fieldLabel(el,attr,text);
     if (field) return field;
@@ -158,9 +165,14 @@ function labelTemplate(key, fields) {
   // Never re-interpret a filename, email, title or key binding as replacement syntax.
   return value.replace(/\{(\w+)\}/g, (token, name) => fields[name] ?? token);
 }
+// Max may also be part of a product name. Accept it as a standalone
+// control or a parenthesized level, never as the last word of a name.
+const EFFORT_SUFFIX = /(^|[ (])(Extra [Hh]igh|XHigh|High|Medium|Low|Minimal|Extra|Max)(\)?)$/;
 function effortLabel(s) {
-  return modelAliases(s).replace(/(^|[ (])(Extra High|XHigh|High|Medium|Low)(\)?)$/, (_, space, level, end) =>
-    space + (CCA_DICT[level] || level) + end);
+  return modelAliases(s).replace(EFFORT_SUFFIX, (match, space, level, end) => {
+    if (level === "Max" && space && !(space === "(" && end === ")")) return match;
+    return space + (CCA_DICT[level] || level) + end;
+  });
 }
 function modelAliases(s) {
   return s.replace(/\bOrchestrator \([^()]{1,46}\)/g, alias => translateValue(alias) || alias);
@@ -168,7 +180,8 @@ function modelAliases(s) {
 function durationLabel(s) {
   const units = { day:"天", d:"天", hour: CCA_TW?"小時":"小时", h:CCA_TW?"小時":"小时",
     minute:CCA_TW?"分鐘":"分钟", m:CCA_TW?"分鐘":"分钟", second:"秒", s:"秒", w:CCA_TW?"週":"周" };
-  return s.replace(/(\d+)\s*(days?|hours?|minutes?|seconds?|[wdhms])\b(?:,?\s*(?=\d))?/g,
+  return s.replace(/less than a minute/g, CCA_TW ? "不到 1 分鐘" : "不到 1 分钟")
+    .replace(/(\d+)\s*(days?|hours?|minutes?|seconds?|[wdhms])\b(?:,?\s*(?:and\s+)?(?=\d))?/g,
     (token, number, unit, offset) => {
       const label = units[unit.length === 1 ? unit : unit.replace(/s$/, "")];
       return number + " " + label + (/\d/.test(s[offset + token.length] || "") ? " " : "");
@@ -197,6 +210,120 @@ function attributeLabel(text) {
 function originalText(node) {
   const rec = translatedTextOriginals?.get(node);
   return rec && node.nodeValue === rec.applied ? rec.orig : node.nodeValue;
+}
+
+// The standalone renderer supplies compact K/M in the context popover, but
+// plain integers (sometimes grouped) in its budget tables and tool results.
+const TOKEN_NUMBER = /^(?:\d{1,3}(?:,\d{3})+|\d+)(?:(?:\.\d+)?[kKmMbB])?$/;
+const TOKEN_UNITS = { K: 1e3, M: 1e6, B: 1e9 };
+function tokenNumber(text) {
+  if (!TOKEN_NUMBER.test(text)) return text;
+  const suffix = text.slice(-1).toUpperCase();
+  const scale = TOKEN_UNITS[suffix];
+  const n = Math.round(Number((scale ? text.slice(0, -1) : text).replace(/,/g, "")) * (scale || 1));
+  if (!Number.isSafeInteger(n)) return text;
+  // The context panel rounds before rendering. Never invent an exact count
+  // from a compact value such as 6.6K. Budgets and tool counts supply integers.
+  if (n < 1e4) return scale ? text.slice(0, -1) + suffix : n.toLocaleString("en-US");
+  // Promote rounded 1000K/1000M to the next unit as well.
+  const unit = n >= 999950000 ? "B" : n >= 999950 ? "M" : "K";
+  return Math.round(n / (TOKEN_UNITS[unit] / 10)) / 10 + unit;
+}
+function isOutputCount(el) {
+  const parts = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(originalText);
+  return parts.length === 2 && /^\d+$/.test(parts[0]) && parts[1] === " tokens";
+}
+// Project and workspace settings mount the same budget card without the
+// global settings ID. Limit the match to its breakdown, excluding sibling
+// skill lists and other tabular numbers (e.g. file sizes and prices).
+function isTokenBudget(el) {
+  if (el.closest("#customizations-token-usage")) return true;
+  const section = el.closest("section[aria-label]");
+  if (section && originalAttr(section, "aria-label") === "Context usage") return true;
+  const card = el.closest("div.mt-4 > div.flex.flex-col.gap-3");
+  if (!card) return false;
+  if (card.closest("[data-testid='project-customizations-content']")) return true;
+  const intro = card.parentElement.previousElementSibling?.querySelector(":scope > p.text-muted-foreground");
+  return !!intro && Array.from(intro.childNodes).some(n => n.nodeType === 3 &&
+    originalText(n).startsWith("The breakdown below shows token usage from customizations"));
+}
+// The 2.40 context popover rounds 6,648 to "6.6K" before applying the
+// locale. Its three breakdown rows still have the integer props. Only
+// return those numbers from the page, never the component or its contents.
+function contextBreakdown() {
+  const lists = document.querySelectorAll("[data-testid='context-usage-panel'] > dl");
+  if (lists.length !== 1) return;
+  const list = lists[0];
+  const key = Object.keys(list).find(k => k.startsWith("__reactProps$"));
+  const rows = key && list[key]?.children;
+  if (!Array.isArray(rows) || rows.length !== 3) return;
+  const parts = rows.map(r => r?.props?.tokens);
+  if (parts.every(n => Number.isSafeInteger(n) && n >= 0)) return parts;
+}
+const watchedMeters = new WeakSet();
+function exactContextCount(el, node, text) {
+  if (!/^(?:[1-9](?:\.\d)?|10)K$/.test(text) || typeof require !== "function") return;
+  const panel = el.closest("[data-testid='context-usage-panel']");
+  const dl = panel.querySelector(":scope > dl");
+  if (!dl || dl.querySelectorAll(":scope > dd").length !== 3) return;
+  let values;
+  try {
+    values = require("electron").contextBridge?.executeInMainWorld?.({func: contextBreakdown});
+  } catch { return; }
+  if (!Array.isArray(values) || values.length !== 3 ||
+      !values.every(n => Number.isSafeInteger(n) && n >= 0)) return;
+  // Two successive counts can have identical rounded labels. Their bar
+  // widths change even when React leaves all the text nodes untouched.
+  const bar = panel.querySelector(":scope > [role='img']");
+  if (bar && !watchedMeters.has(bar)) {
+    watchedMeters.add(bar);
+    new MutationObserver(() => scanSubtree(panel)).observe(bar, {
+      attributes:true, attributeFilter:["style"], subtree:true,
+    });
+  }
+  const [instructions, conversation, free] = values;
+  const used = instructions + conversation;
+  let n;
+  if (el.matches("dd")) {
+    n = values[Array.from(dl.querySelectorAll(":scope > dd")).indexOf(el)];
+  } else {
+    const pair = Array.from(el.childNodes).filter(t => t.nodeType === 3 && TOKEN_NUMBER.test(originalText(t).trim()));
+    if (pair.length !== 2) return;
+    if (node === pair[0]) n = used;
+    // At the limit the total could be smaller than the amount used.
+    if (node === pair[1] && free > 0) n = used + free;
+  }
+  if (n >= 1000 && n < 10000 && (n / 1000).toFixed(1).replace(/\.0$/, "") + "K" === text) {
+    return n.toLocaleString("en-US");
+  }
+}
+function tokenLabel(el, text, attr, node) {
+  // Keep the display unit even when an older verified overlay spells it out.
+  if (text === "/ 1M tokens") return "/ 1M Token";
+  if (attr === "title" && text.endsWith(" tokens")) {
+    const label = /^(Rules|Skills|MCP [Tt]ools): ([\d,.]+[kKmMbB]?) tokens$/.exec(text);
+    if (label && TOKEN_NUMBER.test(label[2])) {
+      const count = tokenNumber(label[2]);
+      const sample = translateValue(label[1] + ": 0 tokens");
+      return sample ? sample.replace("0", count) : (CCA_DICT[label[1]] || label[1]) + "：" + count + " Token";
+    }
+  }
+  if (attr) return null;
+  if (/^(?:Exceeded the (?:rules|customization) token budget|(?:All|\d+) tools? in this MCP server)/.test(text)) {
+    return text.replace(/\(([\d,]+) tokens\)/, (_,n) => "(" + tokenNumber(n) + " Token)");
+  }
+  if (!TOKEN_NUMBER.test(text) && !/^(?:of|tokens|Free|\d+% used)$/.test(text)) return null;
+  if (el.closest("[data-testid='context-usage-panel']")) {
+    if (text === "Free" && el.matches("dt")) return CCA_DICT.Remaining;
+    if (text.endsWith("% used")) return "已使用 " + text.slice(0, -5);
+    if (el.matches("span.text-muted-foreground,dd.tabular-nums")) {
+      return text === "of" ? "/" : text === "tokens" ? "Token" :
+        (exactContextCount(el, node, text) ?? tokenNumber(text));
+    }
+  }
+  if (el.matches(OUTPUT_TOKENS) && isOutputCount(el)) return text === "tokens" ? "Token" : tokenNumber(text);
+  if (!TOKEN_NUMBER.test(text) || !el.matches("span.tabular-nums,h2 > span.text-muted-foreground")) return null;
+  return isTokenBudget(el) ? tokenNumber(text) : null;
 }
 
 // React renders these counters as adjacent Text nodes. Keep every node in place
@@ -235,6 +362,25 @@ function standaloneValue(node, source, attr, normal, scope) {
   const el = attr ? node : node.parentElement;
   if (!el?.matches || !el.closest) return normal;
   const text = source.trim();
+  const token = tokenLabel(el, text, attr, node);
+  if (token != null && token !== text) return source.replace(text, () => token);
+  // An older verified overlay may translate the separate budget suffix with
+  // a classifier. Keep React's spacing and punctuation as separate nodes.
+  if (!attr && normal && (text === "tokens (" || text === "tokens)") &&
+      el.matches("span.tabular-nums,h2 > span.text-muted-foreground") && isTokenBudget(el)) {
+    return normal.replace(/[个個] (?=Token\b)/, "");
+  }
+  // When Markdown emphasizes the version it owns a separate element. Derive
+  // both fragments from the same pack rule, leaving that element untouched.
+  if (scope === "updateNotice" && !normal) {
+    const tail = "today to get all of the capabilities!";
+    const prefix = "Antigravity is now available to Google Workspace accounts. Upgrade to";
+    if (text === "Upgrade to Antigravity" || text === prefix || text === tail) {
+      const sample = text === "Upgrade to Antigravity" ? text + " 0.0.0" : prefix + " 0.0.0 " + tail;
+      const parts = translateValue(sample)?.split("0.0.0");
+      if (parts?.length === 2) return parts[text === tail ? 1 : 0];
+    }
+  }
   if (scope === "builtinReadme") return readmeLabel(node);
   if (scope === "row" && !attr && /^\d+[smhdw]$/.test(text)) return durationLabel(text).replace(" ","");
   if (scope === "answerMarker") {
@@ -249,7 +395,7 @@ function standaloneValue(node, source, attr, normal, scope) {
       {task:m[1] || m[2] || m[3]});
   }
   if (normal && text.startsWith("Models within this group:")) return modelAliases(normal).replace(/, /g,"、");
-  if (normal && /^(?:You have used some of your |Resets? in )/.test(text)) {
+  if (normal && /^(?:You have (?:used (?:some|all) of|reached) your |Resets? in |Refreshes in )/.test(text)) {
     return durationLabel(normal).replace(/(分钟|分鐘|小时|小時|秒|天|周|週) (?=后重置|後重設)/g, "$1");
   }
   if (attr === "aria-label" && !normal) {
@@ -273,7 +419,7 @@ function standaloneValue(node, source, attr, normal, scope) {
   if (/^\d{1,2}:\d\d\s*[AP]M$/.test(text) && el.closest("[data-testid='schedule-time'],[data-testid='automation-schedule-editor'],[role='option']")) {
     return text.replace(/^(\d{1,2}):(\d\d)\s*([AP])M$/, (_,h,m,a) => String(Number(h)%12+(a==="P"?12:0)).padStart(2,"0")+":"+m);
   }
-  if (/(?:High|Medium|Low)\)?$/.test(text) && el.closest("[data-model],[data-testid='model-selector-orchestrator-model'],[data-testid='sidecar-model-option'],[data-testid='new-sidecar-model']")) {
+  if (EFFORT_SUFFIX.test(text) && el.closest("[data-model],[data-testid='model-selector-orchestrator-model'],[data-testid='sidecar-model-option'],[data-testid='new-sidecar-model']")) {
     const next = effortLabel(text);
     if (next !== text) return source.replace(text, () => next);
   }

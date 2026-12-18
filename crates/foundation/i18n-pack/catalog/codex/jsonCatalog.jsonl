@@ -1,0 +1,63 @@
+{"id":"browserSidebarCommentRuntime.commentMarkerLabel","zh-CN":"浏览器批注 {commentNumber}","zh-TW":"瀏覽器註解 {commentNumber}","zh-HK":"瀏覽器註解 {commentNumber}"}
+{"id":"browserSidebarCommentRuntime.draftCommentMarkerLabel","zh-CN":"聚焦尚未保存的浏览器批注","zh-TW":"將焦點移至未儲存的瀏覽器註解","zh-HK":"將焦點移至未儲存的瀏覽器註解"}
+{"id":"browserSidebarCommentRuntime.elementMetadata.color","zh-CN":"颜色","zh-TW":"顏色","zh-HK":"顏色"}
+{"id":"browserSidebarCommentRuntime.elementMetadata.font","zh-CN":"字体","zh-TW":"字型","zh-HK":"字體"}
+{"id":"electron.dictation.clipboardRestoreFailed","zh-CN":"无法恢复之前的剪贴板内容","zh-TW":"無法還原先前的剪貼簿內容","zh-HK":"無法還原先前的剪貼板內容"}
+{"id":"electron.dictation.clipboardRestoreDetail","zh-CN":"请重试恢复操作，或关闭此提示以丢弃保存的副本。较新的副本会保留。","zh-TW":"請再次嘗試還原，或關閉此提示以捨棄已儲存的副本。較新的副本會保留。","zh-HK":"請再次嘗試還原，或關閉此提示以捨棄已儲存的副本。較新的副本會保留。"}
+{"id":"electron.dictation.clipboardRestoreRetry","zh-CN":"重试","zh-TW":"重試","zh-HK":"重試"}
+{"id":"electron.dictation.clipboardRestoreDismiss","zh-CN":"关闭","zh-TW":"關閉","zh-HK":"關閉"}
+{"id":"electron.windowsUpdate.ready","zh-CN":"{appName} 更新已就绪，可以安装","zh-TW":"{appName} 更新已就緒，可以安裝","zh-HK":"{appName} 更新已就緒，可以安裝"}
+{"id":"electron.windowsUpdate.installFailed","zh-CN":"无法安装 {appName} 更新。请再次检查更新。","zh-TW":"無法安裝 {appName} 更新。請再次檢查更新。","zh-HK":"無法安裝 {appName} 更新。請再次檢查更新。"}
+{"id":"electron.windowsUpdate.failed","zh-CN":"无法检查 {appName} 更新","zh-TW":"無法檢查 {appName} 更新","zh-HK":"無法檢查 {appName} 更新"}
+{"id":"electron.windowsUpdate.none","zh-CN":"{appName} 已是最新版本","zh-TW":"{appName} 已是最新版本","zh-HK":"{appName} 已是最新版本"}
+{"id":"electron.windowsUpdate.ok","zh-CN":"确定","zh-TW":"確定","zh-HK":"確定"}
+{"id":"electron.traceRecording.startup.confirm","zh-CN":"重启并记录启动性能？","zh-TW":"重新啟動並記錄啟動效能？","zh-HK":"重新啟動並記錄啟動效能？"}
+{"id":"electron.traceRecording.startup.consent","zh-CN":"Codex 将记录重启后前两分钟的性能数据并将追踪文件保存在本机。其中可能包含文件路径与对话名称等隐私信息，不会自动上传。","zh-TW":"Codex 將記錄重新啟動後前兩分鐘的效能資料並將追蹤檔案儲存在本機。其中可能包含檔案路徑與對話名稱等隱私資訊，不會自動上傳。","zh-HK":"Codex 將記錄重新啟動後前兩分鐘的效能數據並將追蹤檔案儲存在本機。其中可能包含檔案路徑與對話名稱等私隱資訊，不會自動上載。"}
+{"id":"electron.traceRecording.startup.restart","zh-CN":"重启并记录","zh-TW":"重新啟動並記錄","zh-HK":"重新啟動並記錄"}
+{"id":"electron.traceRecording.startup.cancel","zh-CN":"取消","zh-TW":"取消","zh-HK":"取消"}
+{"id":"composer.daybreak.modelUnavailableOnSubmit","zh-CN":"请关闭 Daybreak 或选择其他模型以继续","zh-TW":"請關閉 Daybreak 或選擇其他模型以繼續","zh-HK":"請關閉 Daybreak 或選擇其他模型以繼續"}
+{"id":"composer.modelPicker.daybreak.modelAccessUnavailable","zh-CN":"此模型当前不可用，请选择其他模型以继续","zh-TW":"此模型目前無法使用，請選擇其他模型以繼續","zh-HK":"此模型目前無法使用，請選擇其他模型以繼續"}
+{"id":"composer.modelPicker.daybreak.modelUnavailableOn","zh-CN":"请关闭 Daybreak 或选择其他模型以继续","zh-TW":"請關閉 Daybreak 或選擇其他模型以繼續","zh-HK":"請關閉 Daybreak 或選擇其他模型以繼續"}
+{"id":"composer.modelPicker.daybreak.modelUnavailableOff","zh-CN":"请开启 Daybreak 或选择其他模型以继续","zh-TW":"請開啟 Daybreak 或選擇其他模型以繼續","zh-HK":"請開啟 Daybreak 或選擇其他模型以繼續"}
+{"id":"cloudPortal.sshNotReady","zh-CN":"此沙箱没有就绪的 Portal SSH 端点","zh-TW":"此沙盒沒有就緒的 Portal SSH 端點","zh-HK":"此沙盒沒有就緒的 Portal SSH 端點"}
+{"id":"cloudPortal.sshPrivateTransportUnavailable","zh-CN":"当前桌面端安装不支持私有 Portal SSH 连接","zh-TW":"目前桌面版安裝不支援私有 Portal SSH 連線","zh-HK":"目前桌面版安裝不支援私有 Portal SSH 連線"}
+{"id":"cloudPortal.sshRecreateEnvironment","zh-CN":"请重新创建此环境以使用 Portal SSH 终端","zh-TW":"請重新建立此環境以使用 Portal SSH 終端機","zh-HK":"請重新建立此環境以使用 Portal SSH 終端機"}
+{"id":"cloudPortal.sshIdentityMismatch","zh-CN":"运行中的沙箱身份与其 Portal SSH 会话不匹配","zh-TW":"執行中的沙盒身分與其 Portal SSH 工作階段不相符","zh-HK":"執行中的沙盒身份與其 Portal SSH 工作階段不相符"}
+{"id":"cloudPortal.sshDisabled","zh-CN":"此账号已禁用 Portal SSH","zh-TW":"此帳號已停用 Portal SSH","zh-HK":"此帳戶已停用 Portal SSH"}
+{"id":"cloudPortal.sshGateUnavailable","zh-CN":"无法验证 Portal SSH 访问权限，请重试","zh-TW":"無法驗證 Portal SSH 存取權限，請重試","zh-HK":"無法驗證 Portal SSH 存取權限，請重試"}
+{"id":"cloudPortal.sshConnectionClosed","zh-CN":"云端 SSH 连接已关闭，请打开新终端","zh-TW":"雲端 SSH 連線已關閉，請開啟新終端機","zh-HK":"雲端 SSH 連線已關閉，請開啟新終端機"}
+{"id":"cloudPortal.sshRestartSessionChanged","zh-CN":"云端 SSH 会话已变更，请打开新终端","zh-TW":"雲端 SSH 工作階段已變更，請開啟新終端機","zh-HK":"雲端 SSH 工作階段已變更，請開啟新終端機"}
+{"id":"cloudPortal.sshPtyStartupFailed","zh-CN":"远端终端启动前 SSH 连接已关闭","zh-TW":"遠端終端機啟動前 SSH 連線已關閉","zh-HK":"遠端終端機啟動前 SSH 連線已關閉"}
+{"id":"cloudPortal.sshConnectionFailed","zh-CN":"SSH 连接失败，请查看终端输出后打开新终端","zh-TW":"SSH 連線失敗，請檢視終端機輸出後開啟新終端機","zh-HK":"SSH 連線失敗，請查看終端機輸出後開啟新終端機"}
+{"id":"cloudPortal.sshRestartUnavailable","zh-CN":"云端 SSH 会话不可用，请打开新终端","zh-TW":"雲端 SSH 工作階段無法使用，請開啟新終端機","zh-HK":"雲端 SSH 工作階段無法使用，請開啟新終端機"}
+{"id":"cloudPortal.sshGateOwnerChanged","zh-CN":"请使用已启用 Portal SSH 的账号登录","zh-TW":"請使用已啟用 Portal SSH 的帳號登入","zh-HK":"請使用已啟用 Portal SSH 的帳戶登入"}
+{"id":"native.wslSetup.versionMismatch","zh-CN":"下载的 Linux CLI 与桌面端 CLI 版本不匹配","zh-TW":"下載的 Linux CLI 與桌面版 CLI 版本不相符","zh-HK":"下載的 Linux CLI 與桌面版 CLI 版本不相符"}
+{"id":"native.wslSetup.downloadFailed","zh-CN":"无法在 WSL 中下载或安装 Codex：{details}","zh-TW":"無法在 WSL 中下載或安裝 Codex：{details}","zh-HK":"無法在 WSL 中下載或安裝 Codex：{details}"}
+{"id":"codex.account.refreshingSession","zh-CN":"正在刷新会话…","zh-TW":"正在重新整理工作階段…","zh-HK":"正在重新整理工作階段…"}
+{"id":"codex.workspaceSwitching.inProgress","zh-CN":"正在切换工作区…","zh-TW":"正在切換工作區…","zh-HK":"正在切換工作區…"}
+{"id":"codex.savedAccount.switching","zh-CN":"正在切换账号…","zh-TW":"正在切換帳號…","zh-HK":"正在切換帳戶…"}
+{"id":"mcpApp.contextMenu.devtools","zh-CN":"开发者工具","zh-TW":"開發人員工具","zh-HK":"開發者工具"}
+{"id":"codex.command.stepWorkspaceLayout","zh-CN":"切换工作区布局","zh-TW":"循環切換工作區版面","zh-HK":"循環切換工作區版面"}
+{"id":"codex.command.toggleWorkspaceTabs","zh-CN":"在对话与标签页之间切换","zh-TW":"在對話與分頁之間切換","zh-HK":"在對話與分頁之間切換"}
+{"id":"electron.traceRecording.bufferFull.title","zh-CN":"性能追踪录制已停止","zh-TW":"效能追蹤錄製已停止","zh-HK":"效能追蹤錄製已停止"}
+{"id":"electron.traceRecording.bufferFull.detail","zh-CN":"录制已达到容量上限。","zh-TW":"錄製已達容量上限。","zh-HK":"錄製已達容量上限。"}
+{"id":"electron.traceRecording.uploadFailed.title","zh-CN":"性能追踪提交未完成","zh-TW":"效能追蹤提交未完成","zh-HK":"效能追蹤提交未完成"}
+{"id":"electron.traceRecording.uploadFailed.detail","zh-CN":"完整追踪文件仍保存在 {tracePath}。你可以重试；部分文件可能已上传到服务器。","zh-TW":"完整追蹤檔案仍保存在 {tracePath}。您可以重試；部分檔案可能已上傳至伺服器。","zh-HK":"完整追蹤檔案仍保存在 {tracePath}。您可以重試；部分檔案可能已上載至伺服器。"}
+{"id":"electron.traceRecording.uploadFailed.retry","zh-CN":"重试","zh-TW":"重試","zh-HK":"重試"}
+{"id":"electron.traceRecording.showLocalTrace","zh-CN":"查看本地追踪文件","zh-TW":"顯示本機追蹤檔案","zh-HK":"顯示本機追蹤檔案"}
+{"id":"electron.traceRecording.uploadFailed.close","zh-CN":"关闭","zh-TW":"關閉","zh-HK":"關閉"}
+{"id":"codex.command.toggleDebugModal","zh-CN":"切换调试面板","zh-TW":"切換除錯面板","zh-HK":"切換偵錯面板"}
+{"id":"debug.sidebarRamUsageIndicator.toggle","zh-CN":"显示/隐藏内存占用","zh-TW":"顯示/隱藏記憶體用量","zh-HK":"顯示/隱藏記憶體用量"}
+{"id":"desktop.windowsUpdate.initializing","zh-CN":"正在启动更新检查","zh-TW":"正在啟動更新檢查","zh-HK":"正在啟動更新檢查"}
+{"id":"codex.command.showWorkspaceTabView","zh-CN":"完整视图","zh-TW":"完整檢視","zh-HK":"完整查看"}
+{"id":"electron.appMenu.trace.restartStartup","zh-CN":"重启并记录启动性能","zh-TW":"重新啟動並記錄啟動效能","zh-HK":"重新啟動並記錄啟動效能"}
+{"id":"codex.command.toggleNotch","zh-CN":"展开或收起刘海面板","zh-TW":"展開或收合瀏海面板","zh-HK":"展開或收合瀏海面板"}
+{"id":"codex.command.toggleSidebar","zh-CN":"显示或隐藏侧边栏","zh-TW":"顯示或隱藏側邊欄","zh-HK":"顯示或隱藏側邊欄"}
+{"id":"codex.commandMenuTitle.toggleSidebar","zh-CN":"显示或隐藏侧边栏","zh-TW":"顯示或隱藏側邊欄","zh-HK":"顯示或隱藏側邊欄"}
+{"id":"desktop.remoteHostedPIP.closeControlTooltip","zh-CN":"将画中画窗口移回 ChatGPT","zh-TW":"將畫中畫視窗移回 ChatGPT","zh-HK":"將畫中畫視窗移回 ChatGPT"}
+{"id":"desktop.remoteHostedPIP.sendToPetControlTooltip","zh-CN":"将画中画窗口发送给宠物","zh-TW":"將畫中畫視窗傳送給寵物","zh-HK":"將畫中畫視窗傳送給寵物"}
+{"id":"codex.command.showMiniOverlay","zh-CN":"显示或隐藏迷你窗口","zh-TW":"顯示或隱藏迷你視窗","zh-HK":"顯示或隱藏迷你視窗"}
+{"id":"codex.command.toggleReviewPanel","zh-CN":"显示或隐藏“变更”面板","zh-TW":"顯示或隱藏「變更」面板","zh-HK":"顯示或隱藏「變更」面板"}
+{"id":"codex.commandMenuTitle.toggleReviewPanel","zh-CN":"显示或隐藏“变更”面板","zh-TW":"顯示或隱藏「變更」面板","zh-HK":"顯示或隱藏「變更」面板"}
+{"id":"codex.command.newTab","zh-CN":"新建浏览器标签页","zh-TW":"新增瀏覽器分頁","zh-HK":"新增瀏覽器分頁"}
+{"id":"codex.commandMenuTitle.newTab","zh-CN":"新建浏览器标签页","zh-TW":"新增瀏覽器分頁","zh-HK":"新增瀏覽器分頁"}

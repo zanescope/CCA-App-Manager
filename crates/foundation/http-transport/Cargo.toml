@@ -9,6 +9,7 @@ description = "Pinned direct HTTP connections for artifact download and read-onl
 test-tls = []
 
 [dependencies]
+endpoint-policy.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["net"] }

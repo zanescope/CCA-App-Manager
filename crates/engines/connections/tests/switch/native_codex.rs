@@ -345,3 +345,123 @@ fn native_codex_fork_and_offline_return() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires CCA_TEST_CODEX_BIN with live provider switching"]
+fn native_codex_migrate_one_unloaded_thread_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let project = tmp.path().join("empty-project");
+    let home = &f.home;
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "model = 'gpt-5'\ncli_auth_credentials_store = 'file'\ncheck_for_update_on_startup = false\n",
+    )
+    .unwrap();
+    let engine = f.engine();
+    engine
+        .save_provider(home, Client::Codex, &profile(), KEY)
+        .unwrap();
+
+    let mut seed = Server::start(home, &project);
+    let (url, driver) = local_endpoint(1);
+    let original = seed.request(
+        "thread/start",
+        json!({
+            "cwd": project, "sandbox": "read-only", "approvalPolicy": "never",
+            "ephemeral": false, "config": {"openai_base_url": url}
+        }),
+    );
+    let id = original["thread"]["id"].as_str().unwrap();
+    seed.turn(id, "ORIGINAL-3294");
+    assert!(driver.join().unwrap());
+    drop(seed);
+
+    // Start each direction with an unloaded conversation. The live switch, the
+    // metadata change, the reread and the next turn must use the same server.
+    for (slot, old, new, round, input) in [
+        (
+            Slot::Provider,
+            "openai",
+            CODEX_PROVIDER_ID,
+            2,
+            "BRANCH-5831",
+        ),
+        (
+            Slot::Official,
+            CODEX_PROVIDER_ID,
+            "openai",
+            3,
+            "RETURN-1724",
+        ),
+    ] {
+        let mut server = Server::start(home, &project);
+        let layers = server.request("config/read", json!({"includeLayers": true}));
+        let layer = layers["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|layer| layer["name"]["type"] == "user")
+            .unwrap();
+        let commit = super::codex_live::prepare(&engine, home, slot);
+        server.request(
+            "config/batchWrite",
+            json!({
+                "edits": commit.edits, "filePath": layer["name"]["file"],
+                "expectedVersion": layer["version"]
+            }),
+        );
+        assert_eq!(
+            engine
+                .recover_codex_live(home, Some(&commit.transaction))
+                .unwrap(),
+            slot
+        );
+        let catalog = server.request("modelProvider/list", json!({}));
+        assert_eq!(catalog["defaultProviderId"], new);
+        let loaded = server.request("thread/loaded/list", json!({"limit": 50}));
+        assert_eq!(loaded["data"], json!([]));
+        assert!(loaded["nextCursor"].is_null());
+        let read = |server: &mut Server, provider: &str| {
+            let result = server.request(
+                "thread/read",
+                json!({"threadId": id, "includeTurns": false}),
+            );
+            let thread = &result["thread"];
+            assert_eq!(thread["id"], id);
+            assert_eq!(thread["modelProvider"], provider);
+            assert_eq!(thread["status"]["type"], "notLoaded");
+        };
+        read(&mut server, old);
+        let result = engine.sync_codex_thread(home, id, slot).unwrap();
+        assert_eq!(result.slot, slot);
+        assert_eq!(
+            (result.migrated_databases, result.migrated_rollouts),
+            (1, 1)
+        );
+        read(&mut server, new);
+
+        let settings = server.request("config/read", json!({}));
+        let (url, driver) = local_endpoint(round);
+        let config = if slot == Slot::Provider {
+            json!({"model_providers": {(CODEX_PROVIDER_ID): {"base_url": url}}})
+        } else {
+            json!({"openai_base_url": url})
+        };
+        let resumed = server.request(
+            "thread/resume",
+            json!({
+                "threadId": id, "cwd": project, "modelProvider": new,
+                "model": settings["config"]["model"], "config": config
+            }),
+        );
+        assert_eq!(resumed["thread"]["id"], id);
+        assert_eq!(resumed["thread"]["modelProvider"], new);
+        assert_eq!(resumed["model"], settings["config"]["model"]);
+        // The loopback endpoint checks every earlier turn, model and credential.
+        server.turn(id, input);
+        assert!(driver.join().unwrap());
+    }
+}

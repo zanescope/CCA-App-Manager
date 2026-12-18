@@ -13,6 +13,22 @@ import {
   setL4Confirmation,
 } from "../../src/features/lifecycle/uninstallState.ts";
 import { InstallationPage } from "../../src/features/lifecycle/InstallationPage";
+import { ManagedUninstallSection } from "../../src/features/lifecycle/ManagedUninstallSection";
+
+test("macOS never sends native or bundle records to the managed recursive uninstaller", () => {
+  const lifecycle = {
+    scan: { os: "macos" },
+    managedInstalls: [
+      { appId: "codex", installId: "native", installMethod: "native-installer", installRoot: "/state/native" },
+      { appId: "claude", installId: "legacy", installMethod: "portable-zip", installRoot: "/Applications/Claude.app" },
+    ],
+    selectedUninstallId: "native",
+    uninstallSelection: DEFAULT_UNINSTALL_SELECTION,
+  };
+  const html = renderToStaticMarkup(<ManagedUninstallSection lifecycle={lifecycle} privacyMode />);
+  assert.match(html, /废纸篓/);
+  assert.doesNotMatch(html, /预览卸载清单|确认卸载|native-installer|portable-zip/);
+});
 
 function makePlan(installId, version, overrides = {}) {
   const effectiveSelection = overrides.effectiveSelection ?? {
@@ -146,6 +162,23 @@ test("out-of-order stale preview response from target A is discarded after switc
   assert.equal(canExecuteUninstall(afterB, false), true);
 });
 
+test("a new managed uninstall preview never reuses L4 consent for the same installation", () => {
+  const first = beginUninstallPreview(createInitialUninstallState(), "app-a");
+  const l4 = { ...DEFAULT_UNINSTALL_SELECTION, includeL4UserData: true };
+  const req = beginUninstallPreview(first.state, "app-a", l4);
+  const loaded = applyUninstallPreviewResult(req.state, req.requestSeq,
+    makePlan("app-a", "1", { effectiveSelection: l4 }));
+  const confirmed = setL4Confirmation(loaded, true);
+  assert.equal(canExecuteUninstall(confirmed, false), true);
+  const next = beginUninstallPreview(confirmed, "app-a", { ...confirmed.selection, includeL3Caches: true });
+  assert.equal(next.effectiveSelection.confirmL4DataLoss, false);
+  assert.equal(setL4Confirmation(next.state, true).selection.confirmL4DataLoss, false);
+  const changed = applyUninstallPreviewResult(next.state, next.requestSeq,
+    makePlan("app-a", "2", { effectiveSelection: next.effectiveSelection, l4ConfirmationRequired: false }));
+  assert.equal(canExecuteUninstall(changed, false), false);
+  assert.equal(canExecuteUninstall(setL4Confirmation(changed, true), false), true);
+});
+
 test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and keeps checkboxes visible on preview error", () => {
 
   // Scenario 1: Fresh Tab 2 clicks preview with DEFAULT selection -> backend returns interrupted L4 plan!
@@ -212,6 +245,17 @@ test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and k
     }),
   );
   assert.doesNotMatch(htmlAfterConfirm, /<button[^>]*disabled=""[^>]*>继续完成上次卸载<\/button>/);
+
+  const finalization = applyUninstallPreviewResult(req.state, req.requestSeq, {
+    ...interruptedL4Plan,
+    filesAlreadyDeleted: true,
+  });
+  const finalizationHtml = renderToStaticMarkup(
+    <InstallationPage privacyMode={false} lifecycle={makeControllerFromState(finalization)} />,
+  );
+  assert.match(finalizationHtml, /文件已删除，待完成后续步骤/);
+  assert.doesNotMatch(finalizationHtml, /预计释放/);
+  assert.equal(canExecuteUninstall(finalization, false), false);
 
   // Scenario 2: Preview error (e.g. L4 blocked by coexisting Store copy) MUST keep L2/L3/L4 controls visible!
   const reqErr = beginUninstallPreview(createInitialUninstallState(), "codex-a");

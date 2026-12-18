@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 
 use cca_app_manager_lib::{
     commands::StagedProviderPreview,
-    connections::{connection_import::PendingConnectionImport, ConnectionRequestWire},
+    connections::{
+        connection_import::{CcSwitchProvider, PendingConnectionImport},
+        ConnectionRequestWire,
+    },
     flavor::BuildFlavor,
     portal::PortalClient,
     portal_account::PortalAccountStatus,
@@ -200,6 +203,8 @@ pub fn generated() -> String {
     roots!(
         AcceptUnverifiedVersionReport,
         AllAppsScanReport,
+        CompatibilityReport,
+        ConfigPluginAction,
         AsarSummary,
         AuditRecord,
         CodexAccountSidebarPreview,
@@ -253,6 +258,7 @@ pub fn generated() -> String {
         ConfigHealthReport,
         IpcError,
         ConnectionRequestWire,
+        CcSwitchProvider,
         PendingConnectionImport,
         PortalClient,
         PortalAccountStatus,

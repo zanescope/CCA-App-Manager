@@ -461,7 +461,14 @@ fn legacy_equivalent_of_exported_sidebar_link(
                 rest.split_once('"')
                     .map(|(link, _)| link.replace("&amp;", "&"))
             })
-            .find(|link| link.starts_with("cca-portal://portal?") && link.ends_with(&action_suffix))
+            .find(|link| {
+                let prefix = if cfg!(target_os = "macos") {
+                    "cca://portal?"
+                } else {
+                    "cca-portal://portal?"
+                };
+                link.starts_with(prefix) && link.ends_with(&action_suffix)
+            })
     };
     let exported = if client == "codex" {
         let (button, route_field) = match action {
@@ -483,6 +490,10 @@ fn legacy_equivalent_of_exported_sidebar_link(
     } else {
         find_link("data-url=\"").expect("exported sidebar action")
     };
+    if cfg!(target_os = "macos") {
+        assert!(exported.starts_with("cca://portal?"));
+        return exported;
+    }
     let flavor =
         serde_json::from_value(invoke(view, "get_build_flavor", json!({})).unwrap()).unwrap();
     assert!(cca_app_manager_lib::local_portal::LocalPortal::from_uri(&exported, &flavor).is_some());

@@ -24,5 +24,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+
 [dev-dependencies]
 plist = "1"

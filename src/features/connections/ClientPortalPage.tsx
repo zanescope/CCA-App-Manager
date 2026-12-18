@@ -189,7 +189,12 @@ export function ClientPortalPage({
   const antigravityAppMcp = activeClient === "antigravity" && !presentation ? portal.antigravityAppMcpUrl : null;
   const quickInstall = canInstallAntigravityApp && activeClient === "antigravity" && !presentation;
   const notices: string[] = [];
-  if (!isWindowsHost) {
+  if (scan?.os === "macos") {
+    if (activeClient !== "antigravity") {
+      notices.push("macOS 会在对应发行版的管理器主窗口打开账户状态或线路预览。切换前需要在管理器确认。");
+      if (menuAvailable) notices.push("可导出 macOS 服务。");
+    }
+  } else if (!isWindowsHost) {
     if (menuAvailable) {
       notices.push("可导出 macOS 服务。");
       if (activeClient === "codex" && portal.codexInProcessSidebar) {
@@ -234,33 +239,16 @@ export function ClientPortalPage({
     </button>
   ) : null;
 
-  const localSummaryFor = (id: PortalClient): { detected: boolean; meta: string; pluginInstalled: boolean } | null => {
+  const localSummaryFor = (id: PortalClient) => {
     if (!scan) return null;
-    if (id === "claude") {
-      const detected = Boolean(scan.claude.detected);
-      const pluginInstalled = Boolean(scan.claude.portalInstalled);
-      const ver = scan.claude.appVersion ? `v${scan.claude.appVersion}` : "";
-      const meta = !detected
-        ? "未安装"
-        : [ver, pluginInstalled ? "配置插件已装" : "未装配置插件"].filter(Boolean).join(" · ");
-      return { detected, meta, pluginInstalled };
-    }
-    if (id === "codex") {
-      const detected = Boolean(scan.codex.detected);
-      const pluginInstalled = Boolean(scan.codex.portalInstalled);
-      const ver = scan.codex.appVersion ? `v${scan.codex.appVersion}` : "";
-      const meta = !detected
-        ? "未安装"
-        : [ver, pluginInstalled ? "配置插件已装" : "未装配置插件"].filter(Boolean).join(" · ");
-      return { detected, meta, pluginInstalled };
-    }
-    const detected = Boolean(scan.antigravity.detected);
-    const pluginInstalled = Boolean(scan.antigravity.portalInstalled);
-    const ver = scan.antigravity.appVersion ? `v${scan.antigravity.appVersion}` : "";
+    const app = scan[id];
+    const detected = Boolean(app.detected);
+    const ver = app.appVersion ? `v${app.appVersion}` : "";
+    const plugin = scan.os === "macos" ? "" : app.portalInstalled ? "配置插件已装" : "未装配置插件";
     const meta = !detected
       ? "未安装"
-      : [ver, pluginInstalled ? "配置插件已装" : "未装配置插件"].filter(Boolean).join(" · ");
-    return { detected, meta, pluginInstalled };
+      : [ver, plugin].filter(Boolean).join(" · ") || "已安装";
+    return { detected, meta };
   };
 
   return (

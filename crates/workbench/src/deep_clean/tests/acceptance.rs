@@ -1,0 +1,704 @@
+//! Windows host probes are opt-in. The live coordinator never receives an execute request.
+//! SPDX-License-Identifier: AGPL-3.0-only
+use super::*;
+
+fn selection() -> DeepCleanSelection {
+    DeepCleanSelection {
+        mode: DeepCleanMode::CleanTracesOnly,
+        include_l1_app_body: false,
+        include_l2_tool_state: false,
+        include_l3_caches_and_vm: true,
+        include_l3_session_and_traces: false,
+        include_l3_registry_and_shortcuts: false,
+        include_l3_credentials: false,
+        include_l4_user_data: false,
+        confirm_l4_data_loss: false,
+        selected_l1_targets: None,
+    }
+}
+
+fn uninstall() -> DeepCleanSelection {
+    DeepCleanSelection {
+        mode: DeepCleanMode::UninstallAndClean,
+        include_l1_app_body: true,
+        include_l2_tool_state: true,
+        include_l3_session_and_traces: true,
+        include_l3_registry_and_shortcuts: true,
+        ..selection()
+    }
+}
+
+fn coordinator(root: &Path) -> OperationCoordinator {
+    OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(root.join("state")),
+        PathGuard::empty(),
+        AuditStore::open(root.join("audit.jsonl")),
+        "community",
+    )
+}
+
+fn seed(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+const CLIENTS: [TargetApp; 3] = [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity];
+
+fn protected(dirs: &HostDirs, app: TargetApp) -> Vec<PathBuf> {
+    let home = dirs.home_dir.as_ref().unwrap();
+    let local = dirs.local_app_data.as_ref().unwrap();
+    let roaming = dirs.roaming_app_data.as_ref().unwrap();
+    let mut paths = match app {
+        TargetApp::Codex => vec![
+            home.join(".codex/sessions"),
+            home.join(".codex/archived_sessions"),
+            home.join(".codex/state_5.sqlite"),
+            home.join(".codex/session_index.jsonl"),
+            home.join(".codex/history.jsonl"),
+            home.join(".codex/history.jsonl.tmp-backup"),
+            home.join(".codex/config.toml"),
+            roaming.join("Codex/web"),
+        ],
+        TargetApp::Claude => vec![
+            home.join(".claude/projects"),
+            home.join(".claude/history.jsonl"),
+            home.join(".claude/sessions"),
+            home.join(".claude/session-env"),
+            home.join(".claude/file-history"),
+            home.join(".claude/todos"),
+            roaming.join("Claude/claude-code-sessions"),
+            roaming.join("Claude/local-agent-mode-sessions"),
+            roaming.join("Claude-3p/claude-code-sessions"),
+            local.join(
+                "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/local-agent-mode-sessions",
+            ),
+        ],
+        TargetApp::Antigravity => vec![
+            home.join(".gemini/antigravity/conversations"),
+            home.join(".gemini/antigravity/brain"),
+            home.join(".gemini/antigravity/knowledge"),
+            roaming.join("Antigravity/app_storage.json"),
+            roaming.join("Antigravity IDE/User/workspaceStorage"),
+            local.join("Antigravity/User/History"),
+        ],
+    };
+    let profile = roaming.join(match app {
+        TargetApp::Codex => "Codex",
+        TargetApp::Claude => "Claude",
+        TargetApp::Antigravity => "Antigravity",
+    });
+    paths.extend(
+        [
+            "Local Storage",
+            "IndexedDB",
+            "Local State",
+            "Session Storage",
+            "blob_storage",
+            "Service Worker",
+        ]
+        .map(|name| profile.join(name)),
+    );
+    paths
+}
+
+fn assert_preserving(plan: &DeepCleanPlan, paths: &[PathBuf]) {
+    assert!(!plan.effective_selection.include_l4_user_data);
+    for item in plan
+        .items
+        .iter()
+        .filter(|item| item.will_remove && is_filesystem_kind(item.kind))
+    {
+        let target = Path::new(&item.target);
+        assert!(paths.iter().all(|p| !path_contains_or_equals(target,p) && !path_contains_or_equals(p,target)),
+            "selected item overlaps conversation storage");
+    }
+}
+
+// The only writable targets are derived from a fresh temporary directory.
+// Even the optional real binaries are ordinary copies, never hard links or launches.
+fn exercise_copies(app: TargetApp, source: Option<&Path>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let name = match app {
+        TargetApp::Codex => "Codex",
+        TargetApp::Claude => "Claude",
+        TargetApp::Antigravity => "Antigravity",
+    };
+    let install = tmp.path().join("portable").join(name);
+    let exe = source
+        .and_then(Path::file_name)
+        .map(|n| install.join(n))
+        .unwrap_or_else(|| install.join(format!("{name}.exe")));
+    fs::create_dir_all(&install).unwrap();
+    if let Some(path) = source {
+        assert!(path.is_file() && !is_symlink_or_reparse(path).unwrap());
+        fs::create_dir(install.join("resources")).unwrap();
+        let archive = path.parent().unwrap().join("resources/app.asar");
+        for (src, dest) in [
+            (path, exe.clone()),
+            (archive.as_path(), install.join("resources/app.asar")),
+        ] {
+            assert!(src.is_file() && !is_symlink_or_reparse(src).unwrap());
+            let copied = fs::copy(src, &dest).unwrap();
+            assert!(copied > 0);
+            assert_eq!(copied, fs::metadata(src).unwrap().len());
+            assert_eq!(
+                tx_engine::file_sha256_hex(src).unwrap(),
+                tx_engine::file_sha256_hex(&dest).unwrap()
+            );
+            println!(
+                "{name} {} copy {copied} bytes",
+                src.file_name().unwrap().to_string_lossy()
+            );
+        }
+        installer::portable_publish::write_owned_files_manifest(&install).unwrap();
+    } else {
+        seed(&exe, b"MZ-test");
+    }
+    dirs.managed_install_roots.push(install.clone());
+    let (_, state) = coord.shared_state.install_dir_for(&install).unwrap();
+    dirs.l2_state_dirs.push(state.clone());
+    let backup = state.join("backups/test.bin");
+    seed(&backup, b"tool state");
+    seed(&state.join("retain.json"), b"state");
+    let paths = protected(&dirs, app);
+    let markers: Vec<_> = paths
+        .iter()
+        .map(|p| {
+            let marker = if p.extension().is_some() || p.ends_with("Local State") {
+                p.clone()
+            } else {
+                p.join("turn.jsonl")
+            };
+            seed(&marker, b"synthetic transcript");
+            marker
+        })
+        .collect();
+    let profile = dirs.roaming_app_data.as_ref().unwrap().join(name);
+    let cache = profile.join("Cache/index");
+    let cookie = profile.join("Cookies");
+    seed(&cookie, b"mock");
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    for sel in [selection(), uninstall()] {
+        seed(&cache, b"cache");
+        let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+        assert!(
+            plan.blocking_reasons.is_none(),
+            "{:?}",
+            plan.blocking_reasons
+        );
+        assert_preserving(&plan, &paths);
+        assert!(cache.is_file() && cookie.is_file() && exe.is_file());
+        assert!(plan
+            .items
+            .iter()
+            .filter(|i| i.will_remove && is_filesystem_kind(i.kind))
+            .all(|i| Path::new(&i.target)
+                .canonicalize()
+                .unwrap()
+                .starts_with(tmp.path().canonicalize().unwrap())));
+        let report = coord
+            .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+            .unwrap();
+        assert!(report.failed_items.is_empty() && !cache.exists());
+        assert_eq!(exe.exists(), !sel.include_l1_app_body);
+        assert_eq!(install.exists(), !sel.include_l1_app_body);
+        assert_eq!(cookie.exists(), !sel.include_l3_session_and_traces);
+        assert_eq!(backup.exists(), !sel.include_l2_tool_state);
+        assert!(state.join("retain.json").is_file());
+        for p in &markers {
+            assert_eq!(fs::read(p).unwrap(), b"synthetic transcript");
+        }
+        let after = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+        assert_eq!(after.remove_item_count, 0);
+        println!(
+            "{name} {:?}: removed={}, kept={}, remaining=0",
+            sel.mode,
+            report.removed_items.len(),
+            markers.len()
+        );
+    }
+    assert_eq!(coord.audit_store.list().unwrap().len(), 2);
+    if let Some(path) = source {
+        assert!(path.is_file());
+    }
+}
+
+#[test]
+fn three_client_cache_and_uninstall_keep_conversation_bytes() {
+    for app in CLIENTS {
+        exercise_copies(app, None);
+    }
+}
+
+#[test]
+fn l1_profile_and_l4_retained_portable_overlap_are_blocked_even_when_confirmed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dirs = make_host_dirs(tmp.path());
+    let home = dirs.home_dir.clone().unwrap();
+    let coord = coordinator(tmp.path());
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let chat = home.join(".claude/projects/turn.jsonl");
+    let portable = home.join(".codex/zh-cn-patched/Codex.exe");
+    seed(&chat, b"keep");
+    seed(&portable, b"MZ");
+    dirs.managed_install_roots
+        .push(home.join(".claude/projects"));
+    for sel in [
+        uninstall(),
+        DeepCleanSelection {
+            include_l4_user_data: true,
+            confirm_l4_data_loss: true,
+            ..selection()
+        },
+    ] {
+        let plan =
+            coord.preview_deep_clean_with_deps(TargetApp::Codex, &sel, &dirs, &backend, &probe);
+        assert!(plan.blocking_reasons.is_some());
+        assert!(coord
+            .execute_deep_clean_with_deps(
+                TargetApp::Codex,
+                &plan.plan_digest,
+                &sel,
+                &dirs,
+                &backend,
+                &probe
+            )
+            .is_err());
+        assert!(chat.is_file() && portable.is_file());
+    }
+}
+
+#[test]
+fn msix_container_and_separate_runtime_are_not_silent_l1_deletes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let chat = dirs
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("Packages/Claude_test/LocalState/turn");
+    seed(&chat, b"keep");
+    backend.msix.lock().unwrap().push(SystemTraceEntry {
+        target: "Claude_1.2.3.0_x64__test".into(),
+        label: "test".into(),
+        detail: String::new(),
+    });
+    let plan = coord.preview_deep_clean_with_deps(
+        TargetApp::Claude,
+        &uninstall(),
+        &dirs,
+        &backend,
+        &probe,
+    );
+    assert!(plan.blocking_reasons.is_some());
+    assert!(coord
+        .execute_deep_clean_with_deps(
+            TargetApp::Claude,
+            &plan.plan_digest,
+            &uninstall(),
+            &dirs,
+            &backend,
+            &probe
+        )
+        .is_err());
+    assert_eq!(backend.msix.lock().unwrap().len(), 1);
+    assert!(chat.is_file());
+    assert!(!platform::msix_package_matches_app(
+        TargetApp::Codex,
+        "OpenAI.CodexPrimaryRuntime.v1_1.0_x64__test"
+    ));
+}
+
+#[test]
+fn launcher_recognition_requires_the_pair_and_an_owned_target() {
+    use installer::portable_publish::{ensure_no_unowned_files, write_owned_files_manifest};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    seed(&dir.join("ChatGPT.exe"), b"MZ-test");
+    write_owned_files_manifest(dir).unwrap();
+    let config = dir.join(adapter_codex::PORTABLE_LAUNCH_CONFIG_NAME);
+    let launcher = dir.join("LaunchCodex.exe");
+    seed(
+        &config,
+        adapter_codex::format_portable_launch_config("ChatGPT.exe", true)
+            .unwrap()
+            .as_bytes(),
+    );
+    seed(&launcher, b"MZ-unrecognized");
+    assert!(ensure_no_unowned_files(dir, "codex").is_err());
+    seed(
+        &launcher,
+        &[b"MZ".as_slice(), adapter_codex::PORTABLE_LAUNCHER_MARKER].concat(),
+    );
+    ensure_no_unowned_files(dir, "codex").unwrap();
+    assert!(ensure_no_unowned_files(dir, "claude").is_err());
+    seed(&config, b"Codex.exe\nrequire-cli=1\n");
+    assert!(ensure_no_unowned_files(dir, "codex").is_err());
+    seed(&config, b"ChatGPT.exe\nrequire-cli=1\ntranscript");
+    assert!(ensure_no_unowned_files(dir, "codex").is_err());
+}
+
+#[test]
+fn interrupted_managed_plan_blocks_cleanup_after_program_files_disappear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let coord = coordinator(tmp.path());
+    let mut dirs = make_host_dirs(tmp.path());
+    let root = tmp.path().join("portable");
+    let cache = dirs.home_dir.as_ref().unwrap().join(".codex/Cache/entry");
+    seed(&root.join("Codex.exe"), b"MZ");
+    seed(&cache, b"keep");
+    coord.path_guard.allow_root(tmp.path()).unwrap();
+    dirs.managed_install_roots.push(root.clone());
+    let id = "codex-interrupted";
+    installer::upsert_managed_install(
+        &coord.shared_state,
+        installer::ManagedInstallRecord {
+            install_id: id.into(),
+            app_id: "codex".into(),
+            kind: installer::CatalogAppKind::Desktop,
+            scope: "user".into(),
+            install_method: installer::InstallerKind::PortableZip,
+            version: "1.0.0".into(),
+            artifact_sha256: sha256_hex(b"test"),
+            install_root: root.clone(),
+            binary_path: None,
+            system_product_id: None,
+            owned_shortcuts: vec![],
+            owned_path_entries: vec![],
+            provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                source_path: root.clone(),
+                manifest_sha256: sha256_hex(b"test"),
+            },
+            installed_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    )
+    .unwrap();
+    let probe = StaticProbe(vec![]);
+    let backend = FakeBackend::default();
+    let tiers = installer::UninstallSelection::default();
+    let managed = coord
+        .preview_managed_uninstall(id, &tiers, &[], &[])
+        .unwrap();
+    assert!(coord
+        .execute_managed_uninstall_with_fault(
+            id,
+            &managed,
+            &tiers,
+            &[],
+            &[],
+            &probe,
+            installer::UninstallFault::AfterDeleteBeforePathCleanup
+        )
+        .is_err());
+    assert!(!root.exists());
+    let plan =
+        coord.preview_deep_clean_with_deps(TargetApp::Codex, &selection(), &dirs, &backend, &probe);
+    assert_eq!(plan.interrupted_install_id.as_deref(), Some(id));
+    assert!(plan.blocking_reasons.is_some());
+    assert!(coord
+        .execute_deep_clean_with_deps(
+            TargetApp::Codex,
+            &plan.plan_digest,
+            &selection(),
+            &dirs,
+            &backend,
+            &probe
+        )
+        .is_err());
+    let resumed = coord
+        .preview_managed_uninstall(id, &tiers, &[], &[])
+        .unwrap();
+    assert!(resumed.resuming_interrupted_tx && resumed.files_already_deleted);
+    coord
+        .execute_managed_uninstall(id, &resumed, &tiers, &[], &[], &probe)
+        .unwrap();
+    assert!(cache.is_file());
+    let after =
+        coord.preview_deep_clean_with_deps(TargetApp::Codex, &selection(), &dirs, &backend, &probe);
+    assert!(after.interrupted_install_id.is_none() && after.blocking_reasons.is_none());
+}
+
+#[test]
+fn partial_uninstall_keeps_the_other_versions_tool_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let mut backups = Vec::new();
+    for name in ["first", "second"] {
+        let root = tmp.path().join(name);
+        seed(&root.join("Codex.exe"), b"MZ");
+        let (_, state) = coord.shared_state.install_dir_for(&root).unwrap();
+        let backup = state.join("backups/restore.bin");
+        seed(&backup, b"keep");
+        backups.push(backup);
+        dirs.managed_install_roots.push(root);
+        dirs.l2_state_dirs.push(state);
+    }
+    let sel = DeepCleanSelection {
+        selected_l1_targets: Some(vec![roots::portable_body_group_id(
+            &dirs.managed_install_roots[0],
+        )]),
+        ..uninstall()
+    };
+    let plan = coord.preview_deep_clean_with_deps(
+        TargetApp::Codex,
+        &sel,
+        &dirs,
+        &FakeBackend::default(),
+        &StaticProbe(vec![]),
+    );
+    for (i, backup) in backups.iter().enumerate() {
+        let item = plan
+            .items
+            .iter()
+            .find(|item| Path::new(&item.target) == backup.parent().unwrap())
+            .unwrap();
+        assert_eq!(item.will_remove, i == 0);
+    }
+}
+
+#[test]
+fn lock_and_last_process_check_block_before_any_deletion() {
+    use std::cell::Cell;
+    struct Restarting(Cell<u8>);
+    impl ProcessProbe for Restarting {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == 3 {
+                Ok(vec!["Codex.exe".into()])
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let root = tmp.path().join("portable");
+    let exe = root.join("Codex.exe");
+    seed(&exe, b"MZ");
+    dirs.managed_install_roots.push(root.clone());
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let sel = uninstall();
+    let plan = coord.preview_deep_clean_with_deps(TargetApp::Codex, &sel, &dirs, &backend, &probe);
+    let run = |p: &dyn ProcessProbe| {
+        coord.execute_deep_clean_with_deps(
+            TargetApp::Codex,
+            &plan.plan_digest,
+            &sel,
+            &dirs,
+            &backend,
+            p,
+        )
+    };
+    assert_eq!(
+        run(&Restarting(Cell::new(0))).unwrap_err().code,
+        ErrorCode::ProcessRunning
+    );
+    let lock = coord
+        .shared_state
+        .try_acquire_lock(&root, "community", "testing", "install")
+        .unwrap();
+    assert!(run(&probe).is_err());
+    let marker = lock.install_state_dir().join("dir-publish.json");
+    seed(&marker, b"pending");
+    drop(lock);
+    assert!(run(&probe).is_err());
+    assert!(exe.is_file() && marker.is_file());
+    assert!(coord.audit_store.list().unwrap().is_empty());
+}
+
+#[test]
+fn failed_native_uninstall_keeps_app_and_all_follow_up_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let backend = FakeBackend {
+        reject_uninstaller: true,
+        ..Default::default()
+    };
+    let probe = StaticProbe(vec![]);
+    let updater = dirs
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("AnthropicClaude/Update.exe");
+    let chat = dirs
+        .home_dir
+        .as_ref()
+        .unwrap()
+        .join(".claude/projects/turn.jsonl");
+    seed(&updater, b"MZ");
+    seed(&chat, b"keep");
+    let sel = DeepCleanSelection {
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+        ..uninstall()
+    };
+    let plan = coord.preview_deep_clean_with_deps(TargetApp::Claude, &sel, &dirs, &backend, &probe);
+    let report = coord
+        .execute_deep_clean_with_deps(
+            TargetApp::Claude,
+            &plan.plan_digest,
+            &sel,
+            &dirs,
+            &backend,
+            &probe,
+        )
+        .unwrap();
+    assert_eq!(report.failed_items.len(), 1);
+    assert_eq!(report.freed_bytes, 0);
+    assert!(report.removed_items.is_empty() && updater.is_file() && chat.is_file());
+}
+
+#[test]
+fn new_history_after_l4_preview_invalidates_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let sel = DeepCleanSelection {
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+        ..selection()
+    };
+    let dir = dirs
+        .home_dir
+        .as_ref()
+        .unwrap()
+        .join(".gemini/antigravity/conversations");
+    seed(&dir.join("first.pb"), b"first");
+    let plan =
+        coord.preview_deep_clean_with_deps(TargetApp::Antigravity, &sel, &dirs, &backend, &probe);
+    seed(&dir.join("second.pb"), b"second");
+    assert!(coord
+        .execute_deep_clean_with_deps(
+            TargetApp::Antigravity,
+            &plan.plan_digest,
+            &sel,
+            &dirs,
+            &backend,
+            &probe
+        )
+        .is_err());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "read-only Windows host discovery; outputs counts only"]
+fn windows_live_previews() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut coord = OperationCoordinator::new(
+        SharedStateRoot::default_persistent().unwrap(),
+        PathGuard::new(),
+        AuditStore::open(tmp.path().join("audit.jsonl")),
+        "community",
+    );
+    if let Some(path) = crate::default_codex_config_path() {
+        coord = coord.with_codex_config_path(path);
+    }
+    for app in CLIENTS {
+        let dirs = coord.collect_host_dirs_for_app(app).unwrap();
+        let paths = protected(&dirs, app);
+        assert!(paths.iter().any(|p| p.exists()));
+        for (mode, sel) in [
+            ("cache", selection()),
+            (
+                "traces",
+                DeepCleanSelection {
+                    mode: DeepCleanMode::CleanTracesOnly,
+                    include_l3_credentials: true,
+                    ..uninstall()
+                },
+            ),
+            ("uninstall", uninstall()),
+            (
+                "L4-preview-only",
+                DeepCleanSelection {
+                    include_l4_user_data: true,
+                    ..uninstall()
+                },
+            ),
+        ] {
+            let plan = coord
+                .preview_deep_clean(app, &sel, &crate::process_guard::SystemProcessProbe)
+                .unwrap();
+            assert!(plan.installed_detected && !plan.items.is_empty());
+            if sel.include_l4_user_data {
+                assert!(
+                    plan.l4_confirmation_required && !plan.effective_selection.confirm_l4_data_loss
+                );
+            } else {
+                assert_preserving(&plan, &paths);
+            }
+            if plan
+                .items
+                .iter()
+                .any(|i| i.kind == DeepCleanItemKind::MsixPackage && i.will_remove)
+                && !sel.include_l4_user_data
+            {
+                assert!(plan.blocking_reasons.is_some());
+            }
+            println!(
+                "{app:?} {mode}: items={} selected={} running={} blockers={} L4={}",
+                plan.items.len(),
+                plan.remove_item_count,
+                plan.running_processes.len(),
+                plan.blocking_reasons.as_ref().map_or(0, Vec::len),
+                plan.l4_confirmation_required
+            );
+        }
+    }
+    for rec in coord.list_managed_installations().unwrap() {
+        let plan = coord
+            .preview_managed_uninstall(
+                &rec.install_id,
+                &installer::UninstallSelection::default(),
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert!(!plan.effective_selection.include_l4_user_data);
+        println!(
+            "managed {} items={} resumed={}",
+            rec.app_id,
+            plan.items.len(),
+            plan.resuming_interrupted_tx
+        );
+    }
+    assert!(coord.audit_store.list().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "copies only executables and application archives into fresh temporary roots; no launching"]
+fn windows_isolated_executable_copies() {
+    for (app, variable) in [
+        (TargetApp::Codex, "CCA_TEST_CODEX_EXE"),
+        (TargetApp::Claude, "CCA_TEST_CLAUDE_EXE"),
+        (TargetApp::Antigravity, "CCA_TEST_ANTIGRAVITY_EXE"),
+    ] {
+        let path =
+            PathBuf::from(std::env::var_os(variable).expect("provide the installed executable"));
+        let archive = path.parent().unwrap().join("resources/app.asar");
+        let before = tx_engine::file_sha256_hex(&path).unwrap();
+        let archive_before = tx_engine::file_sha256_hex(&archive).unwrap();
+        exercise_copies(app, Some(&path));
+        assert_eq!(before, tx_engine::file_sha256_hex(&path).unwrap());
+        assert_eq!(
+            archive_before,
+            tx_engine::file_sha256_hex(&archive).unwrap()
+        );
+    }
+}

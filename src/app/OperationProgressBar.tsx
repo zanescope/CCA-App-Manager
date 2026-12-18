@@ -56,15 +56,16 @@ const kinds: Record<string, string> = {
   "claude-statusline-install": "启用 Claude Code 状态栏",
   "claude-statusline-remove": "移除 Claude Code 状态栏",
   "i18n-pack-sync": "同步远程词库",
-  "i18n-pack-clear": "恢复内置词库",
+  "i18n-pack-clear": "清除手动词库覆盖",
   "connection-save": "保存接口配置",
-  "connection-switch": "切换接口配置",
+  "connection-switch": "应用接口配置",
   "connection-recovery": "恢复接口配置",
   "antigravity-route-save": "保存网关配置",
 };
 
 const phases: Record<OperationPhase, string> = {
   idle: "空闲",
+  queued: "排队中",
   preparing: "准备中",
   downloading: "下载中",
   verifying: "校验中",
@@ -90,6 +91,7 @@ function formatTransferBytes(bytes: number): string {
 }
 
 function getRevealDelayMs(op: ActiveDisplayOperation): number {
+  if (op.phase === "queued") return 0;
   const hasActiveTransfer =
     op.totalBytes != null &&
     op.totalBytes > 0 &&
@@ -240,8 +242,9 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
     <>
       {visibleOperations.map((op) => {
         const label = (op.kind && kinds[op.kind]) || "当前操作";
+        const queued = op.phase === "queued";
         const percent =
-          op.totalBytes != null && op.totalBytes > 0 && op.completedBytes != null
+          !queued && op.totalBytes != null && op.totalBytes > 0 && op.completedBytes != null
             ? Math.max(0, Math.min(100, Math.floor((op.completedBytes / op.totalBytes) * 100)))
             : undefined;
         const outcome = op.id ? cancelResults[op.id] : undefined;
@@ -259,7 +262,7 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
                   {label} · {phases[op.phase]}
                   {percent != null && ` ${percent}%`}
                 </span>
-                {op.totalBytes != null && op.totalBytes > 0 && op.completedBytes != null && (
+                {percent != null && op.totalBytes != null && op.completedBytes != null && (
                   <span className="op-progress-bytes">
                     {formatTransferBytes(op.completedBytes)} / {formatTransferBytes(op.totalBytes)}
                   </span>
@@ -272,11 +275,15 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
                   disabled={outcome !== undefined && outcome !== "failed"}
                   onAction={() => cancel(op.id!)}
                 >
-                  {outcome === "accepted" ? "已请求取消" : "取消此操作"}
+                  {outcome === "accepted" ? "已请求取消" : queued ? "取消排队" : "取消此操作"}
                 </BusyButton>
               )}
             </div>
-            <progress className="op-progress" aria-label={label} value={percent} max={100} />
+            {queued ? (
+              !outcome && <div className="inline-tip">前面的操作结束后将自动执行。</div>
+            ) : (
+              <progress className="op-progress" aria-label={label} value={percent} max={100} />
+            )}
             {outcome === "failed" && <div className="inline-tip">取消请求未能送达，请重试。</div>}
             {outcome === "past-boundary" && (
               <div className="inline-tip">当前操作已越过可取消阶段，请等待完成。</div>

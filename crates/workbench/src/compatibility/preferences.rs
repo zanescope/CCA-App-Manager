@@ -1,0 +1,173 @@
+//! Persist only the user's choices. A saved preference can never supply a file path,
+//! executable, endpoint, credential or unverified locale to the recovery worker.
+use super::*;
+use serde::de::DeserializeOwned;
+use std::fs::{self, OpenOptions};
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Settings {
+    pub auto_restore: bool,
+    pub sync_enabled: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_restore: true,
+            sync_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Language {
+    pub version: String,
+    pub locale: PackLocale,
+    pub brand: BrandTitleMode,
+    pub patch_config: bool,
+    pub manifest: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Plugin {
+    pub version: String,
+    pub revision: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Intent {
+    pub language: Option<Language>,
+    // For display only. No custom file paths are retained or replayed.
+    pub custom_language: Option<String>,
+    pub plugin: Option<Plugin>,
+}
+
+fn folder(coordinator: &OperationCoordinator) -> PathBuf {
+    coordinator
+        .shared_state
+        .base_dir()
+        .join("client-compatibility")
+        .join(tx_engine::sha256_hex(coordinator.flavor_id.as_bytes()))
+}
+
+// Squirrel replaces its versioned Claude directory on upgrades. Only canonical
+// numeric app-X.Y.Z directories in the same installation family share intent.
+fn family<'a>(app: &str, root: &'a Path) -> &'a Path {
+    if app == "claude" {
+        if let Some(version) = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("app-"))
+        {
+            if version.contains('.')
+                && version
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            {
+                return root.parent().unwrap_or(root);
+            }
+        }
+    }
+    root
+}
+
+pub(super) fn key(
+    coordinator: &OperationCoordinator,
+    target: &InstallTargetFiles,
+) -> Result<PathBuf, WorkbenchError> {
+    let root = fs::canonicalize(&target.install_root)?;
+    let root = family(&target.app, &root);
+    let (_, id) = tx_engine::canonical_install_root_id(root)?;
+    Ok(folder(coordinator).join(format!("{}-{id}.json", target.app)))
+}
+
+pub(super) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, WorkbenchError> {
+    validate_path(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.len() > 8192 || fs_guard::metadata_is_link(&meta) {
+        return Err(WorkbenchError::precondition(
+            "兼容性设置文件异常，请检查本地状态。",
+        ));
+    }
+    serde_json::from_slice(&fs::read(path)?)
+        .map_err(|_| WorkbenchError::precondition("兼容性记录损坏，已暂停自动恢复。"))
+}
+
+fn validate_path(path: &Path) -> Result<(), WorkbenchError> {
+    // Check both the channel and its shared parent before creating or reading
+    // anything. An existing leaf alone does not rule out a reparse point above it.
+    for component in path.ancestors().take(3) {
+        tx_engine::checked_path(component)?;
+    }
+    Ok(())
+}
+
+pub(super) fn update<T: DeserializeOwned + Serialize + Default + PartialEq + Clone>(
+    path: &Path,
+    change: impl FnOnce(&mut T),
+) -> Result<T, WorkbenchError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| WorkbenchError::precondition("兼容性目录无效。"))?;
+    validate_path(path)?;
+    tx_engine::create_synced_directories(dir)?;
+    if fs_guard::is_symlink_or_reparse(dir)? {
+        return Err(WorkbenchError::precondition("兼容性目录不能是链接。"));
+    }
+    let lock_path = path.with_extension("lock");
+    tx_engine::checked_path(&lock_path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    file.try_lock()
+        .map_err(|_| WorkbenchError::new(ErrorCode::OperationBusy, "正在保存兼容性设置。"))?;
+    let previous: T = read(path)?;
+    let mut next = previous.clone();
+    change(&mut next);
+    if next != previous || !path.is_file() {
+        tx_engine::write_atomic_json(path, &next, &tx_engine::next_tx_id("compat"))?;
+    }
+    Ok(next)
+}
+
+pub(super) fn settings(
+    coordinator: &OperationCoordinator,
+    auto_restore: Option<bool>,
+    sync_enabled: Option<bool>,
+) -> Result<Settings, WorkbenchError> {
+    let path = folder(coordinator).join("preferences.json");
+    if auto_restore.is_none() && sync_enabled.is_none() {
+        return read(&path);
+    }
+    update(&path, |s: &mut Settings| {
+        if let Some(enabled) = auto_restore {
+            s.auto_restore = enabled;
+        }
+        if let Some(enabled) = sync_enabled {
+            s.sync_enabled = enabled;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_versioned_claude_siblings_share_user_choices() {
+        let root = Path::new("demo/app-19.1.3");
+        assert_eq!(family("claude", root), Path::new("demo"));
+        assert_eq!(family("codex", root), root);
+        for name in ["app-19.beta", "app-20", "app-1..0", "portable"] {
+            let custom = Path::new(name);
+            assert_eq!(family("claude", custom), custom);
+        }
+    }
+}

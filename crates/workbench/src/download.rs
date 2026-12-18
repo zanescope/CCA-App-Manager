@@ -7,14 +7,14 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use fs_guard::is_symlink_or_reparse;
+use fs_guard::{is_symlink_or_reparse, metadata_is_link};
 use installer::{
     download_verified_artifact_controlled, fetch_bounded_bytes_with_policy,
-    verify_and_parse_manifest, AddressPolicy, CatalogAppKind, CatalogSource, CatalogTrustPolicy,
-    DownloadOptions, InstallerKind,
+    verify_and_parse_manifest, AddressPolicy, CatalogAppEntry, CatalogAppKind, CatalogSource,
+    CatalogTrustPolicy, DownloadOptions, DownloadedArtifact, InstallerKind,
 };
 use serde::{Deserialize, Serialize};
-use tx_engine::{file_sha256_hex, next_tx_id, AuditRecord};
+use tx_engine::{file_sha256_hex, is_sha256_hex, next_tx_id, AuditRecord, TargetLockGuard};
 use url::Url;
 
 use crate::store_upgrade::{
@@ -22,7 +22,9 @@ use crate::store_upgrade::{
     WindowsStoreUpgradeDriver,
 };
 use crate::{
-    coordinator::OperationCoordinator, operation_guard::OperationPhase, ErrorCode, WorkbenchError,
+    coordinator::OperationCoordinator,
+    operation_guard::{OperationPhase, OperationPhaseGuard},
+    ErrorCode, WorkbenchError,
 };
 
 const MAX_CATALOG_MANIFEST_BYTES: usize = 512 * 1024;
@@ -38,9 +40,18 @@ pub struct CatalogSourceInfo {
     pub url: String,
 }
 
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogInstallActions {
+    pub portable: bool,
+    pub native: bool,
+    pub store: bool,
+}
+
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogArtifactSummary {
+    pub actions: CatalogInstallActions,
     pub id: String,
     pub kind: CatalogAppKind,
     pub platform: String,
@@ -80,6 +91,7 @@ pub struct CachedCatalogArtifact {
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogDownloadResult {
+    pub actions: CatalogInstallActions,
     pub app_id: String,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +110,38 @@ pub struct CatalogDownloadResult {
 
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub enum NativeInstallStatus {
+    Launched,
+    Verified,
+    Reconciled,
+    Failed,
+    Unconfirmed,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallStepStatus {
+    #[default]
+    NotRequested,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PortableHandoff {
+    pub sync: InstallStepStatus,
+    pub localization: InstallStepStatus,
+    pub note: Option<String>,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct VerifiedInstallerLaunchResult {
+    pub status: NativeInstallStatus,
+    pub expected_version: String,
+    pub observed_version: Option<String>,
+    pub portable_sync: InstallStepStatus,
+    pub relocalization: InstallStepStatus,
     pub app_id: String,
     pub file_name: String,
     pub target_path: String,
@@ -150,7 +193,7 @@ fn validate_single_download_filename(file_name: &str) -> Result<&str, WorkbenchE
 
 fn validate_sha256_hex(expected_sha256: &str) -> Result<String, WorkbenchError> {
     let expected = expected_sha256.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_sha256_hex(&expected) {
         return Err(WorkbenchError::precondition("无效的安装包 SHA-256 摘要。"));
     }
     Ok(expected)
@@ -189,7 +232,7 @@ pub fn validate_verified_download_file(
     let meta = fs::symlink_metadata(&target).map_err(|_| {
         WorkbenchError::precondition("在下载目录中未找到该安装包文件（可能已被移动或删除）。")
     })?;
-    if meta.file_type().is_symlink() || is_symlink_or_reparse(&target)? || !meta.is_file() {
+    if metadata_is_link(&meta) || !meta.is_file() {
         return Err(WorkbenchError::new(
             ErrorCode::UnsafePath,
             "拒绝访问符号链接、重解析点或非普通文件。",
@@ -239,17 +282,6 @@ pub fn validate_verified_installer_for_execution(
         extension,
         sha256,
     })
-}
-
-fn sanitize_url_without_query(raw: &str) -> String {
-    match Url::parse(raw.trim()) {
-        Ok(mut url) => {
-            url.set_query(None);
-            url.set_fragment(None);
-            url.to_string()
-        }
-        Err(_) => "<invalid-url>".into(),
-    }
 }
 
 fn validate_mirror_prefix_with_policy(
@@ -342,7 +374,7 @@ fn sanitize_filename_segment(raw: &str) -> String {
     }
 }
 
-fn infer_artifact_extension(
+pub(crate) fn infer_artifact_extension(
     source_url: &str,
     installer_kind: InstallerKind,
     platform: &str,
@@ -383,7 +415,9 @@ fn infer_artifact_extension(
             if platform.starts_with("windows") {
                 ".exe"
             } else if platform.starts_with("macos") {
-                ".dmg"
+                // Opaque download routes can serve a ZIP as well as a DMG or
+                // PKG. Never manufacture a launchable suffix on macOS.
+                ".bin"
             } else {
                 ".AppImage"
             }
@@ -437,6 +471,9 @@ fn export_verified_to_downloads(
         ));
     }
 
+    // Open first so a missing cache file leaves no empty export behind.
+    let mut src = fs::File::open(verified_src)?;
+    let size = src.metadata()?.len();
     let (stem, ext) = split_stem_ext(preferred_name);
     for attempt in 1..=200u32 {
         let candidate_name = if attempt == 1 {
@@ -446,8 +483,9 @@ fn export_verified_to_downloads(
         };
         let target = downloads_dir.join(&candidate_name);
         if let Ok(meta) = fs::symlink_metadata(&target) {
-            if !meta.file_type().is_symlink()
+            if !metadata_is_link(&meta)
                 && meta.is_file()
+                && meta.len() == size
                 && file_sha256_hex(&target)
                     .is_ok_and(|sha| sha.eq_ignore_ascii_case(expected_sha256))
             {
@@ -461,7 +499,6 @@ fn export_verified_to_downloads(
             .open(&target)
         {
             Ok(mut dst) => {
-                let mut src = fs::File::open(verified_src)?;
                 if let Err(err) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
                     drop(dst);
                     let _ = fs::remove_file(&target);
@@ -479,17 +516,37 @@ fn export_verified_to_downloads(
     ))
 }
 
+fn select_catalog_entry(
+    entries: Vec<CatalogAppEntry>,
+    app_id: &str,
+    version: &str,
+    platform: &str,
+) -> Result<CatalogAppEntry, WorkbenchError> {
+    let mut matches = entries
+        .into_iter()
+        .filter(|a| a.id == app_id && a.version == version && a.platform == platform);
+    let entry = matches
+        .next()
+        .ok_or_else(|| WorkbenchError::precondition("清单中没有所选应用、版本与平台。"))?;
+    if matches.next().is_some() {
+        return Err(WorkbenchError::precondition(
+            "清单包含多个匹配所选应用、版本与平台的条目。",
+        ));
+    }
+    Ok(entry)
+}
+
 fn catalog_download_operation_kind(app_id: &str) -> String {
     let lower = app_id.trim().to_ascii_lowercase();
-    if lower.contains("claude") {
-        "catalog-download:claude".into()
-    } else if lower.contains("codex") {
-        "catalog-download:codex".into()
-    } else if lower.contains("antigravity") {
-        "catalog-download:antigravity".into()
-    } else {
-        "catalog-download".into()
-    }
+    let client = match lower.as_str() {
+        "codex-cli" => Some("codex"),
+        "claude-code" => Some("claude"),
+        id => crate::installer_trust::desktop_client(id),
+    };
+    client.map_or_else(
+        || "catalog-download".into(),
+        |id| format!("catalog-download:{id}"),
+    )
 }
 
 impl OperationCoordinator {
@@ -510,7 +567,7 @@ impl OperationCoordinator {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
         if let Some(pin) = &cleaned_pin {
-            if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_sha256_hex(pin) {
                 return Err(WorkbenchError::precondition(
                     "清单 SHA-256 钉扎摘要必须为 64 位十六进制字符。",
                 ));
@@ -544,6 +601,7 @@ impl OperationCoordinator {
             .apps
             .iter()
             .map(|entry| CatalogArtifactSummary {
+                actions: crate::installer_trust::catalog_actions(entry, &verified.provenance, None),
                 id: entry.id.clone(),
                 kind: entry.kind,
                 platform: entry.platform.clone(),
@@ -620,34 +678,32 @@ impl OperationCoordinator {
             OperationPhase::Preparing,
         );
         let catalog = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
-        let mut matches = catalog
-            .manifest
-            .apps
-            .iter()
-            .filter(|a| a.id == app_id && a.version == version && a.platform == platform);
-        let entry = matches
-            .next()
-            .ok_or_else(|| WorkbenchError::precondition("清单中没有所选应用、版本与平台。"))?;
-        if matches.next().is_some() {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "清单包含多个匹配所选应用、版本与平台的条目。",
-            ));
-        }
+        let entry = select_catalog_entry(catalog.manifest.apps, app_id, version, platform)?;
+        let (artifact, _lock) = self
+            .download_catalog_entry(&entry, &catalog.manifest.allowed_redirect_hosts, &guard)
+            .await?;
+        Ok(artifact.path)
+    }
+
+    // Keep the slot locked in the caller until any export and evidence writes finish.
+    async fn download_catalog_entry(
+        &self,
+        entry: &CatalogAppEntry,
+        allowed_redirect_hosts: &[String],
+        guard: &OperationPhaseGuard<'_>,
+    ) -> Result<(DownloadedArtifact, TargetLockGuard), WorkbenchError> {
         let id = entry.sha256.to_ascii_lowercase();
         let staging = self.shared_state.base_dir().join("downloads");
         // A content-addressed slot permits a later operation to resume a partial transfer.
         // Serialize writers across workbench instances as well as within this process.
-        let _lock = self.shared_state.try_acquire_lock(
+        let lock = self.shared_state.try_acquire_lock(
             &staging.join(&id),
             &self.flavor_id,
             &id,
             "catalog-download",
         )?;
         let options = DownloadOptions {
-            allowed_redirect_hosts: catalog
-                .manifest
-                .allowed_redirect_hosts
+            allowed_redirect_hosts: allowed_redirect_hosts
                 .iter()
                 .map(|host| {
                     url::Host::parse(host)
@@ -681,7 +737,7 @@ impl OperationCoordinator {
         // A completed, verified content-addressed artifact remains reusable if cancellation
         // wins this last race; an interrupted operation never hands the path to its caller.
         guard.transition(OperationPhase::Finishing)?;
-        Ok(artifact.path)
+        Ok((artifact, lock))
     }
 
     /// Download one catalog artifact using ONLY the user-selected source (and optional mirror proxy),
@@ -705,103 +761,44 @@ impl OperationCoordinator {
             OperationPhase::Preparing,
         );
         let parsed = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
-        let mut matches = parsed
-            .manifest
-            .apps
-            .iter()
-            .filter(|a| a.id == app_id && a.version == version && a.platform == platform);
-        let original_entry = matches
-            .next()
-            .ok_or_else(|| WorkbenchError::precondition("清单中没有所选应用、版本与平台。"))?;
-        if matches.next().is_some() {
-            return Err(WorkbenchError::new(
-                ErrorCode::PreconditionFailed,
-                "清单包含多个匹配所选应用、版本与平台的条目。",
-            ));
-        }
+        let mut single_source_entry =
+            select_catalog_entry(parsed.manifest.apps, app_id, version, platform)?;
 
         let chosen_source: CatalogSource =
             match selected_source_url.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(url) => original_entry
+                Some(url) => single_source_entry
                     .sources
-                    .iter()
+                    .into_iter()
                     .find(|s| s.url == url)
-                    .cloned()
                     .ok_or_else(|| {
                         WorkbenchError::precondition("所选下载源不在当前软件清单的条目中。")
                     })?,
-                None => original_entry
+                None => single_source_entry
                     .sources
-                    .iter()
+                    .into_iter()
                     .min_by_key(|s| s.priority)
-                    .cloned()
                     .ok_or_else(|| WorkbenchError::precondition("该条目缺少可用下载源。"))?,
             };
-        let original_source_url = chosen_source.url.clone();
-        let resolved_url = resolve_with_mirror_prefix(&original_source_url, mirror_prefix)?;
-        let mut single_source_entry = original_entry.clone();
-        single_source_entry.sources = vec![CatalogSource {
-            url: resolved_url,
-            ..chosen_source
-        }];
-
-        let id = single_source_entry.sha256.to_ascii_lowercase();
-        let staging = self.shared_state.base_dir().join("downloads");
-        let _lock = self.shared_state.try_acquire_lock(
-            &staging.join(&id),
-            &self.flavor_id,
-            &id,
-            "catalog-download",
-        )?;
-        let options = DownloadOptions {
-            preferred_region: None,
-            allowed_redirect_hosts: parsed
-                .manifest
-                .allowed_redirect_hosts
-                .iter()
-                .map(|host| {
-                    url::Host::parse(host)
-                        .map(|h| h.to_string())
-                        .map_err(|e| WorkbenchError::precondition(e.to_string()))
-                })
-                .collect::<Result<_, _>>()?,
-            ..DownloadOptions::default()
-        };
-
-        let cached_candidate = staging.join(format!("{id}.verified"));
-        let started_as_cache = cached_candidate.is_file();
-        guard.transition(if started_as_cache {
-            OperationPhase::Verifying
-        } else {
-            OperationPhase::Downloading
-        })?;
-        let artifact = download_verified_artifact_controlled(
-            &single_source_entry,
-            &staging,
-            &id,
-            &options,
-            guard.token(),
-            &|received, total| {
-                if started_as_cache && total > 0 && received < total {
-                    let _ = guard.transition(OperationPhase::Downloading);
-                }
-                guard.report_bytes(received, total);
-            },
-        )
-        .await?;
-
-        guard.transition(OperationPhase::Finishing)?;
         let inferred_extension = infer_artifact_extension(
-            &original_source_url,
+            &chosen_source.url,
             single_source_entry.installer_kind,
             &single_source_entry.platform,
         );
+        single_source_entry.sources = vec![CatalogSource {
+            url: resolve_with_mirror_prefix(&chosen_source.url, mirror_prefix)?,
+            ..chosen_source
+        }];
+        let (artifact, _lock) = self
+            .download_catalog_entry(
+                &single_source_entry,
+                &parsed.manifest.allowed_redirect_hosts,
+                &guard,
+            )
+            .await?;
         let is_codex_msix_candidate = single_source_entry.platform.starts_with("windows")
             && single_source_entry.kind == CatalogAppKind::Desktop
-            && matches!(
-                single_source_entry.id.to_ascii_lowercase().as_str(),
-                "codex" | "codex-desktop"
-            )
+            && crate::installer_trust::desktop_client(&single_source_entry.id.to_ascii_lowercase())
+                == Some("codex")
             && (single_source_entry.installer_kind == InstallerKind::NativeInstaller
                 || single_source_entry.system_product_id.is_some()
                 || inferred_extension == ".msix");
@@ -842,7 +839,8 @@ impl OperationCoordinator {
                 parsed.provenance.clone(),
             )?;
         }
-        let clean_source = sanitize_url_without_query(&artifact.source_url);
+        // The downloader strips query/fragment tickets and labels cache hits "local-cache".
+        let clean_source = artifact.source_url;
         let version_label = export_version
             .map(|version| format!(" v{version}"))
             .unwrap_or_default();
@@ -859,13 +857,18 @@ impl OperationCoordinator {
             after_sha256: Some(artifact.sha256.clone()),
             backup_path: None,
             note: format!(
-                "已从所选源下载并校验 {}{version_label}（{} 字节，来源 {}）",
+                "已校验 {}{version_label}（{} 字节，来源 {}）",
                 single_source_entry.id, artifact.size_bytes, clean_source
             ),
             files: Vec::new(),
         })?;
 
         Ok(CatalogDownloadResult {
+            actions: crate::installer_trust::catalog_actions(
+                &single_source_entry,
+                &parsed.provenance,
+                Some(&file_name),
+            ),
             app_id: single_source_entry.id,
             version: single_source_entry.version,
             msix_package_version,
@@ -904,13 +907,13 @@ impl OperationCoordinator {
             let Some(hex) = name.strip_suffix(".verified") else {
                 continue;
             };
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !is_sha256_hex(hex) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if metadata_is_link(&meta) || !meta.is_file() {
                 continue;
             }
             let codex_store_versions = if cfg!(windows)
@@ -935,11 +938,14 @@ impl OperationCoordinator {
         &self,
         result: &VerifiedInstallerLaunchResult,
     ) -> Result<(), WorkbenchError> {
-        let outcome_text = match (result.waited, result.exit_code) {
-            (true, Some(0)) => "安装程序已正常退出（退出码 0）".to_string(),
-            (true, Some(code)) => format!("安装程序已退出（退出码 {code}）"),
-            (true, None) => "安装程序进程已结束".to_string(),
-            (false, _) => "已移交系统安装程序运行".to_string(),
+        let outcome_text = match (&result.status, result.exit_code) {
+            (NativeInstallStatus::Reconciled, _) => {
+                "已核实上次安装结果，未再次运行安装程序".to_string()
+            }
+            (NativeInstallStatus::Launched, _) => "已移交系统安装程序运行".to_string(),
+            (_, Some(0)) => "安装程序已正常退出（退出码 0）".to_string(),
+            (_, Some(code)) => format!("安装程序已退出（退出码 {code}）"),
+            (_, None) => "未取得安装程序退出码".to_string(),
         };
         let sync_suffix = result
             .portable_sync_note
@@ -971,6 +977,28 @@ mod tests {
     use super::*;
     use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
     use std::{fs, sync::Arc};
+
+    #[test]
+    fn download_progress_labels_only_match_known_app_ids() {
+        for (id, kind) in [
+            ("Codex-Desktop", "catalog-download:codex"),
+            ("claude-code", "catalog-download:claude"),
+            ("antigravity", "catalog-download:antigravity"),
+            ("third-party-codex-tool", "catalog-download"),
+        ] {
+            assert_eq!(catalog_download_operation_kind(id), kind);
+        }
+    }
+
+    #[test]
+    fn missing_cache_file_leaves_no_empty_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.verified");
+        assert!(
+            export_verified_to_downloads(&missing, dir.path(), "app.exe", &"0".repeat(64)).is_err()
+        );
+        assert!(!dir.path().join("app.exe").exists());
+    }
 
     #[tokio::test]
     async fn pinned_catalog_download_reuses_only_verified_content_and_rejects_stale_cancellation() {
@@ -1100,6 +1128,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.file_name, "claude-desktop-1.2.0-windows-x64-2.exe");
+        assert_eq!(res.source_url, "local-cache");
         assert_eq!(
             fs::read(user_downloads.join(&res.file_name)).unwrap(),
             artifact
@@ -1391,6 +1420,11 @@ mod tests {
             "community",
         );
         let result = VerifiedInstallerLaunchResult {
+            status: NativeInstallStatus::Verified,
+            expected_version: "1.2.3".into(),
+            observed_version: Some("1.2.3".into()),
+            relocalization: InstallStepStatus::NotRequested,
+            portable_sync: InstallStepStatus::NotRequested,
             app_id: "claude-desktop".into(),
             file_name: valid_name.clone(),
             target_path: verified.path.to_string_lossy().into_owned(),

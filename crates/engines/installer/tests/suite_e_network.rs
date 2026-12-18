@@ -94,6 +94,13 @@ fn suite_e6_uninstall_blocks_ntfs_junction_and_symlink_escape() {
     let secret_file = outside_secret.join("precious.txt");
     fs::write(&secret_file, b"DO-NOT-DELETE").unwrap();
 
+    let record = installer::get_managed_install(&shared, "link-test-app")
+        .unwrap()
+        .unwrap();
+    let sel = installer::UninstallSelection::default();
+    let plan = installer::build_uninstall_plan(&shared, &record, &sel, &[], &[]).unwrap();
+
+    // A junction can appear between the preview and the deletion.
     let escape_link = dest_root.join("escape-link");
     #[cfg(windows)]
     {
@@ -114,11 +121,10 @@ fn suite_e6_uninstall_blocks_ntfs_junction_and_symlink_escape() {
         std::os::unix::fs::symlink(&outside_secret, &escape_link).expect("unix symlink failed");
     }
 
-    let record = installer::get_managed_install(&shared, "link-test-app")
-        .unwrap()
-        .unwrap();
-    let sel = installer::UninstallSelection::default();
-    let plan = installer::build_uninstall_plan(&shared, &record, &sel, &[], &[]).unwrap();
+    assert!(matches!(
+        installer::build_uninstall_plan(&shared, &record, &sel, &[], &[]),
+        Err(InstallerError::UnsafePath(_))
+    ));
 
     let err = installer::execute_uninstall_plan(
         &shared,
@@ -142,7 +148,44 @@ fn suite_e6_uninstall_blocks_ntfs_junction_and_symlink_escape() {
     );
 
     #[cfg(windows)]
-    let _ = fs::remove_dir(&escape_link);
+    {
+        // If the junction lies *above* an existing cache item, checking only
+        // that item's metadata is insufficient. The physical target is L4.
+        let linked_home = dir.join("linked-home");
+        fs::rename(&escape_link, &linked_home).unwrap();
+        let history = outside_secret.join("history");
+        fs::create_dir(&history).unwrap();
+        fs::write(history.join("sessions.jsonl"), b"KEEP").unwrap();
+        let with_cache = installer::UninstallSelection {
+            include_l3_caches: true,
+            ..sel
+        };
+        let cache_plan = installer::build_uninstall_plan(
+            &shared,
+            &record,
+            &with_cache,
+            &[linked_home.join("history")],
+            std::slice::from_ref(&outside_secret),
+        )
+        .unwrap();
+        let result = installer::execute_uninstall_plan(
+            &shared,
+            &cache_plan,
+            &with_cache,
+            None,
+            None,
+            "uninst-linked-cache",
+            "community",
+            &NoopAudit,
+        );
+        assert!(
+            matches!(result, Err(InstallerError::UnsafePath(_))),
+            "{result:?}"
+        );
+        assert!(dest_root.join("App.exe").is_file());
+        assert_eq!(fs::read(history.join("sessions.jsonl")).unwrap(), b"KEEP");
+        fs::remove_dir(&linked_home).unwrap();
+    }
     #[cfg(unix)]
     let _ = fs::remove_file(&escape_link);
     let _ = fs::remove_dir_all(&dir);

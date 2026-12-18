@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
 import {
@@ -8,16 +8,23 @@ import {
   type TargetApp,
 } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
+import { cleanDisplayPath, formatBytes } from "../../shared/format";
+import { handleTabListKeyDown } from "../../ui/tabNavigation";
+import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER } from "../localization/clientMetadata";
 import { ClientBrandLogo } from "../../ui/Icons";
 import {
   RunningProcessDialog,
   type RunningProcessPrompt,
 } from "../localization/RunningProcessDialog";
 import {
-  cleanDisplayPath,
+  activeDeepCleanPreset,
+  selectionForPreset,
+  type DeepCleanPreset,
+  deepCleanReportTitle,
   defaultDeepCleanSelection,
   defaultSelectedL1Targets,
   discoverClientBodies,
+  normalizeBodyGroupId,
   normalizeTargetList,
 } from "./deepCleanState";
 import { ManagedUninstallSection } from "./ManagedUninstallSection";
@@ -29,12 +36,6 @@ interface DeepCleanSectionProps {
   lockedApp?: TargetApp;
   embedded?: boolean;
 }
-
-const APP_META: Array<{ id: TargetApp; name: string }> = [
-  { id: "claude", name: "Claude" },
-  { id: "codex", name: "Codex" },
-  { id: "antigravity", name: "Antigravity" },
-];
 
 const CATEGORY_LABELS: Record<DeepCleanCategory, string> = {
   "l1-app-body": "应用本体",
@@ -54,13 +55,6 @@ const KIND_LABELS: Record<DeepCleanItemKind, string> = {
   "registry-hkcu": "用户注册表",
   credential: "系统凭据",
 };
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
 
 function actionBadge(kind: DeepCleanItemKind, willRemove: boolean): { text: string; cls: string } {
   if (!willRemove) {
@@ -107,16 +101,25 @@ export function DeepCleanSection({
   const [closeErrorByApp, setCloseErrorByApp] = useState<Partial<Record<TargetApp, string | null>>>({});
 
   const activeApp: TargetApp = lockedApp ?? deepCleanApp ?? "claude";
-  const activeAppRef = useRef<TargetApp>(activeApp);
-  activeAppRef.current = activeApp;
-  const activeAppName = APP_META.find((item) => item.id === activeApp)?.name ?? activeApp;
+  const mac = scan?.os === "macos" || scan?.os === "darwin" || scan?.[activeApp]?.installKind === "macos-app";
+  const previewRef = useRef(deepCleanPlan);
+  const activeAppName = CLIENT_DISPLAY_NAMES[activeApp];
   const activeAppBusy = busyByClient?.[activeApp] ?? busyAction;
   const activeAppClosing = Boolean(closingByApp[activeApp]);
   const closeError = closeErrorByApp[activeApp] ?? null;
 
   useEffect(() => {
+    if (lockedApp && deepCleanApp && lockedApp !== deepCleanApp) {
+      handleSelectDeepCleanApp?.(lockedApp);
+    }
+  }, [lockedApp, deepCleanApp, handleSelectDeepCleanApp]);
+
+  useEffect(() => {
+    previewRef.current = deepCleanPlan?.app === activeApp ? deepCleanPlan : null;
+    setClosePrompt(null);
     setCloseErrorByApp((prev) => (prev[activeApp] ? { ...prev, [activeApp]: null } : prev));
-  }, [activeApp, deepCleanPlan?.planDigest]);
+    return () => { previewRef.current = null; };
+  }, [activeApp, deepCleanPlan]);
 
   const handleCancelClose = useCallback(() => {
     if (closePromptRef.current?.closing) return;
@@ -129,7 +132,7 @@ export function DeepCleanSection({
 
   const isLockedMismatch = Boolean(lockedApp && deepCleanApp && lockedApp !== deepCleanApp);
   const effectiveSelection = isLockedMismatch
-    ? defaultDeepCleanSelection(deepCleanSelection.mode)
+    ? defaultDeepCleanSelection("clean-traces-only")
     : deepCleanSelection;
   const activePlan =
     deepCleanPlan && deepCleanPlan.app === activeApp && !isLockedMismatch ? deepCleanPlan : null;
@@ -137,19 +140,16 @@ export function DeepCleanSection({
   const activeLoading = !isLockedMismatch && Boolean(deepCleanPreviewLoading);
   const activeReport =
     lastDeepCleanReport && lastDeepCleanReport.app === activeApp ? lastDeepCleanReport : null;
-  const canConfirm = !isLockedMismatch && Boolean(canConfirmDeepClean);
-
-  const installRootFor = (app: TargetApp): string | null => {
-    if (app === "claude") return scan?.claude?.installRoot ?? null;
-    if (app === "codex") return scan?.codex?.installRoot ?? null;
-    return scan?.antigravity?.installRoot ?? null;
-  };
+  const missingBody = activePlan?.mode === "uninstall-and-clean" &&
+    !activePlan.items.some((item) => item.category === "l1-app-body" && item.willRemove);
+  const blocked = Boolean(missingBody || activePlan?.blockingReasons?.length);
+  const canConfirm = Boolean(activePlan && canConfirmDeepClean && !blocked);
 
   async function handleConfirmCloseAndRescan() {
     const current = closePromptRef.current;
-    if (!current || current.closing) return;
+    if (!current || current.closing || current.client !== activeApp || !activePlan || blocked) return;
     const targetApp = current.client;
-    const selectionSnapshot = effectiveSelection;
+    const planSnapshot = activePlan;
     // Close the confirmation modal immediately so the user can switch apps/tabs
     // while process termination runs in the background.
     closePromptRef.current = null;
@@ -159,6 +159,7 @@ export function DeepCleanSection({
     try {
       await closeAppProcesses(targetApp, current.installRoot);
     } catch (err) {
+      if (previewRef.current !== planSnapshot) return;
       const surface = resolveFailure(err, `关闭 ${current.clientName} 失败`);
       const errMsg = surface.detail ? `${surface.message}（${surface.detail}）` : surface.message;
       setCloseErrorByApp((prev) => ({ ...prev, [targetApp]: errMsg }));
@@ -166,16 +167,10 @@ export function DeepCleanSection({
     } finally {
       setClosingByApp((prev) => ({ ...prev, [targetApp]: false }));
     }
-    if (activeAppRef.current === targetApp) {
-      await handlePreviewDeepClean?.(targetApp, selectionSnapshot);
+    if (previewRef.current === planSnapshot) {
+      await handlePreviewDeepClean?.(targetApp, planSnapshot.effectiveSelection);
     }
   }
-
-  const isDetected = (app: TargetApp): boolean => {
-    if (app === "claude") return Boolean(scan?.claude?.detected);
-    if (app === "codex") return Boolean(scan?.codex?.detected);
-    return Boolean(scan?.antigravity?.detected);
-  };
 
   const applySelectionPatch = (patch: Partial<typeof effectiveSelection>) => {
     if (isLockedMismatch) {
@@ -188,97 +183,38 @@ export function DeepCleanSection({
 
   const isUninstallMode = effectiveSelection.mode === "uninstall-and-clean";
   const hasRunningProcesses = Boolean(activePlan && activePlan.runningProcesses.length > 0);
-  const willRemoveItems = [...(activePlan?.items.filter((i) => i.willRemove) ?? [])].sort(
+  const willRemoveItems = (activePlan?.items.filter((i) => i.willRemove) ?? []).sort(
     (a, b) => b.bytes - a.bytes,
   );
   const preservedItems = activePlan?.items.filter((i) => !i.willRemove) ?? [];
-  const detectedBodies = discoverClientBodies(activeApp, scan, lifecycle.managedInstalls ?? []);
+  const detectedBodies = discoverClientBodies(activeApp, scan, lifecycle.managedInstalls, privacyMode, activePlan);
   const isBodyGroupSelected = (groupId: string): boolean => {
-    if (effectiveSelection.selectedL1Targets === undefined) return true;
-    return effectiveSelection.selectedL1Targets.includes(groupId.toLowerCase());
+    return effectiveSelection.selectedL1Targets?.includes(normalizeBodyGroupId(groupId)) ?? false;
   };
   const selectedBodyCount = detectedBodies.filter((b) => isBodyGroupSelected(b.groupId)).length;
   const hasInterruptedManagedUninstall = Boolean(
     lifecycle.uninstallPlan?.resumingInterruptedTx &&
-      lifecycle.uninstallPlan.appId.toLowerCase().includes(activeApp.toLowerCase()),
+      lifecycle.uninstallPlan.appId.toLowerCase() === activeApp,
   );
 
-  const togglePreScanBody = (groupId: string, checked: boolean) => {
-    const key = groupId.toLowerCase();
-    const base =
-      effectiveSelection.selectedL1Targets !== undefined
-        ? effectiveSelection.selectedL1Targets
-        : detectedBodies.map((b) => b.groupId);
-    const next = checked
-      ? normalizeTargetList([...base, key]) ?? []
-      : (normalizeTargetList(base.filter((id) => id !== key)) ?? []);
-    applySelectionPatch({
-      mode: "uninstall-and-clean",
-      includeL1AppBody: true,
-      selectedL1Targets: next,
-    });
-  };
-
-  const togglePlanBodyGroup = (groupId: string, checked: boolean) => {
-    const key = groupId.toLowerCase();
-    const planGroups = (activePlan?.items ?? [])
-      .filter((item) => item.category === "l1-app-body" && item.bodyGroup)
-      .map((item) => item.bodyGroup!.toLowerCase());
-    const allKnownGroups = Array.from(
-      new Set([...detectedBodies.map((b) => b.groupId), ...planGroups]),
-    );
-    const base =
-      effectiveSelection.selectedL1Targets !== undefined
-        ? effectiveSelection.selectedL1Targets
-        : allKnownGroups;
-    const nextTargets = checked
-      ? normalizeTargetList([...base, key]) ?? []
-      : (normalizeTargetList(base.filter((id) => id !== key)) ?? []);
-    const nextSelection = {
-      ...effectiveSelection,
+  const toggleBody = (groupId: string, checked: boolean, preview: boolean) => {
+    const key = normalizeBodyGroupId(groupId);
+    const base = effectiveSelection.selectedL1Targets ?? [];
+    const selected = checked ? [...base, key] : base.filter((id) => id !== key);
+    const patch = {
       mode: "uninstall-and-clean" as const,
       includeL1AppBody: true,
-      selectedL1Targets: nextTargets,
+      selectedL1Targets: normalizeTargetList(selected) ?? [],
     };
-    void handlePreviewDeepClean(activeApp, nextSelection);
+    if (preview) void handlePreviewDeepClean(activeApp, { ...effectiveSelection, ...patch });
+    else applySelectionPatch(patch);
   };
 
-  const activePreset: "slim" | "relogin" | "full-traces" | "uninstall" | null =
-    effectiveSelection.includeL4UserData
-      ? null
-      : isUninstallMode
-        ? effectiveSelection.includeL1AppBody &&
-          effectiveSelection.includeL2ToolState &&
-          effectiveSelection.includeL3CachesAndVm &&
-          effectiveSelection.includeL3SessionAndTraces &&
-          effectiveSelection.includeL3RegistryAndShortcuts &&
-          !effectiveSelection.includeL3Credentials
-          ? "uninstall"
-          : null
-        : !effectiveSelection.includeL2ToolState &&
-            effectiveSelection.includeL3CachesAndVm &&
-            !effectiveSelection.includeL3SessionAndTraces &&
-            !effectiveSelection.includeL3RegistryAndShortcuts &&
-            !effectiveSelection.includeL3Credentials
-          ? "slim"
-          : !effectiveSelection.includeL2ToolState &&
-              effectiveSelection.includeL3CachesAndVm &&
-              effectiveSelection.includeL3SessionAndTraces &&
-              !effectiveSelection.includeL3RegistryAndShortcuts &&
-              effectiveSelection.includeL3Credentials
-            ? "relogin"
-            : effectiveSelection.includeL2ToolState &&
-                effectiveSelection.includeL3CachesAndVm &&
-                effectiveSelection.includeL3SessionAndTraces &&
-                effectiveSelection.includeL3RegistryAndShortcuts &&
-                effectiveSelection.includeL3Credentials
-              ? "full-traces"
-              : null;
-
+  const activePreset = activeDeepCleanPreset(effectiveSelection, mac);
   const l1EffectivelySelected =
     isUninstallMode &&
     effectiveSelection.includeL1AppBody &&
-    (detectedBodies.length === 0 || selectedBodyCount > 0);
+    (mac || detectedBodies.length === 0 || selectedBodyCount > 0);
 
   const selectedScopeCount = [
     l1EffectivelySelected,
@@ -290,77 +226,8 @@ export function DeepCleanSection({
     effectiveSelection.includeL4UserData,
   ].filter(Boolean).length;
 
-  function applyPreset(preset: "slim" | "relogin" | "full-traces" | "uninstall") {
-    if (preset === "uninstall") {
-      const desktopTargets = defaultSelectedL1Targets(detectedBodies, "all-desktop");
-      applySelectionPatch({
-        mode: "uninstall-and-clean",
-        includeL1AppBody: true,
-        includeL2ToolState: true,
-        includeL3CachesAndVm: true,
-        includeL3SessionAndTraces: true,
-        includeL3RegistryAndShortcuts: true,
-        includeL3Credentials: false,
-        includeL4UserData: false,
-        confirmL4DataLoss: false,
-        selectedL1Targets: desktopTargets,
-      });
-      return;
-    }
-    if (preset === "slim") {
-      applySelectionPatch({
-        mode: "clean-traces-only",
-        includeL1AppBody: false,
-        includeL2ToolState: false,
-        includeL3CachesAndVm: true,
-        includeL3SessionAndTraces: false,
-        includeL3RegistryAndShortcuts: false,
-        includeL3Credentials: false,
-        includeL4UserData: false,
-        confirmL4DataLoss: false,
-        selectedL1Targets: undefined,
-      });
-    } else if (preset === "relogin") {
-      applySelectionPatch({
-        mode: "clean-traces-only",
-        includeL1AppBody: false,
-        includeL2ToolState: false,
-        includeL3CachesAndVm: true,
-        includeL3SessionAndTraces: true,
-        includeL3RegistryAndShortcuts: false,
-        includeL3Credentials: true,
-        includeL4UserData: false,
-        confirmL4DataLoss: false,
-        selectedL1Targets: undefined,
-      });
-    } else {
-      applySelectionPatch({
-        mode: "clean-traces-only",
-        includeL1AppBody: false,
-        includeL2ToolState: true,
-        includeL3CachesAndVm: true,
-        includeL3SessionAndTraces: true,
-        includeL3RegistryAndShortcuts: true,
-        includeL3Credentials: true,
-        includeL4UserData: false,
-        confirmL4DataLoss: false,
-        selectedL1Targets: undefined,
-      });
-    }
-  }
-
-  function handleClientTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    const ids = APP_META.map((m) => m.id);
-    const idx = ids.indexOf(activeApp);
-    if (idx < 0) return;
-    let nextIdx: number | null = null;
-    if (event.key === "ArrowRight") nextIdx = (idx + 1) % ids.length;
-    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + ids.length) % ids.length;
-    else if (event.key === "Home") nextIdx = 0;
-    else if (event.key === "End") nextIdx = ids.length - 1;
-    if (nextIdx === null) return;
-    event.preventDefault();
-    handleSelectDeepCleanApp?.(ids[nextIdx]);
+  function applyPreset(preset: DeepCleanPreset) {
+    applySelectionPatch(selectionForPreset(preset, detectedBodies, mac));
   }
 
   const inner = (
@@ -370,27 +237,27 @@ export function DeepCleanSection({
           className="segmented-well client-well"
           role="tablist"
           aria-label="选择要清理的客户端"
-          onKeyDown={handleClientTabKeyDown}
+          onKeyDown={(event) => handleTabListKeyDown(event, CLIENT_ORDER, activeApp, handleSelectDeepCleanApp)}
         >
-          {APP_META.map((meta) => {
-            const selected = activeApp === meta.id;
-            const detected = isDetected(meta.id);
+          {CLIENT_ORDER.map((client) => {
+            const selected = activeApp === client;
+            const detected = scan?.[client]?.detected;
             return (
               <button
-                key={meta.id}
-                id={`${uid}-dc-tab-${meta.id}`}
+                key={client}
+                id={`${uid}-dc-tab-${client}`}
                 type="button"
                 role="tab"
                 aria-selected={selected}
                 aria-controls={`${uid}-dc-panel`}
                 tabIndex={selected ? 0 : -1}
                 className={`seg-tab ${selected ? "active" : ""}`}
-                onClick={() => handleSelectDeepCleanApp?.(meta.id)}
+                onClick={() => handleSelectDeepCleanApp?.(client)}
               >
                 <span className="client-logo-glyph" aria-hidden="true">
-                  <ClientBrandLogo client={meta.id} size={15} />
+                  <ClientBrandLogo client={client} size={15} />
                 </span>
-                <span>{meta.name}</span>
+                <span>{CLIENT_DISPLAY_NAMES[client]}</span>
                 <span className={`status-dot ${detected ? "detected" : "missing"}`} aria-hidden="true" />
               </button>
             );
@@ -424,8 +291,8 @@ export function DeepCleanSection({
             disabled={activeAppBusy || activeLoading}
             onClick={() => applyPreset("relogin")}
           >
-            <strong>重置登录</strong>
-            <span>清除登录态与凭据</span>
+            <strong>{mac ? "清理登录痕迹" : "重置登录"}</strong>
+            <span>{mac ? "保留系统钥匙串" : "清除登录态与凭据"}</span>
           </button>
           <button
             type="button"
@@ -436,7 +303,7 @@ export function DeepCleanSection({
             onClick={() => applyPreset("full-traces")}
           >
             <strong>清理残留</strong>
-            <span>清除全部运行痕迹</span>
+            <span>{mac ? "清理缓存与登录痕迹" : "清理缓存、登录态与凭据"}</span>
           </button>
           <button
             type="button"
@@ -446,11 +313,19 @@ export function DeepCleanSection({
             disabled={activeAppBusy || activeLoading}
             onClick={() => applyPreset("uninstall")}
           >
-            <strong>彻底卸载</strong>
-            <span>卸载应用并清痕</span>
+            <strong>{mac ? "移到废纸篓" : "彻底卸载"}</strong>
+            <span>{mac ? "扫描后逐项选择应用" : "卸载应用并清痕"}</span>
           </button>
         </div>
 
+        {mac && (
+          <div className="banner">
+            <strong>{activeAppName} · macOS</strong>
+            <div>仅处理已核实的桌面应用和清单内的 Library 项目。保留独立 CLI、IDE 及主目录中的项目和历史。</div>
+            <div>不读取或删除钥匙串。请在“钥匙串访问”中单独核对账号。</div>
+            {isUninstallMode && <div>请在扫描清单中勾选应用副本。未能核实的应用可在 Finder 中核对后手动移到废纸篓。</div>}
+          </div>
+        )}
         <div className="clean-scope-panel" role="group" aria-label="清理范围">
           <div className="clean-scope-head">
             <span className="clean-section-label">清理范围</span>
@@ -472,7 +347,7 @@ export function DeepCleanSection({
               <span>
                 <strong>缓存、日志与更新包</strong>
                 <small className="tier-desc">
-                  {activeApp === "claude"
+                  {mac ? "仅清理列表中的桌面缓存和日志，保留虚拟机镜像" : activeApp === "claude"
                     ? "虚拟机镜像、应用缓存与日志"
                     : activeApp === "codex"
                       ? "应用缓存与临时文件"
@@ -490,11 +365,11 @@ export function DeepCleanSection({
               />
               <span>
                 <strong>登录态与会话痕迹</strong>
-                <small className="tier-desc">退出登录与 Cookies，保留聊天与 MCP</small>
+                <small className="tier-desc">清理登录信息与 Cookies，可能需要重新登录</small>
               </span>
             </label>
 
-            <label className="tier-card clean-tier-card">
+            {!mac && <label className="tier-card clean-tier-card">
               <input
                 type="checkbox"
                 checked={effectiveSelection.includeL3Credentials}
@@ -505,7 +380,7 @@ export function DeepCleanSection({
                 <strong>系统凭据 / 钥匙串</strong>
                 <small className="tier-desc">删除该客户端的登录凭据</small>
               </span>
-            </label>
+            </label>}
 
             <label className="tier-card clean-tier-card">
               <input
@@ -520,7 +395,7 @@ export function DeepCleanSection({
               </span>
             </label>
 
-            <label className="tier-card clean-tier-card">
+            {!mac && <label className="tier-card clean-tier-card">
               <input
                 type="checkbox"
                 checked={effectiveSelection.includeL3RegistryAndShortcuts}
@@ -533,7 +408,7 @@ export function DeepCleanSection({
                 <strong>注册表与快捷方式</strong>
                 <small className="tier-desc">清理相关协议注册表与快捷方式</small>
               </span>
-            </label>
+            </label>}
 
             <label
               className={`tier-card clean-tier-card ${isUninstallMode && effectiveSelection.includeL1AppBody ? "danger-active" : ""}`}
@@ -543,7 +418,7 @@ export function DeepCleanSection({
                 checked={isUninstallMode && effectiveSelection.includeL1AppBody}
                 disabled={activeAppBusy || activeLoading}
                 onChange={(e) =>
-                  applySelectionPatch({
+                  applySelectionPatch(mac && e.target.checked ? selectionForPreset("uninstall", [], true) : {
                     mode: e.target.checked ? "uninstall-and-clean" : "clean-traces-only",
                     includeL1AppBody: e.target.checked,
                     selectedL1Targets: e.target.checked
@@ -553,28 +428,26 @@ export function DeepCleanSection({
                 }
               />
               <span>
-                <strong>卸载应用本体</strong>
-                <small className="tier-desc">按已检测版本逐项勾选卸载（支持官网版、商店版与便携副本）</small>
+                <strong>{mac ? "将应用移到废纸篓" : "卸载应用本体"}</strong>
+                <small className="tier-desc">{mac ? "只移动已选择的副本，可从废纸篓放回" : "按已检测版本逐项勾选卸载（支持官网版、商店版与便携副本）"}</small>
               </span>
             </label>
           </div>
 
-          {isUninstallMode && effectiveSelection.includeL1AppBody && detectedBodies.length > 0 && (
+          {!mac && isUninstallMode && effectiveSelection.includeL1AppBody && detectedBodies.length > 0 && (
             <div className="clean-body-picker" role="group" aria-label="选择要卸载的应用本体">
               <div className="clean-scope-head">
                 <span className="clean-section-label">选择要卸载的本体</span>
                 <span className="clean-section-hint">
                   {selectedBodyCount > 0
-                    ? `已选 ${selectedBodyCount} / ${detectedBodies.length} 项 · 未勾选版本将完整保留`
+                    ? `已选 ${selectedBodyCount} / ${detectedBodies.length} 项 · 清理共享数据也会影响保留版本`
                     : "请至少勾选一个要卸载的应用本体"}
                 </span>
               </div>
               <div className="clean-body-chip-grid">
                 {detectedBodies.map((body) => {
                   const checked = isBodyGroupSelected(body.groupId);
-                  const displayPath = body.path
-                    ? maskUrlOrPathField(cleanDisplayPath(body.path), privacyMode)
-                    : undefined;
+                  const displayPath = !privacyMode && body.path ? cleanDisplayPath(body.path) : undefined;
                   return (
                     <label
                       key={body.groupId}
@@ -585,7 +458,7 @@ export function DeepCleanSection({
                         type="checkbox"
                         checked={checked}
                         disabled={activeAppBusy || activeLoading}
-                        onChange={(e) => togglePreScanBody(body.groupId, e.target.checked)}
+                        onChange={(e) => toggleBody(body.groupId, e.target.checked, false)}
                       />
                       <span className="clean-body-chip-label">{body.label}</span>
                       {body.version && <span className="clean-body-tag">v{body.version}</span>}
@@ -612,7 +485,7 @@ export function DeepCleanSection({
                   })
                 }
               />
-              <strong>同时删除个人配置、MCP 与聊天记录</strong>
+              <strong>{mac ? "同时删除桌面应用的个人配置、对话与本地数据" : "同时删除个人配置、MCP 与聊天记录"}</strong>
             </span>
             <span className="clean-danger-tag">无法恢复，执行前需二次确认</span>
           </label>
@@ -665,23 +538,47 @@ export function DeepCleanSection({
               <span className="inline-tip">总扫描占用 {formatBytes(activePlan.totalDiscoveredBytes)}</span>
             </div>
 
+            {activePlan.blockingReasons?.map((reason) => (
+              <div className="banner mt-sm" data-level="error" role="alert" key={reason}>
+                {maskSensitive(reason, privacyMode)}
+              </div>
+            ))}
+            {activePlan.interruptedInstallId && !hasInterruptedManagedUninstall && (
+              <button
+                type="button"
+                className="btn btn-sm mt-sm"
+                disabled={activeAppBusy || lifecycle.uninstallPreviewLoading}
+                onClick={() => {
+                  const id = activePlan.interruptedInstallId;
+                  if (id) void lifecycle.handlePreviewUninstall(id);
+                }}
+              >
+                查看中断的卸载计划
+              </button>
+            )}
+            {missingBody && !mac && (
+              <div className="banner mt-sm" data-level="warning">
+                未选中可卸载的本体。请勾选清单中的应用本体，或取消“卸载应用本体”后重新扫描。
+              </div>
+            )}
+
             {hasRunningProcesses && (
               <div className="banner mt-sm" data-level="error">
                 <div className="row-between">
                   <strong>
                     检测到客户端正在运行（{activePlan.runningProcesses.join("、")}），请先完全退出后重新扫描。
                   </strong>
-                  <button
+                  {!mac && <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={activeAppBusy || activeAppClosing}
+                    disabled={activeAppBusy || activeAppClosing || blocked}
                     aria-busy={activeAppClosing}
                     onClick={() => {
                       setCloseErrorByApp((prev) => ({ ...prev, [activeApp]: null }));
                       setClosePrompt({
                         client: activeApp,
                         clientName: activeAppName,
-                        installRoot: installRootFor(activeApp),
+                        installRoot: scan?.[activeApp]?.installRoot ?? null,
                         processes: activePlan.runningProcesses,
                         mode: "rescan",
                         closing: false,
@@ -692,7 +589,7 @@ export function DeepCleanSection({
                     {activeAppClosing
                       ? `正在关闭 ${activeAppName}…`
                       : `关闭 ${activeAppName} 并重新扫描`}
-                  </button>
+                  </button>}
                 </div>
                 {closeError && (
                   <div className="mt-xs" role="alert">
@@ -735,7 +632,9 @@ export function DeepCleanSection({
                   </thead>
                   <tbody>
                     {[...willRemoveItems, ...preservedItems].map((item) => {
-                      const badge = actionBadge(item.kind, item.willRemove);
+                      const badge = mac && item.willRemove && item.category === "l1-app-body"
+                        ? { text: "移到废纸篓", cls: "status-warn" }
+                        : actionBadge(item.kind, item.willRemove);
                       const toggleableBody =
                         isUninstallMode &&
                         effectiveSelection.includeL1AppBody &&
@@ -755,7 +654,7 @@ export function DeepCleanSection({
                                   disabled={activeAppBusy || activeLoading}
                                   aria-label={`勾选卸载 ${item.label}`}
                                   onChange={(e) =>
-                                    togglePlanBodyGroup(item.bodyGroup!, e.target.checked)
+                                    toggleBody(item.bodyGroup!, e.target.checked, true)
                                   }
                                 />
                                 <span className={`status-badge ${badge.cls}`}>{badge.text}</span>
@@ -787,7 +686,7 @@ export function DeepCleanSection({
                 <strong>注意事项</strong>
                 <ul>
                   {activePlan.advisories.map((tip) => (
-                    <li key={tip}>• {tip}</li>
+                    <li key={tip}>• {maskSensitive(tip, privacyMode)}</li>
                   ))}
                 </ul>
               </div>
@@ -798,7 +697,7 @@ export function DeepCleanSection({
                 <input
                   type="checkbox"
                   checked={effectiveSelection.confirmL4DataLoss}
-                  disabled={activeAppBusy}
+                  disabled={activeAppBusy || blocked || hasRunningProcesses}
                   onChange={(e) => applySelectionPatch({ confirmL4DataLoss: e.target.checked })}
                 />
                 <strong>我已知晓：删除个人配置、MCP 与聊天记录后无法恢复</strong>
@@ -819,7 +718,7 @@ export function DeepCleanSection({
                 {activeAppBusy
                   ? "正在清理…"
                   : isUninstallMode
-                    ? "确认卸载并清理"
+                    ? mac ? "确认移到废纸篓并处理所选项目" : "确认卸载并清理"
                     : "确认清理"}
               </BusyButton>
             </div>
@@ -832,7 +731,7 @@ export function DeepCleanSection({
             data-level={activeReport.failedItems.length > 0 ? "warning" : "info"}
           >
             <strong>
-              {activeReport.mode === "uninstall-and-clean" ? "卸载与清理已完成" : "缓存清理已完成"}
+              {deepCleanReportTitle(activeReport)}
             </strong>
             <div className="inline-tip mt-xxs">
               清理 {activeReport.removedItems.length} 项 · 保留 {activeReport.preservedL4Count} 项个人数据 · 释放约{" "}

@@ -25,7 +25,7 @@ const SLOT_OFFSET_DIGEST_END: usize = 66;
 const SUPPORTED_DIGEST_SLOT_VERSION: u8 = 1;
 
 fn validate_sha256_hex(hash: &str) -> Result<()> {
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !tx_engine::is_sha256_hex(hash) {
         return Err(AsarError::InvalidArchive(
             "expected 64-character hex SHA-256 string".into(),
         ));

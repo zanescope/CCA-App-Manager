@@ -13,7 +13,6 @@
   const windowsEntrypoints = false;
   const webActions = [];
   const balanceEnabled = true;
-  void windowsEntrypoints;
 
   const invoke = (action, ...args) => ipcRenderer.invoke(channel, action, ...args);
   const invokeSwitch = (action, id) => ipcRenderer.invoke(routeChannel, action, id);
@@ -35,6 +34,12 @@
   let meta = { brandName: "CCA", badgeIconDataUrl: null, themeAccent: null };
   let accountInfo = null;
   let balanceDisplay = "";
+  let savedCredit = null;
+  let creditGeneration = 0;
+  let creditTimer = 0;
+  let privacyTimer = 0;
+  let creditInFlight = false;
+  let focused = !document.hidden;
   let balanceReadAt = 0;
   let usageDisplay = "";
   let groupName = "";
@@ -44,13 +49,18 @@
   let routeState = "unconfigured";
   let routeSlotFromSwitch = null;
   let justSwitchedTo = null;
+  let offerSignInReload = false;
   let pendingTicket = null;
+  let previewTarget = "";
+  let switchHint = "";
   let threadInfo = null;
   let noteText = "";
   let errorText = "";
   let busy = false;
   let accountPending = false;
   let seq = 0;
+  let previewGeneration = 0;
+  let linkRequest = 0;
   let expiryTimer = 0;
   let maintainTimer = 0;
   let closeAfterForkTimer = 0;
@@ -64,6 +74,204 @@
     const pm = pathname.match(/^\/local\/([0-9a-zA-Z_-]{8,128})(?:[/?#]|$)/);
     if (pm) return pm[1];
     return undefined;
+  }
+
+  // Recent desktop builds use memory history. The active sidebar row carries
+  // the raw local thread ID as well as a separate, host-qualified UI key.
+  const activeRow = '[data-app-action-sidebar-thread-row][data-app-action-sidebar-thread-active="true"]';
+  const inactive = '[hidden],[inert],[aria-hidden="true"],[data-app-shell-active-page="false"]';
+  function blockedThreadId() {
+    const rows = document.querySelectorAll(activeRow);
+    const routeId = currentThreadId();
+    let id;
+    for (const row of rows) {
+      if (row.closest(inactive)) continue;
+      const data = row.dataset;
+      if (data.appActionSidebarThreadKind !== "local" || data.appActionSidebarThreadHostId !== "local") return;
+      const candidate = data.sidebarArchiveThreadId;
+      if (!candidate || (routeId && routeId !== candidate) || (id && id !== candidate)) return;
+      id = candidate;
+    }
+    if (id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
+  }
+
+  function installMismatchAction() {
+    const alertSelector = 'aside[role="alert"]';
+    // Returning to the official route removes the managed provider. Codex
+    // then reports modelProviderNotConfigured instead of modelProviderMismatch.
+    // Keep organization policy blocks out of this allowlist.
+    const titles = [
+      "模型提供商不匹配", "模型供應商不符", "Model provider mismatch",
+      "模型提供商不可用", "模型供應商無法使用", "Model provider unavailable",
+    ];
+    const settings = ["打开提供商设置", "開啟供應商設定", "Open provider settings"];
+    const actionsFor = alert => {
+      if (alert.closest(inactive + ',[data-turn-key],[data-conversation-role],[contenteditable="true"]')) return;
+      // Side chats need not belong to the thread selected in the main sidebar.
+      if (alert.closest("[data-right-panel-composer-overlay-content]") ||
+          (document.querySelector("[data-app-shell-main-pane]") && !alert.closest("[data-app-shell-main-pane]"))) return;
+      if (!titles.includes(alert.querySelector("h3")?.textContent.trim())) return;
+      const buttons = [...alert.querySelectorAll("button")].filter(button => !button.closest("[data-cca-thread-actions]"));
+      if (buttons.length !== 2 || !settings.includes(buttons[1].textContent.trim())) return;
+      if (buttons[0].parentElement === buttons[1].parentElement) return buttons[0].parentElement;
+    };
+    // In a tab transition the old alert may remain while the sidebar already
+    // highlights the next chat. Never retarget an existing alert to a new ID.
+    const owners = new WeakMap();
+    const currentAlert = () => {
+      const alerts = [...document.querySelectorAll(alertSelector)].filter(actionsFor);
+      return alerts.length === 1 ? alerts[0] : null;
+    };
+    let mounted;
+    function mount(alert, actions, threadId) {
+      const host = document.createElement("span");
+      host.dataset.ccaThreadActions = "";
+      const style = document.createElement("style");
+      style.textContent = [
+        'aside[role="alert"] :has(> [data-cca-thread-actions]){min-width:0;max-width:100%;flex-shrink:1;flex-wrap:wrap}',
+        'aside[role="alert"] [data-cca-thread-actions][data-review] ~ button{display:none}',
+        '[data-cca-thread-actions]{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;max-width:100%}',
+        '[data-cca-thread-actions] button{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:5px 12px;min-height:30px;border-radius:999px;font-size:13px;line-height:20px;font-weight:500;cursor:pointer;white-space:nowrap}',
+        '[data-cca-thread-actions] button[hidden]{display:none}',
+        '[data-cca-thread-actions] button:first-of-type{background:#fbbf24;color:#231a05;font-weight:600;box-shadow:inset 0 0 0 1px #a1620733}',
+        '[data-cca-thread-actions] button:hover:not(:disabled){filter:brightness(.94)}',
+        '[data-cca-thread-actions] button:focus-visible{outline:2px solid currentColor;outline-offset:2px}',
+        '[data-cca-thread-actions] button:disabled{cursor:progress}',
+        '[data-cca-thread-actions] button[aria-busy=true]::before{content:"";width:12px;height:12px;border:2px solid #231a0540;border-top-color:currentColor;border-radius:50%;animation:cca-thread-spin .75s linear infinite}',
+        '@keyframes cca-thread-spin{to{transform:rotate(1turn)}}',
+        '@media(prefers-reduced-motion:reduce){[data-cca-thread-actions] button::before{animation:none}}',
+        '[data-cca-thread-actions] [role=status]:empty{display:none}',
+        '[data-cca-thread-actions] [role=status]:not(:empty){flex-basis:100%;font-size:13px;line-height:1.5;white-space:normal}',
+      ].join("");
+      const message = document.createElement("span");
+      message.setAttribute("role", "status");
+      const primary = document.createElement("button");
+      const cancel = document.createElement("button");
+      primary.type = cancel.type = "button";
+      cancel.textContent = "取消";
+      host.append(style, message, primary, cancel);
+      const current = () => host.isConnected && currentAlert() === alert &&
+        actionsFor(alert) === actions && blockedThreadId() === threadId;
+      let ticket, running = false, complete = false;
+      function reset(text = "") {
+        if (ticket) void invokeSwitch("cancel-thread", ticket).catch(() => {});
+        ticket = null;
+        host.removeAttribute("data-review");
+        cancel.hidden = true;
+        message.textContent = text;
+        primary.textContent = "迁移到当前线路";
+        primary.title = "仅迁移此会话，保留原有记录";
+      }
+      reset();
+      actions.prepend(host);
+      const dismiss = () => {
+        if (running || !ticket) return;
+        reset();
+        primary.focus();
+      };
+      cancel.addEventListener("click", dismiss);
+      host.addEventListener("keydown", event => {
+        if (event.key === "Escape" && ticket && !running) {
+          event.stopPropagation();
+          dismiss();
+        }
+      });
+      primary.addEventListener("click", async event => {
+        if (!event.isTrusted || running || busy || pendingTicket || document.hidden || !current()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (complete) {
+          // Codex Desktop keeps its internal history in memory. A plain
+          // reload may otherwise reopen the conversation from app startup.
+          const url = new window.URL(window.location.href);
+          url.searchParams.set("initialRoute", "/local/" + threadId);
+          window.history.replaceState(window.history.state, "", url.href);
+          window.location.reload();
+          return;
+        }
+        const token = ticket;
+        ticket = null;
+        running = true;
+        host.dataset.review = "";
+        primary.disabled = cancel.hidden = true;
+        primary.setAttribute("aria-busy", "true");
+        primary.textContent = token ? "正在迁移…" : "正在核对…";
+        message.textContent = "";
+        try {
+          const result = await invokeSwitch(token ? "confirm-thread" : "preview-thread", token || threadId);
+          if (!current()) {
+            if (result?.status === "preview") void invokeSwitch("cancel-thread", result.id).catch(() => {});
+            return;
+          }
+          if (!token && result?.status === "preview" && result.id && ["Official", "Provider"].includes(result.to)) {
+            ticket = result.id;
+            message.textContent = "仅迁移这条会话，保留历史。续聊时将向" + routeLabel(result.to) + "发送上下文。";
+            primary.textContent = "确认迁移";
+            primary.title = routeLabel(result.from) + " → " + routeLabel(result.to);
+            cancel.hidden = false;
+          } else if (token && (result?.status === "synced" || result?.status === "recheck")) {
+            complete = true;
+            threadInfo = null;
+            host.removeAttribute("data-review");
+            message.textContent = result.status === "synced"
+              ? "已迁移到" + routeLabel(result.to) + "。刷新后请确认所用模型。"
+              : "迁移已写入，请刷新后核对会话线路。";
+            primary.title = primary.textContent = "刷新当前窗口";
+          } else {
+            const errors = {
+              loaded: "此会话仍在使用中，请等任务结束并关闭会话后重试。",
+              stale: "会话或线路已变化，请重新打开此会话。",
+              pending: "线路切换尚未完成，请稍后再试。",
+              busy: "会话记录正在使用中，请稍后重试。",
+            };
+            reset(errors[result?.status] || "暂时无法迁移此会话，请稍后重试。");
+          }
+        } catch {
+          if (current()) reset(token ? "未收到迁移结果，请重新打开会话核对。" : "无法核对会话线路，请稍后重试。");
+        } finally {
+          running = primary.disabled = false;
+          primary.removeAttribute("aria-busy");
+          if (current() && document.activeElement === document.body) primary.focus();
+        }
+      });
+      return { current, remove() { reset(); host.remove(); } };
+    }
+    function update() {
+      if (mounted?.current()) return;
+      mounted?.remove();
+      mounted = null;
+      const alert = currentAlert();
+      if (!alert) return;
+      const id = blockedThreadId();
+      if (!id || (owners.has(alert) && owners.get(alert) !== id)) return;
+      owners.set(alert, id);
+      mounted = mount(alert, actionsFor(alert), id);
+    }
+    // Conversation streaming is high frequency. Only reconcile provider
+    // alerts and active-row changes. No background IPC, balance or SQL reads.
+    const scope = alertSelector + "," + activeRow;
+    const containsScope = node => node.matches?.(scope) || node.querySelector?.(scope);
+    const observer = new MutationObserver(changes => {
+      for (const change of changes) {
+        if (change.type === "characterData") {
+          if (change.target.parentElement?.closest("h3,button")?.closest(alertSelector)) return update();
+          continue;
+        }
+        if (change.target.closest?.(alertSelector) || (change.type === "attributes"
+          ? (change.attributeName.startsWith("data-") || containsScope(change.target))
+          : [...change.addedNodes, ...change.removedNodes].some(containsScope))) {
+          update();
+          return;
+        }
+      }
+    });
+    observer.observe(document.documentElement, {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ["hidden", "inert", "aria-hidden", "data-app-shell-active-page", "data-app-action-sidebar-thread-active",
+        "data-sidebar-archive-thread-id", "data-app-action-sidebar-thread-kind", "data-app-action-sidebar-thread-host-id"],
+    });
+    window.addEventListener("hashchange", update);
+    update();
   }
 
   function isViewingLocalConversation() {
@@ -104,6 +312,61 @@
     homepageVisible = false;
   }
 
+  function hideSavedCredit() {
+    creditGeneration++;
+    clearTimeout(privacyTimer);
+    clearTimeout(creditTimer);
+    savedCredit = null;
+    creditInFlight = false;
+  }
+
+  async function checkSavedPrivacy(version) {
+    if (version !== creditGeneration || !widgetApi?.isOpen()) return;
+    const view = await invoke("privacy").catch(() => null);
+    if (version !== creditGeneration) return;
+    if (view?.hidden !== false || document.hidden || !focused) {
+      hideSavedCredit();
+      render();
+      return;
+    }
+    clearTimeout(privacyTimer);
+    privacyTimer = setTimeout(() => void checkSavedPrivacy(version), 750);
+  }
+
+  let pendingTurn = false;
+  let turnTimer;
+  const balanceSchedule = createCcaPortalBalanceSchedule();
+  function queueTurnRead() {
+    clearTimeout(turnTimer);
+    if (!pendingTurn || !focused || document.hidden || !meta.savedBalanceEnabled) return;
+    turnTimer = setTimeout(() => {
+      if (!pendingTurn || !focused || document.hidden) return;
+      if (creditInFlight) return queueTurnRead();
+      pendingTurn = false;
+      void refreshSavedCredit("turn");
+    }, balanceSchedule.turnDelay());
+  }
+
+  async function refreshSavedCredit(reason) {
+    if (!meta.savedBalanceEnabled || !focused || document.hidden || creditInFlight) return;
+    if (reason === "manual") pendingTurn = false;
+    balanceSchedule.record(reason);
+    const version = creditGeneration;
+    creditInFlight = true;
+    clearTimeout(creditTimer);
+    const latest = await (reason ? invoke("saved-balance", reason) : invoke("saved-balance")).catch(() => null);
+    if (version !== creditGeneration) return;
+    creditInFlight = false;
+    savedCredit = Number.isFinite(latest?.amountCny) && latest.amountCny >= 0 ? latest : null;
+    balanceSchedule.observeResult(savedCredit?.updatedAt);
+    if (pendingTurn) queueTurnRead();
+    render();
+    if (widgetApi?.isOpen()) {
+      if (savedCredit) void checkSavedPrivacy(version);
+      creditTimer = setTimeout(() => void refreshSavedCredit(), balanceSchedule.retryDelay());
+    }
+  }
+
   function visibleWebActions() {
     const out = [];
     for (const entry of webActions) {
@@ -115,12 +378,25 @@
     return out;
   }
 
+  function currentSlot() {
+    if (accountInfo?.mode === "provider") return "Provider";
+    if (accountInfo?.mode === "official") return "Official";
+    return routeSlotFromSwitch;
+  }
+
+  const canSyncHistory = () => threadInfo?.status === "ok" && threadInfo.canSyncLive === true &&
+    (threadInfo.totalThreads > 0 || threadInfo.mismatchedThreads > 0 || Boolean(threadInfo.threadSlot));
+  const switchOnlyHint = "免重启，仅新会话使用新线路，旧会话保持原线路。";
+  const reconnectNote = "切换记录已保存，等待 Codex 重连后核对。";
+  const migrationWarning = () => threadInfo?.threadActive
+    ? "迁移旧会话会重启后端，中断当前回复。"
+    : "迁移旧会话会重启后端，可能中断正在执行的任务。";
+
   function render() {
     if (!widgetApi) return;
     const brand = meta.brandName || "CCA";
-    const isProvider = accountInfo
-      ? accountInfo.mode === "provider"
-      : routeSlotFromSwitch === "Provider";
+    const currentSlotName = currentSlot();
+    const isProvider = currentSlotName === "Provider";
     const keyStatus = accountInfo?.keyStatus || "";
     const keyLabels = {
       valid: "密钥已验证",
@@ -129,7 +405,7 @@
       unknown: "密钥暂未核验",
     };
 
-    let routeText = "官方订阅";
+    let routeText = "暂不可用";
     if (accountPending && !accountInfo) {
       routeText = "正在查询…";
     } else if (accountInfo?.mode === "official") {
@@ -143,32 +419,27 @@
       routeText = "官方订阅";
     }
 
-    const showBalance = balanceEnabled && isProvider;
-    const scope = accountInfo?.balance?.scope;
-    const balText = balanceDisplay
+    const amount = meta.savedBalanceEnabled
+      ? (savedCredit ? "¥" + savedCredit.amountCny.toFixed(2) : "") : balanceDisplay;
+    const showBalance = meta.savedBalanceEnabled ? Boolean(savedCredit) : balanceEnabled && isProvider;
+    const scope = meta.savedBalanceEnabled ? null : accountInfo?.balanceScope;
+    const balText = savedCredit ? "账户余额 " + amount : balanceDisplay
       ? (scope && Object.hasOwn(scopeLabels, scope) ? scopeLabels[scope] + " · " : "") + balanceDisplay
       : (balanceHidden ? "账户余额：****" : "账户余额：暂未读取");
 
     const confirmPending = Boolean(pendingTicket);
     const recoverPending = routeState === "pending" || routeState === "reconnect";
-    const allowSwitch = routeSwitchEnabled && routeState !== "unavailable";
+    const allowSwitch = routeSwitchEnabled && routeState !== "unavailable" && Boolean(currentSlotName);
 
     const keyInvalid = keyStatus === "invalid" || keyStatus === "missing";
     const hasConfiguredGateway = routeState === "ready" || routeState === "pending" || routeState === "reconnect";
-    const gatewayState = isProvider
+    const gatewayState = !currentSlotName || (!isProvider && routeState === "unavailable") ? "unknown" : isProvider
       ? (keyInvalid ? "unconfigured" : "active")
       : (hasConfiguredGateway ? "standby" : "unconfigured");
-    const slotBadge =
+    const slotBadge = gatewayState === "unknown" ? (accountPending ? "查询中" : "待核验") :
       gatewayState === "active" ? "使用中" : gatewayState === "standby" ? "未启用" : "未配置";
-    const currentSlotName = isProvider ? "Provider" : "Official";
-    const targetRouteName = isProvider ? `${brand} 网关` : "官方订阅";
-    const infoOk = threadInfo?.status === "ok";
-    const threadSlot = infoOk ? threadInfo.threadSlot : null;
-    const mismatchedThreads = infoOk && Number.isFinite(threadInfo.mismatchedThreads) ? threadInfo.mismatchedThreads : 0;
-    const totalThreads = infoOk && Number.isFinite(threadInfo.totalThreads) ? threadInfo.totalThreads : 0;
-    const canSyncLive = infoOk ? threadInfo.canSyncLive !== false : true;
-    const threadMismatched = Boolean(threadSlot && threadSlot !== currentSlotName);
-    const hasMismatch = threadMismatched || mismatchedThreads > 0;
+    const targetRouteName = routeLabel(currentSlotName);
+    const { infoOk, threadSlot, mismatchedThreads, threadMismatched, canSyncLive, canMigrate } = historyActions(currentSlotName);
     const inLocalChat = isViewingLocalConversation();
 
     let conversationLabel = "";
@@ -180,45 +451,53 @@
         conversationText = `${routeLabel(threadSlot)}（旧线路）`;
         conversationTone = "warn";
       } else if (mismatchedThreads > 0) {
-        conversationLabel = "旧对话";
-        conversationText = `${mismatchedThreads} 条仍走另一线路`;
+        conversationLabel = threadSlot ? "当前对话" : "旧会话";
+        conversationText = threadSlot
+          ? `已一致，另有 ${mismatchedThreads} 条旧会话`
+          : `${mismatchedThreads} 条仍走另一线路`;
         conversationTone = "warn";
       } else if (threadSlot) {
         conversationLabel = "当前对话";
         conversationText = `${routeLabel(threadSlot)} · 已一致`;
         conversationTone = "ok";
-      } else if (totalThreads > 0) {
+      } else if (Number.isFinite(threadInfo.totalThreads) && threadInfo.totalThreads > 0) {
         conversationLabel = "历史对话";
         conversationText = `全部走${targetRouteName}`;
         conversationTone = "ok";
       }
     }
 
-    const canOperateThreads = routeSwitchEnabled && routeState === "ready" && !confirmPending && !recoverPending;
+    const canOperateThreads = routeSwitchEnabled && currentSlotName && routeState === "ready" && !confirmPending;
     let secondaryActionLabel = "";
     let secondaryActionHint = "";
     let secondaryActionHighlight = false;
     let tertiaryActionLabel = "";
     let tertiaryActionHint = "";
 
-    if (canOperateThreads) {
-      if (hasMismatch && canSyncLive) {
+    if (offerSignInReload && (inLocalChat || document.querySelector(activeRow) || currentSlotName !== "Provider")) {
+      offerSignInReload = false;
+    }
+    if (offerSignInReload) {
+      conversationText = "";
+      secondaryActionLabel = "刷新当前窗口";
+      secondaryActionHint = "如仍显示登录页，请保存草稿后刷新窗口";
+      secondaryActionHighlight = true;
+    } else if (canOperateThreads) {
+      if (canMigrate) {
         secondaryActionLabel = mismatchedThreads > 0
-          ? `让 ${mismatchedThreads} 条旧会话走${targetRouteName}`
-          : `让全部旧会话走${targetRouteName}`;
-        secondaryActionHint = threadInfo?.threadActive
-          ? "将重启内置后端（约 2 秒）并把所有旧对话切到当前线路；当前有回复正在生成，会中断本轮"
-          : "将重启内置后端（约 2 秒）并把所有旧对话切到当前线路，之后所有旧对话与新对话统一走当前线路";
+          ? `迁移 ${mismatchedThreads} 条旧会话到${targetRouteName}`
+          : `迁移全部旧会话到${targetRouteName}`;
+        secondaryActionHint = migrationWarning();
         secondaryActionHighlight = true;
         if (inLocalChat && threadMismatched) {
-          tertiaryActionLabel = `免重启：分支当前对话到${targetRouteName}`;
+          tertiaryActionLabel = `分支当前对话到${targetRouteName}（免重启）`;
           tertiaryActionHint = `保留当前上下文并按「${targetRouteName}」创建新分支续聊，不中断运行中的任务`;
         }
-      } else if (inLocalChat && threadMismatched) {
-        secondaryActionLabel = `分支当前对话到${targetRouteName}`;
-        secondaryActionHint = `保留当前上下文并按「${targetRouteName}」创建新分支续聊`;
-        secondaryActionHighlight = true;
-      } else if (inLocalChat && Boolean(justSwitchedTo)) {
+      } else if (inLocalChat && (threadMismatched || justSwitchedTo)) {
+        if (!conversationText) {
+          conversationLabel = "当前对话";
+          conversationText = "可分支续聊";
+        }
         secondaryActionLabel = `分支当前对话到${targetRouteName}`;
         secondaryActionHint = `保留上下文并按「${targetRouteName}」创建分支续聊`;
         secondaryActionHighlight = true;
@@ -229,11 +508,12 @@
       brandName: brand,
       badgeIconDataUrl: meta.badgeIconDataUrl || null,
       themeAccent: meta.themeAccent || null,
-      activeSlot: isProvider ? "provider" : "official",
+      activeSlot: currentSlotName?.toLowerCase() || "unknown",
       gatewayState,
       slotBadge,
-      routeLabel: "当前线路",
-      routeText,
+      routeLabel: switchHint ? "目标线路" : "当前线路",
+      routeText: switchHint ? previewTarget : routeText,
+      switchHint,
       conversationLabel,
       conversationText,
       conversationTone,
@@ -241,20 +521,21 @@
       showBalance,
       balanceText: balText,
       separateBalance: Boolean(scope && scope !== "accountAvailable"),
-      remainingText: balanceDisplay,
+      savedBalance: Boolean(savedCredit),
+      balanceUpdatedAt: savedCredit?.updatedAt,
+      remainingText: amount,
       usageDisplay,
       groupName,
-      amountMasked: !hasDetails(),
+      amountMasked: !hasDetails() && !savedCredit,
       canToggleMask: false,
       actions: visibleWebActions(),
-      noteText,
+      noteText: switchHint ? "" : noteText,
       errorText,
       allowSwitch,
-      switchLabel: isProvider ? "切回官方订阅" : `切换至 ${brand} 网关`,
       confirmLabel: canSyncLive ? "切换并迁移旧会话（约 2 秒）" : "确认切换",
-      confirmHint: canSyncLive ? "切换线路并把全部旧对话同步到新线路，自动重启后端并刷新" : "",
-      confirmSecondaryLabel: canSyncLive ? "仅切新会话（免重启）" : "",
-      confirmSecondaryHint: canSyncLive ? "免重启热切换，仅对新对话生效，旧对话可稍后随时一键迁移" : "",
+      confirmHint: canSyncLive ? migrationWarning() : switchOnlyHint,
+      confirmSecondaryLabel: canSyncLive ? "仅切换线路" : "",
+      confirmSecondaryHint: canSyncLive ? switchOnlyHint : "",
       secondaryActionLabel,
       secondaryActionHint,
       secondaryActionHighlight,
@@ -264,6 +545,16 @@
       recoverPending,
       busy: busy || accountPending,
     });
+  }
+
+  function historyActions(slot) {
+    const infoOk = Boolean(slot && threadInfo?.status === "ok");
+    const threadSlot = infoOk ? threadInfo.threadSlot : null;
+    const mismatchedThreads = infoOk && Number.isFinite(threadInfo.mismatchedThreads) ? threadInfo.mismatchedThreads : 0;
+    const threadMismatched = Boolean(threadSlot && threadSlot !== slot);
+    const canSyncLive = canSyncHistory();
+    const canMigrate = (threadMismatched || mismatchedThreads > 0) && canSyncLive;
+    return { infoOk, threadSlot, mismatchedThreads, threadMismatched, canSyncLive, canMigrate };
   }
 
   function monitorDisplay(id) {
@@ -302,37 +593,42 @@
     }
   }
 
-  async function refreshRouteStatus() {
+  async function refreshRouteStatus(id) {
     if (!routeSwitchEnabled) return;
+    routeSlotFromSwitch = null;
     try {
       const res = await invokeSwitch("status");
+      if (id !== seq) return;
       if (res?.status === "pending") {
         routeState = "pending";
         noteText = "切换结果待核对，请点击“核对结果”。";
-      } else if (res?.status === "ready") {
-        routeState = "ready";
-        routeSlotFromSwitch = res.from || null;
+      } else if (res?.status === "ready" && ["Official", "Provider"].includes(res.from)) {
+        // A durable route alone cannot confirm a live reconnection.
+        if (routeState === "reconnect") {
+          noteText = reconnectNote;
+        } else {
+          routeState = "ready";
+          routeSlotFromSwitch = res.from;
+        }
       } else if (res?.status === "unconfigured") {
         routeState = "unconfigured";
       } else {
         routeState = "unavailable";
       }
     } catch {
-      routeState = "unavailable";
+      if (id === seq) routeState = "unavailable";
     }
   }
 
-  async function refreshAccount() {
-    if (accountPending || document.hidden) return;
+  async function refreshAccount(id) {
     clearSensitiveDisplay();
-    const id = ++seq;
-    accountPending = true;
-    errorText = "";
+    accountInfo = null;
     render();
     try {
       const info = await invoke("account");
-      if (id !== seq) return;
-      accountInfo = info;
+      if (id !== seq || document.hidden) return;
+      if (info?.mode === "signed-out") return "signed-out";
+      if (info?.mode !== "provider" && info?.mode !== "official") return;
       balanceHidden = Boolean(info?.hidden);
       if (info?.mode === "provider") {
         const balance = balanceEnabled && !info.hidden ? formattedBalance(info) : "";
@@ -340,69 +636,99 @@
         const usage = !info.hidden && typeof info.usageDisplay === "string" ? info.usageDisplay : "";
         const group = !info.hidden && typeof info.groupName === "string" ? info.groupName : "";
         if (balance || usage || group || showHomepage) {
-          const view = await invoke("display");
+          const view = await invoke("display").catch(() => null);
           if (id !== seq || document.hidden) return;
-          if (view?.active === true) {
-            if (view.hidden === false) {
-              balanceDisplay = balance;
-              usageDisplay = usage;
-              groupName = group;
-              balanceReadAt = Date.now();
-              balanceHidden = false;
-            } else if (balanceEnabled) {
-              balanceHidden = true;
-            }
-            homepageVisible = showHomepage;
-            monitorDisplay(id);
+          if (view?.active !== true) return "unverified-display";
+          if (view.hidden === false) {
+            balanceDisplay = balance;
+            usageDisplay = usage;
+            groupName = group;
+            balanceReadAt = Date.now();
+            balanceHidden = false;
+          } else if (balanceEnabled) {
+            balanceHidden = true;
           }
+          homepageVisible = showHomepage;
+          monitorDisplay(id);
         }
       }
-    } catch {
-      if (id === seq) errorText = "账户状态暂不可用";
-    } finally {
-      if (id === seq) {
-        accountPending = false;
-        render();
-      }
-    }
+      accountInfo = { mode: info.mode, keyStatus: info.keyStatus, balanceScope: info.balance?.scope };
+    } catch { /* No verified account. The caller reports the failure after all reads finish. */ }
   }
 
-  async function refreshThreadInfo() {
+  async function refreshThreadInfo(id) {
     if (!routeSwitchEnabled) return;
+    threadInfo = null;
+    const threadId = currentThreadId();
     try {
-      const res = await invokeSwitch("thread-info", currentThreadId());
-      if (res?.status === "ok") {
+      const res = await invokeSwitch("thread-info", threadId);
+      if (id === seq && threadId === currentThreadId() && res?.status === "ok") {
         threadInfo = res;
       }
     } catch {}
   }
 
-  async function refreshAll() {
-    await Promise.all([refreshRouteStatus(), refreshAccount(), refreshThreadInfo()]);
+  async function refreshAll(reuseAccount = false) {
+    if (accountPending || busy || document.hidden) return null;
+    const id = reuseAccount ? seq : ++seq;
+    accountPending = true;
+    const reads = [refreshRouteStatus(id), refreshThreadInfo(id)];
+    if (!reuseAccount) reads.push(refreshAccount(id));
     render();
+    const [, , accountCheck] = await Promise.all(reads);
+    if (id !== seq) return null;
+    accountPending = false;
+    // The saved gateway is usable without an official login. Require the
+    // separate route read to agree before offering a clean switch.
+    if (accountCheck === "signed-out" && routeState === "ready" && routeSlotFromSwitch === "Official") {
+      accountInfo = { mode: "official", signedOut: true };
+    }
+    if (accountCheck === "unverified-display") errorText = "账户详情尚未核实，已隐藏，请刷新";
+    else if (!accountInfo) errorText = "账户状态暂不可用，请稍后刷新";
+    else if (routeState === "unavailable") errorText = "线路状态暂不可用，请稍后刷新";
+    render();
+    return Boolean(accountInfo) && routeState !== "unavailable";
   }
 
   async function runSwitchAction(action) {
-    if (!routeSwitchEnabled || busy) return;
+    if (!routeSwitchEnabled || busy || accountPending) return;
+    const confirming = action === "confirm" || action === "confirm-sync";
+    if (confirming && !pendingTicket) return;
+    const fromSignIn = confirming && accountInfo?.signedOut === true;
+    offerSignInReload = false;
+    const generation = previewGeneration;
+    const dismissedPreview = () => action === "preview" && (generation !== previewGeneration || document.hidden);
+    ++linkRequest;
     busy = true;
     errorText = "";
-    if (action === "confirm" || action === "confirm-sync" || action === "recover") {
+    noteText = "";
+    if (confirming || action === "recover") {
       seq++;
+      hideSavedCredit();
       clearSensitiveDisplay();
-      if (action === "confirm-sync") {
-        noteText = "正在切换线路并迁移旧会话，请稍候约 2 秒…";
+      if (confirming) {
+        switchHint = action === "confirm-sync" ? "正在迁移旧会话，请勿关闭" : "仅切换新会话，请勿关闭";
       }
     }
     render();
     try {
       const res = await invokeSwitch(action, pendingTicket ?? undefined);
       if (res?.status === "preview") {
+        if (dismissedPreview()) {
+          void invokeSwitch("cancel", res.id).catch(() => {});
+          return;
+        }
         pendingTicket = res.id;
+        previewTarget = routeLabel(res.to);
         justSwitchedTo = null;
         const host = res.providerHost ? ` · ${res.providerHost}` : "";
-        noteText = `${routeLabel(res.from)} → ${routeLabel(res.to)}${host}。推荐「切换并迁移旧会话」让全部旧对话统一走新线路；如有任务运行中可选「仅切新会话」。`;
+        const guidance = canSyncHistory()
+          ? `${migrationWarning()}「仅切换线路」免重启，旧会话保持原线路。`
+          : "本次仅切换新会话，免重启，旧会话保持原线路。";
+        noteText = `${routeLabel(res.from)} → ${previewTarget}${host}。${guidance}`;
       } else if (res?.status === "committed-synced") {
         pendingTicket = null;
+        accountInfo = threadInfo = null;
         routeState = "ready";
         routeSlotFromSwitch = res.to || null;
         justSwitchedTo = null;
@@ -413,25 +739,32 @@
         routeSlotFromSwitch = res.to || null;
         justSwitchedTo = res.to || null;
         const nextRouteName = routeLabel(res.to);
+        noteText = `默认线路已切换至${nextRouteName}（新对话生效）`;
+        await Promise.all([refreshAccount(seq), refreshThreadInfo(seq), refreshSavedCredit()]);
         if (res.syncStatus) {
-          errorText = res.syncStatus === "busy"
-            ? "线路已切换，但旧会话库被其他 Codex 进程占用，请关闭后重试迁移"
-            : "线路已切换，旧会话迁移暂不可用，可稍后点击下方迁移按钮";
-        } else {
-          noteText = `默认线路已切换至${nextRouteName}（新对话生效）；如需让旧会话也走${nextRouteName}，随时点下方一键迁移`;
+          errorText = migrationError(res.syncStatus);
+        } else if (fromSignIn && res.to === "Provider" && !isViewingLocalConversation() && !document.querySelector(activeRow)) {
+          // config/batchWrite can clear requiresOpenaiAuth without an
+          // account/updated event. Keep reloading a user choice.
+          noteText = "已切换至" + nextRouteName + "。若仍显示登录页，请刷新窗口。";
+          offerSignInReload = true;
+        } else if (canSyncHistory() && threadInfo.mismatchedThreads > 0) {
+          noteText += "。展开对话详情可迁移旧会话。";
         }
-        await Promise.all([refreshAccount(), refreshThreadInfo()]);
       } else if (res?.status === "cancelled") {
         pendingTicket = null;
         noteText = "";
       } else if (res?.status === "pending" || res?.status === "reconnect") {
         pendingTicket = null;
+        accountInfo = threadInfo = routeSlotFromSwitch = null;
         routeState = res.status;
         noteText = res.status === "reconnect"
-          ? "切换记录已保存，等待 Codex 重连后核对。"
+          ? reconnectNote
           : "切换结果待核对，请点击“核对结果”。";
       } else {
+        if (dismissedPreview()) return;
         pendingTicket = null;
+        noteText = "";
         const map = {
           stale: "线路配置已变化，请重新尝试切换",
           endpoint: "此发行版未授权已保存的服务商线路",
@@ -441,11 +774,26 @@
         errorText = map[res?.status] || "线路切换暂不可用";
       }
     } catch {
+      if (dismissedPreview()) return;
       pendingTicket = null;
+      noteText = "";
       errorText = "线路切换暂不可用";
     } finally {
+      switchHint = "";
       busy = false;
       render();
+    }
+  }
+
+  function migrationError(status) {
+    // A history sync can also be blocked by a shared workbench transaction.
+    // Only a route status can establish whether live recovery is available.
+    switch (status) {
+      case "pending": return "旧会话尚未迁移，有操作待处理。请稍后刷新，若仍未解决请在工作台处理。";
+      case "busy": return "旧会话库被其他 Codex 进程占用，请关闭占用进程后重试迁移";
+      case "stop-timeout": return "后端未及时退出，旧会话尚未迁移，请稍后重试";
+      case "stale": return "线路配置已变化，请先刷新状态后重试";
+      default: return "旧会话迁移暂不可用，请稍后重试";
     }
   }
 
@@ -461,12 +809,7 @@
         justSwitchedTo = null;
         noteText = `已完成旧会话迁移（统一走${routeLabel(res.to)}），正在刷新界面…`;
       } else {
-        const map = {
-          busy: "旧会话库正被其他 Codex 进程占用，请关闭终端中的 Codex CLI 后重试",
-          pending: "存在未核对的线路切换，请先点击“核对结果”",
-          stale: "线路配置已变化，请先刷新状态后重试",
-        };
-        errorText = map[res?.status] || "当前版本暂不支持应用内迁移，请关闭 Codex 后在工作台切换";
+        errorText = migrationError(res?.status);
         noteText = "";
       }
     } catch {
@@ -626,21 +969,30 @@
     return { button: chosen, rect, sidebarEl, sidebarRect, isCollapsedRail: false, labelEnd };
   }
 
+  function cancelPendingPreview() {
+    if (!pendingTicket) return;
+    const id = pendingTicket;
+    pendingTicket = null;
+    noteText = "";
+    void invokeSwitch("cancel", id).catch(() => {});
+  }
+
   const resetOnBlur = () => {
+    hideSavedCredit();
+    previewGeneration++;
     seq++;
     accountPending = false;
     clearSensitiveDisplay();
-    if (pendingTicket) {
-      const id = pendingTicket;
-      pendingTicket = null;
-      noteText = "";
-      void invokeSwitch("cancel", id).catch(() => {});
-    }
+    cancelPendingPreview();
     render();
   };
   window.addEventListener("offline", resetOnBlur);
-  window.addEventListener("blur", resetOnBlur);
-  document.addEventListener("visibilitychange", resetOnBlur);
+  window.addEventListener("blur", () => { focused = false; resetOnBlur(); });
+  window.addEventListener("focus", () => { focused = true; void refreshSavedCredit(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) resetOnBlur();
+    else if (focused) void refreshSavedCredit();
+  });
 
   createCcaUnifiedPortalWidget({
     hostId: "cca-codex-portal-host",
@@ -654,59 +1006,71 @@
     findAnchor: findCodexSidebarAnchor,
     onMounted: async (api) => {
       widgetApi = api;
-      globalThis.__ccaCodexPortalReposition = api.positionLayout;
+      if (routeSwitchEnabled) installMismatchAction();
+      if (windowsEntrypoints) {
+        ipcRenderer.on("cca:codex-account:open", () => api.openPopover());
+      }
       try {
         const m = await invoke("meta");
         if (m && typeof m.brandName === "string") meta = m;
       } catch {}
+      if (meta.savedBalanceEnabled && typeof ipcRenderer.on === "function") {
+        ipcRenderer.on("cca:codex-account:turn-completed", () => {
+          pendingTurn = true;
+          queueTurnRead();
+        });
+      }
       render();
-      void refreshAll();
+      if (!api.isOpen()) void refreshAll();
+      void refreshSavedCredit();
     },
     onOpenChange: (open) => {
       if (!open) {
+        ++linkRequest;
+        clearTimeout(creditTimer);
+        clearTimeout(privacyTimer);
+        previewGeneration++;
         clearTimeout(closeAfterForkTimer);
         closeAfterForkTimer = 0;
         justSwitchedTo = null;
       }
       if (!open && pendingTicket && !busy) {
-        const id = pendingTicket;
-        pendingTicket = null;
-        noteText = "";
-        void invokeSwitch("cancel", id).catch(() => {});
+        cancelPendingPreview();
         render();
       }
     },
     onOpen: () => {
-      if (pendingTicket && !busy) {
-        const id = pendingTicket;
-        pendingTicket = null;
-        void invokeSwitch("cancel", id).catch(() => {});
-      }
+      if (busy) return;
+      cancelPendingPreview();
       justSwitchedTo = null;
       noteText = "";
       errorText = "";
       render();
       // A second account query during cooldown returns status only.
-      if (hasDetails() && Date.now() - balanceReadAt < 60000) {
-        void Promise.all([refreshRouteStatus(), refreshThreadInfo()]).then(render);
-      } else {
-        void refreshAll();
-      }
+      if (savedCredit) void checkSavedPrivacy(creditGeneration);
+      void refreshSavedCredit();
+      void refreshAll(hasDetails() && Date.now() - balanceReadAt < 60000);
     },
     onRefresh: () => {
       noteText = "";
       errorText = "";
-      return refreshAll();
+      return Promise.all([refreshAll(), refreshSavedCredit("manual")]).then(([ok]) => ok);
     },
     onOpenAction: async (id) => {
       const current = seq;
+      const request = ++linkRequest;
       let opened = false;
       try {
         opened = await invoke("open-link", id) === true;
       } catch {}
-      if (!opened && current === seq) {
+      if (request !== linkRequest || current !== seq) return;
+      const failure = "网页入口暂不可用，请刷新状态";
+      if (!opened) {
         clearSensitiveDisplay();
-        errorText = "网页入口暂不可用，请刷新状态";
+        if (!errorText) errorText = failure;
+        render();
+      } else if (errorText === failure) {
+        errorText = "";
         render();
       }
     },
@@ -718,22 +1082,16 @@
       }
       void runSwitchAction("preview");
     },
-    onConfirmSwitch: () => {
-      const canSync = threadInfo?.status === "ok" ? threadInfo.canSyncLive !== false : true;
-      void runSwitchAction(canSync ? "confirm-sync" : "confirm");
-    },
+    onConfirmSwitch: () => void runSwitchAction(canSyncHistory() ? "confirm-sync" : "confirm"),
     onConfirmSecondary: () => void runSwitchAction("confirm"),
     onCancelSwitch: () => void runSwitchAction("cancel"),
     onRecoverSwitch: () => void runSwitchAction("recover"),
     onSecondaryAction: () => {
-      const infoOk = threadInfo?.status === "ok";
-      const isProvider = accountInfo ? accountInfo.mode === "provider" : routeSlotFromSwitch === "Provider";
-      const currentSlotName = isProvider ? "Provider" : "Official";
-      const hasMismatch = infoOk && (
-        (threadInfo.threadSlot && threadInfo.threadSlot !== currentSlotName) ||
-        (threadInfo.mismatchedThreads > 0)
-      );
-      if (hasMismatch && threadInfo.canSyncLive !== false) {
+      if (offerSignInReload) {
+        if (currentSlot() === "Provider" && !isViewingLocalConversation() && !document.querySelector(activeRow)) {
+          window.location.reload();
+        } else render();
+      } else if (historyActions(currentSlot()).canMigrate) {
         void runSyncHistory();
       } else {
         void runForkCurrentConversation();

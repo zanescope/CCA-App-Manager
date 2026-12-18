@@ -1,5 +1,6 @@
-import type { RefObject } from "react";
-import type { AllAppsScanReport, BuildFlavor } from "../../shared/ipc";
+import { useSyncExternalStore, type RefObject } from "react";
+import { invokeCommand, type AllAppsScanReport, type BuildFlavor } from "../../shared/ipc";
+import type { ConfigPluginAction, PortalClient } from "../../shared/ipc/generated";
 import type { LocalizationController } from "../localization/useLocalization";
 import type { Client } from "./ProviderFields";
 
@@ -8,18 +9,75 @@ export interface ConfigPluginOption {
   available: boolean;
   /** Whether the currently detected local install can be patched directly. */
   supported: boolean;
+  /** A version restriction can prevent installation while still allowing removal. */
+  status?: string;
   /** Tooltip/hint shown when available && !supported (e.g. read-only MSIX Store install). */
   unsupportedReason?: string;
   /** Whether the plugin is currently detected as installed by scan. */
   installed: boolean;
   /** BusyButton key for independent install/remove actions. */
   busyKey: string;
+  /** Inspect the actual target, since the scan can predate the configuration change. */
+  onInspect: () => Promise<ConfigPluginAction>;
   /** Install plugin; resolves true on success / already installed, false on defer or error. */
-  onInstall: () => Promise<boolean>;
+  onInstall: (update?: boolean) => Promise<boolean>;
   /** Remove plugin; resolves true on success / already clean, false on defer or error. */
   onRemove: () => Promise<boolean>;
   /** Optional ref for programmatic focus (e.g. navigating from portal to Codex plugin). */
-  focusRef?: RefObject<HTMLInputElement | null>;
+  focusRef?: RefObject<HTMLSpanElement | null>;
+}
+
+const preferencePrefix = "cca.ui.autoInstallPlugin.";
+const preferenceChanged = "cca:auto-install-plugin-changed";
+// Keep explicit choices for this session if the WebView blocks local storage.
+const sessionChoices = new Map<string, boolean>();
+
+function subscribeToPreferences(notify: () => void) {
+  function onStorage(event: StorageEvent) {
+    if (event.key === null) sessionChoices.clear();
+    else if (event.key.startsWith(preferencePrefix)) sessionChoices.delete(event.key);
+    else return;
+    notify();
+  }
+  // The native storage event only reaches other windows. Advanced tools and
+  // the connection panel can stay mounted together in this window.
+  window.addEventListener("storage", onStorage);
+  window.addEventListener(preferenceChanged, notify);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener(preferenceChanged, notify);
+  };
+}
+
+function readPreference(key: string) {
+  const cached = sessionChoices.get(key);
+  if (cached !== undefined) return cached;
+  try {
+    return window.localStorage.getItem(key) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function useAutoInstallPlugin(client: Client) {
+  const key = preferencePrefix + client;
+  const enabled = useSyncExternalStore(subscribeToPreferences, () => readPreference(key));
+  function remember(value: boolean) {
+    try {
+      window.localStorage.setItem(key, String(value));
+      sessionChoices.delete(key);
+    } catch {
+      sessionChoices.set(key, value);
+    }
+    window.dispatchEvent(new Event(preferenceChanged));
+  }
+  return [enabled, remember] as const;
+}
+
+function pluginInspector(client: PortalClient, asarPath: string | null) {
+  return () => asarPath
+    ? invokeCommand("inspect_config_plugin", { client, asarPath })
+    : Promise.resolve("blocked" as const);
 }
 
 export function resolveConfigPluginOption(
@@ -37,7 +95,7 @@ export function resolveConfigPluginOption(
       | "handleRemoveAntigravityInProcessPortal"
     >
   >,
-  codexFocusRef?: RefObject<HTMLInputElement | null>,
+  codexFocusRef?: RefObject<HTMLSpanElement | null>,
 ): ConfigPluginOption | null {
   const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
   if (isCommunityFlavor || !scan || scan.os !== "windows") {
@@ -53,12 +111,15 @@ export function resolveConfigPluginOption(
       supported,
       unsupportedReason: supported
         ? undefined
-        : "微软商店版需先完成汉化创建便携副本后再安装配置插件",
+        : scan.claude.installKind === "msix-store"
+          ? "商店版请先创建便携副本"
+          : "未找到 Claude 应用文件，请重新检测",
       installed: Boolean(scan.claude.portalInstalled),
       busyKey: "claude:InProcessPortal",
-      onInstall: () =>
+      onInspect: pluginInspector("claude", asarPath),
+      onInstall: (update = Boolean(scan.claude.portalInstalled)) =>
         actions.handleApplyClaudeInProcessPortal
-          ? actions.handleApplyClaudeInProcessPortal(asarPath, scan.claude.installRoot, Boolean(scan.claude.portalInstalled))
+          ? actions.handleApplyClaudeInProcessPortal(asarPath, scan.claude.installRoot, update)
           : Promise.resolve(false),
       onRemove: () =>
         actions.handleRemoveClaudeInProcessPortal
@@ -68,18 +129,23 @@ export function resolveConfigPluginOption(
   }
 
   if (client === "codex") {
-    if (!flavor.clientPortal?.codexInProcessSidebar || !scan.codex.detected) return null;
+    const portal = flavor.clientPortal;
+    if (!portal?.codexInProcessSidebar || !portal.clients?.codex ||
+        portal.presentations?.codex !== "sidebar" || !scan.codex.detected) return null;
     const asarPath = scan.codex.asarPath;
     const supported = Boolean(scan.codex.installKind === "portable" && asarPath);
     return {
       available: true,
       supported,
-      unsupportedReason: supported ? undefined : "微软商店版需先完成汉化创建便携副本后再安装配置插件",
+      unsupportedReason: supported ? undefined : scan.codex.installKind !== "portable"
+        ? "请先创建 Codex 便携副本"
+        : "未找到 Codex 应用文件，请重新检测",
       installed: Boolean(scan.codex.portalInstalled),
       busyKey: "codex:AccountSidebar",
-      onInstall: () =>
+      onInspect: pluginInspector("codex", asarPath),
+      onInstall: (update = Boolean(scan.codex.portalInstalled)) =>
         actions.handleInstallCodexAccountSidebar
-          ? actions.handleInstallCodexAccountSidebar(asarPath, scan.codex.installRoot, Boolean(scan.codex.portalInstalled))
+          ? actions.handleInstallCodexAccountSidebar(asarPath, scan.codex.installRoot, update)
           : Promise.resolve(false),
       onRemove: () =>
         actions.handleRemoveCodexAccountSidebar
@@ -96,12 +162,13 @@ export function resolveConfigPluginOption(
     return {
       available: true,
       supported,
-      unsupportedReason: supported ? undefined : "未检测到可写入的 Antigravity app.asar",
+      unsupportedReason: supported ? undefined : "未找到 Antigravity 应用文件，请重新检测",
       installed: Boolean(scan.antigravity.portalInstalled),
       busyKey: "antigravity:InProcessPortal",
-      onInstall: () =>
+      onInspect: pluginInspector("antigravity", asarPath),
+      onInstall: (update = Boolean(scan.antigravity.portalInstalled)) =>
         actions.handleApplyAntigravityInProcessPortal
-          ? actions.handleApplyAntigravityInProcessPortal(asarPath, scan.antigravity.installRoot, Boolean(scan.antigravity.portalInstalled))
+          ? actions.handleApplyAntigravityInProcessPortal(asarPath, scan.antigravity.installRoot, update)
           : Promise.resolve(false),
       onRemove: () =>
         actions.handleRemoveAntigravityInProcessPortal

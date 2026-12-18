@@ -7,7 +7,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,7 @@ pub const OPERATION_CANCELLED: &str = "操作已取消。";
 pub enum OperationPhase {
     #[default]
     Idle,
+    Queued,
     Preparing,
     Downloading,
     Verifying,
@@ -40,15 +41,23 @@ impl OperationPhase {
         !self.is_point_of_no_return()
     }
 
+    fn cancellable(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Preparing | Self::Verifying | Self::Downloading
+        )
+    }
+
     fn severity_rank(self) -> u8 {
         match self {
             Self::Idle => 0,
-            Self::Preparing => 1,
-            Self::Downloading => 2,
-            Self::Verifying => 3,
-            Self::Applying => 4,
-            Self::Finishing => 5,
-            Self::Committing => 6,
+            Self::Queued => 1,
+            Self::Preparing => 2,
+            Self::Downloading => 3,
+            Self::Verifying => 4,
+            Self::Applying => 5,
+            Self::Finishing => 6,
+            Self::Committing => 7,
         }
     }
 
@@ -70,6 +79,7 @@ impl OperationPhase {
                 format!("正在完成安装登记与审计收尾（{label}），请稍候完成后再关闭。")
             }
             Self::Downloading => format!("正在下载安装包（{label}），退出将中止本次下载。"),
+            Self::Queued => format!("操作正在排队（{label}），退出将取消本次操作。"),
             Self::Preparing | Self::Verifying | Self::Applying => {
                 format!("正在准备操作（{label}），退出将取消本次操作。")
             }
@@ -168,10 +178,18 @@ impl QuitPolicy {
 #[derive(Debug, Clone)]
 struct TrackedOperation {
     guard_id: u64,
+    target_ids: Vec<String>,
+    handoff_thread: Option<std::thread::ThreadId>,
     progress: OperationProgress,
     token: CancellationToken,
     last_bytes_event: Option<std::time::Instant>,
     tx_id: String,
+}
+
+impl TrackedOperation {
+    fn conflicts_with(&self, targets: &[String]) -> bool {
+        self.target_ids.iter().any(|id| targets.contains(id))
+    }
 }
 
 type PhaseObserver = Arc<dyn Fn(&ActiveOperationSnapshot, &QuitPolicy) + Send + Sync>;
@@ -185,6 +203,7 @@ type ProgressObserver = Arc<dyn Fn(OperationProgress) + Send + Sync>;
 pub struct OperationStateTracker {
     next_guard_id: AtomicU64,
     active: Mutex<Vec<TrackedOperation>>,
+    queue_changed: Condvar,
     observer: Mutex<Option<PhaseObserver>>,
     progress_observer: Mutex<Option<ProgressObserver>>,
 }
@@ -257,6 +276,9 @@ impl OperationStateTracker {
         entry.progress.revision += 1;
         let event = entry.progress.clone();
         drop(active);
+        if event.phase == OperationPhase::Queued {
+            self.queue_changed.notify_all();
+        }
         self.emit(event);
         CancelOutcome::Accepted
     }
@@ -282,39 +304,87 @@ impl OperationStateTracker {
         tx_id: impl Into<String>,
         initial_phase: OperationPhase,
     ) -> OperationPhaseGuard<'a> {
+        self.register(operation_kind, tx_id, initial_phase, Vec::new())
+    }
+
+    /// Reserve all matching lock targets together, before acquiring any OS locks.
+    /// The active list is also the FIFO: a later writer cannot bypass an earlier
+    /// waiter on a shared target, but unrelated directories can proceed immediately.
+    pub(crate) fn enter_for_targets(
+        &self,
+        operation_kind: &str,
+        tx_id: &str,
+        target_ids: Vec<String>,
+    ) -> Result<OperationPhaseGuard<'_>, crate::WorkbenchError> {
+        let guard = self.register(operation_kind, tx_id, OperationPhase::Preparing, target_ids);
+        if guard.was_queued {
+            // Synchronous desktop commands may run on the async worker pool.
+            // Let the runtime replace a waiting worker so other commands can run.
+            if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            }) {
+                tokio::task::block_in_place(|| guard.wait_for_turn())?;
+            } else {
+                guard.wait_for_turn()?;
+            }
+            guard.transition(OperationPhase::Preparing)?;
+        }
+        guard.checkpoint()?;
+        Ok(guard)
+    }
+
+    fn register(
+        &self,
+        operation_kind: impl Into<String>,
+        tx_id: impl Into<String>,
+        initial_phase: OperationPhase,
+        target_ids: Vec<String>,
+    ) -> OperationPhaseGuard<'_> {
         let guard_id = self.next_guard_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let queued = !target_ids.is_empty()
+            && active.iter().any(|op| op.conflicts_with(&target_ids))
+            && !active.iter().any(|op| {
+                op.handoff_thread == Some(std::thread::current().id())
+                    && op.target_ids == target_ids
+            });
+        let phase = if queued {
+            OperationPhase::Queued
+        } else {
+            initial_phase
+        };
         let progress = OperationProgress {
             operation_id: Uuid::new_v4().to_string(),
             operation_kind: operation_kind.into(),
-            phase: initial_phase,
+            phase,
             revision: 1,
-            cancellable: matches!(
-                initial_phase,
-                OperationPhase::Preparing | OperationPhase::Verifying | OperationPhase::Downloading
-            ),
+            cancellable: phase.cancellable(),
             completed_bytes: None,
             total_bytes: None,
         };
         let token = CancellationToken::new();
         active.push(TrackedOperation {
             guard_id,
+            target_ids,
+            handoff_thread: None,
             progress: progress.clone(),
             token: token.clone(),
             last_bytes_event: None,
             tx_id: tx_id.into(),
         });
         drop(active);
-        self.emit(progress);
-        self.notify_observer();
-        OperationPhaseGuard {
+        let guard = OperationPhaseGuard {
             tracker: self,
             guard_id,
+            was_queued: queued,
             token,
-        }
+        };
+        self.emit(progress);
+        self.notify_observer();
+        guard
     }
 
     pub fn snapshot(&self) -> ActiveOperationSnapshot {
@@ -372,10 +442,7 @@ impl OperationStateTracker {
             ));
         }
         entry.progress.phase = phase;
-        entry.progress.cancellable &= matches!(
-            phase,
-            OperationPhase::Preparing | OperationPhase::Verifying | OperationPhase::Downloading
-        );
+        entry.progress.cancellable &= phase.cancellable();
         entry.progress.completed_bytes = None;
         entry.progress.total_bytes = None;
         entry.progress.revision += 1;
@@ -394,11 +461,15 @@ impl OperationStateTracker {
         let Some(index) = active.iter().position(|op| op.guard_id == guard_id) else {
             return;
         };
-        let mut event = active.remove(index).progress;
+        let removed = active.remove(index);
+        let mut event = removed.progress;
         event.phase = OperationPhase::Idle;
         event.cancellable = false;
         event.revision += 1;
         drop(active);
+        if !removed.target_ids.is_empty() {
+            self.queue_changed.notify_all();
+        }
         self.emit(event);
         self.notify_observer();
     }
@@ -408,10 +479,53 @@ impl OperationStateTracker {
 pub struct OperationPhaseGuard<'a> {
     tracker: &'a OperationStateTracker,
     guard_id: u64,
+    pub(crate) was_queued: bool,
     token: CancellationToken,
 }
 
 impl OperationPhaseGuard<'_> {
+    /// After publication releases its OS locks, synchronous sub-operations on
+    /// the same targets inherit this turn. Other writers still wait for Drop.
+    pub(crate) fn begin_synchronous_handoff(&self) {
+        let mut active = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = active
+            .iter_mut()
+            .find(|op| op.guard_id == self.guard_id)
+            .expect("live guard");
+        debug_assert_eq!(entry.progress.phase, OperationPhase::Finishing);
+        entry.handoff_thread = Some(std::thread::current().id());
+    }
+
+    fn wait_for_turn(&self) -> Result<(), crate::WorkbenchError> {
+        let mut active = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        loop {
+            self.checkpoint()?;
+            let index = active
+                .iter()
+                .position(|op| op.guard_id == self.guard_id)
+                .expect("live guard");
+            if !active[..index]
+                .iter()
+                .any(|op| op.conflicts_with(&active[index].target_ids))
+            {
+                return Ok(());
+            }
+            active = self
+                .tracker
+                .queue_changed
+                .wait(active)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
     pub fn transition(&self, phase: OperationPhase) -> Result<(), crate::WorkbenchError> {
         self.tracker.set_phase_by_guard_id(self.guard_id, phase)
     }
@@ -467,6 +581,137 @@ impl Drop for OperationPhaseGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn writers_queue_in_order_across_shared_targets_and_continue_after_failure() {
+        let tracker = OperationStateTracker::new();
+        let (events, received) = mpsc::channel();
+        tracker.set_progress_observer(move |op| {
+            if matches!(op.phase, OperationPhase::Preparing | OperationPhase::Queued) {
+                events.send((op.operation_kind, op.phase)).unwrap();
+            }
+        });
+        let next = || received.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::scope(|scope| {
+            let first = tracker
+                .enter_for_targets("first", "", vec!["home".into()])
+                .unwrap();
+            assert_eq!(next(), ("first".into(), OperationPhase::Preparing));
+            let second = scope.spawn(|| -> Result<(), crate::WorkbenchError> {
+                let _guard =
+                    tracker.enter_for_targets("second", "", vec!["home".into(), "app".into()])?;
+                Err(crate::WorkbenchError::precondition("write failed"))
+            });
+            assert_eq!(next(), ("second".into(), OperationPhase::Queued));
+            let third = scope.spawn(|| {
+                let _guard = tracker
+                    .enter_for_targets("third", "", vec!["app".into()])
+                    .unwrap();
+            });
+            assert_eq!(next(), ("third".into(), OperationPhase::Queued));
+            assert_eq!(tracker.snapshot().operation_kind.as_deref(), Some("first"));
+            let other = scope.spawn(|| {
+                let _guard = tracker
+                    .enter_for_targets("other", "", vec!["elsewhere".into()])
+                    .unwrap();
+            });
+            assert_eq!(next(), ("other".into(), OperationPhase::Preparing));
+            other.join().unwrap();
+            drop(first);
+            assert_eq!(next(), ("second".into(), OperationPhase::Preparing));
+            assert_eq!(next(), ("third".into(), OperationPhase::Preparing));
+            assert!(second.join().unwrap().is_err());
+            third.join().unwrap();
+        });
+        assert!(!tracker.snapshot().busy);
+    }
+
+    #[test]
+    fn cancelling_a_waiter_removes_it_immediately_without_releasing_the_running_writer() {
+        let tracker = OperationStateTracker::new();
+        let (events, received) = mpsc::channel();
+        tracker.set_progress_observer(move |op| {
+            if op.phase == OperationPhase::Queued && op.cancellable {
+                events.send(op.operation_id).unwrap();
+            }
+        });
+        let next = || received.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::scope(|scope| {
+            let first = tracker
+                .enter_for_targets("first", "", vec!["root".into()])
+                .unwrap();
+            let first_id = tracker.snapshot().progress.unwrap().operation_id;
+            let (done, cancelled) = mpsc::channel();
+            let tracker = &tracker;
+            scope.spawn(move || {
+                let result = tracker.enter_for_targets("cancel", "", vec!["root".into()]);
+                done.send(result.err().map(|err| err.code)).unwrap();
+            });
+            let id = next();
+            let last = scope.spawn(move || {
+                let _guard = tracker
+                    .enter_for_targets("last", "", vec!["root".into()])
+                    .unwrap();
+            });
+            let last_id = next();
+            assert_eq!(tracker.cancel(&id), CancelOutcome::Accepted);
+            assert_eq!(
+                cancelled.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Some(crate::ErrorCode::OperationCancelled)
+            );
+            assert_eq!(tracker.cancel(&id), CancelOutcome::NotActive);
+            let active = tracker.snapshot().operations;
+            assert_eq!(active.len(), 2);
+            assert_eq!(active[1].operation_id, last_id);
+            assert_eq!(active[1].phase, OperationPhase::Queued);
+            assert_eq!(tracker.cancel(&first_id), CancelOutcome::Accepted);
+            assert!(first.checkpoint().is_err());
+            drop(first);
+            last.join().unwrap();
+        });
+        assert!(!tracker.snapshot().busy);
+    }
+
+    #[test]
+    fn synchronous_install_handoff_keeps_the_turn_until_the_outer_guard_drops() {
+        let tracker = OperationStateTracker::new();
+        let (events, received) = mpsc::channel();
+        tracker.set_progress_observer(move |op| {
+            if op.operation_kind == "next" {
+                events.send(op.phase).unwrap();
+            }
+        });
+        let next = || received.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::scope(|scope| {
+            let outer = tracker
+                .enter_for_targets("install", "", vec!["root".into()])
+                .unwrap();
+            outer.transition(OperationPhase::Finishing).unwrap();
+            outer.begin_synchronous_handoff();
+            let other = scope.spawn(|| {
+                let _guard = tracker
+                    .enter_for_targets("next", "", vec!["root".into()])
+                    .unwrap();
+            });
+            assert_eq!(next(), OperationPhase::Queued);
+            for kind in ["accept-local-baseline", "codex-localize"] {
+                let inner = tracker
+                    .enter_for_targets(kind, "", vec!["root".into()])
+                    .unwrap();
+                assert!(!inner.was_queued);
+                assert_eq!(tracker.snapshot().phase, OperationPhase::Finishing);
+            }
+            assert_eq!(
+                tracker.snapshot().operations[1].phase,
+                OperationPhase::Queued
+            );
+            drop(outer);
+            assert_eq!(next(), OperationPhase::Preparing);
+            other.join().unwrap();
+        });
+    }
 
     #[test]
     fn cancellation_and_commit_have_exactly_one_winner_and_stale_ids_are_inert() {

@@ -4,6 +4,7 @@ members = [
     "src-tauri",
     "crates/foundation/tx-engine",
     "crates/foundation/fs-guard",
+    "crates/foundation/endpoint-policy",
     "crates/foundation/http-transport",
     "crates/foundation/privacy-redact",
     "crates/foundation/asar-core",
@@ -21,15 +22,18 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["CCA-App-Manager Contributors"]
 repository = "https://github.com/zanescope/CCA-App-Manager"
 
 [workspace.dependencies]
+endpoint-policy = { path = "crates/foundation/endpoint-policy" }
 fs-guard = { path = "crates/foundation/fs-guard" }
-ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
+# Serde aliases and deny_unknown_fields constrain input only. Keep serde-compat
+# for wire names and verify the generated TypeScript in the IPC contract tests.
+ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 oxc_allocator = "0.160.0"
@@ -38,6 +42,7 @@ oxc_parser = "0.160.0"
 oxc_span = "0.160.0"
 oxc_syntax = "0.160.0"
 regex = "1.11"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -52,3 +57,11 @@ codegen-units = 16
 lto = "thin"
 opt-level = "s"
 strip = "symbols"
+
+# The JS parser and cross-module analyzer dominate cold localization time.
+# Keep the size profile for the desktop shell and other dependencies.
+[profile.release.package.i18n-pack]
+opt-level = 3
+
+[profile.release.package.oxc_parser]
+opt-level = 3

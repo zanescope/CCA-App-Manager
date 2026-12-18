@@ -121,9 +121,12 @@ impl SignatureVerifierRegistry {
         if self.policy != SignatureVerifierPolicy::Production {
             return false;
         }
-        self.custom_pins.contains_key(app)
-            || crate::client_adapter::ClientAdapter::find(app)
-                .is_some_and(|client| client.pinned_verifier.is_some())
+        if let Some(pin) = self.custom_pins.get(app) {
+            return !cfg!(target_os = "macos") || pin.has_macos_pin();
+        }
+        crate::client_adapter::ClientAdapter::find(app)
+            .and_then(|client| client.pinned_verifier)
+            .is_some_and(|build| !cfg!(target_os = "macos") || build().has_macos_pin())
     }
 
     pub fn verifier_for(&self, app: &str) -> Box<dyn SignatureVerifier> {
@@ -160,8 +163,11 @@ mod tests {
         let prod = SignatureVerifierRegistry::production();
         assert_eq!(prod.policy(), SignatureVerifierPolicy::Production);
         assert!(prod.has_active_pin("codex"));
-        assert!(prod.has_active_pin("claude"));
-        assert!(prod.has_active_pin("antigravity"));
+        assert_eq!(prod.has_active_pin("claude"), !cfg!(target_os = "macos"));
+        assert_eq!(
+            prod.has_active_pin("antigravity"),
+            !cfg!(target_os = "macos")
+        );
         assert!(!prod.has_active_pin("unknown-app"));
 
         // Unpinned apps remain conservative (`UnsignedOrUnverified`).
@@ -237,7 +243,10 @@ mod tests {
                 vec![],
             ),
         );
-        assert!(with_custom.has_active_pin("custom-app"));
+        assert_eq!(
+            with_custom.has_active_pin("custom-app"),
+            !cfg!(target_os = "macos")
+        );
 
         let cons = SignatureVerifierRegistry::conservative();
         assert_eq!(cons.policy(), SignatureVerifierPolicy::Conservative);

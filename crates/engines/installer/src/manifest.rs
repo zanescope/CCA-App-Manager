@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tx_engine::sha256_hex;
+use tx_engine::{is_sha256_hex, sha256_hex};
 
 use crate::{InstallerError, Result};
 
@@ -106,10 +106,6 @@ pub struct VerifiedCatalog {
     pub provenance: ManifestProvenance,
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 pub fn validate_manifest_structure(manifest: &CatalogManifest) -> Result<()> {
     if manifest.schema_version != 1 {
         return Err(InstallerError::InvalidManifest(format!(
@@ -144,7 +140,7 @@ pub fn validate_manifest_structure(manifest: &CatalogManifest) -> Result<()> {
                 app.id
             )));
         }
-        if !is_valid_sha256_hex(&app.sha256) {
+        if !is_sha256_hex(&app.sha256) {
             return Err(InstallerError::InvalidManifest(format!(
                 "条目 {} 的 sha256 格式无效（需 64 位十六进制）",
                 app.id
@@ -175,7 +171,7 @@ pub fn verify_and_parse_manifest(
 
     let provenance = match (&trust_policy.expected_manifest_sha256, local_source_path) {
         (Some(expected), _) => {
-            if !is_valid_sha256_hex(expected) {
+            if !is_sha256_hex(expected) {
                 return Err(InstallerError::InvalidManifest(
                     "配置的清单期望摘要不是有效的 64 位 SHA-256".into(),
                 ));

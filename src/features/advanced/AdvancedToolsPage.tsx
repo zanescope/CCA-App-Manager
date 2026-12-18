@@ -2,6 +2,7 @@ import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { PrivacyControl } from "../../app/WorkbenchHeader";
 import { AuditLogPanel } from "../audit/AuditLogPanel";
 import type { AuditController } from "../audit/useAuditLogs";
+import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
 import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
@@ -11,12 +12,13 @@ import type { LocalizationController } from "../localization/useLocalization";
 import type { VerificationController } from "../verification/useVerification";
 import { VerificationPanel } from "../verification/VerificationPanel";
 
-export type AdvancedSectionKey = "verify" | "sources" | "packs" | "logs" | "portal";
+export type AdvancedSectionKey = "verify" | "sources" | "packs" | "compatibility" | "logs" | "portal";
 
 const BASE_SECTIONS: Array<{ id: AdvancedSectionKey; label: string }> = [
   { id: "verify", label: "模型核验" },
   { id: "sources", label: "下载与导入" },
   { id: "packs", label: "词库与路径" },
+  { id: "compatibility", label: "版本兼容性" },
   { id: "logs", label: "日志与隐私" },
 ];
 
@@ -152,6 +154,14 @@ export function AdvancedToolsPage({
             defaultExpanded
           />
         </div>
+      )}
+
+      {section === "compatibility" && (
+        <ClientCompatibilityPanel
+          controller={lifecycle.compatibility}
+          scan={lifecycle.scan}
+          privacyMode={privacyMode}
+        />
       )}
 
       {section === "logs" && (

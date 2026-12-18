@@ -18,6 +18,9 @@ use workbench::coordinator::{CodexLocalizeOptions, OperationCoordinator};
 use workbench::path_guard::{DetectedRoot, PathGuard};
 use workbench::process_guard::ProcessProbe;
 
+#[path = "support/locale.rs"]
+mod locale;
+
 struct StaticProbe(Vec<String>);
 impl ProcessProbe for StaticProbe {
     fn list_active_process_names(&self) -> Result<Vec<String>, String> {
@@ -264,18 +267,22 @@ fn interrupted_store_sync_can_read_own_journal() {
             std::sync::Arc::new(InterruptRegistration(reg.clone())),
         ),
     );
-    let err = c
-        .sync_codex_portable_from_store_root(&src, &dest, &StaticProbe(vec![]))
+    c.sync_codex_portable_from_store_root(&src, &dest, &StaticProbe(vec![]))
         .unwrap_err();
     fs::write(&reg, saved).unwrap();
-    eprintln!("simulated late failure: {}", err.message);
     let bytes = fs::read(state.join("dir-publish.json")).unwrap();
-    let j: installer::DirPublishJournal = serde_json::from_slice(&bytes).unwrap();
-    eprintln!(
-        "actual journal phase={:?}, prior={}",
-        j.phase, j.had_previous_install
-    );
-    installer::DirPublishJournal::decode(&bytes).unwrap();
+    let journal = installer::DirPublishJournal::decode(&bytes).unwrap();
+    assert_eq!(journal.phase, installer::DirPublishPhase::NewPublished);
+    assert!(journal.had_previous_install);
+
+    // The Store replaced the original in place while registration of v4 was pending.
+    build_synthetic_codex_install(&src.join("app"), "5.0.0", CODEX_SYNTHETIC_MAIN_JS);
+    let c = c.with_signature_verifiers(workbench::SignatureVerifierRegistry::conservative());
+    let report = c
+        .sync_codex_portable_from_store_root(&src, &dest, &StaticProbe(vec![]))
+        .unwrap();
+    assert_eq!(report.app_version, "5.0.0");
+    assert!(!state.join("dir-publish.json").exists());
 }
 #[test]
 fn store_upgrade_does_not_downgrade_newer_portable() {
@@ -371,10 +378,7 @@ fn switching_pack_replaces_already_localized_menu() {
     let c = make_codex_coordinator(dir.path(), &t, &home, "community");
     let sig = ConservativeDefaultSignatureVerifier;
     let p = StaticProbe(vec![]);
-    for (i, locale) in [i18n_pack::PackLocale::ZhCn, i18n_pack::PackLocale::ZhTw]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, &locale) in PackLocale::bundled().iter().enumerate() {
         c.execute_guarded_codex_localize(
             &t,
             &CodexLocalizeOptions {
@@ -386,17 +390,24 @@ fn switching_pack_replaces_already_localized_menu() {
             &p,
         )
         .unwrap();
+        let main = parse_asar_file(&t.primary_asar)
+            .unwrap()
+            .read_entry_utf8("dist/main.js")
+            .unwrap();
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert_eq!(
+            adapter_codex::read_current_locale_override(&config)
+                .unwrap()
+                .as_deref(),
+            Some(locale.as_str())
+        );
+        let translated = if locale.is_traditional() {
+            "新增對話"
+        } else {
+            "新建对话"
+        };
+        assert!(main.contains(translated), "{locale:?}: {main}");
     }
-    let main = parse_asar_file(&t.primary_asar)
-        .unwrap()
-        .read_entry_utf8("dist/main.js")
-        .unwrap();
-    let config = fs::read_to_string(home.join("config.toml")).unwrap();
-    assert!(
-        main.contains("新增對話"),
-        "obsolete simplified label={} config={config}",
-        main.contains("新建对话")
-    );
 }
 
 use i18n_pack::{builtin_pack, PackLocale, TargetApp};
@@ -455,7 +466,13 @@ fn claude_keyed_translation_preserves_placeholder() {
 #[test]
 fn claude_switch_rebuilds_unkeyed_labels() {
     let cn = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
-    let tw = builtin_pack(TargetApp::Claude, PackLocale::ZhTw).unwrap();
+    let tw = i18n_pack::load_verified_pack_from_dir(
+        &locale::fixture_dir(),
+        TargetApp::Claude,
+        PackLocale::ZhTw,
+    )
+    .unwrap()
+    .unwrap();
     let expected = tw
         .entries
         .iter()
@@ -708,7 +725,7 @@ mod hot {
         )
         .unwrap();
         assert_eq!(old.0.pack_version, "0.3.0-remote");
-        let version = codex.pack_version.replace("-builtin", "-remote");
+        let version = codex.pack_version.replace("-builtin", "-a");
         sync(&c, &version, false).await.unwrap();
         let active = c.get_active_pack_summaries().unwrap();
         let codex = active.iter().find(|p| p.app == TargetApp::Codex).unwrap();
@@ -803,16 +820,31 @@ fn fresh_traditional_menu_control() {
     let c = make_codex_coordinator(dir.path(), &t, &home, "community");
     let opts = CodexLocalizeOptions {
         locale: PackLocale::ZhTw,
+        override_pack_dir: Some(locale::codex_override(&home)),
         ..Default::default()
     };
-    c.execute_guarded_codex_localize(
+    let result = c.execute_guarded_codex_localize(
         &t,
         &opts,
         "lang-tw",
         &ConservativeDefaultSignatureVerifier,
         &StaticProbe(vec![]),
-    )
-    .unwrap();
+    );
+    if !opts.locale.is_bundled() {
+        let error = result.expect_err("unsupported locale must be rejected");
+        assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+        assert!(error.message.contains(opts.locale.as_str()));
+        assert!(!home.join("config.toml").exists());
+        assert_eq!(
+            parse_asar_file(&t.primary_asar)
+                .unwrap()
+                .read_entry_utf8("dist/main.js")
+                .unwrap(),
+            CODEX_SYNTHETIC_MAIN_JS
+        );
+        return;
+    }
+    result.unwrap();
     assert!(parse_asar_file(&t.primary_asar)
         .unwrap()
         .read_entry_utf8("dist/main.js")

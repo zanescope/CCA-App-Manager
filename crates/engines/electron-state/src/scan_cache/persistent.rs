@@ -205,21 +205,25 @@ mod tests {
         let dir = asar_core::parser::unpacked_sidecar_dir(&path);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("lib.node"), b"one").unwrap();
-        let check = || Ok((asar_core::compute_unpacked_tree_digest(&path)?, true));
+        let check =
+            |_: &dyn Fn(&Path) -> bool| Ok((asar_core::compute_unpacked_tree_digest(&path)?, true));
         let cache = ScanDigestCache::default();
         cache.load_once(&root);
-        let first = cache.verified_tree(&path, "header", None, check).unwrap();
+        let first = cache
+            .verified_tree(&path, "header", None, &|_| false, check)
+            .unwrap();
         cache.flush();
         let next = ScanDigestCache::default();
         next.load_once(&root);
         assert_eq!(
-            next.verified_tree(&path, "header", None, || panic!("miss"))
+            next.verified_tree(&path, "header", None, &|_| false, |_| panic!("miss"))
                 .unwrap(),
             first
         );
         fs::write(dir.join("new"), b"two").unwrap();
         assert_ne!(
-            next.verified_tree(&path, "header", None, check).unwrap(),
+            next.verified_tree(&path, "header", None, &|_| false, check)
+                .unwrap(),
             first
         );
         fs::remove_dir_all(root).unwrap();

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "flavorId": "community",
+  "managerUrl": "https://github.com/zanescope/CCA-App-Manager/releases",
+  "rules": [
+    {
+      "app": "codex",
+      "localization": true,
+      "plugin": true,
+      "pluginRevision": 1
+    },
+    {
+      "app": "claude",
+      "localization": true,
+      "plugin": true,
+      "pluginRevision": 1
+    },
+    {
+      "app": "antigravity",
+      "localization": true,
+      "plugin": true,
+      "pluginRevision": 1
+    }
+  ]
+}

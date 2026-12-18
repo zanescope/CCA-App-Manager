@@ -19,8 +19,38 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
         (path, sha)
     };
 
-    // 1. Fresh install v1.0.0
     let (zip_v1, sha_v1) = make_zip("v1.zip", "1.0.0");
+    // Reusing an ID must not transfer ownership of an existing sibling to CCA.
+    for suffix in ["new", "old"] {
+        let tx = format!("collision-{suffix}");
+        let existing = tx_engine::tx_scoped_sibling_path(&dest, &tx, suffix);
+        fs::create_dir(&existing).unwrap();
+        fs::write(existing.join("keep.txt"), b"personal").unwrap();
+        publish_portable_zip_install(
+            &shared,
+            "codex-app",
+            "codex",
+            "1.0.0",
+            &zip_v1,
+            &sha_v1,
+            ManifestProvenance::UserSuppliedLocal {
+                source_path: zip_v1.clone(),
+                manifest_sha256: sha_v1.clone(),
+            },
+            &dest,
+            &[],
+            &tx,
+            "community",
+            &audit,
+            None,
+            DirPublishFault::None,
+        )
+        .unwrap_err();
+        assert!(!dest.exists());
+        assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"personal");
+    }
+
+    // 1. Fresh install v1.0.0
     publish_portable_zip_install(
         &shared,
         "codex-app",

@@ -486,6 +486,53 @@ pub(crate) struct MacosBundleSyncTargets {
     pub electron_framework: Option<PathBuf>,
 }
 
+/// Select the physical Framework binary. A versioned framework normally contains
+/// a "Current" alias and a physical version directory, which need not be named A.
+/// Do not silently skip integrity checks on an unfamiliar or ambiguous layout.
+fn macos_framework_binary(bundle: &Path) -> Result<Option<PathBuf>> {
+    let framework = bundle.join("Contents/Frameworks/Electron Framework.framework");
+    if !framework.try_exists()? {
+        return Ok(None);
+    }
+    reject_linked_members(bundle, &framework)?;
+    let versions = framework.join("Versions");
+    let unsupported = || {
+        InstallStateError::ValidationFailed(
+            "无法唯一确认 Electron Framework 的实际版本和二进制文件，已停止修改。".into(),
+        )
+    };
+    let binary = if versions.try_exists()? {
+        reject_linked_members(bundle, &versions)?;
+        let mut selected = None;
+        let mut current = None;
+        for item in fs::read_dir(&versions)? {
+            let item = item?;
+            if item.file_name() == "Current" && item.file_type()?.is_symlink() {
+                current = Some(fs::read_link(item.path())?);
+                continue;
+            }
+            if !item.file_type()?.is_dir() || selected.replace(item.file_name()).is_some() {
+                return Err(unsupported());
+            }
+        }
+        let version = selected.ok_or_else(unsupported)?;
+        if current
+            .as_ref()
+            .is_some_and(|link| link.as_os_str() != version)
+        {
+            return Err(unsupported());
+        }
+        versions.join(version).join("Electron Framework")
+    } else {
+        framework.join("Electron Framework")
+    };
+    reject_linked_members(bundle, &binary)?;
+    if !binary.is_file() {
+        return Err(unsupported());
+    }
+    Ok(Some(binary))
+}
+
 /// Discover macOS `.app` bundle integrity targets if `target.primary_asar` resides inside a
 /// `.app` bundle whose `Contents/Info.plist` declares `ElectronAsarIntegrity`.
 ///
@@ -524,19 +571,8 @@ pub(crate) fn discover_macos_bundle_sync_targets(
     // `ElectronAsarIntegrity`! Otherwise an `.app` whose `Info.plist` lacks the key while its
     // `Electron Framework` carries an active 66-byte `IntegrityDictionaryDigestSlot` would bypass
     // protection on both initial and idempotent runs.
-    let fw = contents
-        .join("Frameworks")
-        .join("Electron Framework.framework")
-        .join("Versions")
-        .join("A")
-        .join("Electron Framework");
-    let active_framework = if fw.try_exists()? {
-        reject_linked_members(&bundle_root, &fw)?;
-        if fw.is_file() {
-            read_framework_digests_file(&fw)?.map(|active_digests| (fw, active_digests.len()))
-        } else {
-            None
-        }
+    let active_framework = if let Some(fw) = macos_framework_binary(&bundle_root)? {
+        read_framework_digests_file(&fw)?.map(|active_digests| (fw, active_digests.len()))
     } else {
         None
     };
@@ -936,16 +972,12 @@ fn classify_baseline(
         .or(fallback_verified_blockmap);
 
     let pe_auth_verifier = |pe_path: &Path| sig_verifier.verify_unpacked_pe_authenticode(pe_path);
-    let check = || {
-        let external = std::cell::Cell::new(false);
-        let verify_pe = |path: &Path| {
-            external.set(true);
-            pe_auth_verifier(path)
-        };
+    let check = |verify_pe: &dyn Fn(&Path) -> bool| {
+        let mut used_legacy_map = false;
         let mut sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
             &target.primary_asar,
             trusted_bm_ref,
-            Some(&verify_pe),
+            Some(verify_pe),
         );
         if sidecar.is_err() && trusted_bm_ref.is_none() {
             if let Inspection::Scan {
@@ -953,11 +985,11 @@ fn classify_baseline(
             } = inspection
             {
                 if let Some((root, xml)) = legacy_blockmap() {
-                    external.set(true);
+                    used_legacy_map = true;
                     sidecar = parsed_primary.verify_unpacked_sidecar_with_verifiers(
                         &target.primary_asar,
                         Some((&root, &xml)),
-                        Some(&verify_pe),
+                        Some(verify_pe),
                     );
                 }
             }
@@ -965,15 +997,16 @@ fn classify_baseline(
         sidecar?;
         Ok((
             compute_unpacked_tree_digest(&target.primary_asar)?,
-            !external.get(),
+            !used_legacy_map,
         ))
     };
     let sidecar = match inspection {
-        Inspection::Full => check().map(|v| v.0),
+        Inspection::Full => check(&pe_auth_verifier).map(|v| v.0),
         Inspection::Scan { cache, .. } => cache.verified_tree(
             &target.primary_asar,
             &primary_header_sha,
             trusted_bm_ref,
+            &pe_auth_verifier,
             check,
         ),
     };
@@ -1195,8 +1228,15 @@ fn classify_baseline(
             });
 
         if matches_all_originals && exe_embedded_matches {
-            // Preserve the exact provenance recorded in the existing BackupSet!
+            // Preserve the backup for restoration, but never inherit a historical
+            // "official" label for a Mac app whose publisher is no longer verified.
+            let recheck = cfg!(target_os = "macos")
+                && crate::bundle_signing::executable_bundle(&target.install_root)
+                && !matches!(sig_status, CodeSignatureStatus::VerifiedOfficial { .. });
             let state = match bak.baseline_provenance {
+                BaselineProvenance::VerifiedOfficialBaseline if recheck => {
+                    InstallBaselineState::RecordedLocalInitialBaseline
+                }
                 BaselineProvenance::VerifiedOfficialBaseline => {
                     InstallBaselineState::VerifiedOfficialBaseline
                 }
@@ -1204,10 +1244,14 @@ fn classify_baseline(
                     InstallBaselineState::RecordedLocalInitialBaseline
                 }
             };
-            let detail = format!(
-                "与已有基线备份（{} / {:?}）全部指纹完全一致，允许安全汉化。",
-                bak.app_version, bak.baseline_provenance
-            );
+            let detail = if recheck {
+                "应用与已有备份一致，但当前未确认官方签名。可还原，已暂停修改。".into()
+            } else {
+                format!(
+                    "与已有基线备份（{} / {:?}）全部指纹完全一致，允许安全汉化。",
+                    bak.app_version, bak.baseline_provenance
+                )
+            };
             return Ok(BaselineClassification {
                 state,
                 app_version,

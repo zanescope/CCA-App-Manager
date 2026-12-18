@@ -1,0 +1,255 @@
+//! Shared preflight checks for preview and execution.
+//! SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use tx_engine::{journal::discover_pending_journals_readonly, TargetLockGuard};
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    path_contains_or_equals(a, b) || path_contains_or_equals(b, a)
+}
+
+// Some legacy portable installations are direct children of the profile.
+// Never treat nested project/session directories as portable installations.
+pub(crate) fn portable_child(app: TargetApp, profile: &Path, path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let names: &[&str] = match app {
+        TargetApp::Codex => &["Codex.exe", "ChatGPT.exe"],
+        TargetApp::Claude => &["Claude.exe"],
+        TargetApp::Antigravity => return false,
+    };
+    if normalized_key(&profile.to_string_lossy()) != normalized_key(&parent.to_string_lossy()) {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    !matches!(
+        name.as_str(),
+        "projects"
+            | "sessions"
+            | "archived_sessions"
+            | "file-history"
+            | "todos"
+            | "session-env"
+            | "skills"
+            | "plugins"
+            | "worktrees"
+            | "memories"
+            | "cache"
+    ) && names.iter().any(|exe| {
+        [path.join(exe), path.join("app").join(exe)]
+            .iter()
+            .any(|f| f.is_file() && !is_symlink_or_reparse(f).unwrap_or(true))
+    })
+}
+
+fn package_has_container(dirs: &HostDirs, name: &str) -> bool {
+    let Some(local) = &dirs.local_app_data else {
+        return true;
+    };
+    let Some((package, _)) = name.split_once('_') else {
+        return true;
+    };
+    let Some((_, publisher)) = name.rsplit_once('_') else {
+        return true;
+    };
+    local
+        .join("Packages")
+        .join(format!("{package}_{publisher}"))
+        .try_exists()
+        .unwrap_or(true)
+}
+
+pub(super) fn conflicts(
+    app: TargetApp,
+    dirs: &HostDirs,
+    selection: &DeepCleanSelection,
+    items: &[DeepCleanPlanItem],
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if dirs.is_macos() {
+        if selection.include_l3_credentials {
+            reasons.push(macos::KEYCHAIN_NOTICE.into());
+        }
+        if selection.include_l3_registry_and_shortcuts {
+            reasons.push("macOS 不支持清理 Windows 注册表或快捷方式，请重新选择。".into());
+        }
+        if selection.mode == DeepCleanMode::UninstallAndClean {
+            let selected = selection.selected_l1_targets.as_deref().unwrap_or_default();
+            let bundles: Vec<_> = items
+                .iter()
+                .filter(|i| i.category == DeepCleanCategory::L1AppBody)
+                .collect();
+            if selected.is_empty()
+                || selected.iter().any(|id| {
+                    !id.starts_with("macos:")
+                        || !bundles.iter().any(|i| {
+                            i.will_remove
+                                && i.kind == DeepCleanItemKind::Directory
+                                && i.body_group.as_ref() == Some(id)
+                        })
+                })
+            {
+                reasons.push("请在扫描清单中逐项选择已核实的应用。无法确认身份的应用请在 Finder 中核对后手动移到废纸篓。".into());
+            }
+            if bundles.iter().any(|i| !i.will_remove)
+                && (selection.include_l3_caches_and_vm
+                    || selection.include_l3_session_and_traces
+                    || selection.include_l4_user_data)
+            {
+                reasons.push(
+                    "其他副本共用客户端数据。请取消缓存、登录状态和个人数据清理，或单独执行清理。"
+                        .into(),
+                );
+            }
+        }
+    }
+    let profiles = roots::profile_roots(dirs);
+    let kept: Vec<_> = items
+        .iter()
+        .filter(|i| {
+            !i.will_remove
+                && i.category == DeepCleanCategory::L1AppBody
+                && i.kind != DeepCleanItemKind::MsixPackage
+        })
+        .map(|i| Path::new(&i.target))
+        .collect();
+    for item in items.iter().filter(|i| i.will_remove) {
+        let path = Path::new(&item.target);
+        if item.kind == DeepCleanItemKind::MsixPackage {
+            if !selection.include_l4_user_data && package_has_container(dirs, &item.target) {
+                reasons.push("商店版卸载可能同时移除系统包内的本地对话和配置。当前无法保证保留，请取消选择商店版。".into());
+            }
+            continue;
+        }
+        if !is_filesystem_kind(item.kind) && item.kind != DeepCleanItemKind::NativeUninstaller {
+            continue;
+        }
+        if let Some(other) = kept
+            .iter()
+            .find(|other| path_contains_or_equals(path, other))
+        {
+            reasons.push(format!(
+                "清理范围覆盖了要保留的程序（{}），请取消对应的清理项。",
+                other.display()
+            ));
+        }
+        if dirs.protected_roots.iter().any(|p| overlaps(path, p))
+            || (item.category != DeepCleanCategory::L2ToolState
+                && overlaps(path, &dirs.shared_state_base))
+        {
+            reasons.push(format!(
+                "清理范围与其他安装、配置或管理器状态重叠，已阻止清理（{}）。",
+                item.target
+            ));
+        }
+        if item.category == DeepCleanCategory::L1AppBody {
+            let portable = item
+                .body_group
+                .as_deref()
+                .is_some_and(|g| g.starts_with("portable:"));
+            let app_profile = dirs
+                .home_dir
+                .as_ref()
+                .map(|home| home.join(format!(".{}", app_name(app))));
+            if profiles.iter().any(|p| overlaps(path, p))
+                && !(portable
+                    && app_profile.is_some_and(|profile| portable_child(app, &profile, path)))
+            {
+                reasons.push(format!(
+                    "应用目录与用户数据重叠，无法安全区分对话和程序（{}）。",
+                    item.target
+                ));
+            }
+            if portable && item.kind == DeepCleanItemKind::Directory {
+                if let Err(err) =
+                    installer::portable_publish::ensure_no_unowned_files(path, app_name(app))
+                {
+                    reasons.push(err.to_string());
+                }
+            }
+        }
+    }
+    reasons.sort();
+    reasons.dedup();
+    reasons
+}
+
+fn check_state(state: &Path) -> Result<(), WorkbenchError> {
+    for name in [
+        "uninstall-tx.json",
+        "dir-publish.json",
+        "portable-staging.json",
+        "active-shared-tx.json",
+    ] {
+        if state.join(name).try_exists()? {
+            return Err(WorkbenchError::precondition(
+                "存在未完成的安装、卸载或配置操作，请先恢复再清理。",
+            ));
+        }
+    }
+    if discover_pending_journals_readonly(state)?
+        .iter()
+        .any(|j| j.is_blocking())
+    {
+        return Err(WorkbenchError::precondition(
+            "安装仍有待恢复的事务，请先完成恢复再清理。",
+        ));
+    }
+    Ok(())
+}
+
+// Hold the same locks used by installation, localization and managed uninstall.
+// Only the reviewed backups/tx children can be removed, never the lock directory.
+pub(super) fn lock_targets(
+    coord: &OperationCoordinator,
+    dirs: &HostDirs,
+    plan: &DeepCleanPlan,
+    tx: &str,
+) -> Result<Vec<TargetLockGuard>, WorkbenchError> {
+    let mut targets = Vec::new();
+    for item in plan.items.iter().filter(|i| i.will_remove) {
+        let path = Path::new(&item.target);
+        match item.category {
+            DeepCleanCategory::L1AppBody if item.kind == DeepCleanItemKind::Directory => {
+                targets.push(path.to_owned())
+            }
+            DeepCleanCategory::L2ToolState => {
+                let root = dirs
+                    .managed_install_roots
+                    .iter()
+                    .chain(&dirs.detected_install_roots)
+                    .find(|root| {
+                        coord
+                            .shared_state
+                            .install_dir_for(root)
+                            .is_ok_and(|(_, state)| Some(state.as_path()) == path.parent())
+                    })
+                    .ok_or_else(|| {
+                        WorkbenchError::precondition("无法确认工具状态对应的安装目录。")
+                    })?;
+                targets.push(root.clone());
+            }
+            DeepCleanCategory::L4UserData if item.kind == DeepCleanItemKind::Directory => {
+                targets.push(path.to_owned())
+            }
+            _ => {}
+        }
+    }
+    targets.sort_by_key(|p| normalized_key(&p.to_string_lossy()));
+    targets.dedup_by_key(|p| normalized_key(&p.to_string_lossy()));
+    let mut locks = Vec::new();
+    for target in targets {
+        let lock =
+            coord
+                .shared_state
+                .try_acquire_lock(&target, &coord.flavor_id, tx, "deep-clean")?;
+        check_state(lock.install_state_dir())?;
+        locks.push(lock);
+    }
+    Ok(locks)
+}

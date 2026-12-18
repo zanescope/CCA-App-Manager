@@ -26,11 +26,23 @@ struct Request {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Operation {
     Status,
-    Preview { to: Slot },
-    Prepare { to: Slot, confirmation: String },
-    Recover { transaction: Option<String> },
+    Preview {
+        to: Slot,
+    },
+    Prepare {
+        to: Slot,
+        confirmation: String,
+    },
+    Recover {
+        transaction: Option<String>,
+    },
     HistorySummary,
     SyncHistory,
+    SyncThread {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        to: Slot,
+    },
 }
 
 #[derive(Serialize)]
@@ -86,6 +98,9 @@ fn exchange(input: &[u8]) -> Option<Zeroizing<String>> {
         }
         Operation::HistorySummary => json(engine.codex_history_summary(home)),
         Operation::SyncHistory => json(engine.sync_codex_history(home)),
+        Operation::SyncThread { thread_id, to } => {
+            json(engine.sync_codex_thread(home, &thread_id, to))
+        }
     }
 }
 

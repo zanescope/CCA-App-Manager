@@ -7,6 +7,7 @@ const path = require("node:path");
 
 const channel = "cca:codex-route:switch";
 const providers = { Official: "openai", Provider: "cca_managed" };
+const localThread = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const unavailable = { status: "unavailable" };
 const controls = ["model_provider", "model", "profile", "openai_base_url",
   "chatgpt_base_url", "forced_login_method"];
@@ -65,34 +66,118 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
     if (provider === "cca_managed") return "Provider";
     return null;
   };
+  // A blocked conversation has not been resumed. Never stop the shared App
+  // Server or fall back to a full history sync for a per-conversation action.
+  const threadReviews = new WeakMap();
+  const readThread = async (local, threadId) => {
+    const reply = await deadline(local.sendAppServerRequest("thread/read", {
+      threadId, includeTurns: false,
+    }));
+    return reply?.thread?.id === threadId ? reply.thread : null;
+  };
+  const isUnloaded = async (local, threadId) => {
+    let cursor;
+    const seen = new Set();
+    do {
+      if (!connected(local) || seen.size >= 32 || seen.has(cursor)) return null;
+      seen.add(cursor);
+      const page = await deadline(local.sendAppServerRequest("thread/loaded/list", {
+        limit: 100, ...(cursor ? { cursor } : {}),
+      }));
+      if (!Array.isArray(page?.data) || page.data.some(id => typeof id !== "string")) return null;
+      if (page.data.includes(threadId)) return false;
+      cursor = page.nextCursor;
+      if (cursor != null && (typeof cursor !== "string" || !cursor)) return null;
+    } while (cursor);
+    return true;
+  };
+  const migrateThread = async (local, event, action, id) => {
+    const { sender, senderFrame } = event;
+    const review = threadReviews.get(sender);
+    const preparing = action === "preview-thread";
+    if (!preparing && (!review || review.id !== id || review.frame !== senderFrame)) return unavailable;
+    threadReviews.delete(sender);
+    if (action === "cancel-thread") return { status: "cancelled" };
+    const threadId = preparing ? id : review.threadId;
+    if (typeof threadId !== "string" || !localThread.test(threadId)) return unavailable;
+    const stale = { status: "stale" };
+    const valid = () => connected(local) && trustedWindow(event) && (preparing ||
+      (review.local === local && performance.now() < review.until));
+    if (!valid()) return stale;
+    const config = await current(local);
+    if (!config || !valid()) return stale;
+    const to = slotForProvider(config.provider);
+    if (!preparing && (review.to !== to || review.version !== config.version)) return stale;
+    const catalog = await deadline(local.sendAppServerRequest("modelProvider/list", {}));
+    if (catalog?.defaultProviderId !== config.provider || !valid()) return stale;
+    if (!preparing) {
+      const unloaded = await isUnloaded(local, threadId);
+      if (unloaded === null) return unavailable;
+      if (!unloaded) return { status: "loaded" };
+    }
+    const thread = await readThread(local, threadId);
+    if (!thread || !valid()) return stale;
+    const from = slotForProvider(thread.modelProvider);
+    if (!from || from === to) return stale;
+    if (["idle", "active"].includes(thread.status?.type)) return { status: "loaded" };
+    if (thread.status?.type !== "notLoaded") return unavailable;
+    const state = call({ kind: "status" });
+    if (!state?.value) return error(state?.error);
+    if (state.value.recoveryPending) return { status: "pending" };
+    if (state.value.slot !== to || !state.value.hasSavedProvider) return stale;
+    if (preparing) {
+      const token = randomBytes(24).toString("hex");
+      threadReviews.set(sender, { id: token, frame: senderFrame, local, threadId, to,
+        version: config.version, until: performance.now() + 120000 });
+      return { status: "preview", id: token, from, to };
+    }
+    const synced = call({ kind: "syncThread", threadId, to });
+    if (!synced?.value) return error(synced?.error);
+    // Once the native write returns, a disconnected client is not proof of
+    // failure. In particular, never retry a committed write automatically.
+    try {
+      const after = await readThread(local, threadId);
+      if (synced.value.slot === to && connected(local) && trustedWindow(event) &&
+          after?.modelProvider === config.provider) return { status: "synced", to };
+    } catch {}
+    return { status: "recheck" };
+  };
+  const hasExited = child => child.exitCode != null || child.signalCode != null;
+  const canSyncLive = local => {
+    const child = local?.connection?.proc;
+    return Boolean(connected(local) && typeof local.stopProcess === "function" &&
+      typeof local.restart === "function" && child && (hasExited(child) || typeof child.once === "function"));
+  };
   const waitChildExit = child => new Promise(resolve => {
-    if (!child || child.exitCode != null) {
-      setTimeout(resolve, 180);
+    if (hasExited(child)) {
+      setTimeout(() => resolve(true), 180);
       return;
     }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
+    const finish = exited => {
       clearTimeout(timer);
-      setTimeout(resolve, 150);
+      child.removeListener?.("exit", onExit);
+      child.removeListener?.("close", onExit);
+      if (exited) setTimeout(() => resolve(true), 150);
+      else resolve(false);
     };
-    const timer = setTimeout(finish, 4000);
-    if (typeof child.once === "function") {
-      child.once("exit", finish);
-      child.once("close", finish);
-    }
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(hasExited(child)), 4000);
+    child.once("exit", onExit);
+    child.once("close", onExit);
   });
   const syncHistoryAndRestart = async (local, event) => {
-    if (!connected(local) || typeof local.stopProcess !== "function" || typeof local.restart !== "function") {
-      return unavailable;
-    }
-    const child = local.connection?.proc ?? null;
+    if (!canSyncLive(local)) return unavailable;
+    const child = local.connection.proc;
     let synced;
     try {
       local.stopProcess();
-      await waitChildExit(child);
+      // The history writer requires the App Server to have exited. A timeout is not an exit.
+      if (!await waitChildExit(child)) return { status: "stop-timeout" };
+      if (local !== getLocalConnection() || !trustedWindow(event)) return unavailable;
       synced = call({ kind: "syncHistory" });
+    } catch {
+      // A route may already have been committed. Preserve it as a partial success.
+      return unavailable;
     } finally {
       try {
         await deadline(local.restart({ intent: "restart" }));
@@ -132,11 +217,19 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
     try {
       if (!trustedWindow(event) || extra.length || busy) return unavailable;
       if (action === "status" && id === undefined) {
-        const state = call({ kind: "status" }).value;
-        if (state?.recoveryPending) return { status: "pending" };
-        return state?.hasSavedProvider && Object.hasOwn(providers, state.slot)
-          ? { status: "ready", from: state.slot }
-          : { status: "unconfigured" };
+        const { value: state, error: code } = call({ kind: "status" });
+        if (!state) return error(code);
+        if (state.recoveryPending) return { status: "pending" };
+        if (!state.hasSavedProvider) return { status: "unconfigured" };
+        return Object.hasOwn(providers, state.slot) ? { status: "ready", from: state.slot } : unavailable;
+      }
+      if (["preview-thread", "confirm-thread", "cancel-thread"].includes(action)) {
+        busy = true;
+        try {
+          return await migrateThread(getLocalConnection(), event, action, id);
+        } finally {
+          busy = false;
+        }
       }
       if (action === "fork" && id === undefined) {
         const local = getLocalConnection();
@@ -157,13 +250,11 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
         let threadActive = false;
         if (id && connected(local)) {
           try {
-            const reply = await deadline(local.sendAppServerRequest("thread/read", {
-              threadId: id, includeTurns: false,
-            }));
-            if (typeof reply?.thread?.modelProvider === "string" && reply.thread.modelProvider) {
-              threadProvider = reply.thread.modelProvider;
+            const thread = await readThread(local, id);
+            if (typeof thread?.modelProvider === "string" && thread.modelProvider) {
+              threadProvider = thread.modelProvider;
             }
-            threadActive = reply?.thread?.status?.type === "active";
+            threadActive = thread?.status?.type === "active";
           } catch { /* New/unsaved or unreachable thread ID simply leaves threadProvider null. */ }
         }
         return {
@@ -174,11 +265,7 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
           threadProvider,
           threadSlot: slotForProvider(threadProvider),
           threadActive,
-          canSyncLive: Boolean(
-            connected(local) &&
-            typeof local.stopProcess === "function" &&
-            typeof local.restart === "function"
-          ),
+          canSyncLive: canSyncLive(local),
         };
       }
       busy = true;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { Select } from "../../ui/Select";
 import { listConnectionProfiles, type AuthEvidence, type SavedConnectionProfile, type VerificationProfileRef } from "../../shared/ipc";
@@ -7,7 +7,8 @@ import { DEFAULT_VERIFICATION_URLS, VerificationController, VerificationProtocol
 import { DeepVerificationPanel } from "./DeepVerificationPanel";
 
 const clients = [
-  ["claude-desktop", "Claude"],
+  ["claude-desktop", "Claude Desktop"],
+  ["claude-code", "Claude Code"],
   ["codex", "Codex"],
   ["antigravity", "Antigravity"],
 ] as const;
@@ -16,9 +17,16 @@ type Shortcut = {
   value: string;
   label: string;
   ref: VerificationProfileRef;
+  keyHint: SavedConnectionProfile["keyHint"];
   protocol: VerificationProtocol;
   profile: SavedConnectionProfile["profile"];
 };
+
+function matchesSavedProfile(current: Shortcut, item: Shortcut) {
+  return item.value === current.value && item.protocol === current.protocol &&
+    item.profile.base_url === current.profile.base_url && item.profile.model === current.profile.model &&
+    item.ref.profileRevision === current.ref.profileRevision && item.keyHint === current.keyHint;
+}
 
 interface VerificationPanelProps {
   active?: boolean;
@@ -49,17 +57,26 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
   const uid = useId();
   const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
   const [shortcut, setShortcut] = useState<Shortcut>();
+  const [profilesReady, setProfilesReady] = useState(false);
+  const [profileChanged, setProfileChanged] = useState(false);
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setProfilesReady(false);
+      return;
+    }
     let disposed = false;
     void Promise.all(clients.map(async ([client, title]) => {
       try {
         const entries = await listConnectionProfiles(client);
-        return entries.map<Shortcut>(({ id, name, profile }) => ({
+        return entries.map<Shortcut>(({ id, name, profile, keyHint, verificationRevision }) => ({
           value: client + ":" + id,
           label: title + " · " + name,
-          ref: { profileClient: client, profileId: id },
-          protocol: client === "claude-desktop" ? "anthropic"
+          ref: {
+            profileClient: client, profileId: id,
+            ...(verificationRevision ? { profileRevision: verificationRevision } : {}),
+          },
+          keyHint,
+          protocol: client === "claude-desktop" || client === "claude-code" ? "anthropic"
             : client === "antigravity" && profile.wire_protocol === "genai" ? "gemini" : "openai",
           profile,
         }));
@@ -69,18 +86,29 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
       }
     })).then(groups => {
       if (disposed) return;
-      const next = groups.flat();
-      setShortcuts(next);
-      setShortcut(current => current && next.find(item =>
-        item.value === current.value && item.protocol === current.protocol &&
-        item.profile.base_url === current.profile.base_url && item.profile.model === current.profile.model
-      ));
+      setShortcuts(groups.flat());
+      setProfilesReady(true);
     });
     return () => { disposed = true; };
   }, [active]);
 
+  const checkingProfile = Boolean(shortcut && !profilesReady);
+  useLayoutEffect(() => {
+    if (!profilesReady || !shortcut || shortcuts.some(item => matchesSavedProfile(shortcut, item))) return;
+    // Detach even when only the credential changed. The user must choose the new profile.
+    setShortcut(undefined);
+    setProfileChanged(true);
+    verification.fillEndpoint(verification.protocol, verification.baseUrl);
+  }, [profilesReady, shortcut, shortcuts, verification]);
+
+  function clearShortcut() {
+    setShortcut(undefined);
+    setProfileChanged(false);
+  }
+
   function chooseShortcut(value: string) {
     const item = shortcuts.find(option => option.value === value);
+    setProfileChanged(false);
     setShortcut(item);
     verification.fillEndpoint(item?.protocol ?? "openai", item?.profile.base_url ?? DEFAULT_VERIFICATION_URLS.openai);
     setSuggestedModel(prev => ({ value: item?.profile.model ?? "", seq: (prev?.seq ?? 0) + 1 }));
@@ -106,7 +134,7 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
               className="verify-shortcut"
               ariaLabel="快捷填入已保存的配置"
               size="sm"
-              disabled={checking || deepBusy || privacyMode}
+              disabled={checking || deepBusy || privacyMode || !profilesReady}
               value={privacyMode ? "" : shortcut?.value ?? ""}
               options={[
                 { value: "", label: shortcut && !privacyMode ? "手动填写" : "快捷填入" },
@@ -128,7 +156,7 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
             <BusyButton
               busyKey="VerifyModels"
               className="btn btn-primary btn-sm"
-              disabled={checking || deepBusy || (!shortcut && !apiKey.trim())}
+              disabled={checking || checkingProfile || deepBusy || (!shortcut && !apiKey.trim())}
               onAction={() => handleVerifyModels(shortcut?.ref)}
             >
               {checking ? "正在检查…" : "开始核验"}
@@ -138,6 +166,12 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
 
         {privacyMode && (
           <p className="inline-tip mb-xs">关闭隐私遮罩后可编辑接口地址。</p>
+        )}
+        {checkingProfile && <p className="inline-tip mb-xs" role="status">正在核对已保存的配置…</p>}
+        {profileChanged && (
+          <p className="inline-tip mb-xs" role="status">
+            已保存的配置或密钥已变更，或配置暂不可用。请重新选择配置，或核对接口地址后手动填写 API Key。
+          </p>
         )}
 
         <div className="verify-endpoint-grid">
@@ -154,7 +188,7 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
                 { value: "anthropic", label: "Anthropic / Claude（/v1/models）" },
                 { value: "gemini", label: "Gemini（/v1beta/models）" },
               ]}
-              onChange={(next) => { if (next !== protocol) setShortcut(undefined); setProtocol(next as VerificationProtocol); }}
+              onChange={(next) => { if (next !== protocol) clearShortcut(); setProtocol(next as VerificationProtocol); }}
             />
           </div>
           <div className="field">
@@ -163,7 +197,7 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
               id={`${uid}-base-url`}
               className="verify-input-sm"
               value={privacyMode ? "https://***" : baseUrl}
-              onChange={(e) => { setShortcut(undefined); setBaseUrl(e.target.value); }}
+              onChange={(e) => { clearShortcut(); setBaseUrl(e.target.value); }}
               disabled={privacyMode || deepBusy}
               placeholder={DEFAULT_VERIFICATION_URLS[protocol]}
             />
@@ -176,12 +210,20 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
               type="password"
               disabled={deepBusy}
               value={apiKey}
-              onChange={(e) => { setShortcut(undefined); setApiKey(e.target.value); }}
+              onChange={(e) => { clearShortcut(); setApiKey(e.target.value); }}
               autoComplete="off"
               placeholder={shortcut ? "使用已保存的密钥" : "sk-..."}
             />
           </div>
         </div>
+
+        {protocol === "anthropic" && (
+          <p className="inline-tip mb-xs">
+            {shortcut
+              ? "当前 Claude 配置使用 Bearer 鉴权。手动填写的基线密钥使用 x-api-key。"
+              : "手动填写的目标和基线密钥均使用 x-api-key。如需 Bearer 鉴权，请选择已保存的 Claude 配置。"}
+          </p>
+        )}
 
         {verifyReport && displayedReport && (
           <div className="banner mt-sm stack-xs" data-level={EVIDENCE_LEVEL[verifyReport.authEvidence]}>
@@ -247,7 +289,7 @@ export function VerificationPanel({ active = true, privacyMode, verification, on
         profile={shortcut?.ref}
         clearApiKey={() => setApiKey("")}
         privacyMode={privacyMode}
-        blocked={checking}
+        blocked={checking || checkingProfile}
         onBusy={setDeepBusy}
         onApplied={onAuditUpdated}
         suggestedModel={suggestedModel}

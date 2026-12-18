@@ -105,7 +105,7 @@ fn check_ui(window: &WebviewWindow, home: &Path, case: &str) {
             let live = wait_for_text(window, "36.75");
             assert!(live.contains("密钥已验证") && !live.contains("Fixture homepage"));
             click(window, "刷新状态");
-            let fallback = wait_for_text(window, "实时余额暂不可用");
+            let fallback = wait_for_text(window, "余额查询失败");
             assert!(fallback.contains("Account") && fallback.contains("暂未核验"));
             assert!(!fallback.contains("36.75") && !fallback.contains("Fixture homepage"));
             click(window, "刷新状态");

@@ -9,6 +9,10 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::coordinator::OperationCoordinator;
+use crate::download::{
+    allowed_installer_extension_for_platform, infer_artifact_extension, CatalogInstallActions,
+    NativeInstallStatus, PortableHandoff,
+};
 use crate::operation_guard::OperationPhase;
 use crate::process_guard::{check_app_processes_for_installer_launch, ProcessProbe};
 use crate::store_upgrade::{
@@ -68,13 +72,12 @@ impl CatalogEvidence {
     pub(super) fn codex_archive(&self, digest: &str) -> Result<ManifestProvenance, WorkbenchError> {
         let downloads = self.downloads.lock().map_err(|_| unavailable())?;
         downloads
-            .values()
-            .find(|(entry, _)| {
-                matches!(entry.id.as_str(), "codex" | "codex-desktop")
-                    && entry.platform == host_platform()
-                    && entry.sha256.eq_ignore_ascii_case(digest)
+            .iter()
+            .find(|(name, (entry, provenance))| {
+                let actions = catalog_actions(entry, provenance, Some(name));
+                (actions.portable || actions.store) && entry.sha256.eq_ignore_ascii_case(digest)
             })
-            .map(|(_, provenance)| provenance.clone())
+            .map(|(_, (_, provenance))| provenance.clone())
             .ok_or_else(unavailable)
     }
 
@@ -93,7 +96,88 @@ impl CatalogEvidence {
     }
 }
 
-fn host_platform() -> String {
+pub(crate) fn desktop_client(id: &str) -> Option<&'static str> {
+    match id {
+        "claude" | "claude-desktop" => Some("claude"),
+        "antigravity" | "antigravity-desktop" => Some("antigravity"),
+        "codex" | "codex-desktop" => Some("codex"),
+        _ => None,
+    }
+}
+
+// Same policy for catalog rows, verified downloads and launch-time evidence.
+// A preview can advertise formats from multiple mirrors. After download only
+// the actual exported filename is authoritative.
+pub(crate) fn catalog_actions(
+    entry: &CatalogAppEntry,
+    provenance: &ManifestProvenance,
+    file: Option<&str>,
+) -> CatalogInstallActions {
+    install_actions(
+        entry,
+        &host_platform(),
+        matches!(provenance, ManifestProvenance::TrustedPinnedDigest { .. }),
+        file,
+    )
+}
+
+fn install_actions(
+    entry: &CatalogAppEntry,
+    host: &str,
+    pinned: bool,
+    file: Option<&str>,
+) -> CatalogInstallActions {
+    use installer::{CatalogAppKind, InstallerKind};
+    let mut actions = CatalogInstallActions::default();
+    let Some((os, arch)) = host.split_once('-') else {
+        return actions;
+    };
+    let Some(client) = desktop_client(&entry.id) else {
+        return actions;
+    };
+    if entry.kind != CatalogAppKind::Desktop
+        || entry.installer_kind == InstallerKind::CliBinary
+        || entry.platform != host
+        || !matches!(arch, "x64" | "arm64")
+        || entry.version.trim().is_empty()
+        || entry.sources.is_empty()
+        || (os != "windows" && !pinned)
+    {
+        return actions;
+    }
+    let codex = client == "codex" && os == "windows";
+    let native = entry.installer_kind == InstallerKind::NativeInstaller;
+    if codex
+        && crate::store_upgrade::validate_store_product_id(entry.system_product_id.as_deref())
+            .is_err()
+    {
+        return actions;
+    }
+    let mut include = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        let is_archive = lower.ends_with(".msix") || lower.ends_with(".zip");
+        let supported = allowed_installer_extension_for_platform(&lower, os).is_some();
+        actions.portable |= codex && is_archive;
+        actions.native |= native && supported;
+        actions.store |=
+            codex && (native || entry.system_product_id.is_some()) && (is_archive || supported);
+    };
+    match file {
+        Some(name) => include(name),
+        None => {
+            for source in &entry.sources {
+                include(infer_artifact_extension(
+                    &source.url,
+                    entry.installer_kind,
+                    &entry.platform,
+                ));
+            }
+        }
+    }
+    actions
+}
+
+pub(crate) fn host_platform() -> String {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -119,7 +203,7 @@ pub(crate) fn verify_windows_installer(
     client: &str,
 ) -> Result<String, WorkbenchError> {
     use electron_state::platform_signature::{
-        evaluate_authenticode_report, probe_windows_authenticode, OfficialPublisherPin,
+        evaluate_authenticode_report, probe_windows_authenticode_with_timeout, OfficialPublisherPin,
     };
     let untrusted = || {
         WorkbenchError::new(
@@ -127,7 +211,19 @@ pub(crate) fn verify_windows_installer(
             "无法确认安装包的官方签名和产品身份，已停止自动安装。",
         )
     };
-    let report = probe_windows_authenticode(file).map_err(|_| untrusted())?;
+    // Large MSIX packages and certificate lookups can exceed the normal scan budget.
+    // A timeout still blocks execution, but it is safe to retry verification.
+    let report = probe_windows_authenticode_with_timeout(file, std::time::Duration::from_secs(90))
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                WorkbenchError::new(
+                    ErrorCode::Timeout,
+                    "Windows 安装包签名校验超时，已停止自动安装。请稍后重试。",
+                )
+            } else {
+                untrusted()
+            }
+        })?;
     let (pin, version) = match client {
         "antigravity" if report.product_name == "Antigravity" => (
             OfficialPublisherPin::google_antigravity_windows(),
@@ -175,11 +271,15 @@ struct DesktopInstaller<'a, F> {
     client: &'a str,
     invoke: F,
     result: RefCell<Option<(String, Option<i32>, bool)>>,
+    observed: RefCell<Option<String>>,
 }
 
 impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'_, F> {
     fn discover(&self) -> Result<(Option<String>, Option<std::path::PathBuf>), WorkbenchError> {
-        if self.client == "codex" {
+        if cfg!(target_os = "macos") {
+            return crate::scan::macos::discover(self.client);
+        }
+        if cfg!(windows) && self.client == "codex" {
             let pkg = WindowsStoreUpgradeDriver::new(
                 self.coordinator.shared_state.base_dir().join("downloads"),
             )
@@ -198,10 +298,10 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'
         // Installer polling only consumes version and root. Do not revalidate
         // all clients' backups or log each poll as a manual refresh.
         let scan = crate::scan::scan_all_apps_discovery_only(self.coordinator)?;
-        let (version, root) = if self.client == "claude" {
-            (scan.claude.app_version, scan.claude.install_root)
-        } else {
-            (scan.antigravity.app_version, scan.antigravity.install_root)
+        let (version, root) = match self.client {
+            "codex" => (scan.codex.app_version, scan.codex.install_root),
+            "claude" => (scan.claude.app_version, scan.claude.install_root),
+            _ => (scan.antigravity.app_version, scan.antigravity.install_root),
         };
         Ok((version, root.map(Into::into)))
     }
@@ -210,9 +310,18 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'
 impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDriver
     for DesktopInstaller<'_, F>
 {
+    fn interactive_handoff(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
         self.discover()
-            .map(|r| r.0)
+            .map(|(version, _)| {
+                if self.result.borrow().is_some() {
+                    self.observed.replace(version.clone());
+                }
+                version
+            })
             .map_err(|e| installer::InstallerError::Hook(Box::new(e)))
     }
     fn run_installer(&self, _: &Path, _: &str, _: &str) -> installer::Result<NativeExecOutcome> {
@@ -233,6 +342,59 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDri
 }
 
 impl OperationCoordinator {
+    /// Run after the complete scan only. Keep discovery and progress events read-only.
+    pub fn reconcile_macos_handoffs(&self, report: &mut crate::scan::AllAppsScanReport) {
+        if !cfg!(target_os = "macos") || report.os != "macos" {
+            return;
+        }
+        let reconcile =
+            |client: &str, root: Option<&str>, version: Option<&str>, notes: &mut Vec<String>| {
+                let outcome = installer::native_installer::reconcile_desktop_handoff(
+                    &self.shared_state,
+                    client,
+                    &self.flavor_id,
+                    &self.audit_store,
+                    || {
+                        let (observed, path) = crate::scan::macos::discover(client)
+                            .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                        if path.as_deref() != root.map(Path::new)
+                            || !observed.as_deref().zip(version).is_some_and(|(a, b)| {
+                                compare_dotted_versions(a, b) == Some(Ordering::Equal)
+                            })
+                        {
+                            return Ok(None);
+                        }
+                        Ok(observed)
+                    },
+                );
+                match outcome {
+                    Ok(Some(v)) => notes.push(format!("重新扫描已确认安装版本 {v}。")),
+                    Ok(None) => (),
+                    Err(_) => {
+                        notes.push("上次安装尚未确认，请核对应用程序目录和版本后重新扫描。".into())
+                    }
+                }
+            };
+        reconcile(
+            "codex",
+            report.codex.install_root.as_deref(),
+            report.codex.app_version.as_deref(),
+            &mut report.codex.notes,
+        );
+        reconcile(
+            "claude",
+            report.claude.install_root.as_deref(),
+            report.claude.app_version.as_deref(),
+            &mut report.claude.notes,
+        );
+        reconcile(
+            "antigravity",
+            report.antigravity.install_root.as_deref(),
+            report.antigravity.app_version.as_deref(),
+            &mut report.antigravity.notes,
+        );
+    }
+
     pub fn launch_catalog_installer(
         &self,
         app_id: &str,
@@ -240,12 +402,7 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         launch: impl Fn() -> std::io::Result<(String, Option<i32>, bool)>,
     ) -> Result<VerifiedInstallerLaunchResult, WorkbenchError> {
-        let client = match app_id {
-            "claude" | "claude-desktop" => "claude",
-            "antigravity" | "antigravity-desktop" => "antigravity",
-            "codex" | "codex-desktop" => "codex",
-            _ => return Err(unavailable()),
-        };
+        let client = desktop_client(app_id).ok_or_else(unavailable)?;
         let (entry, provenance) = self
             .catalog_evidence
             .downloads
@@ -255,7 +412,7 @@ impl OperationCoordinator {
             .cloned()
             .ok_or_else(unavailable)?;
         if entry.id != app_id
-            || entry.platform != host_platform()
+            || !catalog_actions(&entry, &provenance, Some(&file.file_name)).native
             || !entry.sha256.eq_ignore_ascii_case(&file.sha256)
         {
             return Err(unavailable());
@@ -270,19 +427,13 @@ impl OperationCoordinator {
         #[cfg(windows)]
         let expected = verify_windows_installer(&file.path, client)?;
         #[cfg(not(windows))]
-        let expected = if matches!(&provenance, ManifestProvenance::TrustedPinnedDigest { .. }) {
-            entry.version.clone()
-        } else {
-            return Err(WorkbenchError::new(
-                ErrorCode::SignatureFailed,
-                "此平台未核实安装包发布者。请核验来源或指定独立的清单摘要后再安装。",
-            ));
-        };
+        let expected = entry.version.clone();
         let driver = DesktopInstaller {
             coordinator: self,
             client,
             invoke: launch,
             result: RefCell::default(),
+            observed: RefCell::default(),
         };
         let (current, root) = driver.discover()?;
         // Compare versions BEFORE asking the user to close a running client so an older or
@@ -323,15 +474,40 @@ impl OperationCoordinator {
             &self.flavor_id,
             &self.audit_store,
         );
-        let observed = driver.result.into_inner();
-        // Shell launches are asynchronous. Keep the pending record and explicitly
-        // report only that the installer was opened, never that installation succeeded.
-        if !matches!(&observed, Some((_, _, false))) {
-            resolution?;
-        }
+        let process = driver.result.into_inner();
         let (launch_mode, exit_code, waited) =
-            observed.unwrap_or_else(|| ("reconciled".into(), Some(0), true));
-        let portable_sync_note = if client == "claude" && waited && exit_code == Some(0) {
+            process.unwrap_or_else(|| ("reconciled".into(), None, false));
+        // An asynchronous handoff leaves a durable pending intent. Preserve real
+        // exit codes and observed versions. Never invent a successful process.
+        use installer::{InstallerError, NativeInstallResolution};
+        let (status, observed_version) = match resolution {
+            Ok(NativeInstallResolution::InstalledFresh { version, .. }) => {
+                (NativeInstallStatus::Verified, Some(version))
+            }
+            Ok(NativeInstallResolution::ReconciledAlreadyInstalled { version, .. }) => {
+                (NativeInstallStatus::Reconciled, Some(version))
+            }
+            Err(InstallerError::ManualReviewRequired(_))
+                if !waited && launch_mode != "reconciled" =>
+            {
+                (NativeInstallStatus::Launched, None)
+            }
+            Err(InstallerError::PreconditionFailed(_))
+                if waited && exit_code.is_some_and(|code| code != 0) =>
+            {
+                (NativeInstallStatus::Failed, None)
+            }
+            Err(InstallerError::PreconditionFailed(_)) if waited && exit_code == Some(0) => (
+                NativeInstallStatus::Unconfirmed,
+                driver.observed.into_inner(),
+            ),
+            Err(error) => return Err(error.into()),
+        };
+        let handoff = if client == "claude"
+            && matches!(
+                status,
+                NativeInstallStatus::Verified | NativeInstallStatus::Reconciled
+            ) {
             if let Some((store_ver, store_root)) =
                 crate::scan::discover_store_claude_msix_installation(self)
             {
@@ -343,12 +519,17 @@ impl OperationCoordinator {
                     probe,
                 )?
             } else {
-                None
+                PortableHandoff::default()
             }
         } else {
-            None
+            PortableHandoff::default()
         };
         Ok(VerifiedInstallerLaunchResult {
+            status,
+            expected_version: expected,
+            observed_version,
+            portable_sync: handoff.sync,
+            relocalization: handoff.localization,
             app_id: app_id.into(),
             file_name: file.file_name.clone(),
             target_path: file.path.display().to_string(),
@@ -356,7 +537,7 @@ impl OperationCoordinator {
             launch_mode,
             exit_code,
             waited,
-            portable_sync_note,
+            portable_sync_note: handoff.note,
         })
     }
 }
@@ -386,7 +567,7 @@ fn signed_desktop_installers_match_only_their_own_product() {
         let path = root.join(file);
         let _guard = lock_installer(&path).unwrap();
         assert_eq!(
-            verify_windows_installer(&path, client).unwrap(),
+            verify_windows_installer(&path, client).unwrap_or_else(|err| panic!("{client}: {err}")),
             version,
             "{client}"
         );
@@ -395,7 +576,12 @@ fn signed_desktop_installers_match_only_their_own_product() {
         } else {
             "claude"
         };
-        assert!(verify_windows_installer(&path, wrong).is_err());
+        let error = verify_windows_installer(&path, wrong).unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::SignatureFailed,
+            "{client} as {wrong}"
+        );
     }
 }
 
@@ -430,15 +616,88 @@ fn cached_catalog_digest_does_not_establish_publisher_trust() {
     entry.id = "codex-desktop".into();
     entry.platform = host_platform();
     evidence
-        .remember_download("archive", &entry, catalog.provenance)
+        .remember_download("archive.msix", &entry, catalog.provenance)
         .unwrap();
-    assert!(matches!(
-        evidence.codex_archive(&entry.sha256).unwrap(),
-        ManifestProvenance::UnverifiedRemote { .. }
-    ));
+    assert_eq!(evidence.codex_archive(&entry.sha256).is_ok(), cfg!(windows));
     entry.id = "claude-desktop".into();
     evidence
-        .remember_download("archive", &entry, pinned.provenance)
+        .remember_download("archive.msix", &entry, pinned.provenance)
         .unwrap();
     assert!(evidence.codex_archive(&entry.sha256).is_err());
+}
+
+#[test]
+fn catalog_actions_require_matching_client_platform_provenance_and_format() {
+    let raw = include_str!("../../../catalog/catalog.example.json");
+    let mut entry = serde_json::from_str::<installer::CatalogManifest>(raw)
+        .unwrap()
+        .apps
+        .remove(0);
+    entry.kind = installer::CatalogAppKind::Desktop;
+    entry.installer_kind = installer::InstallerKind::NativeInstaller;
+    entry.system_product_id = None;
+    for (os, file) in [
+        ("windows", "setup.exe"),
+        ("macos", "setup.pkg"),
+        ("linux", "setup.deb"),
+    ] {
+        for (arch, other) in [("x64", "arm64"), ("arm64", "x64")] {
+            let host = format!("{os}-{arch}");
+            entry.platform = host.clone();
+            for id in ["claude-desktop", "codex-desktop", "antigravity"] {
+                entry.id = id.into();
+                for pinned in [false, true] {
+                    let actions = install_actions(&entry, &host, pinned, Some(file));
+                    assert_eq!(actions.native, pinned || os == "windows");
+                    assert!(!actions.portable);
+                    assert_eq!(actions.store, os == "windows" && id == "codex-desktop");
+                    assert_eq!(
+                        install_actions(&entry, &format!("{os}-{other}"), pinned, Some(file)),
+                        CatalogInstallActions::default()
+                    );
+                    assert_eq!(
+                        install_actions(&entry, &host, pinned, Some("unsupported.bin")),
+                        CatalogInstallActions::default()
+                    );
+                }
+            }
+        }
+    }
+    entry.platform = "macos-arm64".into();
+    entry.id = "codex-desktop".into();
+    for url in [
+        "https://example.org/download",
+        "https://example.org/client.zip",
+    ] {
+        entry.sources.truncate(1);
+        entry.sources[0].url = url.into();
+        assert_eq!(
+            install_actions(&entry, "macos-arm64", true, None),
+            CatalogInstallActions::default()
+        );
+    }
+    entry.platform = "windows-arm64".into();
+    entry.id = "codex".into();
+    let actions =
+        |entry: &CatalogAppEntry, file| install_actions(entry, "windows-arm64", false, file);
+    let msix = actions(&entry, Some("verified.MSIX"));
+    assert!(msix.native && msix.portable && msix.store);
+    entry.installer_kind = installer::InstallerKind::PortableZip;
+    entry.sources[0].url = "https://example.org/codex.zip?x=1".into();
+    assert_eq!(
+        actions(&entry, None),
+        CatalogInstallActions {
+            portable: true,
+            store: false,
+            native: false
+        }
+    );
+    entry.version.clear();
+    assert_eq!(actions(&entry, None), CatalogInstallActions::default());
+    entry.version = "1.2.3".into();
+    entry.system_product_id = Some("other".into());
+    assert_eq!(
+        actions(&entry, Some("verified.msix")),
+        CatalogInstallActions::default()
+    );
 }

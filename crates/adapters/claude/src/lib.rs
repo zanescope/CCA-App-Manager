@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -102,20 +103,18 @@ pub fn should_skip_js_replacement(literal_unquoted: &str, preceding_context: &st
     if STRUCTURAL_JS_LITERALS.contains(&trimmed) {
         return true;
     }
-    let ctx_re = Regex::new(
-        r"(?i)(?:^|[^A-Za-z0-9_$-])(?:as|component|displayName|glyph|[\w$-]*icon(?:Name)?|name|role|type)\s*[:=]\s*$",
-    )
-    .expect("valid structural context regex");
-    ctx_re.is_match(preceding_context)
+    static STRUCTURAL_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^|[^A-Za-z0-9_$-])(?:as|component|displayName|glyph|[\w$-]*icon(?:Name)?|name|role|type)\s*[:=]\s*$",
+        )
+        .expect("valid structural context regex")
+    });
+    STRUCTURAL_CONTEXT.is_match(preceding_context)
 }
 
 /// Normalize Anthropic base URL for Claude Code (must NOT end with `/v1`).
 pub fn normalize_anthropic_base_url(raw: &str) -> String {
-    let mut url = raw.trim().trim_end_matches('/').to_string();
-    if let Some(stripped) = url.strip_suffix("/v1") {
-        url = stripped.trim_end_matches('/').to_string();
-    }
-    url
+    endpoint_policy::without_v1(raw.trim()).to_owned()
 }
 
 /// Build a safe patch plan for `~/.claude/settings.json` (cleans stale `apiKeyHelper`,
@@ -182,6 +181,13 @@ pub fn plan_claude_code_settings_patch(
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "../../shared/macos_cli.rs"]
+mod macos_cli;
+#[cfg(target_os = "macos")]
+use macos_cli::installed as find_on_path;
+
+#[cfg(not(target_os = "macos"))]
 fn find_on_path(binary: &str) -> bool {
     let matches_in_dir = |dir: &Path| {
         dir.join(binary).is_file()
@@ -474,7 +480,8 @@ pub fn detect_claude_installation_with_registered_store_roots(
         let resources = app.join("Contents/Resources");
         let app_asar = resources.join("app.asar");
         let ion_asar = resources.join("ion-dist.asar");
-        notes.push("检测到 macOS 版 Claude.app；Electron 37+ 汉化后需同步 Electron Framework 摘要槽位并保留虚拟化权限。".into());
+        notes
+            .push("已发现 Claude.app。Mac 版暂未核验发布者，汉化暂停，保留还原与接口配置。".into());
         return ClaudeInstallation {
             detected: true,
             install_kind: "macos-app".into(),
@@ -592,6 +599,14 @@ mod tests {
         assert!(should_skip_js_replacement("Settings", "label:"));
         assert!(should_skip_js_replacement("CustomWidget", "primaryIcon: "));
         assert!(!should_skip_js_replacement("New Conversation", "title: "));
+        assert!(should_skip_js_replacement(
+            "New Conversation",
+            "前缀IconNAME =\t"
+        ));
+        assert!(!should_skip_js_replacement(
+            "New Conversation",
+            "username: "
+        ));
     }
 
     #[test]
