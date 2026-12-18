@@ -126,7 +126,11 @@ impl Fixture {
         custom: bool,
         presets: Vec<cca_app_manager_lib::flavor::ConnectionPreset>,
     ) -> (tauri::App<MockRuntime>, tauri::WebviewWindow<MockRuntime>) {
-        let flavor_id = if custom { "community" } else { "locked-test" };
+        let flavor_id = if custom {
+            workbench::default_flavor_id()
+        } else {
+            "locked-test"
+        };
         let mut flavor = BuildFlavor::embedded().clone();
         flavor.flavor_id = flavor_id.into();
         flavor.allow_custom_endpoints = custom;

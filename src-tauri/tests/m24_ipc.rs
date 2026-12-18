@@ -124,7 +124,7 @@ fn m24_ipc_exercises_claude_antigravity_localization_config_health_and_privacy_d
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(tmp.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         ),
         process_probe: Box::new(Stopped),
     };
@@ -268,7 +268,7 @@ fn m24_ipc_returns_structured_ipc_error_corrupt_publish_marker_and_nested_quit_b
             shared.clone(),
             guard,
             AuditStore::open(tmp.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         ),
         process_probe: Box::new(Stopped),
     };
@@ -555,7 +555,12 @@ fn m24_ipc_audit_privacy_view_and_export_redact_consistently() {
         .unwrap();
 
     let state = AppState {
-        coordinator: OperationCoordinator::new(shared, PathGuard::empty(), audit, "community"),
+        coordinator: OperationCoordinator::new(
+            shared,
+            PathGuard::empty(),
+            audit,
+            workbench::default_flavor_id(),
+        ),
         process_probe: Box::new(Stopped),
     };
     let app = configure(mock_builder(), state)

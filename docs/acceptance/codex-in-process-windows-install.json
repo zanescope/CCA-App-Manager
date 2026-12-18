@@ -37,7 +37,7 @@
   },
   "regression": {
     "rustWorkspaceAndAllTargets": "passed",
-    "strictClippyCommunityAndOptedIn": "passed",
+    "strictClippyDefaultAndOptedIn": "passed",
     "frontendProductionBuild": "passed",
     "nodePassed": 10,
     "vitestPassed": 95,

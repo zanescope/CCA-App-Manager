@@ -20,8 +20,8 @@
     "lockedDesktop": { "passed": 92, "failed": 0, "ignoredByDefault": 5 },
     "deepEngine": { "passed": 6, "failed": 0, "includedInWorkspace": true },
     "frontend": { "buildPassed": true, "nodePassed": 8, "vitestPassed": 93 },
-    "windowsWebView2": { "communityPassed": 1, "lockedPassed": 1 },
-    "strictClippy": { "communityPassed": true, "lockedPassed": true }
+    "windowsWebView2": { "defaultPassed": 1, "lockedPassed": 1 },
+    "strictClippy": { "defaultPassed": true, "lockedPassed": true }
   },
   "pending": ["Live API providers", "Native runs on other platforms"]
 }

@@ -14,6 +14,8 @@ use std::{
 };
 use url::{Host, Url};
 
+#[path = "../../compatibility/identity.rs"]
+mod identity;
 #[path = "flavor_images.rs"]
 mod images;
 #[path = "flavor_presentation.rs"]
@@ -86,7 +88,7 @@ pub fn compile(
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid flavor fields")?,
         None => Source {
             schema_version: 2,
-            flavor_id: "community".into(),
+            flavor_id: identity::default_flavor_id().into(),
             allow_custom_endpoints: true,
             always_allow_official_subscription: true,
             allowed_endpoint_hosts: Vec::new(),

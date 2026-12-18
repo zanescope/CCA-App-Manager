@@ -100,7 +100,7 @@ fn desktop_ipc_exercises_codex_archive_install_managed_list_and_tiered_uninstall
             SharedStateRoot::with_base_dir(base.join("shared")),
             guard,
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone()),
         process_probe: Box::new(StaticProbe(vec![])),
@@ -390,7 +390,7 @@ fn desktop_ipc_rejects_stale_plan_after_same_version_different_content_republish
             SharedStateRoot::with_base_dir(base.join("shared")),
             guard,
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path),
         process_probe: Box::new(StaticProbe(vec![])),
@@ -548,7 +548,7 @@ fn desktop_ipc_restart_recovers_absent_dest_upgrade_and_nested_app_layout_via_sc
                     SharedStateRoot::with_base_dir(shared_dir.to_path_buf()),
                     guard,
                     AuditStore::open(audit_path.to_path_buf()),
-                    "community",
+                    workbench::default_flavor_id(),
                 )
                 .with_codex_config_path(cfg_path.clone()),
                 process_probe: Box::new(StaticProbe(vec![])),
@@ -653,7 +653,7 @@ fn desktop_ipc_restart_recovers_absent_dest_upgrade_and_nested_app_layout_via_sc
             SharedStateRoot::with_base_dir(shared_a.clone()),
             guard,
             AuditStore::open(audit_a.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone());
 
@@ -721,7 +721,7 @@ fn desktop_ipc_restart_recovers_absent_dest_upgrade_and_nested_app_layout_via_sc
             SharedStateRoot::with_base_dir(shared_b.clone()),
             guard,
             AuditStore::open(audit_b.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone());
 
@@ -794,7 +794,7 @@ fn desktop_ipc_interrupted_l4_uninstall_resumes_directly_from_fresh_tab2_default
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone());
 
@@ -851,7 +851,7 @@ fn desktop_ipc_interrupted_l4_uninstall_resumes_directly_from_fresh_tab2_default
             SharedStateRoot::with_base_dir(shared_dir),
             guard,
             AuditStore::open(audit_path),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path),
         process_probe: Box::new(StaticProbe(vec![])),
@@ -1003,7 +1003,7 @@ fn desktop_ipc_scan_prioritizes_pending_recovery_install_over_later_registered_c
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone());
 
@@ -1063,7 +1063,7 @@ fn desktop_ipc_scan_prioritizes_pending_recovery_install_over_later_registered_c
             SharedStateRoot::with_base_dir(shared_dir),
             guard,
             AuditStore::open(audit_path),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path),
         process_probe: Box::new(StaticProbe(vec![])),
@@ -1200,7 +1200,7 @@ fn desktop_ipc_quit_policy_operation_snapshot_and_codex_portable_launch_plan() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path);
 
@@ -1370,7 +1370,7 @@ fn desktop_ipc_production_signature_verifier_routes_codex_safely_for_unsigned_fi
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path)
     .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());

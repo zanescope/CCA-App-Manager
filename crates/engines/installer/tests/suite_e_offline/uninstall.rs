@@ -26,7 +26,7 @@ fn suite_e6_tiered_uninstall_preserves_user_data_enforces_l4_and_blocks_traversa
         &dest_root,
         &[],
         "pub-1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -80,7 +80,7 @@ fn suite_e6_tiered_uninstall_preserves_user_data_enforces_l4_and_blocks_traversa
         None,
         None,
         "uninst-l4-blocked",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -120,7 +120,7 @@ fn suite_e6_tiered_uninstall_preserves_user_data_enforces_l4_and_blocks_traversa
         None,
         None,
         "uninst-tampered-blocked",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -149,7 +149,7 @@ fn suite_e6_tiered_uninstall_preserves_user_data_enforces_l4_and_blocks_traversa
         None,
         None,
         "uninst-traversal-blocked",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -171,7 +171,7 @@ fn suite_e6_tiered_uninstall_preserves_user_data_enforces_l4_and_blocks_traversa
         None,
         None,
         "uninst-default-ok",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -221,7 +221,7 @@ fn p1_2_default_uninstall_refuses_same_root_and_nested_l4_user_data() {
         &dest,
         &[],
         "pub-overlap",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -303,7 +303,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         &dest,
         &[],
         "pub-1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -330,7 +330,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         &dest,
         &[],
         "pub-2",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -345,7 +345,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         None,
         None,
         "uninst-stale",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -363,7 +363,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         root_id,
         app: "codex".into(),
         action: "localize".into(),
-        flavor_id: "community".into(),
+        flavor_id: "unlocked".into(),
         state: tx_engine::TxState::Committed,
         audit_committed: false,
         temp_cleaned: true,
@@ -395,7 +395,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         &dest,
         &[],
         "pub-blocked",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -415,7 +415,7 @@ fn p1_4_and_p1_5_unfinalized_terminal_wal_blocked_and_stale_uninstall_plan_rejec
         None,
         None,
         "uninst-blocked",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -460,7 +460,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         &managed_bin,
         &path_store,
         "cli-foreign",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -489,7 +489,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         &managed_bin,
         &path_store,
         "cli-path-crash",
-        "community",
+        "unlocked",
         &audit,
         installer::CliInstallFault::AfterPathWriteBeforeRecord,
     )
@@ -514,7 +514,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         &managed_bin,
         &path_store,
         "cli-path-retry",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -529,7 +529,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         "tool-cli",
         &path_store,
         "cli-uninst-replaced",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -553,7 +553,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
             Some(&path_store),
             None,
             "cli-recheck",
-            "community",
+            "unlocked",
             &audit,
             fault,
         )
@@ -578,7 +578,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         Some(&path_store),
         None,
         "uninst-replay-1",
-        "community",
+        "unlocked",
         &audit,
         installer::UninstallFault::AfterDeleteBeforePathCleanup,
     )
@@ -603,7 +603,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         Some(&path_store),
         None,
         "uninst-replay-2",
-        "community",
+        "unlocked",
         &audit,
         installer::UninstallFault::AfterPathBeforeAudit,
     )
@@ -623,7 +623,7 @@ fn p1_6_and_p1_7_uninstall_crash_replay_cli_ownership_and_path_crash_recovery() 
         Some(&path_store),
         None,
         "uninst-replay-3",
-        "community",
+        "unlocked",
         &audit,
         installer::UninstallFault::None,
     )
@@ -687,7 +687,7 @@ fn p1_b_uninstall_replay_blocks_tier_mismatch_and_l4_divergence() {
         &dest,
         &[],
         "pub-1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -728,7 +728,7 @@ fn p1_b_uninstall_replay_blocks_tier_mismatch_and_l4_divergence() {
         None,
         None,
         "uninst-l4-crash",
-        "community",
+        "unlocked",
         &audit,
         UninstallFault::BeforeDeleteAfterJournal,
     )
@@ -761,7 +761,7 @@ fn p1_b_uninstall_replay_blocks_tier_mismatch_and_l4_divergence() {
         None,
         None,
         "uninst-replay-default-blocked",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -782,7 +782,7 @@ fn p1_b_uninstall_replay_blocks_tier_mismatch_and_l4_divergence() {
         None,
         None,
         "uninst-replay-sel-mismatch",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -800,7 +800,7 @@ fn p1_b_uninstall_replay_blocks_tier_mismatch_and_l4_divergence() {
         None,
         None,
         "uninst-replay-unconfirmed",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -818,7 +818,7 @@ fn p1_b_uninstall_replay_blocks_tier_mismatch_and_l4_divergence() {
         None,
         None,
         "uninst-replay-l4-ok",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -860,7 +860,7 @@ fn p1_e_same_version_different_artifact_sha_invalidates_uninstall_plan() {
         &dest,
         &[],
         "pub-a",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -888,7 +888,7 @@ fn p1_e_same_version_different_artifact_sha_invalidates_uninstall_plan() {
         &dest,
         &[],
         "pub-b",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -903,7 +903,7 @@ fn p1_e_same_version_different_artifact_sha_invalidates_uninstall_plan() {
         None,
         None,
         "uninst-stale-same-ver",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -926,7 +926,7 @@ fn p1_e_same_version_different_artifact_sha_invalidates_uninstall_plan() {
         None,
         None,
         "uninst-fresh-same-ver",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -965,7 +965,7 @@ fn l4_pre_delete_guard_runs_strictly_inside_held_install_and_l4_locks() {
         &dest,
         &[],
         "pub-1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -996,14 +996,14 @@ fn l4_pre_delete_guard_runs_strictly_inside_held_install_and_l4_locks() {
         // Verify BOTH `install_root` lock AND `user_home` L4 lock are ALREADY held right now!
         assert!(
             matches!(
-                shared.try_acquire_lock(&dest, "community", "probe-1", "probe"),
+                shared.try_acquire_lock(&dest, "unlocked", "probe-1", "probe"),
                 Err(tx_engine::TxError::TargetLocked { .. })
             ),
             "install_root lock must be held inside pre_delete_guard"
         );
         assert!(
             matches!(
-                shared.try_acquire_lock(&user_home, "community", "probe-2", "probe"),
+                shared.try_acquire_lock(&user_home, "unlocked", "probe-2", "probe"),
                 Err(tx_engine::TxError::TargetLocked { .. })
             ),
             "L4 user_home lock must be held inside pre_delete_guard"
@@ -1020,7 +1020,7 @@ fn l4_pre_delete_guard_runs_strictly_inside_held_install_and_l4_locks() {
         None,
         None,
         "uninst-guard-check",
-        "community",
+        "unlocked",
         &audit,
         Some(&pre_delete_guard),
         None,
@@ -1057,7 +1057,7 @@ fn managed_uninstall_fixture(dir: &Path) -> (SharedStateRoot, installer::Managed
         &dir.join("app"),
         &[],
         "publish",
-        "community",
+        "unlocked",
         &MemoryAuditSink::new(),
         None,
         DirPublishFault::None,
@@ -1088,7 +1088,7 @@ fn replay_refuses_an_expanded_deletion_list_or_changed_install_record() {
             None,
             None,
             "uninstall",
-            "community",
+            "unlocked",
             &audit,
             fault,
         )
@@ -1156,7 +1156,7 @@ fn uninstall_refuses_unowned_files_and_directory_replacing_shortcut_even_on_resu
             None,
             None,
             "uninstall",
-            "community",
+            "unlocked",
             &audit,
             fault,
         )

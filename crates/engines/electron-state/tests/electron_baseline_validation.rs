@@ -111,7 +111,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
     write_info(&hash);
     let state = SharedStateRoot::with_base_dir(root.join("shared"));
     let lock = state
-        .try_acquire_lock(&bundle, "community", "test-plist", "backup")
+        .try_acquire_lock(&bundle, "unlocked", "test-plist", "backup")
         .unwrap();
     let verifier = ConservativeDefaultSignatureVerifier;
     let cls = classify_install_baseline(&target, &lock.backups_dir(), &verifier).unwrap();
@@ -138,7 +138,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         None,
         &[],
         "patch",
-        "community",
+        "unlocked",
         "protected bundle",
         &verifier,
         &Audit
@@ -172,7 +172,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         &target,
         &[],
         "incompatible-restore",
-        "community",
+        "unlocked",
         &verifier,
         &Audit
     )
@@ -191,7 +191,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         &target,
         &[],
         "bad-restore",
-        "community",
+        "unlocked",
         &verifier,
         &Audit
     )
@@ -202,7 +202,7 @@ fn protected_app_requires_matching_plist_for_backup_patch_and_restore() {
         &target,
         &[],
         "restore",
-        "community",
+        "unlocked",
         &verifier,
         &Audit,
     )

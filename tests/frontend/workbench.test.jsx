@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flavorId as defaultFlavorId } from "../../compatibility/policy.json";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { BusyButton, BusyProvider } from "../../src/shared/BusyButton";
@@ -96,7 +97,9 @@ test("the Codex config plugin option only activates in opted-in editions on Wind
     codexInProcessSidebar: true, clients: { codex: true }, presentations: { codex: "sidebar" },
   } };
   for (const [flavor, kind, shown, enabled] of [
-    [{ ...optedIn, flavorId: "community" }, "portable", false, false],
+    [{ ...optedIn, flavorId: defaultFlavorId }, "portable", false, false],
+    [{ ...optedIn, flavorId: defaultFlavorId.toUpperCase() }, "portable", false, false],
+    [{ ...optedIn, flavorId: "" }, "portable", false, false],
     [{ ...optedIn, clientPortal: { codexInProcessSidebar: false } }, "portable", false, false],
     [{ ...optedIn, clientPortal: { ...optedIn.clientPortal, clients: { codex: false } } }, "portable", false, false],
     [{ ...optedIn, clientPortal: { ...optedIn.clientPortal, presentations: { codex: null } } }, "portable", false, false],
@@ -342,14 +345,14 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
     );
   }
 
-  // 1. Community build: zero-implant hides BOTH Claude & Antigravity in-process portal controls,
+  // 1. The default build hides both Claude & Antigravity in-process portal controls,
   // exposes official Claude Code statusLine, and keeps MSIX portable cloning transparent behind 一键汉化!
   ipc.getBuildFlavor.mockResolvedValue({
-    flavorId: "community",
+    flavorId: defaultFlavorId,
     clientPortal: { clients: { codex: true, claude: true, antigravity: true } },
   });
   await act(async () => root.render(
-    <FlavorProvider key="comm-store"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
+    <FlavorProvider key="default-store"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
   ));
   expect(container.textContent).toContain("启用原生状态栏");
   expect(container.querySelector(".connection-plugin-badge")).toBeNull();
@@ -476,7 +479,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
 
   // Re-render Claude harness before continuing section 2/3 below
   await act(async () => root.render(
-    <FlavorProvider key="comm-store-after-codex"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
+    <FlavorProvider key="default-store-after-codex"><BusyProvider><Harness claudeKind="msix-store" /></BusyProvider></FlavorProvider>,
   ));
 
   ipc.applyClaudeCodeStatusline.mockResolvedValue({ alreadyUpToDate: false, settingsPath: "~/.claude/settings.json" });
@@ -644,7 +647,7 @@ test("PackUpdaterCard distinguishes the signed channel from removable manual ove
 
 test("PackUpdaterCard keeps manual i18n overrides user-initiated and supports sync + clear", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const builtinSummaries = [
     { app: "codex", locale: "zh-CN", packVersion: "0.1.0", sourceKind: "builtin", entryCount: 12, sha256: "a".repeat(64) },
     { app: "claude", locale: "zh-CN", packVersion: "0.1.0", sourceKind: "builtin", entryCount: 34, sha256: "b".repeat(64) },
@@ -732,7 +735,7 @@ test("App renders floating monochrome dock without sidebar in default light mode
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getPrivacyMode.mockResolvedValue(false);
   ipc.setPrivacyMode.mockResolvedValue();
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -762,7 +765,7 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(document.documentElement.classList.contains("dark")).toBe(false);
     expect(container.querySelector("footer")).toBeNull();
 
-    // Community header stays clean
+    // Default header stays clean
     expect(container.querySelector(".floating-dock .license-pill")).toBeNull();
     expect(container.querySelector(".floating-dock .brand-sub")).toBeNull();
     expect(container.querySelector(".floating-dock .brand-block")?.getAttribute("title")).toContain("AGPL-3.0-only");
@@ -854,7 +857,7 @@ test("App renders floating monochrome dock without sidebar in default light mode
 
 test("Claude step 3 hides the sub-client switcher and companion sync checkbox when Claude Code CLI is not installed", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: false, recoveryPending: false });
   const scan = {
     os: "windows",
@@ -1058,7 +1061,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getPrivacyMode.mockResolvedValue(false);
   ipc.setPrivacyMode.mockResolvedValue();
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -1155,7 +1158,7 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     expect(container.querySelectorAll(".hint-callout")).toHaveLength(0);
     expect(container.querySelectorAll(".note-box")).toHaveLength(0);
 
-    // Community sidebar stays minimal and exposes 4 primary tabs + sticky topbar
+    // Default sidebar stays minimal and exposes 4 primary tabs + sticky topbar
     expect(container.querySelector(".sidebar .license-pill")).toBeNull();
     expect(container.querySelector(".sidebar .brand-sub")).toBeNull();
     expect(container.querySelector(".sidebar .brand-block")?.getAttribute("title")).toContain("AGPL-3.0-only");
@@ -1459,7 +1462,7 @@ test.each([
   ["sidebar", SidebarAppManagementPage],
 ])("%s keeps policy checks on the home page without showing the compatibility panel", async (layout, Page) => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const scan = {
     os: "windows", arch: "x86_64",
     codex: { detected: true, installKind: "portable", installRoot: "C:/Codex", asarPath: "C:/Codex/app.asar", notes: [] },
@@ -1502,7 +1505,7 @@ test.each([
 
 test("one-click localization prompts to close running app and auto-continues after confirmation", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
   const refreshAuditLogs = vi.fn(async () => {});
@@ -1599,7 +1602,7 @@ test("one-click localization prompts to close running app and auto-continues aft
 
 test("running-app prompt also works in sidebar layout, handles close failures, and skips re-cloning MSIX on step-2 retry", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
 
@@ -1743,7 +1746,7 @@ test("Codex localization reports sealed plugin manifests only for macOS applicat
 
 test("background-only process hint, restore prompt, Deep Clean close-and-rescan, and error toast close action work end-to-end", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
 
@@ -1957,7 +1960,7 @@ test("background-only process hint, restore prompt, Deep Clean close-and-rescan,
 
 test("unverified version change opens confirmation dialog, accepts baseline, and auto-continues localization", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
   const refreshAuditLogs = vi.fn(async () => {});
@@ -2072,7 +2075,7 @@ test("unverified version change opens confirmation dialog, accepts baseline, and
 
 test("completed localization card shows launch button before relocalize and invokes launchDesktopApp", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
   const refreshAuditLogs = vi.fn(async () => {});
@@ -2352,7 +2355,7 @@ test("fast catalog-fetch suppresses instant flicker and only appears as a floati
 
 test("Unified 3-client 便携副本 labels, 2-channel Claude switcher, symmetrical 打开商店原版, and dismissible protocol notice", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   ipc.configureClaudeProtocolHandler.mockResolvedValue({
     activeTrack: "store",
     displayName: "Claude Desktop（便携副本）",
@@ -2609,7 +2612,7 @@ function makeDeferred() {
 
 test("confirming RunningProcessDialog and UnverifiedVersionDialog closes modal immediately so other clients can run in parallel", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", clientPortal: null });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
   const refreshAuditLogs = vi.fn(async () => {});

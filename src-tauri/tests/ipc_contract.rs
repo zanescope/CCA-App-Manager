@@ -278,7 +278,7 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
             SharedStateRoot::with_base_dir(temp.path().join("state")),
             PathGuard::empty(),
             AuditStore::open(temp.path().join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         ),
         process_probe: Box::new(Stopped),
     };

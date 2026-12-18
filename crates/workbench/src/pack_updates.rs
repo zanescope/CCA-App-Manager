@@ -726,7 +726,7 @@ fn hot_updates_respect_explicit_versions_and_do_not_reconvert_hong_kong() {
         SharedStateRoot::with_base_dir(root.join("state")),
         PathGuard::empty(),
         AuditStore::open(root.join("audit.jsonl")),
-        "community",
+        crate::default_flavor_id(),
     );
     let managed = coord.managed_override_packs_dir();
     let explicit = root.join("explicit");

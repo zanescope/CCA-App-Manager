@@ -23,7 +23,8 @@ if (flavorFile) {
 const portal = flavor?.clientPortal;
 const hasClient = portal?.clients?.codex?.enabled === true || portal?.clients?.claude?.enabled === true;
 const supported = ['windows', 'linux'].includes(process.env.TAURI_ENV_PLATFORM);
-const needsProtocol = supported && Boolean(flavor && flavor.flavorId !== 'community' && portal?.enabled === true && hasClient);
+const { flavorId: defaultId } = JSON.parse(readFileSync(new URL('../compatibility/policy.json', import.meta.url), 'utf8'));
+const needsProtocol = supported && Boolean(flavor && flavor.flavorId?.toLowerCase() !== defaultId && portal?.enabled === true && hasClient);
 const mode = process.argv[2];
 if (mode !== (needsProtocol ? 'portal' : 'default')) {
   console.error(needsProtocol

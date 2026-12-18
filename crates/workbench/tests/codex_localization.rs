@@ -159,7 +159,12 @@ fn suite_a_codex_golden_roundtrip_idempotent_patch_and_byte_exact_restore() {
         let orig_install_snap = snapshot_dir_sha256(&install_root, false).unwrap();
         let orig_home_snap = snapshot_dir_sha256(&codex_home, false).unwrap();
 
-        let coord = make_codex_coordinator(&case_dir, &target, &codex_home, "community");
+        let coord = make_codex_coordinator(
+            &case_dir,
+            &target,
+            &codex_home,
+            workbench::default_flavor_id(),
+        );
         let opts = CodexLocalizeOptions::default();
 
         // 1. First localization
@@ -290,7 +295,12 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
 
         let target = build_synthetic_codex_install(&install_root, "1.2.0", CODEX_SYNTHETIC_MAIN_JS);
         let orig_install_snap = snapshot_dir_sha256(&install_root, false).unwrap();
-        let coord = make_codex_coordinator(&case_dir, &target, &codex_home, "community");
+        let coord = make_codex_coordinator(
+            &case_dir,
+            &target,
+            &codex_home,
+            workbench::default_flavor_id(),
+        );
 
         coord
             .execute_guarded_codex_localize(
@@ -363,7 +373,12 @@ fn suite_b_codex_bidirectional_conflict_protection_and_incremental_undo() {
 
         let target = build_synthetic_codex_install(&install_root, "1.2.0", CODEX_SYNTHETIC_MAIN_JS);
         let orig_install_snap = snapshot_dir_sha256(&install_root, false).unwrap();
-        let coord = make_codex_coordinator(&case_dir, &target, &codex_home, "community");
+        let coord = make_codex_coordinator(
+            &case_dir,
+            &target,
+            &codex_home,
+            workbench::default_flavor_id(),
+        );
 
         coord
             .execute_guarded_codex_localize(
@@ -465,7 +480,8 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     let orig_install_snap = snapshot_dir_sha256(&install_root, false).unwrap();
     let orig_home_snap = snapshot_dir_sha256(&codex_home, false).unwrap();
 
-    let coord1 = make_codex_coordinator(&base, &target, &codex_home, "community");
+    let coord1 =
+        make_codex_coordinator(&base, &target, &codex_home, workbench::default_flavor_id());
     let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(3), || {
         coord1.execute_guarded_codex_localize(
             &target,
@@ -544,7 +560,8 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     assert!(rst_crash.message.contains("MidCommittingAfter(3)"));
 
     // Recover interrupted restore -> returns cleanly to localized state (including config.toml + locale-patch.json)!
-    let coord3 = make_codex_coordinator(&base, &target, &codex_home, "community");
+    let coord3 =
+        make_codex_coordinator(&base, &target, &codex_home, workbench::default_flavor_id());
     let rec_rst = coord3
         .recover_pending("codex", &install_root, "tx-codex-rst-crash", &stopped)
         .unwrap();
@@ -580,7 +597,12 @@ fn codex_crash_recovery_rolls_back_asar_exe_config_and_locale_patch_atomically()
     let ambig_js = r#"const statsig={get:(key,fallback)=>fallback};const k = "enable_i18n"; statsig.get("enable_i18n", false);"#;
     let ambig_target = build_synthetic_codex_install(&ambig_root, "1.2.0", ambig_js);
     let ambig_snap = snapshot_dir_sha256(&ambig_root, false).unwrap();
-    let coord_ambig = make_codex_coordinator(&ambig_dir, &ambig_target, &ambig_home, "community");
+    let coord_ambig = make_codex_coordinator(
+        &ambig_dir,
+        &ambig_target,
+        &ambig_home,
+        workbench::default_flavor_id(),
+    );
 
     let err = coord_ambig
         .execute_guarded_codex_localize(
@@ -634,7 +656,7 @@ fn codex_msix_portable_clone_and_read_only_store_protection() {
         SharedStateRoot::with_base_dir(base.join("shared_state")),
         guard,
         AuditStore::open(base.join("audit").join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"));
 
@@ -744,7 +766,7 @@ fn codex_hardening_shared_config_lock_preparing_tamper_and_corrupt_msix_source()
     fs::write(&config_path, "model = \"gpt-5\"\n").unwrap();
 
     let target = build_synthetic_codex_install(&install_root, "1.2.0", CODEX_SYNTHETIC_MAIN_JS);
-    let coord = make_codex_coordinator(&base, &target, &codex_home, "community");
+    let coord = make_codex_coordinator(&base, &target, &codex_home, workbench::default_flavor_id());
 
     let cfg_lock = coord
         .shared_state
@@ -815,7 +837,7 @@ fn codex_hardening_shared_config_lock_preparing_tamper_and_corrupt_msix_source()
         SharedStateRoot::with_base_dir(base.join("shared_msix")),
         guard,
         AuditStore::open(base.join("audit_msix.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let clone_err = coord_msix
         .prepare_codex_portable_copy(&msix_root, &clone_dest, &stopped)
@@ -867,7 +889,7 @@ fn portable_clone_concurrent_first_creation_and_interrupted_staging_recovery() {
         SharedStateRoot::with_base_dir(shared_dir),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let stopped = StaticProbe(vec![]);
 
@@ -998,7 +1020,7 @@ fn shared_codex_config_locks_first_creation_recovery_and_conflict_resolution() {
         SharedStateRoot::with_base_dir(shared_dir),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(config_path.clone());
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
@@ -1138,7 +1160,7 @@ fn cross_install_crash_blocks_second_install_until_first_recovers() {
         SharedStateRoot::with_base_dir(base.join("shared_state")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(config_path.clone());
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
@@ -1295,7 +1317,7 @@ fn portable_clone_rejects_unlaunchable_missing_or_corrupted_codex_exe() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let err = coordinator
         .prepare_codex_portable_copy(&msix_root, &dest_root, &StaticProbe(vec![]))
@@ -1341,7 +1363,7 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
             SharedStateRoot::with_base_dir(base.join("shared")),
             guard,
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         )
     };
     let stopped = StaticProbe(vec![]);
@@ -1526,7 +1548,7 @@ fn resolve_codex_locale_conflict_via_wal_recovers_missing_audit_on_retry() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(config_path.clone());
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
@@ -1638,7 +1660,7 @@ fn same_root_codex_home_crash_after_all_four_files_blocks_second_install_until_r
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(shared_cfg.clone());
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
@@ -1778,7 +1800,7 @@ fn portable_publish_target_mutated_after_rename_preserves_target_and_marker() {
             shared.clone(),
             guard,
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         );
         let stopped = StaticProbe(vec![]);
 
@@ -1870,7 +1892,7 @@ fn portable_clone_rejects_mid_copy_non_core_source_mutation() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let stopped = StaticProbe(vec![]);
 
@@ -1947,7 +1969,7 @@ fn portable_clone_refuses_to_overwrite_corrupt_registered_installations_file() {
         SharedStateRoot::with_base_dir(shared_dir),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let stopped = StaticProbe(vec![]);
 
@@ -2128,7 +2150,8 @@ fn macos_codex_keeps_sealed_plugin_metadata_out_of_generic_extra_writes() {
         };
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
-        let coordinator = make_codex_coordinator(&base, &target, &home, "community");
+        let coordinator =
+            make_codex_coordinator(&base, &target, &home, workbench::default_flavor_id());
         let original = snapshot_dir_sha256(&bundle, false).unwrap();
         let before = fs::read(&marketplace).ok();
         let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
@@ -2186,7 +2209,7 @@ fn codex_bundled_plugins_localize_switch_and_restore_byte_identically() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
     let stopped = StaticProbe(vec![]);

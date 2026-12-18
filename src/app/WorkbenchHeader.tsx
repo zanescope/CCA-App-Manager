@@ -1,5 +1,6 @@
 import { memo } from "react";
 import { useFlavor } from "./FlavorContext";
+import { isCustomBuild } from "../shared/buildFlavor";
 import { BusyButton } from "../shared/BusyButton";
 import { openRepositoryUrl, REPOSITORY_URL } from "../shared/ipc";
 import {
@@ -146,7 +147,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
 }: WorkbenchHeaderProps) {
   const { flavor } = useFlavor();
   const branding = flavor?.branding;
-  const isCustomBrand = Boolean(flavor?.flavorId && flavor.flavorId.toLowerCase() !== "community");
+  const isCustomBrand = isCustomBuild(flavor);
   const appName = branding?.appName ?? "CCA-App-Manager";
   const badgeText = branding?.badgeText ?? "";
   const appSubtitle = branding?.subtitle ?? "";

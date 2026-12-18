@@ -50,7 +50,7 @@ fn desktop_restore_refuses_stale_backup_after_upgrade() {
             SharedStateRoot::with_base_dir(tmp.join("shared")),
             guard,
             AuditStore::open(tmp.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         ),
         process_probe: Box::new(Stopped),
     };

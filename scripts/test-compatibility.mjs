@@ -35,7 +35,7 @@ test("compatibility publisher pins both manifests, signs offline and rejects mut
   const output = path.join(cwd, "feed.json");
   const release = {
     schemaVersion: 1,
-    flavorId: "community",
+    flavorId: "fixture",
     revision: 10,
     expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     managerUrl: "https://example.org/releases",
@@ -93,10 +93,10 @@ test("compatibility publisher pins both manifests, signs offline and rejects mut
 test("offline staging verifies the old feed, publishes only pinned files and refuses unsafe paths", t => {
   const { cwd, env, run } = publisher(t);
   const write = (name, data) => fs.writeFileSync(path.join(cwd, name), JSON.stringify(data));
-  const root = "https://example.org/community/";
+  const root = "https://example.org/fixture/";
   env.CCA_COMPATIBILITY_URL = root + "compatibility.json";
   const release = {
-    schemaVersion: 1, flavorId: "community", revision: 20,
+    schemaVersion: 1, flavorId: "fixture", revision: 20,
     expiresAt: new Date(Date.now() + 86_400_000).toISOString(), rules: [],
   };
   write("release.json", release);

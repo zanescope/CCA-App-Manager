@@ -78,9 +78,9 @@ fn deterministic_vsix_declares_ui_only_status_bar_and_lists_only_authorized_webs
 }
 
 #[test]
-fn refuses_community_disabled_and_unauthorized_or_missing_web_actions() {
+fn refuses_default_build_disabled_and_unauthorized_or_missing_web_actions() {
     let mut cfg = flavor();
-    cfg.flavor_id = "community".into();
+    cfg.flavor_id = workbench::default_flavor_id().into();
     assert!(export_statusbar(&cfg).is_err());
     cfg.flavor_id = "custom".into();
     cfg.client_portal.as_mut().unwrap().clients.antigravity = false;

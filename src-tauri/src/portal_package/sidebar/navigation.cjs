@@ -4,6 +4,8 @@ const { createHash } = require('node:crypto');
 const { join } = require('node:path');
 const { promisify } = require('node:util');
 const execute = promisify(execFile);
+// Filled by the exporter from the embedded policy, independently of the catalog.
+const reservedId = __DEFAULT_FLAVOR_ID__;
 
 const pages = [
   { field: 'accountStatusUrl', action: 'account_status', platforms: ['win32', 'darwin'],
@@ -27,7 +29,7 @@ function fixedUri(catalog, page, platform) {
   if (!uri.startsWith(input)) return null;
   const query = uri.slice(input.length);
   const match = /^flavor=([A-Za-z0-9_-]{1,64})&portal=([A-Za-z0-9_-]{1,64})&app=codex&action=([a-z_]+)$/.exec(query);
-  if (!match || match[0] !== query || match[3] !== page.action || match[1].toLowerCase() === 'community') return null;
+  if (!match || match[0] !== query || match[3] !== page.action || match[1].toLowerCase() === reservedId) return null;
   const hash = createHash('sha256').update(match[1] + '\0' + match[2]).digest('hex');
   const id = 'cca-portal-' + hash.slice(0, 24);
   return catalog.bridgeId === id && catalog.name === id + '-sidebar' ? prefix + query : null;

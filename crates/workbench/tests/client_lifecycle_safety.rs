@@ -171,7 +171,7 @@ fn make_coordinator(root: &Path) -> OperationCoordinator {
         SharedStateRoot::with_base_dir(root.join("state")),
         PathGuard::empty(),
         AuditStore::open(root.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
 }
 fn drv(
@@ -206,7 +206,7 @@ fn fixture(base: &Path) -> (OperationCoordinator, PathBuf, PathBuf) {
     let home = base.join("home");
     fs::create_dir_all(&home).unwrap();
     let dest = home.join("portable");
-    let c = make_codex_coordinator(base, &t, &home, "community");
+    let c = make_codex_coordinator(base, &t, &home, workbench::default_flavor_id());
     c.path_guard
         .set_scan(
             vec![DetectedRoot {
@@ -347,7 +347,7 @@ fn plugin_restore_retains_version_and_new_non_display_fields() {
     };
     let home = base.join("home");
     fs::create_dir_all(&home).unwrap();
-    let c = make_codex_coordinator(base, &t, &home, "community");
+    let c = make_codex_coordinator(base, &t, &home, workbench::default_flavor_id());
     let sig = StaticSig(CodeSignatureStatus::VerifiedOfficial {
         publisher: "Test".into(),
     });
@@ -375,7 +375,7 @@ fn switching_pack_replaces_already_localized_menu() {
         build_synthetic_codex_install(&dir.path().join("client"), "1.0.0", CODEX_SYNTHETIC_MAIN_JS);
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let c = make_codex_coordinator(dir.path(), &t, &home, "community");
+    let c = make_codex_coordinator(dir.path(), &t, &home, workbench::default_flavor_id());
     let sig = ConservativeDefaultSignatureVerifier;
     let p = StaticProbe(vec![]);
     for (i, &locale) in PackLocale::bundled().iter().enumerate() {
@@ -665,7 +665,7 @@ mod hot {
             SharedStateRoot::with_base_dir(root.join("state")),
             guard,
             AuditStore::open(root.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         )
     }
     async fn sync(
@@ -817,7 +817,7 @@ fn fresh_traditional_menu_control() {
         build_synthetic_codex_install(&dir.path().join("client"), "1.0.0", CODEX_SYNTHETIC_MAIN_JS);
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let c = make_codex_coordinator(dir.path(), &t, &home, "community");
+    let c = make_codex_coordinator(dir.path(), &t, &home, workbench::default_flavor_id());
     let opts = CodexLocalizeOptions {
         locale: PackLocale::ZhTw,
         override_pack_dir: Some(locale::codex_override(&home)),

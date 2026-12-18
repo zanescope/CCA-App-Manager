@@ -88,7 +88,7 @@
       "realBrowserDomSuitesPassed": 9,
       "exportedSidebarPointerCasesPassed": 7,
       "frontendBuildPassed": true,
-      "strictClippyCommunityAndLockedPassed": true
+      "strictClippyDefaultAndLockedPassed": true
     },
     "acceptanceBinary": {
       "architecture": "Windows x64",
@@ -110,7 +110,7 @@
     "frontendPassed": 113,
     "realBrowserDomSuitesPassed": 7,
     "frontendBuildPassed": true,
-    "strictClippyCommunityPassed": true,
+    "strictClippyDefaultPassed": true,
     "strictClippyOptedInPassed": true
   },
   "measurementNotes": [

@@ -4,12 +4,8 @@ on:
   push:
     branches: [main]
     paths:
-      - compatibility/**
+      - compatibility/policy.json
       - crates/foundation/i18n-pack/packs/**
-      - mirror-kit/scripts/lib/catalog-entry.mjs
-      - scripts/pack-schema.mjs
-      - scripts/*compatibility.mjs
-      - .github/workflows/publish-compatibility.yml
   schedule:
     - cron: '23 0,6,12,18 * * *'
   workflow_dispatch:
@@ -23,7 +19,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: community-compatibility
+  group: signed-compatibility
   cancel-in-progress: false
 
 jobs:
@@ -34,7 +30,7 @@ jobs:
     environment: community-compatibility
     steps:
       - name: Select an isolated staging directory
-        run: echo "FEED=$RUNNER_TEMP/cca-community" >> "$GITHUB_ENV"
+        run: echo "FEED=$RUNNER_TEMP/cca-compatibility" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -82,7 +78,7 @@ jobs:
           cp "$FEED/publish/compatibility.json" .
           git -c core.autocrlf=false add -f -- "$revision" compatibility.json
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "Publish community compatibility r$revision from $GITHUB_SHA"
+            commit -m "Publish compatibility r$revision from $GITHUB_SHA"
           git -c 'credential.helper=!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$PUSH_TOKEN"; fi; }; f' \
             push origin HEAD:refs/heads/compatibility-feed
       - name: Verify the public signature, catalog and all nine downloads

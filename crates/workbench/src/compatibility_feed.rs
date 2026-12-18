@@ -330,8 +330,8 @@ impl Source {
             option_env!("CCA_COMPATIBILITY_URL"),
             option_env!("CCA_COMPATIBILITY_PUBLIC_KEY"),
         ) {
-            // Keep the publisher and community builds on one checked-in, public trust anchor.
-            (None, None) if flavor == "community" => {
+            // The publisher and unconfigured builds share a checked-in trust anchor.
+            (None, None) if flavor == crate::default_flavor_id() => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
                 struct Channel<'a> {
@@ -339,7 +339,7 @@ impl Source {
                     public_key: &'a str,
                 }
                 let channel: Channel<'_> =
-                    serde_json::from_str(include_str!("../../../compatibility/community.json"))
+                    serde_json::from_str(include_str!("../../../compatibility/default.json"))
                         .map_err(|_| invalid())?;
                 (channel.url, channel.public_key)
             }

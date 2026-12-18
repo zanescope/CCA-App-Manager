@@ -116,7 +116,7 @@ fn desktop_ipc_exercises_codex_portable_clone_localize_and_restore() {
             SharedStateRoot::with_base_dir(base.join("shared")),
             guard,
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(config_path.clone()),
         process_probe: Box::new(StaticProbe(vec![])),
@@ -345,7 +345,7 @@ fn desktop_ipc_custom_portable_dir_survives_refresh_and_restart() {
                 SharedStateRoot::with_base_dir(shared_dir.clone()),
                 guard,
                 AuditStore::open(audit_path.clone()),
-                "community",
+                workbench::default_flavor_id(),
             )
             .with_codex_config_path(config_path.clone()),
             process_probe: Box::new(StaticProbe(vec![])),
@@ -420,7 +420,7 @@ fn desktop_ipc_custom_portable_dir_survives_refresh_and_restart() {
                 SharedStateRoot::with_base_dir(shared_dir),
                 fresh_guard,
                 AuditStore::open(audit_path),
-                "community",
+                workbench::default_flavor_id(),
             )
             .with_codex_config_path(config_path),
             process_probe: Box::new(StaticProbe(vec![])),
@@ -551,7 +551,7 @@ fn desktop_ipc_portable_publish_crash_recovers_after_restart_via_scanned_localiz
                 SharedStateRoot::with_base_dir(shared_dir.clone()),
                 guard,
                 AuditStore::open(audit_path.clone()),
-                "community",
+                workbench::default_flavor_id(),
             )
             .with_codex_config_path(config_path.clone());
             let err = coordinator
@@ -585,7 +585,7 @@ fn desktop_ipc_portable_publish_crash_recovers_after_restart_via_scanned_localiz
                     fresh_shared.clone(),
                     fresh_guard,
                     AuditStore::open(audit_path.clone()),
-                    "community",
+                    workbench::default_flavor_id(),
                 )
                 .with_codex_config_path(config_path),
                 process_probe: Box::new(StaticProbe(vec![])),

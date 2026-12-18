@@ -107,7 +107,7 @@ impl Bundle {
     }
     fn lock(&self, id: &str) -> TargetLockGuard {
         self.shared
-            .try_acquire_lock(&self.target.install_root, "community", id, "test")
+            .try_acquire_lock(&self.target.install_root, "unlocked", id, "test")
             .unwrap()
     }
     fn patch(
@@ -128,7 +128,7 @@ impl Bundle {
             None,
             MacosBundleSyncMode::PlistAndFramework,
             id,
-            "community",
+            "unlocked",
             "fixture",
             &self.sig,
             &self.audit,
@@ -293,7 +293,7 @@ fn final_signed_hashes_replay_after_commit_restore_and_relocalize() {
         &b.target,
         &[],
         "restore",
-        "community",
+        "unlocked",
         &b.sig,
         &b.audit,
     )
@@ -338,7 +338,7 @@ fn retention_protects_unresolved_work_and_retries_interrupted_audit() {
     });
     let lock = b
         .shared
-        .try_acquire_lock(&app, "community", "gc", "backup")
+        .try_acquire_lock(&app, "unlocked", "gc", "backup")
         .unwrap();
     for v in 1..=4 {
         let version = format!("{v}.0");
@@ -377,7 +377,7 @@ fn retention_protects_unresolved_work_and_retries_interrupted_audit() {
         ));
         fs::remove_file(marker).unwrap();
     }
-    let req = tx_engine::TxRequest::new("pending", "demo", "fixture", "community", &[]);
+    let req = tx_engine::TxRequest::new("pending", "demo", "fixture", "unlocked", &[]);
     tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || req.execute(&lock, &audit))
         .unwrap_err();
     assert!(matches!(
@@ -425,7 +425,7 @@ fn retention_protects_unresolved_work_and_retries_interrupted_audit() {
     drop(lock);
     let lock = b
         .shared
-        .try_acquire_lock(&app, "community", "retry", "backup")
+        .try_acquire_lock(&app, "unlocked", "retry", "backup")
         .unwrap();
     collect_archived_backups(&lock, &audit).unwrap();
     collect_archived_backups(&lock, &audit).unwrap();
@@ -548,7 +548,7 @@ fn legacy_disabled_mode_or_partial_root_cannot_skip_a_required_bundle_signature(
         }
         let lock = b
             .shared
-            .try_acquire_lock(&target.install_root, "community", "disabled", "test")
+            .try_acquire_lock(&target.install_root, "unlocked", "disabled", "test")
             .unwrap();
         let signer = FixtureSigner::new(false);
         let mut spec = AsarPatchSpec::new();
@@ -562,7 +562,7 @@ fn legacy_disabled_mode_or_partial_root_cannot_skip_a_required_bundle_signature(
             None,
             MacosBundleSyncMode::Disabled,
             "disabled",
-            "community",
+            "unlocked",
             "fixture",
             &b.sig,
             &b.audit,

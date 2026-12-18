@@ -1,7 +1,7 @@
 //! Real two-independent-OS-process integration test verifying:
 //! 1. Kernel-enforced cross-process, cross-flavor `TargetLockGuard` mutual exclusion (`LockFileEx` / `flock`)
 //!    between two distinct OS PIDs, including human-readable owner metadata diagnostics and clean release on exit.
-//! 2. Cross-process crash handover: Process A (`community`) commits via `ReplaceFileW` and exits at
+//! 2. Cross-process crash handover: Process A (`unlocked`) commits via `ReplaceFileW` and exits at
 //!    `CrashPoint::AfterTerminalBeforeAudit`; Process B (`custom-edition`) acquires the lock, re-reads
 //!    the shared journal, preserves Process A's committed files, syncs `BackupSet.last_patched_files`,
 //!    writes idempotent per-file JSONL audit records, and cleans temporary artifacts.
@@ -123,7 +123,7 @@ fn child_hold_lock_and_wait() {
 
     let shared = SharedStateRoot::with_base_dir(shared_dir);
     let _guard = shared
-        .try_acquire_lock(&app_root, "community", "tx-mp-hold", "localize")
+        .try_acquire_lock(&app_root, "unlocked", "tx-mp-hold", "localize")
         .expect("child process should acquire OS target lock");
 
     let ready_tmp = ready_file.with_extension("tmp");
@@ -137,7 +137,7 @@ fn child_hold_lock_and_wait() {
     // Lock releases automatically when `_guard` drops and child process exits.
 }
 
-/// Child helper 2: commits a real 2-file versioned ASAR+EXE patch as flavor `community`
+/// Child helper 2: commits a real 2-file versioned ASAR+EXE patch as flavor `unlocked`
 /// and aborts immediately after persisting `COMMITTED` (before audit & temp cleanup).
 #[test]
 #[ignore]
@@ -162,7 +162,7 @@ fn child_commit_then_crash_before_audit() {
     spec.replace("dist/main.js", "const s = '你好';".as_bytes().to_vec());
 
     let lock = shared
-        .try_acquire_lock(&app_root, "community", "tx-mp-crash-commit", "localize")
+        .try_acquire_lock(&app_root, "unlocked", "tx-mp-crash-commit", "localize")
         .expect("child 2 should acquire OS lock");
     let err = tx_engine::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
         execute_versioned_asar_patch(
@@ -172,7 +172,7 @@ fn child_commit_then_crash_before_audit() {
             None,
             &[],
             "tx-mp-crash-commit",
-            "community",
+            "unlocked",
             "cross-process commit crash test",
             &sig,
             &audit,
@@ -245,7 +245,7 @@ fn two_independent_os_processes_enforce_target_lock_and_cross_process_crash_hand
                 "owner info should include child PID {child_pid}, got: {owner}"
             );
             assert!(
-                owner.contains("community"),
+                owner.contains("unlocked"),
                 "owner info should include flavor: {owner}"
             );
             assert!(

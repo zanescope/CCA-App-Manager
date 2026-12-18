@@ -275,8 +275,8 @@ pub(super) fn portal(
     let Some(p) = source.filter(|p| p.enabled) else {
         return Ok((None, account));
     };
-    if flavor_id.eq_ignore_ascii_case("community") {
-        return Err("community builds cannot enable clientPortal");
+    if flavor_id.eq_ignore_ascii_case(super::identity::default_flavor_id()) {
+        return Err("clientPortal requires an explicit distributor ID");
     }
     let id = p
         .portal_id

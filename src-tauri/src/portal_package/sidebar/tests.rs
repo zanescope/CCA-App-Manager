@@ -396,12 +396,12 @@ fn local_status_navigation_dispatches_only_the_paired_packages_fixed_action() {
 }
 
 #[test]
-fn community_and_disabled_clients_have_no_sidebar_package() {
+fn default_build_and_disabled_clients_have_no_sidebar_package() {
     let mut flavor = flavor();
     assert!(export(&flavor, PortalClient::Antigravity).is_err());
     flavor.client_portal.as_mut().unwrap().clients.claude = false;
     assert!(export(&flavor, PortalClient::Claude).is_err());
-    flavor.flavor_id = "community".into();
+    flavor.flavor_id = workbench::default_flavor_id().into();
     assert!(export(&flavor, PortalClient::Codex).is_err());
 }
 
@@ -466,7 +466,7 @@ fn codex_sidebar_cli_installs_and_removes_without_editing_the_source_package() {
 }
 
 #[test]
-fn codex_native_mcp_plugin_installs_zero_node_command_and_blocks_community() {
+fn codex_native_mcp_plugin_installs_zero_node_command_and_blocks_default_build() {
     let tmp = tempdir().unwrap();
     let coordinator = workbench::coordinator::OperationCoordinator::new(
         workbench::SharedStateRoot::with_base_dir(tmp.path().join("state")),
@@ -475,15 +475,15 @@ fn codex_native_mcp_plugin_installs_zero_node_command_and_blocks_community() {
         "fixture",
     );
 
-    let mut community = flavor_with_saved_provider();
-    community.flavor_id = "community".into();
-    community
+    let mut default_build = flavor_with_saved_provider();
+    default_build.flavor_id = workbench::default_flavor_id().into();
+    default_build
         .client_portal
         .as_mut()
         .unwrap()
         .presentations
         .codex = Some(crate::flavor::PortalPresentation::Sidebar);
-    assert!(crate::portal::install_codex_native_mcp_plugin(&community, &coordinator).is_err());
+    assert!(crate::portal::install_codex_native_mcp_plugin(&default_build, &coordinator).is_err());
 
     let without_sidebar = flavor_with_saved_provider();
     assert!(

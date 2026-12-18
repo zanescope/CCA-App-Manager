@@ -978,7 +978,7 @@ mod tests {
             tx_engine::SharedStateRoot::with_base_dir(base.join("shared")),
             crate::path_guard::PathGuard::empty(),
             crate::audit_store::AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let empty = serde_json::json!({
             "detected": false, "installKind":"not-found", "hasBackup":false, "cliDetected":false,

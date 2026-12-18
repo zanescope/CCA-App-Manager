@@ -41,7 +41,7 @@ fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
         &managed_bin,
         &path_store,
         "cli-codex-1",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -68,7 +68,7 @@ fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
         &managed_bin,
         &path_store,
         "cli-codex-2",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -102,7 +102,7 @@ fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
         &managed_bin,
         &path_store,
         "cli-claude-1",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -115,7 +115,7 @@ fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
         "codex-cli",
         &path_store,
         "cli-codex-uninst",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -134,7 +134,7 @@ fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
         "claude-cli",
         &path_store,
         "cli-claude-uninst",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -166,7 +166,7 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
     let zip_sha = sha256_hex(&zip_bytes);
 
     let holder = shared
-        .try_acquire_lock(&dest_root, "community", "holder-1", "first-install")
+        .try_acquire_lock(&dest_root, "unlocked", "holder-1", "first-install")
         .unwrap();
 
     // Concurrent caller trying to install to the same non-existent directory hits the exact same lock!
@@ -184,7 +184,7 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
         &dest_root,
         &[],
         "contender-2",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -230,7 +230,7 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
         },
         &driver,
         "native-tx-1",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -257,7 +257,7 @@ fn suite_e4_pre_creation_lock_race_and_native_installer_lost_exit_status() {
         },
         &driver,
         "native-tx-2",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -329,7 +329,7 @@ fn desktop_handoff_rechecks_only_the_pinned_product_and_never_relaunches() {
             },
             &driver,
             tx,
-            "community",
+            "unlocked",
             &audit,
         )
     };
@@ -350,7 +350,7 @@ fn desktop_handoff_rechecks_only_the_pinned_product_and_never_relaunches() {
     foreign["productId"] = "claude".into();
     fs::write(&journal, serde_json::to_vec(&foreign).unwrap()).unwrap();
     let recheck = |observed: Option<&str>| {
-        reconcile_desktop_handoff(&shared, "codex", "community", &audit, || {
+        reconcile_desktop_handoff(&shared, "codex", "unlocked", &audit, || {
             Ok(observed.map(str::to_owned))
         })
     };
@@ -375,7 +375,7 @@ fn desktop_handoff_rechecks_only_the_pinned_product_and_never_relaunches() {
     assert_eq!(recheck(Some("2.0")).unwrap(), None);
     assert_eq!(driver.0.load(Ordering::SeqCst), 2);
     let forget = |absent| {
-        installer::native_installer::forget_removed_desktop(&shared, "codex", "community", || {
+        installer::native_installer::forget_removed_desktop(&shared, "codex", "unlocked", || {
             Ok(absent)
         })
         .unwrap()
@@ -430,7 +430,7 @@ fn p1_f_cli_first_install_refuses_preexisting_same_name_same_byte_binary() {
         &managed_bin,
         &path_store,
         "cli-same-bytes-foreign",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -476,7 +476,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
         &dest,
         &[],
         "p2a-v1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -497,7 +497,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
         &dest,
         &[],
         "p2a-v2",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterOldMovedBeforeNewPublished,
@@ -514,7 +514,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
     assert!(dest.is_dir() && !old_backup.exists() && !staging_dir.exists());
 
     let lock = shared
-        .try_acquire_lock(&dest, "community", "p2a-rec", "recover")
+        .try_acquire_lock(&dest, "unlocked", "p2a-rec", "recover")
         .unwrap();
     let rec = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -576,7 +576,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
         },
         &driver,
         "native-p2b-transient-fail",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -604,7 +604,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
         },
         &driver,
         "native-p2b-retry",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -664,7 +664,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_a,
         &path_store,
         "cli-a-1",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -685,7 +685,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_b,
         &path_store,
         "cli-move-dir",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -708,7 +708,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_a,
         &path_store,
         "cli-rename-bin",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap_err();
@@ -735,7 +735,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_a,
         &path_store,
         "cli-upg-crash",
-        "community",
+        "unlocked",
         &audit,
         installer::CliInstallFault::MidFileCommitBeforeCommitted,
     )
@@ -767,7 +767,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_a,
         &path_store,
         "cli-upg-retry",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -812,7 +812,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_c,
         &path_store,
         "cli-fresh-crash",
-        "community",
+        "unlocked",
         &audit,
         installer::CliInstallFault::MidFileCommitBeforeCommitted,
     )
@@ -837,7 +837,7 @@ fn p1_6_cli_upgrade_target_change_and_committing_wal_recovery() {
         &dir_c,
         &path_store,
         "cli-fresh-retry",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -896,7 +896,7 @@ fn p2_2_cli_single_read_uses_one_open_and_matching_verified_bytes_for_wal_and_re
         &managed_bin,
         &path_store,
         "cli-single-read-1",
-        "community",
+        "unlocked",
         &audit,
     )
     .unwrap();
@@ -962,7 +962,7 @@ fn exit_zero_does_not_certify_an_unchanged_version_or_block_a_manual_retry() {
             },
             &driver,
             tx,
-            "community",
+            "unlocked",
             &audit,
         );
         assert!(matches!(result, Err(InstallerError::PreconditionFailed(_))));

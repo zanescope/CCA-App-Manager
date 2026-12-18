@@ -172,7 +172,7 @@ fn native_service_exports_require_a_matching_placement_host_and_fixed_safe_previ
         .push(PortalHostPlacement::CodexNativeMenu);
     assert!(export(&config, PortalClient::Claude).is_err());
     assert!(export(&config, PortalClient::Antigravity).is_err());
-    config.flavor_id = "community".into();
+    config.flavor_id = workbench::default_flavor_id().into();
     assert!(export(&config, PortalClient::Codex).is_err());
     config.flavor_id = "bad\"\nreturn".into();
     assert!(export(&config, PortalClient::Codex).is_err());

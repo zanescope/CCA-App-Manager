@@ -1,13 +1,14 @@
 name: Release (Cross-Platform Auditable Build & Provenance)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       release_tag:
         description: "Existing release tag to build (e.g. v1.0.0)"
+        required: true
+        type: string
+      approved_commit:
+        description: "Full commit SHA explicitly approved for this release draft"
         required: true
         type: string
       intel_macos:
@@ -21,29 +22,38 @@ permissions:
   attestations: write
 
 concurrency:
-  group: release-refs/tags/${{ inputs.release_tag || github.ref_name }}
+  group: release-refs/tags/${{ inputs.release_tag }}
   cancel-in-progress: false
 
 jobs:
   source:
-    name: Pin the release tag
+    name: Check the tag against the approved commit
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ inputs.release_tag || github.ref_name }}
-          persist-credentials: false
-      - id: source
+      - name: Validate release inputs
         env:
-          TAG: ${{ inputs.release_tag || github.ref_name }}
+          TAG: ${{ inputs.release_tag }}
+          APPROVED: ${{ inputs.approved_commit }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]
+          [[ "$APPROVED" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+          persist-credentials: false
+      - id: source
+        env:
+          TAG: ${{ inputs.release_tag }}
+          APPROVED: ${{ inputs.approved_commit }}
+        run: |
+          set -euo pipefail
           commit=$(git rev-parse HEAD)
+          test "$commit" = "$APPROVED"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "Building $TAG from $commit" >> "$GITHUB_STEP_SUMMARY"
 
@@ -151,7 +161,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev rpm squashfs-tools zstd
           sudo apt-get install -y libfuse2t64 || true
       - run: npm ci
-      - name: Build community release bundle (${{ matrix.label }})
+      - name: Build release bundle (${{ matrix.label }})
         shell: bash
         env:
           NO_STRIP: "true"
@@ -162,7 +172,7 @@ jobs:
             umask 077
           fi
           npm run tauri:build -- --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --ci -- --locked
-      - name: Inspect the community app in the read-only macOS disk image
+      - name: Inspect the app in the read-only macOS disk image
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -207,7 +217,7 @@ jobs:
       - name: Confirm the tag still points to the tested commit
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ inputs.release_tag || github.ref_name }}
+          ref: refs/tags/${{ inputs.release_tag }}
           persist-credentials: false
       - name: Check the source and isolate release files
         env:
@@ -233,11 +243,10 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: release-assets/*
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+      - name: Prepare a GitHub Release draft for manual review
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ inputs.release_tag }}
           draft: true
           generate_release_notes: true
           files: release-assets/*

@@ -13,7 +13,7 @@
 ```mermaid
 flowchart LR
     UP["官方上游<br/>(Anthropic / OpenAI / Google)"] -->|定时探测 + 流式 SHA-256| ACT["公开 GitHub 镜像仓<br/>GitHub Actions (免费)"]
-    ACT -->|轨道 1: 原样归档| GHR["GitHub Releases + catalog.json<br/>(开源社区版直连 / 第三方 GitHub 代理前缀)"]
+    ACT -->|轨道 1: 原样归档| GHR["GitHub Releases + catalog.json<br/>(管理器直连 / 第三方 GitHub 代理前缀)"]
     ACT -->|轨道 2 · 阶段 1: \$0 流量费| R2["Cloudflare R2<br/>(10 GB 免费 / 零出站费)"]
     ACT -.->|轨道 2 · 阶段 2: 可选放量| CNS3["国内 S3 兼容存储<br/>(阿里云 OSS / 腾讯云 COS)"]
 
@@ -42,7 +42,7 @@ flowchart LR
 
 ## 快速部署步骤
 
-### 轨道 1：\$0 搭建公开 GitHub 镜像搬运仓（适合社区版）
+### 轨道 1：\$0 搭建公开 GitHub 镜像搬运仓
 
 1. 在你的 GitHub 账号下新建一个**公开仓库**（例如 `your-org/cca-app-mirror`——公开仓享有免费不限分钟的标准 GitHub Actions 与单文件 ≤ 2 GiB 的 Releases 免费托管）。
 2. 将本目录（`mirror-kit/`）中的 `scripts/`、`worker/`、`upstream-sources.example.json`（改名为 `upstream-sources.json`）与 `workflows/sync-mirror.example.yml`（放到 `.github/workflows/sync-mirror.yml`）复制到新仓。

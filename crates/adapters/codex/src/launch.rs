@@ -34,7 +34,7 @@ pub const PORTABLE_LAUNCHER_MARKER: &[u8] = b"CCA_PORTABLE_LAUNCHER_V1_4e7b9a21"
 pub const PORTABLE_LAUNCH_CONFIG_NAME: &str = "cca-portable-launch.txt";
 
 /// Dedicated PE section names reserved for portable wrapper launchers (both CCA's
-/// `.ccalnch` and community `.camlnch` launchers).
+/// `.ccalnch` and legacy `.camlnch` launchers).
 const LAUNCHER_PE_SECTIONS: [&[u8; 8]; 2] = [b".ccalnch", b".camlnch"];
 
 /// Maximum executable size inspected for embedded fallback markers (real Electron

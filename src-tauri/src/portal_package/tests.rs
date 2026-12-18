@@ -349,9 +349,9 @@ fn saved_provider_directory_entries_bind_the_client_and_describe_the_matching_fa
 }
 
 #[test]
-fn disabled_clients_community_empty_catalog_and_invalid_destinations_cannot_export() {
+fn disabled_clients_default_build_empty_catalog_and_invalid_destinations_cannot_export() {
     let mut config = flavor();
-    config.flavor_id = "community".into();
+    config.flavor_id = workbench::default_flavor_id().into();
     for client in [
         PortalClient::Codex,
         PortalClient::Claude,

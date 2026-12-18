@@ -248,7 +248,7 @@
       "frontendPassed": 114,
       "chromiumDomSuitesPassed": 8,
       "frontendProductionBuildPassed": true,
-      "strictClippyCommunityAndCustomPassed": true
+      "strictClippyDefaultAndCustomPassed": true
     },
     "result": "passed for Windows native package publication and same-window use with a synthetic account"
   },
@@ -316,7 +316,7 @@
       "frontendPassed": 121,
       "chromiumDomSuitesPassed": 8,
       "frontendProductionBuildPassed": true,
-      "strictClippyCommunityAndCustomPassed": true
+      "strictClippyDefaultAndCustomPassed": true
     },
     "result": "Passed account-only packaging and Windows CCA entry coverage",
     "pending": ["Antigravity App host-side route switching", "Production provider authorization and amounts"]

@@ -19,7 +19,7 @@ fn uninstall_fixture(
         SharedStateRoot::with_base_dir(base.canonicalize().unwrap().join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(profile.join("config.toml"));
     coordinator
@@ -264,7 +264,7 @@ fn suite_e2_codex_portable_zip_install_localize_upgrade_handoff_and_safe_uninsta
         SharedStateRoot::with_base_dir(base.join("shared_state")),
         guard,
         AuditStore::open(base.join("audit").join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(config_path.clone());
 
@@ -495,7 +495,7 @@ fn p1_c_uninstall_after_audit_before_post_hook_and_after_record_before_marker_re
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone())
     };
@@ -706,7 +706,7 @@ fn l4_uninstall_refuses_deleting_codex_home_containing_coexisting_store_portable
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
 
@@ -813,7 +813,7 @@ fn l4_concurrent_publish_lock_and_post_preview_coexisting_install_blocked() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
 
@@ -850,7 +850,7 @@ fn l4_concurrent_publish_lock_and_post_preview_coexisting_install_blocked() {
             .shared_state
             .try_acquire_lock(
                 &codex_home,
-                "community",
+                workbench::default_flavor_id(),
                 "other-clone-tx",
                 "codex-portable-clone-parent",
             )
@@ -928,7 +928,7 @@ fn p1_1_l4_uninstall_blocks_published_unregistered_custom_copy_under_codex_home(
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone())
     };
@@ -1061,7 +1061,7 @@ fn p2_3_interrupted_uninstall_after_files_deleted_finalizes_cleanly_even_after_n
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone())
     };

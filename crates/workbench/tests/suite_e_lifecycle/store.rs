@@ -49,7 +49,7 @@ fn m2_2h_portable_clone_writes_owned_files_and_launch_spawner_enforces_isolation
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path);
 
@@ -257,7 +257,7 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         SharedStateRoot::with_base_dir(base.join("shared_unverified")),
         guard_unverified,
         AuditStore::open(base.join("audit_unverified.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
 
@@ -369,7 +369,7 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         SharedStateRoot::with_base_dir(base.join("shared_broken_clone")),
         broken_guard,
         AuditStore::open(base.join("audit_broken_clone.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
     let broken_clone_err = broken_coord
@@ -418,7 +418,7 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         SharedStateRoot::with_base_dir(base.join("shared_exe_only")),
         guard_exe_only,
         AuditStore::open(base.join("audit_exe_only.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone())
     .with_signature_verifiers(
@@ -484,7 +484,7 @@ fn m2_2h_official_store_dual_exe_blockmap_clone_localize_launch_upgrade_and_chat
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path)
     .with_signature_verifiers(sig_registry);
@@ -767,7 +767,7 @@ fn m2_2h_p1_running_chatgpt_exe_blocks_cross_copy_shared_wal_without_mutating_co
         SharedStateRoot::with_base_dir(shared_dir.clone()),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
 
@@ -1027,7 +1027,7 @@ fn m2_2h_p2_legacy_registered_store_copy_without_managed_record_upgrades_in_plac
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"));
 
@@ -1219,7 +1219,7 @@ fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_
             shared_root.clone(),
             guard,
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(codex_home.join("config.toml"))
         .with_signature_verifiers(
@@ -1360,7 +1360,12 @@ fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_
     //     `dir-publish.json` MUST remain on disk so the subsequent recovery retries cleanly!
     {
         let lock = shared_root
-            .try_acquire_lock(&portable_dest, "community", "tx-fail-clean", "test")
+            .try_acquire_lock(
+                &portable_dest,
+                workbench::default_flavor_id(),
+                "tx-fail-clean",
+                "test",
+            )
             .unwrap();
         let failing_cleanup = |_lk: &electron_state::TargetLockGuard| -> Result<(), String> {
             Err("simulated transient store-provenance lock".into())
@@ -1536,7 +1541,7 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
         SharedStateRoot::with_base_dir(base.join("shared_no_store")),
         guard_no_store,
         AuditStore::open(base.join("audit_no_store.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"));
     let guidance_err = coord_no_store
@@ -1586,7 +1591,7 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_backfills_provenance_from_verified_store_
         SharedStateRoot::with_base_dir(base.join("shared_with_store")),
         guard_with_store,
         AuditStore::open(base.join("audit_with_store.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"))
     .with_signature_verifiers(
@@ -1706,7 +1711,7 @@ fn m2_2h_p2_install_root_terminal_wal_audit_replay_holds_finishing_quit_block() 
         shared_root.clone(),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"));
     let stopped = StaticProbe(vec![]);
@@ -1946,7 +1951,7 @@ fn m2_2h_p2_legacy_287e3b8_store_clone_recovers_via_registered_install_location_
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"))
     .with_signature_verifiers(
@@ -2015,7 +2020,7 @@ fn m2_2h_p2_zip_upgrade_preflight_wal_audit_replay_holds_finishing_quit_block() 
         shared_root.clone(),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"));
     let stopped = StaticProbe(vec![]);
@@ -2284,7 +2289,7 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
         shared_root.clone(),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"))
     .with_signature_verifiers(
@@ -2435,7 +2440,7 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         shared_root.clone(),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(codex_home.join("config.toml"))
     .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());

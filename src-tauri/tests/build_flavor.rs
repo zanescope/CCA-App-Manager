@@ -71,11 +71,13 @@ fn locked_source() -> Value {
 }
 
 #[test]
-fn community_accepts_custom_endpoints_and_has_no_distributor_presets() {
-    let community = compile(None).unwrap();
-    assert!(community.allow_custom_endpoints && community.always_allow_official_subscription);
-    assert_eq!(community.flavor_id, "community");
-    assert!(community.allowed_endpoint_hosts.is_empty() && community.presets.is_empty());
+fn default_build_accepts_custom_endpoints_and_has_no_distributor_presets() {
+    let default_build = compile(None).unwrap();
+    assert!(
+        default_build.allow_custom_endpoints && default_build.always_allow_official_subscription
+    );
+    assert_eq!(default_build.flavor_id, workbench::default_flavor_id());
+    assert!(default_build.allowed_endpoint_hosts.is_empty() && default_build.presets.is_empty());
 }
 
 #[test]
@@ -219,7 +221,7 @@ fn malformed_or_ambiguous_policies_fail_closed() {
 #[test]
 fn desktop_policy_matches_the_public_projection_of_its_build_input() {
     // Cargo tests run with the build environment. The same assertion verifies downstream locked
-    // builds and the default community executable, including changes to a watched file in place.
+    // builds and the default executable, including changes to a watched file in place.
     let input = std::env::var_os("CCA_FLAVOR_CONFIG");
     let logo = std::env::var_os("CCA_FLAVOR_LOGO_PATH");
     let expected = flavor_config::compile_from_paths(

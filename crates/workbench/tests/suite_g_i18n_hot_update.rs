@@ -96,7 +96,7 @@ fn make_coordinator(
         SharedStateRoot::with_base_dir(root.join("state")),
         guard,
         AuditStore::open(root.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
 }
 

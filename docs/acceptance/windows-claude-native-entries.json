@@ -226,7 +226,7 @@
       "lockedDesktopIgnoredByDefault": 7,
       "windowsAclAndPipeTestsPassedOutsideSandbox": true,
       "claudeGuidePackageTestPassed": true,
-      "strictClippyOnCommunityAndLockedBuildsPassed": true,
+      "strictClippyOnDefaultAndLockedBuildsPassed": true,
       "nodePassed": 30,
       "frontendPassed": 120,
       "chromiumAntigravityDomSuitesPassed": 8,
@@ -268,7 +268,7 @@
     "frontendPassed": 113,
     "chromiumDomSuitesPassed": 8,
     "frontendProductionBuildPassed": true,
-    "strictClippyCommunityAndCustomPassed": true
+    "strictClippyDefaultAndCustomPassed": true
   },
   "cleanup": {
     "originalClaudeWindowPreserved": true,
@@ -383,7 +383,7 @@
       "nodePassed": 40,
       "frontendPassed": 123,
       "chromiumDomScenariosPassed": 9,
-      "strictCommunityAndLockedClippyPassed": true,
+      "strictDefaultAndLockedClippyPassed": true,
       "nativeWebView2": {
         "rendererPolicyHelpInUiAndReadme": true,
         "managedMcpConfigurationUnchanged": true,

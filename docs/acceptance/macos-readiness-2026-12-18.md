@@ -20,7 +20,7 @@
 | Claude Desktop | 同记录的 `macosClaudeBundleDiscovery` 覆盖系统和用户目录夹具。部分 Rust 包曾在 WSL 上检查两个 Darwin 目标 | 官方 Mac 包实样、双归档实际布局、Team ID、受限权限、Cowork、1P 和 3P 的真实数据目录 |
 | Antigravity | 同记录的 `macosAntigravityBundleDiscovery` 在 Windows 上解包过两架构的 App `2.38.0`，两份 ASAR 摘要相同，做过离线补丁规划 | 当前两架构 App 的摘要、Framework、实际启动、网关和已登录插件面板。IDE 单列 |
 | 最新 Windows 工作 | [桌面译文](desktop-localization-audit-2026-12-17.md)、[界面复核](desktop-localization-surfaces-2026-12-17.md)、[增量缓存](client-persistent-analysis-2026-12-17.md)、[安装与更新](client-architecture-2026-12-16.md)、[卸载保护](uninstall-clean-2026-12-18.md) | Windows 的 Codex 26.1209 / 26.1212、Claude 19.9903.1、Antigravity 2.40.0 仅作对照。Mac 对同版本也要重取原包摘要、启动证据和数据保留结果 |
-| CCA 自身 | [CI](../../.github/workflows/ci.yml) 包含 macos-latest 工作区及定制版契约。[发布流程](../../.github/workflows/release.yml) 配置了 arm64、x64 社区版 DMG，汇总校验和与来源证明 | 当前快照的双架构构建和运行、定制版实际打包、Apple 签名与公证策略、下载后首次启动。工作流定义不能证明构建已通过 |
+| CCA 自身 | [CI](../../.github/workflows/ci.yml) 包含 macos-latest 工作区及定制构建契约。[发布流程](../../.github/workflows/release.yml) 配置了 arm64 和 x64 两种 DMG，汇总校验和与来源证明 | 当前快照的双架构构建和运行、定制构建实际打包、Apple 签名与公证策略、下载后首次启动。工作流定义不能证明构建已通过 |
 
 ## 2. 写入前优先处理
 
@@ -44,19 +44,19 @@ P1 影响对应用户流程。建议先保证入口准确、操作可撤销，�
 | P1-1 下载与安装 | [镜像示例](../../mirror-kit/upstream-sources.example.json)里的 Codex 只有 arm64 ZIP，Antigravity 两架构均是 ZIP，Claude 两架构指向同一 universal DMG。示例不代表线上库存。[动作策略](../../crates/workbench/src/installer_trust.rs#L111)和[扩展名](../../crates/workbench/src/download.rs#L209)仅让匹配架构、可信固定清单的原生 DMG/PKG 进入[系统打开](../../src-tauri/src/portal.rs#L400) | 核对实际发布目录、平台与包内架构、产品、版本、摘要和签名。ZIP 目前按下载后手动安装验，明确 Intel 缺项。若要一键更新，另补保留链接、可执行位、来源属性及回滚的包级发布。分清下载完成、已打开、安装已确认 |
 | P1-2 安装后对账 | [Codex 版本查询](../../crates/workbench/src/installer_trust.rs#L278)无条件查 Windows Store，[非 Windows 为空](../../crates/workbench/src/store_upgrade.rs#L551)。[扫描](../../crates/workbench/src/scan.rs#L94)主要用 ASAR 内部版本。原生[安装意图](../../crates/engines/installer/src/native_installer.rs#L155)在再次发起时对账 | 增加 Mac 原生发现，核对 `CFBundleShortVersionString`、`CFBundleVersion`、ASAR 与源版本。补取消拖装、只挂载、安装后重扫、重启、旧版拒绝、多安装及升级后的状态收尾。防止把同名旧包当新包 |
 | P1-3 原生卸载与路径 | [受管卸载](../../crates/workbench/src/coordinator/lifecycle.rs#L867)没传[原生驱动](../../crates/engines/installer/src/uninstall.rs#L1068)。深清另走文件列表。部分 [Windows 目录规则](../../crates/workbench/src/deep_clean/roots.rs#L95)和[注册表文案](../../src/features/lifecycle/DeepCleanSection.tsx#L389)仍可出现在 Mac 路径上 | 区分受管、外部安装及单独 CLI 的卸载入口。按平台筛选候选，核对 Library 内 1P、3P、IDE、缓存、VM、历史和自定义目录归属。默认保留个人数据，避免把备份一起清掉 |
-| P1-4 定制版轻量入口 | [打包检查](../../scripts/check-portal-bundle.mjs#L23)仅 Win/Linux 允许 portal 配置。Mac 的 [Opened](../../src-tauri/src/lib.rs#L312) 进入[只接受 cca 的收件箱](../../src-tauri/src/connections.rs#L271)。[静态包](../../src-tauri/src/portal_package.rs#L46)、[Node 侧栏](../../src-tauri/src/portal_package/sidebar/navigation.cjs#L9)及[原生 MCP](../../src-tauri/src/cli_helpers.rs#L413)仍可能提供 `cca-portal://` 链接 | 首版可改为经过发行版校验的 `cca://` 主窗口预览，并隐藏没有接收端的动作。若要求独立轻窗，则连同打包、分发、事件路由和窗口生命周期一起补齐。既有 Services 走 `cca://`，可独立验 |
+| P1-4 定制构建轻量入口 | [打包检查](../../scripts/check-portal-bundle.mjs#L23)仅 Win/Linux 允许 portal 配置。Mac 的 [Opened](../../src-tauri/src/lib.rs#L312) 进入[只接受 cca 的收件箱](../../src-tauri/src/connections.rs#L271)。[静态包](../../src-tauri/src/portal_package.rs#L46)、[Node 侧栏](../../src-tauri/src/portal_package/sidebar/navigation.cjs#L9)及[原生 MCP](../../src-tauri/src/cli_helpers.rs#L413)仍可能提供 `cca-portal://` 链接 | 首版可改为经过发行版校验的 `cca://` 主窗口预览，并隐藏没有接收端的动作。若要求独立轻窗，则连同打包、分发、事件路由和窗口生命周期一起补齐。既有 Services 走 `cca://`，可独立验 |
 | P1-5 Claude 会话 | [连接编排](../../crates/workbench/src/coordinator/connections.rs#L585)只在 Windows 定位 1P 根，Mac 不会运行 Desktop 1P ↔ 3P 的 Code 会话同步 | 实机确认账户、组织、项目目录和索引格式，补冲突、删除标记、并发追加与失败可见性，或明确两边历史分开。Claude Code CLI 自身的会话续接单独验 |
 | P1-6 Antigravity 状态 | [普通网关](../../crates/engines/connections/src/profiles/antigravity.rs)的依据是 Windows 2.40.0。[状态与切换](../../crates/workbench/src/coordinator/connections.rs#L346)还会尝试同步[注入插件元数据](../../crates/workbench/src/coordinator/antigravity_portal.rs#L134)，[插件专用密钥](../../crates/engines/connections/src/vault.rs#L119)的非 Windows 写删为空操作 | 给插件专用同步加平台与能力判断，避免生成无效密钥引用。单独验常规 Keychain 与客户端网关。另查[默认缓存根](../../crates/adapters/antigravity/src/lib.rs#L218)同时含 App 和 IDE 时，汉化、还原是否越过用户选择 |
 | P1-7 版本兼容 | [规则](../../crates/workbench/src/compatibility_feed.rs#L47)按应用、版本和可选主 ASAR 摘要匹配，没有 OS、架构或 Claude 副包字段。[恢复](../../crates/workbench/src/compatibility/reconcile.rs#L176)仅限制进程内插件为 Windows，语言自动恢复仍可运行 | 分开记录平台实测结论，防止 Windows 的版本级“已验证”在 Mac 被误读。必要时细化规则，保留本机签名、权限和结构检查。验证同版本不同包、升级覆盖、移位、改名、禁用恢复和手动还原 |
 | P1-8 CLI 与界面 | [Codex CLI](../../crates/adapters/codex/src/lib.rs#L111)只查 PATH，[Claude Code](../../crates/adapters/claude/src/lib.rs#L190)有用户目录和 Homebrew 回退。[入口页摘要](../../src/features/connections/ClientPortalPage.tsx#L237)只看进程内标记，可能显示“未装配置插件” | 以 Finder 启动的正式包验证可执行位置、权限、配置根与实际调用一致。列清 CLI 发现、下载和安装各自支持范围。分开显示平台不支持、未安装、外部插件无法检测 |
-| P1-9 对外分发 | [发布工作流](../../.github/workflows/release.yml)构建社区版双架构 DMG，仓库中未见该流程配置 Developer ID 签名、公证、装订及下载后的系统验收。[默认配置](../../src-tauri/tauri.conf.json)共用应用标识和协议 | 确定最低系统版本、Intel 支持等级、社区与定制版能否并存。独立核验 CCA 的签名、公证、图标、版本和升级。内部试验包明确渠道限制。发布证明、CCA 分发签名、第三方原包验签和本地修改后的重签分别留证 |
+| P1-9 对外分发 | [发布工作流](../../.github/workflows/release.yml)构建管理器的双架构 DMG，仓库中未见该流程配置 Developer ID 签名、公证、装订及下载后的系统验收。[默认配置](../../src-tauri/tauri.conf.json)共用应用标识和协议 | 确定最低系统版本、Intel 支持等级、默认构建与定制构建能否并存。独立核验 CCA 的签名、公证、图标、版本和升级。内部试验包明确渠道限制。发布证明、CCA 分发签名、第三方原包验签和本地修改后的重签分别留证 |
 | P2-1 自动化覆盖 | [恢复用例](../../crates/workbench/src/compatibility/reconcile.rs#L5)、[桌面深度核验](../../src-tauri/tests/deep_verification_webview.rs)、[轻窗](../../src-tauri/tests/local_portal_webview.rs)、[协议派发](../../src-tauri/tests/desktop_protocol_delivery.rs)、[历史核验脚本](../../scripts/check-uninstall-history.mjs)均有 Windows 专项 | 补 Mac 恢复夹具、WKWebView、签名包、历史前缀校验和性能脚本。临时目录遇到系统路径别名时，先正规化测试根，保留业务路径校验。将实际运行数和跳过项一起记录 |
 
 ## 4. Mac 首轮环境与执行顺序
 
 | 轮次 | 环境 | 退出条件 |
 | --- | --- | --- |
-| A 原件与管理器 | Apple Silicon 原生 arm64，独立标准用户，当前系统，社区版和锁定测试版分开安装。先用系统工具采样，再启动 CCA | 取得两种管理器的构建与首次启动结果、三端原包清单、进程样本及所有阻断原因。没有历史偏好、旧备份和真实凭据参与 |
+| A 原件与管理器 | Apple Silicon 原生 arm64，独立标准用户，当前系统，分别安装默认构建和锁定配置的测试包。先用系统工具采样，再启动 CCA | 记录两种配置的构建与首次启动结果、三端原包清单、进程样本及所有阻断原因。没有历史偏好、旧备份和真实凭据参与 |
 | B 隔离验证 | 仅用可丢弃的客户端、合成历史和测试凭据。覆盖 `~/Applications`、`/Applications`、两处并存、不可写目录、带空格及中文路径、区分与不区分大小写的卷 | P0 按功能解决后再开相应写入，逐端证明成功路径可还原、拒绝路径零改动。测试卸载时隔离整个用户环境，仅换一个应用副本不足以隔离 Library 和钥匙串 |
 | C 跨版本复测 | 同一安装位置准备前一可用版与当前版。另测 Intel 原生 x64、Apple Silicon 上的 x64 CCA，以及决定支持的最低系统版本 | 逐架构列明可安装、只读、可写、可还原的范围。缺物理 Intel 或缺某端官方包时标为未验或不提供，不用转译结果替代原生结果 |
 | D 发布候选 | 用实际分发渠道下载的 DMG，在新的标准用户环境安装。联网服务使用获授权的测试端点和限定预算 | Gatekeeper、首启、升级、协议、凭据延续、客户端升级恢复、卸载和隐私全部有对应结果。对外说明列明不支持项和未验项 |
@@ -97,7 +97,7 @@ done
 
 ### A. 管理器、发现与系统行为
 
-- [ ] **A1 安装与升级**。两种发行版分别检查 DMG、拖入 Applications、首次启动、离线重启、覆盖旧版、移除应用后残留。核对架构、图标、菜单、版本、Bundle ID、URL Types、签名、系统评估和公证结果。保持系统默认保护设置。两个发行版共存时确认由谁接收链接，错版不得消费请求。
+- [ ] **A1 安装与升级**。两种构建配置分别检查 DMG、拖入 Applications、首次启动、离线重启、覆盖旧版、移除应用后残留。核对架构、图标、菜单、版本、Bundle ID、URL Types、签名、系统评估和公证结果。保持系统默认保护设置。若两种配置同时安装，确认由谁接收链接，配置不匹配时须拒绝请求。
 - [ ] **A2 安装识别**。分别放置 `Codex.app` 和 `ChatGPT.app`、`Claude.app`、`Antigravity.app`。测试两处均完整、系统包残缺、仅用户包、空目录、同名错误 ID、Classic 与 `com.google.antigravity-ide`。区分缺失和不完整，核对实际启动位置、备份归属及选中路径。另测旧 `CODEX_HOME/zh-cn-patched` 残留。
 - [ ] **A3 进程守卫**。核对[实际使用的 ps 输出](../../crates/workbench/src/process_guard.rs#L1198)和 UI。覆盖主窗口关闭但未退出、只剩 Helper、Cowork、语言服务、原生 CLI、Node/Bun、多个安装、无法获取路径和权限不足。运行中拒绝冲突写入，取消关闭不修改文件。明确同意后只关闭匹配的隔离目标，复查新进程，保护其他副本与无关进程。
 - [ ] **A4 桌面与隐私**。正式包 WKWebView 验侧栏和底栏、最小窗口、缩放、深浅色、中文输入法、弹窗焦点、键盘导航、⌘ 数字键、⌘⇧P、输入框不抢键、⌘Q、红色关闭按钮、Dock 再打开。提交中拦截退出，取消与进度一致。隐私模式检查路径、端点、密钥、余额、模型、错误和导出日志。
@@ -128,7 +128,7 @@ done
 
 ### D. 客户端入口与替代方案
 
-[前端插件判断](../../src/features/connections/configPlugin.ts#L75)和[恢复逻辑](../../crates/workbench/src/compatibility/reconcile.rs#L176)明确把三端进程内配置插件限定在 Windows。Mac 先验外部入口。原侧栏注入、注入式余额助手、Windows 托盘和进程内热切换如需移植，应另立需求。社区版检查没有定制入口，定制版只验其配置实际开启的能力。
+[前端插件判断](../../src/features/connections/configPlugin.ts#L75)和[恢复逻辑](../../crates/workbench/src/compatibility/reconcile.rs#L176)明确把三端进程内配置插件限定在 Windows。Mac 先验外部入口。原侧栏注入、注入式余额助手、Windows 托盘和进程内热切换如需移植，应另立需求。使用默认配置时，确认没有定制入口。使用定制配置时，只验证配置开启的功能。
 
 - [ ] **D1 系统服务**。按[导出逻辑](../../src-tauri/src/portal_package/mac_services.rs)分别生成 Codex、Claude 的 `.workflow`，在隔离用户的 `~/Library/Services` 安装并启用。只在对应宿主显示，冷、热启动均只进入切回官方预览，取消无写入。移除后重开宿主确认菜单消失。
 - [ ] **D2 Codex**。分开验静态市场、Node 兼容侧栏和[原生 stdio MCP](../../crates/workbench/src/coordinator/codex_native_mcp.rs#L105)。运行市场添加命令并在宿主实际安装，验证管理器关闭后的可用范围、Unix socket 和配对文件权限、失焦清空、隐私心跳及不可用时的提示。移动或升级 CCA 后重验 `.mcp.json` 的绝对路径，验证重复部署、移除插件和本地市场。

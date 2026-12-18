@@ -33,7 +33,7 @@ fn coordinator(root: &Path) -> OperationCoordinator {
         SharedStateRoot::with_base_dir(root.join("state")),
         PathGuard::empty(),
         AuditStore::open(root.join("audit.jsonl")),
-        "community",
+        crate::default_flavor_id(),
     )
 }
 
@@ -506,7 +506,7 @@ fn lock_and_last_process_check_block_before_any_deletion() {
     );
     let lock = coord
         .shared_state
-        .try_acquire_lock(&root, "community", "testing", "install")
+        .try_acquire_lock(&root, crate::default_flavor_id(), "testing", "install")
         .unwrap();
     assert!(run(&probe).is_err());
     let marker = lock.install_state_dir().join("dir-publish.json");
@@ -603,7 +603,7 @@ fn windows_live_previews() {
         SharedStateRoot::default_persistent().unwrap(),
         PathGuard::new(),
         AuditStore::open(tmp.path().join("audit.jsonl")),
-        "community",
+        crate::default_flavor_id(),
     );
     if let Some(path) = crate::default_codex_config_path() {
         coord = coord.with_codex_config_path(path);

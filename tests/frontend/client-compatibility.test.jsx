@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flavorId as defaultFlavorId } from "../../compatibility/policy.json";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { FlavorProvider } from "../../src/app/FlavorContext";
@@ -168,7 +169,10 @@ test("unsupported installations and version restrictions keep existing plugin pr
   expect(localStorage.getItem("cca.ui.autoInstallPlugin.codex")).toBeNull();
 });
 
-test.each([["community", "windows"], ["custom", "macos"]])("no plugin settings for %s on %s", async (flavorId, os) => {
+test.each([
+  ["default build", defaultFlavorId, "windows"],
+  ["custom build", "custom", "macos"],
+])("no plugin settings for %s on %s", async (_, flavorId, os) => {
   ipc.getBuildFlavor.mockResolvedValue({ ...customFlavor, flavorId });
   ipc.scanAllApps.mockResolvedValue({ ...pluginScan, os });
   await act(async () => root.render(<FlavorProvider><App /></FlavorProvider>));

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useFlavor } from "../../app/FlavorContext";
+import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
 import {
@@ -151,8 +152,7 @@ export function LocalizationPage({
       : step1Done
         ? "active"
         : "waiting";
-  const isCommunity = !flavor || flavor.flavorId?.toLowerCase() === "community";
-  const portal = isCommunity ? null : flavor.clientPortal;
+  const portal = clientPortalForBuild(flavor);
   const canInstallAgAppPlugin = Boolean(
     portal?.clients?.antigravity &&
       portal.antigravityAppMcpUrl &&

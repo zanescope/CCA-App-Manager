@@ -94,7 +94,7 @@ jobs:
             ulimit -n 8192 || true
           fi
           cargo test --workspace --locked --no-fail-fast
-      - name: Verify the community feed, signed downloads and offline cache
+      - name: Verify the signed feed, downloads and offline cache
         if: github.event_name == 'push' && github.repository == 'zanescope/CCA-App-Manager'
         run: cargo test --locked -p workbench --lib github_signed_compatibility_roundtrip -- --ignored --nocapture
       - name: Verify the compiled locked distribution and optional client portal

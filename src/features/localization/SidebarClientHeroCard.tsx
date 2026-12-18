@@ -1,5 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
+import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { cleanDisplayPath } from "../../shared/format";
@@ -45,7 +46,7 @@ export function SidebarClientHeroCard({
   codexHeadingRef,
 }: SidebarClientHeroCardProps) {
   const { flavor } = useFlavor();
-  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
+  const portal = clientPortalForBuild(flavor);
   const [pathsOpen, setPathsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const { copiedKey: copiedField, copy: copyField, clear: clearCopied } = useCopyFeedback<"root" | "asar">();
@@ -96,7 +97,7 @@ export function SidebarClientHeroCard({
           ? "原版 · 备份已就绪"
           : "暂无备份";
   const portableHintText =
-    isClaude && !isCommunityFlavor && flavor?.clientPortal?.clients?.claude
+    isClaude && portal?.clients?.claude
       ? "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化，随后即可安装配置插件。"
       : "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化（原商店版不受影响）。";
 

@@ -174,9 +174,12 @@ impl OperationCoordinator {
         config: ClaudePortalConfig,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortalApplyResult, WorkbenchError> {
-        if self.flavor_id.eq_ignore_ascii_case("community") {
+        if self
+            .flavor_id
+            .eq_ignore_ascii_case(crate::default_flavor_id())
+        {
             return Err(WorkbenchError::precondition(
-                "社区开源版禁止植入进程内客户端入口。",
+                "当前构建配置未启用进程内客户端入口。",
             ));
         }
         if !cfg!(windows) {

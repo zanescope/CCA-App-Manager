@@ -52,7 +52,10 @@ pub(crate) fn installation_policy(
     let Some(assets) = installation_assets() else {
         return Ok(None);
     };
-    if flavor.flavor_id.eq_ignore_ascii_case("community") {
+    if flavor
+        .flavor_id
+        .eq_ignore_ascii_case(workbench::default_flavor_id())
+    {
         return Ok(None);
     }
     let Some(portal) = flavor.client_portal.as_ref().filter(|portal| {

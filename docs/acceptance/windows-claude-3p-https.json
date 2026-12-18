@@ -164,7 +164,7 @@
       "maskedAmountFlashFrames": 0
     },
     "windowsRegression": {
-      "communityWorkspaceRustCases": 446,
+      "defaultWorkspaceRustCases": 446,
       "lockedDistributionRustCases": 122,
       "nodePrivacyCases": 40,
       "frontendCases": 123,
@@ -173,7 +173,7 @@
       "isolatedLocalPortalWebViewCases": 4,
       "deepVerificationWebViewPassed": true,
       "nativeDisposableCredentialRoundTripPassed": true,
-      "strictClippyPassed": ["community", "locked"],
+      "strictClippyPassed": ["default", "locked"],
       "environmentRecovery": "The restricted run failed three ACL and local IPC tests, and all three passed in the native rerun. The frontend worker timeout cleared in serial. The DOM suite passed with the same isolated Chrome runner used for the prior acceptance, after the Edge runs timed out."
     },
     "cleanup": {

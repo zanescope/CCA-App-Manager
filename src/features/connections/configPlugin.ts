@@ -1,4 +1,5 @@
 import { useSyncExternalStore, type RefObject } from "react";
+import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { invokeCommand, type AllAppsScanReport, type BuildFlavor } from "../../shared/ipc";
 import type { ConfigPluginAction, PortalClient } from "../../shared/ipc/generated";
 import type { LocalizationController } from "../localization/useLocalization";
@@ -97,13 +98,13 @@ export function resolveConfigPluginOption(
   >,
   codexFocusRef?: RefObject<HTMLSpanElement | null>,
 ): ConfigPluginOption | null {
-  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
-  if (isCommunityFlavor || !scan || scan.os !== "windows") {
+  const portal = clientPortalForBuild(flavor);
+  if (!portal || scan?.os !== "windows") {
     return null;
   }
 
   if (client === "claude-desktop") {
-    if (!flavor.clientPortal?.clients?.claude || !scan.claude.detected) return null;
+    if (!portal.clients?.claude || !scan.claude.detected) return null;
     const asarPath = scan.claude.appAsarPath;
     const supported = Boolean(scan.claude.installKind !== "msix-store" && asarPath);
     return {
@@ -129,8 +130,7 @@ export function resolveConfigPluginOption(
   }
 
   if (client === "codex") {
-    const portal = flavor.clientPortal;
-    if (!portal?.codexInProcessSidebar || !portal.clients?.codex ||
+    if (!portal.codexInProcessSidebar || !portal.clients?.codex ||
         portal.presentations?.codex !== "sidebar" || !scan.codex.detected) return null;
     const asarPath = scan.codex.asarPath;
     const supported = Boolean(scan.codex.installKind === "portable" && asarPath);
@@ -156,7 +156,7 @@ export function resolveConfigPluginOption(
   }
 
   if (client === "antigravity") {
-    if (!flavor.clientPortal?.clients?.antigravity || !scan.antigravity.detected) return null;
+    if (!portal.clients?.antigravity || !scan.antigravity.detected) return null;
     const asarPath = scan.antigravity.asarPath;
     const supported = Boolean(asarPath);
     return {

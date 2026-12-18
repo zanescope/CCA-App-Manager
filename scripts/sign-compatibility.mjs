@@ -225,7 +225,7 @@ function sign() {
       fs.rmSync(tmp, { force: true });
     }
   }
-  console.log("Signed", release.flavorId, "revision", release.revision, "with public key", key);
+  console.log("Signed compatibility revision", release.revision, "with public key", key);
 }
 
 function verify(envelope, allowExpired = false) {
@@ -253,7 +253,7 @@ try {
     sign();
   } else if (["verify", "verify-previous"].includes(command) && input && !output) {
     const release = verify(json(readBytes(input)), command === "verify-previous");
-    console.log("Verified", release.flavorId, "revision", release.revision, "expires", release.expiresAt);
+    console.log("Verified compatibility revision", release.revision, "expires", release.expiresAt);
   } else {
     throw new Error("Expected keygen <private.pem> | sign|stage <release.json> <output> [--catalog file] [--manifest file] [--previous file] | verify <feed.json>");
   }

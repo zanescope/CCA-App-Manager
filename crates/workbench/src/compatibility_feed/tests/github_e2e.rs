@@ -9,8 +9,8 @@ use i18n_pack::{PackLocale, TargetApp};
 #[tokio::test]
 #[ignore = "Downloads the live signed compatibility release and packs over public HTTPS"]
 async fn github_signed_compatibility_roundtrip() {
-    let flavor =
-        std::env::var("CCA_TEST_COMPATIBILITY_FLAVOR").unwrap_or_else(|_| "community".into());
+    let flavor = std::env::var("CCA_TEST_COMPATIBILITY_FLAVOR")
+        .unwrap_or_else(|_| crate::default_flavor_id().into());
     let source = Source::embedded(&flavor)
         .expect("invalid embedded compatibility configuration")
         .expect("build with CCA_COMPATIBILITY_URL and CCA_COMPATIBILITY_PUBLIC_KEY");

@@ -12,7 +12,7 @@ fn scan_timing() {
         SharedStateRoot::default_persistent().unwrap(),
         PathGuard::new(),
         AuditStore::open(dir.path().join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
     for round in 1..=3 {

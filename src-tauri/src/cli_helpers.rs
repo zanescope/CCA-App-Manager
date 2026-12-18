@@ -137,7 +137,7 @@ pub fn maybe_run_cli_helper(args: impl IntoIterator<Item = OsString>) -> Option<
                 let _ = server_dir;
                 let _ = writeln!(
                     io::stderr(),
-                    "Codex native MCP helper is unavailable in community builds."
+                    "Codex native MCP helper is disabled in this build."
                 );
                 Some(2)
             }
@@ -291,7 +291,7 @@ fn is_valid_portal_ident(s: &str, max_len: usize) -> bool {
 
 /// Strictly validate fixed portal routes from `catalog.json`,
 /// matching `sidebar/navigation.cjs::fixedUri` so untrusted widgets or forged catalogs
-/// can never inject arbitrary destinations or community-build routes.
+/// can never inject arbitrary destinations or routes without a configured client portal.
 fn validate_fixed_codex_portal_uri(
     catalog: &CodexMcpCatalog,
     raw_uri: Option<&str>,
@@ -319,7 +319,7 @@ fn validate_fixed_codex_portal_uri(
     if app != "codex"
         || action != expected_action
         || !is_valid_portal_ident(flavor, 64)
-        || flavor.eq_ignore_ascii_case("community")
+        || flavor.eq_ignore_ascii_case(workbench::default_flavor_id())
         || !is_valid_portal_ident(portal, 64)
     {
         return None;

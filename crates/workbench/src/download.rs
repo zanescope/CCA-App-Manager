@@ -1022,7 +1022,7 @@ mod tests {
             SharedStateRoot::with_base_dir(root.join("state")),
             PathGuard::empty(),
             AuditStore::open(root.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         ));
         let weak = Arc::downgrade(&coord);
         let old = Arc::new(std::sync::Mutex::new(String::new()));
@@ -1095,7 +1095,7 @@ mod tests {
             SharedStateRoot::with_base_dir(root.join("state")),
             PathGuard::empty(),
             AuditStore::open(root.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
 
         // Rejects unknown source URL not present in manifest
@@ -1182,7 +1182,7 @@ mod tests {
             SharedStateRoot::with_base_dir(state),
             PathGuard::empty(),
             AuditStore::open(temp.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let downloads = temp.path().join("export");
         let result = coordinator
@@ -1417,7 +1417,7 @@ mod tests {
             SharedStateRoot::with_base_dir(root.join("state")),
             PathGuard::empty(),
             AuditStore::open(audit_path),
-            "community",
+            crate::default_flavor_id(),
         );
         let result = VerifiedInstallerLaunchResult {
             status: NativeInstallStatus::Verified,
@@ -1465,7 +1465,7 @@ mod tests {
             SharedStateRoot::with_base_dir(state_dir),
             PathGuard::empty(),
             AuditStore::open(root.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let items = coord.list_cached_catalog_artifacts(None).unwrap();
         assert_eq!(

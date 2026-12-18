@@ -100,7 +100,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
     spec.replace("dist/main.js", "const s = '你好';".as_bytes().to_vec());
     {
         let lock = shared
-            .try_acquire_lock(&app1, "community", "tx-prep-1", "localize")
+            .try_acquire_lock(&app1, "unlocked", "tx-prep-1", "localize")
             .unwrap();
         let err = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
             execute_versioned_asar_patch(
@@ -110,7 +110,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
                 None,
                 &[],
                 "tx-prep-1",
-                "community",
+                "unlocked",
                 "prep crash",
                 &sig,
                 &audit,
@@ -129,7 +129,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
     // Guarded recovery under lock -> persists ROLLED_BACK, audits, cleans temps!
     {
         let lock = shared
-            .try_acquire_lock(&app1, "community", "rec-1", "recover")
+            .try_acquire_lock(&app1, "unlocked", "rec-1", "recover")
             .unwrap();
         let outcome = recover_journal_under_lock(&lock, "tx-prep-1", &audit, &|_| Ok(())).unwrap();
         assert_eq!(outcome.final_state, TxState::RolledBack);
@@ -144,7 +144,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
     let target2 = setup_synthetic_app(&app2, "1.0.0", "const s = 'Hello';", &[1, 2, 3]);
     {
         let lock = shared
-            .try_acquire_lock(&app2, "community", "tx-prep-2", "localize")
+            .try_acquire_lock(&app2, "unlocked", "tx-prep-2", "localize")
             .unwrap();
         let _ = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
             execute_versioned_asar_patch(
@@ -154,7 +154,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
                 None,
                 &[],
                 "tx-prep-2",
-                "community",
+                "unlocked",
                 "prep crash ext",
                 &sig,
                 &audit,
@@ -168,7 +168,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
 
     {
         let lock = shared
-            .try_acquire_lock(&app2, "community", "rec-2", "recover")
+            .try_acquire_lock(&app2, "unlocked", "rec-2", "recover")
             .unwrap();
         let err = recover_journal_under_lock(&lock, "tx-prep-2", &audit, &|_| Ok(())).unwrap_err();
         assert!(matches!(
@@ -189,7 +189,7 @@ fn suite_c_preparing_crash_handles_clean_and_externally_modified_branches() {
         assert_eq!(jrn.state, TxState::RecoveryBlockedExternalChange);
 
         // Subsequent new mutations MUST remain blocked across restarts!
-        let block_err = tx_engine::TxRequest::new("tx-new", "demo", "localize", "community", &[])
+        let block_err = tx_engine::TxRequest::new("tx-new", "demo", "localize", "unlocked", &[])
             .note("should block")
             .execute(&lock, &audit)
             .unwrap_err();
@@ -220,7 +220,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
     // Crash RIGHT AFTER writing COMMITTED, before audit and before temp cleanup!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "tx-term-1", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-term-1", "localize")
             .unwrap();
         let err = tx_engine::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
             execute_versioned_asar_patch(
@@ -230,7 +230,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
                 None,
                 &[],
                 "tx-term-1",
-                "community",
+                "unlocked",
                 "commit before audit crash",
                 &sig,
                 &audit,
@@ -253,7 +253,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
     // Restart #1 under lock -> finalizes audit (2 files: app.asar + App.exe) & temp cleanup without touching live target files!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "boot-1", "inspect")
+            .try_acquire_lock(&app, "unlocked", "boot-1", "inspect")
             .unwrap();
         let summary = reread_and_finalize_under_lock(&lock, &audit).unwrap();
         assert_eq!(summary.finalized_terminal_tx_ids, vec!["tx-term-1"]);
@@ -292,7 +292,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
     // AND BackupSet.last_patched_files was durably synced so baseline classifies as PatchedByCca!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "boot-2", "inspect")
+            .try_acquire_lock(&app, "unlocked", "boot-2", "inspect")
             .unwrap();
         let summary2 = reread_and_finalize_under_lock(&lock, &audit).unwrap();
         assert!(summary2.finalized_terminal_tx_ids.is_empty());
@@ -309,7 +309,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
     let snap_rb_orig = snapshot_dir_sha256(&app_rb, false).unwrap();
     {
         let lock = shared
-            .try_acquire_lock(&app_rb, "community", "tx-rb-term", "localize")
+            .try_acquire_lock(&app_rb, "unlocked", "tx-rb-term", "localize")
             .unwrap();
         let _ = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
             execute_versioned_asar_patch(
@@ -319,7 +319,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
                 None,
                 &[],
                 "tx-rb-term",
-                "community",
+                "unlocked",
                 "mid commit crash",
                 &sig,
                 &audit,
@@ -341,7 +341,7 @@ fn suite_c_post_terminal_crash_finalizes_idempotently_across_two_restarts() {
 
     for boot in ["rb-boot-1", "rb-boot-2"] {
         let lock = shared
-            .try_acquire_lock(&app_rb, "community", boot, "inspect")
+            .try_acquire_lock(&app_rb, "unlocked", boot, "inspect")
             .unwrap();
         let _ = reread_and_finalize_under_lock(&lock, &audit).unwrap();
     }
@@ -387,7 +387,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
     spec_a.replace("dist/main.js", b"const s = 'Pack_A';".to_vec());
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "tx-a", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-a", "localize")
             .unwrap();
         execute_versioned_asar_patch(
             &lock,
@@ -396,7 +396,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
             None,
             &[],
             "tx-a",
-            "community",
+            "unlocked",
             "apply pack A",
             &sig,
             &audit,
@@ -411,7 +411,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
     spec_b.replace("dist/main.js", b"const s = 'Pack_B';".to_vec());
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "tx-b", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-b", "localize")
             .unwrap();
         let err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
             execute_versioned_asar_patch(
@@ -421,7 +421,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
                 None,
                 &[],
                 "tx-b",
-                "community",
+                "unlocked",
                 "upgrade A -> B",
                 &sig,
                 &audit,
@@ -434,7 +434,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
     // Now ASAR is Pack B while EXE is still Pack A! Simulate Recovery #1 CRASHING during ROLLING_BACK!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "rec-b1", "recover")
+            .try_acquire_lock(&app, "unlocked", "rec-b1", "recover")
             .unwrap();
         let err = tx_engine::fault_injection::with(CrashPoint::MidRollingBackAfter(1), || {
             recover_journal_under_lock(&lock, "tx-b", &audit, &|_| Ok(()))
@@ -450,7 +450,7 @@ fn suite_c_patch_a_to_b_crash_and_double_interrupted_rollback_recovers_to_a() {
     // Recovery #2 resumes cleanly -> MUST restore EXACTLY Pack A (not Factory!), persist ROLLED_BACK!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "rec-b2", "recover")
+            .try_acquire_lock(&app, "unlocked", "rec-b2", "recover")
             .unwrap();
         let outcome = recover_journal_under_lock(&lock, "tx-b", &audit, &|_| Ok(())).unwrap();
         assert_eq!(outcome.final_state, TxState::RolledBack);
@@ -483,7 +483,7 @@ fn suite_c_lock_inner_reread_prevents_rolling_back_completed_commit() {
     // Instance A commits cleanly and drops lock.
     {
         let lock_a = shared
-            .try_acquire_lock(&app, "community", "tx-a-done", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-a-done", "localize")
             .unwrap();
         execute_versioned_asar_patch(
             &lock_a,
@@ -492,7 +492,7 @@ fn suite_c_lock_inner_reread_prevents_rolling_back_completed_commit() {
             None,
             &[],
             "tx-a-done",
-            "community",
+            "unlocked",
             "A commits",
             &sig,
             &audit,
@@ -541,7 +541,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
 
     {
         let lock = shared
-            .try_acquire_lock(&app_unsigned, "community", "tx-u1", "localize")
+            .try_acquire_lock(&app_unsigned, "unlocked", "tx-u1", "localize")
             .unwrap();
         let res1 = execute_versioned_asar_patch(
             &lock,
@@ -550,7 +550,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             None,
             &[],
             "tx-u1",
-            "community",
+            "unlocked",
             "first localize",
             &sig_unsigned,
             &audit,
@@ -571,7 +571,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             &target_u,
             &[],
             "tx-u-rst",
-            "community",
+            "unlocked",
             &sig_unsigned,
             &audit,
         )
@@ -596,7 +596,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             None,
             &[],
             "tx-u2",
-            "community",
+            "unlocked",
             "re-localize after restore",
             &sig_unsigned,
             &audit,
@@ -621,7 +621,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
 
     let old_backup_id = {
         let lock = shared
-            .try_acquire_lock(&app_signed, "community", "tx-s1", "localize")
+            .try_acquire_lock(&app_signed, "unlocked", "tx-s1", "localize")
             .unwrap();
         let res = execute_versioned_asar_patch(
             &lock,
@@ -630,7 +630,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             None,
             &[],
             "tx-s1",
-            "community",
+            "unlocked",
             "signed v1",
             &sig_ok,
             &audit,
@@ -647,7 +647,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
     let _ = setup_synthetic_app(&app_signed, "2.0.0", "const s = 'EN_2';", &[2, 2]);
     {
         let lock = shared
-            .try_acquire_lock(&app_signed, "community", "tx-s2", "localize")
+            .try_acquire_lock(&app_signed, "unlocked", "tx-s2", "localize")
             .unwrap();
         let cls_fail =
             classify_install_baseline(&target_s, &lock.backups_dir(), &sig_fail).unwrap();
@@ -664,7 +664,7 @@ fn suite_c_seven_state_baseline_classification_and_unsigned_restore_relocalize()
             None,
             &[],
             "tx-s2",
-            "community",
+            "unlocked",
             "should refuse unverified v2",
             &sig_fail,
             &audit,
@@ -732,7 +732,7 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
     // 1. Crash right after writing `PREPARING` journal, BEFORE `preimages/`!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "tx-first-jrn", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-first-jrn", "localize")
             .unwrap();
         let err = tx_engine::fault_injection::with(
             CrashPoint::AfterPreparingJournalBeforePreimages,
@@ -744,7 +744,7 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
                     None,
                     &[],
                     "tx-first-jrn",
-                    "community",
+                    "unlocked",
                     "crash before preimages",
                     &sig,
                     &audit,
@@ -785,7 +785,7 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
     // Lock-inner inspection MUST block new writes until manually resolved!
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "tx-blocked", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-blocked", "localize")
             .unwrap();
         let err = execute_versioned_asar_patch(
             &lock,
@@ -794,7 +794,7 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
             None,
             &[],
             "tx-blocked",
-            "community",
+            "unlocked",
             "should block on orphan",
             &sig,
             &audit,
@@ -844,7 +844,7 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
     // Crash right after audit BEFORE cleanup so preimages/ remains on disk.
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "tx-clean-lock", "localize")
+            .try_acquire_lock(&app, "unlocked", "tx-clean-lock", "localize")
             .unwrap();
         let err = tx_engine::fault_injection::with(CrashPoint::AfterAuditBeforeCleanup, || {
             execute_versioned_asar_patch(
@@ -854,7 +854,7 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
                 None,
                 &[],
                 "tx-clean-lock",
-                "community",
+                "unlocked",
                 "after audit crash",
                 &sig,
                 &audit,
@@ -882,7 +882,7 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
 
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "retry-1", "inspect")
+            .try_acquire_lock(&app, "unlocked", "retry-1", "inspect")
             .unwrap();
         // Cleanup MUST fail (NOT silently set temp_cleaned = true!).
         let res = reread_and_finalize_under_lock(&lock, &audit);
@@ -914,7 +914,7 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
     drop(locked_handle);
     {
         let lock = shared
-            .try_acquire_lock(&app, "community", "retry-2", "inspect")
+            .try_acquire_lock(&app, "unlocked", "retry-2", "inspect")
             .unwrap();
         let summary = reread_and_finalize_under_lock(&lock, &audit).unwrap();
         assert_eq!(summary.finalized_terminal_tx_ids, vec!["tx-clean-lock"]);

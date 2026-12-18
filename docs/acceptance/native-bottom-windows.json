@@ -69,7 +69,7 @@
       "frontendPassed": 113,
       "chromiumDomSuitesPassed": 8,
       "frontendProductionBuildPassed": true,
-      "strictClippyCommunityAndCustomPassed": true
+      "strictClippyDefaultAndCustomPassed": true
     },
     "isolatedProfilesRemoved": true,
     "originalWindowAndArchivePreserved": true,

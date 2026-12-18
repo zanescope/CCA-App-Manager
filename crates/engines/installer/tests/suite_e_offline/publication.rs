@@ -40,7 +40,7 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
             &dest,
             &[],
             &tx,
-            "community",
+            "unlocked",
             &audit,
             None,
             DirPublishFault::None,
@@ -65,7 +65,7 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
         &dest,
         &[],
         "pub-v1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -93,7 +93,7 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
         &dest,
         &[],
         "pub-v2",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterOldMovedBeforeNewPublished,
@@ -122,7 +122,7 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
         &dest,
         &[],
         "pub-v2-retry",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -162,7 +162,7 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
         &dest,
         &[],
         "pub-v3",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterOldMovedBeforeNewPublished,
@@ -175,7 +175,7 @@ fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
     fs::write(staging_v3.join("resources/app.asar"), b"CORRUPTED-V3").unwrap();
 
     let lock = shared
-        .try_acquire_lock(&dest, "community", "recover-v3", "recover")
+        .try_acquire_lock(&dest, "unlocked", "recover-v3", "recover")
         .unwrap();
     let rolled_back = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -225,7 +225,7 @@ fn p1_1_first_install_refuses_unmanaged_non_empty_directory_and_wrong_app_upgrad
         &user_docs,
         &[],
         "pub-unmanaged",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -258,7 +258,7 @@ fn p1_1_first_install_refuses_unmanaged_non_empty_directory_and_wrong_app_upgrad
         &managed_dir,
         &[],
         "pub-a",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -279,7 +279,7 @@ fn p1_1_first_install_refuses_unmanaged_non_empty_directory_and_wrong_app_upgrad
         &managed_dir,
         &[],
         "pub-wrong-app",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -334,7 +334,7 @@ fn p1_3_rename_to_journal_crash_windows_recover_cleanly_on_restart() {
         &dest_fresh,
         &[],
         "tx-fresh-win",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
@@ -349,7 +349,7 @@ fn p1_3_rename_to_journal_crash_windows_recover_cleanly_on_restart() {
     // Delete original ZIP to prove restart recovers ONLY from disk + `dir-publish.json`!
     fs::remove_file(&zip_v1).unwrap();
     let lock = shared
-        .try_acquire_lock(&dest_fresh, "community", "rec-fresh", "recover")
+        .try_acquire_lock(&dest_fresh, "unlocked", "rec-fresh", "recover")
         .unwrap();
     let rec_fresh = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -389,7 +389,7 @@ fn p1_3_rename_to_journal_crash_windows_recover_cleanly_on_restart() {
         &dest_fresh,
         &[],
         "tx-upg-win-a",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterOldMovedBeforeOldMovedJournal,
@@ -404,7 +404,7 @@ fn p1_3_rename_to_journal_crash_windows_recover_cleanly_on_restart() {
     );
 
     let lock = shared
-        .try_acquire_lock(&dest_fresh, "community", "rec-upg-a", "recover")
+        .try_acquire_lock(&dest_fresh, "unlocked", "rec-upg-a", "recover")
         .unwrap();
     let rec_upg = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -448,7 +448,7 @@ fn p1_3_rename_to_journal_crash_windows_recover_cleanly_on_restart() {
         &dest_fresh,
         &[],
         "tx-upg-win-rb",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterOldMovedBeforeOldMovedJournal,
@@ -457,7 +457,7 @@ fn p1_3_rename_to_journal_crash_windows_recover_cleanly_on_restart() {
     let staged_v3 = tx_engine::tx_scoped_sibling_path(&dest_fresh, "tx-upg-win-rb", "new");
     fs::write(staged_v3.join("resources/app.asar"), b"CORRUPTED").unwrap();
     let lock = shared
-        .try_acquire_lock(&dest_fresh, "community", "rec-upg-rb", "recover")
+        .try_acquire_lock(&dest_fresh, "unlocked", "rec-upg-rb", "recover")
         .unwrap();
     let rb = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -509,7 +509,7 @@ fn p1_a_upgrade_refuses_same_root_and_nested_protected_user_data() {
         &dest,
         &[],
         "pub-v1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -539,7 +539,7 @@ fn p1_a_upgrade_refuses_same_root_and_nested_protected_user_data() {
         &dest,
         std::slice::from_ref(&dest),
         "pub-v2-same",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -562,7 +562,7 @@ fn p1_a_upgrade_refuses_same_root_and_nested_protected_user_data() {
         &dest,
         std::slice::from_ref(&nested_home),
         "pub-v2-nested",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -630,7 +630,7 @@ fn p2_1_same_content_different_zip_comment_rollback_keeps_old_record_and_zero_up
         &dest,
         &[],
         "pub-a",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -657,7 +657,7 @@ fn p2_1_same_content_different_zip_comment_rollback_keeps_old_record_and_zero_up
         &dest,
         &[],
         "pub-b",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterOldMovedBeforeNewPublished,
@@ -675,7 +675,7 @@ fn p2_1_same_content_different_zip_comment_rollback_keeps_old_record_and_zero_up
     // 4. Recovery MUST recognize rollback (`rolled_back_to_previous == true`), keep ZIP A's record & provenance,
     //    and emit ZERO `app-update` audit records!
     let lock = shared
-        .try_acquire_lock(&dest, "community", "rec-same-content", "recover")
+        .try_acquire_lock(&dest, "unlocked", "rec-same-content", "recover")
         .unwrap();
     let rec = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -739,7 +739,7 @@ fn registry_lock_upsert_and_publish_recovery_reject_cross_root_install_id_rebind
         &dest_b,
         &[],
         "pub-b-winb",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
@@ -765,7 +765,7 @@ fn registry_lock_upsert_and_publish_recovery_reject_cross_root_install_id_rebind
         &dest_a,
         &[],
         "pub-a-normal",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -793,7 +793,7 @@ fn registry_lock_upsert_and_publish_recovery_reject_cross_root_install_id_rebind
     // 4. Recovering B's interrupted Window-B publish MUST fail under `managed-installs.lock`,
     //    leaving A's record intact, B's `dir-publish.json` preserved, and zero audit added for B!
     let b_lock = shared
-        .try_acquire_lock(&dest_b, "community", "rec-b", "recover-publish")
+        .try_acquire_lock(&dest_b, "unlocked", "rec-b", "recover-publish")
         .unwrap();
     let rec_err = recover_interrupted_dir_publish_under_lock(&shared, &b_lock, &audit).unwrap_err();
     assert!(matches!(rec_err, InstallerError::InstallIdConflict(_)));
@@ -844,7 +844,7 @@ fn p2_fast_return_requires_matching_install_id_and_rejects_foreign_id_on_recover
         &dest,
         &[],
         "pub-j",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterNewPublishedBeforeAudit,
@@ -869,7 +869,7 @@ fn p2_fast_return_requires_matching_install_id_and_rejects_foreign_id_on_recover
         &dest,
         &[],
         "pub-k",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -935,7 +935,7 @@ fn portable_upgrade_preserves_unowned_user_files_via_owned_files_manifest_across
         &dest,
         &[],
         "pub-v1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -967,7 +967,7 @@ fn portable_upgrade_preserves_unowned_user_files_via_owned_files_manifest_across
         &dest,
         &[],
         "pub-v2",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterNewPublishedBeforeAudit,
@@ -977,7 +977,7 @@ fn portable_upgrade_preserves_unowned_user_files_via_owned_files_manifest_across
 
     // 4. Restart recovery finalizes v2 -> preserves BOTH user-added files in sibling preserved dir!
     let lock = shared
-        .try_acquire_lock(&dest, "community", "rec-v2", "recover-publish")
+        .try_acquire_lock(&dest, "unlocked", "rec-v2", "recover-publish")
         .unwrap();
     let recovered = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -1017,7 +1017,7 @@ fn portable_upgrade_preserves_unowned_user_files_via_owned_files_manifest_across
         &dest,
         &[],
         "pub-v3",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -1078,7 +1078,7 @@ fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexi
         &dest,
         &[],
         "pub-v1",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -1107,7 +1107,7 @@ fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexi
         &dest,
         &[],
         "pub-v2",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::None,
@@ -1142,7 +1142,7 @@ fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexi
         &dest,
         &[],
         "pub-v3",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::AfterNewPublishedBeforeAudit,
@@ -1165,7 +1165,7 @@ fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexi
             .open(old_dir.join("note-b.txt"))
             .unwrap();
         let lock = shared
-            .try_acquire_lock(&dest, "community", "rec-v3-a", "recover-publish")
+            .try_acquire_lock(&dest, "unlocked", "rec-v3-a", "recover-publish")
             .unwrap();
         let blocked = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit);
         assert!(
@@ -1192,7 +1192,7 @@ fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexi
     // Retry recovery after unlocking -> must cleanly overwrite/skip file 1, copy file 2, remove .old,
     // clear marker, and record exactly ONE `app-update` audit for pub-v3!
     let lock = shared
-        .try_acquire_lock(&dest, "community", "rec-v3-b", "recover-publish")
+        .try_acquire_lock(&dest, "unlocked", "rec-v3-b", "recover-publish")
         .unwrap();
     let rec = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()
@@ -1273,7 +1273,7 @@ fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
             &dest,
             &[],
             tx_id,
-            "community",
+            "unlocked",
             &audit,
             None,
             DirPublishFault::AfterNewRenamedBeforeNewPublishedJournal,
@@ -1314,7 +1314,7 @@ fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
 
         let restarted = SharedStateRoot::with_base_dir(store.clone());
         let lock = restarted
-            .try_acquire_lock(&dest, "community", "restart", "recover")
+            .try_acquire_lock(&dest, "unlocked", "restart", "recover")
             .unwrap();
         assert!(recover_interrupted_dir_publish_under_lock(&restarted, &lock, &audit).is_err());
         assert!(marker.is_file() && stale.is_file());
@@ -1374,7 +1374,7 @@ fn parent_sync_failure_leaves_published_directory_replayable_before_registration
         &dest,
         &[],
         "sync-tx",
-        "community",
+        "unlocked",
         &audit,
         None,
         DirPublishFault::NewGenerationParentSyncFailure,
@@ -1392,7 +1392,7 @@ fn parent_sync_failure_leaves_published_directory_replayable_before_registration
     drop(shared);
     let shared = SharedStateRoot::with_base_dir(state);
     let lock = shared
-        .try_acquire_lock(&dest, "community", "restart", "recover")
+        .try_acquire_lock(&dest, "unlocked", "restart", "recover")
         .unwrap();
     let outcome = recover_interrupted_dir_publish_under_lock(&shared, &lock, &audit)
         .unwrap()

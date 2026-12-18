@@ -1791,7 +1791,7 @@ mod tests {
             SharedStateRoot::with_base_dir(tmp.path().join("state")),
             PathGuard::empty(),
             AuditStore::open(tmp.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
 
         let selection = DeepCleanSelection {
@@ -1947,7 +1947,7 @@ mod tests {
             SharedStateRoot::with_base_dir(tmp.path().join("state")),
             PathGuard::empty(),
             AuditStore::open(tmp.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let probe = StaticProbe(vec![]);
 
@@ -2053,7 +2053,7 @@ mod tests {
             SharedStateRoot::with_base_dir(tmp.path().join("state")),
             PathGuard::empty(),
             AuditStore::open(tmp.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let probe = StaticProbe(vec![]);
         let sel = DeepCleanSelection {
@@ -2179,7 +2179,7 @@ mod tests {
             SharedStateRoot::with_base_dir(tmp.path().join("state")),
             PathGuard::empty(),
             AuditStore::open(tmp.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let probe = StaticProbe(vec![]);
         let sel = DeepCleanSelection {
@@ -2302,7 +2302,7 @@ mod tests {
             SharedStateRoot::with_base_dir(tmp.path().join("state")),
             PathGuard::empty(),
             AuditStore::open(tmp.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
         let probe = StaticProbe(vec![]);
         let portable_group = roots::portable_body_group_id(&portable);

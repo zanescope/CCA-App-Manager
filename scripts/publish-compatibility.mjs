@@ -1,4 +1,4 @@
-// GitHub community release. Network access, offline signing and verification run
+// GitHub compatibility feed. Network access, offline signing and verification run
 // in separate steps. Only the signing step receives the environment secret.
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ const work = file => path.join(dir, file);
 const read = file => parseUniqueJson(fs.readFileSync(file, "utf8"), file);
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const sha = file => digest(fs.readFileSync(file));
-const channel = read("compatibility/community.json");
+const channel = read("compatibility/default.json");
 const policy = read("compatibility/policy.json");
 const manifest = "crates/foundation/i18n-pack/packs/manifest.json";
 const previous = work("previous.json");
@@ -37,12 +37,12 @@ function signer(...args) {
 function snapshot(file, old = false) {
   signer(old ? "verify-previous" : "verify", file);
   const value = parseUniqueJson(read(file).payload, "payload");
-  assert.equal(value.flavorId, "community");
+  assert.equal(value.flavorId, policy.flavorId);
   return value;
 }
 
 function checkInputs() {
-  assert.equal(policy.flavorId, "community");
+  assert.match(policy.flavorId, /^[a-z0-9_-]{1,64}$/);
   assert.equal(policy.managerUrl, "https://github.com/zanescope/CCA-App-Manager/releases");
   assert.equal(channel.url, "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/compatibility-feed/compatibility.json");
   assert.match(channel.publicKey, /^[a-f0-9]{64}$/);
@@ -92,7 +92,7 @@ function plan() {
       ...policy, revision: (old?.revision ?? 0) + 1, expiresAt: new Date(Date.now() + 120 * days).toISOString(),
     };
     fs.writeFileSync(work("release.json"), JSON.stringify(release), { flag: "wx" });
-    console.log("Preparing community revision", release.revision);
+    console.log("Preparing compatibility revision", release.revision);
   } else {
     console.log("No changes to published revision", old.revision);
   }

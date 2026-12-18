@@ -42,7 +42,11 @@ impl OperationCoordinator {
         expected: ExpectedPlugin<'_>,
     ) -> Result<ConfigPluginAction, WorkbenchError> {
         use ConfigPluginAction::Blocked;
-        if !cfg!(windows) || self.flavor_id.eq_ignore_ascii_case("community") {
+        if !cfg!(windows)
+            || self
+                .flavor_id
+                .eq_ignore_ascii_case(crate::default_flavor_id())
+        {
             return Ok(Blocked);
         }
         let app = match expected {

@@ -1275,7 +1275,7 @@ mod tests {
             SharedStateRoot::with_base_dir(root.join("state")),
             PathGuard::empty(),
             AuditStore::open(root.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         )
     }
 

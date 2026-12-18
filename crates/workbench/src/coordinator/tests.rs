@@ -179,7 +179,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
         shared.clone(),
         PathGuard::empty(),
         AuditStore::open(audit_path.clone()),
-        "community",
+        crate::default_flavor_id(),
     );
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
     let stopped = StaticProbe(vec![]);
@@ -297,7 +297,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
         .any(|r| r.tx_id.as_deref() == Some("tx-crash-1")));
 
     // 7. Cross-flavor visibility & blocked-state manual resolution flow:
-    // Simulate Preparing crash from flavor "community", external tampering, then flavor "custom-edition"
+    // Simulate Preparing crash from flavor crate::default_flavor_id(), external tampering, then flavor "custom-edition"
     // discovers it, blocks new mutations (including legacy single-file backup!), and resolves manually.
     let _ = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
         coord.execute_guarded_patch(
@@ -353,7 +353,7 @@ fn backup_uses_the_detected_root_for_nested_installs() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        crate::default_flavor_id(),
     );
     for prefix in ["app", "Contents"] {
         let root = base.join(prefix).join("Client");
@@ -455,7 +455,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
         shared,
         PathGuard::empty(),
         AuditStore::open(audit_path.clone()),
-        "community",
+        crate::default_flavor_id(),
     );
     let stopped = StaticProbe(vec![]);
     let sig_unverified = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
@@ -730,7 +730,7 @@ fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        crate::default_flavor_id(),
     );
     let ag_target = InstallTargetFiles {
         app: "antigravity".into(),

@@ -192,7 +192,7 @@ fn measure(root: &Path, profile: &str, mode: &str, sizes: &[usize]) -> Result<()
                 SharedStateRoot::with_base_dir(root.join("state")),
                 PathGuard::empty(),
                 AuditStore::open(root.join("audit.jsonl")),
-                "community",
+                workbench::default_flavor_id(),
             );
             coord
                 .path_guard

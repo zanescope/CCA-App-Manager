@@ -31,7 +31,7 @@ Anthropic 返回 `stop_reason` 时，仅采用 `end_turn` 和 `stop_sequence` �
 
 最近一次[模型核验修复与复验](../acceptance/model-verification-retest-2026-12-18.md)单独记录了密钥跨源、配置轮换、截断样本和请求计数等边界用例。
 
-Windows 本机套件 D 已签收。社区版与锁定版均通过 WebView2 整链和严格 Clippy。真实服务商与其他平台待实测。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)
+Windows 本机套件 D 已签收。默认配置与锁定配置均通过 WebView2 整链和严格 Clippy。真实服务商与其他平台待实测。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)
 
 工作区回归覆盖 L0、L1–L3 和 Tauri 命令契约。Windows 桌面用例另用 WebView2 运行内嵌的生产前端，走预算、确认、切页回看、密钥清空及脱敏审计。
 

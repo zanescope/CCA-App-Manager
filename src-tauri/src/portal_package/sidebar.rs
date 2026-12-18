@@ -98,7 +98,12 @@ pub(crate) fn export(
             if has_local_navigation {
                 files.insert(
                     format!("{root}/server/navigation.cjs"),
-                    include_bytes!("sidebar/navigation.cjs").to_vec(),
+                    include_str!("sidebar/navigation.cjs")
+                        .replace(
+                            "__DEFAULT_FLAVOR_ID__",
+                            &json!(workbench::default_flavor_id()).to_string(),
+                        )
+                        .into_bytes(),
                 );
             }
             let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。Windows 用户安装支持本机状态与预览的发行版后，可关闭管理器。点击入口将按需打开本机窗口；订阅或线路仅在核对变更并确认后切换。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n");

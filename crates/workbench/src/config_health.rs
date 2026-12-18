@@ -482,7 +482,7 @@ mod tests {
             shared.clone(),
             PathGuard::empty(),
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
 
         // Clean state is Healthy (and does NOT create any files!).
@@ -572,7 +572,7 @@ mod tests {
             shared.clone(),
             PathGuard::empty(),
             AuditStore::open(base.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         );
 
         let (_, state_dir) = shared.install_dir_for(&app_root).unwrap();

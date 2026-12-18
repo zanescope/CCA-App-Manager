@@ -25,7 +25,7 @@
     "standalonePortalOpenedWithManagerClosed": true,
     "standaloneStatus": "Claude Desktop, official subscription"
   },
-  "community": {
+  "default": {
     "packageSha256": "8e8d833e8c6392ca96b8762d17a32af53b6366f1d990335a3fe8d714a1bc1aaa",
     "executableSha256": "c838f2f6b77f8144594ebc7527798ebc4cd6979d4109dbbf433222d402a59650",
     "registeredSchemes": ["cca"],
@@ -306,7 +306,7 @@
         "disposableCredentialEntriesRemaining": 0
       }
     },
-    "community": {
+    "default": {
       "registeredSchemes": ["cca"],
       "deb": {
         "packageSha256": "76cff640803da479a993d58900893a304fab9ffc0ab179a592825d94e1b4ea6d",
@@ -325,7 +325,7 @@
     "launcherIntegration": "The test registered each packaged desktop entry with GIO under an isolated XDG profile, with Exec pointing to the AppImage's absolute path. Registration survived a fresh D-Bus session. The path contained spaces and non-ASCII characters.",
     "runtimeModesVerified": ["FUSE", "extract-and-run"],
     "sameWindowEvidence": "Unchanged D-Bus process owner and AT-SPI window object across the Claude Desktop cold activation and Codex Desktop forwarded activation",
-    "community": {
+    "default": {
       "bytes": 88840696,
       "sha256": "9f9ebbb4b17badcb46f22ebb581f507349087e5203acdc98e42a33d6ca4b6dae",
       "schemes": ["cca"],
@@ -351,7 +351,7 @@
   },
   "fedoraNativeRpmInstall": {
     "testedOn": "2026-12-05",
-    "scope": "Final community and locked Linux x64 packages. Actual DNF install and removal in an isolated Fedora 45 WSLg distribution. Actual GIO activation of Debian payloads in private Ubuntu 26.04 WSLg mount and D-Bus sessions.",
+    "scope": "Final default and locked Linux x64 packages. Actual DNF install and removal in an isolated Fedora 45 WSLg distribution. Actual GIO activation of Debian payloads in private Ubuntu 26.04 WSLg mount and D-Bus sessions.",
     "image": {
       "name": "Fedora WSL Base 45-1.4 x86_64",
       "sha256": "d20e476140d4cb121b85b1ad2b8fd6bf9fc2750140a7212ad4051ae3c6bd1e23",
@@ -373,7 +373,7 @@
       "installedRpmExecutableMode": "0755",
       "installedRpmDesktopEntryMode": "0644"
     },
-    "community": {
+    "default": {
       "deb": {
         "sha256": "3734979aa7497d4cace1402f180eea4e301444b08713aab52e6c113281337d95",
         "bytes": 8050800,
@@ -420,14 +420,14 @@
     "workspaceTestsIgnoredByDefault": 10,
     "lockedDesktopTestsPassed": 118,
     "lockedDesktopTestsIgnoredByDefault": 3,
-    "strictCommunityWorkspaceClippyPassed": true,
+    "strictDefaultWorkspaceClippyPassed": true,
     "strictLockedDesktopClippyPassed": true,
     "codexSidebarFixture": {
       "failureBeforeFix": "The signed-pipe fixture forced Windows navigation while running on Linux and advertised an extra status-page tool.",
       "usesHostPlatformForNavigation": true,
       "assertsExactToolsAndStatusPageCapability": true,
       "targetedTestPassed": true,
-      "passedInLinuxAndWindowsCommunityAndLockedTests": true
+      "passedInLinuxAndWindowsDefaultAndLockedTests": true
     }
   },
   "windowsRegression": {
@@ -439,7 +439,7 @@
     "frontendProductionBuildPassed": true,
     "chromiumDomGroupsPassed": 8,
     "exportedCodexSidebarPointerPassed": true,
-    "strictCommunityWorkspaceClippyPassed": true,
+    "strictDefaultWorkspaceClippyPassed": true,
     "strictLockedDesktopClippyPassed": true,
     "rootAcceptanceExeSha256": "9903a7675e741473f4504baffe55839ebd50b2d7dd52f509164d6d7508cd17a1"
   },

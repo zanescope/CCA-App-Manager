@@ -20,35 +20,36 @@
 
 关闭自动同步仍会读取本地有效缓存，手动刷新可主动联网。配置了签名源却没有有效快照时，会暂停自动恢复。关闭自动恢复后仍可检查版本或手动操作。
 
-## 社区版 GitHub 自动发布
+## 通过 GitHub 自动发布兼容规则
 
-社区版构建默认从 [community.json](../../compatibility/community.json) 编入公开地址和验签公钥。正式源为[签名兼容清单](https://raw.githubusercontent.com/zanescope/CCA-App-Manager/compatibility-feed/compatibility.json)。自定义发行版不会继承社区公钥。显式设置编译变量可覆盖内置配置，将地址和公钥同时设置为空字符串可构建离线版。
+构建管理器时，默认从 [default.json](../../compatibility/default.json) 读取并嵌入公开地址和验签公钥。正式源为[签名兼容清单](https://raw.githubusercontent.com/zanescope/CCA-App-Manager/compatibility-feed/compatibility.json)。定制构建需单独配置验签公钥。显式设置编译变量可覆盖内置配置，将地址和公钥同时设置为空字符串可构建离线版。
 
 - 在主分支修改 [policy.json](../../compatibility/policy.json) 中的兼容选择，或者提交已重新编译的九份词库和清单。仅在完成对应构建验证后添加 `verified` 规则。文件内容按原始字节计算摘要，须保留 LF 换行。
-- [发布工作流](https://github.com/zanescope/CCA-App-Manager/actions/workflows/publish-compatibility.yml) 在相关改动合入主分支后执行，也会每六小时检查 [安装目录](https://github.com/zanescope/cca-app-mirror/blob/main/catalog/catalog.json)。仅接收指定镜像仓库的下载地址。目录时间回退、签名无效、词库缺失或摘要不一致都会中止发布。
+- [发布工作流](https://github.com/zanescope/CCA-App-Manager/actions/workflows/publish-compatibility.yml) 在兼容策略或词库合入主分支后执行，也会每六小时检查 [安装目录](https://github.com/zanescope/cca-app-mirror/blob/main/catalog/catalog.json)。仅接收指定镜像仓库的下载地址。目录时间回退、签名无效、词库缺失或摘要不一致都会中止发布。
 - 签名有效期 120 天。输入不变且剩余有效期超过 30 天时只验收已发布内容。需要提前续期时，在 Actions 手动运行工作流并勾选 `renew`。发布会分配新序号，单次快进提交切换清单和全部资源。切勿重建数据分支、删除已签发的目录或回退分支指针。
-- 在 GitHub 的 `community-compatibility` 环境中，仅允许主分支使用签名密钥 `CCA_COMPATIBILITY_PKCS8`（Ed25519 PKCS#8 DER 的 Base64）。密钥只注入离线签名步骤。禁止把私钥写入仓库、构建日志或普通变量。更新签名脚本及工作流前应审核差异。
+- GitHub Actions 的签名环境仅允许主分支使用密钥 `CCA_COMPATIBILITY_PKCS8`（Ed25519 PKCS#8 DER 的 Base64）。密钥只注入离线签名步骤。禁止把私钥写入仓库、构建日志或普通变量。更新签名脚本及工作流前应审核差异。
 - 发布后工作流从公开地址逐项校验。GitHub Raw 的地区缓存节点可能在约 5 分钟内继续返回上一个签名版本。管理器会保留可用的已签名快照，已经接收新版的设备拒绝旧序号。若线上内容不正确，恢复正确的策略、词库或镜像配置，再以更高序号签发。维护者应关注定时工作流运行情况和过期提示。
 
-## 其他发行版的首次配置
+## 为定制构建配置独立签名源
 
 准备一个只读的公网 HTTPS 静态文件地址和独立的 Ed25519 发行密钥。每个渠道单独保管密钥。以下 PowerShell 示例使用保存在仓库外的密钥文件。生成命令只运行一次，已存在的文件会被拒绝覆盖。
 
 ```powershell
-$env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-community-signing.pem'
+$env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-example-signing.pem'
 $env:CCA_COMPATIBILITY_PUBLIC_KEY = node scripts/sign-compatibility.mjs keygen $env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE
 $env:CCA_COMPATIBILITY_PUBLIC_KEY
 ```
 
-公钥是 64 位十六进制字符串，保留在构建配置中。私钥仅放在签发端，限制文件访问权限，禁止提交到仓库、构建目录或上传到静态服务器。构建端只需以下两个变量。
+公钥是 64 位十六进制字符串，保留在构建配置中。私钥仅放在签发端，限制文件访问权限，禁止提交到仓库、构建目录或上传到静态服务器。以下示例沿用[定制构建配置](connections.md)中的 `flavorId`，在构建端额外设置同步地址和公钥。
 
 ```powershell
-$env:CCA_COMPATIBILITY_URL = 'https://updates.example.org/community/compatibility.json'
+$env:CCA_FLAVOR_CONFIG = Join-Path $HOME 'flavor.json'
+$env:CCA_COMPATIBILITY_URL = 'https://updates.example.org/example/compatibility.json'
 $env:CCA_COMPATIBILITY_PUBLIC_KEY = '<替换成上一步输出的公钥>'
 npm run tauri:build
 ```
 
-这两个变量在 Rust 编译时读取。定制版未配置时使用内置规则，不产生兼容规则网络请求。地址必须直接返回响应，禁用跳转。不要附加用户信息、查询参数或片段。构建时不需要私钥。
+这两个变量在 Rust 编译时读取。定制构建未配置时使用内置规则，不产生兼容规则网络请求。地址必须直接返回响应，禁用跳转。不要附加用户信息、查询参数或片段。构建时不需要私钥。
 
 ## 为已发布管理器更新适配规则
 
@@ -57,12 +58,12 @@ npm run tauri:build
 ```json
 {
   "schemaVersion": 1,
-  "flavorId": "community",
+  "flavorId": "example",
   "revision": 7,
   "expiresAt": "2027-12-01T00:00:00Z",
-  "managerUrl": "https://updates.example.org/community/releases",
-  "catalogUrl": "https://updates.example.org/community/7/catalog.json",
-  "manifestUrl": "https://updates.example.org/community/7/packs/manifest.json",
+  "managerUrl": "https://updates.example.org/example/releases",
+  "catalogUrl": "https://updates.example.org/example/7/catalog.json",
+  "manifestUrl": "https://updates.example.org/example/7/packs/manifest.json",
   "rules": [
     { "app": "codex", "version": "26.1212.32238", "verified": true },
     { "app": "claude", "version": "19.9903.1", "pluginRevision": 2 },
@@ -95,7 +96,7 @@ npm run tauri:build
 以下命令在本地生成第 7 批数据。首次发布可省略 `--previous`，以后传入上一次实际发布的签名文件。即使该文件已经过期，工具也会先验证签名、发行标识及序号，阻止误用其他渠道、复用旧序号或回退版本。
 
 ```powershell
-$env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-community-signing.pem'
+$env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-example-signing.pem'
 npm run i18n:remote -- --out target/packs
 node scripts/generate-catalog-manifest.mjs catalog-input.json target/catalog.json
 npm run compatibility:stage -- release.json target/public-7 --previous target/public-6/compatibility.json --catalog target/catalog.json --manifest target/packs/manifest.json
@@ -123,7 +124,7 @@ target/public-7/
 先生成安装目录和词库清单，可参考 [安装目录生成工具](../../scripts/generate-catalog-manifest.mjs) 和 [远端词库构建工具](../../scripts/build-remote-i18n-packs.mjs)。以下命令计算清单文件的真实字节摘要，写入签名载荷。无需下发某份清单时，删除对应地址和参数。仅发布规则可以省略两个参数。
 
 ```powershell
-$env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-community-signing.pem'
+$env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-example-signing.pem'
 node scripts/sign-compatibility.mjs sign release.json compatibility.json --catalog catalog.json --manifest packs/manifest.json
 node scripts/sign-compatibility.mjs verify compatibility.json
 ```

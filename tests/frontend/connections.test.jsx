@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flavorId as defaultFlavorId } from "../../compatibility/policy.json";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -14,8 +15,8 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const fakeKey = "synthetic-private-value-119907";
 const host = "api.fixture.test";
-const community = {
-  schemaVersion: 2, flavorId: "community", allowCustomEndpoints: true,
+const defaultBuild = {
+  schemaVersion: 2, flavorId: defaultFlavorId, allowCustomEndpoints: true,
   alwaysAllowOfficialSubscription: true, allowedEndpointHosts: [], defaultPresetId: null, presets: [],
 };
 const official = { slot: "Official", hasSavedProvider: false, hasStagedProvider: false, recoveryPending: false, canReturnOfficial: false };
@@ -113,7 +114,7 @@ async function customForm() {
 beforeEach(() => {
   vi.resetAllMocks();
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue(community);
+  ipc.getBuildFlavor.mockResolvedValue(defaultBuild);
   ipc.listConnectionProfiles.mockResolvedValue([]);
   ipc.getConnectionStatus.mockResolvedValue(official);
   ipc.checkAppProcesses.mockResolvedValue({ app: "codex", runningProcesses: [], blocking: false, guidance: "" });
@@ -261,7 +262,7 @@ test("applying a configuration uses apply wording for verification, progress and
 });
 
 test("locked release locks host, hides saved-config list and single-line selector, allows editing model fields, and keeps official slot keyless", async () => {
-  ipc.getBuildFlavor.mockResolvedValue({...community, allowCustomEndpoints:false, defaultPresetId:preset.id, presets:[preset]});
+  ipc.getBuildFlavor.mockResolvedValue({...defaultBuild, allowCustomEndpoints:false, defaultPresetId:preset.id, presets:[preset]});
   ipc.getConnectionStatus.mockResolvedValue(provider);
   await render();
   await select("connection-client", "claude-code");
@@ -354,7 +355,7 @@ test("presets filter by client list, show selector only when multiple routes exi
     subagentModel: null,
   };
   ipc.getBuildFlavor.mockResolvedValue({
-    ...community,
+    ...defaultBuild,
     allowCustomEndpoints: false,
     defaultPresetId: "claude-line-a",
     presets: [claudePresetA, claudePresetB, codexPreset, agOpenAiPreset, agGenaiPreset],
@@ -410,7 +411,7 @@ test("presets filter by client list, show selector only when multiple routes exi
 });
 
 test("empty locked release and a failed policy read both permit official with an unrecognized local slot", async () => {
-  ipc.getBuildFlavor.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue({...community, allowCustomEndpoints:false});
+  ipc.getBuildFlavor.mockRejectedValueOnce(new Error(fakeKey)).mockResolvedValue({...defaultBuild, allowCustomEndpoints:false});
   ipc.getConnectionStatus.mockResolvedValue({slot:null,hasSavedProvider:false,recoveryPending:false});
   await render();
   expect(container.textContent).toContain("外部配置未识别");
@@ -426,7 +427,7 @@ test("empty locked release and a failed policy read both permit official with an
 
 test("restarts discover a pending switch, retain a safe actionable recovery error, and refresh the recovered slot", async () => {
   ipc.getConnectionStatus.mockResolvedValue(pending);
-  ipc.getBuildFlavor.mockResolvedValue({...community,allowCustomEndpoints:false});
+  ipc.getBuildFlavor.mockResolvedValue({...defaultBuild,allowCustomEndpoints:false});
   ipc.recoverConnectionSwitch.mockRejectedValueOnce({code:"process_running",message:fakeKey}).mockResolvedValue("Official");
   await render();
   expect(byId("connection-mode")).toBeNull();
@@ -545,7 +546,7 @@ test("browser-only preview points to the desktop app without invoking native sta
 });
 
 test("privacy mode hides all custom endpoint and model values, including closed role details and preset summaries", async () => {
-  ipc.getBuildFlavor.mockResolvedValue({...community, presets:[preset]});
+  ipc.getBuildFlavor.mockResolvedValue({...defaultBuild, presets:[preset]});
   await render();
   await select("connection-client","claude-code");
   await customForm();
@@ -589,7 +590,7 @@ test("pasted URL credentials and recognized keys are cleared; matching an opaque
 });
 
 test("an authorized return from a pending locked switch previews official regardless of the last selected route", async () => {
-  ipc.getBuildFlavor.mockResolvedValue({...community, allowCustomEndpoints:false});
+  ipc.getBuildFlavor.mockResolvedValue({...defaultBuild, allowCustomEndpoints:false});
   ipc.getConnectionStatus.mockResolvedValue(provider);
   await render();
   ipc.getConnectionStatus.mockResolvedValue({...pending,canReturnOfficial:true});
@@ -1119,8 +1120,8 @@ test("applying a selected profile while on a gateway never substitutes a differe
 });
 
 test.each([true, false])("saved profile round trip, custom endpoints %s", async (custom) => {
-  ipc.getBuildFlavor.mockResolvedValue(custom ? community : {
-    ...community, allowCustomEndpoints: false, defaultPresetId: preset.id, presets: [preset],
+  ipc.getBuildFlavor.mockResolvedValue(custom ? defaultBuild : {
+    ...defaultBuild, allowCustomEndpoints: false, defaultPresetId: preset.id, presets: [preset],
   });
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-one", name: "Primary", keyHint: "sk-aaaa...bbbb",
     profile: { base_url: preset.baseUrl, model: "saved-model" } }]);
@@ -1147,7 +1148,7 @@ test.each([true, false])("saved profile round trip, custom endpoints %s", async 
   expect(byId("connection-mode")).toBeNull();
 });
 
-test("community saved-config list sits before 应用配置, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
+test("the saved-config list sits before 应用配置, key field shows masked sk- hint, and onNotify routes verification toasts", async () => {
   const onNotify = vi.fn();
   const savedWithHint = { ...officialSaved, savedKeyHint: "sk-abcd...wxyz" };
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "profile-one", name: "Private name", keyHint: savedWithHint.savedKeyHint,
@@ -1164,7 +1165,7 @@ test("community saved-config list sits before 应用配置, key field shows mask
     ),
   );
 
-  // Community edition renders #connection-mode in the top-right status actions before 应用配置.
+  // The default layout renders #connection-mode in the top-right status actions before 应用配置.
   const actionsBar = container.querySelector(".connection-status-actions");
   const modeSelect = byId("connection-mode");
   const switchBtn = button("应用配置");
@@ -1463,7 +1464,7 @@ const savedBalanceProfile = {
 };
 function prepareBalance(status = officialSaved, entries = [savedBalanceProfile]) {
   ipc.getBuildFlavor.mockResolvedValue({
-    ...community, flavorId: "custom", presets: [preset], defaultPresetId: preset.id,
+    ...defaultBuild, flavorId: "custom", presets: [preset], defaultPresetId: preset.id,
     clientPortal: { balanceEnabled: true, clients: { claude: true, codex: true, antigravity: true } },
   });
   ipc.getConnectionStatus.mockResolvedValue(status);

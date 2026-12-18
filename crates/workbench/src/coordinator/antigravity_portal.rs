@@ -287,9 +287,12 @@ impl OperationCoordinator {
                 "Antigravity 线路状态路径不匹配。",
             ));
         }
-        if self.flavor_id.eq_ignore_ascii_case("community") {
+        if self
+            .flavor_id
+            .eq_ignore_ascii_case(crate::default_flavor_id())
+        {
             return Err(WorkbenchError::precondition(
-                "社区开源版禁止植入进程内客户端入口。",
+                "当前构建配置未启用进程内客户端入口。",
             ));
         }
         if !cfg!(windows) {
@@ -535,7 +538,11 @@ mod tests {
     #[test]
     fn route_mirror_requires_a_supported_platform_and_explicit_build_capability() {
         let tmp = tempfile::tempdir().unwrap();
-        for (flavor, enabled) in [("community", true), ("fixture", false), ("fixture", true)] {
+        for (flavor, enabled) in [
+            (crate::default_flavor_id(), true),
+            ("fixture", false),
+            ("fixture", true),
+        ] {
             let c = OperationCoordinator::new(
                 SharedStateRoot::with_base_dir(tmp.path().join("shared")),
                 PathGuard::empty(),

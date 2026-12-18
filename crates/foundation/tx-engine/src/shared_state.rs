@@ -290,8 +290,8 @@ mod tests {
         fs::create_dir_all(&install_root).unwrap();
 
         let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
-        let guard_community = shared
-            .try_acquire_lock(&install_root, "community", "tx-1", "localize")
+        let first_guard = shared
+            .try_acquire_lock(&install_root, "unlocked", "tx-1", "localize")
             .expect("first lock should succeed");
 
         // Second flavor targeting the exact same directory must be rejected with clear owner info.
@@ -301,15 +301,15 @@ mod tests {
             .expect("second concurrent lock must fail");
         match err {
             TxError::TargetLocked { owner } => {
-                assert!(owner.contains("community"));
+                assert!(owner.contains("unlocked"));
                 assert!(owner.contains("tx-1"));
             }
             other => panic!("unexpected error: {other}"),
         }
 
         // Simulate another descriptor outliving the transaction, e.g. during process spawn.
-        let duplicate = guard_community.file.try_clone().unwrap();
-        drop(guard_community);
+        let duplicate = first_guard.file.try_clone().unwrap();
+        drop(first_guard);
         let guard_custom = shared
             .try_acquire_lock(&install_root, "custom-edition", "tx-2", "restore")
             .expect("lock after release should succeed");
@@ -332,7 +332,7 @@ mod tests {
 
         let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
         let guard_before = shared
-            .try_acquire_lock(&future_dir, "community", "tx-first", "install")
+            .try_acquire_lock(&future_dir, "unlocked", "tx-first", "install")
             .expect("lock before creation should succeed");
         let root_id_before = guard_before.root_id().to_string();
 

@@ -10,7 +10,7 @@
 |---|---|---|
 | 安装检测、备份、崩溃恢复与汉化 | 已实现跨进程文件锁、多文件事务与恢复、版本化备份，以及 Codex Desktop 汉化与还原闭环。Claude 与 Antigravity 已通过汉化、备份及还原回归。 | [客户端适配与词库](design/localization.md) · [文件事务与恢复协议](design/transactions.md) · 套件 A/B/C |
 | 桌面端与命令行工具的安装、更新与卸载 | 已实现 `crates/engines/installer`、`workbench` 升级衔接汉化编排、桌面端 IPC 与 Tab 2 界面，覆盖多源断点续传下载、本地离线压缩包导入、两代目录切换恢复、命令行工具与共享 `PATH` 引用计数、系统安装意图核对及 L1–L4 分级安全卸载，通过套件 E 全部回归验证。 | [安装生命周期设计](design/lifecycle.md) · 套件 E |
-| 接口配置与发行版定制 | M3A 核心链路已完成收口签收（基线 `c9caa81`）。Tab 3 经 Tauri IPC 调用工作台和 connections 引擎，原生端绑定预览、凭据与一次性确认票据，按构建期主机白名单校验第三方切换；Codex 配置与历史在同一配置目录锁内同步；切回官方支持接管受新发行版限制的未决提交。桌面原生端接收 `cca://` 深链与独立轻量状态页请求，Windows/Linux（WSLg DEB/RPM/AppImage + GNOME Keyring）已通过持久关联与冷启动转发验收。管理器品牌和可选快捷入口由同一构建期配置生成（社区版默认零植入）：Windows Codex 固定商店版原侧栏已验收账号区上方入口、折叠顶栏、可选「视图」菜单、L1↔L2 通用网关额度/独立验 Key 与运行中线路切换；Claude Desktop 已验收本地 `.mcpb`、标准版 Artifacts 与 3P 固定会话冷启动/预注册 OAuth；Antigravity 已验收 IDE 状态栏 VSIX、App `2.38.0` Plugins 双入口与精确 `preload` 锚点。受限于第三方宿主未开放接口的固定位置/同窗口切换、具体服务商生产契约及 macOS / 原生 Linux 物理真机验收已明确划出 M3A 边界，见[M3A 边界收口说明](roadmap.md#m3a-边界收口说明)。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
+| 接口配置与发行版定制 | M3A 核心链路已完成收口签收（基线 `c9caa81`）。Tab 3 经 Tauri IPC 调用工作台和 connections 引擎，原生端绑定预览、凭据与一次性确认票据，按构建期主机白名单校验第三方切换；Codex 配置与历史在同一配置目录锁内同步；切回官方支持接管受新发行版限制的未决提交。桌面原生端接收 `cca://` 深链与独立轻量状态页请求，Windows/Linux（WSLg DEB/RPM/AppImage + GNOME Keyring）已通过持久关联与冷启动转发验收。管理器品牌和可选快捷入口由同一构建期配置生成。默认构建不添加快捷入口。Windows Codex 固定商店版原侧栏已验收账号区上方入口、折叠顶栏、可选「视图」菜单、L1↔L2 通用网关额度/独立验 Key 与运行中线路切换；Claude Desktop 已验收本地 `.mcpb`、标准版 Artifacts 与 3P 固定会话冷启动/预注册 OAuth；Antigravity 已验收 IDE 状态栏 VSIX、App `2.38.0` Plugins 双入口与精确 `preload` 锚点。受限于第三方宿主未开放接口的固定位置/同窗口切换、具体服务商生产契约及 macOS / 原生 Linux 物理真机验收已明确划出 M3A 边界，见[M3A 边界收口说明](roadmap.md#m3a-边界收口说明)。 | [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · M2.5 / M3A |
 | 模型核验与操作审计 | Tab 4 提供 L0 模型列表结构校验、L1 协议一致性与缓存计量、L2 长上下文定位和 L3 独立基线统计。深度核验通过本地预算预览取得用户确认，报告与 JSONL 审计使用脱敏证据。 | [模型核验设计](design/verification.md) · 套件 D |
 
 各阶段里程碑与具体验收条件见[路线图与验收标准](roadmap.md)。
@@ -72,9 +72,9 @@ IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/sh
 
 ### M3A 一次配置后的运行边界
 
-CCA 完成首次配置后可退出。Codex 原侧栏查询复用现有主进程、本机 App Server 和界面进程。主进程调用固定的只读探针，按当前线路、发行策略与隐私状态投影余额和密钥状态。 发行版配置的 L1 网页入口由主进程按固定标识打开。主进程在打开条件官网前重新核验活动线路与密钥，并在宿主连接或线路变化时清除侧栏旧状态。定制版通过构建选项启用入口，用户预览确认后，由 `OperationCoordinator` 将固定 Windows 构建的资源与启动器变更纳入版本绑定备份和 WAL。纯客户端运行以同版本原版进程树为基线验收。[一次配置设计](design/client-portal.md#codex-原侧栏的一次配置)
+CCA 完成首次配置后可退出。Codex 原侧栏查询复用现有主进程、本机 App Server 和界面进程。主进程调用固定的只读探针，按当前线路、发行策略与隐私状态投影余额和密钥状态。 发行版配置的 L1 网页入口由主进程按固定标识打开。主进程在打开条件官网前重新核验活动线路与密钥，并在宿主连接或线路变化时清除侧栏旧状态。定制构建通过构建选项启用入口，用户预览确认后，由 `OperationCoordinator` 将固定 Windows 构建的资源与启动器变更纳入版本绑定备份和 WAL。纯客户端运行以同版本原版进程树为基线验收。[一次配置设计](design/client-portal.md#codex-原侧栏的一次配置)
 
-Antigravity App 通过原生 Plugins 加载定制版配置的 HTTPS MCP Apps 面板，由服务商承担账户授权、只读查询和隐私控制。Windows 已通过 CCA 退出后的合成账户及累计进程复验，账户查询和重连期间进程增量为零。Windows Claude 标准版与 3P 均已通过公网合成会话面板验收，3P 另通过固定会话冷启动恢复。真实服务商、原生固定位置与同窗口线路切换继续独立验收。[Antigravity App 的服务商面板](design/client-portal.md#antigravity-app-的服务商面板) · [Claude 3P 公网及冷启动验收](acceptance/windows-claude-3p-https.json)
+Antigravity App 通过原生 Plugins 加载定制构建配置的 HTTPS MCP Apps 面板，由服务商承担账户授权、只读查询和隐私控制。Windows 已通过 CCA 退出后的合成账户及累计进程复验，账户查询和重连期间进程增量为零。Windows Claude 标准版与 3P 均已通过公网合成会话面板验收，3P 另通过固定会话冷启动恢复。真实服务商、原生固定位置与同窗口线路切换继续独立验收。[Antigravity App 的服务商面板](design/client-portal.md#antigravity-app-的服务商面板) · [Claude 3P 公网及冷启动验收](acceptance/windows-claude-3p-https.json)
 
 ## 一次写操作如何跨越各层
 

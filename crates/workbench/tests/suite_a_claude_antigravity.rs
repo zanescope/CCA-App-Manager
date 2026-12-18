@@ -114,7 +114,7 @@ fn m22_claude_dual_asar_golden_roundtrip_blocks_cowork_svc_and_recovers_crash() 
         SharedStateRoot::with_base_dir(base.join("shared_state")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     coord
         .path_guard
@@ -314,7 +314,7 @@ fn version_pinned_preload_uses_verified_override_and_survives_relocalization() {
         SharedStateRoot::with_base_dir(base.join("state")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     coord
         .path_guard
@@ -400,7 +400,7 @@ fn m23_antigravity_pure_asar_golden_roundtrip_brand_modes_and_guarded_cache_clea
         SharedStateRoot::with_base_dir(base.join("shared_state")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     coord
         .path_guard
@@ -693,7 +693,7 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
         SharedStateRoot::with_base_dir(base.join("shared")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     coord
         .path_guard
@@ -844,7 +844,7 @@ fn m23_antigravity_passes_read_only_exe_to_signature_verifier_without_mutating_b
         SharedStateRoot::with_base_dir(base.join("shared")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     coord
         .path_guard
@@ -957,7 +957,7 @@ fn m23_macos_antigravity_rejects_active_electron_framework_digest_slot_before_an
         SharedStateRoot::with_base_dir(shared_dir.clone()),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
 
     let orig_app_snap = snapshot_dir_sha256(&ag_app, false).unwrap();
@@ -1074,7 +1074,12 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
         legacy_id: &str,
     ) {
         let lock = shared
-            .try_acquire_lock(&target.install_root, "community", "seed-legacy", "backup")
+            .try_acquire_lock(
+                &target.install_root,
+                workbench::default_flavor_id(),
+                "seed-legacy",
+                "backup",
+            )
             .unwrap();
         let cls =
             electron_state::classify_install_baseline(target, &lock.backups_dir(), sig).unwrap();
@@ -1110,7 +1115,7 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
             shared_a.clone(),
             PathGuard::empty(),
             AuditStore::open(base.join("case_a").join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         );
         coord_a
             .path_guard
@@ -1156,7 +1161,7 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
             shared_b.clone(),
             PathGuard::empty(),
             AuditStore::open(base.join("case_b").join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         );
         coord_b
             .path_guard
@@ -1275,7 +1280,7 @@ fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
     let stopped = StaticProbe(vec![]);
@@ -1415,7 +1420,7 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
             SharedStateRoot::with_base_dir(base.join("case1").join("shared")),
             guard,
             AuditStore::open(base.join("case1").join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         );
         let orig_snap = snapshot_dir_sha256(&ag_app, false).unwrap();
         let err = coord
@@ -1478,7 +1483,7 @@ fn m23_macos_antigravity_without_plist_integrity_still_rejects_active_framework_
             SharedStateRoot::with_base_dir(base.join("case2").join("shared")),
             guard,
             AuditStore::open(base.join("case2").join("audit.jsonl")),
-            "community",
+            workbench::default_flavor_id(),
         );
 
         coord
@@ -1722,7 +1727,7 @@ fn antigravity_unverified_upgrade_accept_and_structural_standalone_localize_pres
         SharedStateRoot::with_base_dir(base.join("shared_state")),
         PathGuard::empty(),
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     coord
         .path_guard

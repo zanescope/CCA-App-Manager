@@ -500,7 +500,12 @@ mod tests {
         )
         .unwrap();
 
-        let coord = OperationCoordinator::new(shared, PathGuard::empty(), store, "community");
+        let coord = OperationCoordinator::new(
+            shared,
+            PathGuard::empty(),
+            store,
+            crate::default_flavor_id(),
+        );
         coord
             .path_guard
             .set_scan(
@@ -620,7 +625,7 @@ mod tests {
                 shared,
                 PathGuard::empty(),
                 AuditStore::open(audit_path),
-                "community",
+                crate::default_flavor_id(),
             );
             let report = collect_diagnostics(&coord);
             assert!(report.audit_tail_truncated);

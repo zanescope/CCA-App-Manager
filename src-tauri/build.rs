@@ -205,6 +205,7 @@ fn embed_codex_portable_launcher() -> Result<(), &'static str> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=../compatibility/policy.json");
     if let Err(reason) = write_connection_flavor() {
         panic!("CCA_FLAVOR_CONFIG: {reason}");
     }

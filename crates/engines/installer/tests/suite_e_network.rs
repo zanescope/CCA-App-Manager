@@ -82,7 +82,7 @@ fn suite_e6_uninstall_blocks_ntfs_junction_and_symlink_escape() {
         &dest_root,
         &[],
         "pub-link-1",
-        "community",
+        "unlocked",
         &NoopAudit,
         None,
         installer::DirPublishFault::None,
@@ -133,7 +133,7 @@ fn suite_e6_uninstall_blocks_ntfs_junction_and_symlink_escape() {
         None,
         None,
         "uninst-link-escape",
-        "community",
+        "unlocked",
         &NoopAudit,
     )
     .unwrap_err();
@@ -175,7 +175,7 @@ fn suite_e6_uninstall_blocks_ntfs_junction_and_symlink_escape() {
             None,
             None,
             "uninst-linked-cache",
-            "community",
+            "unlocked",
             &NoopAudit,
         );
         assert!(

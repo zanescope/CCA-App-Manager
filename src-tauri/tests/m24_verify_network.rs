@@ -69,7 +69,7 @@ fn verify_endpoint_models_ipc_scrubs_transport_error_url_and_content_type_mime_p
             SharedStateRoot::with_base_dir(tmp.join("shared")),
             PathGuard::empty(),
             AuditStore::open(tmp.join("audit.jsonl")),
-            "community-test",
+            "unlocked-test",
         ),
         process_probe: Box::new(Stopped),
     };
@@ -262,7 +262,7 @@ fn deep_verification_uses_the_real_budget_command_and_records_only_sanitized_evi
             SharedStateRoot::with_base_dir(temp.path().join("shared")),
             PathGuard::empty(),
             AuditStore::open(audit_path.clone()),
-            "community-test",
+            "unlocked-test",
         ),
         process_probe: Box::new(Stopped),
     };

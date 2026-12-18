@@ -100,7 +100,9 @@ pub fn configure_with_connections<R: tauri::Runtime>(
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 let embedded = flavor::BuildFlavor::embedded();
-                if !embedded.flavor_id.eq_ignore_ascii_case("community")
+                if !embedded
+                    .flavor_id
+                    .eq_ignore_ascii_case(workbench::default_flavor_id())
                     && !embedded.branding.app_name.trim().is_empty()
                 {
                     let _ = window.set_title(&embedded.branding.app_name);

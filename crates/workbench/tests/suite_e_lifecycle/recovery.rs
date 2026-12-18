@@ -38,7 +38,7 @@ fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone());
         let err = coordinator
@@ -69,7 +69,7 @@ fn p1_4_and_p1_6_unified_recovery_without_zip_m1_terminal_wal_and_store_plus_zip
         SharedStateRoot::with_base_dir(shared_dir.clone()),
         fresh_guard,
         AuditStore::open(audit_path.clone()),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
 
@@ -240,7 +240,7 @@ fn p1_3_locale_revert_mid_wal_crash_recovers_without_false_conflict_or_orphan_pa
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone())
     };
@@ -373,7 +373,7 @@ fn p1_2_cross_install_handover_recovers_shared_locale_revert_wal_cleanly() {
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone())
     };
@@ -602,7 +602,7 @@ fn p1_1_running_codex_process_blocks_localize_without_mutating_shared_config_or_
         SharedStateRoot::with_base_dir(shared_dir.clone()),
         guard,
         AuditStore::open(audit_path),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path.clone());
 
@@ -766,7 +766,7 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(cfg_path.clone())
     };

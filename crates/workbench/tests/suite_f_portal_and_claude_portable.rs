@@ -245,7 +245,7 @@ fn claude_code_statusline_roundtrip_and_conflict_guard() {
         SharedStateRoot::with_base_dir(root.join("state")),
         PathGuard::empty(),
         AuditStore::open(root.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
     let settings = root.join(".claude").join("settings.json");
     let cmd = format!("\"C:/Apps/cca.exe\" {CCA_STATUSLINE_MARKER}");
@@ -324,7 +324,7 @@ fn claude_store_msix_portable_clone_registers_dual_asar_and_localizes() {
         SharedStateRoot::with_base_dir(tmp.path().join("state")),
         guard,
         AuditStore::open(tmp.path().join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_signature_verifiers(
         workbench::SignatureVerifierRegistry::conservative()
@@ -1112,8 +1112,13 @@ fn live_windows_host_scan_detects_claude_developer_msix_and_verifies_p7x() {
     // Select the Store channel only in this test's temporary state.
     workbench::claude_protocol::write_preferred_claude_track(&shared, "store").unwrap();
     let audit = AuditStore::open(dir.path().join("audit.jsonl"));
-    let coordinator = OperationCoordinator::new(shared, PathGuard::new(), audit, "community")
-        .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
+    let coordinator = OperationCoordinator::new(
+        shared,
+        PathGuard::new(),
+        audit,
+        workbench::default_flavor_id(),
+    )
+    .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
 
     let report = workbench::scan::scan_all_apps(&coordinator, true).unwrap();
     println!(
@@ -1203,7 +1208,7 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
         SharedStateRoot::with_base_dir(tmp.path().join("state")),
         guard,
         AuditStore::open(tmp.path().join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_signature_verifiers(
         workbench::SignatureVerifierRegistry::conservative()
@@ -1238,7 +1243,7 @@ fn claude_portable_sync_upgrades_registered_copy_and_blocks_downgrade_or_unregis
         SharedStateRoot::with_base_dir(tmp.path().join("state")),
         guard,
         AuditStore::open(tmp.path().to_path_buf()),
-        "community",
+        workbench::default_flavor_id(),
     );
     assert!(failed
         .sync_claude_portable_from_store_root(&store_v2, &dest_portable, &NoProcesses)
@@ -1321,7 +1326,7 @@ fn claude_portable_clone_registers_managed_uninstall_and_reconciles_legacy_regis
         SharedStateRoot::with_base_dir(shared_dir.clone()),
         guard,
         AuditStore::open(tmp.path().join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     );
 
     // 1. Fresh Claude portable clone writes owned-files manifest AND registers managed-installs.json
@@ -1504,7 +1509,7 @@ fn claude_portable_lifecycle_syncs_and_restores_host_protocol_and_shortcuts_via_
         SharedStateRoot::with_base_dir(shared_dir),
         guard,
         AuditStore::open(tmp.path().join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_host_integration(host.clone());
 

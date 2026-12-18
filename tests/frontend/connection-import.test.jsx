@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flavorId as defaultFlavorId } from "../../compatibility/policy.json";
 import React, { act, Profiler, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "../../src/app/App";
@@ -769,7 +770,7 @@ async function choosePortalClient(client) {
   await chooseSelect("#portal-client", client);
 }
 
-test("community, missing policy and a failed read expose no portal entry or package actions", async () => {
+test("the default build, missing policy and a failed read expose no portal entry or package actions", async () => {
   const read = Promise.withResolvers();
   ipc.getBuildFlavor.mockReturnValueOnce(read.promise);
   await render();
@@ -777,7 +778,7 @@ test("community, missing policy and a failed read expose no portal entry or pack
   expect(element.querySelector("footer")).toBeNull();
   await act(async () => read.reject(new Error(apiKey)));
   expect(element.textContent).not.toContain(apiKey);
-  ipc.getBuildFlavor.mockResolvedValue({ ...locked, flavorId: "community", clientPortal: null,
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, flavorId: defaultFlavorId, clientPortal: null,
     branding: { ...brand, appName: "CCA-App-Manager", supportLinks: [], logoDataUrl: null, footerText: "" } });
   await click("重新读取线路");
   expect(element.querySelector(".tabs").children).toHaveLength(3);
@@ -1548,7 +1549,7 @@ test("a failed write keeps sensitive content hidden; only hiding is retried auto
 });
 
 test.each([
-  ["community", { ...locked, flavorId: "community", clientPortal: null }],
+  ["default build", { ...locked, flavorId: defaultFlavorId, clientPortal: null }],
   ["remote Claude only", { ...locked, clientPortal: { ...monitoredPortal, presentations: { claude: "sidebar" } } }],
 ])("%s restores and saves the local privacy preference independently of the Codex sidebar", async (_, flavor) => {
   ipc.getBuildFlavor.mockResolvedValue(flavor);
@@ -1593,7 +1594,7 @@ test("cold host activation waits for its build policy and opens the requested ac
 });
 
 test.each([
-  ["community", { ...locked, flavorId: "community", clientPortal: monitoredPortal }, "codex"],
+  ["default build", { ...locked, flavorId: defaultFlavorId, clientPortal: monitoredPortal }, "codex"],
   ["static", locked, "codex"],
   ["disabled client", { ...locked, clientPortal: { ...monitoredPortal, clients: { ...portal.clients, claude: false } } }, "claude-desktop"],
   ["unsupported client", { ...locked, clientPortal: monitoredPortal }, "claude-code"],

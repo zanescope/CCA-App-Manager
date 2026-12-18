@@ -48,7 +48,7 @@ fn codex_in_process_sidebar_requires_explicit_opt_in_and_approved_same_origin_pr
             .codex_in_process_sidebar
     );
     for (pointer, replacement) in [
-        ("/flavorId", json!("community")),
+        ("/flavorId", json!(workbench::default_flavor_id())),
         ("/allowedEndpointHosts", json!([])),
         ("/clientPortal/clients/codex/enabled", json!(false)),
         (
@@ -237,13 +237,13 @@ fn new_api_quota_requires_an_explicit_currency_scope_and_conversion() {
 }
 
 #[test]
-fn community_is_neutral_and_disabled_portals_produce_no_public_descriptor() {
+fn default_build_is_neutral_and_disabled_portals_produce_no_public_descriptor() {
     let default = compile(None).unwrap();
     assert_eq!(default.branding.app_name, "CCA-App-Manager");
     assert!(default.branding.support_links.is_empty() && default.branding.logo_data_url.is_none());
     assert!(default.client_portal.is_none());
     let mut source = configured();
-    source["flavorId"] = json!("community");
+    source["flavorId"] = json!(workbench::default_flavor_id());
     assert!(project(&source).is_err());
     source["clientPortal"]["enabled"] = json!(false);
     assert!(project(&source).unwrap().client_portal.is_none());
@@ -830,7 +830,7 @@ fn acceptance_fixture_reports_menu_tray_and_desktop_requests_separately_from_sid
     );
     source["clientPortal"]["enabled"] = json!(false);
     assert!(project(&source).unwrap().client_portal.is_none());
-    source["flavorId"] = json!("community");
+    source["flavorId"] = json!(workbench::default_flavor_id());
     assert!(project(&source).unwrap().client_portal.is_none());
 }
 

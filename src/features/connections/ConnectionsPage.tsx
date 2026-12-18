@@ -41,6 +41,7 @@ import {
   type Selection,
 } from "./ProviderFields";
 import { useFlavor } from "../../app/FlavorContext";
+import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { EyeIcon, EyeOffIcon, RefreshIcon } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { RunningProcessDialog, type RunningProcessPrompt } from "../localization/RunningProcessDialog";
@@ -544,8 +545,8 @@ function ConnectionPanel({
   const [balanceVisible, setBalanceVisible] = useState(false);
   const [balanceMasked, setBalanceMasked] = useState(false);
   const balanceClient = client === "claude-desktop" ? "claude" : client === "claude-code" ? null : client;
-  const balanceSupported = Boolean(balanceClient && flavor?.clientPortal?.balanceEnabled &&
-    flavor.clientPortal.clients[balanceClient]);
+  const portal = clientPortalForBuild(flavor);
+  const balanceSupported = Boolean(balanceClient && portal?.balanceEnabled && portal.clients[balanceClient]);
   const monitorBalance = balanceSupported && !privacyMode && !pendingImport;
   const resumeNeedsProfiles = useRef(false);
   const [profileId, setProfileId] = useState("");

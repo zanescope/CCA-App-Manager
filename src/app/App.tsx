@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { FlavorProvider, useFlavor } from "./FlavorContext";
+import { clientPortalForBuild, isCustomBuild } from "../shared/buildFlavor";
 import { WorkbenchFooter } from "./WorkbenchFooter";
 import { AuditLogPanel } from "../features/audit/AuditLogPanel";
 import { CcSwitchImportWarning } from "../features/connections/CcSwitchImportWarning";
@@ -160,10 +161,10 @@ const SIDEBAR_PAGE_HEADINGS: Record<SidebarTabKey, [string, string]> = {
 function Workbench() {
   const { flavor, failed: flavorFailed } = useFlavor();
   const branding = flavor?.branding;
-  const isCommunity = !flavor || flavor.flavorId?.toLowerCase() === "community";
-  const portal = isCommunity ? null : flavor.clientPortal;
+  const isCustomBrand = isCustomBuild(flavor);
+  const portal = clientPortalForBuild(flavor);
   const portalClients = availablePortalClients(portal);
-  const brandedTitle = !isCommunity ? branding?.appName : undefined;
+  const brandedTitle = isCustomBrand ? branding?.appName : undefined;
 
   useEffect(() => {
     if (!brandedTitle) return;
@@ -448,7 +449,6 @@ function Workbench() {
   );
   const connectionNotify = hasPublishNotice ? handleConnectionNotify : undefined;
 
-  const isCustomBrand = Boolean(flavor?.flavorId && flavor.flavorId.toLowerCase() !== "community");
   const appName = branding?.appName ?? "CCA-App-Manager";
   const badgeText = branding?.badgeText ?? "";
   const appSubtitle = branding?.subtitle ?? "";

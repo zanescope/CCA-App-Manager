@@ -267,8 +267,11 @@ impl OperationCoordinator {
     /// Only the Windows in-process portal consumes the dedicated gateway mirror.
     /// The desktop shell supplies this capability from its embedded flavor.
     pub fn with_antigravity_route_mirror(mut self, enabled: bool) -> Self {
-        self.antigravity_route_mirror =
-            cfg!(windows) && enabled && !self.flavor_id.eq_ignore_ascii_case("community");
+        self.antigravity_route_mirror = cfg!(windows)
+            && enabled
+            && !self
+                .flavor_id
+                .eq_ignore_ascii_case(crate::default_flavor_id());
         self
     }
     pub fn with_signature_verifiers(mut self, registry: SignatureVerifierRegistry) -> Self {

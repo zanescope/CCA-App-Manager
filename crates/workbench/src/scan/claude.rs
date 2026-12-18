@@ -367,7 +367,7 @@ mod tests {
             tx_engine::SharedStateRoot::with_base_dir(dir.join("shared")),
             crate::path_guard::PathGuard::empty(),
             crate::audit_store::AuditStore::open(dir.join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         )
     }
 
@@ -443,7 +443,7 @@ mod tests {
             tx_engine::SharedStateRoot::default_persistent().unwrap(),
             crate::path_guard::PathGuard::new(),
             crate::audit_store::AuditStore::open(dir.path().join("audit.jsonl")),
-            "community",
+            crate::default_flavor_id(),
         )
         .with_signature_verifiers(crate::SignatureVerifierRegistry::production());
         let saved = read_preferred_claude_track(&coord.shared_state);

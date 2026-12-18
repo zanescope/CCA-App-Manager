@@ -64,7 +64,7 @@ fn standalone_app_237_uses_guarded_install_reapply_and_restore() {
         SharedStateRoot::with_base_dir(lab.join("state")),
         PathGuard::empty(),
         AuditStore::open(lab.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_signature_verifiers(SignatureVerifierRegistry::production());
     coordinator

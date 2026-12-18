@@ -582,9 +582,9 @@ fn native_profile_library_roundtrip_across_flavors_and_clients() {
         allow_custom_endpoints: true,
         allowed_hosts: Default::default(),
     };
-    let community = ConnectionEngine {
+    let unlocked = ConnectionEngine {
         vault: &SystemVault,
-        flavor: "community",
+        flavor: "unlocked",
         ..fixture.with_policy(&custom)
     };
     let locked = ConnectionEngine {
@@ -603,10 +603,10 @@ fn native_profile_library_roundtrip_across_flavors_and_clients() {
         let cleanup = Disposable(slot.clone());
         let list =
             |engine: &ConnectionEngine<'_>| engine.list_provider_profiles(home, client).unwrap();
-        assert!(list(&locked).is_empty() && list(&community).is_empty());
+        assert!(list(&locked).is_empty() && list(&unlocked).is_empty());
         let mut external = profile();
         external.base_url = "https://custom.fixture.test/v1".into();
-        let private_id = community
+        let private_id = unlocked
             .save_provider_profile(home, client, None, Some("自定义"), &external, KEY)
             .unwrap();
         assert!(list(&locked).is_empty());
@@ -622,23 +622,23 @@ fn native_profile_library_roundtrip_across_flavors_and_clients() {
             );
         }
         assert!(SystemVault.get(&slot).unwrap().unwrap().as_slice().len() > 2560);
-        assert_eq!(list(&community).len(), 11);
+        assert_eq!(list(&unlocked).len(), 11);
         assert_eq!(list(&locked).len(), 10);
-        assert!(!serde_json::to_string(&list(&community))
+        assert!(!serde_json::to_string(&list(&unlocked))
             .unwrap()
             .contains(KEY));
         for (i, id) in ids.iter().enumerate() {
-            let saved = community
+            let saved = unlocked
                 .provider_profile_key(home, client, id, &p.base_url)
                 .unwrap();
             assert!(saved.as_str() == format!("{KEY}-{i}"));
-            assert!(community
+            assert!(unlocked
                 .provider_profile_key(home, client, id, &external.base_url)
                 .is_err());
         }
         p.model = "changed".into();
         let id = &ids[3];
-        community
+        unlocked
             .save_provider_profile(
                 home,
                 client,
@@ -665,11 +665,11 @@ fn native_profile_library_roundtrip_across_flavors_and_clients() {
             locked.delete_provider_profile(home, client, &id).unwrap();
         }
         assert!(list(&locked).is_empty());
-        assert_eq!(list(&community)[0].id, private_id);
-        community
+        assert_eq!(list(&unlocked)[0].id, private_id);
+        unlocked
             .delete_provider_profile(home, client, &private_id)
             .unwrap();
-        assert!(list(&community).is_empty());
+        assert!(list(&unlocked).is_empty());
         drop(cleanup);
         assert!(SystemVault.get(&slot).unwrap().is_none());
         eprintln!("NATIVE_PROFILE_OK {label} profiles=11 cleanup=true");

@@ -1,5 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
+import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { CodexAccountSidebarSetup } from "./CodexAccountSidebarSetup";
@@ -25,7 +26,7 @@ export function ClientExtensionsBlock({
   includeDesktopPortals = true,
 }: ClientExtensionsBlockProps) {
   const { flavor } = useFlavor();
-  const isCommunityFlavor = !flavor || flavor.flavorId?.toLowerCase() === "community";
+  const portal = clientPortalForBuild(flavor);
   const [confirmClaudePortal, setConfirmClaudePortal] = useState<"install" | "remove" | null>(null);
   const [confirmAgPortal, setConfirmAgPortal] = useState<"install" | "remove" | null>(null);
 
@@ -53,8 +54,7 @@ export function ClientExtensionsBlock({
   const hasCodexSidebar = Boolean(
     includeDesktopPortals &&
       isCodex &&
-      !isCommunityFlavor &&
-      flavor?.clientPortal?.codexInProcessSidebar &&
+      portal?.codexInProcessSidebar &&
       scan?.os === "windows" &&
       scan.codex.installKind === "portable" &&
       scan.codex.asarPath,
@@ -65,8 +65,7 @@ export function ClientExtensionsBlock({
   const hasClaudePortal = Boolean(
     includeDesktopPortals &&
       isClaude &&
-      !isCommunityFlavor &&
-      flavor?.clientPortal?.clients?.claude &&
+      portal?.clients?.claude &&
       scan?.os === "windows" &&
       scan.claude.installKind !== "msix-store" &&
       scan.claude.appAsarPath,
@@ -75,8 +74,7 @@ export function ClientExtensionsBlock({
   const hasAgPortal = Boolean(
     includeDesktopPortals &&
       isAg &&
-      !isCommunityFlavor &&
-      flavor?.clientPortal?.clients?.antigravity &&
+      portal?.clients?.antigravity &&
       scan?.os === "windows" &&
       scan.antigravity.asarPath,
   );

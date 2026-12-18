@@ -79,7 +79,7 @@
     "lockedDesktopRustPassed": 111,
     "lockedDesktopDefaultIgnored": 7,
     "nativeWindowsAclAndPipeRerunPassed": true,
-    "communityAndLockedStrictClippyPassed": true,
+    "defaultAndLockedStrictClippyPassed": true,
     "rustfmtChecked": true,
     "nodePassed": 21,
     "frontendPassed": 113,

@@ -6,7 +6,10 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 mod analysis_cache;
+#[path = "../../../compatibility/identity.rs"]
+mod identity;
 pub use analysis_cache::configure_analysis_cache;
+pub use identity::default_flavor_id;
 pub mod audit_store;
 pub mod claude_protocol;
 mod client_adapter;

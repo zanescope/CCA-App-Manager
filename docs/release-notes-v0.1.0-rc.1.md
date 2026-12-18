@@ -6,8 +6,8 @@
 
 `v0.1.0-rc.1` 是 `CCA-App-Manager` 面向 **Codex（Desktop / CLI）**、**Claude（Desktop / Code）** 与 **Antigravity（Desktop）** 的首个公开发行候选版本（AGPL-3.0-only）。
 
-- **社区开源版（默认）**：完全零植入快捷入口、零后台常驻、零启动期静默联网；包含三端环境探测、跨进程安全锁与崩溃恢复、版本化备份与字节级还原、三端汉化、全生命周期安装/升级/分级卸载、双槽位服务商配置、四层只读模型核验，以及离线词库 SHA-256 手动热更新。
-- **构建期定制/锁定发行版（可选）**：在构建期显式传入发行版配置启用，不改变社区版零植入基线；支持按平台门控的客户端快捷入口（Codex 免 Node 原生 stdio MCP 侧栏、Windows Claude `18.35363+` 进程内托盘/菜单/同窗口 1P↔3P 切换、Windows Antigravity `2.38+` 纯 ASAR 固定底栏与原生 `AGY_LLM_GATEWAY_*` 窗口内切线）。
+- **默认构建**不添加快捷入口，不在后台常驻，也不在启动时静默联网。功能包括三端环境探测、跨进程安全锁与崩溃恢复、版本化备份与字节级还原、三端汉化、全生命周期安装/升级/分级卸载、双槽位服务商配置、四层只读模型核验，以及离线词库 SHA-256 手动热更新。
+- **构建期定制/锁定发行版（可选）**：在构建期显式传入发行版配置启用，默认构建保持原样。支持按平台门控的客户端快捷入口（Codex 免 Node 原生 stdio MCP 侧栏、Windows Claude `18.35363+` 进程内托盘/菜单/同窗口 1P↔3P 切换、Windows Antigravity `2.38+` 纯 ASAR 固定底栏与原生 `AGY_LLM_GATEWAY_*` 窗口内切线）。
 
 ## 2. 核心能力摘要
 
@@ -23,7 +23,7 @@
 
 ## 3. Windows x64 本机生产构建实证
 
-在 `2026-12-07` 于 Windows x64 本地执行与 [.github/workflows/release.yml](../.github/workflows/release.yml) 完全一致的社区版构建命令：
+在 `2026-12-07` 于 Windows x64 本地执行与 [.github/workflows/release.yml](../.github/workflows/release.yml) 完全一致的默认构建命令。
 
 ```powershell
 npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -- --locked --offline
@@ -39,14 +39,14 @@ npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -
 
 - **Release 主程序零 GUI 冒烟**：
   - `--cca-claude-statusline`：退出码 0，输出 `CCA: Official | Claude Opus 4INJECT | Key: Unverified | Bal: ****`（含 CSI 转义注入清洗、零密钥泄漏、零 GUI 弹窗）。
-  - `--cca-codex-mcp-stdio`（社区版零植入硬门禁）：退出码 2，stderr 返回 `Codex native MCP helper is unavailable in community builds.`，零 GUI 弹窗；构建期锁定版 `cli_helpers` 集成测试单独验证免 Node 原生 stdio MCP 往返通过。
+  - `--cca-codex-mcp-stdio` 在默认构建中以退出码 2 结束，向 stderr 提示原生 MCP 助手不可用，全程无 GUI 弹窗。锁定版 `cli_helpers` 集成测试单独验证免 Node 原生 stdio MCP 往返通过。
 - **产物路径一致性**：实证工作区打包输出目录为 `target/x86_64-pc-windows-msvc/release/bundle/{nsis,msi}`，与 `release.yml` 收集路径完全一致。
 
 ## 4. 正式发布前验证与用户核验指南
 
 ### 正式打标签前（GA 阻断检查项）
 
-- [x] Windows x64 社区版 / 锁定版双构建编译、严格 Clippy、前端构建与 Vitest / Node / Rust 自动化套件全绿
+- [x] Windows x64 默认和锁定两种配置的编译、严格 Clippy、前端构建与 Vitest / Node / Rust 自动化套件全绿
 - [x] Windows x64 隔离真机验证（Antigravity `2.38.0` 固定底栏与窗口内切线、Claude Desktop `18.35363.2.0` Developer MSIX 溯源 / 托盘菜单 / 同窗口 3P→1P 重启及字节级还原）
 - [x] Windows x64 生产安装包（NSIS + MSI）实机试构建与 Release 二进制零 GUI 冒烟通过
 - [ ] macOS 物理真机验收（`codesign` / `spctl` 签名写入、Electron 37+ 摘要槽位、三端发现 / Services / 协议与还原）

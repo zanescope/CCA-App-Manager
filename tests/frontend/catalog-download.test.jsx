@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flavorId as defaultFlavorId } from "../../compatibility/policy.json";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { BusyProvider } from "../../src/shared/BusyButton";
@@ -155,15 +156,15 @@ test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone man
   expect(isGitHubHostedUrl("https://github.com/org/repo/releases/download/v1/app.msix")).toBe(true);
   expect(isGitHubHostedUrl("https://downloads.claude.ai/releases/Claude.exe")).toBe(false);
 
-  // Community edition prioritizes domestic GitHub mirror before direct GitHub
-  const communitySources = buildDefaultDownloadSources(null);
-  expect(communitySources.map((s) => s.label)).toEqual([
+  // By default, prioritize domestic GitHub mirror before direct GitHub
+  const defaultSources = buildDefaultDownloadSources(null);
+  expect(defaultSources.map((s) => s.label)).toEqual([
     "国内镜像 · gh-proxy.com",
     "GitHub 直连",
   ]);
-  expect(communitySources[0].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[0].mirrorPrefix);
-  expect(communitySources[1].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
-  expect(communitySources[1].mirrorPrefix).toBeNull();
+  expect(defaultSources[0].mirrorPrefix).toBe(BUILTIN_GITHUB_MIRROR_PROXIES[0].mirrorPrefix);
+  expect(defaultSources[1].manifestUrl).toBe(DEFAULT_GITHUB_CATALOG_URL);
+  expect(defaultSources[1].mirrorPrefix).toBeNull();
 
   // Proxy prefix validation rejects non-standard explicit ports
   const badPort = validateCustomSourceInput({
@@ -178,7 +179,7 @@ test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone man
 
 test("InstallerCatalogSection supports both standalone self-hosted mirrors and GitHub proxy prefixes with zero startup fetches", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -451,7 +452,7 @@ test("InstallerCatalogSection supports both standalone self-hosted mirrors and G
 
 test("InstallerCatalogSection supports Codex MSIX one-click portable install + system install and hides direct launch for other OS", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -615,7 +616,7 @@ test("InstallerCatalogSection supports Codex MSIX one-click portable install + s
 
 test("InstallerCatalogSection keeps built-in source fetch unlocked in privacy mode while locking custom source editing and masking custom URLs", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -706,7 +707,7 @@ test("compareVersions and client update check drive one-click update across Loca
     configured: false, syncEnabled: false, autoRestore: true, changed: false, revision: 0,
     clients: [{ app: "codex", version: "26.1201.10000", localization: "installed", plugin: "unsupported", matchKind: "dynamic" }],
   });
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -1028,7 +1029,7 @@ test("compareVersions and client update check drive one-click update across Loca
 
 test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer for manual review", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "macos",
     arch: "aarch64",
@@ -1200,7 +1201,7 @@ test("Step 1 downloads in privacy mode and leaves an unpinned macOS installer fo
 
 test("Codex one-click update opens RunningProcessDialog on process_running, closes Codex, and retries install without re-downloading", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.scanAllApps.mockResolvedValue({
     os: "windows",
     arch: "x86_64",
@@ -1358,7 +1359,7 @@ test.each([
   },
 ])("reopening checks $scenario without startup network calls", async ({ installerKind, cachedPackageVersion, hasNewDigest }) => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   const codexSha = "c".repeat(64);
   const manifestSha = "d".repeat(64);
   const isStore = installerKind === "native-installer";
@@ -1490,7 +1491,7 @@ test.each([
 
 test("Windows Codex one-click update fetches the latest catalog before trying its mirror and then the Store", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   const events = [];
   let scanCount = 0;
   ipc.scanAllApps.mockImplementation(async () => {
@@ -1725,7 +1726,7 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
 
 test("updating Antigravity keeps Codex buttons enabled, completes both concurrently, and preserves scoped notices", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.listManagedInstallations.mockResolvedValue([]);
   ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
   ipc.getConfigHealth.mockResolvedValue({
@@ -1992,7 +1993,7 @@ test("updating Antigravity keeps Codex buttons enabled, completes both concurren
 
 test("concurrent process_running failures queue running-process dialogs instead of dropping the second client", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.listManagedInstallations.mockResolvedValue([]);
   ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
   ipc.getConfigHealth.mockResolvedValue({
@@ -2121,7 +2122,7 @@ test("concurrent process_running failures queue running-process dialogs instead 
 
 test("confirmCloseAndContinue in useLifecycle dismisses dialog immediately and scopes busy state to target client", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
-  ipc.getBuildFlavor.mockResolvedValue({ flavorId: "community", allowCustomEndpoints: true, presets: [] });
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, allowCustomEndpoints: true, presets: [] });
   ipc.listManagedInstallations.mockResolvedValue([]);
   ipc.listCachedCatalogArtifacts.mockResolvedValue([]);
   ipc.getConfigHealth.mockResolvedValue({

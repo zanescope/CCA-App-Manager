@@ -15,7 +15,7 @@ fn slice_1b_preflight_cancel_is_clean_and_publish_finishes_despite_late_and_stal
         SharedStateRoot::with_base_dir(root.join("state")),
         paths,
         AuditStore::open(root.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     ));
     let install = || {
         coordinator.install_or_update_codex_portable_from_archive(
@@ -123,7 +123,7 @@ fn p1_a_workbench_upgrade_refuses_codex_home_same_root_and_nested() {
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         );
         coordinator
             .install_or_update_codex_portable_from_archive(
@@ -160,7 +160,7 @@ fn p1_a_workbench_upgrade_refuses_codex_home_same_root_and_nested() {
             SharedStateRoot::with_base_dir(shared_dir.clone()),
             guard,
             AuditStore::open(audit_path.clone()),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(same_root_cfg.clone());
         let err = coordinator
@@ -183,7 +183,7 @@ fn p1_a_workbench_upgrade_refuses_codex_home_same_root_and_nested() {
             SharedStateRoot::with_base_dir(shared_dir),
             guard,
             AuditStore::open(audit_path),
-            "community",
+            workbench::default_flavor_id(),
         )
         .with_codex_config_path(nested_cfg.clone());
         let err = coordinator
@@ -239,7 +239,7 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path);
 
@@ -401,7 +401,7 @@ fn codex_msix_archive_installs_portably_and_auto_localizes() {
         SharedStateRoot::with_base_dir(base.join("shared")),
         guard,
         AuditStore::open(base.join("audit.jsonl")),
-        "community",
+        workbench::default_flavor_id(),
     )
     .with_codex_config_path(cfg_path);
 

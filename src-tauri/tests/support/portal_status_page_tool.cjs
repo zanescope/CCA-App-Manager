@@ -51,9 +51,10 @@ async function fixedRoute(target) {
   for (const change of [{ name: 'other' }, { bridgeId: 'wrong' }, { client: 'claude' }]) {
     assert.equal(route({ ...catalog, ...change }, target), undefined);
   }
-  const bridgeId = 'cca-portal-' + createHash('sha256').update('Community\0a').digest('hex').slice(0, 24);
+  const reservedId = require('../../../compatibility/policy.json').flavorId.toUpperCase();
+  const bridgeId = 'cca-portal-' + createHash('sha256').update(reservedId + '\0a').digest('hex').slice(0, 24);
   assert.equal(route({ ...catalog, bridgeId, name: bridgeId + '-sidebar',
-    [target.field]: 'cca-portal://portal?flavor=Community&portal=a&app=codex&action=' + target.action }, target), undefined);
+    [target.field]: 'cca-portal://portal?flavor=' + reservedId + '&portal=a&app=codex&action=' + target.action }, target), undefined);
   assert.equal(route(catalog, target, null, 'unknown'), undefined);
   for (const change of [{ name: 'other' }, { bridgeId: 'wrong' }, { client: 'claude' }]) {
     assert.equal(route({ ...catalogFor('darwin'), ...change }, target, null, 'darwin'), undefined);

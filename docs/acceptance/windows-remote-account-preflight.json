@@ -41,7 +41,7 @@
     "antigravityRealEdgeSuitesPassed": 7,
     "codexRealEdgePointerTestPassed": true,
     "windowsNativeCredentialTestPassed": true,
-    "communityAndLockedStrictClippyPassed": true
+    "defaultAndLockedStrictClippyPassed": true
   },
   "cleanup": {
     "relayStopped": true,
