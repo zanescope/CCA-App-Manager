@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { runPortalPreload } = require("./portal-preload-fixture.cjs");
+const { loadPortalMainSource } = require("./portal-main-fixture.cjs");
 const portalMain = require('../crates/adapters/antigravity/src/portal/main.cjs');
 
 test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly without touching OAuth', async () => {
@@ -172,6 +173,8 @@ test('Antigravity portal validates public HTTPS URLs, blocks env-test backdoors,
   for (const url of [
     'http://127.0.0.1:4312/v1', 'http://localhost:8080/v1', 'http://[::1]:9000/v1',
     'https://127.0.0.1/v1', 'https://localhost/v1', 'https://[::1]/v1',
+    'https://localhost./v1', 'https://gateway.example.com:0/v1',
+    '\nhttps://gateway.example.com/v1', 'https://gateway.example.com/v1\r\n',
     'https://169.254.169.254/latest', 'http://remote.example.com/v1',
     'https://user:pass@gateway.example.com/v1', 'javascript:alert(1)',
   ]) assert.equal(portalMain.isSafeHttpsUrl(url), false, url);
@@ -996,7 +999,7 @@ test('Antigravity switch distinguishes Windows preflight outcomes and never comm
     },
     execFileSync() { assert.fail('interactive switch must not block Electron'); },
   };
-  const source = fs.readFileSync(path.join(__dirname, '../crates/adapters/antigravity/src/portal/main.cjs'), 'utf8');
+  const source = loadPortalMainSource('../crates/adapters/antigravity/src/portal/main.cjs');
   require('node:vm').runInNewContext(source, {
     module: mod, process: { platform: 'win32', env: {} }, URL,
     require: name => name.endsWith('child_process') ? child : require(name),
@@ -1057,7 +1060,7 @@ test('Antigravity invokes only the pinned manager with a fixed argument, never o
   const calls = [];
   const config = managerConfig(t);
   const ipcModule = { exports: {} };
-  const source = fs.readFileSync(path.join(__dirname, '../crates/adapters/antigravity/src/portal/main.cjs'), 'utf8');
+  const source = loadPortalMainSource('../crates/adapters/antigravity/src/portal/main.cjs');
   require('node:vm').runInNewContext(source, {
     module: ipcModule, process: { platform: 'win32' }, URL,
     require: name => {

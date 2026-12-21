@@ -1,4 +1,8 @@
+import { extractUrlHost } from "../../shared/format";
 import type { AllAppsScanReport, BuildFlavor, FetchedCatalogManifest } from "../../shared/ipc";
+import { isMacOs } from "../localization/clientMetadata";
+
+export { extractUrlHost };
 
 export const DEFAULT_GITHUB_CATALOG_URL =
   "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
@@ -41,21 +45,16 @@ export interface DownloadSourceProfile {
 const CUSTOM_SOURCES_STORAGE_KEY = "cca.ui.catalogSources.v1";
 const SELECTED_SOURCE_STORAGE_KEY = "cca.ui.selectedCatalogSource.v1";
 export const LAST_FETCHED_CATALOG_STORAGE_KEY = "cca.ui.lastFetchedCatalog.v1";
-const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+export const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+export function catalogItemKey(id: string, version: string, platform: string): string {
+  return `${id}:${version}:${platform}`;
+}
 const GITHUB_HOSTS = new Set([
   "github.com",
   "raw.githubusercontent.com",
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
 ]);
-
-export function extractUrlHost(raw: string): string {
-  try {
-    return new URL(raw).host || raw;
-  } catch {
-    return raw;
-  }
-}
 
 export function isGitHubHostedUrl(raw: string): boolean {
   try {
@@ -104,7 +103,7 @@ export function resolveStandaloneManifestUrl(raw: string): string {
 export function detectCurrentPlatform(scan: AllAppsScanReport | null): CatalogPlatform {
   const os = scan?.os?.toLowerCase() ?? "";
   const arch = scan?.arch?.toLowerCase() ?? "";
-  const family = os === "macos" || os === "darwin" ? "macos" : os === "linux" ? "linux" : "windows";
+  const family = isMacOs(os) ? "macos" : os === "linux" ? "linux" : "windows";
   const cpu = arch === "aarch64" || arch === "arm64" ? "arm64" : "x64";
   return `${family}-${cpu}`;
 }

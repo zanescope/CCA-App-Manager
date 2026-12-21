@@ -37,7 +37,11 @@ const PRELOAD_ENTRY: &str = "dist/preload.js";
 const LANGUAGE_SERVER_ENTRY: &str = "dist/languageServer.js";
 const MAIN_ENTRY: &str = "dist/main.js";
 
-const PORTAL_MAIN_JS: &str = include_str!("portal/main.cjs");
+pub const PORTAL_MAIN_JS: &str = concat!(
+    include_str!("../../shared/portal-main-helpers.cjs"),
+    "\n",
+    include_str!("portal/main.cjs"),
+);
 const MAIN_STUB: &[u8] = b"'use strict';\nmodule.exports = { install() {} };\n";
 const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");

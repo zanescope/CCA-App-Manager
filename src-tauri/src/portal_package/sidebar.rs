@@ -216,7 +216,16 @@ fn page(
     let (head, rest) = include_str!("sidebar/view.html")
         .split_once("<!--title-->")
         .expect("sidebar title slot");
-    let (body, tail) = rest.split_once("<!--links-->").expect("sidebar links slot");
+    let (body, rest) = rest.split_once("<!--links-->").expect("sidebar links slot");
+    let (before_account, rest) = rest
+        .split_once("<!--account-->")
+        .expect("sidebar account slot");
+    let (before_nav, rest) = rest
+        .split_once("/*portal-navigation*/null")
+        .expect("sidebar navigation slot");
+    let (before_script, tail) = rest
+        .split_once("/*account-view*/null")
+        .expect("sidebar account-view slot");
     let panel = account_link.map_or_else(String::new, |link| {
         include_str!("sidebar/account-panel.html").replace("<!--manager-->", &html(link))
     });
@@ -226,11 +235,10 @@ fn page(
     } else {
         "null"
     };
-    let tail = tail
-        .replace("/*portal-navigation*/null", navigation)
-        .replace("<!--account-->", &panel)
-        .replace("/*account-view*/null", script);
-    format!("{head}{}{body}{buttons}{tail}", html(title))
+    format!(
+        "{head}{}{body}{buttons}{before_account}{panel}{before_nav}{navigation}{before_script}{script}{tail}",
+        html(title)
+    )
 }
 
 #[cfg(test)]

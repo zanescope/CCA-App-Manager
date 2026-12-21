@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { BusyButton } from "../shared/BusyButton";
+import { formatBytes } from "../shared/format";
 import { cancelOperation, type CancelOutcome, type OperationPhase } from "../shared/ipc";
 import { useOperationReattach } from "./useOperationReattach";
 
@@ -82,12 +83,6 @@ interface ActiveDisplayOperation {
   cancellable: boolean;
   completedBytes: number | null;
   totalBytes: number | null;
-}
-
-function formatTransferBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function getRevealDelayMs(op: ActiveDisplayOperation): number {
@@ -264,7 +259,7 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
                 </span>
                 {percent != null && op.totalBytes != null && op.completedBytes != null && (
                   <span className="op-progress-bytes">
-                    {formatTransferBytes(op.completedBytes)} / {formatTransferBytes(op.totalBytes)}
+                    {formatBytes(op.completedBytes)} / {formatBytes(op.totalBytes)}
                   </span>
                 )}
               </div>

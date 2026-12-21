@@ -2,12 +2,11 @@ import { useEffect, useId, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { isTauriRuntime } from "../../shared/ipc";
 import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
+import { SHA256_RE } from "./catalogSources";
 import { DeepCleanSection } from "./DeepCleanSection";
 import { InstallerCatalogSection } from "./InstallerCatalogSection";
 import { ManagedUninstallSection } from "./ManagedUninstallSection";
 import { LifecycleController } from "./useLifecycle";
-
-export { ManagedUninstallSection };
 
 interface InstallationPageProps {
   privacyMode: boolean;
@@ -148,7 +147,7 @@ export function CodexArchiveImportSection({
             <input
               type="checkbox"
               checked={acceptUnverifiedUpgrade}
-              disabled={codexBusy || !archivePath.trim() || !/^[a-f0-9]{64}$/i.test(expectedSha256.trim())}
+              disabled={codexBusy || !archivePath.trim() || !SHA256_RE.test(expectedSha256.trim())}
               onChange={(e) => setAcceptUnverifiedUpgrade(e.target.checked)}
             />
             <span>允许未签名版本作为新基准（需填 SHA-256）</span>

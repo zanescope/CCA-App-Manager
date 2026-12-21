@@ -1,4 +1,5 @@
 import { cleanDisplayPath } from "../../shared/format";
+import { clientKeyForAppId } from "./clientUpdates";
 import type {
   AllAppsScanReport,
   DeepCleanExecutionReport,
@@ -57,7 +58,7 @@ function portableBodies(
 ): DetectedAppBody[] {
   const copies = new Map<string, { path: string; version: string | null }>();
   for (const rec of managedInstalls) {
-    if (rec.appId.toLowerCase() !== app || rec.installMethod !== "portable-zip" || !rec.installRoot) continue;
+    if (clientKeyForAppId(rec.appId) !== app || rec.installMethod !== "portable-zip" || !rec.installRoot) continue;
     const groupId = portableBodyGroupId(rec.installRoot);
     if (!copies.has(groupId)) copies.set(groupId, { path: rec.installRoot, version: rec.version || null });
   }

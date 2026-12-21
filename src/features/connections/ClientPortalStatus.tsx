@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { BusyButton } from "../../shared/BusyButton";
 import { getClientPortalStatus, type PortalClient } from "../../shared/ipc";
 import { watchBalanceVisibility } from "./balanceVisibility";
+import { portalBusyKey } from "./clientIdentity";
 
 export type PortalStatusResult = Awaited<ReturnType<typeof getClientPortalStatus>>;
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
@@ -103,7 +104,7 @@ export function ClientPortalStatus({
         {status?.mode === "invalidKey" && status.homepageLabel && (
           <BusyButton
             className="btn btn-sm"
-            busyKey={`client-portal-action:${client}`}
+            busyKey={portalBusyKey(client)}
             disabled={disabled}
             onAction={async () => {
               await onHomepage();

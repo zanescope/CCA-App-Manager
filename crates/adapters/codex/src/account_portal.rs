@@ -54,6 +54,12 @@ const EMPTY_WEB_ACTIONS: &str = "const webActions = [];";
 const BALANCE_ENABLED: &str = "const balanceEnabled = true;";
 const STUB_CJS_MODULE: &[u8] = b"\"use strict\";\nmodule.exports = {};\n";
 const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
+pub const CODEX_ACCOUNT_PORTAL_MAIN_CJS: &[u8] = concat!(
+    include_str!("../../shared/portal-main-helpers.cjs"),
+    "\n",
+    include_str!("account_portal/main.cjs"),
+)
+.as_bytes();
 
 pub const CCA_CODEX_PORTAL_BEGIN: &str = "/* CCA_CODEX_PORTAL_BEGIN */";
 pub const CCA_CODEX_PORTAL_END: &str = "/* CCA_CODEX_PORTAL_END */";

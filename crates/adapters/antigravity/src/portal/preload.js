@@ -23,7 +23,6 @@
   let widgetApi = null;
   let snapshotUnavailable = false;
   let snapshotError = '';
-  let displayTimer;
   let refreshTimer;
   let panelOpen = false;
   let focused = true;
@@ -262,8 +261,34 @@
     return { ...snap, amountMasked: true, amountDisplay: null, balanceUpdatedAt: null };
   }
 
+  let watchedSnap = null;
+  const displayGuard = createCcaPortalDisplayGuard({
+    intervalMs: 1000,
+    expiryMs: 2000,
+    setTimer: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimer: (id) => window.clearTimeout(id),
+    isActive: () => Boolean(watchedSnap && watchedSnap === lastSnap && revealRequested),
+    // Check only the local privacy preference and route generation, without querying the provider.
+    check: async () => {
+      const snap = watchedSnap;
+      if (!snap) return false;
+      const visible = await ipc.invoke('cca:ag-portal:can-display', snap.routeRestartCount).catch(() => false);
+      return visible === true && snap === lastSnap && revealRequested;
+    },
+    onHide: () => {
+      const snap = watchedSnap;
+      if (!snap || snap !== lastSnap || !revealRequested) return;
+      if (!snap.hasBalanceHelper) {
+        pendingSwitch = null;
+        noteText = '余额已隐藏，请刷新以核对线路和隐私设置';
+      }
+      concealBalance();
+    },
+  });
+
   function concealBalance() {
-    window.clearTimeout(displayTimer);
+    watchedSnap = null;
+    displayGuard.stop();
     revealRequested = false;
     ++activeSeq;
     if (lastSnap) {
@@ -273,18 +298,8 @@
   }
 
   function watchDisplayedBalance(snap) {
-    window.clearTimeout(displayTimer);
-    // Check only the local privacy preference and route generation, without querying the provider.
-    displayTimer = window.setTimeout(async () => {
-      const visible = await ipc.invoke('cca:ag-portal:can-display', snap.routeRestartCount).catch(() => false);
-      if (snap !== lastSnap || !revealRequested) return;
-      if (visible === true) return watchDisplayedBalance(snap);
-      if (!snap.hasBalanceHelper) {
-        pendingSwitch = null;
-        noteText = '余额已隐藏，请刷新以核对线路和隐私设置';
-      }
-      concealBalance();
-    }, 1000);
+    watchedSnap = snap;
+    displayGuard.start(false);
   }
 
   function scheduleManagerRefresh() {

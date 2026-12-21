@@ -1,5 +1,6 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useState, type Ref } from "react";
 import type { getBuildFlavor, previewConnectionSwitch } from "../../shared/ipc";
+import { EyeIcon, EyeOffIcon } from "../../ui/Icons";
 import { Select, type SelectOption } from "../../ui/Select";
 
 export type Flavor = Awaited<ReturnType<typeof getBuildFlavor>>;
@@ -67,7 +68,7 @@ type Props = {
   onPreset: (id: string) => void;
   route: RouteFields;
   onField: (key: keyof RouteFields, value: string) => void;
-  password: RefObject<HTMLInputElement | null>;
+  password: Ref<HTMLInputElement>;
   hasKey?: boolean;
   onKeyInput: () => void;
   savedKeyHint?: string | null;
@@ -110,7 +111,7 @@ export function ApiKeyField({
           autoComplete="new-password"
           placeholder={showingSavedOverlay ? "" : "sk-..."}
           title={
-            savedKeyHint && !privacyMode
+            savedKeyHint && !privacyMode && !maskSavedHint
               ? `当前已保存密钥：${savedKeyHint}（点击输入新密钥可覆盖）`
               : undefined
           }
@@ -141,19 +142,7 @@ export function ApiKeyField({
             }
           }}
         >
-          {visible ? (
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
-              <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
-              <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
-              <line x1="1" y1="1" x2="23" y2="23" />
-            </svg>
-          ) : (
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-          )}
+          {visible ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
         </button>
       </div>
     </div>
@@ -306,6 +295,7 @@ export function ProviderFields({
                 onKeyInput={onKeyInput}
                 savedKeyHint={savedKeyHint}
                 privacyMode={privacyMode}
+                disabled={disabled}
               />
             </div>
             {isAntigravity && preset?.wireProtocol && !showProtocolSelector && !privacyMode && (
@@ -336,7 +326,14 @@ export function ProviderFields({
             )}
           </>
         ) : (
-          <ApiKeyField password={password} onKeyInput={onKeyInput} />
+          <ApiKeyField
+            password={password}
+            hasKey={hasKey}
+            onKeyInput={onKeyInput}
+            savedKeyHint={savedKeyHint}
+            privacyMode={privacyMode}
+            disabled={disabled}
+          />
         )}
       </fieldset>
     </div>

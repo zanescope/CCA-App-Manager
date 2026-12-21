@@ -33,11 +33,24 @@
   let generation = 0;
   let stateRequest = 0;
   let linkRequest = 0;
-  let monitor = 0;
-  let expiry = 0;
   let focused = !document.hidden;
   let querying = false;
   let retry = 0;
+  let watchedGeneration = 0;
+
+  const displayGuard = createCcaPortalDisplayGuard({
+    intervalMs: 750,
+    expiryMs: 2000,
+    isActive: () => watchedGeneration === generation,
+    check: async () => {
+      const id = watchedGeneration;
+      const allowed = await ipc.invoke("cca-claude-portal:display").catch(() => false);
+      return id === generation && allowed === true && !document.hidden && focused;
+    },
+    onHide: () => {
+      if (watchedGeneration === generation) conceal();
+    },
+  });
 
   function clearError() {
     ++linkRequest;
@@ -47,24 +60,15 @@
   function conceal() {
     ++generation;
     clearTimeout(retry);
-    clearTimeout(monitor);
-    clearTimeout(expiry);
+    displayGuard.stop();
     remaining = usageDisplay = groupName = "";
     querying = false;
     if (lastState) renderState(lastState);
   }
 
   function watchDisplay(id) {
-    clearTimeout(monitor);
-    clearTimeout(expiry);
-    expiry = setTimeout(() => { if (id === generation) conceal(); }, 2000);
-    monitor = setTimeout(async () => {
-      if (id !== generation) return;
-      const allowed = await ipc.invoke("cca-claude-portal:display").catch(() => false);
-      if (id !== generation) return;
-      if (allowed !== true || document.hidden || !focused) return conceal();
-      watchDisplay(id);
-    }, 750);
+    watchedGeneration = id;
+    displayGuard.start(false);
   }
 
   window.addEventListener("blur", () => { focused = false; conceal(); });
@@ -397,14 +401,13 @@
     scheduleBalance();
     remaining = usageDisplay = groupName = "";
     const amount = typeof account === "number" ? account : account?.amountCny;
-    if (Number.isFinite(amount) && amount >= 0) remaining = "¥" + amount.toFixed(2);
+    remaining = formatCcaCnyAmount(amount);
     if (typeof account?.usageDisplay === "string") usageDisplay = account.usageDisplay.trim();
     if (typeof account?.groupName === "string") groupName = account.groupName.trim();
     balanceUpdatedAt = account?.updatedAt || refreshedAt;
     renderState(lastState);
     if (!hasDetails()) {
-      clearTimeout(monitor);
-      clearTimeout(expiry);
+      displayGuard.stop();
       return true;
     }
     watchDisplay(id);

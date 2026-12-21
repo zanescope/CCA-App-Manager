@@ -278,10 +278,6 @@
   line-height: 1.4;
 }
 
-.tier-card.disabled-card {
-  opacity: 0.55;
-}
-
 .clean-body-picker {
   display: flex;
   flex-direction: column;

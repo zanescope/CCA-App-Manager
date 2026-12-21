@@ -768,6 +768,18 @@ test("navigation cancels the import, drops its late receipt and does not reopen 
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
+test("a rejected link without a client does not change the selection or follow the user to another client", async () => {
+  await render();
+  const tab = client => element.querySelector(`[data-client-switch="${client}"]`);
+  await act(async () => tab("antigravity").click());
+  await arrive({ id: "rejected-link", client: null, kind: "rejected", providerHost: null });
+  expect(tab("antigravity").getAttribute("aria-selected")).toBe("true");
+  expect(button("关闭导入")).toBeTruthy();
+  await act(async () => tab("codex").click());
+  expect(button("关闭导入")).toBeUndefined();
+  expect(ipc.discardConnectionImport).toHaveBeenCalledWith("rejected-link");
+});
+
 test("rejected or expired requests cannot leave an enabled confirmation or expose native errors", async () => {
   latest = official;
   await render();

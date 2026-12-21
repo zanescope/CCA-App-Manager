@@ -1,0 +1,233 @@
+import { Channel } from "@tauri-apps/api/core";
+import type {
+  AcceptUnverifiedVersionReport,
+  AllAppsScanReport as WireScanReport,
+  AntigravityLocalizeResult,
+  AntigravityRestoreResult,
+  AsarSummary,
+  AuditRecord,
+  BrandTitleMode,
+  ClaudeLocalizeResult,
+  ClaudeProtocolApplyResult,
+  ClearOverridePacksReport,
+  CodexLocalizeResult,
+  CodexRestoreResult,
+  PackLocale,
+  PackSummary,
+  RemotePackSyncReport,
+  TxJournal,
+} from "./generated";
+import { invokeCommand, isTauriRuntime } from "./runtime";
+
+// The pending flag is local display state on a streamed discovery; the Rust wire DTO is shared.
+export type AllAppsScanReport = WireScanReport & {
+  backupCheckPending?: boolean;
+  pendingBackups?: string[];
+};
+
+export type ClaudeInstallTrack = "official" | "store";
+
+export async function scanAllApps(
+  manual = false,
+  onDiscovery?: (report: AllAppsScanReport) => void,
+): Promise<AllAppsScanReport> {
+  if (!isTauriRuntime()) {
+    return {
+      scannedAt: new Date().toISOString(),
+      os: "browser-preview",
+      arch: "x86_64",
+      codex: {
+        detected: false,
+        installKind: "not-found",
+        installRoot: null,
+        asarPath: null,
+        exePath: null,
+        appVersion: null,
+        hasBackup: false,
+        localized: false,
+        portalInstalled: false,
+        cliDetected: false,
+        portableRecommended: false,
+        notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
+      },
+      claude: {
+        detected: false,
+        installKind: "not-found",
+        installRoot: null,
+        appAsarPath: null,
+        frontendAsarPath: null,
+        exePath: null,
+        appVersion: null,
+        hasBackup: false,
+        localized: false,
+        portalInstalled: false,
+        cliDetected: false,
+        settingsPath: null,
+        hasStaleApiKeyHelper: false,
+        notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
+      },
+      claudeInstallOptions: [],
+      antigravity: {
+        detected: false,
+        installKind: "not-found",
+        installRoot: null,
+        asarPath: null,
+        appVersion: null,
+        hasBackup: false,
+        localized: false,
+        portalInstalled: false,
+        cacheDirsFound: 0,
+        notes: ["浏览器预览模式：请在 Tauri 桌面端中执行本机扫描。"],
+      },
+    };
+  }
+  let active = true;
+  const channel =
+    onDiscovery &&
+    new Channel<AllAppsScanReport>((report) => {
+      if (active) onDiscovery({ ...report, backupCheckPending: true });
+    });
+  try {
+    return await invokeCommand("scan_all_apps", { manual, onDiscovery: channel });
+  } finally {
+    active = false;
+  }
+}
+
+export async function inspectAsarSummary(asarPath: string): Promise<AsarSummary> {
+  return invokeCommand("inspect_asar_summary", { asarPath });
+}
+
+export async function createAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
+  return invokeCommand("create_asar_backup", { app, asarPath });
+}
+
+export async function restoreAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
+  return invokeCommand("restore_asar_backup", { app, asarPath });
+}
+
+export async function acceptUnverifiedVersion(
+  app: string,
+  asarPath: string,
+): Promise<AcceptUnverifiedVersionReport> {
+  return invokeCommand("accept_unverified_version", { app, asarPath });
+}
+
+export async function getActivePackSummaries(): Promise<PackSummary[]> {
+  return invokeCommand("get_active_pack_summaries");
+}
+
+export async function syncRemoteI18nPacks(
+  manifestUrl: string,
+  expectedManifestSha256?: string | null,
+  mirrorPrefix?: string | null,
+): Promise<RemotePackSyncReport> {
+  const trimmedSha = expectedManifestSha256?.trim() || null;
+  const trimmedMirror = mirrorPrefix?.trim() || null;
+  return invokeCommand("sync_remote_i18n_packs", {
+    manifestUrl,
+    expectedManifestSha256: trimmedSha,
+    mirrorPrefix: trimmedMirror,
+  });
+}
+
+export async function clearOverrideI18nPacks(): Promise<ClearOverridePacksReport> {
+  return invokeCommand("clear_override_i18n_packs");
+}
+
+export async function localizeCodex(
+  asarPath: string,
+  options?: {
+    locale?: PackLocale;
+    forceLocaleOverride?: boolean;
+    patchConfigToml?: boolean;
+    overridePackDir?: string;
+  },
+): Promise<CodexLocalizeResult> {
+  return invokeCommand("localize_codex", {
+    asarPath,
+    locale: options?.locale ?? "zh-CN",
+    forceLocaleOverride: options?.forceLocaleOverride ?? false,
+    patchConfigToml: options?.patchConfigToml ?? true,
+    overridePackDir: options?.overridePackDir ?? null,
+  });
+}
+
+export async function restoreCodexLocalization(asarPath: string): Promise<CodexRestoreResult> {
+  return invokeCommand("restore_codex_localization", { asarPath });
+}
+
+export async function resolveCodexLocaleConflict(
+  installRoot: string,
+  resolutionNote: string,
+): Promise<AuditRecord> {
+  return invokeCommand("resolve_codex_locale_conflict", {
+    installRoot,
+    resolutionNote,
+  });
+}
+
+export async function localizeClaude(
+  asarPath: string,
+  options?: { locale?: PackLocale; overridePackDir?: string },
+): Promise<ClaudeLocalizeResult> {
+  return invokeCommand("localize_claude", {
+    asarPath,
+    locale: options?.locale ?? "zh-CN",
+    overridePackDir: options?.overridePackDir ?? null,
+  });
+}
+
+export async function restoreClaudeLocalization(asarPath: string): Promise<TxJournal> {
+  return invokeCommand("restore_claude_localization", { asarPath });
+}
+
+export async function localizeAntigravity(
+  asarPath: string,
+  options?: {
+    locale?: PackLocale;
+    brandTitleMode?: BrandTitleMode;
+    clearCaches?: boolean;
+    overridePackDir?: string;
+  },
+): Promise<AntigravityLocalizeResult> {
+  return invokeCommand("localize_antigravity", {
+    asarPath,
+    locale: options?.locale ?? "zh-CN",
+    brandTitleMode: options?.brandTitleMode ?? "english",
+    clearCaches: options?.clearCaches ?? true,
+    overridePackDir: options?.overridePackDir ?? null,
+  });
+}
+
+export async function restoreAntigravityLocalization(
+  asarPath: string,
+  clearCaches = true,
+): Promise<AntigravityRestoreResult> {
+  return invokeCommand("restore_antigravity_localization", {
+    asarPath,
+    clearCaches,
+  });
+}
+
+export async function configureClaudeProtocolHandler(
+  targetTrack?: ClaudeInstallTrack | null,
+  openSystemSettings = false,
+): Promise<ClaudeProtocolApplyResult> {
+  return invokeCommand("configure_claude_protocol_handler", {
+    targetTrack: targetTrack ?? null,
+    openSystemSettings,
+  });
+}
+
+export async function syncClientProtocolHandler(
+  app: "claude" | "codex" | "antigravity",
+  targetTrack?: ClaudeInstallTrack | null,
+  openSystemSettings = false,
+): Promise<ClaudeProtocolApplyResult> {
+  return invokeCommand("sync_client_protocol_handler", {
+    app,
+    targetTrack: targetTrack ?? null,
+    openSystemSettings,
+  });
+}

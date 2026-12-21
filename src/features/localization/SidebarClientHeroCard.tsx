@@ -3,15 +3,15 @@ import { useFlavor } from "../../app/FlavorContext";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { cleanDisplayPath } from "../../shared/format";
-import { maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
-import { CheckIcon, ClientBrandLogo, CopyIcon } from "../../ui/Icons";
+import { ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
+import { AsarKpiGrid, ClientPathGrid } from "./ClientPathAndAsarView";
 import {
+  clientLaunchInfo,
   formatClientInstallKind,
   formatClientInstallKindTooltip,
   installedClientVersion,
@@ -28,7 +28,6 @@ export interface SidebarClientHeroCardProps {
   privacyMode: boolean;
   actions: LocalizationController;
   lifecycle?: LifecycleController;
-  onOpenPackUpdater?: () => void;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
   codexHeadingRef?: RefObject<HTMLHeadingElement | null>;
@@ -40,7 +39,6 @@ export function SidebarClientHeroCard({
   privacyMode,
   actions,
   lifecycle,
-  onOpenPackUpdater,
   handleCodexPortableClone,
   handleClaudePortableClone,
   codexHeadingRef,
@@ -84,8 +82,6 @@ export function SidebarClientHeroCard({
       ? "Claude Desktop / Code"
       : "Antigravity Desktop";
 
-  const maskedRoot = maskUrlOrPathField(cleanDisplayPath(installRoot), privacyMode);
-  const maskedAsar = maskUrlOrPathField(cleanDisplayPath(asarPath), privacyMode);
   const previewMatchesClient = Boolean(asarPreview && asarPath && asarPreview.path === asarPath);
 
   const backupLabel =
@@ -106,34 +102,11 @@ export function SidebarClientHeroCard({
     ? downloadSourceLabel(activeSource, privacyMode)
     : null;
 
-  const canLaunchCodexPortable = Boolean(
-    isCodex &&
-      scan?.os === "windows" &&
-      scan.codex.installKind === "portable" &&
-      scan.codex.detected &&
-      scan.codex.installRoot,
-  );
-  const canLaunchStoreOriginal = Boolean(
-    (isClaude || isCodex) &&
-      scan?.os === "windows" &&
-      (isClaude
-        ? scan.claude.installKind === "msix-store" && scan.claude.detected && scan.claude.installRoot
-        : scan.codex.installKind === "msix-store" && scan.codex.detected && scan.codex.installRoot) &&
-      Boolean(handleLaunchApp),
-  );
-  const storeOriginalRootForMenu: string | null =
-    isClaude && scan?.claude.installKind === "portable"
-      ? (scan.claudeMsixInstallRoot ?? null)
-      : isCodex && scan?.codex.installKind === "portable"
-        ? (scan.codexMsixInstallRoot ?? null)
-        : null;
-  const canLaunchClient = Boolean(
-    detected &&
-      installRoot &&
-      (canLaunchCodexPortable ||
-        canLaunchStoreOriginal ||
-        (!autoPortable && Boolean(handleLaunchApp))),
-  );
+  const {
+    canLaunchCodexPortable,
+    storeOriginalRootForMenu,
+    canLaunchClient,
+  } = clientLaunchInfo(client, scan, Boolean(handleLaunchApp));
   const clientBusy = lifecycle?.busyByClient?.[client] ?? lifecycle?.busyAction ?? false;
 
   const moreItems: StepMoreMenuItem[] = [];
@@ -144,13 +117,6 @@ export function SidebarClientHeroCard({
       description: localizationHint,
       disabled: !canLocalize,
       onSelect: runLocalize,
-    });
-  }
-  if (onOpenPackUpdater) {
-    moreItems.push({
-      id: "update-packs",
-      label: "更新词库",
-      onSelect: onOpenPackUpdater,
     });
   }
   if (canBackup) {
@@ -386,65 +352,16 @@ export function SidebarClientHeroCard({
 
       {(pathsOpen || previewMatchesClient) && (
         <div className="path-drawer">
-          <div className="path-grid">
-            <div className="path-item">
-              <div className="path-item-text">
-                <div className="path-label">安装路径</div>
-                <div className="mono-path" title={maskedRoot}>
-                  {maskedRoot}
-                </div>
-              </div>
-              {installRoot && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm btn-icon"
-                  disabled={privacyMode}
-                  title={
-                    privacyMode
-                      ? "隐私模式下已禁用复制路径"
-                      : copiedField === "root"
-                        ? "已复制安装路径"
-                        : "复制安装路径"
-                  }
-                  aria-label={copiedField === "root" ? "已复制安装路径" : "复制安装路径"}
-                  onClick={() => {
-                    if (!privacyMode) void copyField("root", installRoot);
-                  }}
-                >
-                  {copiedField === "root" ? <CheckIcon size={13} className="text-ok" /> : <CopyIcon size={13} />}
-                </button>
-              )}
-            </div>
-
-            <div className="path-item">
-              <div className="path-item-text">
-                <div className="path-label">{isClaude ? "核心前端包" : "ASAR 文件"}</div>
-                <div className="mono-path" title={maskedAsar}>
-                  {maskedAsar}
-                </div>
-              </div>
-              {asarPath && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm btn-icon"
-                  disabled={privacyMode}
-                  title={
-                    privacyMode
-                      ? "隐私模式下已禁用复制路径"
-                      : copiedField === "asar"
-                        ? "已复制 ASAR 路径"
-                        : "复制 ASAR 路径"
-                  }
-                  aria-label={copiedField === "asar" ? "已复制 ASAR 路径" : "复制 ASAR 路径"}
-                  onClick={() => {
-                    if (!privacyMode) void copyField("asar", asarPath);
-                  }}
-                >
-                  {copiedField === "asar" ? <CheckIcon size={13} className="text-ok" /> : <CopyIcon size={13} />}
-                </button>
-              )}
-            </div>
-          </div>
+          <ClientPathGrid
+            client={client}
+            installRoot={installRoot}
+            asarPath={asarPath}
+            privacyMode={privacyMode}
+            copiedKey={copiedField}
+            onCopy={copyField}
+            rootLabel="安装路径"
+            asarLabel={isClaude ? "核心前端包" : "ASAR 文件"}
+          />
 
           <div className="row-between">
             <span className="inline-tip">查看应用资源包结构与文件头 SHA-256 校验值（仅读取，不做修改）</span>
@@ -458,28 +375,7 @@ export function SidebarClientHeroCard({
             </BusyButton>
           </div>
 
-          {previewMatchesClient && asarPreview && (
-            <div className="asar-kpi-grid" aria-label="ASAR 文件信息">
-              <div className="kpi-cell">
-                <span className="kpi-label">内嵌文件</span>
-                <span className="kpi-value">{asarPreview.fileCount}</span>
-              </div>
-              <div className="kpi-cell">
-                <span className="kpi-label">独立资源</span>
-                <span className="kpi-value">{asarPreview.unpackedCount}</span>
-              </div>
-              <div className="kpi-cell">
-                <span className="kpi-label">符号链接</span>
-                <span className="kpi-value">{asarPreview.symlinkCount}</span>
-              </div>
-              <div className="kpi-cell">
-                <span className="kpi-label">文件头 SHA-256</span>
-                <span className="mono-path kpi-hash" title={asarPreview.headerSha256}>
-                  {asarPreview.headerSha256}
-                </span>
-              </div>
-            </div>
-          )}
+          {previewMatchesClient && asarPreview && <AsarKpiGrid preview={asarPreview} />}
         </div>
       )}
     </section>

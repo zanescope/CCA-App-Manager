@@ -43,6 +43,7 @@ export interface SidebarAppManagementPageProps {
   onSelectClient?: (client: ClientKey) => void;
   requestedSubTab?: SidebarClientSubTab | null;
   onRequestedSubTabHandled?: () => void;
+  onActiveSubTabChange?: (tab: SidebarClientSubTab) => void;
   focusCodex?: boolean;
   onFocusCodexHandled?: () => void;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
@@ -59,6 +60,7 @@ export function SidebarAppManagementPage({
   onSelectClient,
   requestedSubTab,
   onRequestedSubTabHandled,
+  onActiveSubTabChange,
   focusCodex,
   onFocusCodexHandled,
   handleCodexPortableClone,
@@ -67,7 +69,6 @@ export function SidebarAppManagementPage({
 }: SidebarAppManagementPageProps) {
   const uid = useId();
   const codexHeading = useRef<HTMLHeadingElement>(null);
-  const codexSidebarTitle = useRef<HTMLDivElement>(null);
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
   const [subTabByClient, setSubTabByClient] = useState<Partial<Record<ClientKey, SidebarClientSubTab>>>(() =>
     focusCodex ? { codex: "overview" } : {},
@@ -93,11 +94,7 @@ export function SidebarAppManagementPage({
         setLocalSelected("codex");
       }
       setSubTabByClient((prev) => ({ ...prev, codex: "overview" }));
-      if (codexSidebarTitle.current) {
-        codexSidebarTitle.current.focus();
-      } else {
-        codexHeading.current?.focus();
-      }
+      codexHeading.current?.focus();
       onFocusCodexHandled?.();
     }
   }, [focusCodex, onFocusCodexHandled, onSelectClient]);
@@ -109,6 +106,7 @@ export function SidebarAppManagementPage({
     }
   }, [requestedSubTab, focusedClient, onRequestedSubTabHandled]);
 
+  const claudeVersion = installedClientVersion("claude", scan);
   const codexVersion = installedClientVersion("codex", scan);
   const clients: Array<{
     id: ClientKey;
@@ -124,11 +122,11 @@ export function SidebarAppManagementPage({
       id: "claude",
       shortName: "Claude",
       detected: Boolean(scan?.claude.detected),
-      version: scan?.claude.appVersion ?? null,
+      version: claudeVersion,
       kindLabel: formatClientInstallKind("claude", scan),
       kindTooltip: formatClientInstallKindTooltip("claude", scan),
-      subLeft: scan?.claude.appVersion
-        ? `v${scan.claude.appVersion}`
+      subLeft: claudeVersion
+        ? `v${claudeVersion}`
         : scan?.claude.cliDetected
           ? "Code 已就绪"
           : "Code 未检测",
@@ -196,6 +194,10 @@ export function SidebarAppManagementPage({
   const focusedUpdate = lifecycle?.clientUpdates?.byClient?.[focusedClient] ?? null;
   const activeSubTab: SidebarClientSubTab =
     subTabByClient[focusedClient] ?? (focusedDetected ? "overview" : "install");
+
+  useEffect(() => {
+    onActiveSubTabChange?.(activeSubTab);
+  }, [activeSubTab, onActiveSubTabChange]);
 
   function selectSubTab(next: SidebarClientSubTab) {
     setSubTabByClient((prev) => ({ ...prev, [focusedClient]: next }));
@@ -414,7 +416,7 @@ export function SidebarAppManagementPage({
                 </button>
               </div>
               {activeSubTab === "overview" && (
-                <ClaudeTrackNotice inline client={focusedClient} scan={scan} actions={actions} />
+                <ClaudeTrackNotice inline client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
               )}
             </div>
 
@@ -460,10 +462,7 @@ export function SidebarAppManagementPage({
                   <ClientExtensionsBlock
                     client={focusedClient}
                     scan={scan}
-                    privacyMode={privacyMode}
                     actions={actions}
-                    codexSidebarTitleRef={codexSidebarTitle}
-                    includeDesktopPortals={false}
                   />
 
                   <PackUpdaterCard
@@ -580,13 +579,9 @@ export function SidebarAppManagementPage({
         <UnverifiedVersionDialog
           prompt={actions.unverifiedVersionPrompt}
           detectedVersion={
-            actions.unverifiedVersionPrompt?.client === "claude"
-              ? (scan?.claude.appVersion ?? null)
-              : actions.unverifiedVersionPrompt?.client === "codex"
-                ? (scan?.codex.appVersion ?? null)
-                : actions.unverifiedVersionPrompt?.client === "antigravity"
-                  ? (scan?.antigravity.appVersion ?? null)
-                  : null
+            actions.unverifiedVersionPrompt
+              ? (scan?.[actions.unverifiedVersionPrompt.client]?.appVersion ?? null)
+              : null
           }
           onConfirm={actions.confirmAcceptUnverifiedVersion}
           onCancel={actions.dismissUnverifiedVersionPrompt}

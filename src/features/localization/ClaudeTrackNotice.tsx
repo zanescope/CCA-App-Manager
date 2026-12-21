@@ -1,12 +1,15 @@
 import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
+import { cleanDisplayPath } from "../../shared/format";
 import type { AllAppsScanReport, ClaudeInstallTrack } from "../../shared/ipc";
+import { maskUrlOrPathField } from "../../shared/privacy";
 import type { ClientKey } from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
 
 interface ClaudeTrackNoticeProps {
   client?: ClientKey;
   inline?: boolean;
+  privacyMode?: boolean;
   scan: AllAppsScanReport | null;
   actions: Pick<LocalizationController, "handleConfigureClaudeProtocol"> &
     Partial<Pick<LocalizationController, "handleSyncClientProtocol">>;
@@ -27,6 +30,7 @@ function toChannelTrack(raw: string | undefined, installKind: string): ClaudeIns
 export function ClaudeTrackNotice({
   client = "claude",
   inline = false,
+  privacyMode = false,
   scan,
   actions,
 }: ClaudeTrackNoticeProps) {
@@ -36,13 +40,8 @@ export function ClaudeTrackNotice({
     return null;
   }
 
-  const detected =
-    client === "claude"
-      ? Boolean(scan.claude.detected)
-      : client === "codex"
-        ? Boolean(scan.codex.detected)
-        : Boolean(scan.antigravity.detected);
-  if (!detected) {
+  const clientInfo = scan[client];
+  if (!clientInfo?.detected) {
     return null;
   }
 
@@ -53,12 +52,7 @@ export function ClaudeTrackNotice({
   const activeOption = options.find((item) => item.active);
   const claudeActiveTrack = toChannelTrack(activeOption?.track, scan.claude.installKind);
 
-  const installKind =
-    client === "claude"
-      ? scan.claude.installKind
-      : client === "codex"
-        ? scan.codex.installKind
-        : scan.antigravity.installKind;
+  const installKind = clientInfo.installKind;
 
   const protoMeta = PROGID_BY_CLIENT[client];
   const proto =
@@ -122,7 +116,8 @@ export function ClaudeTrackNotice({
             const track = toChannelTrack(opt.track, opt.installKind);
             const versionText = opt.appVersion ? ` v${opt.appVersion}` : "";
             const backingHint = opt.installKind === "portable" ? "（便携副本承载）" : "";
-            const pillTitle = `${opt.label}${backingHint}${versionText} · ${opt.installRoot}`;
+            const safeRoot = maskUrlOrPathField(cleanDisplayPath(opt.installRoot), privacyMode);
+            const pillTitle = `${opt.label}${backingHint}${versionText} · ${safeRoot}`;
             return (
               <BusyButton
                 key={opt.track}

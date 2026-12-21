@@ -74,11 +74,14 @@ export function useWorkbench(privacyMode = false) {
     currentStatus: statusMessage,
     privacyMode,
   });
+  // Background log reads have their own notice. A full scan aggregates its own errors.
+  const refreshAuditLogs = (isCurrent?: () => boolean, reportErrorInline = true) =>
+    audit.refreshAuditLogs(undefined, reportErrorInline, isCurrent);
   const lifecycle = useLifecycle({
     getStatusGeneration,
     onStatus: (msg, options) => publishStatus("lifecycle", msg, options),
     clearOwnedStatus: (expected) => clearOwnedStatus("lifecycle", expected),
-    refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
+    refreshAuditLogs,
   });
   const localization = useLocalization({
     compatibilityRevision: lifecycle.compatibility?.report?.revision,
@@ -91,7 +94,7 @@ export function useWorkbench(privacyMode = false) {
       void audit.refreshAuditLogs(undefined, true);
       return true;
     },
-    refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, false, isCurrent),
+    refreshAuditLogs,
   });
   const verification = useVerification({
     onStatus: (msg) => publishStatus("verification", msg),

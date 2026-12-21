@@ -13,3 +13,11 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(2) + " MB";
   return (bytes / 1024 ** 3).toFixed(2) + " GB";
 }
+
+export function extractUrlHost(raw: string): string {
+  try {
+    return new URL(raw).host || raw;
+  } catch {
+    return raw;
+  }
+}

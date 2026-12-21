@@ -15,6 +15,24 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 
+const __ccaShared =
+  typeof __CCA_PORTAL_MAIN_HELPERS__ !== 'undefined'
+    ? __CCA_PORTAL_MAIN_HELPERS__
+    : require('../../../shared/portal-main-helpers.cjs');
+const {
+  BALANCE_INTERVALS,
+  PRIVACY_STATE,
+  execPinnedBalanceHelper,
+  isPrivacyPreferenceHidden,
+  isTunFakeIpV4,
+  sanitizeBadgeIcon,
+  sanitizeThemeAccent,
+  validBalanceHelper,
+} = __ccaShared;
+const isPublicIp = (addr) => __ccaShared.isPublicIp(addr, net.isIP);
+const isSafeHttpsUrl = (raw) => __ccaShared.isSafeHttpsUrl(raw, net.isIP);
+const sanitizeActions = (list) => __ccaShared.sanitizeWebActions(list, net.isIP, false);
+
 const GATEWAY_ENV_KEYS = Object.freeze([
   'AGY_LLM_GATEWAY_URL',
   'AGY_LLM_GATEWAY_API_KEY',
@@ -38,61 +56,6 @@ const DEFAULT_CONFIG = Object.freeze({
   actions: [],
 });
 
-function isTunFakeIpV4(ip) {
-  const parts = String(ip || '').split('.').map((n) => Number(n));
-  return parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) && parts[0] === 198 && (parts[1] === 18 || parts[1] === 19);
-}
-
-function isPublicIpv4(ip) {
-  const parts = ip.split('.').map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return false;
-  }
-  const [a, b, c] = parts;
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) return false;
-  if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return false;
-  if (a === 203 && b === 0 && c === 113) return false;
-  if (a === 168 && b === 63 && c === 129 && parts[3] === 16) return false;
-  return true;
-}
-
-function isPublicIp(addr) {
-  const clean = String(addr || '').replace(/^\[|\]$/g, '').toLowerCase();
-  const family = net.isIP(clean);
-  if (family === 4) return isPublicIpv4(clean);
-  if (family === 6) {
-    if (clean === '::' || clean === '::1') return false;
-    if (clean.startsWith('::ffff:')) {
-      return isPublicIpv4(clean.slice('::ffff:'.length));
-    }
-    const first = parseInt(clean.split(':')[0] || '0', 16);
-    if ((first & 0xe000) !== 0x2000) return false;
-    if (clean.startsWith('2001:db8:') || clean.startsWith('2002:')) return false;
-    return true;
-  }
-  return false;
-}
-
-function isSafeHttpsUrl(raw) {
-  if (typeof raw !== 'string' || !raw.trim() || /[\r\n\0\\]/.test(raw)) return false;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
-      return false;
-    }
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (host === 'localhost' || host.endsWith('.localhost')) return false;
-    if (net.isIP(host) && !isPublicIp(host)) return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function hasConfiguredRoute(route) {
   return isSafeHttpsUrl(route?.gatewayUrl) &&
     typeof route.secretRef === 'string' && route.secretRef.trim().length > 0;
@@ -104,43 +67,6 @@ function sameOrigin(urlA, urlB) {
   } catch {
     return false;
   }
-}
-
-function sanitizeBadgeIcon(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (
-    trimmed.length > 0 &&
-    trimmed.length <= 700000 &&
-    !/[\r\n\0]/.test(trimmed) &&
-    (trimmed.startsWith('data:image/svg+xml;base64,') || trimmed.startsWith('data:image/png;base64,'))
-  ) {
-    return trimmed;
-  }
-  return null;
-}
-
-function sanitizeThemeAccent(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : null;
-}
-
-function sanitizeActions(list) {
-  if (!Array.isArray(list)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
-    const id = typeof item.id === 'string' ? item.id.trim() : '';
-    const label = typeof item.label === 'string' ? item.label.trim() : '';
-    const url = typeof item.url === 'string' ? item.url.trim() : '';
-    if (!id || !label || seen.has(id) || !isSafeHttpsUrl(url)) continue;
-    seen.add(id);
-    out.push({ id, label, url });
-    if (out.length >= 6) break;
-  }
-  return out;
 }
 
 function isTrustedLoopbackHubUrl(frameUrl) {
@@ -228,17 +154,15 @@ function disableUserConfigGatewayIfEnabled(explicitPath) {
 
 // Only the manager installed with the portal may query the saved profile.
 // No renderer-controlled arguments or account data are passed to the process.
-async function readManagerBalance([exe, digest]) {
-  if (process.platform !== 'win32' || !(await fs.promises.lstat(exe)).isFile()) return null;
-  const hash = require('node:crypto').createHash('sha256');
-  for await (const chunk of fs.createReadStream(exe)) hash.update(chunk);
-  if (hash.digest('hex') !== digest) return null;
-  return new Promise(resolve => {
-    require('node:child_process').execFile(exe, ['--cca-antigravity-portal-balance'],
-      { windowsHide: true, timeout: 15000, maxBuffer: 1024, encoding: 'utf8' },
-      (error, stdout) => {
-        try { resolve(error ? null : JSON.parse(stdout)); } catch { resolve(null); }
-      });
+async function readManagerBalance(helper) {
+  return execPinnedBalanceHelper({
+    helper,
+    flag: '--cca-antigravity-portal-balance',
+    platform: process.platform,
+    createHash: (alg) => require('node:crypto').createHash(alg),
+    createReadStream: (exe) => fs.createReadStream(exe),
+    execFile: (...args) => require('node:child_process').execFile(...args),
+    checkFile: async (exe) => (await fs.promises.lstat(exe)).isFile(),
   });
 }
 
@@ -293,9 +217,7 @@ function createRuntime(deps) {
 
   function queryManager() {
     const helper = config.balanceHelper;
-    if (!Array.isArray(helper) || helper.length !== 2 ||
-        typeof helper[0] !== 'string' || !/^[a-z]:[\\/][^\r\n\0]+\.exe$/i.test(helper[0]) ||
-        typeof helper[1] !== 'string' || !/^[a-f0-9]{64}$/.test(helper[1])) return null;
+    if (!validBalanceHelper(helper)) return null;
     if (balanceRequest?.generation === routeRestartCount) return balanceRequest.value;
     const request = { generation: routeRestartCount };
     request.value = Promise.resolve().then(() => readBalance(helper)).catch(() => null).finally(() => {
@@ -374,7 +296,11 @@ function createRuntime(deps) {
       let visible = null;
       if (privacyLocked) lastBalance = null;
       else if (includeAmount || opts?.autoBalance === true) {
-        const interval = opts?.manual === true ? 5000 : opts?.turnCompleted === true ? 15000 : 300000;
+        const interval = opts?.manual === true
+          ? BALANCE_INTERVALS.manual
+          : opts?.turnCompleted === true
+            ? BALANCE_INTERVALS.turn
+            : BALANCE_INTERVALS.auto;
         const generation = routeRestartCount;
         const pending = balanceRequest?.generation === generation;
         const elapsed = now() - lastAttempt;
@@ -720,14 +646,14 @@ function defaultReadSecret(ref, cache) {
 }
 
 function readPrivacyModeHidden(routeStatePath, explicitPrivacyPath) {
-  const pref = explicitPrivacyPath || (routeStatePath ? path.join(path.dirname(routeStatePath), 'privacy-mode.json') : '');
+  const pref = explicitPrivacyPath || (routeStatePath ? path.join(path.dirname(routeStatePath), PRIVACY_STATE.modeFile) : '');
   if (!pref) return true;
   try {
     // PrivacyMode::set leaves the guard non-empty until persistence succeeds.
-    const guard = fs.lstatSync(path.join(path.dirname(pref), 'privacy-display.guard'));
+    const guard = fs.lstatSync(path.join(path.dirname(pref), PRIVACY_STATE.guardFile));
     const settings = fs.lstatSync(pref);
-    return !guard.isFile() || guard.size !== 0 || !settings.isFile() || settings.size > 64 ||
-      JSON.parse(fs.readFileSync(pref, 'utf8')) !== false;
+    return !guard.isFile() || guard.size !== 0 || !settings.isFile() || settings.size > PRIVACY_STATE.maxBytes ||
+      isPrivacyPreferenceHidden(fs.readFileSync(pref, 'utf8'));
   } catch {
     return true;
   }

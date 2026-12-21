@@ -838,7 +838,7 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
     );
     assert_eq!(
         patched.read_entry_bytes("dist/cca-ag-portal.cjs").unwrap(),
-        include_bytes!("../../adapters/antigravity/src/portal/main.cjs").as_slice()
+        adapter_antigravity::portal_patch::PORTAL_MAIN_JS.as_bytes()
     );
     drop(patched);
 

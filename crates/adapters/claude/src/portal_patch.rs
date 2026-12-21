@@ -1,8 +1,7 @@
 //! Windows-only Claude Desktop (`18.35363+`) in-process portal surface anchor verifier
 //! and pure-ASAR patch planner:
 //! - Main-process hook via `.vite/build/launcher.js` -> `.vite/build/cca-claude-portal-main.cjs`:
-//!   augments system tray (`Tray.prototype.setContextMenu`), application menu
-//!   (`Menu.setApplicationMenu` + `BrowserWindow.prototype.setMenu`), and provides same-window-bounds
+//!   leaves native application/tray menus untouched and provides IPC + same-window-bounds
 //!   1P <-> 3P relaunch (`deploymentMode` in `<Claude-3p>/claude_desktop_config.json` +
 //!   `--claude-first-party-sign-in` / `--restarted-by-app`, preserving `window-state.json` and
 //!   1P cookies). Runs BEFORE `require("./index.pre.js")`, outside V8 `.jsc` compile cache scope,
@@ -42,7 +41,11 @@ mod portal_compat;
 pub use portal_compat::PluginProbe;
 use portal_compat::{embedded, parsed_js, unique};
 
-const PORTAL_MAIN_CJS: &str = include_str!("portal/main.cjs");
+const PORTAL_MAIN_CJS: &str = concat!(
+    include_str!("../../shared/portal-main-helpers.cjs"),
+    "\n",
+    include_str!("portal/main.cjs"),
+);
 const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
 const MAIN_STUB: &[u8] = b"\"use strict\";\nmodule.exports = {};\n";

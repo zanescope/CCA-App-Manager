@@ -1,0 +1,179 @@
+import { useCallback, useRef, useState } from "react";
+import { useOptionalBusyStore } from "../../shared/BusyButton";
+import {
+  extractRunningProcessNames,
+  formatFailureBanner,
+  isBackgroundOnlyProcessError,
+  isSignatureFailedError,
+  isUnverifiedVersionChangeError,
+  resolveFailure,
+} from "../../shared/errorCopy";
+import { acceptUnverifiedVersion, closeAppProcesses } from "../../shared/ipc";
+import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
+import type { RunningProcessPrompt } from "./RunningProcessDialog";
+import type { UnverifiedVersionPrompt } from "./UnverifiedVersionDialog";
+
+interface RecoveryActionOptions {
+  client: ClientKey;
+  asarPath?: string | null;
+  installRoot: string | null;
+  busyKey: string;
+  failurePrefix: string;
+  actionLabel?: string;
+  allowUnverifiedPrompt?: boolean;
+  // A portable copy may already exist even if the remaining operation is abandoned.
+  onAbort?: () => Promise<void> | void;
+}
+
+type Action = RecoveryActionOptions & { execute: () => Promise<void> };
+type PendingPrompt = { action: Action } & (
+  | { kind: "process"; prompt: RunningProcessPrompt; acceptPath?: string }
+  | { kind: "version"; prompt: UnverifiedVersionPrompt; acceptPath: string }
+);
+
+interface RecoveryDependencies {
+  setStatusMessage: (message: string) => void;
+  clearCloseFailure?: (client: ClientKey, message: string) => void;
+  refreshAuditLogs?: (isCurrent?: () => boolean) => Promise<void>;
+}
+
+export function useLocalizationRecovery({
+  setStatusMessage,
+  clearCloseFailure,
+  refreshAuditLogs,
+}: RecoveryDependencies) {
+  const busyStore = useOptionalBusyStore();
+  const closeFailures = useRef<Partial<Record<ClientKey, string>>>({});
+  // Both kinds of dialog own focus and Escape. Show only the oldest unanswered request.
+  const queue = useRef<PendingPrompt[]>([]);
+  const [current, setCurrent] = useState<PendingPrompt | null>(null);
+
+  function startRetry(client: ClientKey) {
+    const message = closeFailures.current[client];
+    if (message) {
+      clearCloseFailure?.(client, message);
+      delete closeFailures.current[client];
+    }
+  }
+
+  function enqueue(request: PendingPrompt) {
+    queue.current.push(request);
+    if (queue.current.length === 1) setCurrent(request);
+  }
+
+  // A second click on an old dialog must never confirm or dismiss the next client.
+  const takeCurrent = useCallback((kind: PendingPrompt["kind"]) => {
+    if (!current || current.kind !== kind || queue.current[0] !== current) return null;
+    queue.current.shift();
+    setCurrent(queue.current[0] ?? null);
+    return current;
+  }, [current]);
+
+  function promptForProcess(err: unknown, action: Action, acceptPath?: string) {
+    if (resolveFailure(err).code !== "process_running") return false;
+    enqueue({
+      kind: "process",
+      action,
+      acceptPath,
+      prompt: {
+        client: action.client,
+        clientName: CLIENT_DISPLAY_NAMES[action.client],
+        installRoot: action.installRoot,
+        processes: extractRunningProcessNames(err),
+        backgroundOnly: isBackgroundOnlyProcessError(err),
+        mode: "continue",
+        actionLabel: action.actionLabel ?? "汉化",
+        closing: false,
+      },
+    });
+    return true;
+  }
+
+  async function attempt(action: Action): Promise<boolean> {
+    try {
+      await action.execute();
+      return true;
+    } catch (err) {
+      if (promptForProcess(err, action)) return false;
+      if (action.allowUnverifiedPrompt !== false && action.asarPath && isUnverifiedVersionChangeError(err)) {
+        enqueue({
+          kind: "version",
+          action,
+          acceptPath: action.asarPath,
+          prompt: {
+            client: action.client,
+            clientName: CLIENT_DISPLAY_NAMES[action.client],
+            actionLabel: action.actionLabel ?? "汉化",
+            signatureFailed: isSignatureFailedError(err),
+            accepting: false,
+          },
+        });
+        return false;
+      }
+      setStatusMessage(formatFailureBanner(action.failurePrefix, err));
+      await action.onAbort?.();
+      return false;
+    }
+  }
+
+  function runRecoverableAction(options: RecoveryActionOptions, execute: Action["execute"]) {
+    startRetry(options.client);
+    return attempt({ ...options, execute });
+  }
+
+  const dismissRunningProcessPrompt = useCallback(() => {
+    void takeCurrent("process")?.action.onAbort?.();
+  }, [takeCurrent]);
+
+  const dismissUnverifiedVersionPrompt = useCallback(() => {
+    void takeCurrent("version")?.action.onAbort?.();
+  }, [takeCurrent]);
+
+  async function confirm(kind: PendingPrompt["kind"]) {
+    if (!current || current.kind !== kind) return;
+    const resume = async () => {
+      const request = takeCurrent(kind);
+      if (!request) return;
+      const { action, acceptPath } = request;
+      const { client } = action;
+      if (request.kind === "process") {
+        try {
+          await closeAppProcesses(client, action.installRoot);
+          void refreshAuditLogs?.();
+        } catch (err) {
+          const message = formatFailureBanner(`关闭 ${CLIENT_DISPLAY_NAMES[client]} 失败`, err);
+          closeFailures.current[client] = message;
+          setStatusMessage(message);
+          await action.onAbort?.();
+          return;
+        }
+      }
+      if (acceptPath) {
+        try {
+          await acceptUnverifiedVersion(client, acceptPath);
+          void refreshAuditLogs?.();
+        } catch (err) {
+          // Only a blocked acceptance may carry this approval into the next process prompt.
+          if (promptForProcess(err, action, acceptPath)) return;
+          setStatusMessage(formatFailureBanner(`接纳 ${CLIENT_DISPLAY_NAMES[client]} 新版本失败`, err));
+          await action.onAbort?.();
+          return;
+        }
+      }
+      await attempt(action);
+    };
+    if (busyStore) await busyStore.run(current.action.busyKey, resume);
+    else await resume();
+  }
+
+  return {
+    runningProcessPrompt: current?.kind === "process" ? current.prompt : null,
+    unverifiedVersionPrompt: current?.kind === "version" ? current.prompt : null,
+    confirmCloseAndContinue: () => confirm("process"),
+    dismissRunningProcessPrompt,
+    confirmAcceptUnverifiedVersion: () => confirm("version"),
+    dismissUnverifiedVersionPrompt,
+    startRetry,
+    runRecoverableAction,
+  };
+}

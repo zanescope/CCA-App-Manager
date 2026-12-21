@@ -56,7 +56,7 @@ pub use adapter_claude::ClaudePortalConfig;
 pub use adapter_claude::{format_claude_statusline, ClaudeStatusLineInput, CCA_STATUSLINE_MARKER};
 pub use adapter_codex::account_portal::{
     AccountSidebarAssets, AccountSidebarBalanceCurrency, AccountSidebarBalanceFormat,
-    AccountSidebarNewApiBalanceScope, AccountSidebarPolicy,
+    AccountSidebarNewApiBalanceScope, AccountSidebarPolicy, CODEX_ACCOUNT_PORTAL_MAIN_CJS,
 };
 pub use adapter_codex::{
     default_codex_config_path, default_codex_portable_dir, read_current_locale_override,

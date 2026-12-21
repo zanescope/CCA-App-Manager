@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CheckIcon, GlobeIcon } from "../../ui/Icons";
 import { downloadSourceLabel, type DownloadSourceProfile } from "./catalogSources";
 
@@ -28,14 +28,33 @@ export function SourceRouteMenu({
   onSelect,
 }: SourceRouteMenuProps) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [openUpward, setOpenUpward] = useState(false);
   const open = controlledOpen ?? uncontrolledOpen;
-  const setOpen = (next: boolean) => {
-    if (controlledOpen === undefined) setUncontrolledOpen(next);
-    onOpenChange?.(next);
-  };
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setUncontrolledOpen(next);
+      onOpenChangeRef.current?.(next);
+    },
+    [controlledOpen],
+  );
 
   const anchorRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open, setOpen]);
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const estimatedHeight = Math.min(264, sources.length * 36 + 40);
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    setOpenUpward(spaceBelow < estimatedHeight && spaceAbove > spaceBelow);
+  }, [open, sources.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -57,7 +76,7 @@ export function SourceRouteMenu({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, setOpen]);
 
   if (sources.length < 2) return null;
 
@@ -83,7 +102,11 @@ export function SourceRouteMenu({
         {variant === "icon" ? <GlobeIcon size={15} /> : "切换线路"}
       </button>
       {open && (
-        <div role="menu" aria-label="切换下载线路" className="custom-select-menu source-menu">
+        <div
+          role="menu"
+          aria-label="切换下载线路"
+          className={`custom-select-menu source-menu${openUpward ? " custom-select-menu--up" : ""}`}
+        >
           <div className="custom-select-group-label" role="presentation">
             下载线路
           </div>

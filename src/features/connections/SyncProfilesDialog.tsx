@@ -1,8 +1,11 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { discoverConnectionProfiles, importProvidedProfile, type ProviderProfile } from "../../shared/ipc";
+import { CC_SWITCH_IMPORT_PREFIX, MAX_IMPORT_BYTES } from "./clientIdentity";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { parseProvidedProfiles, providedClient, providedClientName, type ProvidedProfile } from "./providedProfiles";
 import type { Client } from "./ProviderFields";
+import { normalizedProfileKey } from "./routeValidation";
+import { useTransientSecretInput } from "./useTransientSecretInput";
 
 const sources = [
   { id: "local", label: "本地配置文件" },
@@ -19,14 +22,6 @@ interface SyncProfilesDialogProps {
 }
 
 type Counts = Partial<Record<Source, number | null>>;
-const maxBytes = 1024 * 1024;
-
-function profileKey(profile: ProviderProfile) {
-  return JSON.stringify([
-    profile.base_url.replace(/\/+$/, ""), profile.model, profile.wire_protocol ?? "openai",
-    profile.sonnet_model, profile.opus_model, profile.haiku_model, profile.subagent_model,
-  ]);
-}
 
 function mergeProfiles(selected: Source[], results: PromiseSettledResult<ProviderProfile[]>[]) {
   const counts: Counts = {};
@@ -39,7 +34,7 @@ function mergeProfiles(selected: Source[], results: PromiseSettledResult<Provide
     }
     counts[source] = result.value.length;
     for (const profile of result.value) {
-      const key = profileKey(profile);
+      const key = normalizedProfileKey(profile);
       if (!profiles.has(key)) profiles.set(key, profile);
     }
   });
@@ -59,12 +54,8 @@ export function SyncProfilesDialog({ client, clientName, onSync, trigger, onClos
   const [error, setError] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [hasFile, setHasFile] = useState(false);
-  const link = useRef<HTMLInputElement | null>(null);
+  const { inputRef: link, bindInput: bindLink } = useTransientSecretInput();
   const [hasLink, setHasLink] = useState(false);
-  const bindLink = useCallback((input: HTMLInputElement | null) => {
-    if (link.current) link.current.value = "";
-    link.current = input;
-  }, []);
   const [busy, setBusy] = useState(false);
   const reading = useRef(false);
 
@@ -86,7 +77,7 @@ export function SyncProfilesDialog({ client, clientName, onSync, trigger, onClos
     let supplied: ProvidedProfile[] = [];
     try {
       if (file) {
-        if (!/\.json$/i.test(file.name) || file.size > maxBytes) {
+        if (!/\.json$/i.test(file.name) || file.size > MAX_IMPORT_BYTES) {
           setError("请选择不超过 1 MiB 的 .json 配置包。");
           return;
         }
@@ -97,7 +88,7 @@ export function SyncProfilesDialog({ client, clientName, onSync, trigger, onClos
           return;
         }
       } else if (field?.value) {
-        if (field.value.startsWith("ccswitch://v1/import?")) {
+        if (field.value.startsWith(CC_SWITCH_IMPORT_PREFIX)) {
           supplied = parseProvidedProfiles(field.value) ?? [];
         }
         field.value = "";
@@ -130,7 +121,7 @@ export function SyncProfilesDialog({ client, clientName, onSync, trigger, onClos
         try {
           const id = await importProvidedProfile(client, provider, item.apiKey);
           ids.add(id);
-          profiles.delete(profileKey({
+          profiles.delete(normalizedProfileKey({
             base_url: provider.endpoint, model: provider.model ?? "",
             sonnet_model: provider.sonnetModel ?? null, opus_model: provider.opusModel ?? null,
             haiku_model: provider.haikuModel ?? null, subagent_model: null,

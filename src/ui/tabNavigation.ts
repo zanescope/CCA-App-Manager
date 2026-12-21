@@ -18,4 +18,5 @@ export function handleTabListKeyDown<T extends string>(
   }
   event.preventDefault();
   onSelect(order[nextIdx]);
+  event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[nextIdx]?.focus();
 }

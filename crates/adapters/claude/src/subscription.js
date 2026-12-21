@@ -552,7 +552,8 @@ function alignClaudeSubscription(locale, packed, dynamic) {
       }
     }
   }
-  function flushLinks() {
+  function flushLinks(hasRemovals = true) {
+    if (dirty.size === 0 && !hasRemovals) return;
     const pending = new Map();
     for (const region of dirty) {
       if (!region.isConnected || region.closest(protectedArea)) continue;
@@ -758,14 +759,18 @@ function alignClaudeSubscription(locale, packed, dynamic) {
     if (!document.body) return;
     const observer = new MutationObserver(records => {
       const queue = new Set();
+      let hasRemovals = false;
       for (const r of records) {
         if (r.type !== "attributes") mark(r.type === "characterData" ? r.target.parentElement : r.target);
         if (r.type === "attributes") apply(r.target, r.attributeName);
         else if (r.type === "characterData") queue.add(r.target);
-        else for (const child of r.addedNodes) queue.add(child);
+        else {
+          if (r.removedNodes.length) hasRemovals = true;
+          for (const child of r.addedNodes) queue.add(child);
+        }
       }
       for (const node of queue) if (node.isConnected) scan(node);
-      flushLinks();
+      flushLinks(hasRemovals);
     });
     observer.observe(document.body, {childList:true, subtree:true, characterData:true, attributes:true, attributeFilter:attrs});
     scan(document.body);

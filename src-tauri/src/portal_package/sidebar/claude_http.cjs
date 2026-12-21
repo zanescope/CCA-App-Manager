@@ -1,7 +1,10 @@
 'use strict';
 const http = require('node:http');
-const { createSession, SUPPORTED_VERSIONS } = require('./catalog.cjs');
+const { createSession, DEFAULT_LEGACY, MODERN, SUPPORTED_VERSIONS } = require('./catalog.cjs');
 
+const MAX_BODY_BYTES = 65536;
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+const utf8NoBom = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const nameFields = new Map([['tools/call', 'name'], ['prompts/get', 'name'], ['resources/read', 'uri']]);
 
 function nameMatches(header, expected) {
@@ -12,44 +15,60 @@ function nameMatches(header, expected) {
   // Buffer tolerates non-base64 and invalid padding. Only compare canonical, valid UTF-8.
   if (bytes.toString('base64') !== encoded) return false;
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) === expected;
+    return utf8NoBom.decode(bytes) === expected;
   } catch { return false; }
 }
 
 function createHttpServer(publicOrigin) {
-  if (publicOrigin && (new URL(publicOrigin).protocol !== 'https:' || new URL(publicOrigin).origin !== publicOrigin)) {
-    throw new Error('PUBLIC_ORIGIN must be a public HTTPS origin');
+  let publicHost = null;
+  if (publicOrigin) {
+    let parsed;
+    try { parsed = new URL(publicOrigin); } catch {
+      throw new Error('PUBLIC_ORIGIN must be a public HTTPS origin');
+    }
+    if (parsed.protocol !== 'https:' || parsed.origin !== publicOrigin) {
+      throw new Error('PUBLIC_ORIGIN must be a public HTTPS origin');
+    }
+    publicHost = parsed.host;
   }
   return http.createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
     function send(status, data) {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
       res.end(data === undefined ? undefined : JSON.stringify(data));
     }
-    const localOrigin = 'http://127.0.0.1:' + req.socket.localPort;
-    const origins = [localOrigin, 'http://localhost:' + req.socket.localPort];
-    if (publicOrigin) origins.push(publicOrigin);
-    if (!origins.some(origin => new URL(origin).host === req.headers.host)
-      || (req.headers.origin !== undefined && !origins.includes(req.headers.origin))) return send(403);
+    const localPort = req.socket.localPort;
+    const allowedHosts = ['127.0.0.1:' + localPort, 'localhost:' + localPort];
+    const allowedOrigins = ['http://127.0.0.1:' + localPort, 'http://localhost:' + localPort];
+    if (publicOrigin && publicHost) {
+      allowedHosts.push(publicHost);
+      allowedOrigins.push(publicOrigin);
+    }
+    if (!allowedHosts.includes(req.headers.host)
+      || (req.headers.origin !== undefined && !allowedOrigins.includes(req.headers.origin))) return send(403);
     if (req.url !== '/mcp') return send(404);
     if (req.method !== 'POST') { res.setHeader('allow', 'POST'); return send(405); }
     if (req.headers['mcp-session-id'] !== undefined) return send(404);
     if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') return send(415);
-    if (Number(req.headers['content-length']) > 65536) return send(413);
+    if (Number(req.headers['content-length']) > MAX_BODY_BYTES) return send(413);
     let body;
     try {
       let size = 0;
       const chunks = [];
       for await (const chunk of req) {
         size += chunk.length;
-        if (size > 65536) return send(413);
+        if (size > MAX_BODY_BYTES) {
+          send(413);
+          req.destroy();
+          return;
+        }
         chunks.push(chunk);
       }
-      body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+      body = JSON.parse(utf8Fatal.decode(Buffer.concat(chunks)));
     } catch { return send(400); }
     if (!body || Array.isArray(body) || body.jsonrpc !== '2.0' || typeof body.method !== 'string') return send(400);
     const version = req.headers['mcp-protocol-version'];
     const declared = body.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
-    if (declared !== undefined || version === '2026-07-28') {
+    if (declared !== undefined || version === MODERN) {
       const field = nameFields.get(body.method);
       if (!declared || declared !== version || req.headers['mcp-method'] !== body.method
         || (field && !nameMatches(req.headers['mcp-name'], body.params?.[field]))) {
@@ -62,7 +81,7 @@ function createHttpServer(publicOrigin) {
       } });
     }
     try {
-      const dispatch = body.method === 'initialize' ? createSession() : createSession(version || '2025-03-26');
+      const dispatch = body.method === 'initialize' ? createSession() : createSession(version || DEFAULT_LEGACY);
       const reply = dispatch(body);
       if (reply === undefined) return send(202);
       if (declared !== undefined && reply.error?.code === -32601) return send(404, reply);

@@ -24,7 +24,7 @@ pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
     #[cfg(all(windows, cca_codex_account_sidebar))]
     {
         Some(AccountSidebarAssets {
-            main: include_bytes!("../../crates/adapters/codex/src/account_portal/main.cjs"),
+            main: workbench::CODEX_ACCOUNT_PORTAL_MAIN_CJS,
             preload: include_bytes!("../../crates/adapters/codex/src/account_portal/preload.js"),
             #[cfg(cca_codex_route_switch)]
             route_switch: Some((

@@ -11,6 +11,22 @@ const { isIP } = require("node:net");
 const https = require("node:https");
 const http = require("node:http");
 
+const __ccaShared =
+  typeof __CCA_PORTAL_MAIN_HELPERS__ !== "undefined"
+    ? __CCA_PORTAL_MAIN_HELPERS__
+    : require("../../../shared/portal-main-helpers.cjs");
+const {
+  BALANCE_INTERVALS,
+  PRIVACY_STATE,
+  execPinnedBalanceHelper,
+  isPrivacyPreferenceHidden,
+  isTunFakeIpV4,
+  isPublicIpv4,
+  isPublicIpv6,
+  sanitizeBadgeIcon,
+  sanitizeThemeAccent,
+} = __ccaShared;
+
 const channel = "cca:codex-account:read";
 const maxBody = 64 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -37,13 +53,15 @@ async function tinyFile(file, limit) {
 async function privacyHidden() {
   try {
     if (!process.env.LOCALAPPDATA) return true;
-    const root = path.join(process.env.LOCALAPPDATA, "CCA-Shared-State");
-    const guard = await tinyFile(path.join(root, "privacy-display.guard"), 1).catch(error => {
+    const root = path.join(process.env.LOCALAPPDATA, PRIVACY_STATE.dirName);
+    const guard = await tinyFile(path.join(root, PRIVACY_STATE.guardFile), 1).catch(error => {
       if (error.code === "ENOENT") return Buffer.alloc(0);
       throw error;
     });
     return guard.length !== 0 ||
-      JSON.parse((await tinyFile(path.join(root, "privacy-mode.json"), 64)).toString("utf8")) !== false;
+      isPrivacyPreferenceHidden(
+        (await tinyFile(path.join(root, PRIVACY_STATE.modeFile), PRIVACY_STATE.maxBytes)).toString("utf8"),
+      );
   } catch {
     return true;
   }
@@ -61,32 +79,10 @@ function allowedUrl(raw, fixture) {
   return url;
 }
 
-function isTunFakeIpV4(ip) {
-  const [a, b] = ip.split(".").map(Number);
-  return a === 198 && (b === 18 || b === 19);
-}
-
-function publicV4(ip) {
-  const [a,b,c,d] = ip.split(".").map(Number);
-  return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-    (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99) ||
-    (a === 198 && (b === 18 || b === 19 || b === 51 && c === 100)) ||
-    (a === 203 && b === 0 && c === 113) || (a === 168 && b === 63 && c === 129 && d === 16));
-}
-
 function publicAddress({ address, family }) {
   if (family !== isIP(address)) return false;
-  if (family === 4) return publicV4(address);
-  if (family !== 6 || address.includes("%")) return false;
-  const [first, second] = address.split(":");
-  const a = Number.parseInt(first || "0", 16);
-  const b = Number.parseInt(second || "0", 16);
-  // Match the public global-unicast ranges accepted by http-transport.
-  return (a & 0xe000) === 0x2000 &&
-    !(a === 0x2001 && (b < 0x200 || b === 0xdb8)) && a !== 0x2002 &&
-    !(a === 0x3fff && b < 0x1000);
+  if (family === 4) return isPublicIpv4(address);
+  return family === 6 && isPublicIpv6(address);
 }
 
 function allowedDnsAnswer(entry) {
@@ -371,18 +367,13 @@ function withWindowsMenu(template, viewId) {
 // The installer selects this executable. No argument, URL or key comes from
 // the renderer. Only the amount and the timestamp can cross the IPC boundary.
 async function readSavedBalance(helper) {
-  if (process.platform !== "win32" || !Array.isArray(helper) || helper.length !== 2) return null;
-  const [exe, digest] = helper;
-  if (typeof exe !== "string" || !/^[a-z]:[\\/].+\.exe$/i.test(exe) || !/^[a-f0-9]{64}$/.test(digest)) return null;
-  const hash = require("node:crypto").createHash("sha256");
-  for await (const bytes of require("node:fs").createReadStream(exe)) hash.update(bytes);
-  if (hash.digest("hex") !== digest) return null;
-  return new Promise(resolve => {
-    require("node:child_process").execFile(exe, ["--cca-codex-portal-balance"],
-      { windowsHide: true, timeout: 15000, maxBuffer: 1024, encoding: "utf8" },
-      (error, output) => {
-        try { resolve(error ? null : JSON.parse(output)); } catch { resolve(null); }
-      });
+  return execPinnedBalanceHelper({
+    helper,
+    flag: "--cca-codex-portal-balance",
+    platform: process.platform,
+    createHash: (alg) => require("node:crypto").createHash(alg),
+    createReadStream: (exe) => require("node:fs").createReadStream(exe),
+    execFile: (...args) => require("node:child_process").execFile(...args),
   });
 }
 
@@ -400,17 +391,8 @@ function install(getLocalConnection, rawPolicy) {
   const brandName = typeof rawPolicy.brandName === "string" && rawPolicy.brandName.trim()
     ? rawPolicy.brandName.trim()
     : "CCA";
-  const badgeIconDataUrl = typeof rawPolicy.badgeIconDataUrl === "string" &&
-    rawPolicy.badgeIconDataUrl.length <= 700000 &&
-    !/[\r\n\0]/.test(rawPolicy.badgeIconDataUrl) &&
-    (rawPolicy.badgeIconDataUrl.startsWith("data:image/svg+xml;base64,") ||
-      rawPolicy.badgeIconDataUrl.startsWith("data:image/png;base64,"))
-    ? rawPolicy.badgeIconDataUrl
-    : null;
-  const themeAccent = typeof rawPolicy.themeAccent === "string" &&
-    /^#[0-9a-fA-F]{6}$/.test(rawPolicy.themeAccent.trim())
-    ? rawPolicy.themeAccent.trim()
-    : null;
+  const badgeIconDataUrl = sanitizeBadgeIcon(rawPolicy.badgeIconDataUrl);
+  const themeAccent = sanitizeThemeAccent(rawPolicy.themeAccent);
   const fixture = rawPolicy.fixture === true;
   const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
   const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
@@ -421,7 +403,11 @@ function install(getLocalConnection, rawPolicy) {
     if (!savedBalanceEnabled || await privacyHidden()) { credit = null; return null; }
     // Keep the throttle here so all renderer windows share the same clock,
     // including when a previous lookup failed or an old panel was destroyed.
-    const interval = reason === "manual" ? 5000 : reason === "turn" ? 15000 : 300000;
+    const interval = reason === "manual"
+      ? BALANCE_INTERVALS.manual
+      : reason === "turn"
+        ? BALANCE_INTERVALS.turn
+        : BALANCE_INTERVALS.auto;
     if (!reading && performance.now() - attempted >= interval) {
       attempted = performance.now();
       reading = readSavedBalance(rawPolicy.balanceHelper).catch(() => null).then(value => {

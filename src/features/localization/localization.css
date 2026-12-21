@@ -201,7 +201,7 @@
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: white;
+  background: var(--bg-surface);
 }
 
 .compatibility-plugin-label input:checked {
@@ -334,26 +334,6 @@
   white-space: nowrap;
 }
 
-.step-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-left: 36px;
-}
-
-@container workspace (max-width: 560px) {
-  .step-body {
-    padding-left: 0;
-  }
-}
-
-.step-action-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
 .step-inline-actions {
   display: flex;
   align-items: center;
@@ -462,16 +442,6 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-}
-
-.launch-ready-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-subtle);
 }
 
 /* Client Path / ASAR Inspector & Extensions */
@@ -744,12 +714,6 @@
   flex: 0 0 auto;
 }
 
-.btn-hero-primary {
-  min-height: 36px;
-  padding: 0 16px;
-  font-size: 13.5px;
-}
-
 .sidebar-update-banner {
   display: flex;
   align-items: center;
@@ -766,11 +730,6 @@
   line-height: 1.5;
 }
 
-.sidebar-portable-note svg {
-  margin-top: 2px;
-  color: var(--text-secondary);
-}
-
 .path-drawer {
   margin-top: 12px;
   padding-top: 12px;
@@ -778,15 +737,6 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.chevron-icon {
-  display: inline-flex;
-  transition: transform 140ms var(--ease-out-expo);
-}
-
-.chevron-icon.rotated {
-  transform: rotate(180deg);
 }
 
 .app-subtab-shell {
@@ -851,20 +801,12 @@
   white-space: nowrap;
 }
 
-.subtab-quick-strip,
 .subtab-scope-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-}
-
-.subtab-quick-strip {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
 }
 
 @container workspace (max-width: 740px) {
@@ -892,16 +834,6 @@
   .switcher-top {
     flex-wrap: wrap;
     row-gap: 4px;
-  }
-}
-
-@container workspace (max-width: 620px) {
-  .step-body {
-    padding-left: 0;
-  }
-
-  .asar-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1022,7 +954,7 @@
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition: background 140ms var(--ease-out-expo), color 140ms var(--ease-out-expo);
 }
 
 .claude-track-proto-btn:hover:not(:disabled) {
@@ -1039,7 +971,7 @@
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--accent-warn, #d97706);
+  background: var(--warning);
   flex-shrink: 0;
 }
 

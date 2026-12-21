@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useState, type RefObject } from "react";
 import { useBusyAction } from "../../shared/BusyButton";
 import {
   getCcSwitchDefaultStatus, getCcSwitchImportEnabled, importProvidedProfile,
@@ -6,9 +6,11 @@ import {
 } from "../../shared/ipc";
 import { parseCcSwitchProvider } from "./ccSwitchProvider";
 import { ccSwitchImportDisabled, useCcSwitchAppName } from "./CcSwitchImportWarning";
+import { CC_SWITCH_IMPORT_PREFIX } from "./clientIdentity";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { parseProvidedProfiles, providedClient, providedClientName } from "./providedProfiles";
 import type { Client } from "./ProviderFields";
+import { useTransientSecretInput } from "./useTransientSecretInput";
 
 type ImportPreference = "loading" | "unavailable" | "off" | "on" | "revoked";
 
@@ -26,13 +28,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
   const ready = preference !== "loading" && preference !== "unavailable";
   const [isDefault, setIsDefault] = useState<boolean | null | "checking" | "unknown">("checking");
   const [error, setError] = useState<string | null>(null);
-  const link = useRef<HTMLInputElement | null>(null);
-
-  // A pasted URL can contain a key. Keep it out of React state and clear it on detach.
-  const bindLink = useCallback((field: HTMLInputElement | null) => {
-    if (link.current) link.current.value = "";
-    link.current = field;
-  }, []);
+  const { inputRef: link, bindInput: bindLink, clearInput: clearLink } = useTransientSecretInput();
 
   // A previous dialog may still be saving. Read once it finishes, never on menu open.
   useEffect(() => {
@@ -71,7 +67,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
   }, []);
 
   async function chooseDefault() {
-    if (link.current) link.current.value = "";
+    clearLink();
     setError(null);
     try {
       await openCcSwitchDefaultApps();
@@ -82,7 +78,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
 
   async function changePreference() {
     if (!ready) return;
-    if (link.current) link.current.value = "";
+    clearLink();
     setError(null);
     try {
       await setCcSwitchImportEnabled(!enabled);
@@ -100,7 +96,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
     try {
       // Only explicitly pasted CC Switch links may supply a key. Reject malformed
       // keyed input instead of letting private fields fall back to a public draft.
-      const hasKey = field.value.startsWith("ccswitch://v1/import?") && /[?&]apiKey=/.test(field.value);
+      const hasKey = field.value.startsWith(CC_SWITCH_IMPORT_PREFIX) && /[?&]apiKey=/.test(field.value);
       const supplied = hasKey ? parseProvidedProfiles(field.value)?.[0] : null;
       const provider = hasKey ? supplied?.provider : parseCcSwitchProvider(field.value);
       field.value = "";
@@ -116,11 +112,13 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
         const saved = importProvidedProfile(client, provider, supplied.apiKey);
         supplied.apiKey = "";
         const id = await saved;
+        // Closing this dialog detaches its field. A late save cannot replace a newer draft.
+        if (link.current !== field) return;
         onImported?.([id]);
       } else {
         await queueCcSwitchImport(provider);
       }
-      onClose();
+      if (link.current === field) onClose();
     } catch {
       field.value = "";
       setError("无法导入配置，请核对接口地址和模型后重试。");

@@ -8,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { loadPortalMainSource } = require("./portal-main-fixture.cjs");
 
 const host = "cca-account.example.test";
 const firstKey = "cca-test-key-one";
@@ -28,11 +29,11 @@ function json(res, payload, code = 200) {
 async function fixture(t, { separateBalanceOrigin = false } = {}) {
   const root = path.join(__dirname, "..");
   // This isolated certificate and key are fixtures shared only by the TLS test origin.
-  const [key, cert, source] = await Promise.all([
+  const [key, cert] = await Promise.all([
     fs.readFile(path.join(root, "tests/fixtures/codex-account-test-key.pem")),
     fs.readFile(path.join(root, "tests/fixtures/codex-account-test-cert.pem")),
-    fs.readFile(path.join(root, "crates/adapters/codex/src/account_portal/main.cjs"), "utf8"),
   ]);
+  const source = loadPortalMainSource("../crates/adapters/codex/src/account_portal/main.cjs");
   const tempRoot = await fs.realpath(os.tmpdir());
   const appData = await fs.mkdtemp(path.join(tempRoot, "cca-account-https-"));
   const shared = path.join(appData, "CCA-Shared-State");

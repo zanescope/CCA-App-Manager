@@ -1,5 +1,6 @@
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { PrivacyControl } from "../../app/WorkbenchHeader";
+import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { AuditLogPanel } from "../audit/AuditLogPanel";
 import type { AuditController } from "../audit/useAuditLogs";
 import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
@@ -30,9 +31,8 @@ interface AdvancedToolsPageProps {
   localization: LocalizationController;
   verification: VerificationController;
   audit: AuditController;
-  initialSection?: AdvancedSectionKey;
-  requestedSection?: AdvancedSectionKey | null;
-  onRequestedSectionHandled?: () => void;
+  section: AdvancedSectionKey;
+  onSectionChange: (next: AdvancedSectionKey) => void;
   portalTab?: { label: string; content: ReactNode } | null;
 }
 
@@ -44,56 +44,21 @@ export function AdvancedToolsPage({
   localization,
   verification,
   audit,
-  initialSection = "verify",
-  requestedSection = null,
-  onRequestedSectionHandled,
+  section,
+  onSectionChange,
   portalTab = null,
 }: AdvancedToolsPageProps) {
   const sections = portalTab
     ? [...BASE_SECTIONS, { id: "portal" as const, label: portalTab.label }]
     : BASE_SECTIONS;
-  const startingSection =
-    requestedSection && (requestedSection !== "portal" || Boolean(portalTab))
-      ? requestedSection
-      : initialSection;
-  const [section, setSection] = useState<AdvancedSectionKey>(startingSection);
-  const [verifyMounted, setVerifyMounted] = useState(startingSection === "verify");
+  const [verifyMounted, setVerifyMounted] = useState(section === "verify");
 
   useEffect(() => {
-    if (!requestedSection) return;
-    if (requestedSection === "portal" && !portalTab) {
-      onRequestedSectionHandled?.();
-      return;
-    }
-    if (requestedSection === "verify") setVerifyMounted(true);
-    setSection(requestedSection);
-    onRequestedSectionHandled?.();
-  }, [requestedSection, portalTab, onRequestedSectionHandled]);
+    if (section === "portal" && !portalTab) onSectionChange("verify");
+    if (section === "verify") setVerifyMounted(true);
+  }, [section, portalTab, onSectionChange]);
 
-  useEffect(() => {
-    if (section === "portal" && !portalTab) {
-      setSection("verify");
-      setVerifyMounted(true);
-    }
-  }, [section, portalTab]);
-
-  function selectSection(next: AdvancedSectionKey) {
-    if (next === "verify") setVerifyMounted(true);
-    setSection(next);
-  }
-
-  function handleTabKeyDown(event: KeyboardEvent<HTMLElement>) {
-    const idx = sections.findIndex((item) => item.id === section);
-    if (idx < 0) return;
-    let nextIdx: number | null = null;
-    if (event.key === "ArrowRight") nextIdx = (idx + 1) % sections.length;
-    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + sections.length) % sections.length;
-    else if (event.key === "Home") nextIdx = 0;
-    else if (event.key === "End") nextIdx = sections.length - 1;
-    if (nextIdx === null) return;
-    event.preventDefault();
-    selectSection(sections[nextIdx].id);
-  }
+  const sectionOrder = sections.map((item) => item.id);
 
   return (
     <div className={active && section === "logs" ? "stack-sm advanced-logs" : "stack-sm"}>
@@ -101,7 +66,7 @@ export function AdvancedToolsPage({
         className="subtab-bar"
         role="tablist"
         aria-label="高级工具分类"
-        onKeyDown={handleTabKeyDown}
+        onKeyDown={(event) => handleTabListKeyDown(event, sectionOrder, section, onSectionChange)}
       >
         {sections.map((item) => (
           <button
@@ -111,14 +76,14 @@ export function AdvancedToolsPage({
             aria-selected={section === item.id}
             tabIndex={section === item.id ? 0 : -1}
             className={`subtab-item ${section === item.id ? "active" : ""}`}
-            onClick={() => selectSection(item.id)}
+            onClick={() => onSectionChange(item.id)}
           >
             {item.label}
           </button>
         ))}
       </div>
 
-      {verifyMounted && (
+      {(verifyMounted || section === "verify") && (
         <div hidden={section !== "verify"} style={{ display: section === "verify" ? "block" : "none" }}>
           <VerificationPanel
             active={active && section === "verify"}

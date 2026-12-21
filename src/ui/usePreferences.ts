@@ -3,8 +3,19 @@ import { useCallback, useEffect, useState } from "react";
 export type ThemeMode = "light" | "dark";
 export type LayoutMode = "dock" | "sidebar";
 
-const THEME_STORAGE_KEY = "cca.ui.theme";
+export const THEME_STORAGE_KEY = "cca.ui.theme";
 const LAYOUT_STORAGE_KEY = "cca.ui.layout";
+
+export function applyThemeToDocument(theme: ThemeMode): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    document.documentElement.dataset.theme = theme;
+  }
+}
+
+export function readStoredThemeMode(): ThemeMode {
+  return readStorage(THEME_STORAGE_KEY, ["light", "dark"] as const, "light");
+}
 
 function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -27,15 +38,10 @@ function writeStorage(key: string, value: string): void {
 }
 
 export function useThemeMode(): [ThemeMode, () => void] {
-  const [theme, setTheme] = useState<ThemeMode>(() =>
-    readStorage(THEME_STORAGE_KEY, ["light", "dark"] as const, "light"),
-  );
+  const [theme, setTheme] = useState<ThemeMode>(readStoredThemeMode);
 
   useEffect(() => {
-    if (typeof document !== "undefined") {
-      document.documentElement.classList.toggle("dark", theme === "dark");
-      document.documentElement.dataset.theme = theme;
-    }
+    applyThemeToDocument(theme);
   }, [theme]);
 
   const toggle = useCallback(() => {

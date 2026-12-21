@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef } from "react";
+import { useId, useRef } from "react";
 import type { AuthEvidence } from "../../shared/ipc";
+import { ConnectionDialog } from "./ConnectionDialog";
 
 export interface ConnectionVerifyWarning {
   commitMode: "save" | "switch";
@@ -13,7 +14,7 @@ export interface ConnectionVerifyWarning {
   saving: boolean;
 }
 
-export interface ConnectionVerifyDialogProps {
+interface ConnectionVerifyDialogProps {
   warning: ConnectionVerifyWarning | null;
   privacyMode: boolean;
   onConfirm: () => void;
@@ -26,22 +27,8 @@ export function ConnectionVerifyDialog({
   onConfirm,
   onCancel,
 }: ConnectionVerifyDialogProps) {
-  const titleId = useId();
   const descId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!warning) return;
-    cancelBtnRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !warning.saving) {
-        event.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [warning, onCancel]);
 
   if (!warning) return null;
 
@@ -59,66 +46,15 @@ export function ConnectionVerifyDialog({
     : `建议先点击「返回修改」核对接口地址、协议和 API 密钥。确认配置无误后，可点击「仍然${action}」。`;
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !saving) {
-          onCancel();
-        }
-      }}
-    >
-      <div
-        className="modal-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={descId}
-      >
-        <div className="modal-header">
-          <div className="modal-title-group">
-            <h2 id={titleId} className="modal-title">
-              接口验证未通过，是否仍要{action}？
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="notice-dismiss"
-            disabled={saving}
-            onClick={onCancel}
-            aria-label="关闭对话框"
-          >
-            ×
-          </button>
-        </div>
-
-        <div id={descId} className="modal-body">
-          <p className="modal-lead">
-            未能确认当前接口和 API 密钥是否有效。{warning.commitMode === "save"
-              ? "保存不会改变当前线路，但以后应用此配置时，"
-              : "如果继续保存并应用此配置，"}{targetLabel} 可能无法正常对话。
-          </p>
-
-          <div className="modal-process-box">
-            <span className="modal-process-label">验证结果</span>
-            <span>{displayReason}</span>
-          </div>
-
-          {providerHost && (
-            <p className="inline-tip m-0">
-              目标主机　{privacyMode ? "已隐藏" : providerHost}
-            </p>
-          )}
-
-          {syncWarning && (
-            <p className="inline-tip m-0">
-              {syncedClientName ? `${syncedClientName} 预检未通过（${syncWarning}），本次仅为 ${clientName} ${action}配置。` : syncWarning}
-            </p>
-          )}
-
-          <p className="inline-tip m-0">{tip}</p>
-        </div>
-
-        <div className="modal-actions">
+    <ConnectionDialog
+      title={`接口验证未通过，是否仍要${action}？`}
+      descriptionId={descId}
+      role="alertdialog"
+      closable={!saving}
+      initialFocusRef={cancelBtnRef}
+      onClose={onCancel}
+      actions={
+        <>
           <button
             ref={cancelBtnRef}
             type="button"
@@ -137,8 +73,33 @@ export function ConnectionVerifyDialog({
           >
             {saving ? `正在${action}…` : `仍然${action}`}
           </button>
-        </div>
+        </>
+      }
+    >
+      <p className="modal-lead" id={descId}>
+        未能确认当前接口和 API 密钥是否有效。{warning.commitMode === "save"
+          ? "保存不会改变当前线路，但以后应用此配置时，"
+          : "如果继续保存并应用此配置，"}{targetLabel} 可能无法正常对话。
+      </p>
+
+      <div className="modal-process-box">
+        <span className="modal-process-label">验证结果</span>
+        <span>{displayReason}</span>
       </div>
-    </div>
+
+      {providerHost && (
+        <p className="inline-tip m-0">
+          目标主机　{privacyMode ? "已隐藏" : providerHost}
+        </p>
+      )}
+
+      {syncWarning && (
+        <p className="inline-tip m-0">
+          {syncedClientName ? `${syncedClientName} 预检未通过（${syncWarning}），本次仅为 ${clientName} ${action}配置。` : syncWarning}
+        </p>
+      )}
+
+      <p className="inline-tip m-0">{tip}</p>
+    </ConnectionDialog>
   );
 }

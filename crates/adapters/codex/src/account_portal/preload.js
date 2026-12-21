@@ -37,7 +37,6 @@
   let savedCredit = null;
   let creditGeneration = 0;
   let creditTimer = 0;
-  let privacyTimer = 0;
   let creditInFlight = false;
   let focused = !document.hidden;
   let balanceReadAt = 0;
@@ -133,7 +132,7 @@
         '[data-cca-thread-actions]{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;max-width:100%}',
         '[data-cca-thread-actions] button{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:5px 12px;min-height:30px;border-radius:999px;font-size:13px;line-height:20px;font-weight:500;cursor:pointer;white-space:nowrap}',
         '[data-cca-thread-actions] button[hidden]{display:none}',
-        '[data-cca-thread-actions] button:first-of-type{background:#fbbf24;color:#231a05;font-weight:600;box-shadow:inset 0 0 0 1px #a1620733}',
+        '[data-cca-thread-actions] button:first-of-type{background:var(--cca-accent,#fbbf24);color:#231a05;font-weight:600;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 20%,transparent)}',
         '[data-cca-thread-actions] button:hover:not(:disabled){filter:brightness(.94)}',
         '[data-cca-thread-actions] button:focus-visible{outline:2px solid currentColor;outline-offset:2px}',
         '[data-cca-thread-actions] button:disabled{cursor:progress}',
@@ -312,25 +311,35 @@
     homepageVisible = false;
   }
 
+  let watchedCreditVersion = 0;
+  const savedPrivacyGuard = createCcaPortalDisplayGuard({
+    intervalMs: 750,
+    expiryMs: 2000,
+    isActive: () => watchedCreditVersion === creditGeneration && Boolean(widgetApi?.isOpen()),
+    check: async () => {
+      const version = watchedCreditVersion;
+      const view = await invoke("privacy").catch(() => null);
+      return version === creditGeneration && view?.hidden === false && !document.hidden && focused;
+    },
+    onHide: () => {
+      if (watchedCreditVersion !== creditGeneration) return;
+      hideSavedCredit();
+      render();
+    },
+  });
+
   function hideSavedCredit() {
     creditGeneration++;
-    clearTimeout(privacyTimer);
+    savedPrivacyGuard.stop();
     clearTimeout(creditTimer);
     savedCredit = null;
     creditInFlight = false;
   }
 
-  async function checkSavedPrivacy(version) {
+  function checkSavedPrivacy(version) {
     if (version !== creditGeneration || !widgetApi?.isOpen()) return;
-    const view = await invoke("privacy").catch(() => null);
-    if (version !== creditGeneration) return;
-    if (view?.hidden !== false || document.hidden || !focused) {
-      hideSavedCredit();
-      render();
-      return;
-    }
-    clearTimeout(privacyTimer);
-    privacyTimer = setTimeout(() => void checkSavedPrivacy(version), 750);
+    watchedCreditVersion = version;
+    savedPrivacyGuard.start(true);
   }
 
   let pendingTurn = false;
@@ -357,14 +366,17 @@
     const latest = await (reason ? invoke("saved-balance", reason) : invoke("saved-balance")).catch(() => null);
     if (version !== creditGeneration) return;
     creditInFlight = false;
-    savedCredit = Number.isFinite(latest?.amountCny) && latest.amountCny >= 0 ? latest : null;
-    balanceSchedule.observeResult(savedCredit?.updatedAt);
+    const credit = Number.isFinite(latest?.amountCny) && latest.amountCny >= 0 ? latest : null;
+    balanceSchedule.observeResult(credit?.updatedAt);
     if (pendingTurn) queueTurnRead();
+    // Startup and turn probes warm the main-process cache. Keep the amount
+    // out of the closed panel until an open-panel read rechecks privacy.
+    if (!widgetApi?.isOpen()) return;
+    savedCredit = credit;
     render();
-    if (widgetApi?.isOpen()) {
-      if (savedCredit) void checkSavedPrivacy(version);
-      creditTimer = setTimeout(() => void refreshSavedCredit(), balanceSchedule.retryDelay());
-    }
+    if (savedCredit) checkSavedPrivacy(version);
+    else savedPrivacyGuard.stop();
+    creditTimer = setTimeout(() => void refreshSavedCredit(), balanceSchedule.retryDelay());
   }
 
   function visibleWebActions() {
@@ -420,7 +432,7 @@
     }
 
     const amount = meta.savedBalanceEnabled
-      ? (savedCredit ? "¥" + savedCredit.amountCny.toFixed(2) : "") : balanceDisplay;
+      ? (savedCredit ? formatCcaCnyAmount(savedCredit.amountCny) : "") : balanceDisplay;
     const showBalance = meta.savedBalanceEnabled ? Boolean(savedCredit) : balanceEnabled && isProvider;
     const scope = meta.savedBalanceEnabled ? null : accountInfo?.balanceScope;
     const balText = savedCredit ? "账户余额 " + amount : balanceDisplay
@@ -1027,15 +1039,12 @@
     onOpenChange: (open) => {
       if (!open) {
         ++linkRequest;
-        clearTimeout(creditTimer);
-        clearTimeout(privacyTimer);
+        hideSavedCredit();
         previewGeneration++;
         clearTimeout(closeAfterForkTimer);
         closeAfterForkTimer = 0;
         justSwitchedTo = null;
-      }
-      if (!open && pendingTicket && !busy) {
-        cancelPendingPreview();
+        if (pendingTicket && !busy) cancelPendingPreview();
         render();
       }
     },
@@ -1047,7 +1056,6 @@
       errorText = "";
       render();
       // A second account query during cooldown returns status only.
-      if (savedCredit) void checkSavedPrivacy(creditGeneration);
       void refreshSavedCredit();
       void refreshAll(hasDetails() && Date.now() - balanceReadAt < 60000);
     },

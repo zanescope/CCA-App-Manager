@@ -645,6 +645,34 @@ test("PackUpdaterCard distinguishes the signed channel from removable manual ove
   expect([...container.querySelectorAll("button")].find(b => b.textContent === "清除手动覆盖").disabled).toBe(true);
 });
 
+test("StrictMode keeps manual pack reads live and ignores older, slower results", async () => {
+  const onStatus = vi.fn();
+  let actions;
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll: vi.fn(), compatibilityRevision: 1 });
+    return null;
+  }
+  await act(async () => root.render(<React.StrictMode><Harness /></React.StrictMode>));
+  expect(ipc.getActivePackSummaries).not.toHaveBeenCalled();
+  const packs = [{ app: "claude", locale: "zh-TW", packVersion: "2" }];
+  const slow = Promise.withResolvers();
+  ipc.getActivePackSummaries
+    .mockReturnValueOnce(slow.promise)
+    .mockResolvedValueOnce(packs)
+    .mockRejectedValueOnce(new Error("read failed"));
+  const first = actions.handleRefreshActivePacks();
+  await act(async () => actions.handleRefreshActivePacks());
+  await act(async () => {
+    slow.resolve([]);
+    await first;
+  });
+  expect(actions.activePacks).toEqual(packs);
+  await act(async () => actions.selectPackLocale("claude", "zh-TW"));
+  expect(actions.packLocales.claude).toBe("zh-TW");
+  await act(async () => actions.handleRefreshActivePacks());
+  expect(onStatus).toHaveBeenCalledWith(expect.stringContaining("读取词库版本失败"));
+});
+
 test("PackUpdaterCard keeps manual i18n overrides user-initiated and supports sync + clear", async () => {
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
@@ -813,6 +841,15 @@ test("App renders floating monochrome dock without sidebar in default light mode
     expect(container.textContent).toContain("仅清缓存");
     expect(container.textContent).toContain("彻底卸载");
 
+    // The cleanup target can differ from the client selected on the start page.
+    const cleanupTabs = () => container.querySelectorAll('[aria-label="选择要清理的客户端"] [role="tab"]');
+    await act(async () => cleanupTabs()[1].click());
+    await act(async () => container.querySelector('[aria-label="切换为侧栏布局"]').click());
+    expect(container.querySelector('[data-app-subtab="clean"]').getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
+    await act(async () => container.querySelector('[aria-label="切换为悬浮顶栏布局"]').click());
+    expect(cleanupTabs()[1].getAttribute("aria-selected")).toBe("true");
+
     // Advanced tools houses verify / catalog / packs+paths / compatibility / audit+privacy.
     const advNav = [...container.querySelectorAll(".floating-dock .nav-item")].find((b) => b.textContent.includes("高级工具"));
     expect(advNav).toBeTruthy();
@@ -962,10 +999,12 @@ test("UI/UX regressions: focusCodex does not lock navigation, tabs support WAI-A
 
     // Keyboard ArrowRight on client well moves from Claude -> Codex -> Antigravity
     const clientTabList = container.querySelector('[aria-label="选择客户端"]');
+    claudeCard.focus();
     await act(async () => {
       clientTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
     expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(container.querySelector('[data-client-switch="codex"]'));
     await act(async () => {
       clientTabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     });
@@ -1450,6 +1489,29 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
     });
     expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("快捷入口");
 
+    // The portal lives under advanced tools in the dock. Follow the selected section in both directions.
+    const switchLayout = async (label) => {
+      await act(async () => container.querySelector(`[aria-label="${label}"]`).click());
+    };
+    await switchLayout("切换为悬浮顶栏布局");
+    const activeSection = () => container.querySelector('[aria-label="高级工具分类"] [aria-selected="true"]');
+    expect(activeSection().textContent).toBe("快捷入口");
+    await act(async () => {
+      activeSection().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    expect(activeSection().textContent).toBe("日志与隐私");
+    expect(document.activeElement).toBe(activeSection());
+    await switchLayout("切换为侧栏布局");
+    expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("操作日志");
+    await switchLayout("切换为悬浮顶栏布局");
+    expect(activeSection().textContent).toBe("日志与隐私");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "4", ctrlKey: true }));
+    });
+    expect(activeSection().textContent).toBe("快捷入口");
+    await switchLayout("切换为侧栏布局");
+    expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("快捷入口");
+
     // Click "前往设置 Codex 原侧栏" -> switches to 接口配置 where 安装配置插件 lives without locking navigation
     const goSetup = [...container.querySelectorAll("button")].find((b) =>
       b.textContent.includes("前往设置 Codex 原侧栏"),
@@ -1742,6 +1804,78 @@ test("running-app prompt also works in sidebar layout, handles close failures, a
   );
   expect(ipc.localizeCodex).toHaveBeenCalledTimes(2);
   expect(onStatus).toHaveBeenLastCalledWith("Codex 汉化完成（v26.1120.0）。");
+});
+
+test("concurrent process and version prompts are answered individually in arrival order", async () => {
+  let actions;
+  function Harness() {
+    actions = useLocalization({ onStatus: vi.fn(), refreshAll: vi.fn() });
+    return null;
+  }
+  await act(async () => root.render(<Harness />));
+  ipc.localizeCodex.mockRejectedValueOnce({
+    code: "precondition_failed", message: "baseline state 'UnverifiedVersionChange' refuses operation",
+  });
+  ipc.localizeClaude.mockRejectedValueOnce({ code: "process_running", message: "Claude.exe" });
+  await act(async () => {
+    await actions.handleLocalizeCodex("codex.asar");
+    await actions.handleLocalizeClaude("claude.asar");
+  });
+  expect(actions.unverifiedVersionPrompt?.client).toBe("codex");
+  expect(actions.runningProcessPrompt).toBeNull();
+  await act(async () => actions.dismissUnverifiedVersionPrompt());
+  expect(actions.unverifiedVersionPrompt).toBeNull();
+  expect(actions.runningProcessPrompt?.client).toBe("claude");
+  expect(ipc.acceptUnverifiedVersion).not.toHaveBeenCalled();
+  expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+});
+
+test("a process restarting after baseline acceptance retries only localization", async () => {
+  let actions;
+  const refreshAll = vi.fn();
+  const refreshAuditLogs = vi.fn();
+  function Harness() {
+    actions = useLocalization({ onStatus: vi.fn(), refreshAll, refreshAuditLogs });
+    return null;
+  }
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  const running = { code: "process_running", message: "Claude.exe" };
+  ipc.localizeClaude
+    .mockRejectedValueOnce({
+      code: "precondition_failed", message: "baseline state 'UnverifiedVersionChange' refuses operation",
+    })
+    .mockRejectedValueOnce(running)
+    .mockResolvedValueOnce({ totalStats: { replacedCount: 42 } });
+  ipc.acceptUnverifiedVersion.mockRejectedValueOnce(running).mockResolvedValueOnce({});
+  await act(async () => actions.handleLocalizeClaude("claude.asar", "C:/Claude"));
+  await act(async () => actions.confirmAcceptUnverifiedVersion());
+  expect(actions.runningProcessPrompt?.client).toBe("claude");
+  await act(async () => actions.confirmCloseAndContinue());
+  expect(actions.runningProcessPrompt?.client).toBe("claude");
+  await act(async () => actions.confirmCloseAndContinue());
+  expect(actions.runningProcessPrompt).toBeNull();
+  expect(ipc.acceptUnverifiedVersion).toHaveBeenCalledTimes(2);
+  expect(ipc.localizeClaude).toHaveBeenCalledTimes(3);
+  expect(refreshAuditLogs).toHaveBeenCalledTimes(3);
+  expect(refreshAll).toHaveBeenCalledTimes(1);
+});
+
+test("a failed MSIX recovery still refreshes the already created portable copy", async () => {
+  let actions;
+  const refreshAll = vi.fn();
+  function Harness() {
+    actions = useLocalization({ onStatus: vi.fn(), refreshAll });
+    return null;
+  }
+  await act(async () => root.render(<Harness />));
+  ipc.prepareCodexPortableCopy.mockResolvedValueOnce({ asarPath: "codex.asar", destRoot: "portable" });
+  ipc.localizeCodex.mockRejectedValueOnce({ code: "process_running", message: "Codex.exe" });
+  ipc.closeAppProcesses.mockRejectedValueOnce({ code: "permission", message: "blocked" });
+  await act(async () => actions.handleOneClickLocalizeMsixCodex("store"));
+  expect(refreshAll).not.toHaveBeenCalled();
+  await act(async () => actions.confirmCloseAndContinue());
+  expect(ipc.localizeCodex).toHaveBeenCalledTimes(1);
+  expect(refreshAll).toHaveBeenCalledWith(true);
 });
 
 test("Codex localization reports sealed plugin manifests only for macOS applications", async () => {

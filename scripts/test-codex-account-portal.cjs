@@ -8,6 +8,7 @@ const http=require('node:http');
 const Module=require('node:module');
 const vm = require('node:vm');
 const { runPortalPreload } = require("./portal-preload-fixture.cjs");
+const { loadPortalMainSource } = require("./portal-main-fixture.cjs");
 const {setTimeout:wait}=require('node:timers/promises');
 
 test('Codex account portal masks native results before and after probes and rechecks the active route',async t=>{
@@ -106,7 +107,7 @@ test('Codex account portal masks native results before and after probes and rech
 // Run the installed-policy branch without touching the real privacy preference,
 // an executable, a live client, or any network endpoint.
 async function savedBalanceMainFixture() {
-  const source = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/main.cjs'), 'utf8');
+  const source = loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
   const exe = 'C:\\fixture\\manager.exe';
   const bytes = Buffer.from('fixture manager contents');
   const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
@@ -377,7 +378,7 @@ test('Codex unified widget follows sidebar geometry and blocks synthetic clicks'
 });
 
 test('Windows View menu opens only the owning top-level Codex window', async () => {
-  const source = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/main.cjs'), 'utf8');
+  const source = loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
   const sends = [];
   const windows = new Map();
   function makeWindow(url, type = 'window', destroyed = false) {
@@ -723,6 +724,24 @@ test('Codex shows saved credit on official at startup and keeps the amount durin
   assert.equal(find('.link-amount').title, timestamp);
   click('[data-cca-codex-action="balance"]');
   assert.deepEqual(calls.at(-1), ['open-link', 'balance']);
+});
+
+test('Codex never redisplays a closed panel balance while waiting for the new privacy check', async t => {
+  const { find, open, close, replies } = await savedCreditMenu(t, { amountCny: 12.34, updatedAt: Date.now() });
+  assert.equal(find('.link-amount'), null, 'the startup probe must not populate a closed panel');
+  open();
+  await wait(10);
+  assert.equal(find('.link-amount').textContent, '¥12.34');
+  close();
+  assert.doesNotMatch(find('.panel').innerHTML, /12\.34/);
+  const nextRead = Promise.withResolvers();
+  replies['saved-balance'] = nextRead.promise;
+  replies.privacy = { hidden: true };
+  open();
+  assert.equal(find('.link-amount'), null);
+  nextRead.resolve(null);
+  await wait(10);
+  assert.equal(find('.link-amount'), null);
 });
 
 test('Codex keeps ordinary web links on a failed saved query and discards stale and private amounts', async t => {

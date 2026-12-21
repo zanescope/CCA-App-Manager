@@ -4,6 +4,7 @@ import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { ClientBrandLogo, RefreshIcon, ShieldIcon } from "../../ui/Icons";
 import { resolveConfigPluginOption, useAutoInstallPlugin } from "../connections/configPlugin";
+import { toConnectionClient } from "../connections/clientIdentity";
 import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER, currentCompatibility, type ClientKey } from "../localization/clientMetadata";
 import type { CompatibilityController } from "./useClientCompatibility";
 
@@ -71,7 +72,7 @@ function ClientRow({ app, scan, client, privacyMode }: {
 }
 
 function PluginSwitch({ app, reason, disabled }: { app: ClientKey; reason?: string; disabled: boolean }) {
-  const [enabled, remember] = useAutoInstallPlugin(app === "claude" ? "claude-desktop" : app);
+  const [enabled, remember] = useAutoInstallPlugin(toConnectionClient(app));
   const name = CLIENT_DISPLAY_NAMES[app];
   return (
     <div>
@@ -101,7 +102,7 @@ export function ClientCompatibilityPanel({ controller, scan, privacyMode, embedd
   const managerUrl = report?.managerUrl;
   const card = embedded ? "compatibility-embedded" : "card card-compact";
   const pluginControls = CLIENT_ORDER.flatMap(app => {
-    const plugin = resolveConfigPluginOption(app === "claude" ? "claude-desktop" : app, scan, flavor, {});
+    const plugin = resolveConfigPluginOption(toConnectionClient(app), scan, flavor, {});
     if (!plugin?.available) return [];
     const status = currentCompatibility(app, scan, report)?.plugin;
     const reason = !plugin.supported ? plugin.unsupportedReason ?? "当前安装方式暂不支持"

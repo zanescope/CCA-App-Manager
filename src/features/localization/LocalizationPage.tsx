@@ -15,12 +15,12 @@ import { ClientLocalizationCard } from "./ClientLocalizationCard";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
+  clientLaunchInfo,
   currentCompatibility,
   firstDetectedClient,
   formatClientInstallKind,
   isClientLocalized,
   installedClientVersion,
-  needsPortableCopy,
   type ClientKey,
 } from "./clientMetadata";
 import { PackUpdaterCard } from "./PackUpdaterCard";
@@ -29,7 +29,7 @@ import { RunningProcessDialog } from "./RunningProcessDialog";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
-export { ClientExtensionsBlock, ClientLocalizationCard, PackUpdaterCard };
+export { PackUpdaterCard };
 export type { ClientKey };
 
 export interface LocalizationPageProps {
@@ -138,40 +138,12 @@ export function LocalizationPage({
   const step3Active =
     Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && isLocalized);
 
-  const focusedInstallRoot =
-    focusedClient === "codex"
-      ? (scan?.codex.installRoot ?? null)
-      : focusedClient === "claude"
-        ? (scan?.claude.installRoot ?? null)
-        : (scan?.antigravity.installRoot ?? null);
-  const canLaunchCodexPortable = Boolean(
-    focusedClient === "codex" &&
-      scan?.os === "windows" &&
-      scan.codex.installKind === "portable" &&
-      scan.codex.detected &&
-      scan.codex.installRoot,
-  );
-  const canLaunchStoreOriginal = Boolean(
-    (focusedClient === "claude" || focusedClient === "codex") &&
-      scan?.os === "windows" &&
-      (focusedClient === "claude"
-        ? scan.claude.installKind === "msix-store" && scan.claude.detected && scan.claude.installRoot
-        : scan.codex.installKind === "msix-store" && scan.codex.detected && scan.codex.installRoot) &&
-      Boolean(actions.handleLaunchApp),
-  );
-  const storeOriginalRootForMenu: string | null =
-    focusedClient === "claude" && scan?.claude.installKind === "portable"
-      ? (scan.claudeMsixInstallRoot ?? null)
-      : focusedClient === "codex" && scan?.codex.installKind === "portable"
-        ? (scan.codexMsixInstallRoot ?? null)
-        : null;
-  const canLaunchClient = Boolean(
-    detected &&
-      focusedInstallRoot &&
-      (canLaunchCodexPortable ||
-        canLaunchStoreOriginal ||
-        (!needsPortableCopy(focusedClient, scan) && Boolean(actions.handleLaunchApp))),
-  );
+  const {
+    installRoot: focusedInstallRoot,
+    canLaunchCodexPortable,
+    storeOriginalRootForMenu,
+    canLaunchClient,
+  } = clientLaunchInfo(focusedClient, scan, Boolean(actions.handleLaunchApp));
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
@@ -442,9 +414,7 @@ export function LocalizationPage({
         <ClientExtensionsBlock
           client={focusedClient}
           scan={scan}
-          privacyMode={privacyMode}
           actions={actions}
-          includeDesktopPortals={false}
         />
       </div>
 
@@ -470,20 +440,16 @@ export function LocalizationPage({
         <UnverifiedVersionDialog
           prompt={actions.unverifiedVersionPrompt}
           detectedVersion={
-            actions.unverifiedVersionPrompt?.client === "claude"
-              ? (scan?.claude.appVersion ?? null)
-              : actions.unverifiedVersionPrompt?.client === "codex"
-                ? (scan?.codex.appVersion ?? null)
-                : actions.unverifiedVersionPrompt?.client === "antigravity"
-                  ? (scan?.antigravity.appVersion ?? null)
-                  : null
+            actions.unverifiedVersionPrompt
+              ? (scan?.[actions.unverifiedVersionPrompt.client]?.appVersion ?? null)
+              : null
           }
           onConfirm={actions.confirmAcceptUnverifiedVersion}
           onCancel={actions.dismissUnverifiedVersionPrompt}
         />
       )}
 
-      <ClaudeTrackNotice client={focusedClient} scan={scan} actions={actions} />
+      <ClaudeTrackNotice client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
     </div>
   );
 }

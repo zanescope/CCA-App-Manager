@@ -77,7 +77,8 @@ test("audit records keep their position on load more and scroll back to the head
 test("the dock only constrains the workspace while the mounted logs tab is active", async () => {
   const render = (active) => act(async () => root.render(
     <AdvancedToolsPage
-      initialSection="logs"
+      section="logs"
+      onSectionChange={vi.fn()}
       active={active}
       privacy={{ hidden: false, disabled: false, label: "开启隐私遮罩", onClick: vi.fn() }}
       privacyMode={false}

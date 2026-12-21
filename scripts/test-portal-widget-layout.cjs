@@ -171,6 +171,32 @@ test("shared balance schedule keeps its deadline on cache hits and separates man
   assert.equal(schedule.retryDelay(), 1_000);
 });
 
+test("an old privacy reply cannot cancel the deadline of a stalled replacement check", async () => {
+  const createGuard = vm.runInNewContext(widgetSrc + "\ncreateCcaPortalDisplayGuard");
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const checks = [first.promise, second.promise];
+  const timers = new Map();
+  let concealed = 0;
+  const guard = createGuard({
+    setTimer: (fn, ms) => { timers.set(fn, ms); return fn; },
+    clearTimer: fn => timers.delete(fn),
+    check: () => checks.shift(),
+    onHide: () => { concealed++; },
+  });
+  guard.start(true);
+  guard.start(true);
+  first.resolve(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(concealed, 0);
+  assert.deepEqual([...timers.values()], [2000]);
+  timers.keys().next().value();
+  assert.equal(concealed, 1);
+  second.resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.size, 0, "an expired check cannot restart the monitor");
+});
+
 function regularActions() {
   return [
     { id: "balance", label: "查余额 · 充值" },
@@ -454,7 +480,18 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
   assert.equal(rectsOverlap(rWide, chevronRect), false);
   assert.equal(rectsOverlap(rWide, rightBtnRect), false);
 
-    // 3. Very narrow 150px sidebar (gap < 26px) -> never overlaps official icons, docks outside sidebar
+  // An initial zero-width measurement is only a fallback. Re-measure once
+  // visible, then invalidate the measured width on host zoom or resize.
+  let measuredWidth = 180;
+  toggle.getBoundingClientRect = () => ({ width: measuredWidth });
+  reposition();
+  assert.equal(toggle.getAttribute("data-cca-claude-layout"), "expanded-compact");
+  measuredWidth = 93;
+  win.dispatchEvent(new win.Event("resize"));
+  reposition();
+  assert.equal(toggle.getAttribute("data-cca-claude-layout"), "expanded");
+
+  // 3. Very narrow 150px sidebar (gap < 26px) -> never overlaps official icons, docks outside sidebar
   sidebarWidth = 150;
   rightBtnRect = { left: 120, top: 644, right: 146, bottom: 672, width: 26, height: 26 };
   reposition();

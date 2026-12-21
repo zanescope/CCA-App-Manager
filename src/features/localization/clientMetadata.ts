@@ -35,12 +35,17 @@ const INSTALL_KIND_LABELS: Record<string, string> = {
   "linux-system": "Linux 系统包",
 };
 
-export function formatInstallKind(kind?: string | null): string {
+export function isMacOs(os?: string | null): boolean {
+  const lower = os?.toLowerCase();
+  return lower === "macos" || lower === "darwin";
+}
+
+function formatInstallKind(kind?: string | null): string {
   if (!kind) return "已安装";
   return INSTALL_KIND_LABELS[kind] ?? kind;
 }
 
-export function isStoreBackedPortable(client: ClientKey, scan: AllAppsScanReport | null): boolean {
+function isStoreBackedPortable(client: ClientKey, scan: AllAppsScanReport | null): boolean {
   if (client === "codex") {
     return Boolean(
       scan?.codex.detected &&
@@ -148,4 +153,46 @@ export function localizationAction(
     ? "当前版本汉化受限，请查看「版本兼容性」"
     : unsupported ? "当前版本暂不支持汉化" : undefined;
   return { ...target, canLocalize, localizationHint, busyKey, runLocalize };
+}
+
+export function clientLaunchInfo(
+  client: ClientKey,
+  scan: AllAppsScanReport | null,
+  hasLaunchApp: boolean,
+) {
+  const info = scan?.[client];
+  const detected = Boolean(info?.detected);
+  const installRoot = info?.installRoot ?? null;
+  const isWin = scan?.os === "windows";
+  const canLaunchCodexPortable = Boolean(
+    client === "codex" && isWin && info?.installKind === "portable" && detected && installRoot,
+  );
+  const canLaunchStoreOriginal = Boolean(
+    (client === "claude" || client === "codex") &&
+      isWin &&
+      info?.installKind === "msix-store" &&
+      detected &&
+      installRoot &&
+      hasLaunchApp,
+  );
+  const storeOriginalRootForMenu: string | null =
+    client === "claude" && info?.installKind === "portable"
+      ? (scan?.claudeMsixInstallRoot ?? null)
+      : client === "codex" && info?.installKind === "portable"
+        ? (scan?.codexMsixInstallRoot ?? null)
+        : null;
+  const canLaunchClient = Boolean(
+    detected &&
+      installRoot &&
+      (canLaunchCodexPortable ||
+        canLaunchStoreOriginal ||
+        (!needsPortableCopy(client, scan) && hasLaunchApp)),
+  );
+  return {
+    installRoot,
+    canLaunchCodexPortable,
+    canLaunchStoreOriginal,
+    storeOriginalRootForMenu,
+    canLaunchClient,
+  };
 }

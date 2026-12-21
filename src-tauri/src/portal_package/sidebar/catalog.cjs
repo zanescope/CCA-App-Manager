@@ -4,7 +4,8 @@ const { join } = require('node:path');
 const catalog = require('./catalog.json');
 const view = readFileSync(join(__dirname, 'view.html'), 'utf8');
 const MODERN = '2026-07-28';
-const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const DEFAULT_LEGACY = '2025-03-26';
+const LEGACY = ['2025-11-25', '2025-06-18', DEFAULT_LEGACY, '2024-11-05'];
 const SUPPORTED_VERSIONS = [MODERN, ...LEGACY];
 const uri = 'ui://cca-portal/catalog.html';
 const serverInfo = { name: catalog.name, version: catalog.version };
@@ -27,7 +28,7 @@ const tool = {
 const resource = { uri, name: 'portal-catalog', title: catalog.title, mimeType: 'text/html;profile=mcp-app' };
 const resourceMeta = { ui: { csp: { connectDomains: [], resourceDomains: [] } } };
 const invalidParams = { error: { code: -32602, message: 'Invalid parameters' } };
-const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function serve(method, params, account, routes) {
   switch (method) {
@@ -43,11 +44,11 @@ function serve(method, params, account, routes) {
         return account.intent(params.arguments) ? { result: { content: [] } } : invalidParams;
       }
       if (routes.some(route => params.name === route.tool.name)) {
-        return params.arguments === undefined || (object(params.arguments) && Object.keys(params.arguments).length === 0)
+        return params.arguments === undefined || (isPlainObject(params.arguments) && Object.keys(params.arguments).length === 0)
           ? { result: { content: [] } } : invalidParams;
       }
       if (params.name !== tool.name || (params.arguments !== undefined &&
-        (!object(params.arguments) || Object.keys(params.arguments).length))) return invalidParams;
+        (!isPlainObject(params.arguments) || Object.keys(params.arguments).length))) return invalidParams;
       return { result: { content: [{ type: 'text', text: '已打开服务目录。请选择链接。' }] } };
     case 'resources/list': return params.cursor == null ? { result: { resources: [resource] } } : invalidParams;
     case 'resources/templates/list': return params.cursor == null ? { result: { resourceTemplates: [] } } : invalidParams;
@@ -61,7 +62,7 @@ function serve(method, params, account, routes) {
 function createSession(negotiatedVersion, account, routes = []) {
   let phase = LEGACY.includes(negotiatedVersion) ? 'ready' : 'new';
   return request => {
-    if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
+    if (!isPlainObject(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } };
     }
     const { id, method, params = {} } = request;
@@ -73,12 +74,12 @@ function createSession(negotiatedVersion, account, routes = []) {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request ID' } };
     }
     const envelope = { jsonrpc: '2.0', id };
-    if (!object(params)) return { ...envelope, ...invalidParams };
+    if (!isPlainObject(params)) return { ...envelope, ...invalidParams };
     const requested = params._meta?.['io.modelcontextprotocol/protocolVersion'];
     if (requested !== undefined) {
       if (requested !== MODERN) return { ...envelope, error: { code: -32022, message: 'Unsupported protocol version',
         data: { supported: SUPPORTED_VERSIONS, requested } } };
-      if (!object(params._meta['io.modelcontextprotocol/clientCapabilities'])) return { ...envelope, ...invalidParams };
+      if (!isPlainObject(params._meta['io.modelcontextprotocol/clientCapabilities'])) return { ...envelope, ...invalidParams };
       const reply = method === 'server/discover'
         ? { result: { supportedVersions: SUPPORTED_VERSIONS, capabilities } } : serve(method, params, account, routes);
       if (reply.result) {
@@ -106,4 +107,4 @@ function createSession(negotiatedVersion, account, routes = []) {
   };
 }
 
-module.exports = { SUPPORTED_VERSIONS, createSession };
+module.exports = { MODERN, DEFAULT_LEGACY, SUPPORTED_VERSIONS, createSession };

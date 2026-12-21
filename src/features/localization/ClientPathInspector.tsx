@@ -1,10 +1,8 @@
 import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { cleanDisplayPath } from "../../shared/format";
-import { maskUrlOrPathField } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
-import { CheckIcon, CopyIcon } from "../../ui/Icons";
+import { AsarKpiGrid, ClientPathGrid } from "./ClientPathAndAsarView";
 import {
   CLIENT_DISPLAY_NAMES,
   CLIENT_ORDER,
@@ -42,8 +40,6 @@ export function ClientPathInspector({
   } = localizationTarget(client, scan);
   const version = installedClientVersion(client, scan);
 
-  const maskedRoot = maskUrlOrPathField(cleanDisplayPath(installRoot), privacyMode);
-  const maskedAsar = maskUrlOrPathField(cleanDisplayPath(asarPath), privacyMode);
   const preview =
     actions.asarPreview && asarPath && actions.asarPreview.path === asarPath ? actions.asarPreview : null;
 
@@ -78,53 +74,14 @@ export function ClientPathInspector({
         </div>
       </div>
 
-      <div className="path-grid">
-        <div className="path-item">
-          <div className="path-item-text">
-            <div className="path-label">安装目录</div>
-            <div className="mono-path" title={maskedRoot}>
-              {maskedRoot}
-            </div>
-          </div>
-          {installRoot && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm btn-icon"
-              disabled={privacyMode}
-              aria-label="复制安装路径"
-              title={privacyMode ? "隐私模式下已禁用复制" : "复制安装路径"}
-              onClick={() => {
-                if (!privacyMode) void copy("root", installRoot);
-              }}
-            >
-              {copiedKey === "root" ? <CheckIcon size={13} className="text-ok" /> : <CopyIcon size={13} />}
-            </button>
-          )}
-        </div>
-
-        <div className="path-item">
-          <div className="path-item-text">
-            <div className="path-label">{isClaude ? "核心前端包" : "ASAR 路径"}</div>
-            <div className="mono-path" title={maskedAsar}>
-              {maskedAsar}
-            </div>
-          </div>
-          {asarPath && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm btn-icon"
-              disabled={privacyMode}
-              aria-label="复制 ASAR 路径"
-              title={privacyMode ? "隐私模式下已禁用复制" : "复制 ASAR 路径"}
-              onClick={() => {
-                if (!privacyMode) void copy("asar", asarPath);
-              }}
-            >
-              {copiedKey === "asar" ? <CheckIcon size={13} className="text-ok" /> : <CopyIcon size={13} />}
-            </button>
-          )}
-        </div>
-      </div>
+      <ClientPathGrid
+        client={client}
+        installRoot={installRoot}
+        asarPath={asarPath}
+        privacyMode={privacyMode}
+        copiedKey={copiedKey}
+        onCopy={copy}
+      />
 
       <div className="card-actions">
         <BusyButton
@@ -165,28 +122,7 @@ export function ClientPathInspector({
         )}
       </div>
 
-      {preview && (
-        <div className="asar-kpi-grid mt-sm" aria-label="ASAR 文件信息">
-          <div className="kpi-cell">
-            <span className="kpi-label">内嵌文件</span>
-            <span className="kpi-value">{preview.fileCount}</span>
-          </div>
-          <div className="kpi-cell">
-            <span className="kpi-label">独立资源</span>
-            <span className="kpi-value">{preview.unpackedCount}</span>
-          </div>
-          <div className="kpi-cell">
-            <span className="kpi-label">符号链接</span>
-            <span className="kpi-value">{preview.symlinkCount}</span>
-          </div>
-          <div className="kpi-cell">
-            <span className="kpi-label">文件头 SHA-256</span>
-            <span className="mono-path kpi-hash" title={preview.headerSha256}>
-              {preview.headerSha256}
-            </span>
-          </div>
-        </div>
-      )}
+      {preview && <AsarKpiGrid preview={preview} className="mt-sm" />}
     </section>
   );
 }

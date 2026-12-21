@@ -59,8 +59,14 @@ export function ManagedUninstallSection({
   const activeUninstallBusy = isAppBusy(uninstallPlan?.appId ?? selectedInstallRecord?.appId);
 
   const mac = lifecycle.scan?.os === "macos" || lifecycle.scan?.os === "darwin";
+  const filterKey = filterAppId ? clientKeyForAppId(filterAppId) : null;
   const visibleInstalls = managedInstalls.filter((rec) => {
-    if (filterAppId && !rec.appId.toLowerCase().includes(filterAppId.toLowerCase())) return false;
+    if (filterAppId) {
+      const matches = filterKey
+        ? clientKeyForAppId(rec.appId) === filterKey
+        : rec.appId.toLowerCase() === filterAppId.toLowerCase();
+      if (!matches) return false;
+    }
     return !mac || (rec.installMethod !== "native-installer" && !/\.app(?:\/|$)/i.test(rec.installRoot));
   });
 

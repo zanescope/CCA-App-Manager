@@ -38,25 +38,22 @@
   margin: 0;
 }
 
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
 .connection-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
-  min-height: 32px;
+  min-height: 34px;
+}
+
+.connection-toolbar .status-badge {
+  min-width: 72px;
+  justify-content: center;
+}
+
+.connection-switch-btn {
+  min-width: 92px;
 }
 
 .connection-toolbar-left {
@@ -149,20 +146,6 @@
 
 .cc-switch-paste .btn {
   margin-left: auto;
-}
-
-.connection-mode-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-}
-
-.connection-mode-label {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  white-space: nowrap;
 }
 
 .connection-profile-heading {
@@ -383,12 +366,6 @@
   max-width: 280px;
 }
 
-.connection-preset-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
 .connection-preset-summary {
   display: flex;
   flex-wrap: wrap;
@@ -418,8 +395,7 @@
 }
 
 @container workspace (max-width: 640px) {
-  .connection-route-grid,
-  .connection-preset-grid {
+  .connection-route-grid {
     grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   }
 
@@ -448,6 +424,10 @@
   padding-top: 2px;
 }
 
+.connection-action-row .step-cta-btn {
+  min-width: 118px;
+}
+
 .connection-sync-toggle {
   gap: 6px;
   font-size: 12.5px;
@@ -474,7 +454,7 @@
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
-  border-radius: var(--radius-pill, 999px);
+  border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
   line-height: 1.4;

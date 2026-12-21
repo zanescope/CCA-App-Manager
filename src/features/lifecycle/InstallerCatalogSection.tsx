@@ -4,17 +4,18 @@ import { BusyButton } from "../../shared/BusyButton";
 import type { CatalogArtifactSummary, InstallerKind } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
-import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER } from "../localization/clientMetadata";
+import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER, isMacOs } from "../localization/clientMetadata";
 import {
   SUPPORTED_CATALOG_PLATFORMS,
   buildDefaultDownloadSources,
+  catalogItemKey,
   downloadSourceLabel,
   detectCurrentPlatform,
   extractUrlHost,
   isGitHubHostedUrl,
-  validateCustomSourceInput,
   type CatalogPlatform,
 } from "./catalogSources";
+import { CustomSourceForm } from "./CustomSourceForm";
 import {
   catalogVersionForDisplay,
   clientKeyForAppId,
@@ -112,35 +113,7 @@ export function InstallerCatalogSection({
   }, [detectedPlatform, userChangedPlatform]);
 
   const [addingCustom, setAddingCustom] = useState(false);
-  const [customMode, setCustomMode] = useState<"custom-manifest" | "mirror-proxy">("custom-manifest");
-  const [customLabel, setCustomLabel] = useState("");
-  const [customUrl, setCustomUrl] = useState("");
-  const [customSha, setCustomSha] = useState("");
-  const [customError, setCustomError] = useState<string | null>(null);
   const [selectedEntrySources, setSelectedEntrySources] = useState<Record<string, string>>({});
-
-  function handleSaveCustomSource() {
-    const base = allDownloadSources[0];
-    if (!base) return;
-    const result = validateCustomSourceInput({
-      label: customLabel,
-      mode: customMode,
-      url: customUrl,
-      sha256: customSha,
-      baseManifestUrl: base.manifestUrl,
-      baseManifestSha256: base.expectedManifestSha256,
-    });
-    if (!result.ok) {
-      setCustomError(result.error);
-      return;
-    }
-    addCustomDownloadSource(result.profile);
-    setAddingCustom(false);
-    setCustomLabel("");
-    setCustomUrl("");
-    setCustomSha("");
-    setCustomError(null);
-  }
 
   function handleRemoveActiveCustomSource() {
     if (!activeSource || activeSource.kind !== "custom") return;
@@ -157,7 +130,7 @@ export function InstallerCatalogSection({
   }, [fetchedCatalog, selectedPlatform, filterAppId]);
 
   function resolveEntrySourceUrl(app: CatalogArtifactSummary): string | null {
-    const key = `${app.id}:${app.version}:${app.platform}`;
+    const key = catalogItemKey(app.id, app.version, app.platform);
     return selectPreferredSourceUrl(app, activeSource?.mirrorPrefix, selectedEntrySources[key]);
   }
 
@@ -184,10 +157,7 @@ export function InstallerCatalogSection({
               className="btn btn-sm"
               disabled={privacyMode || busyAction}
               title={privacyMode ? "关闭隐私遮罩后可添加私有下载源" : undefined}
-              onClick={() => {
-                setAddingCustom((prev) => !prev);
-                setCustomError(null);
-              }}
+              onClick={() => setAddingCustom((prev) => !prev)}
             >
               {addingCustom ? "收起表单" : "添加自定义源"}
             </button>
@@ -205,102 +175,16 @@ export function InstallerCatalogSection({
         </div>
       )}
 
-      {addingCustom && !privacyMode && (
-        <div className="catalog-add-box" role="region" aria-label="添加自定义下载源">
-          <div className="row-between">
-            <strong className="extension-title">添加自定义下载源</strong>
-            <div className="seg" role="group" aria-label="自定义源类型">
-              <button
-                type="button"
-                className={customMode === "custom-manifest" ? "active" : ""}
-                onClick={() => {
-                  setCustomMode("custom-manifest");
-                  setCustomError(null);
-                }}
-              >
-                独立镜像站 / 清单
-              </button>
-              <button
-                type="button"
-                className={customMode === "mirror-proxy" ? "active" : ""}
-                onClick={() => {
-                  setCustomMode("mirror-proxy");
-                  setCustomError(null);
-                }}
-              >
-                GitHub 代理前缀
-              </button>
-            </div>
-          </div>
-
-          <div className="form-grid mb-0">
-            <label className="field">
-              来源名称
-              <input
-                value={customLabel}
-                onChange={(e) => {
-                  setCustomLabel(e.target.value);
-                  setCustomError(null);
-                }}
-                placeholder={customMode === "custom-manifest" ? "例如：自建镜像站" : "例如：GitHub 加速代理"}
-              />
-            </label>
-            <label className="field">
-              {customMode === "custom-manifest" ? "镜像站 HTTPS 地址或清单 URL" : "GitHub 代理 HTTPS 前缀"}
-              <input
-                type="url"
-                value={customUrl}
-                onChange={(e) => {
-                  setCustomUrl(e.target.value);
-                  setCustomError(null);
-                }}
-                placeholder={
-                  customMode === "custom-manifest"
-                    ? "https://dl.example.cn/catalog.json"
-                    : "https://proxy.example.cn/"
-                }
-              />
-            </label>
-          </div>
-
-          {customMode === "custom-manifest" && (
-            <label className="field">
-              清单预期 SHA-256（可选）
-              <input
-                className="mono"
-                value={customSha}
-                onChange={(e) => {
-                  setCustomSha(e.target.value);
-                  setCustomError(null);
-                }}
-                placeholder="64 位十六进制校验值（可留空）"
-              />
-            </label>
-          )}
-
-          {customError && (
-            <div className="banner" data-level="error" role="alert">
-              {customError}
-            </div>
-          )}
-
-          <div className="card-actions mt-0">
-            <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveCustomSource}>
-              保存并切换至此源
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setAddingCustom(false);
-                setCustomError(null);
-              }}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      )}
+      <CustomSourceForm
+        open={addingCustom && !privacyMode}
+        busy={busyAction}
+        baseSource={allDownloadSources[0]}
+        onSave={(profile) => {
+          addCustomDownloadSource(profile);
+          setAddingCustom(false);
+        }}
+        onCancel={() => setAddingCustom(false)}
+      />
 
       <div className="catalog-list-section">
         <div className="catalog-toolbar">
@@ -331,10 +215,7 @@ export function InstallerCatalogSection({
                   type="button"
                   className="btn btn-sm"
                   disabled={privacyMode || busyAction}
-                  onClick={() => {
-                    setAddingCustom((prev) => !prev);
-                    setCustomError(null);
-                  }}
+                  onClick={() => setAddingCustom((prev) => !prev)}
                 >
                   {addingCustom ? "收起自定义源" : "添加自定义源"}
                 </button>
@@ -383,7 +264,7 @@ export function InstallerCatalogSection({
         ) : (
           <div className="stack-xs">
             {visibleApps.map(({ app, client, name }) => {
-              const itemKey = `${app.id}:${app.version}:${app.platform}`;
+              const itemKey = catalogItemKey(app.id, app.version, app.platform);
               const chosenSourceUrl = resolveEntrySourceUrl(app);
               const savedDownload = downloadedArtifacts?.[itemKey];
               const downloaded = matchesCatalogDownload(app, savedDownload) ? savedDownload : undefined;
@@ -537,7 +418,7 @@ export function InstallerCatalogSection({
                         </span>
                         {hostMatches && !downloaded.actions?.native && !downloaded.actions?.portable && !downloaded.actions?.store && (
                           <div className="inline-tip mt-xxs">
-                            {scan?.os === "macos" && app.kind === "desktop" && /\.zip$/i.test(downloaded.fileName)
+                            {isMacOs(scan?.os) && app.kind === "desktop" && /\.zip$/i.test(downloaded.fileName)
                               ? "请核对发布者，在访达中解压并将 .app 拖入「应用程序」手动安装，然后重新扫描。"
                               : "当前平台或来源仅支持下载，请核对发布者后再手动安装。"}
                           </div>
@@ -577,7 +458,7 @@ export function InstallerCatalogSection({
                               })
                             }
                           >
-                            {isCodexPortableCandidate ? "系统安装" : scan?.os === "macos" ? "打开安装包" : "直接运行安装程序"}
+                            {isCodexPortableCandidate ? "系统安装" : isMacOs(scan?.os) ? "打开安装包" : "直接运行安装程序"}
                           </BusyButton>
                         )}
                         {downloaded.exportedPath && handleRevealDownloadedArtifact && (

@@ -18,6 +18,8 @@
 <ul><!--links--></ul><!--account-->
 <p id="status" role="status"></p>
 <script>
+  const PROTOCOL_VERSION = '2026-01-26';
+  const MAX_PENDING_LINKS = 64;
   const status = document.getElementById('status');
   const buttons = Array.from(document.querySelectorAll('button[data-url]'));
   const pending = new Set();
@@ -34,7 +36,7 @@
   window.addEventListener('message', event => {
     const message = event.data;
     if (event.source !== window.parent || !message || message.jsonrpc !== '2.0') return;
-    if (message.id === 1 && !ready && message.result?.protocolVersion === '2026-01-26') {
+    if (message.id === 1 && !ready && message.result?.protocolVersion === PROTOCOL_VERSION) {
       ready = true;
       post({ method: 'ui/notifications/initialized', params: {} });
       portalNavigation?.initialize(message.result.hostCapabilities);
@@ -48,13 +50,14 @@
     button.addEventListener('click', () => {
       if (!ready) { explain(); return; }
       const id = nextId++;
+      if (pending.size >= MAX_PENDING_LINKS) pending.delete(pending.values().next().value);
       pending.add(id);
       post({ id, method: 'ui/open-link', params: { url: button.dataset.url } });
     });
   }
   post({ id: 1, method: 'ui/initialize', params: {
     appInfo: { name: 'cca-portal', version: '1.0.0' }, appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
-    protocolVersion: '2026-01-26'
+    protocolVersion: PROTOCOL_VERSION
   } });
 </script>
 </html>

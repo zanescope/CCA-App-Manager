@@ -1,19 +1,15 @@
 import { createRoot } from "react-dom/client";
+import { applyThemeToDocument, readStoredThemeMode, THEME_STORAGE_KEY } from "../ui/usePreferences";
 import { LocalPortal } from "./LocalPortal";
 import "./portal.css";
 
 function syncPortalTheme() {
-  try {
-    const saved = window.localStorage?.getItem("cca.ui.theme");
-    document.documentElement.dataset.theme = saved === "light" ? "light" : "dark";
-  } catch {
-    document.documentElement.dataset.theme = "dark";
-  }
+  applyThemeToDocument(readStoredThemeMode());
 }
 
 syncPortalTheme();
 window.addEventListener("storage", (event) => {
-  if (event.key === "cca.ui.theme") syncPortalTheme();
+  if (event.key === THEME_STORAGE_KEY) syncPortalTheme();
 });
 
 createRoot(document.getElementById("root")!).render(<LocalPortal />);

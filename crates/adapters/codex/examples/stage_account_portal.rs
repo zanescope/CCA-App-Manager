@@ -4,7 +4,7 @@
 use std::{env, fs, io::Write, path::Path};
 
 use adapter_codex::account_portal::{
-    plan_account_sidebar, AccountSidebarAssets, AccountSidebarPolicy,
+    plan_account_sidebar, AccountSidebarAssets, AccountSidebarPolicy, CODEX_ACCOUNT_PORTAL_MAIN_CJS,
 };
 use asar_core::{
     integrity::{read_embedded_asar_hash_file, sync_embedded_asar_hash_file},
@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let assets = AccountSidebarAssets {
-        main: include_bytes!("../src/account_portal/main.cjs"),
+        main: CODEX_ACCOUNT_PORTAL_MAIN_CJS,
         preload: include_bytes!("../src/account_portal/preload.js"),
         route_switch: addon.as_deref().map(|bytes| {
             (

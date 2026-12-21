@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type RefObject } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { MoreHorizontalIcon } from "./Icons";
 
 export interface StepMoreMenuItem {
@@ -27,14 +27,30 @@ export function StepMoreMenu({
   triggerRef: externalTrigger,
 }: StepMoreMenuProps) {
   const [open, setOpen] = useState(false);
+  const [openUpward, setOpenUpward] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
   const internalTrigger = useRef<HTMLButtonElement>(null);
   const triggerRef = externalTrigger ?? internalTrigger;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
-  const updateOpen = (next: boolean) => {
+  const updateOpen = useCallback((next: boolean) => {
     setOpen(next);
-    onOpenChange?.(next);
-  };
+    onOpenChangeRef.current?.(next);
+  }, []);
+
+  useEffect(() => {
+    if (disabled && open) updateOpen(false);
+  }, [disabled, open, updateOpen]);
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const estimatedHeight = Math.min(296, items.length * 36 + 16);
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    setOpenUpward(spaceBelow < estimatedHeight && spaceAbove > spaceBelow);
+  }, [open, items.length, triggerRef]);
 
   useEffect(() => {
     if (!open) return;
@@ -56,7 +72,7 @@ export function StepMoreMenu({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, triggerRef, updateOpen]);
 
   if (items.length === 0) return null;
 
@@ -76,7 +92,11 @@ export function StepMoreMenu({
         <MoreHorizontalIcon size={15} />
       </button>
       {open && (
-        <div role="menu" aria-label={ariaLabel} className="custom-select-menu step-more-menu">
+        <div
+          role="menu"
+          aria-label={ariaLabel}
+          className={`custom-select-menu step-more-menu${openUpward ? " custom-select-menu--up" : ""}`}
+        >
           {items.map((item, index) => (
             <Fragment key={item.id}>
               {index > 0 && items[index - 1].group !== item.group && <div role="separator" />}

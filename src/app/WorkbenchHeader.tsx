@@ -30,12 +30,40 @@ interface WorkbenchHeaderProps {
   tab?: TabKey;
   setTab?: (tab: TabKey) => void;
   updateCount?: number;
-  portalLabel?: string;
   layout?: LayoutMode;
   onToggleLayout?: () => void;
   theme?: ThemeMode;
   onToggleTheme?: () => void;
 }
+
+export const BrandBlock = memo(function BrandBlock() {
+  const { flavor } = useFlavor();
+  const branding = flavor?.branding;
+  const isCustomBrand = isCustomBuild(flavor);
+  const appName = branding?.appName ?? "CCA-App-Manager";
+  const badgeText = branding?.badgeText ?? "";
+  const appSubtitle = branding?.subtitle ?? "";
+  const monogram = appName.slice(0, 2).toUpperCase();
+
+  return (
+    <div className="brand-block" title={isCustomBrand ? undefined : "开源协议：AGPL-3.0-only"}>
+      <div className="brand-row">
+        {branding?.logoDataUrl ? (
+          <img className="brand-logo" src={branding.logoDataUrl} alt="" />
+        ) : (
+          <span className="brand-mark" aria-hidden="true">
+            {monogram}
+          </span>
+        )}
+        <h1 className="brand-title">
+          <span className="brand-name-text">{appName}</span>
+          {isCustomBrand && badgeText && <span className="license-pill">{badgeText}</span>}
+        </h1>
+      </div>
+      {isCustomBrand && appSubtitle && <p className="brand-sub">{appSubtitle}</p>}
+    </div>
+  );
+});
 
 export function PrivacyToggleButton({ privacy }: { privacy: PrivacyControl }) {
   return (
@@ -119,7 +147,7 @@ export const SidebarTopbar = memo(function SidebarTopbar({
       <div className="topbar-actions">
         <PrivacyToggleButton privacy={privacy} />
         <BusyButton
-          className="btn btn-sm"
+          className="btn btn-sm sidebar-topbar-rescan"
           busyKey="manual-scan"
           onAction={onRescan}
           disabled={scanning}
@@ -139,46 +167,21 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
   tab,
   setTab,
   updateCount = 0,
-  portalLabel,
   layout = "dock",
   onToggleLayout,
   theme = "light",
   onToggleTheme,
 }: WorkbenchHeaderProps) {
-  const { flavor } = useFlavor();
-  const branding = flavor?.branding;
-  const isCustomBrand = isCustomBuild(flavor);
-  const appName = branding?.appName ?? "CCA-App-Manager";
-  const badgeText = branding?.badgeText ?? "";
-  const appSubtitle = branding?.subtitle ?? "";
-  const monogram = appName.slice(0, 2).toUpperCase();
-
   return (
     <header className="floating-chrome-wrap">
       <div className="floating-dock">
-        <div className="brand-block" title={isCustomBrand ? undefined : "开源协议：AGPL-3.0-only"}>
-          <div className="brand-row">
-            {branding?.logoDataUrl ? (
-              <img className="brand-logo" src={branding.logoDataUrl} alt="" />
-            ) : (
-              <span className="brand-mark" aria-hidden="true">
-                {monogram}
-              </span>
-            )}
-            <h1 className="brand-title">
-              <span className="brand-name-text">{appName}</span>
-              {isCustomBrand && badgeText && <span className="license-pill">{badgeText}</span>}
-            </h1>
-          </div>
-          {isCustomBrand && appSubtitle && <p className="brand-sub">{appSubtitle}</p>}
-        </div>
+        <BrandBlock />
 
         {tab && setTab && (
           <WorkbenchNavigation
             tab={tab}
             setTab={setTab}
             updateCount={updateCount}
-            portalLabel={portalLabel}
           />
         )}
 

@@ -6,17 +6,27 @@
   const focusButton = document.getElementById('account-focus');
   const fallback = '可打开本机窗口查看账户状态。';
   const currency = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' });
+  // Timeout hierarchy: sidebar_bridge.rs (33s) < manager-peer.cjs (35s) < statusTimeoutMs (37s).
   const heartbeatMs = 1000;
   const privacyLeaseMs = 3500;
   const statusLeaseMs = 20000;
+  const statusTimeoutMs = 37000;
   let supported = false;
   let timer = null;
-  let privacyId, privacyDeadline = 0, permittedUntil = 0;
-  let privacyHidden, session, pendingBalance;
-  let statusId, statusDeadline = 0, validUntil = 0, nextRead = 0;
+  let privacyId;
+  let privacyDeadline = 0;
+  let permittedUntil = 0;
+  let privacyHidden;
+  let session;
+  let pendingBalance;
+  let statusId;
+  let statusDeadline = 0;
+  let validUntil = 0;
+  let nextRead = 0;
   // The local server advertises its route on account replies. Before the first
   // heartbeat, keep the existing external-link behavior for other platforms.
-  let statusViaTool = !/linux/i.test(globalThis.navigator?.platform ?? '');
+  const hostPlatform = globalThis.navigator?.userAgentData?.platform ?? globalThis.navigator?.userAgent ?? globalThis.navigator?.platform ?? '';
+  let statusViaTool = !/linux/i.test(hostPlatform);
 
   const now = () => performance.now();
   const visible = () => document.visibilityState === 'visible' && document.hasFocus();
@@ -42,7 +52,7 @@
   }
   function query(intent) {
     statusId = request(intent);
-    statusDeadline = now() + 37000;
+    statusDeadline = now() + statusTimeoutMs;
     nextRead = now() + statusLeaseMs;
     clear('正在读取账户状态…');
   }

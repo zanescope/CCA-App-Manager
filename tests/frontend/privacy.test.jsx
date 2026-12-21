@@ -362,6 +362,18 @@ const basicReport = {
   message: "ok",
 };
 
+test("audit export retains a masked preview when access to the clipboard object itself is denied", async () => {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    get() { throw new DOMException("Blocked", "SecurityError"); },
+  });
+  ipc.exportAuditLogs.mockResolvedValueOnce(JSON.stringify(rawRows));
+  const h = await mount(() => useAuditLogs({ privacyMode: true, onStatus: vi.fn() }));
+  await act(async () => h.current.handleExportAuditLogs(true));
+  expect(h.current.exportPreview?.label).toBe("脱敏审计日志");
+  expect(h.current.exportPreview.content).not.toContain("DIAGNOSTIC_FIXTURE");
+});
+
 test("a privacy effect rejects late plaintext list, export and diagnostics before any clipboard write", async () => {
   const list = deferred(),
     audit = deferred(),
@@ -434,6 +446,20 @@ test("production export keeps JSON valid across apostrophes, escaped paths and n
   expect(json).not.toMatch(
     /Connor|secret-sq|FICTITIOUS_SUFFIX|proxy[12]\.example|token\.example/,
   );
+});
+
+test("a failed background audit read does not report a successful client launch as failed", async () => {
+  const h = await mount(useWorkbench, false);
+  ipc.launchDesktopApp.mockResolvedValueOnce(undefined);
+  ipc.getAuditLogs.mockRejectedValueOnce(new Error("log unavailable"));
+  await act(async () => h.current.localization.handleLaunchApp("claude", "C:/Claude"));
+  expect(h.current.notifications).toEqual(expect.arrayContaining([
+    expect.objectContaining({ source: "localization:claude", message: "已打开 Claude。" }),
+    expect.objectContaining({ source: "audit", message: expect.stringContaining("读取审计日志失败") }),
+  ]));
+  ipc.getAuditLogs.mockRejectedValueOnce(new Error("still unavailable"));
+  await act(async () => h.current.audit.refreshAuditLogs());
+  expect(h.current.statusMessage).toContain("still unavailable");
 });
 
 test("audit effect failure reports inline, retry clears its own error, and a late obsolete rejection is ignored", async () => {

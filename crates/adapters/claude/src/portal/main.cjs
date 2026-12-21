@@ -13,6 +13,21 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const __ccaShared =
+  typeof __CCA_PORTAL_MAIN_HELPERS__ !== "undefined"
+    ? __CCA_PORTAL_MAIN_HELPERS__
+    : require("../../../shared/portal-main-helpers.cjs");
+const {
+  BALANCE_INTERVALS,
+  PRIVACY_STATE,
+  execPinnedBalanceHelper,
+  isPrivacyPreferenceHidden,
+  sanitizeBadgeIcon,
+  sanitizeThemeAccent,
+} = __ccaShared;
+const validateHttpsUrl = (raw) => __ccaShared.validateHttpsUrl(raw);
+const sanitizeActions = (list) => __ccaShared.sanitizeWebActions(list, null, true);
+
 const CCA_CLAUDE_MENU_ID = "cca-claude-portal-menu";
 const CCA_CLAUDE_TRAY_ID = "cca-claude-portal-tray";
 const CCA_MANAGED_PROFILE_ID = "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b";
@@ -24,43 +39,6 @@ const HANDOFF_MAX_BYTES = 48 * 1024;
 const MAX_CODE_SESSION_BYTES = 2 * 1024 * 1024;
 const UUID_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_SESSION_FILE_RE = /^local_([0-9a-f-]{8,})\.json$/i;
-
-function sanitizeBadgeIcon(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (
-    trimmed.length > 0 &&
-    trimmed.length <= 700000 &&
-    !/[\r\n\0]/.test(trimmed) &&
-    (trimmed.startsWith("data:image/svg+xml;base64,") || trimmed.startsWith("data:image/png;base64,"))
-  ) {
-    return trimmed;
-  }
-  return null;
-}
-
-function sanitizeThemeAccent(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : null;
-}
-
-function sanitizeActions(list) {
-  if (!Array.isArray(list)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const id = typeof item.id === "string" ? item.id.trim() : "";
-    const label = typeof item.label === "string" ? item.label.trim() : "";
-    const url = typeof item.url === "string" ? validateHttpsUrl(item.url) : null;
-    if (!id || !label || seen.has(id) || !url) continue;
-    seen.add(id);
-    out.push({ id, label, url });
-    if (out.length >= 6) break;
-  }
-  return out;
-}
 
 function loadBundledConfig(configPath) {
   const target = configPath || path.join(__dirname, "cca-claude-portal-config.json");
@@ -92,48 +70,6 @@ function loadBundledConfig(configPath) {
     themeAccent: null,
     actions: [],
   };
-}
-
-function isPrivateOrLocalHostname(host) {
-  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h === "::1" || h === "::") {
-    return true;
-  }
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    const parts = h.split(".").map((n) => Number(n));
-    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-  }
-  if (h.includes(":") && (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:"))) {
-    return true;
-  }
-  return false;
-}
-
-function validateHttpsUrl(raw) {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || /[\r\n\0\\]/.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (
-      parsed.protocol !== "https:" ||
-      !parsed.hostname ||
-      parsed.username ||
-      parsed.password ||
-      isPrivateOrLocalHostname(parsed.hostname)
-    ) {
-      return null;
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
 }
 
 function resolve3pConfigRoot(app, env = process.env, platform = process.platform) {
@@ -293,20 +229,18 @@ function sanitizeClaudeCodeJsonlFile(filePath) {
       return JSON.stringify(nextObj);
     });
     if (!changed) return false;
-    const tmpPath = `${filePath}.cca-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const tmpPath = makeTempPath(filePath);
     const nextText = outLines.join("\n") + (hadTrailingNewline ? "\n" : "");
     try {
       fs.writeFileSync(tmpPath, nextText, { encoding: "utf8", mode: 0o600, flag: "wx" });
       if (!fs.readFileSync(filePath).equals(bytes)) {
-        fs.unlinkSync(tmpPath);
+        unlinkSilent(tmpPath);
         return false;
       }
       fs.renameSync(tmpPath, filePath);
       return true;
     } catch {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {}
+      unlinkSilent(tmpPath);
       return false;
     }
   } catch {
@@ -410,15 +344,13 @@ function syncClaudeCodeSessions({ sourceRoot, targetRoot, claudeHome }) {
     for (const { srcPath, dstPath, shouldCopy, cliSessionId } of codeSessionCandidates(sourceDir, targetDir)) {
       if (typeof cliSessionId === "string" && cliSessionId.trim()) touchedCliIds.add(cliSessionId.trim());
       if (shouldCopy) {
-        const tmpPath = `${dstPath}.cca-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        const tmpPath = makeTempPath(dstPath);
         try {
           fs.copyFileSync(srcPath, tmpPath, fs.constants.COPYFILE_EXCL);
           fs.renameSync(tmpPath, dstPath);
           result.synced += 1;
         } catch {
-          try {
-            fs.unlinkSync(tmpPath);
-          } catch {}
+          unlinkSilent(tmpPath);
         }
       }
     }
@@ -552,21 +484,29 @@ function writeJsonAtomic(filePath, value) {
   return writeTextAtomic(filePath, JSON.stringify(value, null, 2) + "\n");
 }
 
+function makeTempPath(filePath) {
+  return `${filePath}.cca-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+}
+
+function unlinkSilent(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // Ignore best-effort temp cleanup failure.
+  }
+}
+
 function writeTextAtomic(filePath, serialized) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   assertNotSymlinkIfExists(dir);
   assertNotSymlinkIfExists(filePath);
-  const tmpPath = `${filePath}.cca-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const tmpPath = makeTempPath(filePath);
   try {
     fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // Ignore best-effort temp cleanup failure.
-    }
+    unlinkSilent(tmpPath);
     throw err;
   }
 }
@@ -783,30 +723,25 @@ function detectModeFromEvent(event, rootDir) {
 // Only a digest-pinned local manager may read the active profile from its vault.
 // No credential, executable path or endpoint crosses the renderer boundary.
 async function readManagerBalance(helper) {
-  if (!Array.isArray(helper) || helper.length !== 2 || process.platform !== "win32") return null;
-  const [exe, digest] = helper;
-  if (typeof exe !== "string" || !/^[a-z]:[\\/].+\.exe$/i.test(exe) || !/^[a-f0-9]{64}$/.test(digest)) return null;
-  const hash = require("node:crypto").createHash("sha256");
-  for await (const chunk of fs.createReadStream(exe)) hash.update(chunk);
-  if (hash.digest("hex") !== digest) return null;
-  return new Promise((resolve) => {
-    require("node:child_process").execFile(exe, ["--cca-claude-portal-balance"],
-      { windowsHide: true, timeout: 15000, maxBuffer: 1024, encoding: "utf8" },
-      (error, stdout) => {
-        try { resolve(error ? null : JSON.parse(stdout)); } catch { resolve(null); }
-      });
+  return execPinnedBalanceHelper({
+    helper,
+    flag: "--cca-claude-portal-balance",
+    platform: process.platform,
+    createHash: (alg) => require("node:crypto").createHash(alg),
+    createReadStream: (exe) => fs.createReadStream(exe),
+    execFile: (...args) => require("node:child_process").execFile(...args),
   });
 }
 
 async function balanceRoute(event, rootDir, env) {
   try {
     if (!rootDir || !env.LOCALAPPDATA || !isTrustedPortalIpcEvent(event)) return null;
-    const local = path.join(env.LOCALAPPDATA, "CCA-Shared-State");
-    const pref = path.join(local, "privacy-mode.json");
-    const guard = await fs.promises.lstat(path.join(local, "privacy-display.guard"));
+    const local = path.join(env.LOCALAPPDATA, PRIVACY_STATE.dirName);
+    const pref = path.join(local, PRIVACY_STATE.modeFile);
+    const guard = await fs.promises.lstat(path.join(local, PRIVACY_STATE.guardFile));
     const settings = await fs.promises.lstat(pref);
-    if (!guard.isFile() || guard.size || !settings.isFile() || settings.size > 64 ||
-        JSON.parse(await fs.promises.readFile(pref, "utf8")) !== false) return null;
+    if (!guard.isFile() || guard.size || !settings.isFile() || settings.size > PRIVACY_STATE.maxBytes ||
+        isPrivacyPreferenceHidden(await fs.promises.readFile(pref, "utf8"))) return null;
     if (detectModeFromEvent(event, rootDir) === "1p") {
       return ["official", rootDir, settings.mtimeMs, guard.mtimeMs].join("|");
     }
@@ -932,7 +867,7 @@ function installClaudePortalMain(electron, options = {}) {
       }
       // One clock for every renderer. Failed and concurrent reads must not
       // allow a tab change or reopening the panel to trigger another probe.
-      const interval = reason === "manual" ? 5000 : 300000;
+      const interval = reason === "manual" ? BALANCE_INTERVALS.manual : BALANCE_INTERVALS.auto;
       if (!balanceRequest && performance.now() - lastAttempt >= interval) {
         lastAttempt = performance.now();
         balanceRequest = {

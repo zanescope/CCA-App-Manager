@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export async function copyToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
   try {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
@@ -13,12 +13,21 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 export function useCopyFeedback<K extends string = string>(durationMs = 1500) {
   const [copiedKey, setCopiedKey] = useState<K | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(false);
+  const seqRef = useRef(0);
 
-  useEffect(() => () => {
-    if (timerRef.current) clearTimeout(timerRef.current);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = null;
+    };
   }, []);
 
   const clear = useCallback(() => {
+    seqRef.current += 1;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = null;
     setCopiedKey(null);
@@ -26,13 +35,16 @@ export function useCopyFeedback<K extends string = string>(durationMs = 1500) {
 
   const copy = useCallback(
     async (key: K, value: string): Promise<boolean> => {
+      const seq = ++seqRef.current;
       const ok = await copyToClipboard(value);
-      if (ok) {
+      if (ok && mountedRef.current && seq === seqRef.current) {
         setCopiedKey(key);
         if (timerRef.current) clearTimeout(timerRef.current);
         timerRef.current = setTimeout(() => {
           timerRef.current = null;
-          setCopiedKey(null);
+          if (mountedRef.current && seq === seqRef.current) {
+            setCopiedKey(null);
+          }
         }, durationMs);
       }
       return ok;

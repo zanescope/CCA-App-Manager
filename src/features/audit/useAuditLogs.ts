@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { formatFailureBanner } from "../../shared/errorCopy";
 import { maskSensitiveJson } from "../../shared/privacy";
+import { copyToClipboard } from "../../shared/useCopyFeedback";
 import {
   AuditRecord,
   collectDiagnostics,
@@ -14,18 +15,6 @@ interface AuditDependencies {
   clearOwnedStatus?: (expectedMessage: string) => void;
   currentStatus?: string | null;
   privacyMode?: boolean;
-}
-
-async function copyTextSafe(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback to on-screen preview box when clipboard access is unavailable.
-  }
-  return false;
 }
 
 export function useAuditLogs({
@@ -75,7 +64,7 @@ export function useAuditLogs({
 
   async function refreshAuditLogs(
     overridePrivacyMode?: boolean,
-    reportErrorInline: boolean | (() => boolean) = false,
+    reportErrorInline: boolean | (() => boolean) = true,
     isCurrent: () => boolean = () => true,
   ) {
     const reqSeq = ++listRequestSeqRef.current;
@@ -144,7 +133,7 @@ export function useAuditLogs({
       }
       const effectivePrivacy = exportPrivacyMode || privacyModeRef.current;
       const json = effectivePrivacy ? maskSensitiveJson(rawJson, true) : rawJson;
-      const copied = await copyTextSafe(json);
+      const copied = await copyToClipboard(json);
       if (reqSeq !== exportRequestSeqRef.current) {
         return;
       }
@@ -173,7 +162,7 @@ export function useAuditLogs({
       if (reqSeq !== exportRequestSeqRef.current) {
         return;
       }
-      const copied = await copyTextSafe(json);
+      const copied = await copyToClipboard(json);
       if (reqSeq !== exportRequestSeqRef.current) {
         return;
       }

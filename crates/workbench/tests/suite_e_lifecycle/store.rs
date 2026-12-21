@@ -2513,14 +2513,15 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
 // Operate only on the isolated, registered MSIX copy and never launch the client.
 fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, native: &Path) {
     use adapter_codex::account_portal::{
-        has_account_sidebar, inspect_sidebar_layout, CODEX_SIDEBAR_PRELOAD_ENTRY,
+        has_account_sidebar, inspect_sidebar_layout, CODEX_ACCOUNT_PORTAL_MAIN_CJS,
+        CODEX_SIDEBAR_PRELOAD_ENTRY,
     };
     use workbench::{AccountSidebarAssets, AccountSidebarPolicy, CodexAccountSidebarAction};
 
     let native = fs::read(native).unwrap();
     assert!(native.starts_with(b"MZ"));
     let assets = AccountSidebarAssets {
-        main: include_bytes!("../../../adapters/codex/src/account_portal/main.cjs"),
+        main: CODEX_ACCOUNT_PORTAL_MAIN_CJS,
         preload: include_bytes!("../../../adapters/codex/src/account_portal/preload.js"),
         route_switch: Some((
             include_bytes!("../../../adapters/codex/src/account_portal/route-switch.cjs"),

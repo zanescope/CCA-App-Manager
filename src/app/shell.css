@@ -78,7 +78,7 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   text-align: left;
   transition:
@@ -120,7 +120,10 @@
 .nav-badge {
   font-size: 11px;
   font-family: var(--font-code); /* deslop-ignore 34 */
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
+  min-width: 22px;
+  text-align: center;
   padding: 1px 6px;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
@@ -204,7 +207,7 @@
 }
 
 .sidebar-topbar {
-  min-height: 50px;
+  min-height: 56px;
   padding: 8px 22px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
@@ -246,6 +249,12 @@
 
 .btn-privacy {
   gap: 6px;
+  min-width: 128px;
+  justify-content: center;
+}
+
+.sidebar-topbar-rescan {
+  min-width: 116px;
 }
 
 .btn-privacy-on {
@@ -419,6 +428,7 @@
 }
 
 .nav-item {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -466,11 +476,14 @@
 }
 
 .nav-count-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
   width: 6px;
   height: 6px;
   border-radius: 999px;
   background: var(--warning);
-  flex-shrink: 0;
+  pointer-events: none;
 }
 
 /* Right Compact Utility Bar */
@@ -517,6 +530,10 @@
   cursor: not-allowed;
 }
 
+.utility-icon-btn[aria-busy="true"] > svg {
+  display: none;
+}
+
 .workspace-inner {
   max-width: 860px;
   margin: 0 auto;
@@ -541,8 +558,10 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* Keep the same stable scrollbar gutter as the other pages. Clip drops it. */
-  overflow: hidden;
+  /* Keep overflow-y: auto so scrollbar-gutter: stable stays reserved (overflow: hidden drops it). */
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .workspace-inner:has(> .audit-panel, .advanced-logs) {
@@ -719,6 +738,7 @@
 .portal-client-card {
   appearance: none;
   text-align: left;
+  min-height: 58px;
   padding: 10px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
@@ -789,6 +809,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
+  min-height: 50px;
   padding: 9px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
@@ -863,10 +884,6 @@
   white-space: nowrap;
 }
 
-.portal-client-select {
-  width: 172px;
-}
-
 .portal-presentation-select {
   width: 210px;
 }
@@ -877,6 +894,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
+  min-height: 50px;
   padding: 9px 12px;
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
@@ -888,6 +906,8 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
   font-weight: 500;
 }

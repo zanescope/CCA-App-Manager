@@ -16,7 +16,6 @@ interface WorkbenchNavigationProps {
   tab: TabKey;
   setTab: (tab: TabKey) => void;
   updateCount?: number;
-  portalLabel?: string;
 }
 
 export const WorkbenchNavigation = memo(function WorkbenchNavigation({

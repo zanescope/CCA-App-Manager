@@ -1,5 +1,17 @@
-// IPC messages can include operating-system diagnostics. Only the stable error code
-// participates in the UI. Raw errors, requests and confirmation tickets stay off screen.
+// IPC messages can include operating-system diagnostics. Only stable error codes
+// and explicitly allowlisted precondition reasons participate in the UI.
+const PRECONDITION_MESSAGES: Record<string, string> = {
+  "配置在预览后发生变化，请重新预览或核对未决切换。":
+    "本地配置与上次记录不一致。请退出客户端，刷新状态后重新选择配置。",
+  "管理员配置接管了 Claude Desktop，或系统无法确认本地配置的优先级。":
+    "请检查 Claude Desktop 的管理员配置是否允许切换本地线路。",
+};
+
+const PRECONDITION_REASONS: Record<string, string> = {
+  config_drift: "本地配置与上次记录不一致。请退出客户端，刷新状态后重新选择配置。",
+  managed_desktop: "请检查 Claude Desktop 的管理员配置是否允许切换本地线路。",
+};
+
 function parseError(cause: unknown) {
   let data = cause;
   if (typeof data === "string") {
@@ -26,13 +38,12 @@ export function operationError(cause: unknown): string {
     case "manual_review_required": return "客户端存在未决或冲突的配置，请核对状态后恢复。";
     case "precondition_failed": {
       const data = parseError(cause);
-      // Only recognize allowlisted backend messages. Never display raw diagnostics.
-      if (data && typeof data === "object" && "message" in data) {
-        if (data.message === "配置在预览后发生变化，请重新预览或核对未决切换。") {
-          return "本地配置与上次记录不一致。请退出客户端，刷新状态后重新选择配置。";
+      if (data && typeof data === "object") {
+        if ("reason" in data && typeof data.reason === "string" && Object.hasOwn(PRECONDITION_REASONS, data.reason)) {
+          return PRECONDITION_REASONS[data.reason];
         }
-        if (data.message === "管理员配置接管了 Claude Desktop，或系统无法确认本地配置的优先级。") {
-          return "请检查 Claude Desktop 的管理员配置是否允许切换本地线路。";
+        if ("message" in data && typeof data.message === "string" && Object.hasOwn(PRECONDITION_MESSAGES, data.message)) {
+          return PRECONDITION_MESSAGES[data.message];
         }
       }
       return "请核对服务商授权、配置和凭据，然后重试。";

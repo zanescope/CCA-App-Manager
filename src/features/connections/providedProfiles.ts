@@ -1,11 +1,10 @@
 import type { CcSwitchProvider } from "../../shared/ipc";
 import { parseCcSwitchProvider } from "./ccSwitchProvider";
+import { CC_SWITCH_IMPORT_PREFIX, MAX_IMPORT_BYTES } from "./clientIdentity";
 
 export type ProvidedProfile = { provider: CcSwitchProvider; apiKey: string };
 
-const maxBytes = 1024 * 1024;
 const encoder = new TextEncoder();
-const prefix = "ccswitch://v1/import?";
 const fields = new Set(["app", "endpoint", "model", "sonnetModel", "opusModel", "haikuModel", "apiFormat"]);
 
 export function providedClient(app: string): "claude-code" | "claude-desktop" | "codex" | null {
@@ -32,7 +31,7 @@ function pastedLink(text: string): ProvidedProfile[] | null {
   // Decode just the explicit key; embedded documents and scripts stay opaque.
   const provider = parseCcSwitchProvider(text);
   if (!provider) return null;
-  const match = /(?:^|&)apiKey=([^&]+)/.exec(text.slice(prefix.length));
+  const match = /(?:^|&)apiKey=([^&]+)/.exec(text.slice(CC_SWITCH_IMPORT_PREFIX.length));
   if (!match) return null;
   const apiKey = decodeURIComponent(match[1].replace(/\+/g, " "));
   return validKey(apiKey) ? [{ provider, apiKey }] : null;
@@ -57,7 +56,7 @@ function exchangeJson(text: string): ProvidedProfile[] | null {
       else return null;
     }
     if (!validKey(apiKey) || !params.has("model")) return null;
-    const provider = parseCcSwitchProvider(prefix + params.toString());
+    const provider = parseCcSwitchProvider(CC_SWITCH_IMPORT_PREFIX + params.toString());
     if (!provider) return null;
     profiles.push({ provider, apiKey });
   }
@@ -74,9 +73,9 @@ function exchangeJson(text: string): ProvidedProfile[] | null {
 
 /** For an explicit user import only. Never use this path for protocol activation. */
 export function parseProvidedProfiles(text: string): ProvidedProfile[] | null {
-  if (!text || text.length > maxBytes || encoder.encode(text).length > maxBytes) return null;
+  if (!text || text.length > MAX_IMPORT_BYTES || encoder.encode(text).length > MAX_IMPORT_BYTES) return null;
   try {
-    const profiles = text.startsWith(prefix) ? pastedLink(text) : exchangeJson(text);
+    const profiles = text.startsWith(CC_SWITCH_IMPORT_PREFIX) ? pastedLink(text) : exchangeJson(text);
     if (!profiles) return null;
     // A key from any row must never reach another row's public preview.
     for (const { provider } of profiles) {

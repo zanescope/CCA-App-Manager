@@ -444,7 +444,7 @@ fn stage_loopback_fixture(state: &AppState, asar: &Path) {
         .preview_codex_account_sidebar(asar, Action::Install, Some(&policy))
         .unwrap();
     let assets = AccountSidebarAssets {
-        main: include_bytes!("../../crates/adapters/codex/src/account_portal/main.cjs"),
+        main: workbench::CODEX_ACCOUNT_PORTAL_MAIN_CJS,
         preload: include_bytes!("../../crates/adapters/codex/src/account_portal/preload.js"),
         route_switch: None,
     };

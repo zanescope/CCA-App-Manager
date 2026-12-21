@@ -145,7 +145,7 @@ export function catalogInstallActions(
   };
 }
 
-export function matchesDesktopClientEntry(
+function matchesDesktopClientEntry(
   client: ClientKey,
   entry: CatalogArtifactSummary,
 ): boolean {
