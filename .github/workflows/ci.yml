@@ -59,7 +59,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Hosted Apple Silicon jobs can be cancelled before GitHub assigns a runner.
+    # Keep the matrix key stable for retries and run the same checks on Intel.
+    runs-on: ${{ matrix.os == 'macos-latest' && github.run_attempt > 1 && 'macos-15-intel' || matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
