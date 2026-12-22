@@ -20,6 +20,8 @@ struct DesktopPin {
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
+    #[serde(default)]
+    commit: Option<String>,
     platforms: BTreeMap<String, Platform>,
 }
 #[derive(Deserialize)]
@@ -92,6 +94,24 @@ impl Manifest {
     }
 }
 
+impl DesktopPin {
+    // Some stable desktop installers embed a pre-promotion manifest. Only accept
+    // a path tied to that build. Never use the embedded URL as a download source.
+    fn known_release(&self) -> bool {
+        self.version == self.manifest.version
+            && (self.base_url == BASE
+                || self
+                    .base_url
+                    .strip_prefix(BASE)
+                    .and_then(|suffix| suffix.strip_prefix("/rc/"))
+                    .is_some_and(|commit| {
+                        commit.len() == 40
+                            && commit.bytes().all(|c| c.is_ascii_hexdigit())
+                            && self.manifest.commit.as_deref() == Some(commit)
+                    }))
+    }
+}
+
 // The bundler changes chunk names, symbols and key order between builds. Parse only bounded
 // JSON values around the release URL. The independently signed manifest must agree before writes.
 fn scan(text: &str, platform: &str, found: &mut Option<Pin>) -> Result<(), WorkbenchError> {
@@ -106,7 +126,7 @@ fn scan(text: &str, platform: &str, found: &mut Option<Pin>) -> Result<(), Workb
             else {
                 continue;
             };
-            if data.base_url != BASE || data.version != data.manifest.version {
+            if !data.known_release() {
                 return Err(invalid());
             }
             let pin = data.manifest.select(platform)?;
@@ -190,6 +210,23 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn promoted_build_requires_matching_commit_and_exact_origin() {
+        let commit = "a0".repeat(20);
+        let mut data = serde_json::json!({
+            "version":"2.1.1", "baseUrl":format!("{BASE}/rc/{commit}"),
+            "manifest":{"version":"2.1.1","commit":commit,"baseUrl":format!("{BASE}/rc/{commit}"),
+                "platforms":{"linux-x64":{"size":100,"binary":"claude.zst","checksum":"ab".repeat(32)}}}
+        });
+        let mut pin = None;
+        scan(&data.to_string(), "linux-x64", &mut pin).unwrap();
+        assert_eq!(pin.unwrap().version, "2.1.1");
+        for suffix in ["../x".to_string(), "bc".repeat(20), format!("{commit}?x")] {
+            data["baseUrl"] = format!("{BASE}/rc/{suffix}").into();
+            assert!(scan(&data.to_string(), "linux-x64", &mut None).is_err());
+        }
+    }
+
     #[test]
     fn pin_tracks_renamed_future_bundles_and_rejects_ambiguity() {
         let format = |v: &str| {

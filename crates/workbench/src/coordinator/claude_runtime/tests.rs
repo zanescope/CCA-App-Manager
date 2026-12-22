@@ -43,25 +43,53 @@ async fn signed_mirror_cache_to_offline_install_and_idempotent_rescan() {
     let cache = state
         .join("downloads")
         .join(format!("{}.verified", pin.checksum));
-    fs::copy(path.join("win32-x64.zst"), &cache).unwrap();
-    let mut entry = serde_json::to_value(Source::official(&pin).entry).unwrap();
-    entry["sources"] =
-        serde_json::json!([{"kind":"mirror","url":"https://mirror.invalid/package.zst"}]);
-    entry["claudeCodeRelease"] = serde_json::to_value(Release::offline(&path).unwrap()).unwrap();
-    let raw = serde_json::json!({"schemaVersion":1,"publishedAt":"2026-01-01","apps":[entry]})
-        .to_string();
+    // An explicit URL enables the cold-cache integration test. The default
+    // fixture roundtrip remains entirely local.
+    let (raw, sha) = if let Ok(url) = std::env::var("CCA_CLAUDE_RUNTIME_MIRROR") {
+        let catalog = coord
+            .fetch_catalog_manifest(&url, None, None)
+            .await
+            .unwrap();
+        assert!(!cache.exists());
+        (catalog.raw_catalog, catalog.manifest_sha256)
+    } else {
+        fs::copy(path.join("win32-x64.zst"), &cache).unwrap();
+        let mut entry = serde_json::to_value(Source::official(&pin).entry).unwrap();
+        entry["sources"] =
+            serde_json::json!([{"kind":"mirror","url":"https://mirror.invalid/package.zst"}]);
+        entry["claudeCodeRelease"] =
+            serde_json::to_value(Release::offline(&path).unwrap()).unwrap();
+        let raw = serde_json::json!({"schemaVersion":1,"publishedAt":"2026-01-01","apps":[entry]})
+            .to_string();
+        let sha = tx_engine::sha256_hex(raw.as_bytes());
+        (raw, sha)
+    };
     let mut req = ClaudeRuntimeRequest {
         asar_path: asar.display().to_string(),
         offline_only: false,
         export: true,
-        manifest_sha256: Some(tx_engine::sha256_hex(raw.as_bytes())),
+        manifest_sha256: Some(sha),
         catalog: Some(raw),
         mirror_prefix: None,
     };
-    assert_eq!(
-        coord.runtime_source(&req, &pin).unwrap().entry.sources[0].kind,
-        "mirror"
-    );
+    let source = coord.runtime_source(&req, &pin).unwrap();
+    assert_eq!(source.entry.sources[0].kind, "mirror");
+    source.release.unwrap().verify(&pin).unwrap();
+    let mut online = req.clone();
+    online.export = false;
+    let homes = vec![
+        root.path().join("Claude"),
+        root.path().join("Claude-online-3p"),
+    ];
+    let installed = coord
+        .prepare_runtime_in(online, Some(&downloads), homes.clone())
+        .await
+        .unwrap();
+    assert!(!installed.already_ready);
+    for dir in homes {
+        assert!(payload::ready(&payload::destination(&dir, &pin).unwrap(), &pin).unwrap());
+    }
+    eprintln!("verified mirror install {} {}", pin.version, pin.platform);
     let run = |r| coord.prepare_runtime_in(r, Some(&downloads), vec![home.clone()]);
     assert!(run(req.clone()).await.unwrap().exported);
     fs::remove_file(cache).unwrap();

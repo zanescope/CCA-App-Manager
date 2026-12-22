@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { prepareClaudeRuntime } from "../../src/shared/ipc";
 import { useClaudeRuntime, claudeRuntimeMenu } from "../../src/features/lifecycle/useClaudeRuntime";
+import { DEFAULT_GITHUB_CATALOG_URL, runtimeCatalogUrl } from "../../src/features/lifecycle/catalogSources";
 
 vi.mock("../../src/shared/ipc", () => ({ prepareClaudeRuntime: vi.fn() }));
 
@@ -21,7 +22,10 @@ beforeEach(() => {
   root = createRoot(document.createElement("div"));
   deps = {
     catalog: {
-      fetchedCatalogRef: { current: { rawCatalog: "catalog", manifestSha256: "digest" } },
+      fetchedCatalogRef: { current: { rawCatalog: "catalog", manifestSha256: "digest", apps: [
+        { id: "claude-desktop", version: "2.0.0" }, { id: "claude-code-runtime" },
+      ] } },
+      catalogForInstall: vi.fn().mockResolvedValue({ manifest: null, terminalFailure: false }),
       activeDownloadSource: { mirrorPrefix: "https://mirror.example/" },
     },
     setStatusMessage: vi.fn(), beginBusy: vi.fn(), endBusy: vi.fn(),
@@ -41,11 +45,13 @@ test("an interactive installer waits for the new scan and later upgrades run onc
   await render(detected("2.0.0"));
   await render(detected("2.0.0"));
   expect(prepareClaudeRuntime).toHaveBeenCalledTimes(1);
+  expect(deps.catalog.catalogForInstall).not.toHaveBeenCalled();
   expect(prepareClaudeRuntime).toHaveBeenCalledWith(expect.objectContaining({
     asarPath: "C:/Claude/resources/app.asar", offlineOnly: false, export: false,
     catalog: "catalog", manifestSha256: "digest", mirrorPrefix: "https://mirror.example/",
   }));
   await render(detected("2.1.0"));
+  expect(deps.catalog.catalogForInstall).toHaveBeenCalledTimes(1);
   expect(prepareClaudeRuntime).toHaveBeenCalledTimes(2);
   expect(deps.endBusy).toHaveBeenCalledTimes(2);
 });
@@ -70,4 +76,30 @@ test("an untracked existing client never downloads on scan", async () => {
   await render(detected("1.2.3"));
   await render(detected("4.5.6"));
   expect(prepareClaudeRuntime).not.toHaveBeenCalled();
+});
+
+test("empty catalog refreshes on the selected route, offline mode and cancellations never fall through", async () => {
+  deps.catalog.fetchedCatalogRef.current = null;
+  await render(detected("20.1.2.0"));
+  await act(async () => runtime.handleClaudeRuntime("offline"));
+  expect(deps.catalog.catalogForInstall).not.toHaveBeenCalled();
+  deps.catalog.catalogForInstall.mockResolvedValueOnce({ manifest: null, terminalFailure: true });
+  await act(async () => runtime.handleClaudeRuntime("prepare"));
+  expect(prepareClaudeRuntime).toHaveBeenCalledTimes(1);
+  deps.catalog.catalogForInstall.mockResolvedValueOnce({
+    manifest: { rawCatalog: "fresh", manifestSha256: "verified" }, terminalFailure: false,
+  });
+  await act(async () => runtime.handleClaudeRuntime("prepare"));
+  expect(deps.catalog.catalogForInstall).toHaveBeenCalledWith(deps.catalog.activeDownloadSource, "claude", "runtime");
+  expect(prepareClaudeRuntime).toHaveBeenLastCalledWith(expect.objectContaining({
+    catalog: "fresh", manifestSha256: "verified", mirrorPrefix: "https://mirror.example/",
+  }));
+});
+
+test("runtime refresh bypasses the stale public catalog only for the unpinned default URL", () => {
+  const source = { manifestUrl: DEFAULT_GITHUB_CATALOG_URL };
+  expect(runtimeCatalogUrl(source)).toMatch(DEFAULT_GITHUB_CATALOG_URL + "?refresh=");
+  expect(runtimeCatalogUrl({ ...source, expectedManifestSha256: "f".repeat(64) })).toBe(source.manifestUrl);
+  const custom = "https://mirror.example/catalog.json?token=original";
+  expect(runtimeCatalogUrl({ manifestUrl: custom })).toBe(custom);
 });

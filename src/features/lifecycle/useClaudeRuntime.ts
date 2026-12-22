@@ -48,12 +48,24 @@ export function useClaudeRuntime({
     beginBusy("claude");
     const scope = { scope: "claude", persist: true } as const;
     try {
-      const manifest = catalog.fetchedCatalogRef.current;
+      let manifest = catalog.fetchedCatalogRef.current;
+      const source = catalog.activeDownloadSource;
+      // A self-update can finish after the cached catalog was fetched. Refresh the
+      // selected route once before handing the exact pin check to the backend.
+      if (mode !== "offline" && source && (
+        !manifest?.apps.some(entry => entry.id === "claude-code-runtime") ||
+        !manifest.apps.some(entry => entry.id === "claude-desktop" &&
+          [version, scan?.claudeMsixPackageVersion].some(v => compareVersions(v, entry.version) === 0))
+      )) {
+        const refreshed = await catalog.catalogForInstall(source, "claude", "runtime");
+        if (refreshed.terminalFailure) return;
+        manifest = refreshed.manifest ?? manifest;
+      }
       const result = await prepareClaudeRuntime({
         asarPath, offlineOnly: mode === "offline", export: mode === "export",
         catalog: manifest?.rawCatalog ?? null,
         manifestSha256: manifest?.manifestSha256 ?? null,
-        mirrorPrefix: catalog.activeDownloadSource?.mirrorPrefix ?? null,
+        mirrorPrefix: source?.mirrorPrefix ?? null,
       });
       if (result.exported) {
         setStatusMessage(`已导出到下载目录的 ${result.folder} 文件夹。将整个文件夹复制到目标电脑的下载目录，再选择「离线安装 Claude Code 组件」。`, scope);

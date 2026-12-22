@@ -16,6 +16,18 @@ Claude Desktop 会单独下载桌面端使用的 Claude Code。终端里的 `cla
 
 ## 镜像接入
 
+默认[公共镜像](https://github.com/zanescope/cca-app-mirror)随 Claude Desktop 同步。工作流从安装包读取运行组件要求，核对正式签名清单，向 GitHub Releases 上传六个架构的原始压缩包。通过 GitHub 回读全部新增组件后，才更新清单。清单保留当前绑定及近期历史版本。带 `/rc/<commit>` 的内嵌地址必须与清单中的提交匹配，管理器不会请求此地址。正式清单与客户端锁定的文件不一致时停止安装。
+
+管理器在准备或导出组件时，若所选线路的缓存缺少组件或客户端版本已变，会尝试刷新一次清单。用户取消或完整性检查失败时停止。显式离线安装不刷新清单。
+
+将原版 Claude Desktop 的 `app.asar` 放入临时夹具目录，运行下列命令可测试 GitHub 直连。测试只允许子进程访问 GitHub，使用临时目录和 Windows x64 架构标记验证冷下载、双配置安装、离线导出、重新导入与重复扫描。需要已缓存的 Rust 构建依赖。不会启动 Claude 或修改真实用户配置。
+
+```sh
+node scripts/test-claude-runtime-mirror.mjs "<夹具目录>"
+```
+
+## 自建镜像
+
 在管理器源码根目录运行以下命令，以已导出的离线包生成现有 mirror-kit 可读取的配置。可省略最后的原配置路径，仅输出组件目标。
 
 ```sh

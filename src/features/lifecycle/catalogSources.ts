@@ -7,6 +7,14 @@ export { extractUrlHost };
 export const DEFAULT_GITHUB_CATALOG_URL =
   "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
 
+// Raw GitHub may serve the previous catalog for several minutes after Desktop
+// updates. Keep the stored source identity and any pinned/custom URLs intact.
+export function runtimeCatalogUrl(source: DownloadSourceProfile): string {
+  return source.manifestUrl === DEFAULT_GITHUB_CATALOG_URL && !source.expectedManifestSha256
+    ? `${source.manifestUrl}?refresh=${Date.now()}`
+    : source.manifestUrl;
+}
+
 export const DEFAULT_REPO_I18N_PACKS_MANIFEST_URL =
   "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json";
 

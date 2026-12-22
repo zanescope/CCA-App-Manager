@@ -22,6 +22,7 @@ import {
   loadCachedCatalogManifest,
   loadCustomDownloadSources,
   loadSelectedDownloadSourceId,
+  runtimeCatalogUrl,
   saveCachedCatalogManifest,
   saveCustomDownloadSources,
   saveSelectedDownloadSourceId,
@@ -231,13 +232,15 @@ export function useInstallerCatalog(deps: {
   async function fetchCatalogManifestInternal(
     source: DownloadSourceProfile,
     statusScope?: ClientKey,
+    reason?: "runtime",
   ) {
     const sourceGen = sourceGeneration.current;
     const seq = ++fetchSeq.current;
     const current = () => sourceGen === sourceGeneration.current && seq === fetchSeq.current;
     const superseded = { manifest: null, terminalFailure: true };
     try {
-      const manifest = await fetchCatalogManifest(source.manifestUrl, {
+      const url = reason === "runtime" ? runtimeCatalogUrl(source) : source.manifestUrl;
+      const manifest = await fetchCatalogManifest(url, {
         expectedManifestSha256: source.expectedManifestSha256 ?? null,
         mirrorPrefix: source.mirrorPrefix ?? null,
       });
@@ -299,13 +302,13 @@ export function useInstallerCatalog(deps: {
 
   // Concurrent one-click actions share the same verification. A manual refresh
   // supersedes the entire group, including any delayed error or Store fallback.
-  function catalogForInstall(source: DownloadSourceProfile, client: ClientKey) {
+  function catalogForInstall(source: DownloadSourceProfile, client: ClientKey, reason?: "runtime") {
     const pending = installFetch.current;
     const generation = sourceGeneration.current;
     if (pending && pending.generation === generation && pending.seq === fetchSeq.current) {
       return pending.request;
     }
-    const request = fetchCatalogManifestInternal(source, client).finally(() => {
+    const request = fetchCatalogManifestInternal(source, client, reason).finally(() => {
       if (installFetch.current?.request === request) installFetch.current = null;
     });
     installFetch.current = { generation, seq: fetchSeq.current, request };
