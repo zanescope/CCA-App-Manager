@@ -39,6 +39,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("accept_unverified_version", "app asarPath"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
     ("prepare_claude_portable_copy", "sourceRoot destRoot?"),
+    ("prepare_claude_runtime", "request"),
     ("preview_codex_account_sidebar", "asarPath action"),
     (
         "apply_codex_account_sidebar",
@@ -242,6 +243,7 @@ fn legacy_value(name: &str, path: &Path) -> Value {
         "includeL4UserData":false, "confirmL4DataLoss":false});
     match name {
         "privacyMode" | "refresh" => json!(false),
+        "request" => json!({"asarPath": path, "offlineOnly": true, "export": false}),
         "action" => json!("install"),
         "confirmation" => json!("unused-fixture-confirmation"),
         "app" | "client" => json!("codex"),

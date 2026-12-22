@@ -152,7 +152,16 @@ pub fn provider_with_previous(
     api_key: &str,
     previous: Option<(&ProfileFiles, &str)>,
 ) -> Result<ProfileFiles, ProfileError> {
-    provider_with_dormant_gateway(client, current, profile, api_key, previous, None, None)
+    render_provider(
+        client,
+        current,
+        profile,
+        api_key,
+        ProviderContext {
+            previous,
+            ..Default::default()
+        },
+    )
 }
 
 pub fn validate_provider_inputs(
@@ -194,22 +203,33 @@ pub(crate) fn desktop_dormant_provider(
     claude::desktop_dormant_provider(current, profile, api_key, previous, dormant, applied_entry)
 }
 
-pub(crate) fn provider_with_dormant_gateway(
+#[derive(Default)]
+pub(crate) struct ProviderContext<'a> {
+    pub previous: Option<(&'a ProfileFiles, &'a str)>,
+    pub dormant: Option<&'a DormantGateway>,
+    pub applied_entry: Option<&'a [u8]>,
+    pub codex_provider_name: Option<&'a str>,
+}
+
+pub(crate) fn render_provider(
     client: Client,
     current: &ProfileFiles,
     profile: &ProviderProfile,
     api_key: &str,
-    previous: Option<(&ProfileFiles, &str)>,
-    dormant: Option<&DormantGateway>,
-    applied_entry: Option<&[u8]>,
+    context: ProviderContext<'_>,
 ) -> Result<ProfileFiles, ProfileError> {
     validate_provider_inputs(profile, api_key)?;
     match client {
-        Client::Codex => codex::provider(current, profile, api_key),
+        Client::Codex => codex::provider(current, profile, api_key, context.codex_provider_name),
         Client::ClaudeCode => claude::code_provider(current, profile, api_key),
-        Client::ClaudeDesktop => {
-            claude::desktop_provider(current, profile, api_key, previous, dormant, applied_entry)
-        }
+        Client::ClaudeDesktop => claude::desktop_provider(
+            current,
+            profile,
+            api_key,
+            context.previous,
+            context.dormant,
+            context.applied_entry,
+        ),
         Client::Antigravity => antigravity::provider(current, profile, api_key),
     }
 }

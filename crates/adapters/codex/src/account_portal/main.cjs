@@ -381,7 +381,8 @@ function install(getLocalConnection, rawPolicy) {
   if (rawPolicy.routeSwitch) {
     try {
       require("./cca-route-switch.cjs").install({
-        ipcMain, getLocalConnection, trustedWindow, privacyHidden, policy: rawPolicy.routeSwitch,
+        ipcMain, getLocalConnection, trustedWindow, privacyHidden,
+        policy: { ...rawPolicy.routeSwitch, codexProviderName: rawPolicy.brandName },
         exchange: require("./cca-route-switch.node").exchange,
       });
     } catch {

@@ -43,6 +43,26 @@ pub struct CodexLocalizeResult {
     pub locale_detail: String,
 }
 
+impl CodexLocalizeResult {
+    /// A successful file transaction does not prove the renderer uses the locale.
+    pub(crate) fn language_notice(&self) -> Option<&'static str> {
+        match self.locale_status {
+            CodexLocaleUpdateStatus::SkippedUserModified => {
+                Some("已保留手动修改的语言设置，请在 Codex 中确认界面语言。")
+            }
+            CodexLocaleUpdateStatus::Disabled => {
+                Some("未写入语言设置，请在 Codex 中确认界面语言。")
+            }
+            _ if self.menu_stats.replaced_count == 0
+                && self.i18n_gate.status == adapter_codex::I18nGateStatus::Missing =>
+            {
+                Some("已设置语言，未检测到可调整的语言开关，请重新打开 Codex 核对界面。")
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CodexLocaleRevertStatus {
@@ -485,8 +505,18 @@ impl OperationCoordinator {
         if install_id == cfg_id {
             return Ok(None);
         }
+        // The post-install rescan can still be refreshing the connection
+        // library when localization starts. Only wait on the shared home,
+        // never the install lock. Owner metadata can lag the OS lock.
         self.shared_state
-            .try_acquire_lock(cfg_parent, &self.flavor_id, tx_id, operation)
+            .acquire_lock_waiting_for(cfg_parent, &self.flavor_id, tx_id, operation, |owner| {
+                owner.is_none_or(|owner| {
+                    matches!(
+                        owner.operation.as_str(),
+                        "connection-library" | "connection-read"
+                    )
+                })
+            })
             .map(Some)
             .map_err(WorkbenchError::from)
     }
@@ -535,6 +565,13 @@ impl OperationCoordinator {
         let mut plan = plan_codex_asar_file(
             &input.path,
             &pack,
+            &asar_core::spooled_replacements(scratch.path()),
+        )?;
+        adapter_codex::adapt_split_renderer(
+            &input.path,
+            &target.primary_asar,
+            &pack,
+            &mut plan,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
 

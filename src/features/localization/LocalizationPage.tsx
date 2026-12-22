@@ -4,6 +4,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport, PendingConnectionImport } from "../../shared/ipc";
 import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu } from "../../ui/StepMoreMenu";
+import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
 import { ClientConnections } from "../connections/ClientConnections";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
@@ -294,6 +295,7 @@ export function LocalizationPage({
                   disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                   onOpenChange={setStep1MenuOpen}
                   items={[
+                    ...(focusedClient === "claude" && scan?.claude.appAsarPath ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime) : []),
                     ...(storeOriginalRootForMenu && actions.handleLaunchApp
                       ? [
                           {
@@ -341,6 +343,7 @@ export function LocalizationPage({
                     disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                     onOpenChange={setStep1MenuOpen}
                     items={[
+                      ...(focusedClient === "claude" && scan?.claude.appAsarPath ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime) : []),
                       {
                         id: "check-updates",
                         label: "检查更新",

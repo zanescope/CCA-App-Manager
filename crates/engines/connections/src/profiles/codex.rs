@@ -263,6 +263,7 @@ pub(super) fn provider(
     current: &ProfileFiles,
     profile: &ProviderProfile,
     api_key: &str,
+    display_name: Option<&str>,
 ) -> Result<ProfileFiles, ProfileError> {
     official_history_provider(current)?;
     let bytes = file(current, CONFIG)?;
@@ -270,7 +271,11 @@ pub(super) fn provider(
     set_string(&mut doc, "model_provider", CODEX_PROVIDER_ID);
     set_string(&mut doc, "model", &profile.model);
     let mut gateway = Table::new();
-    gateway.insert("name", value("CCA"));
+    let name = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(char::is_control))
+        .unwrap_or("CCA");
+    gateway.insert("name", value(name));
     gateway.insert(
         "base_url",
         value(format!("{}/v1", base_url_without_v1(&profile.base_url))),

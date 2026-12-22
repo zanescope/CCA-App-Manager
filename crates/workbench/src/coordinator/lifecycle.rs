@@ -1475,10 +1475,13 @@ impl OperationCoordinator {
             ) {
                 Ok(loc) => (
                     RelocalizeHandoffStatus::Applied,
-                    format!(
-                        "已完成版本 {detected_version} 的升级交接并重新应用汉化（词库 {}）。",
-                        loc.pack_version
-                    ),
+                    match loc.language_notice() {
+                        Some(notice) => format!("版本 {detected_version} 已安装。{notice}"),
+                        None => format!(
+                            "已完成版本 {detected_version} 的升级交接并重新应用汉化（词库 {}）。",
+                            loc.pack_version
+                        ),
+                    },
                     Some(loc),
                 ),
                 Err(err) => {

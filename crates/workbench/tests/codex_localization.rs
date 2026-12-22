@@ -128,6 +128,48 @@ fn make_codex_coordinator(
     .with_codex_config_path(codex_home.join("config.toml"))
 }
 
+#[test]
+fn post_install_codex_localization_waits_for_library_refresh_but_never_bypasses_it() {
+    let base = new_test_base("post_install_refresh");
+    let home = base.join("codex_home");
+    fs::create_dir_all(&home).unwrap();
+    let root = base.join("CodexPortable");
+    let target = build_synthetic_codex_install(&root, "1.2.0", CODEX_SYNTHETIC_MAIN_JS);
+    let coord = make_codex_coordinator(&base, &target, &home, "fixture");
+    let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
+    let refresh = shared
+        .try_acquire_lock(&home, "fixture", "refresh", "connection-library")
+        .unwrap();
+    let localize = |tx: &str| {
+        coord.execute_guarded_codex_localize(
+            &target,
+            &CodexLocalizeOptions::default(),
+            tx,
+            &StaticSig(CodeSignatureStatus::UnsignedOrUnverified),
+            &StaticProbe(vec![]),
+        )
+    };
+    let before = snapshot_dir_sha256(&root, false).unwrap();
+    assert!(localize("blocked")
+        .unwrap_err()
+        .message
+        .contains("connection-library"));
+    assert_eq!(before, snapshot_dir_sha256(&root, false).unwrap());
+    assert!(!home.join("config.toml").exists());
+    let (started, ready) = std::sync::mpsc::sync_channel(0);
+    let release = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        // A slow read must not make a post-install language change fail.
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        drop(refresh);
+    });
+    ready.recv().unwrap();
+    let result = localize("after-refresh").unwrap();
+    release.join().unwrap();
+    assert_eq!(result.locale_status, CodexLocaleUpdateStatus::Applied);
+    assert!(home.join("config.toml").exists());
+}
+
 /// Suite A — Golden round-trip WITHOUT external edits (both when config.toml did not exist
 /// initially AND when config.toml already existed before localization).
 #[test]

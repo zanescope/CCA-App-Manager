@@ -9,6 +9,7 @@ description = "Runtime-independent application orchestration, safety guards, ins
 traditional = ["i18n-pack/traditional"]
 
 [dependencies]
+base64 = "0.22"
 connections = { path = "../engines/connections" }
 fs-guard.workspace = true
 privacy-redact = { path = "../foundation/privacy-redact" }
@@ -33,6 +34,8 @@ tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]

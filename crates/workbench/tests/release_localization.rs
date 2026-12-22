@@ -128,6 +128,17 @@ fn check_codex() {
             .contains_key(".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js");
         assert_eq!(preload.contains("function localizeCodexRenderer("), current);
         if current {
+            let chunk = match plan.spec.source_archive_sha256.as_deref() {
+                Some("3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e") => {
+                    "785732.d12e4064ba.js"
+                }
+                _ => "785732.dc176e03e0.js",
+            };
+            assert!(preload.contains(chunk));
+            assert_eq!(
+                plan.i18n_gate.status,
+                adapter_codex::I18nGateStatus::Patched
+            );
             for entry in pack
                 .entries
                 .iter()

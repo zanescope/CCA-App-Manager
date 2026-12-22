@@ -23,6 +23,21 @@ pub(super) fn locked_fixture() -> BuildFlavor {
 }
 
 #[test]
+fn codex_provider_label_comes_from_the_enabled_build_portal() {
+    let f = Fixture::new();
+    let mut flavor = locked_fixture();
+    flavor.client_portal.as_mut().unwrap().clients.codex = false;
+    assert!(flavor.endpoint_policy().codex_provider_name.is_none());
+    flavor.client_portal.as_mut().unwrap().clients.codex = true;
+    let (_app, view) = f.with_flavor(flavor);
+    let provider = preview(&view, selection("gateway.fixture.test"));
+    assert_eq!(confirm(&view, &provider).unwrap(), "Provider");
+    let config = fs::read_to_string(f.home.join("config.toml")).unwrap();
+    assert!(config.contains("[model_providers.cca_managed]"));
+    assert!(config.contains("name = \"Account\""));
+}
+
+#[test]
 fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_official() {
     let f = Fixture::new();
     let (app, view) = f.with_flavor(locked_fixture());

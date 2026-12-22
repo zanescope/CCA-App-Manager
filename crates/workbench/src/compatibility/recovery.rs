@@ -22,13 +22,13 @@ thread_local! {
     static RECOVERY: RefCell<Option<Expected>> = const { RefCell::new(None) };
 }
 
-pub(super) fn apply(
+pub(super) fn apply<T>(
     key: &Path,
     version: &str,
     revision: u32,
     feature: Feature,
-    operation: impl FnOnce() -> Result<(), WorkbenchError>,
-) -> Result<(), WorkbenchError> {
+    operation: impl FnOnce() -> Result<T, WorkbenchError>,
+) -> Result<T, WorkbenchError> {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {

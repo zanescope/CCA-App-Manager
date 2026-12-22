@@ -19,6 +19,7 @@ import {
 import { formatFailureBanner, resolveFailure } from "../../shared/errorCopy";
 import {
   CLIENT_DISPLAY_NAMES,
+  codexLanguageWarning,
   currentCompatibility,
   isClientLocalized,
   isMacOs,
@@ -39,6 +40,7 @@ import {
   selectPreferredSourceUrl,
 } from "./clientUpdates";
 import type { InstallerCatalogState } from "./useInstallerCatalog";
+import { useClaudeRuntime } from "./useClaudeRuntime";
 import type { ProcessClosePromptParams } from "./useProcessPromptQueue";
 import type { BusyScope } from "./useScopedBusy";
 
@@ -77,6 +79,7 @@ export function useArtifactInstall(deps: {
     maybePromptProcessClose,
   } = deps;
 
+  const runtime = useClaudeRuntime(deps);
   const [archivePath, setArchivePath] = useState("");
   const [destRoot, setDestRoot] = useState("");
   const [expectedSha256, setExpectedSha256] = useState("");
@@ -106,6 +109,7 @@ export function useArtifactInstall(deps: {
     const failurePrefix = `准备 ${name} 运行目录失败`;
     const execute = async () => {
       const report = await prepare(sourceRoot);
+      if (client === "claude") runtime.afterInstall(report.appVersion, true);
       setStatusMessage(`已准备 ${name} 本地运行目录（v${report.appVersion}）。`, { scope: client });
       await refreshAll();
     };
@@ -171,7 +175,8 @@ export function useArtifactInstall(deps: {
     await refreshAll(true);
     const warning =
       res.relocalizeStatus === "skipped-incompatible-client" ||
-      res.relocalizeStatus === "awaiting-baseline-confirmation";
+      res.relocalizeStatus === "awaiting-baseline-confirmation" ||
+      Boolean(codexLanguageWarning(res.localizeResult));
     setStatusMessage(res.relocalizeDetail, {
       persist: true,
       level: warning ? "warning" : "info",
@@ -333,7 +338,9 @@ export function useArtifactInstall(deps: {
     scope: StatusNoticeOptions,
   ) {
     const options = { persist: true, ...scope };
+    const prepareRuntime = Boolean(result.expectedVersion && result.appId && clientKeyForAppId(result.appId) === "claude");
     if (result.status === "launched") {
+      if (prepareRuntime) runtime.afterInstall(result.expectedVersion, true);
       await refreshAuditLogs(() => true);
       const message = isMacOs(scan?.os)
         ? `已打开 ${result.fileName}，尚未确认安装。请${/\.dmg$/i.test(result.fileName) ? "按镜像中的说明将应用装入「应用程序」" : "按系统提示完成安装"}，然后点击「重新扫描」核对版本。`
@@ -360,6 +367,7 @@ export function useArtifactInstall(deps: {
       );
       return;
     }
+    if (prepareRuntime) runtime.afterInstall(result.expectedVersion);
     const warning = result.portableSync === "failed" || result.relocalization === "failed";
     const next =
       wasLocalized &&
@@ -725,6 +733,7 @@ export function useArtifactInstall(deps: {
       setAcceptUnverifiedUpgrade(value);
     },
     lastInstallResult,
+    handleClaudeRuntime: runtime.handleClaudeRuntime,
     handleCodexPortableClone: (root: string | null) => preparePortable("codex", root),
     handleClaudePortableClone: (root: string | null) => preparePortable("claude", root),
     handleImportCodexArchive,

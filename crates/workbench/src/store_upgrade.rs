@@ -1041,12 +1041,13 @@ impl OperationCoordinator {
                                         sig_verifier,
                                         probe,
                                     ) {
-                                        Ok(_) => {
+                                        Ok(result) => {
                                             relocalize_status =
                                                 Some(RelocalizeHandoffStatus::Applied);
-                                            portable_sync_note = Some(
-                                                "同时已同步更新本机既有便携副本并重新应用汉化增强。".into(),
-                                            );
+                                            portable_sync_note = Some(match result.language_notice() {
+                                                Some(notice) => format!("便携副本已同步。{notice}"),
+                                                None => "同时已同步更新本机既有便携副本并重新应用汉化增强。".into(),
+                                            });
                                         }
                                         Err(err) => {
                                             if self

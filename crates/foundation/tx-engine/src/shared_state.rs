@@ -163,6 +163,19 @@ impl SharedStateRoot {
         tx_id: &str,
         operation: &str,
     ) -> Result<TargetLockGuard> {
+        self.acquire_lock_waiting_for(install_root, flavor_id, tx_id, operation, |_| false)
+    }
+
+    /// Wait briefly for selected operations. Metadata only controls the wait,
+    /// never ownership. No transaction or vault operation is replayed.
+    pub fn acquire_lock_waiting_for(
+        &self,
+        install_root: &Path,
+        flavor_id: &str,
+        tx_id: &str,
+        operation: &str,
+        wait_for: impl Fn(Option<&LockOwnerMetadata>) -> bool,
+    ) -> Result<TargetLockGuard> {
         validate_id(tx_id)?;
         let (canonical, root_id) = canonical_install_root_id(install_root)?;
         crate::fs_retry::create_synced_directories(&self.base_dir)?;
@@ -182,43 +195,54 @@ impl SharedStateRoot {
             .truncate(false)
             .open(&lock_file_path)?;
 
-        match file.try_lock() {
-            Ok(()) => {
-                let owner = LockOwnerMetadata {
-                    pid: std::process::id(),
-                    flavor_id: flavor_id.to_string(),
-                    tx_id: tx_id.to_string(),
-                    operation: operation.to_string(),
-                    acquired_at: Utc::now().to_rfc3339(),
-                    install_root: canonical.display().to_string(),
-                };
-                // Best-effort atomic owner metadata write for human-readable contention diagnostics.
-                let _ = write_atomic_json(&owner_meta_path, &owner, &format!("lock-{tx_id}"));
-                Ok(TargetLockGuard {
-                    file,
-                    root_id,
-                    install_state_dir,
-                    owner_meta_path,
-                    install_root: canonical,
-                    external_files: Vec::new(),
-                    active_scratch: Default::default(),
-                    owner,
-                })
+        // A cold credential-store lookup can take longer than a few hundred ms,
+        // especially during installation. Bound total sleep to two seconds and
+        // re-evaluate the current owner on every attempt. Writers still fail fast.
+        let mut delays = [10, 20, 40, 80, 120, 160, 220, 250, 300, 400, 400].into_iter();
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    let owner = LockOwnerMetadata {
+                        pid: std::process::id(),
+                        flavor_id: flavor_id.to_string(),
+                        tx_id: tx_id.to_string(),
+                        operation: operation.to_string(),
+                        acquired_at: Utc::now().to_rfc3339(),
+                        install_root: canonical.display().to_string(),
+                    };
+                    // Best-effort atomic owner metadata write for human-readable contention diagnostics.
+                    let _ = write_atomic_json(&owner_meta_path, &owner, &format!("lock-{tx_id}"));
+                    return Ok(TargetLockGuard {
+                        file,
+                        root_id,
+                        install_state_dir,
+                        owner_meta_path,
+                        install_root: canonical,
+                        external_files: Vec::new(),
+                        active_scratch: Default::default(),
+                        owner,
+                    });
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let owner = fs::read_to_string(&owner_meta_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<LockOwnerMetadata>(&s).ok());
+                    if let Some(delay) = delays.next().filter(|_| wait_for(owner.as_ref())) {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                        continue;
+                    }
+                    let owner_desc = owner
+                        .map(|m| {
+                            format!(
+                                "PID {}, flavor={}, op={}, tx={}",
+                                m.pid, m.flavor_id, m.operation, m.tx_id
+                            )
+                        })
+                        .unwrap_or_else(|| "另一进程或发行版实例".to_string());
+                    return Err(TxError::TargetLocked { owner: owner_desc });
+                }
+                Err(TryLockError::Error(err)) => return Err(TxError::Io(err)),
             }
-            Err(TryLockError::WouldBlock) => {
-                let owner_desc = fs::read_to_string(&owner_meta_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<LockOwnerMetadata>(&s).ok())
-                    .map(|m| {
-                        format!(
-                            "PID {}, flavor={}, op={}, tx={}",
-                            m.pid, m.flavor_id, m.operation, m.tx_id
-                        )
-                    })
-                    .unwrap_or_else(|| "另一进程或发行版实例".to_string());
-                Err(TxError::TargetLocked { owner: owner_desc })
-            }
-            Err(TryLockError::Error(err)) => Err(TxError::Io(err)),
         }
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Scoped formatter regressions and optional checks against the stock Codex 26.1212.32238 webview.
+// Scoped formatter regressions and checks against both reviewed 26.1212 webviews.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -49,6 +49,39 @@ function runPreload(locale, labels, contextBridge) {
   new Function("process", "location", "require", "locale", "labels", "(" + source + ")(locale,labels)")(
     { isMainFrame: true }, { protocol: "app:", hostname: "-" }, () => ({ contextBridge }), locale, labels);
 }
+
+test("renamed split providers retain their dictionaries and non-language preferences", async () => {
+  const uri = "data:text/javascript;base64," + Buffer.from(`
+    export const __webpack_modules__ = {
+      next: function (m, out, load) {
+        const o = {CG:{localeOverride:"zh-CN"}}, p=load("nextSdk"), D=p.O("72216192");
+        out.locale=o.CG.localeOverride;
+        out.enabled=D?.get("enable_i18n",!1);
+        out.source=D?.get("locale_source","IDE");
+      },
+      unrelated: function () {},
+    };
+  `).toString("base64");
+  const { __webpack_modules__: factories } = await import(uri);
+  const untouched = factories.unrelated;
+  const settings = { O: () => ({ get: (_, fallback) => fallback }) };
+  const render = () => {
+    const out = {};
+    factories.next({}, out, () => settings);
+    return out;
+  };
+  assert.equal(render().enabled, false);
+  let ready;
+  runPreload(null, null, {
+    executeInMainWorld({ func }) {
+      func(null, null, null, uri, "next", "nextSdk");
+      ready = import(uri);
+    },
+  });
+  await ready;
+  assert.deepEqual(render(), { enabled: true, locale: "zh-CN", source: "IDE" });
+  assert.equal(factories.unrelated, untouched);
+});
 
 function makeRuntime(locale) {
   const intl = {
@@ -148,7 +181,8 @@ function stockReader(file) {
   const start = 8 + bytes.readUInt32LE(4);
   const tree = JSON.parse(bytes.subarray(16, 16 + bytes.readUInt32LE(12)));
   return name => {
-    const item = ("webview/" + name).split("/").reduce((dir, k) => dir.files[k], tree);
+    const item = ("webview/" + name).split("/").reduce((dir, k) => dir?.files[k], tree);
+    if (!item) return null;
     assert.ok(item && !item.unpacked && !item.link);
     return bytes.subarray(start + Number(item.offset), start + Number(item.offset) + item.size);
   };
@@ -163,7 +197,17 @@ test("exercise the three stock locale modules with their actual compressed keys 
     assert.equal(createHash("sha256").update(buf).digest("hex"), digest);
     return buf.toString();
   };
-  const bootstrap = pinnedSource("348410.8860f25ccb.js", "a7d5472443b6f47e230ad3e5f97c324d64a25b395b3449e3483b7e44075533e1");
+  const newer = Boolean(read("assets/348410.5c44be388a.js"));
+  const bootstrap = newer
+    ? pinnedSource("348410.5c44be388a.js", "d9e555ec9e53f4d423e38542388baa5b7fbc79529c14c32cdd7ec9cf655093b0")
+    : pinnedSource("348410.8860f25ccb.js", "a7d5472443b6f47e230ad3e5f97c324d64a25b395b3449e3483b7e44075533e1");
+  const chunk = newer
+    ? pinnedSource("async/785732.d12e4064ba.js", "b7ff0e2fc025b110cbaa111af91d73d4e18a90a9e8c65d76fa960e5669c246f6")
+    : pinnedSource("async/785732.dc176e03e0.js", "a9133c352e30584a54584925547cdfc452a8087781507ca031b239601c6c0b3b");
+  const start = chunk.indexOf("HHvo:(function") + "HHvo:(".length;
+  const factory = chunk.slice(start, chunk.indexOf("}),XMj9:", start) + 1);
+  assert.equal(createHash("sha256").update(factory).digest("hex"), "af953b9f055e9e4a2b2e551eace56ed52fda18cda2c39655e4e50874b45b350d");
+  const dictionaries = new Map();
   const composer = pinnedSource("async/76875.6671f84ec3.js", "5ad42dbd06c398032ff390d8e2082cd5d864b182f58790860ddee58bccadceba");
   const loader = bootstrap.slice(bootstrap.indexOf("u.f={}"), bootstrap.indexOf(",u.miniCssF="));
   const component = composer.slice(composer.indexOf("function l_(e)"), composer.indexOf("var lD=n(\"ze0a\")"));
@@ -226,6 +270,7 @@ test("exercise the three stock locale modules with their actual compressed keys 
       assert.ok(html.includes(text), html);
     }
     const actual = exports.default;
+    dictionaries.set(locale, actual);
     assert.equal(Object.keys(actual).length, keys.length);
     for (const [key, value] of Object.entries(labels)) assert.equal(actual[key], value, key);
     assert.equal(actual["settings.usage.surface.exec"], "Exec");
@@ -237,4 +282,60 @@ test("exercise the three stock locale modules with their actual compressed keys 
     assert.equal(actual["composer.mode.local.reasoning.ultra.label.fixed"], "Ultra");
     assert.equal(actual["composer.mode.local.reasoning.persistent.label.fixed"], "Persistent");
   }
+  await checkOfflineLocaleProvider(factory, dictionaries);
 });
+
+// Render the provider with desktop.localeOverride and no remote settings.
+// Instrument only its external dependencies. The locale resolution, conditional
+// loading and rendering decisions are the unmodified client factory.
+async function checkOfflineLocaleProvider(factory, dictionaries) {
+  const url = "data:text/javascript;base64," + Buffer.from(
+    "export const __webpack_modules__={HHvo:" + factory + "}"
+  ).toString("base64");
+  const { __webpack_modules__: factories } = await import(url);
+  const stock = factories.HHvo;
+  let ready;
+  runPreload("zh-CN", {}, {
+    executeInMainWorld({ func }) {
+      func("data:text/javascript,export{}", "unused", {}, url);
+      ready = import(url);
+    },
+  });
+  await ready;
+  assert.notEqual(factories.HHvo, stock);
+  for (const [locale, dictionary] of dictionaries) {
+    const settings = { O: () => undefined };
+    async function render(provider) {
+      let state;
+      const effects = [];
+      const libs = {
+        YTz9: { jsx: (view, props) => view(props) },
+        yGJW: { y() {} }, WFY2: { v: { error(message) { throw Error(message); } } },
+        k0sT: { c: n => Array(n).fill(Symbol("memo")) },
+        fo2r: { g: () => ({}), y: () => ({ data: { ideLocale: "en-US" } }) },
+        Y0tG: { CG: { localeOverride: {} } }, RxZZ: { i: () => locale },
+        AVZA: {
+          useState: init => [state ?? init, value => { state = value; }],
+          useEffect: effect => effects.push(effect),
+        },
+        hZax: settings, yC2B: { b: () => "ltr" }, GrLh: { t: props => props },
+        W0tK: { b: s => s, s: s => s === "en-US", U: locale => ({ locale }), d: async entry => dictionaries.get(entry.locale) },
+      };
+      const load = Object.assign(dep => libs[dep] ?? {}, { d: (out, _, props) => Object.assign(out, props) });
+      const out = {};
+      provider({}, out, load);
+      assert.equal(out.M({ children: null }).messages, undefined);
+      // First effect updates <html lang>. Only the second loads messages.
+      assert.equal(effects.length, 2);
+      effects[1]();
+      await new Promise(resolve => setImmediate(resolve));
+      return out.M({ children: null });
+    }
+    assert.equal((await render(stock)).messages, undefined);
+    const localized = await render(factories.HHvo);
+    assert.equal(localized.locale, locale);
+    assert.ok(localized.messages === dictionary);
+    assert.equal(localized.messages["codex.ambientUsage.menu.heading"], "用量");
+    assert.equal(settings.O("72216192"), undefined);
+  }
+}

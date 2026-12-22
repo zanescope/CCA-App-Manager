@@ -218,13 +218,16 @@ export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSu
           : "尚未完全退出，请检查客户端是否有待确认的提示。";
     return { code, message: client + " " + reason, detail: raw, recoverable: true };
   }
-  const baseMessage = code === "permission" && /(?:未能关闭目标进程|疑似目标进程正在运行)/.test(raw)
-    ? (raw.includes("疑似目标进程")
+  let baseMessage = FAILURE_COPY[code];
+  if (code === "operation_busy" && /\bop=connection-(?:library|read)\b/.test(raw)) {
+    baseMessage = "管理器正在处理连接配置，请稍后重试当前操作。";
+  } else if (code === "permission" && /(?:未能关闭目标进程|疑似目标进程正在运行)/.test(raw)) {
+    baseMessage = raw.includes("疑似目标进程")
       ? "无法确认进程所属的安装位置。请从客户端退出后重试。"
-      : "系统拒绝了关闭进程的请求。请从客户端退出后重试。")
-    : code === "permission" && actionPrefix?.startsWith("关闭 ")
-      ? "退出流程遇到访问限制，请核对技术详情后重试。"
-      : FAILURE_COPY[code];
+      : "系统拒绝了关闭进程的请求。请从客户端退出后重试。";
+  } else if (code === "permission" && actionPrefix?.startsWith("关闭 ")) {
+    baseMessage = "退出流程遇到访问限制，请核对技术详情后重试。";
+  }
   const message = actionPrefix ? `${actionPrefix}：${baseMessage}` : baseMessage;
   const detail = raw && raw !== baseMessage && raw !== message ? raw : null;
   return {

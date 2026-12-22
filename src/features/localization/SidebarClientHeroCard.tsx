@@ -6,6 +6,7 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
+import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
@@ -110,6 +111,9 @@ export function SidebarClientHeroCard({
   const clientBusy = lifecycle?.busyByClient?.[client] ?? lifecycle?.busyAction ?? false;
 
   const moreItems: StepMoreMenuItem[] = [];
+  if (isClaude && lifecycle && scan?.claude.appAsarPath) {
+    moreItems.push(...claudeRuntimeMenu(lifecycle.handleClaudeRuntime));
+  }
   if (isLocalized && canRestore) {
     moreItems.push({
       id: "relocalize",
@@ -216,7 +220,7 @@ export function SidebarClientHeroCard({
               )}
               {isClaude && (
                 <>
-                  <span>Claude Code：{scan?.claude.cliDetected ? "已就绪" : "未检测到"}</span>
+                  <span>Claude Code CLI：{scan?.claude.cliDetected ? "已就绪" : "未检测到"}</span>
                   <span>·</span>
                   <span>
                     旧配置检查：{scan?.claude.hasStaleApiKeyHelper ? "发现遗留 apiKeyHelper" : "正常"}

@@ -13,6 +13,7 @@
 | Codex Desktop 汉化 | 已支持从微软商店版或现有目录创建可写便携副本，并完成一键汉化、安全校验与无损还原。 |
 | Claude / Antigravity 汉化 | M2.2–M2.4 自动化验收已签收。Claude 支持主副 ASAR 联合汉化，Antigravity 支持纯 ASAR 汉化并保护用户消息。套件 A 已验证两端重复汉化与逐字节还原。 |
 | 软件安装、更新与分级卸载 | 已实现 `crates/engines/installer` 引擎、Tab 2 界面与桌面端 IPC，支持开放软件清单与摘要信任分离、多源断点续传下载、本地离线压缩包导入、两代便携目录安全切换与中断恢复、独立命令行工具安装与共享 `PATH` 引用计数、系统安装程序意图核对，以及 L1–L4 分级预览与安全卸载（默认保留用户个人配置与聊天记录）。 |
+| Claude Desktop 运行组件 | 安装或更新后按客户端内嵌清单自动准备 Claude Code。受限网络可在「更多安装操作」里导出或导入[签名离线包](docs/design/claude-code-runtime.md)。 |
 | 接口配置与模型核验 | 在桌面 Tab 3 可预览、确认和恢复 Codex、Claude Code、Claude Desktop 的官方订阅与第三方 API 切换。安装桌面版后，可用 `cca://` 深链将线路送到 Tab 3 预览，密钥在桌面输入，切换由用户确认。系统钥匙串保管槽位凭据，锁定发行版只允许指定服务商主机，保留切回官方的入口。Tab 4 提供模型列表、协议与缓存计量、长上下文以及独立基线核验。深度核验须先确认请求预算。[模型核验设计](docs/design/verification.md) |
 
 管理器默认关闭客户端快捷入口。定制构建可启用并导出这些入口。M3A 核心链路已完成收口签收（覆盖 Windows Codex 固定版原侧栏一次配置与线路切换、Claude 远程连接器与 `.mcpb`、Antigravity IDE 状态栏与 App Plugins 账户面板及 Linux WSLg 打包与凭据库），受限宿主未开放接口与跨平台真机边界见[M3A 边界收口说明](docs/roadmap.md#m3a-边界收口说明)。[客户端入口设计与验收](docs/design/client-portal.md#codex-原侧栏的一次配置)

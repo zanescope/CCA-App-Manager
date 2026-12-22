@@ -1,0 +1,180 @@
+use super::*;
+
+#[tokio::test]
+async fn signed_mirror_cache_to_offline_install_and_idempotent_rescan() {
+    let Some(path) = std::env::var_os("CCA_CLAUDE_RUNTIME_FIXTURES") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("Claude-3p");
+    let downloads = root.path().join("Downloads");
+    let state = root.path().join("state");
+    let app = root.path().join("client");
+    for dir in [&downloads, &state.join("downloads"), &app] {
+        fs::create_dir_all(dir).unwrap()
+    }
+    let exe = app.join("Claude.exe");
+    let mut stub = [0u8; 128];
+    stub[..2].copy_from_slice(b"MZ");
+    stub[60] = 64;
+    stub[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    fs::write(&exe, stub).unwrap();
+    let asar = app.join("app.asar");
+    fs::copy(path.join("app.asar"), &asar).unwrap();
+    let guard = crate::path_guard::PathGuard::empty();
+    guard
+        .set_detected_installations(vec![electron_state::InstallTargetFiles {
+            app: "claude".into(),
+            install_root: app,
+            primary_asar: asar.clone(),
+            secondary_asar: None,
+            exe_path: Some(exe),
+            explicit_app_version: None,
+        }])
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        tx_engine::SharedStateRoot::with_base_dir(state.clone()),
+        guard,
+        crate::audit_store::AuditStore::open(root.path().join("audit.jsonl")),
+        crate::default_flavor_id(),
+    );
+    let pin = manifest::discover(&asar, "win32-x64").unwrap();
+    let cache = state
+        .join("downloads")
+        .join(format!("{}.verified", pin.checksum));
+    fs::copy(path.join("win32-x64.zst"), &cache).unwrap();
+    let mut entry = serde_json::to_value(Source::official(&pin).entry).unwrap();
+    entry["sources"] =
+        serde_json::json!([{"kind":"mirror","url":"https://mirror.invalid/package.zst"}]);
+    entry["claudeCodeRelease"] = serde_json::to_value(Release::offline(&path).unwrap()).unwrap();
+    let raw = serde_json::json!({"schemaVersion":1,"publishedAt":"2026-01-01","apps":[entry]})
+        .to_string();
+    let mut req = ClaudeRuntimeRequest {
+        asar_path: asar.display().to_string(),
+        offline_only: false,
+        export: true,
+        manifest_sha256: Some(tx_engine::sha256_hex(raw.as_bytes())),
+        catalog: Some(raw),
+        mirror_prefix: None,
+    };
+    assert_eq!(
+        coord.runtime_source(&req, &pin).unwrap().entry.sources[0].kind,
+        "mirror"
+    );
+    let run = |r| coord.prepare_runtime_in(r, Some(&downloads), vec![home.clone()]);
+    assert!(run(req.clone()).await.unwrap().exported);
+    fs::remove_file(cache).unwrap();
+    req.export = false;
+    req.offline_only = true;
+    req.catalog = None;
+    assert!(!run(req.clone()).await.unwrap().already_ready);
+    assert!(run(req.clone()).await.unwrap().already_ready);
+    req.asar_path = path.join("app.asar").display().to_string();
+    assert!(run(req).await.is_err());
+}
+
+fn test_payload() -> (Pin, Vec<u8>) {
+    let mut bytes = b"\x7fELF\x02\x01".to_vec();
+    bytes.resize(120, 0);
+    bytes[18] = 0x3e;
+    let compressed = zstd::encode_all(bytes.as_slice(), 1).unwrap();
+    (
+        Pin {
+            version: "6.2.19".into(),
+            platform: "linux-x64".into(),
+            archive: "claude.zst",
+            checksum: tx_engine::sha256_hex(&compressed),
+            size: compressed.len() as u64,
+        },
+        compressed,
+    )
+}
+
+#[test]
+fn offline_install_rejects_corruption_and_repairs_only_matching_receipts() {
+    let (pin, bytes) = test_payload();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(pin.archive);
+    let dir = payload::destination(root.path(), &pin).unwrap();
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(payload::snapshot(&path, &pin).is_err());
+    fs::write(&path, vec![1; bytes.len()]).unwrap();
+    assert!(payload::snapshot(&path, &pin).is_err());
+    fs::write(&path, &bytes).unwrap();
+    let mut file = payload::snapshot(&path, &pin).unwrap();
+    fs::write(&path, b"swapped after verification").unwrap();
+    let mut wrong = pin.clone();
+    wrong.platform = "linux-arm64".into();
+    assert!(payload::install(&mut file, &dir, &wrong).is_err());
+    assert!(!dir.exists());
+    payload::install(&mut file, &dir, &pin).unwrap();
+    assert!(payload::ready(&dir, &pin).unwrap());
+    fs::write(dir.join(pin.executable()), b"truncated").unwrap();
+    assert!(!payload::ready(&dir, &pin).unwrap());
+    payload::install(&mut file, &dir, &pin).unwrap();
+    assert!(payload::ready(&dir, &pin).unwrap());
+    fs::write(dir.join(".verified"), b"unrelated").unwrap();
+    assert!(payload::install(&mut file, &dir, &pin).is_err());
+    assert_eq!(fs::read(dir.join(".verified")).unwrap(), b"unrelated");
+}
+
+#[test]
+fn catalog_must_match_the_client_even_if_a_newer_runtime_is_available() {
+    let (pin, _) = test_payload();
+    let source = Source::official(&pin);
+    assert!(source.matches(&source.entry));
+    for field in ["version", "hash", "size", "platform", "id"] {
+        let mut e = source.entry.clone();
+        match field {
+            "version" => e.version = "9.1.2".into(),
+            "hash" => e.sha256 = "aa".repeat(32),
+            "size" => e.size_bytes += 1,
+            "platform" => e.platform = "linux-arm64".into(),
+            _ => e.id = "claude-code".into(),
+        }
+        assert!(!source.matches(&e));
+    }
+}
+
+// Disabled unless the caller explicitly supplies a stock desktop ASAR and official archives.
+// No network, no actual profile writes, no invocation of the downloaded executables.
+#[test]
+fn stock_runtime_offline_roundtrip() {
+    let Some(path) = std::env::var_os("CCA_CLAUDE_RUNTIME_FIXTURES") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let release = Release::offline(&path).unwrap();
+    for platform in [
+        "win32-x64",
+        "win32-arm64",
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-x64",
+        "linux-arm64",
+    ] {
+        let pin = manifest::discover(&path.join("app.asar"), platform).unwrap();
+        release.verify(&pin).unwrap();
+        let mut changed = pin.clone();
+        changed.version = "7.0.1".into();
+        assert!(release.verify(&changed).is_err());
+        assert!(manifest::authenticate(
+            &pin,
+            format!("{} ", release.manifest).as_bytes(),
+            release.signature.as_bytes()
+        )
+        .is_err());
+        let root = tempfile::tempdir().unwrap();
+        let export = root.path().join(pin.folder());
+        release
+            .export(&export, &path.join(format!("{platform}.zst")), &pin)
+            .unwrap();
+        Release::offline(&export).unwrap().verify(&pin).unwrap();
+        let mut file = payload::snapshot(&export.join(pin.archive), &pin).unwrap();
+        let dest = payload::destination(root.path(), &pin).unwrap();
+        payload::install(&mut file, &dest, &pin).unwrap();
+        assert!(payload::ready(&dest, &pin).unwrap());
+        eprintln!("verified {} {platform} {}", pin.version, pin.archive);
+    }
+}

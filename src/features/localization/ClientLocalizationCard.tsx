@@ -77,7 +77,7 @@ export function ClientLocalizationCard({
               <CheckIcon size={14} />
             </span>
             <h3 className="step-heading">汉化增强</h3>
-            <span className="step-summary">{backupPending ? "校验中…" : "已完成汉化"}</span>
+            <span className="step-summary">{backupPending ? "校验中…" : client === "codex" ? "已应用汉化补丁" : "已完成汉化"}</span>
             {localizationHint ? <span className="inline-tip text-warn">{localizationHint}</span> : targetLocale}
           </div>
           <div className="step-inline-actions">

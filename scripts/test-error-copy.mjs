@@ -78,6 +78,13 @@ test("resolveFailure maps raw backend failures to localized primary copy and col
   assert.equal(locked.code, "operation_busy");
   assert.equal(locked.recoverable, true);
   assert.ok(locked.message.includes("另一个操作正在占用该安装目录"));
+  const refreshing = resolveFailure(
+    "target directory is locked by another process (PID 42, flavor=fixture, op=connection-library, tx=refresh)",
+    "Codex 汉化失败",
+  );
+  assert.equal(refreshing.code, "operation_busy");
+  assert.match(refreshing.message, /连接配置/);
+  assert.match(refreshing.detail, /op=connection-library/);
   assert.ok(locked.detail?.includes("pid=4242"));
 
   // Structured Tauri IPC `{ code, message }` error must preserve exact code and NEVER produce `[object Object]`.

@@ -112,6 +112,10 @@ win32ProgidRegistered: boolean,
  */
 userChoiceProgid: string | null, };
 
+export type ClaudeRuntimeRequest = { asarPath: string, offlineOnly: boolean, export: boolean, catalog: string | null, manifestSha256: string | null, mirrorPrefix: string | null, };
+
+export type ClaudeRuntimeStatus = { version: string, platform: string, folder: string, alreadyReady: boolean, exported: boolean, };
+
 export type ClaudeStatusLineApplyResult = { settingsPath: string, command: string, alreadyUpToDate: boolean, };
 
 export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
@@ -450,6 +454,7 @@ export interface IpcCommands {
   open_repository_url: { args: Record<string, never>; result: null };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
+  prepare_claude_runtime: { args: { request: ClaudeRuntimeRequest }; result: ClaudeRuntimeStatus };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
   preview_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction }; result: CodexAccountSidebarPreview };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };

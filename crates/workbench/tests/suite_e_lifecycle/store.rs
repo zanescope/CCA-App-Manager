@@ -2478,6 +2478,15 @@ fn live_official_codex_msix_end_to_end_install_localize_and_restore() {
         .is_file());
 
     assert_eq!(res.relocalize_status, RelocalizeHandoffStatus::Applied);
+    let language = res.localize_result.as_ref().unwrap();
+    assert!(fs::read_to_string(codex_home.join("config.toml"))
+        .unwrap()
+        .contains("localeOverride = \"zh-CN\""));
+    assert!(
+        language.menu_stats.replaced_count > 0
+            || language.i18n_gate.status != adapter_codex::I18nGateStatus::Missing,
+        "no menu or renderer change for a clean official package"
+    );
     let original = load_active_backup(&shared_root.backups_dir_for(&state_dir))
         .unwrap()
         .expect("auto-localization must create a backup");
@@ -2538,6 +2547,8 @@ fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, na
     )
     .unwrap()
     .with_windows_menu()
+    .with_branding("Fixture API", None, None)
+    .unwrap()
     .with_route_switch("test", false, ["gateway.example.com".to_owned()]);
     let launcher = coord
         .resolve_install_target_from_asar("codex", asar)
@@ -2591,6 +2602,7 @@ fn exercise_localized_msix_sidebar(coord: &OperationCoordinator, asar: &Path, na
                 .unwrap();
             assert!(js.contains("https://gateway.example.com/v1/usage"));
             assert!(js.contains("cnyUsage"));
+            assert!(js.contains("Fixture API"));
             let preload = asar_core::open_header(asar)
                 .unwrap()
                 .read_entry_utf8(CODEX_SIDEBAR_PRELOAD_ENTRY)

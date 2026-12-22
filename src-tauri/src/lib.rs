@@ -168,6 +168,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::accept_unverified_version,
             commands::prepare_codex_portable_copy,
             commands::prepare_claude_portable_copy,
+            commands::prepare_claude_runtime,
             commands::inspect_config_plugin,
             commands::preview_codex_account_sidebar,
             commands::apply_codex_account_sidebar,

@@ -581,6 +581,8 @@ export async function runProbeCycle({
       ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
       ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
       ...(target.binaryName ? { binaryName: target.binaryName } : {}),
+      ...(target.id === "claude-code-runtime" && target.claudeCodeRelease
+        ? { claudeCodeRelease: target.claudeCodeRelease } : {}),
       syncedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     };
     nextEntries[slotKey] = stateRecord;

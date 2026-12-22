@@ -94,6 +94,7 @@ fn policy() -> EndpointPolicy {
     EndpointPolicy {
         allow_custom_endpoints: false,
         allowed_hosts: ["gateway.fixture.test".into()].into(),
+        ..Default::default()
     }
 }
 fn profile() -> ProviderProfile {
@@ -208,7 +209,7 @@ fn restricted_flavor_cannot_reuse_a_hidden_profile_key() {
     f.initialize();
     let open = EndpointPolicy {
         allow_custom_endpoints: true,
-        allowed_hosts: Default::default(),
+        ..Default::default()
     };
     let mut p = profile();
     p.base_url = "https://custom.fixture.test/v1".into();
@@ -602,7 +603,7 @@ fn native_profile_library_roundtrip_across_flavors_and_clients() {
     let (root, _) = fixture.shared.install_dir_for(home).unwrap();
     let custom = EndpointPolicy {
         allow_custom_endpoints: true,
-        allowed_hosts: Default::default(),
+        ..Default::default()
     };
     let unlocked = ConnectionEngine {
         vault: &SystemVault,
@@ -696,6 +697,36 @@ fn native_profile_library_roundtrip_across_flavors_and_clients() {
         assert!(SystemVault.get(&slot).unwrap().is_none());
         eprintln!("NATIVE_PROFILE_OK {label} profiles=11 cleanup=true");
     }
+}
+
+#[test]
+fn codex_brand_changes_only_the_provider_label_and_preserves_desktop_locale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = Fixture::at(tmp.path());
+    f.initialize();
+    let path = f.home.join("config.toml");
+    let original = "[desktop]\nlocaleOverride = \"zh-CN\"\n";
+    fs::write(&path, original).unwrap();
+    f.select(Selection::Provider(&profile(), KEY));
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("name = \"CCA\""));
+    f.select(official());
+    f.endpoints.codex_provider_name = Some("  Fixture API  ".into());
+    f.select(Selection::SavedProvider);
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(config["model_provider"].as_str(), Some(CODEX_PROVIDER_ID));
+    assert_eq!(
+        config["model_providers"][CODEX_PROVIDER_ID]["name"].as_str(),
+        Some("Fixture API")
+    );
+    assert_eq!(config["desktop"]["localeOverride"].as_str(), Some("zh-CN"));
+    f.check_thread("original", CODEX_PROVIDER_ID, "original title");
+    f.select(official());
+    assert_file(&path, original.as_bytes());
 }
 
 #[test]
@@ -876,6 +907,7 @@ fn endpoint_raw_syntax_is_checked_before_preview_and_before_generating_native_co
             "[2001:db8::1]".to_owned(),
         ]
         .into(),
+        ..Default::default()
     };
     let engine = f.with_policy(&allowed);
     let mut candidate = profile();

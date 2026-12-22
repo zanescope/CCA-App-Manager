@@ -19,6 +19,7 @@ struct Request {
     flavor: String,
     allow_custom_endpoints: bool,
     allowed_hosts: BTreeSet<String>,
+    codex_provider_name: Option<String>,
     operation: Operation,
 }
 
@@ -78,6 +79,7 @@ fn exchange(input: &[u8]) -> Option<Zeroizing<String>> {
     let endpoints = EndpointPolicy {
         allow_custom_endpoints: request.allow_custom_endpoints,
         allowed_hosts: request.allowed_hosts,
+        codex_provider_name: request.codex_provider_name,
     };
     let engine = ConnectionEngine {
         shared: &shared,

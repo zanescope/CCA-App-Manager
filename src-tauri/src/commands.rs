@@ -1917,6 +1917,19 @@ pub fn recover_connection_switch(
 }
 
 #[tauri::command(async)]
+pub async fn prepare_claude_runtime(
+    request: workbench::ClaudeRuntimeRequest,
+    state: State<'_, AppState>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<workbench::ClaudeRuntimeStatus> {
+    state
+        .coordinator
+        .prepare_claude_runtime(request, desktop.downloads_dir())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
 pub fn prepare_claude_portable_copy(
     source_root: String,
     dest_root: Option<String>,

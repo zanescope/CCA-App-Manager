@@ -89,8 +89,9 @@ pub use coordinator::{
     AntigravityPortalApplyResult, AntigravityPortalExtras, AntigravityPortalRemoveResult,
     AntigravityPortalRouteState, AntigravityPortalWebAction, ClaudePortableCloneReport,
     ClaudePortalApplyResult, ClaudePortalExtras, ClaudePortalRemoveResult, ClaudePortalWebAction,
-    ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult, CodexAccountSidebarAction,
-    CodexAccountSidebarPreview, CodexNativeMcpInstallReport, LaunchDesktopAppReport,
+    ClaudeRuntimeRequest, ClaudeRuntimeStatus, ClaudeStatusLineApplyResult,
+    ClaudeStatusLineRemoveResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
+    CodexNativeMcpInstallReport, LaunchDesktopAppReport,
 };
 pub use deep_clean::{
     DeepCleanCategory, DeepCleanExecutionReport, DeepCleanFailure, DeepCleanItemKind,

@@ -85,7 +85,7 @@ export function useWorkbench(privacyMode = false) {
   });
   const localization = useLocalization({
     compatibilityRevision: lifecycle.compatibility?.report?.revision,
-    onStatus: (msg) => publishStatus("localization", msg, { scope: inferLocalizationScope(msg) }),
+    onStatus: (msg, options) => publishStatus("localization", msg, { scope: inferLocalizationScope(msg), ...options }),
     clearCloseFailure: (client, message) => clearOwnedStatus(`localization:${client}`, message),
     refreshAll: lifecycle.refreshAll,
     applyClaudeSnapshot: (result) => {

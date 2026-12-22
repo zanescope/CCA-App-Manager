@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-function localizeCodexRenderer(locale, messages) {
+function localizeCodexRenderer(locale, messages, providerChunk, providerId, dependency) {
   "use strict";
+  providerId ??= "HHvo";
+  dependency ??= "hZax";
   if (!process.isMainFrame || location.protocol !== "app:" || location.hostname !== "-") return;
   // These three small ES modules assemble the official dictionaries. Import
   // the selected module before the renderer requests its async factory.
@@ -9,12 +11,41 @@ function localizeCodexRenderer(locale, messages) {
     "zh-TW": ["635003.9bdba25cff.js", "tsNP"],
     "zh-HK": ["978739.f25b0151eb.js", "H1VU"],
   };
-  const [file, id] = loaders[locale];
+  const [file, id] = loaders[locale] ?? [null, null];
   const { contextBridge } = require("electron");
   if (!contextBridge.executeInMainWorld) return;
   contextBridge.executeInMainWorld({
-    args: ["app://-/assets/async/" + file, id, messages],
-    func: function installLocale(url, id, labels) {
+    args: [file && "app://-/assets/async/" + file, id, messages, "app://-/assets/async/" + providerChunk, providerId, dependency],
+    func: function installLocale(url, id, labels, providerUrl, providerId = "HHvo", dependency = "hZax") {
+      // The split renderer defaults to English without a remote flag response,
+      // even when desktop.localeOverride selects a bundled Chinese dictionary.
+      // Only the reviewed locale provider gets this local language switch.
+      // Keep its preference resolution, message loader and other settings intact.
+      if (providerUrl) import(providerUrl).then(({ __webpack_modules__: factories }) => {
+        const provider = factories?.[providerId];
+        if (typeof provider !== "function" ||
+            !Object.getOwnPropertyDescriptor(factories, providerId)?.writable) return;
+        const source = Function.prototype.toString.call(provider);
+        if (!source.includes('("' + dependency + '")') || !source.includes('.O("72216192")') ||
+            !source.includes('?.get("enable_i18n",!1)') || !source.includes(".CG.localeOverride") ||
+            !source.includes('?.get("locale_source","IDE")')) return;
+        factories[providerId] = function (module, exports, load) {
+          const local = Object.setPrototypeOf(function request(dep) {
+            const lib = load(dep);
+            if (dep !== dependency || typeof lib?.O !== "function") return lib;
+            return { O(key) {
+              const settings = lib.O(key);
+              if (key !== "72216192") return settings;
+              return { get(name, fallback) {
+                if (name === "enable_i18n") return true;
+                return settings?.get(name, fallback);
+              } };
+            } };
+          }, load);
+          return provider.call(this, module, exports, local);
+        };
+      }).catch(() => { /* Keep the stock provider on an unrecognized renderer. */ });
+
       function tokenCounts(runtime) {
         // 26.1212.32238. These factories' compact decimal calls are exclusively
         // for token counts. Leave generic charts, credits and exact bills alone.
@@ -111,6 +142,8 @@ function localizeCodexRenderer(locale, messages) {
         };
       }
 
+      // Discovered bundles rely entirely on their own dictionary and number formatters.
+      if (!url) return;
       import(url).then(({ __webpack_modules__: factories }) => {
         const original = factories?.[id];
         if (typeof original !== "function") return;

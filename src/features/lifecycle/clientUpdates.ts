@@ -316,28 +316,38 @@ export function evaluateClientUpdate(
   // of the binary's internal package.json version (e.g., stale mirror package or Store already at
   // latest):
   // - Always honor an explicit Store/mirror verification match (`confirmedUpToDateShas`).
-  // - For non-Store portable entries (no `systemProductId`), if the active managed install root
-  //   already installed this exact `remoteEntry.sha256`, mark it up-to-date with a clear note.
+  // - A first Windows install may have unpacked the MSIX into a portable copy.
+  //   Require its actual Electron version, active root and archive digest to
+  //   match. Never infer the state of a registered Store app from that copy.
   if (status === "update-available" && remoteEntry) {
     const remoteSha = remoteEntry.sha256.toLowerCase();
     const confirmedSha = options?.confirmedUpToDateShas?.[client]?.toLowerCase();
     const activeRoot = normalizePathForCompare(info?.installRoot);
     const isStoreBacked = Boolean(remoteEntry.systemProductId) || isCodexStoreEntry;
+    const portableMsix = isCodexStoreEntry && installKind === "portable" && !installedPackageVersion;
     const sameManagedSha =
-      !isStoreBacked &&
+      (!isStoreBacked || portableMsix) &&
+      /^[a-f0-9]{64}$/.test(remoteSha) &&
       Boolean(activeRoot) &&
       options?.managedInstalls?.some((rec) => {
         if (clientKeyForAppId(rec.appId) !== client) return false;
+        if (portableMsix && (
+          rec.installMethod !== "portable-zip" || !appVersion || rec.version !== appVersion
+        )) return false;
         if ((rec.artifactSha256 ?? "").toLowerCase() !== remoteSha) return false;
         return normalizePathForCompare(rec.installRoot) === activeRoot;
       });
     if (packageOrder === null && (confirmedSha === remoteSha || sameManagedSha)) {
       status = "up-to-date";
-      versionNote = isCodexStoreEntry
-        ? "微软商店暂无更高版本的安装包。"
-        : localVersion
+      if (portableMsix && sameManagedSha) {
+        versionNote = `当前便携副本 v${appVersion} 已安装该线路提供的安装包。`;
+      } else if (isCodexStoreEntry) {
+        versionNote = "微软商店暂无更高版本的安装包。";
+      } else {
+        versionNote = localVersion
           ? `镜像目录标称 v${latestVersion}，当前实际版本为 v${localVersion}（已是该源最新包）`
           : "当前已安装该源最新安装包";
+      }
     }
   }
 

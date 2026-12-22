@@ -1,7 +1,14 @@
 import type { LocalizationController } from "./useLocalization";
-import type { AllAppsScanReport, ClientCompatibility, CompatibilityReport, TargetApp } from "../../shared/ipc";
+import type { AllAppsScanReport, ClientCompatibility, CodexLocalizeResult, CompatibilityReport, TargetApp } from "../../shared/ipc";
 
 export type ClientKey = TargetApp;
+
+export function codexLanguageWarning(result: CodexLocalizeResult | null) {
+  if (!result) return;
+  if (result.localeStatus === "skipped-user-modified") return "modified";
+  if (result.localeStatus === "disabled") return "disabled";
+  if (result.i18nGate?.status === "missing" && result.menuStats.replacedCount === 0) return "unverified";
+}
 
 export function currentCompatibility(
   client: ClientKey, scan: AllAppsScanReport | null, report?: CompatibilityReport | null,

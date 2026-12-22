@@ -19,6 +19,11 @@ impl BuildFlavor {
         workbench::EndpointPolicy {
             allow_custom_endpoints: self.allow_custom_endpoints,
             allowed_hosts: self.allowed_endpoint_hosts.iter().cloned().collect(),
+            codex_provider_name: self
+                .client_portal
+                .as_ref()
+                .filter(|portal| portal.clients.codex)
+                .map(|portal| portal.display_name.clone()),
         }
     }
 }

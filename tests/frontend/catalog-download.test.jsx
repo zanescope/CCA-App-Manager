@@ -1722,6 +1722,25 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
     ],
   });
   expect(storeEval.byClient.codex.status).toBe("update-available");
+
+  const msix = {
+    ...manifest,
+    apps: [{ ...storeManifestWithoutId.apps[0], version: "26.1215.22330", systemProductId: "store" }],
+  };
+  const record = {
+    appId: "codex", installRoot: scan.codex.installRoot, version: "26.1212.42035",
+    artifactSha256: sha, installMethod: "portable-zip",
+  };
+  const portable = { ...scan, codex: { ...scan.codex, appVersion: record.version } };
+  const evaluate = (fields, snapshot = portable) => evaluateAllClientUpdates(snapshot, msix, "windows-x64", {
+    managedInstalls: [{ ...record, ...fields }],
+  }).byClient.codex;
+  expect(evaluate({}).status).toBe("up-to-date");
+  expect(evaluate({}).versionNote).toContain("便携副本");
+  expect(evaluate({ version: "26.1209.22210" }).status).toBe("update-available");
+  expect(evaluate({ installRoot: "D:/Other" }).status).toBe("update-available");
+  expect(evaluate({ artifactSha256: "a".repeat(64) }).status).toBe("update-available");
+  expect(evaluate({}, { ...portable, codexMsixPackageVersion: "26.1209.4107.0" }).status).toBe("update-available");
 });
 
 test("updating Antigravity keeps Codex buttons enabled, completes both concurrently, and preserves scoped notices", async () => {

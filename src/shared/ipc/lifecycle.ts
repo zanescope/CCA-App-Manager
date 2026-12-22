@@ -2,6 +2,8 @@ import type {
   CachedCatalogArtifact,
   CatalogDownloadResult,
   ClaudePortableCloneReport,
+  ClaudeRuntimeRequest,
+  ClaudeRuntimeStatus,
   CloseAppProcessesReport,
   CodexArchiveInstallResult,
   CodexPortableCloneReport,
@@ -32,6 +34,10 @@ export async function prepareCodexPortableCopy(
     sourceRoot,
     destRoot: destRoot ?? null,
   });
+}
+
+export async function prepareClaudeRuntime(request: ClaudeRuntimeRequest): Promise<ClaudeRuntimeStatus> {
+  return invokeCommand("prepare_claude_runtime", { request });
 }
 
 export async function prepareClaudePortableCopy(

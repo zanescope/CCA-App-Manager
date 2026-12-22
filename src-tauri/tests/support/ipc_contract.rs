@@ -246,6 +246,8 @@ pub fn generated() -> String {
         ClaudePortalApplyResult,
         ClaudePortalRemoveResult,
         ClaudePortableCloneReport,
+        ClaudeRuntimeRequest,
+        ClaudeRuntimeStatus,
         ClaudeProtocolApplyResult,
         ClientProtocolStatus,
         ClaudeStatusLineApplyResult,

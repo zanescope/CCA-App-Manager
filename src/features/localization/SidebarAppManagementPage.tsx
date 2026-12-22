@@ -452,8 +452,8 @@ export function SidebarAppManagementPage({
                             : "Codex CLI 未检测"
                           : focusedClient === "claude"
                             ? scan?.claude.cliDetected
-                              ? "Claude Code 已就绪"
-                              : "Claude Code 未检测"
+                              ? "Claude Code CLI 已就绪"
+                              : "Claude Code CLI 未检测"
                             : `缓存目录 ${scan?.antigravity.cacheDirsFound ?? 0} 处`}
                       </span>
                     </div>

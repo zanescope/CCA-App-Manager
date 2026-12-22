@@ -8,12 +8,30 @@ import path from "node:path";
 import test from "node:test";
 
 import { buildCatalogArtifacts } from "../mirror-kit/scripts/lib/catalog.mjs";
+import { runtimeTargets } from "./claude-runtime-targets.mjs";
 import { buildS3TargetUrl, presignS3GetUrl, signS3Request } from "../mirror-kit/scripts/lib/sigv4.mjs";
 import { parseSparkleAppcast } from "../mirror-kit/scripts/lib/sparkle.mjs";
 import { parseElectronUpdaterYaml, runProbeCycle } from "../mirror-kit/scripts/probe-upstream.mjs";
 import { uploadFileToS3 } from "../mirror-kit/scripts/sync-s3.mjs";
 import { handleRequest, parseSingleByteRange, validateObjectKey } from "../mirror-kit/worker/download-router.mjs";
 import { dispatchAllTargets } from "../mirror-kit/worker/github-dispatcher.mjs";
+
+test("Claude Desktop mirror carries the exact signed release and the macOS bundles", () => {
+  const release = JSON.parse(fs.readFileSync(new URL("../tests/fixtures/claude-code-release.json", import.meta.url)));
+  const { manifest, signature } = release;
+  const targets = runtimeTargets(manifest, signature);
+  const signed = JSON.parse(manifest);
+  assert.equal(targets.length, 6);
+  const mac = targets.find(t => t.platform === "macos-arm64");
+  assert.equal(mac.sha256, signed.platforms["darwin-arm64"].bundle.checksum);
+  assert.ok(mac.url.endsWith("/darwin-arm64/claude.app.tar.zst"));
+  assert.equal(targets.find(t => t.platform === "windows-x64").sha256, signed.platforms["win32-x64"].checksum);
+  const entries = targets.map(t => ({...t, fileName: t.platform + ".zst"}));
+  const out = buildCatalogArtifacts({ entries, githubRepo: "test/repo" });
+  assert.deepEqual(JSON.parse(out.catalogJson).apps[0].claudeCodeRelease, release);
+  assert.throws(() => runtimeTargets(manifest + " ", signature), /signature/);
+  assert.throws(() => buildCatalogArtifacts({ entries: [{ ...entries[0], version: "0.1" }], githubRepo: "test/repo" }), /metadata/);
+});
 
 test("both catalog generators support ARM64 slots and validate explicit sources", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-catalog-"));

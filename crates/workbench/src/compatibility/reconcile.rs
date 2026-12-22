@@ -340,23 +340,29 @@ impl RunState {
         // as manual operations. Never close a client or accept a new local baseline.
         let mut changed = false;
         if let Some(language) = language {
-            if let Err(error) = recovery::apply(
+            match recovery::apply(
                 &history,
                 version,
                 run.feed.revision,
                 recovery::Feature::Language(language.clone()),
                 || run.localize(&target, app, language),
             ) {
-                status.localization = failed_state(&error).into();
-                if plugin {
-                    status.plugin = "deferred".into();
+                Ok(Some(notice)) => {
+                    status.localization = "deferred".into();
+                    status.message = Some(notice.into());
                 }
-                status.message =
-                    Some("自动汉化未完成，已暂停后续操作，请检查客户端和备份。".into());
-                self.retry.insert(app, (stamp, Instant::now()));
-                return Ok(false);
+                Ok(None) => status.localization = "restored".into(),
+                Err(error) => {
+                    status.localization = failed_state(&error).into();
+                    if plugin {
+                        status.plugin = "deferred".into();
+                    }
+                    status.message =
+                        Some("自动汉化未完成，已暂停后续操作，请检查客户端和备份。".into());
+                    self.retry.insert(app, (stamp, Instant::now()));
+                    return Ok(false);
+                }
             }
-            status.localization = "restored".into();
             changed = true;
         }
         if let Some(choice) = intent.plugin.filter(|_| plugin) {
@@ -464,7 +470,7 @@ impl Run<'_> {
         target: &InstallTargetFiles,
         app: TargetApp,
         language: &Language,
-    ) -> Result<(), WorkbenchError> {
+    ) -> Result<Option<&'static str>, WorkbenchError> {
         if !language.locale.is_bundled() {
             return Err(WorkbenchError::precondition(
                 "此发行版未包含原有的汉化语言。",
@@ -487,7 +493,7 @@ impl Run<'_> {
                     verifier.as_ref(),
                     self.process,
                 )
-                .map(|_| ()),
+                .map(|result| result.language_notice()),
             TargetApp::Claude => self
                 .coordinator
                 .execute_guarded_claude_localize(
@@ -500,7 +506,7 @@ impl Run<'_> {
                     verifier.as_ref(),
                     self.process,
                 )
-                .map(|_| ()),
+                .map(|_| None),
             TargetApp::Antigravity => self
                 .coordinator
                 .execute_guarded_antigravity_localize(
@@ -515,7 +521,7 @@ impl Run<'_> {
                     verifier.as_ref(),
                     self.process,
                 )
-                .map(|_| ()),
+                .map(|_| None),
         }
     }
 }

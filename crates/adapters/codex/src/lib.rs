@@ -22,6 +22,7 @@ pub use asar_patch::{
     build_codex_asar_patch_spec, patch_i18n_gate_source, patch_js_menu_literals,
     plan_codex_asar_file, CodexAsarPatchPlan, I18nGateResult, I18nGateStatus, JsLiteralPatchStats,
 };
+mod split_renderer;
 pub use launch::{
     build_codex_portable_command, detect_app_contained_core, detect_app_contained_core_in_parsed,
     find_bundled_codex_cli, format_portable_launch_config, has_launcher_pe_section,
@@ -47,6 +48,7 @@ pub use portable::{
     verify_codex_portable_destination_with_trusted_blockmap, CodexPortableCloneReport,
     ExpectedCodexPortableDigest, ValidatedCodexSource, VerifiedCodexDestination,
 };
+pub use split_renderer::adapt_split_renderer;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodexError {

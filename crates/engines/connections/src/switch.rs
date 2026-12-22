@@ -70,6 +70,8 @@ impl<'a> From<Selection<'a>> for ProfileChoice<'a> {
 pub struct EndpointPolicy {
     pub allow_custom_endpoints: bool,
     pub allowed_hosts: BTreeSet<String>,
+    /// Display label from the build policy, independent of the history provider ID.
+    pub codex_provider_name: Option<String>,
 }
 impl EndpointPolicy {
     fn check(&self, profile: &ProviderProfile) -> Result<()> {
@@ -170,19 +172,9 @@ impl ConnectionEngine<'_> {
         tx: &str,
         operation: &str,
     ) -> Result<tx_engine::TargetLockGuard> {
-        let acquire = || {
-            self.shared
-                .try_acquire_lock(&scope.home, self.flavor, tx, operation)
-        };
-        for delay_ms in [10, 20, 40, 80, 120, 160] {
-            match acquire() {
-                Err(tx_engine::TxError::TargetLocked { .. }) => {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                result => return Ok(result?),
-            }
-        }
-        Ok(acquire()?)
+        Ok(self
+            .shared
+            .acquire_lock_waiting_for(&scope.home, self.flavor, tx, operation, |_| true)?)
     }
 
     fn observed_desktop_slot(&self, scope: &Scope, saved: Option<&Saved>) -> Result<Option<Slot>> {
@@ -888,16 +880,19 @@ impl ConnectionEngine<'_> {
                 dormant_gateway.take()
             };
             let official_entry = scope.read_desktop_applied_entry(&official)?;
-            let files = profiles::provider_with_dormant_gateway(
+            let files = profiles::render_provider(
                 scope.client,
                 &official,
                 profile,
                 key,
-                saved
-                    .as_ref()
-                    .map(|previous| (&previous.applied, previous.key.as_str())),
-                dormant.as_ref(),
-                official_entry.as_deref().map(Vec::as_slice),
+                profiles::ProviderContext {
+                    previous: saved
+                        .as_ref()
+                        .map(|previous| (&previous.applied, previous.key.as_str())),
+                    dormant: dormant.as_ref(),
+                    applied_entry: official_entry.as_deref().map(Vec::as_slice),
+                    codex_provider_name: self.endpoints.codex_provider_name.as_deref(),
+                },
             )?;
             next = Some(Saved {
                 profile: profile.clone(),

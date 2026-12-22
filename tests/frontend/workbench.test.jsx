@@ -1878,6 +1878,37 @@ test("a failed MSIX recovery still refreshes the already created portable copy",
   expect(refreshAll).toHaveBeenCalledWith(true);
 });
 
+test.each([
+  ["skipped-user-modified", "patched", "保留当前选择"],
+  ["disabled", "patched", "未写入语言设置"],
+  ["applied", "missing", "未检测到可调整的语言开关"],
+  ["already-applied", "already-enabled", "无需重复替换"],
+])("Codex localization reports %s / %s accurately for either install path", async (localeStatus, status, text) => {
+  const onStatus = vi.fn();
+  let actions;
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll: vi.fn(async () => {}) });
+    return null;
+  }
+  ipc.localizeCodex.mockResolvedValue({
+    localeStatus, i18nGate: { status }, menuStats: { replacedCount: 0 },
+  });
+  ipc.prepareCodexPortableCopy.mockResolvedValue({
+    asarPath: "portable/app.asar", destRoot: "portable", appVersion: "26.1212.42035",
+  });
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  for (const run of [
+    () => actions.handleLocalizeCodex("portable/app.asar", "portable"),
+    () => actions.handleOneClickLocalizeMsixCodex("store"),
+  ]) {
+    await act(async () => run());
+    const [message, options] = onStatus.mock.lastCall;
+    expect(message).toContain(text);
+    expect(message).not.toMatch(/汉化完成|替换 0/);
+    if (status !== "already-enabled") expect(options).toMatchObject({ level: "warning", persist: true });
+  }
+});
+
 test("Codex localization reports sealed plugin manifests only for macOS applications", async () => {
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});

@@ -44,6 +44,14 @@ export function catalogEntry(raw, seenSlots) {
   if (raw.releaseNotesUrl) appEntry.releaseNotesUrl = String(raw.releaseNotesUrl).trim();
   if (raw.systemProductId) appEntry.systemProductId = String(raw.systemProductId).trim();
   if (raw.binaryName) appEntry.binaryName = String(raw.binaryName).trim();
+  if (id === "claude-code-runtime" && raw.claudeCodeRelease) {
+    const { manifest, signature } = raw.claudeCodeRelease;
+    if (typeof manifest !== "string" || typeof signature !== "string" ||
+        manifest.length + signature.length > 128 * 1024 || JSON.parse(manifest).version !== version) {
+      throw new Error("Invalid Claude Code release metadata");
+    }
+    appEntry.claudeCodeRelease = { manifest, signature };
+  }
   return appEntry;
 }
 

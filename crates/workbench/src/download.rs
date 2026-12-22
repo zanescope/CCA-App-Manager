@@ -348,7 +348,7 @@ pub(crate) fn resolve_with_mirror_prefix_with_policy(
     Ok(combined)
 }
 
-fn resolve_with_mirror_prefix(
+pub(crate) fn resolve_with_mirror_prefix(
     target_url: &str,
     mirror_prefix: Option<&str>,
 ) -> Result<String, WorkbenchError> {
@@ -686,7 +686,7 @@ impl OperationCoordinator {
     }
 
     // Keep the slot locked in the caller until any export and evidence writes finish.
-    async fn download_catalog_entry(
+    pub(crate) async fn download_catalog_entry(
         &self,
         entry: &CatalogAppEntry,
         allowed_redirect_hosts: &[String],

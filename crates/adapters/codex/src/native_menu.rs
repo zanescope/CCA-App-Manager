@@ -87,10 +87,13 @@ pub(super) fn reviewed_menu(
     // Re-localization plans from the verified active backup. On 26.1212 the
     // backup and the installation differ only in three CCA portal files.
     // Both share the exact same preload, native locales and reviewed modules.
-    let (accepted, modules): (&[&str], _) = match version.as_deref() {
+    // These 26.1212 builds share all seven modules, the preload, the locale
+    // dictionaries and the provider factory. The containing chunk was renamed.
+    let (accepted, modules, provider_chunk): (&[&str], _, _) = match version.as_deref() {
         Some("26.1209.22210") => (
             &["69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6"],
             MODULES_1209,
+            None,
         ),
         Some("26.1212.32238") => (
             &[
@@ -98,6 +101,12 @@ pub(super) fn reviewed_menu(
                 "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
             ],
             MODULES_1212,
+            Some("785732.dc176e03e0.js"),
+        ),
+        Some("26.1212.42035") => (
+            &["3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e"],
+            MODULES_1212,
+            Some("785732.d12e4064ba.js"),
         ),
         _ => return Ok(None),
     };
@@ -185,14 +194,16 @@ pub(super) fn reviewed_menu(
             serde_json::to_string(&labels)?
         ));
     }
-    if version.as_deref() == Some("26.1212.32238") {
+    let mut renderer_patched = false;
+    if let Some(chunk) = provider_chunk {
         if let Some(labels) = preload_messages("ui.renderer.", pack, &builtin) {
             script.push_str(&format!(
-                "\n;({})(\"{}\",{});\n",
+                "\n;({})(\"{}\",{},\"{chunk}\");\n",
                 include_str!("renderer_locale.js"),
                 pack.locale.as_str(),
                 serde_json::to_string(&labels)?
             ));
+            renderer_patched = true;
         }
     }
     if !script.is_empty() {
@@ -213,9 +224,13 @@ pub(super) fn reviewed_menu(
         menu_stats: stats,
         patched_entries: patched,
         i18n_gate: I18nGateResult {
-            status: I18nGateStatus::Missing,
-            changed_count: 0,
-            recognized_count: 0,
+            status: if renderer_patched {
+                I18nGateStatus::Patched
+            } else {
+                I18nGateStatus::Missing
+            },
+            changed_count: usize::from(renderer_patched),
+            recognized_count: usize::from(renderer_patched),
             ambiguous_count: 0,
         },
         analysis_degradations: Vec::new(),

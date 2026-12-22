@@ -55,7 +55,9 @@ pub(crate) fn claude_desktop_homes() -> Vec<PathBuf> {
     }
 }
 
-fn select_desktop_home(candidates: &[PathBuf]) -> Result<Option<PathBuf>, WorkbenchError> {
+pub(super) fn select_desktop_home(
+    candidates: &[PathBuf],
+) -> Result<Option<PathBuf>, WorkbenchError> {
     let mut existing = None;
     for path in candidates {
         match std::fs::symlink_metadata(path) {
