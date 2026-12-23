@@ -329,6 +329,44 @@ impl PostCommitSync for Materialize<'_> {
         guarded(|| self.apply(payload))
     }
 }
+
+// Recognize a key-only edit by replaying the exact transformation. This also
+// covers committed transactions from builds which did not tag key changes.
+impl Intent {
+    pub(super) fn codex_key_only(&self, saved: &Saved) -> bool {
+        if self.target.slot != Slot::Provider
+            || self.migrate_history
+            || self.target.format != Format::V1
+            || self.target.staged_provider.is_some()
+            || self.dormant_gateway.is_some()
+            || self.displaced_gateway.is_some()
+            || self.before == self.after
+            || self.after != saved.applied
+        {
+            return false;
+        }
+        let mut preview = self.before.clone();
+        profiles::replace_portal_key(Client::Codex, &mut preview, &saved.profile, &saved.key)
+            .is_ok()
+            && preview == self.after
+    }
+
+    fn merge_codex_key(&mut self, live: &ProfileFiles, saved: &Saved) -> Result<()> {
+        let now = profiles::portal_config_identity(live)?;
+        let mut merged = live.clone();
+        if now == profiles::portal_config_identity(&self.before)? {
+            profiles::replace_portal_key(Client::Codex, &mut merged, &saved.profile, &saved.key)?;
+        } else if now != profiles::portal_config_identity(&self.after)? {
+            return Err(Error::Conflict);
+        }
+        // Never write an auth file or unrelated settings from the snapshot.
+        for (target, source) in [(&mut self.before, live), (&mut self.after, &merged)] {
+            target.insert("config.toml".into(), source["config.toml"].clone());
+        }
+        Ok(())
+    }
+}
+
 impl Materialize<'_> {
     fn apply(&self, payload: &serde_json::Value) -> Result<()> {
         (self.closed)()?;
@@ -365,6 +403,15 @@ impl Materialize<'_> {
         let live = scope.read_profiles()?;
         if !live.keys().eq(intent.before.keys()) || !live.keys().eq(intent.after.keys()) {
             return Err(Error::Invalid);
+        }
+        if scope.client == Client::Codex
+            && intent.target.slot == Slot::Provider
+            && !intent.migrate_history
+        {
+            let saved: Saved = scope.secret(self.vault, &tx, "slot")?;
+            if intent.codex_key_only(&saved) {
+                intent.merge_codex_key(&live, &saved)?;
+            }
         }
         if self.recovering && scope.client == Client::Codex {
             let name = "auth.json";

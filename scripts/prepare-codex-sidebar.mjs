@@ -16,7 +16,7 @@ if (process.platform === 'win32' && process.arch === 'x64') {
 const flavorFile = process.env.CCA_FLAVOR_CONFIG;
 if (process.platform === 'win32' && process.arch === 'x64' && flavorFile) {
   const flavor = JSON.parse(readFileSync(resolve(workspace, 'src-tauri', flavorFile), 'utf8'));
-  if (flavor.clientPortal?.enabled === true && flavor.clientPortal.codexInProcessSidebar === true) {
+  if (flavor.clientPortal?.enabled === true) {
     const result = spawnSync('cargo', ['build', '--locked', '--release', '-p', 'codex-sidebar-native',
       '--target-dir', resolve(workspace, 'target')], { cwd: workspace, stdio: 'inherit', windowsHide: true });
     if (result.status !== 0) process.exit(result.status ?? 1);

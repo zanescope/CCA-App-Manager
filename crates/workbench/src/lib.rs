@@ -80,7 +80,7 @@ pub use config_health::{
 pub use connections::{
     vault::{CredentialVault, SystemVault},
     Client as ConnectionClient, ConnectionError, ConnectionStatus, EndpointPolicy, OfficialProfile,
-    PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry, ProviderProfile,
+    PortalKeyTarget, PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry, ProviderProfile,
     SavedConnectionProfile, SecretBytes, Selection as ConnectionSelection, Slot as ConnectionSlot,
     SwitchPreview,
 };

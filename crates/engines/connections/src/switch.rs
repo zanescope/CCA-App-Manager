@@ -25,7 +25,7 @@ mod storage;
 pub use codex_live::{CodexHistorySummary, CodexHistorySyncResult, CodexLiveCommit, CodexLiveEdit};
 pub use preview::FieldChange;
 pub use probe::{PortalProbeContext, PortalProbeCredential};
-pub use provider_library::SavedConnectionProfile;
+pub use provider_library::{PortalKeyTarget, SavedConnectionProfile};
 pub use storage::require_no_pending_switch;
 use storage::*;
 type Result<T> = std::result::Result<T, Error>;
@@ -302,6 +302,18 @@ impl ConnectionEngine<'_> {
         api_key: &str,
         entry: Option<ProfileEntry<'_>>,
     ) -> Result<ConnectionStatus> {
+        self.save_checked(home, client, profile, api_key, entry, None)
+    }
+
+    fn save_checked(
+        &self,
+        home: &Path,
+        client: Client,
+        profile: &ProviderProfile,
+        api_key: &str,
+        entry: Option<ProfileEntry<'_>>,
+        target: Option<&PortalKeyTarget>,
+    ) -> Result<ConnectionStatus> {
         let public_host = self.stage_provider(profile, api_key)?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection");
@@ -312,6 +324,12 @@ impl ConnectionEngine<'_> {
         self.require_settled_library(&scope)?;
         let active = scope.active()?;
         let before = active.clone();
+        if let Some(target) = target {
+            self.check_key_target(&scope, target)?;
+            if active.slot != Slot::Official {
+                return Err(Error::Conflict);
+            }
+        }
         let edit = entry
             .map(|entry| self.plan_library_edit(&scope, entry, profile, api_key, false))
             .transpose()?;
@@ -1018,6 +1036,28 @@ impl ConnectionEngine<'_> {
         closed: &dyn Fn() -> Result<()>,
         commit: &dyn Fn() -> Result<()>,
     ) -> Result<Slot> {
+        self.commit_checked(
+            home,
+            client,
+            choice.into(),
+            Some(confirmation),
+            None,
+            closed,
+            commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_checked(
+        &self,
+        home: &Path,
+        client: Client,
+        choice: ProfileChoice<'_>,
+        confirmation: Option<&str>,
+        repair: Option<&PortalKeyTarget>,
+        closed: &dyn Fn() -> Result<()>,
+        commit: &dyn Fn() -> Result<()>,
+    ) -> Result<Slot> {
         closed()?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection");
@@ -1027,11 +1067,20 @@ impl ConnectionEngine<'_> {
         if !scope.has_pending()? {
             self.settle_library(&scope, None)?;
         }
-        let ProfileChoice { selection, entry } = choice.into();
-        let mut planned = self.plan(&scope, selection, false)?;
-        if planned.preview.confirmation != confirmation {
-            return Err(Error::Conflict);
-        }
+        let ProfileChoice { selection, entry } = choice;
+        let mut planned = match (repair, selection) {
+            (Some(target), Selection::Provider(_, key)) => {
+                self.key_only_plan(&scope, target, key)?
+            }
+            (None, _) => {
+                let plan = self.plan(&scope, selection, false)?;
+                if Some(plan.preview.confirmation.as_str()) != confirmation {
+                    return Err(Error::Conflict);
+                }
+                plan
+            }
+            _ => return Err(Error::Invalid),
+        };
         let edit = match (entry, selection) {
             (Some(entry), Selection::Provider(profile, key)) => {
                 Some(self.plan_library_edit(&scope, entry, profile, key, true)?)
@@ -1189,6 +1238,11 @@ impl ConnectionEngine<'_> {
             };
             if discard {
                 self.finish_switch(&scope, &lock, &pending, false)?;
+            } else if repair.is_some() && client == Client::Codex && scope.has_pending()? {
+                // Keep the outer profile lock. Only replay this committed key
+                // update, never repeat validation or launch a second switch.
+                drop(lock);
+                return self.recover_switch_locked(&scope, &pending, closed, true);
             }
         }
         outcome
@@ -1218,7 +1272,59 @@ impl ConnectionEngine<'_> {
             closed()?;
             return self.finish_codex_live(&scope, pending, true);
         }
-        let lock = scope.wal_lock(self.flavor, &pending)?;
+        self.recover_switch_locked(&scope, &pending, closed, false)
+    }
+
+    // This entry point is for the running Codex portal. A general switch,
+    // migration or unpublished transaction still requires normal recovery.
+    pub fn codex_portal_status(&self, home: &Path) -> Result<ConnectionStatus> {
+        let scope = Scope::new(self.shared, home, Client::Codex)?;
+        if scope.has_pending()? {
+            let tx = tx_engine::next_tx_id("portal-key-recovery");
+            let _outer = self.acquire_read_lock(&scope, &tx, "connection-read")?;
+            scope.require_other_idle()?;
+            if let Some(bytes) = read(&scope.dir.join("pending.json"))? {
+                let pending = Pending::parse(&bytes)?;
+                if pending.format == Format::V1 {
+                    // If the route was independently edited, leave the marker
+                    // intact and let status report that recovery is required.
+                    let _ = self.recover_switch_locked(&scope, &pending, &|| Ok(()), true);
+                }
+            }
+        }
+        self.status(home, Client::Codex)
+    }
+
+    fn recover_switch_locked(
+        &self,
+        scope: &Scope,
+        pending: &Pending,
+        closed: &dyn Fn() -> Result<()>,
+        portal_only: bool,
+    ) -> Result<Slot> {
+        let lock = scope.wal_lock(self.flavor, pending)?;
+        if portal_only {
+            if scope.client != Client::Codex
+                || pending.format != Format::V1
+                || pending.previous.is_none()
+                || pending.supersedes.is_some()
+            {
+                return Err(Error::Pending);
+            }
+            let journal = tx_engine::load_journal_under_lock(&lock, &pending.tx)?;
+            if journal.state != tx_engine::TxState::Committed {
+                return Err(Error::Pending);
+            }
+            let intent: Intent = scope.secret(self.vault, &pending.tx, "intent")?;
+            let saved: Saved = scope.secret(self.vault, &pending.tx, "slot")?;
+            if intent.target.provider.as_ref() != Some(&pending.tx)
+                || scope.active()? != intent.target
+                || !intent.codex_key_only(&saved)
+                || intent.history_hash != tx_engine::sha256_hex(&encode(&HistoryPlan::default())?)
+            {
+                return Err(Error::Pending);
+            }
+        }
         let mut committed = false;
         if let Some(dir) = tx_engine::existing_journal_dir(lock.install_state_dir(), &pending.tx)? {
             if read(&dir.join("tx-journal.json"))?.is_some() {
@@ -1233,7 +1339,7 @@ impl ConnectionEngine<'_> {
                     return Err(Error::Invalid);
                 }
                 let hook = Materialize {
-                    scope: &scope,
+                    scope,
                     tx: &pending.tx,
                     recovering: true,
                     vault: self.vault,
@@ -1263,7 +1369,7 @@ impl ConnectionEngine<'_> {
                 }
             }
         }
-        self.finish_switch(&scope, &lock, &pending, committed)?;
+        self.finish_switch(scope, &lock, pending, committed)?;
         if !committed && pending.supersedes.is_some() {
             return Err(Error::Pending);
         }

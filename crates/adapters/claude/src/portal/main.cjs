@@ -513,10 +513,12 @@ function writeTextAtomic(filePath, serialized) {
 
 function readCurrentClaudeMode(rootDir) {
   if (!rootDir) return "unknown";
-  const cfg = readJsonObjectSafe(configFilePath(rootDir));
-  if (cfg.deploymentMode === "3p") return "3p";
-  if (cfg.deploymentMode === "1p") return "1p";
-  return "1p";
+  try {
+    const { value: cfg } = readJsonSnapshot(configFilePath(rootDir));
+    if (cfg.deploymentMode === "3p") return "3p";
+    if (cfg.deploymentMode === "1p" || cfg.deploymentMode == null) return "1p";
+  } catch {}
+  return "unknown";
 }
 
 function isConfigured3pProfileJson(obj) {
@@ -524,30 +526,33 @@ function isConfigured3pProfileJson(obj) {
   if (obj.deploymentMode === "1p") return false;
   const baseUrl =
     typeof obj.inferenceGatewayBaseUrl === "string" ? obj.inferenceGatewayBaseUrl.trim() : "";
-  const apiKey =
-    typeof obj.inferenceGatewayApiKey === "string" ? obj.inferenceGatewayApiKey.trim() : "";
-  if (baseUrl.length > 0 && /^https?:\/\//i.test(baseUrl) && apiKey.length > 0) {
-    return true;
+  // An empty key makes the gateway unavailable, but the profile is still selectable.
+  if (!/^https?:\/\//i.test(baseUrl)) return false;
+  try {
+    const url = new URL(baseUrl);
+    return Boolean(url.hostname) && !url.username && !url.password;
+  } catch {
+    return false;
   }
-  return false;
 }
 
-function readConfigured3pProfileById(libDir, id) {
+// null means unreadable. Only a missing file or an explicitly empty key
+// provides evidence that the selected profile has no credential.
+function read3pProfileById(libDir, id) {
   if (typeof id !== "string" || !id.trim() || /[\\/:]|\.\./.test(id.trim())) {
-    return false;
+    return null;
   }
   const profileFile = path.join(libDir, `${id.trim()}.json`);
   try {
-    if (fs.lstatSync(profileFile).isFile()) {
-      const profile = readJsonObjectSafe(profileFile);
-      if (isConfigured3pProfileJson(profile)) {
-        return true;
-      }
-    }
-  } catch {
-    // Fall through if referenced profile JSON is missing.
+    if (!fs.lstatSync(profileFile).isFile()) return null;
+    return readJsonSnapshot(profileFile).value;
+  } catch (error) {
+    return error?.code === "ENOENT" ? {} : null;
   }
-  return false;
+}
+
+function readConfigured3pProfileById(libDir, id) {
+  return isConfigured3pProfileJson(read3pProfileById(libDir, id));
 }
 
 function findConfigured3pProfileId(libDir, meta) {
@@ -567,6 +572,52 @@ function hasSaved3pProfile(rootDir) {
   const libDir = path.join(rootDir, "configLibrary");
   const meta = readJsonObjectSafe(path.join(libDir, "_meta.json"));
   return Boolean(findConfigured3pProfileId(libDir, meta));
+}
+
+// Use the host's own Windows storage adapter for this managed field only.
+// Never send an opened Claude secret to the worker, renderer or an endpoint.
+async function verifyManagedGateway(verification, gateway, key) {
+  if (typeof key !== "string" || key.length > 16384) return "unverified";
+  if (!key.trimStart().startsWith("__sealed__:")) return verification.check(gateway, key);
+  const prefix = "__sealed__:v1:";
+  const envelope = "anthropic.claude.crossProfileSecret.v1:";
+  if (process.platform !== "win32" || !key.trimStart().startsWith(prefix)) return "unverified";
+  let clear;
+  try {
+    const host = require("@ant/claude-native");
+    const data = Buffer.from(key.trimStart().slice(prefix.length), "base64");
+    clear = await host.userDpapiUnprotect(data);
+    if (!Buffer.isBuffer(clear) || clear.toString("utf8", 0, envelope.length) !== envelope) return "unverified";
+    const field = JSON.parse(clear.toString("utf8", envelope.length))?.configLibrary;
+    if (field?.key !== "inferenceGatewayApiKey" || typeof field.value !== "string" || !field.value) return "unverified";
+    const digest = require("node:crypto").createHash("sha256").update(field.value).digest("hex");
+    return verification.check(gateway, digest, true);
+  } catch { return "unverified"; }
+  finally { if (Buffer.isBuffer(clear)) clear.fill(0); }
+}
+
+// An active 3p profile must stand on its own. Another saved profile cannot
+// supply evidence about its key. Never send the profile itself through IPC.
+async function portalGatewayState(rootDir, mode, verification) {
+  if (!rootDir) return { hasSaved3pProfile: null };
+  try {
+    const dir = path.join(rootDir, "configLibrary");
+    const { value: meta } = readJsonSnapshot(path.join(dir, "_meta.json"));
+    if (mode === "3p") {
+      const profile = read3pProfileById(dir, meta.appliedId || CCA_MANAGED_PROFILE_ID);
+      if (!profile || profile.deploymentMode === "1p") return { hasSaved3pProfile: null };
+      const key = profile.inferenceGatewayApiKey;
+      const missing = key == null || (typeof key === "string" && !key.trim());
+      const configured = isConfigured3pProfileJson(profile);
+      const managed = !meta.appliedId || meta.appliedId === CCA_MANAGED_PROFILE_ID;
+      const keyStatus = missing ? "missing" : configured && managed
+        ? await verifyManagedGateway(verification, profile.inferenceGatewayBaseUrl, key) : "unverified";
+      return { hasSaved3pProfile: configured, keyStatus };
+    }
+    return { hasSaved3pProfile: Boolean(findConfigured3pProfileId(dir, meta)) };
+  } catch {
+    return { hasSaved3pProfile: null };
+  }
 }
 
 function buildRelaunchArgs(argv, targetMode) {
@@ -720,16 +771,10 @@ function detectModeFromEvent(event, rootDir) {
   return readCurrentClaudeMode(rootDir);
 }
 
-// Only a digest-pinned local manager may read the active profile from its vault.
-// No credential, executable path or endpoint crosses the renderer boundary.
-async function readManagerBalance(helper) {
+// The pinned plugin handles saved credentials off the main thread.
+async function readPluginBalance(helper, reason) {
   return execPinnedBalanceHelper({
-    helper,
-    flag: "--cca-claude-portal-balance",
-    platform: process.platform,
-    createHash: (alg) => require("node:crypto").createHash(alg),
-    createReadStream: (exe) => fs.createReadStream(exe),
-    execFile: (...args) => require("node:child_process").execFile(...args),
+    helper, reason, client: "claude", load: require, platform: process.platform,
   });
 }
 
@@ -863,27 +908,45 @@ function installClaudePortalMain(electron, options = {}) {
     let lastCredit = null;
     let lastAttempt = -Infinity;
     let lastRoute = null;
+    let rejected = false;
+    const verification = __ccaShared.createRouteVerifier("claude", config.balanceHelper, require, process.platform);
+    const editKey = __ccaShared.createKeyEditor("claude", config.balanceHelper, require, process.platform, verification);
+    safeRegister("cca-claude-portal:edit-key", (event, mode, input) => {
+      if (!isTrustedPortalIpcEvent(event)) return "unavailable";
+      if (detectModeFromEvent(event, getRootDir()) !== (mode === "replace" ? "3p" : "1p")) return "changed";
+      if (!config.balanceHelper || !config.allowModeRelaunch) return "unavailable";
+      return editKey(mode, () => isTrustedPortalIpcEvent(event), async result => {
+        balanceRequest = lastCredit = null;
+        verification.reset();
+        rejected = false;
+        lastAttempt = -Infinity;
+        routes.notify();
+        if (mode === "replace" && result === "replaced" && !(await requestModeSwitch("3p", { confirmed: true })).ok) return "reload";
+        return result;
+      }, event.sender, input);
+    });
     const displayedAccounts = new WeakMap();
     safeRegister("cca-claude-portal:balance", async (event, reason = "auto", ...extra) => {
       const withSchedule = extra.length === 1 && extra[0] === "with-schedule";
-      if ((extra.length && !withSchedule) || !["auto", "manual", "turn"].includes(reason)) return null;
+      if ((extra.length && !withSchedule) || !__ccaShared.isBalanceReason(reason)) return null;
       if (!config.balanceHelper || !isTrustedPortalIpcEvent(event)) return null;
       const route = await balanceRoute(event, getRootDir(), env);
       if (!route) { lastCredit = null; return null; }
       if (balanceRequest && balanceRequest.route !== route) return null;
       if (lastRoute !== route) {
         lastRoute = route;
+        rejected = false;
         lastCredit = null;
         lastAttempt = -Infinity;
       }
       // One clock for every renderer. Failed and concurrent reads must not
       // allow a tab change or reopening the panel to trigger another probe.
-      const interval = BALANCE_INTERVALS[reason];
+      const interval = BALANCE_INTERVALS[reason] ?? BALANCE_INTERVALS.auto;
       if (!balanceRequest && performance.now() - lastAttempt >= interval) {
         lastAttempt = performance.now();
         balanceRequest = {
           route,
-          value: Promise.resolve().then(() => (options.readBalance || readManagerBalance)(config.balanceHelper))
+          value: Promise.resolve().then(() => (options.readBalance || readPluginBalance)(config.balanceHelper, reason))
             .catch(() => null),
         };
       }
@@ -900,11 +963,15 @@ function installClaudePortalMain(electron, options = {}) {
       const reply = display => withSchedule
         ? __ccaShared.balanceWithSchedule(display, performance.now() - lastAttempt) : display;
       if (!request || request !== balanceRequest) {
+        if (rejected && route === lastRoute) return reply({ keyStatus: "invalid" });
         if (lastCredit?.route !== route) return reply(null);
         displayedAccounts.set(event.sender, lastCredit.identity);
         return reply(lastCredit.display);
       }
       balanceRequest = null;
+      rejected = result?.keyStatus === "invalid";
+      if (rejected) verification.reset();
+      if (rejected) { lastCredit = null; return reply({ keyStatus: "invalid" }); }
       // A failed probe can only reuse a successful read of the same saved
       // configuration. A missing identity means no access, not a network error.
       if (typeof result?.identity === "string" && /^[a-f0-9]{64}$/.test(result.identity)) {
@@ -956,7 +1023,7 @@ function installClaudePortalMain(electron, options = {}) {
         themeAccent: sanitizeThemeAccent(config.themeAccent),
         mode,
         routeWatched,
-        hasSaved3pProfile: hasSaved3pProfile(rootDir),
+        ...await portalGatewayState(rootDir, mode, verification),
         hasCodeSessions: Boolean(config.allowModeRelaunch) && (mode === "3p"
           ? hasCodeSessions(rootDir, firstPartyRoot)
           : hasCodeSessions(firstPartyRoot, rootDir)),

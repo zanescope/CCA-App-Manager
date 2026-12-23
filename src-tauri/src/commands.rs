@@ -461,6 +461,9 @@ pub fn apply_codex_account_sidebar(
 ) -> IpcResult<TxJournal> {
     let policy = installation_policy(&connections, action)?;
     let digest = reviews.take(&asar_path, action, &confirmation)?;
+    if policy.is_some() {
+        install_portal_native(&connections)?;
+    }
     state
         .coordinator
         .apply_codex_account_sidebar(
@@ -1355,7 +1358,7 @@ pub async fn get_client_portal_status<R: tauri::Runtime>(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<PortalAccountStatus> {
     let intent = if refresh {
-        Read::Manual
+        Read::WorkbenchRefresh
     } else {
         Read::Workbench
     };
@@ -1482,8 +1485,10 @@ pub async fn query_profile_balance(
 ) -> IpcResult<Option<f64>> {
     let snapshot = read_profile_balance(
         client,
-        Some(&profile_id),
-        Some(force_refresh.unwrap_or(false)),
+        ProfileBalanceRead::Workbench {
+            profile_id: &profile_id,
+            manual: force_refresh.unwrap_or(false),
+        },
         &privacy,
         &state,
         &connections,
@@ -1495,20 +1500,31 @@ pub async fn query_profile_balance(
 /// CLI helpers manage their own refresh policy and always need a fresh snapshot.
 pub(crate) async fn profile_balance_snapshot(
     client: PortalClient,
-    profile_id: Option<&str>,
+    reason: &str,
     privacy: &workbench::PrivacyMode,
     state: &AppState,
     connections: &ConnectionIpcState,
 ) -> IpcResult<Option<(String, Option<f64>)>> {
-    read_profile_balance(client, profile_id, None, privacy, state, connections).await
+    read_profile_balance(
+        client,
+        ProfileBalanceRead::Plugin { reason },
+        privacy,
+        state,
+        connections,
+    )
+    .await
+}
+
+enum ProfileBalanceRead<'a> {
+    Workbench { profile_id: &'a str, manual: bool },
+    Plugin { reason: &'a str },
 }
 
 /// Native callers may keep a previous amount only for the same validated identity.
-/// A failed probe preserves the identity. Loss of consent or a switch discards both.
+/// A transient failure preserves the identity. Access denial or a switch discards both.
 async fn read_profile_balance(
     client: PortalClient,
-    profile_id: Option<&str>,
-    workbench_refresh: Option<bool>,
+    read: ProfileBalanceRead<'_>,
     privacy: &workbench::PrivacyMode,
     state: &AppState,
     connections: &ConnectionIpcState,
@@ -1522,7 +1538,7 @@ async fn read_profile_balance(
     let endpoint = &balance.endpoint.url;
     let target = client.status_connection();
     let vault = connections.vault.as_ref();
-    let resolve = || {
+    let resolve = |profile_id: Option<&str>| {
         tokio::task::block_in_place(|| {
             if privacy.read().ok()? {
                 return None;
@@ -1535,18 +1551,31 @@ async fn read_profile_balance(
             (!privacy.read().ok()?).then_some(credential)
         })
     };
-    if let Some(manual) = workbench_refresh {
-        return Ok(account
-            .saved_profile_balance(endpoint, manual, resolve)
-            .await);
-    }
-    let Some(credential) = resolve() else {
+    let reason = match read {
+        ProfileBalanceRead::Workbench { profile_id, manual } => {
+            return Ok(account
+                .saved_profile_balance(endpoint, manual, || resolve(Some(profile_id)))
+                .await);
+        }
+        ProfileBalanceRead::Plugin { reason } => reason,
+    };
+    let Some(credential) = resolve(None) else {
         return Ok(None);
     };
     let identity = credential.identity().to_owned();
-    let amount = account.profile_balance(endpoint, credential.key()).await;
+    let snapshot = account
+        .plugin_profile_balance(
+            endpoint,
+            credential.key(),
+            client.balance_probe(reason),
+            identity,
+        )
+        .await;
+    let Some((identity, amount)) = snapshot else {
+        return Ok(None);
+    };
     drop(credential);
-    if resolve().is_some_and(|current| current.identity() == identity) {
+    if resolve(None).is_some_and(|current| current.identity() == identity) {
         Ok(Some((identity, amount)))
     } else {
         Ok(None)
@@ -1954,56 +1983,83 @@ pub(crate) fn pinned_balance_helper(
     if !cfg!(windows) || connections.account.policy.balance.is_none() {
         return Ok(None);
     }
-    // An absent pin selects legacy balance handling in older plugins. Never
-    // downgrade a configured installation when the current executable is unreadable.
-    let exe = std::env::current_exe()
-        .map_err(|_| WorkbenchError::precondition("无法定位用于查询余额的工作台程序。"))?;
-    pin_balance_executable(&exe).map(Some)
-}
-
-fn pin_balance_executable(exe: &std::path::Path) -> Result<(String, String), WorkbenchError> {
-    // Explorer and shortcuts can launch the same Windows file with different
-    // casing. Pin its on-disk path so a subsequent check sees the same helper.
-    #[cfg(windows)]
-    let canonical = std::fs::canonicalize(exe)
-        .map_err(|_| WorkbenchError::precondition("无法定位用于查询余额的工作台程序。"))?;
-    #[cfg(windows)]
-    let exe = canonical.as_path();
-    let path = exe
-        .to_str()
-        .ok_or_else(|| WorkbenchError::precondition("余额助手路径包含非 UTF-8 字符。"))?;
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let digest = workbench::file_sha256_hex(exe).map_err(|_| {
-        WorkbenchError::precondition("无法校验余额助手，请确认工作台程序可读取后重试。")
-    })?;
-    Ok((path.to_owned(), digest))
-}
-
-#[test]
-fn balance_helper_requires_a_readable_manager() {
-    let temp = tempfile::tempdir().unwrap();
-    let exe = temp.path().join("工作台 兼容测试.exe");
-    assert!(pin_balance_executable(&exe).is_err());
-    std::fs::write(&exe, b"fixture only").unwrap();
-    let (path, digest) = pin_balance_executable(&exe).unwrap();
-    assert!(path.ends_with("工作台 兼容测试.exe"));
-    assert!(!path.starts_with(r"\\?\"));
-    assert_eq!(digest, workbench::sha256_hex(b"fixture only"));
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn balance_helper_pin_is_independent_of_launch_casing() {
-    let temp = tempfile::tempdir().unwrap();
-    let exe = temp.path().join("Workbench.exe");
-    std::fs::write(&exe, b"fixture only").unwrap();
-    let alternate = temp.path().join("workbench.exe");
-    if alternate.exists() {
-        assert_eq!(
-            pin_balance_executable(&exe).unwrap(),
-            pin_balance_executable(&alternate).unwrap()
-        );
+    #[cfg(all(windows, cca_codex_route_switch))]
+    {
+        let shared = workbench::SharedStateRoot::default_persistent()
+            .map_err(|_| WorkbenchError::precondition("无法定位插件目录。"))?;
+        let digest = workbench::sha256_hex(PORTAL_NATIVE);
+        let file = shared
+            .base_dir()
+            .join("portal-native")
+            .join(format!("portal-{digest}.node"));
+        let path = file
+            .to_str()
+            .ok_or_else(|| WorkbenchError::precondition("插件目录路径无效。"))?;
+        Ok(Some((
+            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+            digest,
+        )))
     }
+    #[cfg(not(all(windows, cca_codex_route_switch)))]
+    Err(WorkbenchError::precondition(
+        "此构建未包含匹配的原生插件模块，请重新构建定制插件。",
+    ))
+}
+
+#[cfg(all(windows, cca_codex_route_switch))]
+const PORTAL_NATIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/codex-sidebar-native.dll"));
+
+fn install_portal_native(connections: &ConnectionIpcState) -> Result<(), WorkbenchError> {
+    let Some((file, _)) = pinned_balance_helper(connections)? else {
+        return Ok(());
+    };
+    #[cfg(all(windows, cca_codex_route_switch))]
+    publish_portal_native(std::path::Path::new(&file), PORTAL_NATIVE)?;
+    #[cfg(not(all(windows, cca_codex_route_switch)))]
+    let _ = file;
+    Ok(())
+}
+
+// A running Electron instance can keep an older module mapped. Publish new
+// content under its own digest, never overwrite a loaded or unexpected file.
+#[cfg(any(test, all(windows, cca_codex_route_switch)))]
+fn publish_portal_native(file: &std::path::Path, bytes: &[u8]) -> Result<(), WorkbenchError> {
+    use std::io::Write;
+    let failed = || WorkbenchError::precondition("无法安装或校验插件原生模块。");
+    let dir = file.parent().ok_or_else(failed)?;
+    std::fs::create_dir_all(dir).map_err(|_| failed())?;
+    if dir
+        .ancestors()
+        .any(|p| workbench::is_symlink_or_reparse(p).unwrap_or(true))
+    {
+        return Err(failed());
+    }
+    if !file.exists() {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| failed())?;
+        tmp.write_all(bytes).map_err(|_| failed())?;
+        tmp.as_file().sync_all().map_err(|_| failed())?;
+        if tmp.persist_noclobber(file).is_err() && !file.exists() {
+            return Err(failed());
+        }
+    }
+    let metadata = std::fs::symlink_metadata(file).map_err(|_| failed())?;
+    if !metadata.is_file()
+        || workbench::is_symlink_or_reparse(file).unwrap_or(true)
+        || workbench::file_sha256_hex(file).map_err(|_| failed())? != workbench::sha256_hex(bytes)
+    {
+        return Err(failed());
+    }
+    Ok(())
+}
+
+#[test]
+fn portal_native_is_immutable_and_requires_no_manager_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("portal-native").join("fixture.node");
+    publish_portal_native(&file, b"one").unwrap();
+    publish_portal_native(&file, b"one").unwrap();
+    assert!(publish_portal_native(&file, b"two").is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"one");
 }
 
 #[cfg(any(cca_client_portal, test))]
@@ -2080,6 +2136,7 @@ pub fn apply_antigravity_in_process_portal(
     #[cfg(any(cca_client_portal, test))]
     {
         let config = antigravity_portal_config(&state, &connections)?;
+        install_portal_native(&connections)?;
         let result = state.coordinator.apply_antigravity_portal_config(
             &PathBuf::from(&asar_path),
             config,
@@ -2146,6 +2203,7 @@ pub fn apply_claude_in_process_portal(
     #[cfg(any(cca_client_portal, test))]
     {
         let config = claude_portal_config(&connections)?;
+        install_portal_native(&connections)?;
         let result = state.coordinator.apply_claude_portal_config(
             &PathBuf::from(&asar_path),
             config,

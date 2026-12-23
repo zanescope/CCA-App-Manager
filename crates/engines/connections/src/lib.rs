@@ -51,7 +51,7 @@ pub use switch::{
     require_no_pending_switch, CodexHistorySummary, CodexHistorySyncResult, CodexLiveCommit,
     CodexLiveEdit, ConnectionEngine, ConnectionStatus, EndpointPolicy, FieldChange, FileChange,
     OfficialProfile, PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry,
-    SavedConnectionProfile, Selection, Slot, SwitchPreview,
+    PortalKeyTarget, SavedConnectionProfile, Selection, Slot, SwitchPreview,
 };
 
 impl From<profiles::ProfileError> for ConnectionError {

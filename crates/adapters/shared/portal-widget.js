@@ -9,7 +9,8 @@ function createCcaPortalBalanceSchedule() {
   function remaining(reason = "auto", since = lastRead) {
     const start = reason === "turn" ? Math.max(since, lastResult) : since;
     const elapsed = Date.now() - start;
-    return elapsed < 0 ? 0 : Math.max(0, intervals[reason] - elapsed);
+    const interval = reason === "turn" || reason === "manual" ? intervals[reason] : intervals.auto;
+    return elapsed < 0 ? 0 : Math.max(0, interval - elapsed);
   }
   return {
     remaining,
@@ -28,6 +29,35 @@ function createCcaPortalBalanceSchedule() {
     turnDelay: () => Math.max(settleMs, remaining("turn")),
     retryDelay: () => Math.max(1_000, remaining()),
   };
+}
+
+function ccaPortalBrokenKey(status) {
+  return status === "missing" || status === "invalid";
+}
+
+function ccaPortalBadge(state) {
+  return { active: "使用中", standby: "未启用", unconfigured: "未配置", invalid: "密钥无效", unknown: "线路未知" }[state];
+}
+
+// Only a live client observation identifies the current route. A saved
+// profile governs switching, and a balance belongs to a separate account.
+function ccaPortalRoute({ brand, slot, configured, signedOut, keyStatus, allowSwitch, conflict }) {
+  const activeSlot = !conflict && (slot === "official" || slot === "provider") ? slot : "unknown";
+  const provider = activeSlot === "provider";
+  const broken = ccaPortalBrokenKey(keyStatus);
+  let gatewayState = "unknown";
+  if (provider && broken) gatewayState = "invalid";
+  else if (provider && configured) gatewayState = "active";
+  else if (activeSlot === "official" && configured != null) gatewayState = configured ? "standby" : "unconfigured";
+  const slotBadge = ccaPortalBadge(gatewayState);
+  const gatewaySuffix = gatewayState === "invalid" ? "（不可用）"
+    : gatewayState === "active" && keyStatus === "valid" ? "" : "（未验证）";
+  const routeText = provider
+    ? brand + " 网关" + gatewaySuffix
+    : activeSlot === "official" ? (signedOut ? "官方订阅（未登录）" : "官方订阅") : "—";
+  return { activeSlot, gatewayState, slotBadge, routeText, keyStatus: keyStatus || "",
+    // A credential authenticates requests, not the choice of route.
+    allowSwitch: allowSwitch !== false && (provider || (activeSlot === "official" && configured === true)) };
 }
 
 function formatCcaCnyAmount(amount) {
@@ -128,25 +158,42 @@ function buildCcaPortalWidgetStyles(panelWidth, compactButtonWidth) {
     '.slot-dot[data-status="invalid"],.slot-dot[data-status="missing"]{background:var(--cca-err);}',
     `.panel{display:none;position:fixed;pointer-events:auto;width:${panelWidth}px;padding:10px 12px;border-radius:11px;background:var(--cca-surface);color:var(--cca-fg);border:1px solid var(--cca-border);box-shadow:var(--cca-shadow);font-size:12px;box-sizing:border-box;-webkit-app-region:no-drag;}`,
     ".panel.open{display:flex;flex-direction:column;gap:8px;max-width:calc(100vw - 16px);overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere;}",
+    ".panel.with-extra-row{gap:4px;padding-block:7px;}",
+    ".panel.with-extra-row .panel-head{padding-bottom:4px;}",
+    ".panel.with-extra-row .actions{padding-top:3px;}",
+    ".panel.with-extra-row .links{gap:2px;}",
+    ".panel.with-extra-row .link-btn,.panel.with-extra-row .sub-btn{padding-block:5px;line-height:16px;}",
     ".panel>*{flex-shrink:0;min-width:0;}",
     ".panel:focus{outline:none;}",
     ".panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:8px;border-bottom:1px solid var(--cca-border);}",
-    ".panel-brand{display:inline-flex;align-items:center;gap:6px;border:0;padding:0;background:transparent;color:inherit;font:inherit;font-weight:600;font-size:13px;min-width:0;border-radius:4px;}",
+    ".panel-brand{margin-right:auto;display:inline-flex;align-items:center;gap:6px;border:0;padding:0;background:transparent;color:inherit;font:inherit;font-weight:600;font-size:13px;min-width:0;border-radius:4px;}",
     ".panel-brand:enabled{cursor:pointer;}",
     ".panel-brand:enabled:hover span:last-child{text-decoration:underline;text-underline-offset:2px;}",
     ".panel-brand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}",
-    ".badge{font-size:11px;font-weight:500;padding:2px 7px;border-radius:999px;background:var(--cca-subtle);color:var(--cca-fg-muted);flex-shrink:0;}",
+    ".badge{font-family:inherit;font-size:11px;line-height:16px;font-weight:500;border:0;outline-offset:2px;padding:2px 7px;border-radius:999px;background:var(--cca-subtle);color:var(--cca-fg-muted);flex-shrink:0;}",
+    ".panel-head{gap:6px;}",
+    ".panel button.gear{display:grid;place-items:center;border:none;background:transparent;padding:0;flex:none;width:23px;height:20px;min-height:20px;border-radius:5px;color:var(--cca-fg-muted);cursor:pointer;}",
+    ".panel button.gear:hover:enabled{background:var(--cca-hover);color:var(--cca-fg);}",
+    ".gear:disabled{opacity:.45;cursor:default;}",
+    ".gear svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;}",
+    ".key-notice{font-size:11px;white-space:nowrap;color:var(--cca-ok-text);font-weight:600;}",
+    ".key-page,.panel .gear[hidden],.panel.editing>.panel-head>:is(.gear,.key-notice),.panel.editing>:not(.panel-head,.key-page){display:none!important;}",
+    ".panel.editing{gap:7px;}",
+    ".panel.editing>.key-page{display:contents!important;}",
+    ".key-title{display:flex;height:20px;justify-content:space-between;align-items:center;font-size:13px;}",
+    ".key-title button{font:inherit;font-size:11.5px;padding:0;min-height:20px;border:none;background:none;color:var(--cca-fg-muted);cursor:pointer;}",
+    ".key-title button:enabled:hover{text-decoration:underline;}",
+    ".key-title button:disabled{opacity:.5;cursor:default;}",
+    ".key-effect,.key-tip{font-size:11.5px;line-height:16.5px;white-space:pre-line;color:var(--cca-fg-muted);}",
+    ".key-tip.error{color:var(--cca-err);}",
+    ".key-field{display:block;border:1px solid var(--cca-border-strong);border-radius:7px;}",
+    ".key-field:focus-within{border-color:var(--cca-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--cca-accent) 15%,transparent);}",
+    ".key-field.error{border-color:var(--cca-err);box-shadow:none;}",
+    ".key-page .primary:disabled:not(.switching){border-color:var(--cca-border);}",
     '.badge[data-state="active"]{color:var(--cca-ok-text);}',
     '.badge[data-state="standby"]{color:var(--cca-warning);}',
+    '.badge[data-state="invalid"]{color:var(--cca-err);background:rgba(220,38,38,.09);}',
     '.badge[data-state="unconfigured"]{color:var(--cca-fg-muted);}',
-    ".panel-head .feedback{flex:none;box-sizing:border-box;max-width:64%;font-family:inherit;font-weight:500;font-size:11px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:0;border-radius:999px;background:var(--cca-subtle);color:var(--cca-fg);padding:2px 7px;}",
-    ".panel-head button.feedback{min-height:0;cursor:pointer;}",
-    ".panel-head button.feedback::after{content:'';display:inline-block;width:5px;height:5px;margin:0 2px 3px 6px;border:solid currentColor;border-width:0 1.4px 1.4px 0;transform:rotate(45deg);}",
-    '.panel-head button.feedback[aria-expanded="true"]::after{transform:rotate(225deg);margin-bottom:0;}',
-    '.feedback[data-tone="ok"]{background:rgba(16,185,129,.1);color:var(--cca-ok-text);}',
-    '.feedback[data-tone="warn"]{background:rgba(245,158,11,.11);color:var(--cca-warning);}',
-    '.feedback[data-tone="error"]{background:rgba(220,38,38,.09);color:var(--cca-err);}',
-    ".feedback-detail{position:absolute;z-index:1;inset:42px 10px auto;max-height:calc(100% - 52px);box-sizing:border-box;overflow:auto;padding:9px 10px;border:1px solid var(--cca-border);border-radius:8px;background:var(--cca-surface);box-shadow:var(--cca-chip-shadow);font-size:12px;line-height:1.5;white-space:pre-line;}",
     ".row{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;}",
     ".muted{color:var(--cca-fg-muted);flex-shrink:0;}",
     ".val{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;}",
@@ -160,6 +207,7 @@ function buildCcaPortalWidgetStyles(panelWidth, compactButtonWidth) {
     ".link-btn:disabled{opacity:0.55;cursor:default;}",
     ".balance-action{display:flex;align-items:center;gap:4px;}",
     ".balance-action .link-btn{min-width:0;flex:1;}",
+    ".link-field{display:flex;align-items:baseline;white-space:nowrap;min-width:0;}",
     ".link-amount{font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}",
     ".link-caption{margin-left:auto;padding:0 6px;white-space:nowrap;flex-shrink:0;}",
     ".link-arrow{color:var(--cca-fg-muted);font-size:11px;flex-shrink:0;}",
@@ -206,6 +254,7 @@ function buildCcaPortalWidgetStyles(panelWidth, compactButtonWidth) {
     '.refresh[data-feedback="success"]::after{width:7px;height:12px;border:solid var(--cca-ok-text);border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg);}',
     '.refresh[data-feedback="error"]::after{content:"!";width:16px;height:16px;border:1.5px solid currentColor;border-radius:50%;color:var(--cca-err);font:bold 12px/13px sans-serif;}',
     ".panel button{min-height:28px;}",
+    ".panel .badge{box-sizing:border-box;height:20px;}",
     ".link-btn>span:first-child{min-width:0;}",
     ".note-line{color:var(--cca-fg-muted);font-size:11.5px;line-height:1.4;display:none;}",
     ".error-line{color:var(--cca-err);font-size:11.5px;line-height:1.4;display:none;}",
@@ -491,33 +540,30 @@ function createCcaUnifiedPortalWidget(adapter) {
     const slotBadge = document.createElement("span");
     slotBadge.className = "badge";
     slotBadge.setAttribute("data-state", "unknown");
-    slotBadge.textContent = "读取中";
-    const feedback = document.createElement("span");
-    feedback.className = "feedback";
-    feedback.hidden = true;
-    const feedbackBtn = document.createElement("button");
-    feedbackBtn.type = "button";
-    feedbackBtn.className = "feedback";
-    feedbackBtn.hidden = true;
-    const feedbackDetail = document.createElement("div");
-    feedbackDetail.id = "cca-portal-feedback";
-    feedbackDetail.className = "feedback-detail";
-    feedbackDetail.hidden = true;
-    feedbackDetail.tabIndex = 0;
-    feedbackBtn.setAttribute("aria-controls", feedbackDetail.id);
-    feedbackBtn.setAttribute("aria-describedby", feedbackDetail.id);
-    function expandFeedback(open) {
-      feedbackDetail.hidden = !open;
-      feedbackBtn.setAttribute("aria-expanded", String(open));
-    }
-    feedbackBtn.addEventListener("click", () => expandFeedback(feedbackDetail.hidden));
-    panel.addEventListener("pointerdown", e => {
-      if (!feedbackDetail.hidden && e.target !== feedbackBtn && !feedbackDetail.contains(e.target)) expandFeedback(false);
-    });
-    panel.addEventListener("focusout", e => {
-      if (!feedbackDetail.hidden && e.relatedTarget !== feedbackBtn && !feedbackDetail.contains(e.relatedTarget)) expandFeedback(false);
-    });
-    panelHead.append(panelBrand, slotBadge, feedback, feedbackBtn, feedbackDetail);
+    slotBadge.textContent = "线路未知";
+    const settings = document.createElement("button");
+    settings.className = "gear";
+    settings.type = "button";
+    settings.title = "设置";
+    settings.setAttribute("aria-label", "设置");
+    settings.disabled = true;
+    const svgNs = "http://www.w3.org/2000/svg";
+    const gear = document.createElementNS(svgNs, "svg");
+    const outline = document.createElementNS(svgNs, "path");
+    const center = document.createElementNS(svgNs, "circle");
+    gear.setAttribute("viewBox", "0 0 24 24");
+    gear.setAttribute("aria-hidden", "true");
+    outline.setAttribute("d", "M10 2.8h4l.55 2.12a8 8 0 0 1 2.45 1.4l2.1-.58 2 3.5-1.56 1.55a8 8 0 0 1 0 2.8l1.56 1.55-2 3.47-2.1-.58a8 8 0 0 1-2.45 1.4L14 21.5h-4l-.55-2.07A8 8 0 0 1 7 18.03l-2.1.58-2-3.47 1.56-1.55a8 8 0 0 1 0-2.8L2.9 9.24l2-3.5 2.1.58a8 8 0 0 1 2.45-1.4z");
+    center.setAttribute("cx", "12");
+    center.setAttribute("cy", "12");
+    center.setAttribute("r", "3.25");
+    gear.append(outline, center);
+    settings.append(gear);
+    const notice = document.createElement("span");
+    notice.className = "key-notice";
+    notice.setAttribute("role", "status");
+    notice.hidden = true;
+    panelHead.append(panelBrand, notice, settings, slotBadge);
 
     const routeRow = document.createElement("div");
     routeRow.className = "row";
@@ -526,22 +572,17 @@ function createCcaUnifiedPortalWidget(adapter) {
     routeLabel.textContent = "当前线路";
     const routeText = document.createElement("span");
     routeText.className = "val";
-    routeText.textContent = "正在读取…";
+    routeText.textContent = "—";
     routeRow.append(routeLabel, routeText);
 
-    const conversationRow = document.createElement("div");
-    conversationRow.className = "row";
-    conversationRow.style.display = "none";
-    conversationRow.setAttribute(`data-${attrPrefix}-conversation`, "1");
-    const conversationLabel = document.createElement("span");
-    conversationLabel.className = "muted";
-    conversationLabel.textContent = "当前对话";
-    const conversationText = document.createElement("span");
-    conversationText.className = "val";
-    conversationRow.append(conversationLabel, conversationText);
     const conversationToggle = document.createElement("button");
     conversationToggle.type = "button";
     conversationToggle.className = "conversation-toggle";
+    const choiceLabel = document.createElement("span");
+    const moreLabel = document.createElement("span");
+    moreLabel.className = "val";
+    moreLabel.textContent = "更多操作";
+    conversationToggle.append(choiceLabel, moreLabel);
     conversationToggle.setAttribute("aria-expanded", "false");
 
     const balanceRow = document.createElement("div");
@@ -642,7 +683,10 @@ function createCcaUnifiedPortalWidget(adapter) {
     refreshFeedback("idle");
     actionsBar.append(switchBtn, confirmBtn, confirmSecondaryBtn, cancelBtn, recoverBtn, refreshBtn);
 
-    panel.append(panelHead, routeRow, conversationRow, balanceRow, linksBox, choiceTitle, noteLine, errorLine, subActionsBar, actionsBar);
+    const feedbackDetail = document.createElement("div");
+    feedbackDetail.id = "cca-portal-feedback";
+    feedbackDetail.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);";
+    panel.append(feedbackDetail, panelHead, routeRow, balanceRow, linksBox, choiceTitle, noteLine, errorLine, subActionsBar, actionsBar);
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
@@ -686,9 +730,9 @@ function createCcaUnifiedPortalWidget(adapter) {
 
     function closePopover() {
       if (!popoverOpen) return;
-      expandFeedback(false);
       if (conversationToggle.isConnected) expandConversation(false);
       notifyOpen(false);
+      if (editingKey && !editingKey.saving) leaveKeyPage(false);
     }
 
     function openPopover() {
@@ -1027,14 +1071,6 @@ function createCcaUnifiedPortalWidget(adapter) {
       return computeGapsWithMargin(3).filter((g) => g.width >= 26);
     }
 
-    // A renderer may start mid-switch, before it has shown the regular three-link panel.
-    let regularHeight = 225;
-    let keepHeight = false;
-    let availableHeight = Infinity;
-    function fitPanelHeight() {
-      panel.style.minHeight = keepHeight ? Math.min(regularHeight, availableHeight) + "px" : "";
-    }
-
     // Keep the entire panel reachable even in a zoomed or very short host window.
     function placePanel(left, triggerTop, triggerBottom, vw, vh) {
       const above = triggerTop - 8;
@@ -1043,9 +1079,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       panel.style.left = Math.max(8, Math.min(left, vw - panelWidth - 8)) + "px";
       panel.style.bottom = useAbove ? (vh - above) + "px" : "auto";
       panel.style.top = useAbove ? "auto" : (vh - below) + "px";
-      availableHeight = Math.max(0, Math.max(above, below) - 8);
-      panel.style.maxHeight = availableHeight + "px";
-      fitPanelHeight();
+      panel.style.maxHeight = Math.max(0, Math.max(above, below) - 8) + "px";
     }
 
     function placeCollapsedChip(candidates, anchorBtn, vw, vh) {
@@ -1225,30 +1259,17 @@ function createCcaUnifiedPortalWidget(adapter) {
       scheduleLayout();
     }
 
-    // Keep the normal route and the three links in place. Only confirmations
-    // need the complete explanation inline before the user makes a decision.
+    // Feedback must not create a separate action or change the header layout.
     function showFeedback(state, inRecover) {
-      const error = state?.errorText || "";
-      const note = state?.noteText || "";
-      const full = [error, note].filter(Boolean).join("\n");
-      const summary = error || note;
-      const first = summary.split(/[，。；：！\n]/, 1)[0];
-      const labelOverride = error ? state.errorTitle : state?.feedbackTitle || (inRecover && "切换待核对");
-      const title = labelOverride || (first.length <= 9 ? first : error ? "查看错误详情" : "查看操作提示");
-      const tone = error ? "error" : inRecover || state?.feedbackWarning ? "warn"
-        : note === "对话已复制" ? "ok" : "info";
-      const expandable = Boolean(full && full !== title);
-      if (!expandable || feedbackDetail.textContent !== full) expandFeedback(false);
-      slotBadge.hidden = Boolean(full);
-      feedback.hidden = !full || expandable;
-      feedbackBtn.hidden = !expandable;
-      const label = expandable ? feedbackBtn : feedback;
-      label.dataset.tone = tone;
-      feedback.textContent = expandable ? "" : title;
-      feedbackBtn.textContent = expandable ? title : "";
-      const detail = expandable ? full : "";
-      if (feedbackDetail.textContent !== detail) feedbackDetail.textContent = detail;
-      feedbackBtn.title = expandable ? full : "";
+      const full = [state?.errorText, state?.noteText].filter(Boolean).join("\n");
+      slotBadge.title = inRecover ? "" : full;
+      recoverBtn.title = inRecover ? full : "";
+      feedbackDetail.setAttribute("role", state?.errorText ? "alert" : "status");
+      if (feedbackDetail.textContent !== full) feedbackDetail.textContent = full;
+      for (const target of [slotBadge, recoverBtn]) {
+        if (full && target === (inRecover ? recoverBtn : slotBadge)) target.setAttribute("aria-describedby", feedbackDetail.id);
+        else target.removeAttribute("aria-describedby");
+      }
     }
 
     function setMessage(line, text) {
@@ -1284,38 +1305,209 @@ function createCcaUnifiedPortalWidget(adapter) {
     bindWebAction(panelBrand, "website");
 
     let lastThemeAccent = "";
+    // The input is isolated from the host page's DOM and never populated
+    // from a saved credential. Only an explicit, trusted submit sends a value.
+    let editingKey = null;
+    let latestView;
+    let keyMessage;
+    let keyNoticeTimer;
+    const keyPage = document.createElement("div");
+    keyPage.className = "key-page";
+    const keyTitle = document.createElement("div");
+    keyTitle.className = "key-title";
+    const keyHeading = document.createElement("strong");
+    keyHeading.textContent = "网关配置";
+    const getKey = document.createElement("button");
+    getKey.type = "button";
+    getKey.textContent = "获取密钥 ↗";
+    keyTitle.append(keyHeading, getKey);
+    const effect = document.createElement("div");
+    effect.className = "key-effect";
+    const field = document.createElement("span");
+    field.className = "key-field";
+    const privateRoot = field.attachShadow({ mode: "closed" });
+    const input = document.createElement("input");
+    input.type = "password";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.setAttribute("aria-label", "API 密钥");
+    input.setAttribute("autocapitalize", "none");
+    input.style.cssText = "box-sizing:border-box;width:100%;height:31px;min-width:0;padding:0 8px;border:0;outline:none;background:transparent;color:inherit;font:inherit;";
+    privateRoot.append(input);
+    const tip = document.createElement("div");
+    tip.className = "key-tip";
+    tip.setAttribute("role", "status");
+    const keyFooter = document.createElement("div");
+    keyFooter.className = "actions";
+    const submit = document.createElement("button");
+    submit.type = "button";
+    submit.className = "pill primary";
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "pill compact";
+    back.textContent = "取消";
+    keyFooter.append(submit, back);
+    keyPage.append(keyTitle, effect, field, tip, keyFooter);
+
+    function keyMode(state) {
+      if (!state?.canEditKey || state.busy || state.confirmPending || state.recoverPending) return null;
+      if (state.activeSlot === "official") {
+        if (state.gatewayState === "unconfigured") return "setup";
+        if (state.gatewayState === "standby") return "standby";
+      }
+      return state.activeSlot === "provider" && ["active", "invalid"].includes(state.gatewayState)
+        ? "replace" : null;
+    }
+    function updateKeyPage() {
+      const edit = editingKey;
+      const setup = edit.mode === "setup";
+      const saving = edit.saving;
+      const ready = Boolean(edit.ticket) && !saving;
+      const valid = /^[!-~]{1,2048}$/.test(input.value);
+      const invalid = input.value && !valid;
+      input.disabled = !ready;
+      input.placeholder = saving ? "••••••••••••" : edit.error ? "请重新粘贴密钥"
+        : setup ? "粘贴 API 密钥" : "粘贴新的 API 密钥";
+      submit.textContent = saving ? "验证中…" : setup ? "验证并保存" : "验证并更换";
+      submit.classList.toggle("switching", saving);
+      submit.disabled = !ready || !valid || Boolean(latestView.routeChecking);
+      submit.setAttribute("aria-busy", String(saving));
+      back.disabled = saving;
+      getKey.disabled = saving;
+      getKey.hidden = !latestView.actions?.some(a => a.id === "keys");
+      const error = invalid ? "请输入完整密钥，不要包含空格。" : edit.error;
+      tip.textContent = error || (saving ? "请勿关闭客户端。" : !ready ? "正在读取网关配置…"
+        : setup ? "验证通过后才会保存。" : "验证通过后才会替换原密钥。");
+      tip.classList.toggle("error", Boolean(error));
+      field.classList.toggle("error", Boolean(error && ready));
+      input.setAttribute("aria-invalid", String(Boolean(error && ready)));
+    }
+    function leaveKeyPage(focus) {
+      input.value = "";
+      editingKey = null;
+      render(latestView);
+      if (focus && popoverOpen) settings.focus({ preventScroll: true });
+    }
+    function cancelEdit() {
+      if (editingKey && !editingKey.saving) leaveKeyPage(true);
+    }
+    settings.addEventListener("click", async event => {
+      const mode = keyMode(latestView);
+      if (!event.isTrusted || !popoverOpen || !mode || settings.disabled || editingKey || refreshingLocal) return;
+      const edit = editingKey = { mode, saving: false };
+      keyMessage = null;
+      notice.hidden = true;
+      input.value = "";
+      effect.textContent = mode !== "replace"
+        ? (mode === "setup" ? "仅为当前客户端配置网关。" : "仅更换当前客户端的密钥。") + "\n保存后仍使用官方订阅。"
+        : adapter.keyClient === "claude" ? "仅更换 Claude 的密钥。\n将重启 Claude，请先保存草稿。"
+        : adapter.keyClient === "antigravity" ? "仅更换 Antigravity 的密钥。\n保存后将重启语言服务。"
+        : "仅更换 Codex 的密钥。\n保存后请新建对话。";
+      render(latestView);
+      panel.scrollTop = 0;
+      let info;
+      try { info = await adapter.onEditKey(mode); } catch {}
+      if (destroyed || editingKey !== edit) return;
+      if (typeof info?.ticket === "string") edit.ticket = info.ticket;
+      else edit.error = info === "changed" ? "配置已变化，请返回并刷新。" : "暂时无法读取配置，请返回后重试。";
+      updateKeyPage();
+      if (edit.ticket) input.focus({ preventScroll: true });
+    });
+    getKey.addEventListener("click", event => {
+      if (event.isTrusted && !getKey.disabled && editingKey && !getKey.hidden) void adapter.onOpenAction?.("keys");
+    });
+    back.addEventListener("click", event => { if (event.isTrusted) cancelEdit(); });
+    input.addEventListener("input", () => {
+      if (!editingKey || editingKey.saving) return;
+      editingKey.error = "";
+      updateKeyPage();
+    });
+    for (const name of ["keydown", "keyup", "keypress", "beforeinput", "input", "paste", "drop"]) {
+      input.addEventListener(name, event => event.stopPropagation());
+    }
+    input.addEventListener("keydown", event => {
+      if (event.isTrusted && event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        void saveKey();
+      }
+    });
+    submit.addEventListener("click", event => { if (event.isTrusted) void saveKey(); });
+    async function saveKey() {
+      const edit = editingKey;
+      if (!edit || edit.saving || !edit.ticket || submit.disabled || keyMode(latestView) !== edit.mode) return;
+      edit.saving = true;
+      let result;
+      try {
+        const pending = adapter.onEditKey(edit.mode, { ticket: edit.ticket, key: input.value });
+        input.value = "";
+        updateKeyPage();
+        result = await pending;
+      } catch {}
+      input.value = "";
+      if (destroyed || edit !== editingKey) return;
+      edit.saving = false;
+      if (!["saved","replaced","reload"].includes(result)) {
+        edit.error = result === "invalid" ? "新密钥无效，请重新输入。"
+          : result === "denied" ? "无分组权限，请核对分组或更换密钥。"
+          : result === "unverified" ? "暂时无法验证，请稍后重试。"
+          : result === "changed" ? "配置已变化，请返回并刷新。" : "未能确认结果，请返回并刷新。";
+        if (!["invalid", "denied", "unverified"].includes(result)) edit.ticket = null;
+        updateKeyPage();
+        if (!popoverOpen) leaveKeyPage(false);
+        else if (edit.ticket) input.focus({ preventScroll: true });
+        return;
+      }
+      if (result === "reload") keyMessage = { errorText: "密钥已保存，请重启客户端并核对线路" };
+      else {
+        notice.textContent = result === "saved" ? "已保存" : "已更换";
+        notice.hidden = false;
+        clearTimeout(keyNoticeTimer);
+        keyNoticeTimer = setTimeout(() => { notice.hidden = true; }, 2200);
+      }
+      leaveKeyPage(true);
+      try { await adapter.onRefresh(); } catch {}
+    }
     function render(state) {
       if (destroyed || !state) return;
+      latestView = state;
       const actions = Array.isArray(state.actions) ? state.actions : [];
       const list = actions.filter(item => item.id !== "website");
       hasWebsite = actions.length !== list.length && typeof adapter.onOpenAction === "function";
-      const busy = Boolean(state.busy);
+      if (editingKey && !editingKey.saving && !state.routeChecking && keyMode(state) !== editingKey.mode) {
+        input.value = "";
+        editingKey = null;
+        keyMessage = { errorText: "线路已变化，请重新打开设置" };
+      }
+      panel.classList.toggle("editing", Boolean(editingKey));
+      if (editingKey) {
+        if (!keyPage.isConnected) panel.append(keyPage);
+        updateKeyPage();
+      } else keyPage.remove();
+      const busy = Boolean(editingKey || state.busy);
       const switching = Boolean(busy && state.switchHint);
       const inConfirm = !switching && Boolean(state.confirmPending);
       const inRecover = !switching && !inConfirm && Boolean(state.recoverPending);
-      const hasMessage = Boolean(state.noteText || state.errorText);
-      const transient = inConfirm || inRecover || busy || hasMessage || !list.length || state.activeSlot === "unknown";
-      // Measure before changing the DOM. Never promote a notice, expanded menu or
-      // viewport-clipped panel to the baseline for subsequent steps.
-      if (transient && !keepHeight && popoverOpen && linksBox.childElementCount &&
-          conversationToggle.getAttribute("aria-expanded") !== "true") {
-        const height = panel.getBoundingClientRect().height;
-        if (height > 0 && height < availableHeight) regularHeight = height;
+      // Route updates and saved balance replies can arrive in either order.
+      // A known broken credential always wins, including in compact menus.
+      const brokenKey = state.gatewayState === "invalid" || ccaPortalBrokenKey(state.keyStatus);
+      const showBalance = state.showBalance && !brokenKey;
+      // All three clients use the same full menu height. A pending snapshot
+      // may omit the links, so preserve the previous size until it resolves.
+      if (list.length || (!busy && !inConfirm && !inRecover && state.activeSlot !== "unknown")) {
+        panel.style.height = editingKey || list.length >= 3 ? "233px" : "";
       }
-      keepHeight = transient;
-      fitPanelHeight();
+      panel.classList.toggle("with-extra-row", Boolean(panel.style.height && !editingKey && !inConfirm &&
+        (state.secondaryActionLabel || (!brokenKey && state.separateBalance))));
       const brand = state.brandName || "CCA";
       const slot = state.activeSlot === "provider" || state.activeSlot === "official" ? state.activeSlot : "unknown";
       const gatewayState =
         slot === "unknown" || state.gatewayState === "unknown" ? "unknown" :
+        slot === "provider" && state.gatewayState === "invalid" ? "invalid" :
         state.gatewayState === "active" || state.gatewayState === "standby" || state.gatewayState === "unconfigured"
           ? state.gatewayState
           : (slot === "provider" ? "active" : "unconfigured");
-      const defaultBadge =
-        gatewayState === "active" ? "使用中" : gatewayState === "standby" ? "未启用" :
-        gatewayState === "unknown" ? "待核实" : "未配置";
-      const badgeText = switching ? "切换中" : state.slotBadge || defaultBadge;
-      const routeDisplay = state.routeText || (slot === "provider" ? `${brand} 网关` : slot === "official" ? "官方订阅" : "暂不可用");
+      const badgeText = ccaPortalBadge(gatewayState);
+      const routeDisplay = state.routeText || (slot === "provider" ? `${brand} 网关` : slot === "official" ? "官方订阅" : "—");
 
       if (state.themeAccent && state.themeAccent !== lastThemeAccent) {
         lastThemeAccent = state.themeAccent;
@@ -1339,17 +1531,21 @@ function createCcaUnifiedPortalWidget(adapter) {
 
       // Only display explicitly supplied, unmasked account fields. Never infer usage
       // from remaining credit or the current key's group from a profile nickname.
-      const canDisplay = slot === "provider" && gatewayState === "active" && state.amountMasked === false;
+      const canDisplay = !brokenKey && slot === "provider" && gatewayState === "active" && state.amountMasked === false;
       // Saved account credit is independent of the route. Never use this
       // exception to reveal the route's usage or key group.
-      const savedBalance = state.savedBalance === true && state.amountMasked === false;
+      const savedBalance = showBalance && state.savedBalance === true && state.amountMasked === false;
       const updated = Number.isFinite(state.balanceUpdatedAt) && state.balanceUpdatedAt > 0
         ? "上次更新 " + new Date(state.balanceUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+      // Legacy display strings can describe tokens or other periods, not just daily spend.
+      const usage = typeof state.usageDisplay === "string" ? state.usageDisplay.trim() : "";
+      const today = /^今日(?:消耗)?[ ：:]*([¥￥] *\d+(?:,\d{3})*(?:\.\d+)?)$/.exec(usage);
+      const keyName = typeof state.keyName === "string" ? state.keyName.trim() : "";
       const details = new Map([
-        ["balance", [state.showBalance && !state.separateBalance && state.remainingText,
-          "充值", "剩余额度"]],
-        ["usage", [state.usageDisplay, "记录", "用量"]],
-        ["keys", [state.groupName, "密钥", "当前分组"]],
+        ["balance", [showBalance && !state.separateBalance && state.remainingText,
+          "充值", "账户余额"]],
+        ["usage", today ? [today[1], "记录", "今日消耗"] : [usage, "记录", "用量"]],
+        ["keys", keyName ? [keyName, "密钥", "密钥名称"] : [state.groupName, "密钥", "密钥分组"]],
       ]);
       triggerLabel.textContent = switching ? "切换中" : brand;
       toggleBtn.classList.toggle("switching", switching);
@@ -1359,7 +1555,11 @@ function createCcaUnifiedPortalWidget(adapter) {
       panelBrand.title = hasWebsite ? `打开 ${brand} 官网` : "";
       panelBrand.setAttribute("aria-label", panelBrand.title || brand);
       slotBadge.textContent = badgeText;
-      showFeedback(inConfirm || switching ? null : state, inRecover);
+      settings.hidden = typeof adapter.onEditKey !== "function" || inConfirm || inRecover || switching;
+      settings.disabled = !keyMode(state) || busy || refreshingLocal;
+      settings.title = settings.disabled ? "暂时无法修改配置" : "设置";
+      slotBadge.setAttribute("aria-label", badgeText);
+      showFeedback(inConfirm || switching ? null : (state.errorText ? state : keyMessage || state), inRecover);
       slotBadge.setAttribute("data-slot", slot);
       slotBadge.setAttribute("data-state", gatewayState);
       routeLabel.textContent = state.routeLabel || "当前线路";
@@ -1367,7 +1567,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       routeText.title = routeDisplay;
       triggerDot.setAttribute("data-slot", slot);
       triggerDot.setAttribute("data-state", gatewayState);
-      triggerDot.setAttribute("data-status", state.keyStatus || "");
+      triggerDot.setAttribute("data-status", slot === "provider" ? state.keyStatus || "" : "");
       toggleBtn.setAttribute(`data-${attrPrefix}-slot`, slot);
       toggleBtn.setAttribute(`data-${attrPrefix}-state`, gatewayState);
       toggleBtn.title = switching ? `${brand} · ${state.switchHint}` : `${brand} · ${badgeText}（${routeDisplay}）`;
@@ -1377,7 +1577,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       const actionAttr = `data-${attrPrefix}-action`;
       const focusedAction = previousFocus?.getAttribute(actionAttr);
       const inlineBalance = list.some(item => item.id === "balance") && !state.separateBalance;
-      if (state.showBalance && !inlineBalance) {
+      if (showBalance && !inlineBalance) {
         if (revealBtn.parentNode !== balanceRow) balanceRow.appendChild(revealBtn);
         balanceText.textContent = state.balanceText || "账户余额：****";
         balanceText.title = updated;
@@ -1390,6 +1590,7 @@ function createCcaUnifiedPortalWidget(adapter) {
         balanceRow.style.display = "";
       } else {
         balanceText.textContent = "";
+        balanceText.title = "";
         balanceRow.style.display = "none";
       }
 
@@ -1405,18 +1606,22 @@ function createCcaUnifiedPortalWidget(adapter) {
           const [value, caption, description] = details.get(item.id) || [];
           const text = (canDisplay || (isBalance && savedBalance)) && typeof value === "string" ? value.trim() : "";
           if (text && text.length <= 100 && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|sk-|bearer\s|:\/\//i.test(text)) {
+            const field = document.createElement("span");
+            field.className = "link-field";
+            field.textContent = description + "：";
             lbl.className = "link-amount";
             lbl.textContent = text;
-            lbl.title = text;
+            field.appendChild(lbl);
+            lbl.title = description + "：" + text;
             const suffix = document.createElement("span");
             suffix.className = "link-caption";
             suffix.textContent = caption;
             btn.setAttribute("aria-label", description + " " + text + "，" + caption);
             if (isBalance && updated) {
-              lbl.title = btn.title = text + " · " + updated;
+              lbl.title = btn.title = lbl.title + " · " + updated;
               btn.setAttribute("aria-label", btn.getAttribute("aria-label") + "，" + updated);
             }
-            btn.append(lbl, suffix);
+            btn.append(field, suffix);
           } else {
             lbl.textContent = item.label;
             btn.appendChild(lbl);
@@ -1427,7 +1632,7 @@ function createCcaUnifiedPortalWidget(adapter) {
           arrow.textContent = "↗";
           btn.appendChild(arrow);
           bindWebAction(btn, item.id);
-          if (isBalance && slot === "provider" && state.showBalance && state.canToggleMask) {
+          if (isBalance && slot === "provider" && showBalance && state.canToggleMask) {
             const group = document.createElement("div");
             group.className = "balance-action";
             revealBtn.textContent = state.amountMasked ? "显示" : "隐藏";
@@ -1453,33 +1658,15 @@ function createCcaUnifiedPortalWidget(adapter) {
       setMessage(noteLine, state.noteText);
       setMessage(errorLine, state.errorText);
 
-      if (state.conversationText) {
-        conversationLabel.textContent = state.conversationLabel || "当前对话";
-        conversationText.textContent = state.conversationText;
-        conversationText.title = state.conversationText;
-        conversationText.setAttribute("data-tone", state.conversationTone || "");
-        conversationRow.style.display = "flex";
-      } else {
-        conversationText.textContent = "";
-        conversationText.title = "";
-        conversationRow.style.display = "none";
-      }
-
       adapterBusy = busy;
-      const canSwitch = slot !== "unknown" && state.allowSwitch !== false;
+      const canSwitch = state.allowSwitch ?? (slot === "provider" || gatewayState === "standby");
 
-      const hasSubActions = !inConfirm && !inRecover && Boolean(state.secondaryActionLabel || state.tertiaryActionLabel);
-      const hasConversationMenu = hasSubActions && Boolean(state.conversationText);
+      const hasConversationMenu = inConfirm && Boolean(state.confirmAlternatives);
+      const hasSubActions = !inRecover && (!inConfirm || hasConversationMenu) &&
+        Boolean(state.secondaryActionLabel || state.tertiaryActionLabel);
       if (hasConversationMenu !== conversationToggle.isConnected) {
         expandConversation(false);
-        if (hasConversationMenu) {
-          conversationToggle.append(conversationLabel, conversationText);
-          conversationRow.replaceChildren(conversationToggle);
-          conversationRow.after(subActionsBar);
-        } else {
-          conversationRow.replaceChildren(conversationLabel, conversationText);
-          actionsBar.before(subActionsBar);
-        }
+        if (hasConversationMenu) choiceTitle.replaceChildren(conversationToggle);
       }
       setAction(secondaryBtn, state.secondaryActionLabel, state.secondaryActionHint, busy);
       setAction(tertiaryBtn, state.tertiaryActionLabel, state.tertiaryActionHint, busy);
@@ -1491,17 +1678,19 @@ function createCcaUnifiedPortalWidget(adapter) {
       panel.classList.toggle("confirming", inConfirm);
       actionsBar.classList.toggle("choices", hasChoices);
       choiceTitle.style.display = inConfirm ? "" : "none";
-      choiceTitle.textContent = inConfirm ? (hasChoices ? "如何处理旧会话？" : "确认切换线路？") : "";
+      const title = inConfirm ? (hasChoices ? "如何处理旧会话？" : "确认切换线路？") : "";
+      if (hasConversationMenu) choiceLabel.textContent = title;
+      else choiceTitle.textContent = title;
       setAction(confirmBtn, inConfirm && (state.confirmLabel || "确认切换"), state.confirmHint, busy);
       setAction(confirmSecondaryBtn, hasChoices && state.confirmSecondaryLabel, state.confirmSecondaryHint, busy);
       cancelBtn.style.display = inConfirm ? "" : "none";
       cancelBtn.disabled = busy;
       recoverBtn.style.display = inRecover ? "" : "none";
       recoverBtn.disabled = busy;
-      switchBtn.style.display = !inConfirm && !inRecover && (canSwitch || switching) ? "" : "none";
+      switchBtn.style.display = !inConfirm && !inRecover ? "" : "none";
       switchBtn.textContent = switching ? "正在切换，请勿关闭"
-        : slot === "provider" ? "切回官方订阅" : `切换至 ${brand} 网关`;
-      switchBtn.disabled = busy;
+        : slot === "unknown" ? "切换线路" : slot === "provider" ? "切回官方订阅" : `切换至 ${brand} 网关`;
+      switchBtn.disabled = busy || !canSwitch;
 
       switchBtn.classList.toggle("switching", switching);
       switchBtn.setAttribute("aria-busy", String(switching));
@@ -1513,7 +1702,9 @@ function createCcaUnifiedPortalWidget(adapter) {
         switchBtn.setAttribute("aria-label", `正在切换至${routeDisplay}，${hint}`);
       } else {
         switchBtn.removeAttribute("aria-label");
-        switchBtn.removeAttribute("title");
+        if (!canSwitch && gatewayState === "unconfigured") switchBtn.title = "请先在设置中配置网关";
+        else if (!canSwitch && gatewayState === "unknown") switchBtn.title = "请先刷新并核对线路配置";
+        else switchBtn.removeAttribute("title");
       }
       refreshBtn.disabled = busy || refreshingLocal;
       refreshBtn.style.display = inConfirm ? "none" : "";
@@ -1542,7 +1733,9 @@ function createCcaUnifiedPortalWidget(adapter) {
     refreshBtn.addEventListener("click", async (e) => {
       if (e && e.isTrusted === false) return;
       if (refreshingLocal || adapterBusy) return;
+      keyMessage = null;
       refreshingLocal = true;
+      settings.disabled = true;
       clearTimeout(refreshFeedbackTimer);
       refreshBtn.disabled = true;
       refreshFeedback("busy");
@@ -1560,6 +1753,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       }
       if (destroyed) return;
       refreshingLocal = false;
+      settings.disabled = !keyMode(latestView) || adapterBusy;
       refreshBtn.disabled = adapterBusy;
       refreshFeedback(result === null ? "idle" : result === false ? "error" : "success");
       refreshFeedbackTimer = setTimeout(() => {
@@ -1571,6 +1765,7 @@ function createCcaUnifiedPortalWidget(adapter) {
 
     switchBtn.addEventListener("click", (e) => {
       if (e && e.isTrusted === false) return;
+      if (switchBtn.disabled || switchBtn.style.display === "none") return;
       if (typeof adapter.onSwitch === "function") void adapter.onSwitch();
     });
 
@@ -1618,11 +1813,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       if (e && e.key === "Escape" && popoverOpen) {
         e.preventDefault();
         e.stopPropagation();
-        if (!feedbackDetail.hidden) {
-          expandFeedback(false);
-          feedbackBtn.focus({ preventScroll: true });
-          return;
-        }
+        if (editingKey) { cancelEdit(); return; }
         closePopover();
         toggleBtn.focus({ preventScroll: true });
       }
@@ -1710,6 +1901,8 @@ function createCcaUnifiedPortalWidget(adapter) {
       destroy() {
         destroyed = true;
         tornDown = true;
+        input.value = "";
+        clearTimeout(keyNoticeTimer);
         trackUntil = 0;
         clearTimeout(refreshFeedbackTimer);
         closePopover();

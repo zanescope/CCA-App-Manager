@@ -18,7 +18,7 @@
   const invokeSwitch = (action, id) => ipcRenderer.invoke(routeChannel, action, id);
 
   const scopeLabels = {
-    accountAvailable: "账户可用余额",
+    accountAvailable: "账户余额",
     wallet: "钱包余额",
     subscription: "订阅剩余额度",
     rebate: "可用返佣余额",
@@ -35,6 +35,7 @@
   let accountInfo = null;
   let balanceDisplay = "";
   let savedCredit = null;
+  let rejectedKey = false;
   let creditGeneration = 0;
   let creditTimer = 0;
   let creditInFlight = false;
@@ -47,7 +48,6 @@
   let homepageVisible = false;
   let routeState = "unconfigured";
   let routeSlotFromSwitch = null;
-  let justSwitchedTo = null;
   let offerSignInReload = false;
   let pendingTicket = null;
   let previewTarget = "";
@@ -59,9 +59,6 @@
   let accountPending = false;
   let routeDirty = false;
   let routeReady = false;
-  let inspectedThread;
-  let threadRequest = 0;
-  let checkingSlot = null;
   let seq = 0;
   let previewGeneration = 0;
   let linkRequest = 0;
@@ -365,7 +362,7 @@
   function scheduleSavedCredit() {
     clearTimeout(creditTimer);
     if (!widgetApi?.isOpen() || !focused || document.hidden || !meta.savedBalanceEnabled) return;
-    creditTimer = setTimeout(() => void refreshSavedCredit(), balanceSchedule.retryDelay());
+    creditTimer = setTimeout(() => void refreshSavedCredit("timer"), balanceSchedule.retryDelay());
   }
 
   async function refreshSavedCredit(reason) {
@@ -379,6 +376,7 @@
     creditInFlight = false;
     balanceSchedule.record(reason, latest?.autoRetryMs);
     const credit = Number.isFinite(latest?.amountCny) && latest.amountCny >= 0 ? latest : null;
+    rejectedKey = latest?.keyStatus === "invalid";
     balanceSchedule.observeResult(credit?.updatedAt);
     if (pendingTurn) queueTurnRead();
     // Startup and turn probes warm the main-process cache. Keep the amount
@@ -405,11 +403,33 @@
   function currentSlot() {
     if (accountInfo?.mode === "provider") return "Provider";
     if (accountInfo?.mode === "official") return "Official";
-    return routeSlotFromSwitch;
+    return null;
+  }
+
+  function liveRoute() {
+    const slot = currentSlot();
+    const conflict = routeState === "pending" || routeState === "reconnect" ||
+      Boolean(routeSlotFromSwitch && slot !== routeSlotFromSwitch);
+    const configured = !routeSwitchEnabled ? slot === "Provider"
+      : routeState === "ready" ? true : routeState === "unconfigured" ? false : null;
+    return ccaPortalRoute({
+      brand: meta.brandName || "CCA", slot: slot?.toLowerCase(), configured, conflict,
+      signedOut: accountInfo?.signedOut, keyStatus: rejectedKey && slot === "Provider" ? "invalid" : accountInfo?.keyStatus,
+      allowSwitch: routeSwitchEnabled && !routeDirty && (routeState === "ready" ||
+        (routeState === "unconfigured" && routeSlotFromSwitch === "Provider")),
+    });
   }
 
   const canSyncHistory = () => threadInfo?.status === "ok" && threadInfo.canSyncLive === true &&
     (threadInfo.totalThreads > 0 || threadInfo.mismatchedThreads > 0 || Boolean(threadInfo.threadSlot));
+  function historyOptions() {
+    if (!pendingTicket || !threadInfo) return {};
+    const mismatch = threadInfo.threadSlot && threadInfo.threadSlot !== currentSlot();
+    return {
+      canMigrate: canSyncHistory() && (mismatch || threadInfo.mismatchedThreads > 0),
+      canFork: mismatch && isViewingLocalConversation(),
+    };
+  }
   const switchOnlyHint = "免重启，仅新会话使用新线路，旧会话保持原线路。";
   const reconnectNote = "切换记录已保存，等待 Codex 重连后核对。";
   const migrationWarning = () => threadInfo?.threadActive
@@ -419,130 +439,46 @@
   function render() {
     if (!widgetApi) return;
     const brand = meta.brandName || "CCA";
-    // Keep the previous label during a read, without using it to verify a switch.
-    const currentSlotName = currentSlot() || (accountPending ? checkingSlot : null);
-    const isProvider = currentSlotName === "Provider";
-    const keyStatus = accountInfo?.keyStatus || "";
-    const keyLabels = {
-      valid: "密钥已验证",
-      invalid: "密钥已确认无效",
-      missing: "密钥未配置",
-      unknown: "密钥暂未核验",
-    };
-
-    let routeText = "暂不可用";
-    if (accountPending && !accountInfo) {
-      routeText = currentSlotName ? routeLabel(currentSlotName) : "正在查询…";
-    } else if (accountInfo?.mode === "official") {
-      routeText = "官方订阅";
-    } else if (accountInfo?.mode === "provider") {
-      const suffix = keyLabels[keyStatus] ? ` · ${keyLabels[keyStatus]}` : "";
-      routeText = `${brand} 网关${suffix}`;
-    } else if (routeSlotFromSwitch === "Provider") {
-      routeText = `${brand} 网关`;
-    } else if (routeSlotFromSwitch === "Official") {
-      routeText = "官方订阅";
-    }
-
+    const route = liveRoute();
+    const currentSlotName = currentSlot();
+    const isProvider = route.activeSlot === "provider";
     const amount = meta.savedBalanceEnabled
       ? (savedCredit ? formatCcaCnyAmount(savedCredit.amountCny) : "") : balanceDisplay;
-    const showBalance = meta.savedBalanceEnabled ? Boolean(savedCredit) : balanceEnabled && isProvider;
+    const showBalance = meta.savedBalanceEnabled
+      ? Boolean(savedCredit) && routeState !== "pending" && routeState !== "reconnect"
+      : balanceEnabled && isProvider;
     const scope = meta.savedBalanceEnabled ? null : accountInfo?.balanceScope;
-    const balText = savedCredit ? "账户余额 " + amount : balanceDisplay
-      ? (scope && Object.hasOwn(scopeLabels, scope) ? scopeLabels[scope] + " · " : "") + balanceDisplay
+    const balanceLabel = scope && Object.hasOwn(scopeLabels, scope) ? scopeLabels[scope] : "账户余额";
+    const balText = amount ? balanceLabel + "：" + amount
       : (balanceHidden ? "账户余额：****" : "账户余额：暂未读取");
 
     const confirmPending = Boolean(pendingTicket);
     const recoverPending = routeState === "pending" || routeState === "reconnect";
-    const allowSwitch = routeSwitchEnabled && routeState !== "unavailable" && Boolean(currentSlotName);
-
-    const keyInvalid = keyStatus === "invalid" || keyStatus === "missing";
-    const hasConfiguredGateway = routeState === "ready" || routeState === "pending" || routeState === "reconnect";
-    const gatewayState = !currentSlotName || (!isProvider && routeState === "unavailable") ? "unknown" : isProvider
-      ? (keyInvalid ? "unconfigured" : "active")
-      : (hasConfiguredGateway ? "standby" : "unconfigured");
-    const slotBadge = gatewayState === "unknown" ? (accountPending ? "查询中" : "待核验") :
-      gatewayState === "active" ? "使用中" : gatewayState === "standby" ? "未启用" : "未配置";
-    const targetRouteName = routeLabel(currentSlotName);
-    const { infoOk, threadSlot, mismatchedThreads, threadMismatched, canSyncLive, canMigrate } = historyActions(currentSlotName);
-    const inLocalChat = isViewingLocalConversation();
-
-    let conversationLabel = "";
-    let conversationText = "";
-    let conversationTone = "";
-    if (infoOk) {
-      if (threadMismatched) {
-        conversationLabel = "当前对话";
-        conversationText = `${routeLabel(threadSlot)}（旧线路）`;
-        conversationTone = "warn";
-      } else if (mismatchedThreads > 0) {
-        conversationLabel = threadSlot ? "当前对话" : "旧会话";
-        conversationText = threadSlot
-          ? `已一致，另有 ${mismatchedThreads} 条旧会话`
-          : `${mismatchedThreads} 条仍走另一线路`;
-        conversationTone = "warn";
-      } else if (threadSlot) {
-        conversationLabel = "当前对话";
-        conversationText = `${routeLabel(threadSlot)} · 已一致`;
-        conversationTone = "ok";
-      } else if (Number.isFinite(threadInfo.totalThreads) && threadInfo.totalThreads > 0) {
-        conversationLabel = "历史对话";
-        conversationText = `全部走${targetRouteName}`;
-        conversationTone = "ok";
-      }
-    }
-
-    const canOperateThreads = routeSwitchEnabled && currentSlotName && routeState === "ready" && !confirmPending;
-    let secondaryActionLabel = "";
-    let secondaryActionHint = "";
-    let secondaryActionHighlight = false;
-    let tertiaryActionLabel = "";
-    let tertiaryActionHint = "";
-
-    if (offerSignInReload && (inLocalChat || document.querySelector(activeRow) || currentSlotName !== "Provider")) {
+    if (offerSignInReload && (isViewingLocalConversation() || document.querySelector(activeRow) || currentSlotName !== "Provider")) {
       offerSignInReload = false;
     }
-    if (offerSignInReload) {
-      conversationText = "";
-      secondaryActionLabel = "刷新当前窗口";
-      secondaryActionHint = "如仍显示登录页，请保存草稿后刷新窗口";
-      secondaryActionHighlight = true;
-    } else if (canOperateThreads) {
-      if (canMigrate) {
-        secondaryActionLabel = mismatchedThreads > 0
-          ? `迁移 ${mismatchedThreads} 条旧会话到${targetRouteName}`
-          : `迁移全部旧会话到${targetRouteName}`;
-        secondaryActionHint = migrationWarning();
-        secondaryActionHighlight = true;
-        if (inLocalChat && threadMismatched) {
-          tertiaryActionLabel = `分支当前对话到${targetRouteName}（免重启）`;
-          tertiaryActionHint = `保留当前上下文并按「${targetRouteName}」创建新分支续聊，不中断运行中的任务`;
-        }
-      } else if (inLocalChat && (threadMismatched || justSwitchedTo)) {
-        if (!conversationText) {
-          conversationLabel = "当前对话";
-          conversationText = "可分支续聊";
-        }
-        secondaryActionLabel = `分支当前对话到${targetRouteName}`;
-        secondaryActionHint = `保留上下文并按「${targetRouteName}」创建分支续聊`;
-        secondaryActionHighlight = true;
-      }
-    }
+    // History belongs to a user-requested switch preview only. Opening the
+    // account panel neither inspects the history database nor lists threads.
+    const canSyncLive = confirmPending && canSyncHistory();
+    const { canMigrate, canFork } = historyOptions();
+    const forkLabel = canFork ? "分支当前对话到" + routeLabel(currentSlotName) + "（免重启）" : "";
+    const forkHint = "保留上下文并按当前线路创建新分支续聊";
+    const secondaryActionLabel = offerSignInReload ? "刷新当前窗口"
+      : canMigrate ? "迁移全部旧会话到" + routeLabel(currentSlotName) : forkLabel;
+    const secondaryActionHint = offerSignInReload ? "如仍显示登录页，请保存草稿后刷新窗口"
+      : canMigrate ? migrationWarning() : canFork ? forkHint : "";
 
     widgetApi.render({
       brandName: brand,
       badgeIconDataUrl: meta.badgeIconDataUrl || null,
       themeAccent: meta.themeAccent || null,
-      activeSlot: currentSlotName?.toLowerCase() || "unknown",
-      gatewayState,
-      slotBadge,
+      ...route,
+      routeChecking: accountPending && !busy,
+      canEditKey: Boolean(meta.savedBalanceEnabled && !routeDirty && routeSwitchEnabled),
       routeLabel: switchHint ? "目标线路" : "当前线路",
-      routeText: switchHint ? previewTarget : routeText,
+      routeText: switchHint ? previewTarget : route.routeText,
       switchHint,
-      conversationLabel,
-      conversationText,
-      conversationTone,
-      keyStatus,
+      confirmAlternatives: canMigrate || canFork,
       showBalance,
       balanceText: balText,
       separateBalance: Boolean(scope && scope !== "accountAvailable"),
@@ -556,30 +492,19 @@
       actions: visibleWebActions(),
       noteText: switchHint ? "" : noteText,
       errorText,
-      allowSwitch,
       confirmLabel: canSyncLive ? "切换并迁移旧会话（约 2 秒）" : "确认切换",
       confirmHint: canSyncLive ? migrationWarning() : switchOnlyHint,
       confirmSecondaryLabel: canSyncLive ? "仅切换线路" : "",
       confirmSecondaryHint: canSyncLive ? switchOnlyHint : "",
       secondaryActionLabel,
       secondaryActionHint,
-      secondaryActionHighlight,
-      tertiaryActionLabel,
-      tertiaryActionHint,
+      secondaryActionHighlight: offerSignInReload,
+      tertiaryActionLabel: canMigrate ? forkLabel : "",
+      tertiaryActionHint: canMigrate && canFork ? forkHint : "",
       confirmPending,
       recoverPending,
       busy: busy || accountPending,
     });
-  }
-
-  function historyActions(slot) {
-    const infoOk = Boolean(slot && threadInfo?.status === "ok");
-    const threadSlot = infoOk ? threadInfo.threadSlot : null;
-    const mismatchedThreads = infoOk && Number.isFinite(threadInfo.mismatchedThreads) ? threadInfo.mismatchedThreads : 0;
-    const threadMismatched = Boolean(threadSlot && threadSlot !== slot);
-    const canSyncLive = canSyncHistory();
-    const canMigrate = (threadMismatched || mismatchedThreads > 0) && canSyncLive;
-    return { infoOk, threadSlot, mismatchedThreads, threadMismatched, canSyncLive, canMigrate };
   }
 
   function monitorDisplay(id) {
@@ -637,6 +562,7 @@
         }
       } else if (res?.status === "unconfigured") {
         routeState = "unconfigured";
+        routeSlotFromSwitch = res.from === "Provider" ? "Provider" : null;
       } else {
         routeState = "unavailable";
       }
@@ -645,14 +571,17 @@
     }
   }
 
-  async function refreshAccount(id) {
+  async function refreshAccount(id, reason) {
     clearSensitiveDisplay();
     accountInfo = null;
     render();
     try {
-      const info = await invoke("account");
+      const info = await (meta.savedBalanceEnabled ? invoke("account") : invoke("account", reason));
       if (id !== seq || document.hidden) return;
       if (info?.mode === "signed-out") return "signed-out";
+      if (info?.mode === "unavailable" && ["backend", "unrecognized-route", "unknown-login"].includes(info.reason)) {
+        return info.reason;
+      }
       if (info?.mode !== "provider" && info?.mode !== "official") return;
       balanceHidden = Boolean(info?.hidden);
       if (info?.mode === "provider") {
@@ -678,63 +607,64 @@
         }
       }
       accountInfo = { mode: info.mode, keyStatus: info.keyStatus, balanceScope: info.balance?.scope };
-    } catch { /* No verified account. The caller reports the failure after all reads finish. */ }
+    } catch { return "backend"; }
   }
 
-  async function refreshThreadInfo(id) {
-    if (!routeSwitchEnabled) return;
-    const request = ++threadRequest;
-    threadInfo = null;
+  async function readPreviewHistory() {
     const threadId = currentThreadId();
     const thread = threadId || blockedThreadId();
     try {
       const res = await invokeSwitch("thread-info", threadId);
-      if (request === threadRequest && id === seq && thread === (currentThreadId() || blockedThreadId()) &&
-          res?.status === "ok") {
-        inspectedThread = thread;
-        threadInfo = res;
-      }
+      if (thread === (currentThreadId() || blockedThreadId()) && res?.status === "ok") return { ...res };
     } catch {}
+    return null;
   }
 
   function checkChangedRoute() {
     if (!routeDirty || busy || accountPending || !focused || document.hidden) return;
     cancelPendingPreview();
-    justSwitchedTo = null;
     if (!routeReady) errorText = "";
     void refreshAll();
   }
 
-  async function refreshAll(reuseAccount = false) {
+  async function refreshAll(reuseAccount = false, reason = "auto") {
     if (accountPending || busy || document.hidden) return null;
     const id = reuseAccount ? seq : ++seq;
-    checkingSlot = meta.savedBalanceEnabled ? currentSlot() : null;
     routeDirty = false;
     routeReady = false;
     accountPending = true;
-    const reads = [refreshRouteStatus(id), refreshThreadInfo(id)];
-    if (!reuseAccount) reads.push(refreshAccount(id));
+    const reads = [refreshRouteStatus(id)];
+    if (!reuseAccount) reads.push(refreshAccount(id, reason));
     if (meta.routeWatched === false) {
       reads.push(invoke("meta").then(next => { meta.routeWatched = next?.routeWatched === true; }).catch(() => {}));
     }
     render();
-    const [, , accountCheck] = await Promise.all(reads);
+    const [, accountCheck] = await Promise.all(reads);
     if (id !== seq) return null;
     accountPending = false;
-    if (routeDirty) return refreshAll();
-    // The saved gateway is usable without an official login. Require the
-    // separate route read to agree before offering a clean switch.
-    if (accountCheck === "signed-out" && routeState === "ready" && routeSlotFromSwitch === "Official") {
-      accountInfo = { mode: "official", signedOut: true };
-    }
+    if (routeDirty) return refreshAll(false, reason);
+    // The app server confirmed the official provider. Only the route reader
+    // knows whether a gateway is saved, independently of the official login.
+    if (accountCheck === "signed-out") accountInfo = { mode: "official", signedOut: true };
     if (accountCheck === "unverified-display") errorText = "账户详情尚未核实，已隐藏，请刷新";
-    else if (!accountInfo) errorText = "账户状态暂不可用，请稍后刷新";
+    else if (accountCheck === "signed-out" && routeState === "unavailable") {
+      errorText = "网关配置待核实，请稍后刷新";
+    } else if (accountCheck === "unrecognized-route") {
+      errorText = "线路未识别，请在工作台核对 Codex 的模型提供商和网关地址";
+    } else if (accountCheck === "backend") {
+      errorText = "线路待核实，暂未读到 Codex 的当前线路，请稍后刷新";
+    } else if (accountCheck === "unknown-login") {
+      errorText = "登录状态未知，请检查 Codex 登录状态后刷新";
+    } else if (!accountInfo) errorText = "账户状态暂不可用，请稍后刷新";
     else if (routeState === "unavailable") errorText = "线路状态暂不可用，请稍后刷新";
-    routeReady = Boolean(meta.savedBalanceEnabled && accountInfo &&
-      (!routeSwitchEnabled || routeState === "unconfigured" ||
-        (routeState === "ready" && routeSlotFromSwitch === currentSlot())));
+    else if (routeSlotFromSwitch && routeSlotFromSwitch !== currentSlot()) {
+      errorText = "当前线路与保存的配置不一致，请刷新后重试";
+    }
+    const settled = routeState !== "unavailable" && routeState !== "pending" && routeState !== "reconnect"
+      && liveRoute().gatewayState !== "unknown";
+    routeReady = Boolean(meta.savedBalanceEnabled && settled);
     render();
-    return Boolean(accountInfo) && routeState !== "unavailable";
+    return settled;
   }
 
   async function runSwitchAction(action) {
@@ -760,15 +690,19 @@
     }
     render();
     try {
-      const res = await invokeSwitch(action, pendingTicket ?? undefined);
+      // Start the read-only summary before the host acquires its preview lock.
+      const [history, res] = await Promise.all([
+        action === "preview" ? readPreviewHistory() : null,
+        invokeSwitch(action, pendingTicket ?? undefined),
+      ]);
       if (res?.status === "preview") {
-        if (dismissedPreview()) {
+        if (dismissedPreview() || routeDirty) {
           void invokeSwitch("cancel", res.id).catch(() => {});
           return;
         }
+        threadInfo = history;
         pendingTicket = res.id;
         previewTarget = routeLabel(res.to);
-        justSwitchedTo = null;
         const host = res.providerHost ? ` · ${res.providerHost}` : "";
         const guidance = canSyncHistory()
           ? `${migrationWarning()}「仅切换线路」免重启，旧会话保持原线路。`
@@ -779,16 +713,14 @@
         accountInfo = threadInfo = null;
         routeState = "ready";
         routeSlotFromSwitch = res.to || null;
-        justSwitchedTo = null;
         noteText = `已切换至${routeLabel(res.to)}并迁移全部旧会话，正在刷新界面…`;
       } else if (res?.status === "committed" || res?.status === "recovered") {
         pendingTicket = null;
         routeState = "ready";
         routeSlotFromSwitch = res.to || null;
-        justSwitchedTo = res.to || null;
         const nextRouteName = routeLabel(res.to);
         noteText = `默认线路已切换至${nextRouteName}（新对话生效）`;
-        await Promise.all([refreshAccount(seq), refreshThreadInfo(seq), refreshSavedCredit()]);
+        await Promise.all([refreshAccount(seq, "switch"), refreshSavedCredit("switch")]);
         routeReady = Boolean(meta.savedBalanceEnabled && accountInfo && currentSlot() === routeSlotFromSwitch);
         if (res.syncStatus) {
           errorText = migrationError(res.syncStatus);
@@ -797,8 +729,6 @@
           // account/updated event. Keep reloading a user choice.
           noteText = "已切换至" + nextRouteName + "。若仍显示登录页，请刷新窗口。";
           offerSignInReload = true;
-        } else if (canSyncHistory() && threadInfo.mismatchedThreads > 0) {
-          noteText += "。展开对话详情可迁移旧会话。";
         }
       } else if (res?.status === "cancelled") {
         pendingTicket = null;
@@ -829,6 +759,7 @@
       noteText = "";
       errorText = "线路切换暂不可用";
     } finally {
+      if (!pendingTicket) threadInfo = null;
       switchHint = "";
       busy = false;
       render();
@@ -857,7 +788,6 @@
     try {
       const res = await invokeSwitch("sync-history");
       if (res?.status === "synced") {
-        justSwitchedTo = null;
         noteText = `已完成旧会话迁移（统一走${routeLabel(res.to)}），正在刷新界面…`;
       } else {
         errorText = migrationError(res?.status);
@@ -887,7 +817,6 @@
     try {
       const res = await invokeSwitch("fork");
       if (res?.status === "forked") {
-        justSwitchedTo = null;
         noteText = "已按当前默认线路创建分支对话，正在跳转续聊…";
         clearTimeout(closeAfterForkTimer);
         closeAfterForkTimer = setTimeout(() => {
@@ -1026,6 +955,7 @@
     if (!pendingTicket) return;
     const id = pendingTicket;
     pendingTicket = null;
+    threadInfo = null;
     noteText = "";
     void invokeSwitch("cancel", id).catch(() => {});
   }
@@ -1045,7 +975,7 @@
   window.addEventListener("blur", () => { focused = false; resetOnBlur(); });
   function resumeWindow() {
     checkChangedRoute();
-    void refreshSavedCredit();
+    void refreshSavedCredit("focus");
   }
   window.addEventListener("focus", () => { focused = true; resumeWindow(); });
   document.addEventListener("visibilitychange", () => {
@@ -1080,14 +1010,14 @@
           checkChangedRoute();
         });
         ipcRenderer.on("cca:codex-account:turn-completed", () => {
-          if (threadInfo?.threadActive) threadInfo = null;
+          if (threadInfo?.threadActive) threadInfo.threadActive = false;
           pendingTurn = true;
           queueTurnRead();
         });
       }
       render();
-      if (!api.isOpen()) void refreshAll();
-      void refreshSavedCredit();
+      if (!api.isOpen()) void refreshAll(false, "startup");
+      void refreshSavedCredit("startup");
     },
     onOpenChange: (open) => {
       if (!open) {
@@ -1096,7 +1026,6 @@
         previewGeneration++;
         clearTimeout(closeAfterForkTimer);
         closeAfterForkTimer = 0;
-        justSwitchedTo = null;
         if (pendingTicket && !busy) cancelPendingPreview();
         render();
       }
@@ -1104,26 +1033,29 @@
     onOpen: () => {
       if (busy) return;
       cancelPendingPreview();
-      justSwitchedTo = null;
       noteText = "";
       errorText = "";
       render();
-      void refreshSavedCredit();
-      // A different conversation can have its own provider without changing
-      // the default route. Refresh only the conversation in that case.
-      if (routeReady && !routeDirty && meta.routeWatched !== false) {
-        if (routeSwitchEnabled && (!threadInfo || inspectedThread !== (currentThreadId() || blockedThreadId()))) {
-          void refreshThreadInfo(seq).then(render);
-        }
-        return;
-      }
+      void refreshSavedCredit("open");
+      if (routeReady && !routeDirty && meta.routeWatched !== false) return;
       // A second account query during cooldown returns status only.
-      void refreshAll(hasDetails() && Date.now() - balanceReadAt < 60000);
+      void refreshAll(hasDetails() && Date.now() - balanceReadAt < 60000, "open");
+    },
+    keyClient: "codex",
+    onEditKey: async (mode, input) => {
+      const result = await invoke("edit-key", mode, input);
+      if (result === "saved" || result === "replaced" || result === "reload") {
+        hideSavedCredit();
+        rejectedKey = false;
+        routeDirty = true;
+        render();
+      }
+      return result;
     },
     onRefresh: () => {
       noteText = "";
       errorText = "";
-      return Promise.all([refreshAll(), refreshSavedCredit("manual")]).then(([ok]) => ok);
+      return Promise.all([refreshAll(false, "manual"), refreshSavedCredit("manual")]).then(([ok]) => ok);
     },
     onOpenAction: async (id) => {
       const current = seq;
@@ -1144,12 +1076,7 @@
       }
     },
     onSwitch: () => {
-      if (routeState === "unconfigured") {
-        errorText = "尚未配置网关线路";
-        render();
-        return;
-      }
-      void runSwitchAction("preview");
+      if (liveRoute().allowSwitch) void runSwitchAction("preview");
     },
     onConfirmSwitch: () => void runSwitchAction(canSyncHistory() ? "confirm-sync" : "confirm"),
     onConfirmSecondary: () => void runSwitchAction("confirm"),
@@ -1160,12 +1087,18 @@
         if (currentSlot() === "Provider" && !isViewingLocalConversation() && !document.querySelector(activeRow)) {
           window.location.reload();
         } else render();
-      } else if (historyActions(currentSlot()).canMigrate) {
-        void runSyncHistory();
-      } else {
-        void runForkCurrentConversation();
+      } else if (pendingTicket && !busy) {
+        const { canMigrate, canFork } = historyOptions();
+        if (!canMigrate && !canFork) return;
+        cancelPendingPreview();
+        if (canMigrate) void runSyncHistory();
+        else void runForkCurrentConversation();
       }
     },
-    onTertiaryAction: () => void runForkCurrentConversation(),
+    onTertiaryAction: () => {
+      if (busy || !historyOptions().canFork) return;
+      cancelPendingPreview();
+      void runForkCurrentConversation();
+    },
   });
 })();

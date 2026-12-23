@@ -21,6 +21,21 @@ pub enum PortalClient {
 }
 
 impl PortalClient {
+    // The helper flag fixes the client. Older plugins do not send a reason.
+    // Never pass the environment value itself to the HTTP client.
+    pub(crate) fn balance_probe(self, reason: &str) -> workbench::PortalProbeKind {
+        let reason = [
+            "startup", "timer", "open", "focus", "switch", "manual", "turn",
+        ]
+        .into_iter()
+        .find(|&allowed| allowed == reason)
+        .unwrap_or("auto");
+        workbench::PortalProbeKind::PluginBalance {
+            client: self.name(),
+            reason,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -717,6 +732,30 @@ pub(crate) fn install_codex_native_mcp_plugin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plugin_balance_tags_only_use_fixed_client_and_reason_values() {
+        for (client, name) in [
+            (PortalClient::Codex, "codex"),
+            (PortalClient::Claude, "claude"),
+            (PortalClient::Antigravity, "antigravity"),
+        ] {
+            for reason in [
+                "startup", "timer", "open", "focus", "switch", "manual", "turn", "auto",
+            ] {
+                assert_eq!(
+                    client.balance_probe(reason),
+                    workbench::PortalProbeKind::PluginBalance {
+                        client: name,
+                        reason
+                    },
+                );
+            }
+            for invalid in ["", "turn\r\nOther: data", "secret", "Manual"] {
+                assert_eq!(client.balance_probe(invalid), client.balance_probe("auto"));
+            }
+        }
+    }
+
     #[test]
     fn concurrent_exports_preserve_existing_and_publish_complete_bytes() {
         let dir = tempfile::tempdir().unwrap();

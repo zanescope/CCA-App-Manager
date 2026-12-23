@@ -1,6 +1,9 @@
 use super::*;
 use zeroize::Zeroizing;
 
+mod portal_key;
+pub use portal_key::PortalKeyTarget;
+
 enum LibraryWrite<'a> {
     Save(ProfileEntry<'a>),
     Import { name: Option<&'a str> },

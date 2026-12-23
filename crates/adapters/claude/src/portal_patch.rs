@@ -38,6 +38,8 @@ const SKIP_WINDOW_BOUNDS_MARKER: &str = "skipWindowBoundsReset";
 mod balance_helper;
 #[path = "../../shared/portal_compat.rs"]
 mod portal_compat;
+#[path = "../../shared/portal_menu.rs"]
+mod portal_menu;
 pub use portal_compat::PluginProbe;
 use portal_compat::{embedded, parsed_js, unique};
 
@@ -75,7 +77,7 @@ pub struct ClaudePortalWebAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudePortalConfig {
-    /// Manager executable and SHA-256, only supplied by the native installer.
+    /// Native plugin path and SHA-256, only supplied by the native installer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_helper: Option<(String, String)>,
     pub brand_name: String,
@@ -296,15 +298,25 @@ fn patch_launcher(source: &str) -> Result<String> {
     Ok(out)
 }
 
-fn patch_preload(source: &str) -> Result<String> {
+fn patch_preload(source: &str, config: Option<&ClaudePortalConfig>) -> Result<String> {
     let clean = strip_claude_portal_from_preload(source)?;
     if !portal_compat::valid_preload(&clean, true) {
         return Err(ClaudeError::InvalidPack(
             "mainView.js 缺少 contextBridge 入口特征。".into(),
         ));
     }
+    let preload = config.map(|cfg| {
+        portal_menu::preload(
+            PORTAL_PRELOAD_JS,
+            &cfg.brand_name,
+            cfg.actions
+                .iter()
+                .map(|a| (a.id.as_str(), a.label.as_str())),
+        )
+    });
+    let preload = preload.as_deref().unwrap_or(PORTAL_PRELOAD_JS);
     Ok(format!(
-        "{clean}\n{CCA_CLAUDE_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{PORTAL_PRELOAD_JS}\n{CCA_CLAUDE_PORTAL_END}"
+        "{clean}\n{CCA_CLAUDE_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{preload}\n{CCA_CLAUDE_PORTAL_END}"
     ))
 }
 
@@ -341,7 +353,6 @@ fn probe_archive(
     let expected = expected.map(validate_config).transpose()?;
     let (launcher, preload) = portal_entries(parsed)?;
     let next_launcher = patch_launcher(&launcher)?;
-    let next_preload = patch_preload(&preload)?;
     let damaged = || ClaudeError::InvalidPack("Claude 配置插件文件或标记不完整。".into());
     let installed = launcher.contains(CCA_CLAUDE_PORTAL_BEGIN);
     if installed != preload.contains(CCA_CLAUDE_PORTAL_BEGIN)
@@ -355,6 +366,7 @@ fn probe_archive(
         && parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_none()
         && parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_none()
     {
+        patch_preload(&preload, None)?;
         return Ok(PluginProbe::default());
     }
     if !embedded(parsed, CLAUDE_PORTAL_MAIN_MODULE_ENTRY)
@@ -371,6 +383,7 @@ fn probe_archive(
     }
     let config: ClaudePortalConfig = serde_json::from_slice(&config).map_err(|_| damaged())?;
     validate_config(&config).map_err(|_| damaged())?;
+    let next_preload = patch_preload(&preload, Some(&config))?;
     if main.is_empty() || main == MAIN_STUB || !launcher.contains("./cca-claude-portal-main.cjs") {
         return Err(damaged());
     }
@@ -390,7 +403,7 @@ fn probe_archive(
 pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePortalSurfaceReport> {
     let (launcher, preload) = portal_entries(parsed)?;
     patch_launcher(&launcher)?;
-    patch_preload(&preload)?;
+    patch_preload(&preload, None)?;
     Ok(surface_report(parsed, &launcher, &preload))
 }
 
@@ -473,7 +486,7 @@ fn plan_claude_portal_with(
     let parsed = open()?;
     let (launcher_orig, preload_orig) = portal_entries(&parsed)?;
     let launcher_next = patch_launcher(&launcher_orig)?;
-    let preload_next = patch_preload(&preload_orig)?;
+    let preload_next = patch_preload(&preload_orig, Some(&validated))?;
     let report = surface_report(&parsed, &launcher_orig, &preload_orig);
 
     let config_bytes = serde_json::to_vec_pretty(&validated)
@@ -704,14 +717,17 @@ mod tests {
         ] {
             assert!(patch_launcher(bad).is_err(), "{bad}");
         }
-        assert!(patch_preload("// contextBridge.exposeInMainWorld('unsafe',{})").is_err());
+        assert!(patch_preload("// contextBridge.exposeInMainWorld('unsafe',{})", None).is_err());
     }
 
     #[test]
     fn discovers_hash_independent_claude_surfaces_and_patches_launcher_and_preload_idempotently() {
         let original = mock_claude_18_asar();
         let cfg = ClaudePortalConfig {
-            balance_helper: Some(("C:/fixture/manager.exe".into(), "a".repeat(64))),
+            balance_helper: Some((
+                format!("C:/fixture/portal-{}.node", "a".repeat(64)),
+                "a".repeat(64),
+            )),
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),
             allow_mode_relaunch: true,
@@ -768,10 +784,16 @@ mod tests {
             wanted.brand_name = format!("  {}  ", cfg.brand_name);
             assert!(!probe_archive(&parsed, Some(&wanted)).unwrap().outdated);
             for (exe, digest) in [
-                ("C:/fixture/new.exe", "a".repeat(64)),
-                ("C:/fixture/manager.exe", "b".repeat(64)),
+                (
+                    format!("C:/other/portal-{}.node", "a".repeat(64)),
+                    "a".repeat(64),
+                ),
+                (
+                    format!("C:/fixture/portal-{}.node", "b".repeat(64)),
+                    "b".repeat(64),
+                ),
             ] {
-                wanted.balance_helper = Some((exe.into(), digest));
+                wanted.balance_helper = Some((exe, digest));
                 assert!(probe_archive(&parsed, Some(&wanted)).unwrap().outdated);
             }
             assert!(parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_some());
@@ -803,7 +825,7 @@ mod tests {
             assert!(!parsed
                 .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
                 .unwrap()
-                .contains("C:/fixture/manager.exe"));
+                .contains("C:/fixture/portal-"));
 
             let orig_parsed = asar_core::parse_asar_bytes(original).unwrap();
             assert_eq!(

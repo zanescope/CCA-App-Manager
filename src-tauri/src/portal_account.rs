@@ -45,11 +45,23 @@ pub type ProbeFuture<'a> = Pin<Box<dyn Future<Output = PortalProbeResult> + Send
 type Probe = dyn for<'a> Fn(&'a str, &'a str, PortalProbeKind) -> ProbeFuture<'a> + Send + Sync;
 
 pub(crate) enum Read {
+    /// The local plugin window and Codex sidebar share the same probe policy.
     Automatic,
+    Manual,
     /// Reopening the manager or one of its tabs only reads this identity's cache.
     Workbench,
-    Manual,
+    WorkbenchRefresh,
     Cached,
+}
+
+impl Read {
+    fn balance_probe(&self, client: PortalClient) -> PortalProbeKind {
+        match self {
+            Self::Automatic => client.balance_probe("open"),
+            Self::Manual => client.balance_probe("manual"),
+            Self::Workbench | Self::WorkbenchRefresh | Self::Cached => PortalProbeKind::Balance,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -155,8 +167,24 @@ impl PortalAccount {
         })
     }
 
-    pub(crate) async fn profile_balance(&self, url: &str, key: &str) -> Option<f64> {
-        match (self.probe)(url, key, PortalProbeKind::Balance).await {
+    pub(crate) async fn plugin_profile_balance(
+        &self,
+        url: &str,
+        key: &str,
+        kind: PortalProbeKind,
+        identity: String,
+    ) -> Option<(String, Option<f64>)> {
+        let result = (self.probe)(url, key, kind).await;
+        // Withhold the cache identity when access is denied. A restricted
+        // balance endpoint alone does not prove the gateway key is invalid.
+        if result == PortalProbeResult::AuthRejected {
+            return None;
+        }
+        Some((identity, Self::profile_amount(result)))
+    }
+
+    fn profile_amount(result: PortalProbeResult) -> Option<f64> {
+        match result {
             PortalProbeResult::Balance { amount_cny } if amount_cny.is_finite() => Some(amount_cny),
             _ => None,
         }
@@ -199,7 +227,9 @@ impl PortalAccount {
             }
         };
         if cached.should_query(manual, requested) {
-            let amount = self.profile_balance(url, credential.key()).await;
+            let amount = Self::profile_amount(
+                (self.probe)(url, credential.key(), PortalProbeKind::Balance).await,
+            );
             drop(credential);
             if !read()
                 .await
@@ -293,7 +323,7 @@ impl PortalAccount {
             match workbench::PortalProbeCooldown::start(
                 root,
                 &scope,
-                matches!(intent, Read::Manual),
+                matches!(intent, Read::Manual | Read::WorkbenchRefresh),
             ) {
                 Ok(Some(permit)) => Some(permit),
                 _ => return self.status(PortalAccountMode::Direct),
@@ -325,7 +355,7 @@ impl PortalAccount {
             match (self.probe)(
                 &balance.endpoint.url,
                 credential.key(),
-                PortalProbeKind::Balance,
+                intent.balance_probe(client),
             )
             .await
             {
@@ -402,6 +432,50 @@ impl PortalAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plugin_windows_tag_account_balance_probes() {
+        let client = PortalClient::Codex;
+        assert_eq!(
+            Read::Automatic.balance_probe(client),
+            client.balance_probe("open")
+        );
+        assert_eq!(
+            Read::Manual.balance_probe(client),
+            client.balance_probe("manual")
+        );
+        for intent in [Read::Workbench, Read::WorkbenchRefresh, Read::Cached] {
+            assert_eq!(intent.balance_probe(client), PortalProbeKind::Balance);
+        }
+    }
+
+    #[test]
+    fn plugin_balance_denial_revokes_cached_amount_but_transient_failures_keep_identity() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (outcome, expected) in [
+            (PortalProbeResult::AuthRejected, None),
+            (PortalProbeResult::Unavailable, Some(("saved".into(), None))),
+            (
+                PortalProbeResult::Balance { amount_cny: 0.0 },
+                Some(("saved".into(), Some(0.0))),
+            ),
+        ] {
+            let account = PortalAccount::new(Default::default(), move |_, _, _| {
+                Box::pin(async move { outcome })
+            });
+            assert_eq!(
+                rt.block_on(account.plugin_profile_balance(
+                    "https://fixture.example/balance",
+                    "fixture",
+                    PortalClient::Codex.balance_probe("manual"),
+                    "saved".into(),
+                )),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn saved_balance_has_no_automatic_expiration_and_throttles_manual_attempts() {

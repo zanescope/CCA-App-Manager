@@ -26,6 +26,8 @@ use crate::{AntigravityError, Result};
 mod balance_helper;
 #[path = "../../shared/portal_compat.rs"]
 mod portal_compat;
+#[path = "../../shared/portal_menu.rs"]
+mod portal_menu;
 pub use portal_compat::PluginProbe;
 use portal_compat::{embedded, parsed_js, unique};
 
@@ -62,7 +64,7 @@ pub struct AntigravityPortalConfig {
     pub brand_name: String,
     pub route_state_path: String,
     pub balance_endpoint_url: Option<String>,
-    /// Absolute manager executable path and pinned SHA-256, never sent to the renderer.
+    /// Absolute native plugin path and pinned SHA-256, never sent to the renderer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_helper: Option<(String, String)>,
     pub website_url: Option<String>,
@@ -115,12 +117,13 @@ fn inject(source: &mut String, pos: usize, payload: &str) {
 }
 
 // Resolve the actual CommonJS binding instead of assuming the bundler's "_1"
-// suffix. Keep the two adjacent startup statements as a single unique anchor.
+// suffix. Preserve the startup compatibility check, but install immediately
+// after the import. The updater runs after the first language server starts.
 fn startup(source: &str) -> Result<(usize, String)> {
     let missing = || AntigravityError::PortalAnchorMissing(MAIN_ENTRY.into());
     let arena = Allocator::default();
     let script = parsed_js(&arena, source).ok_or_else(missing)?;
-    let binding = unique(script.program.body.iter().filter_map(|stmt| {
+    let (pos, binding) = unique(script.program.body.iter().filter_map(|stmt| {
         let Statement::VariableDeclaration(decl) = stmt else {
             return None;
         };
@@ -143,12 +146,12 @@ fn startup(source: &str) -> Result<(usize, String)> {
                 path.value.as_str(),
                 Some("./languageServer" | "./languageServer.js")
             ))
-        .then(|| id.name.to_string())
+        .then(|| (decl.span.end as usize, id.name.to_string()))
     }))
     .ok_or_else(missing)?;
     let tokens = &script.tokens;
     let at = |i: usize| tokens[i].span().source_text(source);
-    let pos = unique(tokens.windows(11).enumerate().filter_map(|(i, _)| {
+    let startup_end = unique(tokens.windows(11).enumerate().filter_map(|(i, _)| {
         if at(i) != "initAutoUpdater"
             || i < 2
             || at(i - 1) != "."
@@ -181,6 +184,9 @@ fn startup(source: &str) -> Result<(usize, String)> {
             .then(|| seq[9].end() as usize)
     }))
     .ok_or_else(missing)?;
+    if pos >= startup_end {
+        return Err(missing());
+    }
     Ok((pos, binding))
 }
 
@@ -364,13 +370,23 @@ fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> 
     Ok(clean)
 }
 
-fn patch_preload(source: &str) -> Result<String> {
+fn patch_preload(source: &str, config: Option<&AntigravityPortalConfig>) -> Result<String> {
     let clean = strip_portal_sentinels(source)?;
     if !portal_compat::valid_preload(&clean, true) {
         return Err(AntigravityError::PortalAnchorMissing(PRELOAD_ENTRY.into()));
     }
+    let preload = config.map(|cfg| {
+        portal_menu::preload(
+            PORTAL_PRELOAD_JS,
+            &cfg.brand_name,
+            cfg.actions
+                .iter()
+                .map(|a| (a.id.as_str(), a.label.as_str())),
+        )
+    });
+    let preload = preload.as_deref().unwrap_or(PORTAL_PRELOAD_JS);
     Ok(format!(
-        "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{PORTAL_PRELOAD_JS}\n{CCA_AG_PORTAL_END}"
+        "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{preload}\n{CCA_AG_PORTAL_END}"
     ))
 }
 
@@ -486,7 +502,7 @@ fn plan_antigravity_portal_with(
     let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
     let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
 
-    let preload_next = patch_preload(&preload_orig)?;
+    let preload_next = patch_preload(&preload_orig, Some(config))?;
     let ls_next = patch_language_server(&ls_orig)?;
     let main_next = patch_main(&main_orig, config)?;
     let helper_exists = parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some();
@@ -552,7 +568,6 @@ fn probe_archive(
     let preload = read_text_entry(parsed, PRELOAD_ENTRY)?;
     let ls = read_text_entry(parsed, LANGUAGE_SERVER_ENTRY)?;
     let main = read_text_entry(parsed, MAIN_ENTRY)?;
-    let next_preload = patch_preload(&preload)?;
     let next_ls = patch_language_server(&ls)?;
     let damaged =
         || AntigravityError::CorruptSentinelBlock("Antigravity 配置插件文件或标记不完整。".into());
@@ -572,6 +587,7 @@ fn probe_archive(
         {
             return Err(damaged());
         }
+        patch_preload(&preload, None)?;
         return Ok(PluginProbe::default());
     }
     let helper = read_text_entry(parsed, PORTAL_MAIN_MODULE_ENTRY)?;
@@ -590,6 +606,7 @@ fn probe_archive(
         .ok_or_else(damaged)?;
     let config: AntigravityPortalConfig = serde_json::from_str(config).map_err(|_| damaged())?;
     validate_config(&config).map_err(|_| damaged())?;
+    let next_preload = patch_preload(&preload, Some(&config))?;
     let next_main = patch_main(&main, expected.unwrap_or(&config))?;
     Ok(PluginProbe {
         installed,
@@ -732,9 +749,17 @@ mod tests {
     fn startup_and_language_server_survive_formatting_but_reject_decoys() {
         let cfg = sample_config();
         let boot = "(0, updater_42.initAutoUpdater)(HEADLESS,settingsService);\r\nhasStartedMainApplication=true;";
-        let main = format!("const server_2 = require('./languageServer.js');\r\n{boot}");
+        let main = format!("const server_2 = require('./languageServer.js');\r\nserver_2.startAndMonitorLanguageServer();\r\n{boot}");
         let patched = patch_main(&main, &cfg).unwrap();
         assert!(patched.contains("languageServer: server_2, config:"));
+        let install = patched.find(CCA_AG_PORTAL_BEGIN).unwrap();
+        assert!(patched.find("require('./languageServer.js')").unwrap() < install);
+        assert!(
+            install
+                < patched
+                    .find("server_2.startAndMonitorLanguageServer")
+                    .unwrap()
+        );
         assert_eq!(strip_portal_sentinels(&patched).unwrap(), main);
         assert_eq!(patch_main(&patched, &cfg).unwrap(), patched);
         assert!(patch_main(&format!("{main}{boot}"), &cfg).is_err());
@@ -760,9 +785,11 @@ mod tests {
             &format!("function unrelated(){{{declaration}}}"),
         );
         assert!(patch_language_server(&decoy).is_err());
-        assert!(
-            patch_preload("/* contextBridge.exposeInMainWorld('electronNative', {}) */").is_err()
-        );
+        assert!(patch_preload(
+            "/* contextBridge.exposeInMainWorld('electronNative', {}) */",
+            None
+        )
+        .is_err());
     }
 
     #[test]
@@ -848,10 +875,13 @@ mod tests {
     }
 
     #[test]
-    fn probe_matches_installed_route_path_and_manager_pin_without_writing() {
+    fn probe_matches_installed_route_path_and_native_pin_without_writing() {
         let mut config = sample_config();
         config.route_state_path = r"C:\Users\test\.cca\ag-route.json".into();
-        config.balance_helper = Some(("C:/manager.exe".into(), "a".repeat(64)));
+        config.balance_helper = Some((
+            format!("C:/fixture/portal-{}.node", "a".repeat(64)),
+            "a".repeat(64),
+        ));
         let original = mock_antigravity_238_asar("");
         let plan = build_antigravity_portal_patch_plan(&original, &config).unwrap();
         let patched = asar_core::patch_asar_with_spec(original, &plan.spec).unwrap();
@@ -862,11 +892,17 @@ mod tests {
         assert!(current.installed && !current.outdated);
         assert_eq!(probe_plugin(&path).unwrap(), current);
         for (exe, digest) in [
-            ("C:/other.exe", "a".repeat(64)),
-            ("C:/manager.exe", "b".repeat(64)),
+            (
+                format!("C:/other/portal-{}.node", "a".repeat(64)),
+                "a".repeat(64),
+            ),
+            (
+                format!("C:/fixture/portal-{}.node", "b".repeat(64)),
+                "b".repeat(64),
+            ),
         ] {
             let mut wanted = config.clone();
-            wanted.balance_helper = Some((exe.into(), digest));
+            wanted.balance_helper = Some((exe, digest));
             assert!(probe_plugin_for_config(&path, &wanted).unwrap().outdated);
         }
         config.route_state_path = "C:/other/route.json".into();
@@ -875,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn pins_manager_balance_helper_in_main_only() {
+    fn pins_native_balance_module_in_main_only() {
         let original = mock_antigravity_238_asar("");
         let mut config = sample_config();
         for (exe, digest) in [
@@ -891,7 +927,10 @@ mod tests {
                 Err(AntigravityError::InvalidGatewayConfig(_))
             ));
         }
-        config.balance_helper = Some(("C:/manager.exe".into(), "a".repeat(64)));
+        config.balance_helper = Some((
+            format!("C:/fixture/portal-{}.node", "a".repeat(64)),
+            "a".repeat(64),
+        ));
         let plan = build_antigravity_portal_patch_plan(&original, &config).unwrap();
         let patched = asar_core::patch_asar_with_spec(original, &plan.spec).unwrap();
         let parsed = asar_core::parse_asar_bytes(patched.bytes).unwrap();
@@ -901,7 +940,7 @@ mod tests {
         assert!(!parsed
             .read_entry_utf8(PRELOAD_ENTRY)
             .unwrap()
-            .contains("manager.exe"));
+            .contains("C:/fixture/portal-"));
     }
 
     #[test]

@@ -108,11 +108,11 @@ test('Codex account portal masks native results before and after probes and rech
 // an executable, a live client, or any network endpoint.
 async function savedBalanceMainFixture(home, fileSystem) {
   const source = loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
-  const exe = 'C:\\fixture\\manager.exe';
-  const bytes = Buffer.from('fixture manager contents');
+  const bytes = Buffer.from('fixture native addon');
   const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+  const exe = 'C:/fixture/portal-' + digest + '.node';
   const calls = [];
-  const state = { hidden: false, bytes, now: 1_700_000_000_000, result: null };
+  const state = { hidden: false, bytes, now: 1_700_000_000_000, result: null, reasons: [] };
   const frame = { url: 'app://-/index.html' };
   const event = { senderFrame: frame, sender: { mainFrame: frame, getType: () => 'window', isDestroyed: () => false } };
   let handler;
@@ -132,13 +132,28 @@ async function savedBalanceMainFixture(home, fileSystem) {
         close: async () => {},
       }),
     },
-    'node:fs': fileSystem || { createReadStream: file => { assert.equal(file, exe); return [state.bytes]; } },
-    'node:child_process': {
-      execFile: (file, args, options, done) => {
-        calls.push([file, ...args]);
-        Promise.resolve(state.result).then(result => done(null, JSON.stringify(result)));
-      },
-    },
+    'node:fs': fileSystem || {},
+    'node:worker_threads': { Worker: class extends require('node:events').EventEmitter {
+      constructor(script, { workerData }) {
+        super();
+        const parentPort = {
+          postMessage: value => Promise.resolve(value ? state.result : null)
+            .then(result => this.emit('message', result)),
+        };
+        vm.runInNewContext(script, { require: id => {
+          if (id === 'node:worker_threads') return { workerData, parentPort };
+          if (id === 'node:fs') return { lstatSync: () => ({ isFile: () => true }), readFileSync: () => state.bytes };
+          if (id === 'node:crypto') return require(id);
+          assert.equal(id, exe);
+          return { exchange: input => {
+            const request = JSON.parse(input);
+            calls.push([id, request.portalClient, request.action]);
+            state.reasons.push(request.reason);
+            return JSON.stringify({ pending: true });
+          } };
+        } });
+      }
+    }},
     'node:http': {}, 'node:https': {}, 'node:dns': {},
   };
   const module = { exports: {} };
@@ -155,6 +170,24 @@ async function savedBalanceMainFixture(home, fileSystem) {
   const read = (...extra) => handler(event, 'saved-balance', ...extra);
   return { calls, exe, state, read, handler, event };
 }
+
+test('Codex tags only the first real attempt and keeps the native operation fixed', async () => {
+  const { state, read, calls, exe } = await savedBalanceMainFixture();
+  state.result = { identity: 'a'.repeat(64), amountCny: 4.25 };
+  await read('manual\r\nOther: value');
+  await read('constructor');
+  assert.equal(calls.length, 0);
+  await read();
+  for (const reason of ['startup', 'timer', 'focus', 'open', 'switch', 'manual', 'turn']) {
+    state.now += 300_000;
+    const result = await read(reason, 'with-schedule');
+    assert.equal(result.amountCny, 4.25);
+    assert.equal(result.autoRetryMs, 300_000);
+    await read('open');
+  }
+  assert.deepEqual(state.reasons, ['auto', 'startup', 'timer', 'focus', 'open', 'switch', 'manual', 'turn']);
+  for (const call of calls) assert.deepEqual(call, [exe, 'codex', 'balance']);
+});
 
 test('Codex route watch ignores unrelated writes, coalesces changes and recovers after a watch failure', async t => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'cca-codex-watch-'));
@@ -229,15 +262,15 @@ function turnNotificationFixture() {
 test('Codex distinguishes a signed-out official connection from a failed, unsupported or stale account read', async () => {
   const { state, event, handler, calls } = await savedBalanceMainFixture();
   const local = state.local = turnNotificationFixture();
-  const mode = async () => (await handler(event, 'account')).mode;
+  const account = () => handler(event, 'account');
   local.getAuthMethod = () => null;
-  assert.equal(await mode(), 'signed-out');
+  assert.equal((await account()).mode, 'signed-out');
   delete local.getAuthMethod;
-  assert.equal(await mode(), 'unavailable');
+  assert.equal((await account()).reason, 'unknown-login');
   local.getAuthMethod = () => { throw new Error('not connected'); };
-  assert.equal(await mode(), 'unavailable');
+  assert.equal((await account()).reason, 'backend');
   local.getAuthMethod = () => { local.connected = false; return null; };
-  assert.equal(await mode(), 'unavailable');
+  assert.equal((await account()).reason, 'backend');
   assert.equal(calls.length, 0);
 });
 
@@ -326,7 +359,7 @@ test('Codex saved balance retains only a matching identity and exposes just amou
   assert.deepEqual(await Promise.all([publicResult(), publicResult()]), [initial, initial]);
   state.now += 4_999;
   assert.deepEqual(await publicResult(), initial);
-  assert.deepEqual(calls, [[exe, '--cca-codex-portal-balance']]);
+  assert.deepEqual(calls, [[exe, 'codex', 'balance']]);
   state.now++;
   state.result = { identity: first, amountCny: null };
   assert.deepEqual(await publicResult(), initial);
@@ -376,7 +409,7 @@ test('Codex saved balance verifies the helper, frame and privacy before exposing
   assert.equal((await read('manual', 'with-schedule', true)).mode, 'unavailable');
   assert.equal((await handler({ ...event, senderFrame: { ...event.senderFrame } }, 'saved-balance')).mode, 'unavailable');
   const original = state.bytes;
-  state.bytes = Buffer.from('different manager contents');
+  state.bytes = Buffer.from('different addon contents');
   assert.equal(await read(), null);
   assert.equal(calls.length, 0);
   state.bytes = original;
@@ -729,7 +762,8 @@ test('Codex separates default route changes, thread navigation and balance priva
   await wait(10);
   now += 30_000;
   await reopen();
-  for (const action of ['account', 'status', 'thread-info']) assert.equal(count(action), 1);
+  for (const action of ['account', 'status']) assert.equal(count(action), 1);
+  assert.equal(count('thread-info'), 0);
   assert.equal(count('saved-balance'), 3);
   now += 86_400_000;
   await reopen();
@@ -740,13 +774,14 @@ test('Codex separates default route changes, thread navigation and balance priva
   await wait(10);
   assert.equal(count('account'), 2);
   assert.equal(count('saved-balance'), 4);
-  assert.equal(find('.badge').dataset.slot, 'official');
+  assert.equal(find('.badge').dataset.slot, 'unknown');
+  assert.equal(find('.row .val').textContent, '—');
   assert.doesNotMatch(find('.panel').textContent, /正在查询/);
   pending.resolve({ mode: 'official' });
   await wait(10);
   window.location.hash = '#/local/abcdefgh';
   await reopen();
-  assert.equal(count('thread-info'), 3);
+  assert.equal(count('thread-info'), 0);
   window.dispatchEvent(new window.Event('blur'));
   window.dispatchEvent(new window.Event('focus'));
   await reopen();
@@ -758,6 +793,31 @@ test('Codex separates default route changes, thread navigation and balance priva
   assert.equal(count('status'), 3);
   await reopen();
   assert.equal(count('status'), 4, 'a failed read cannot be reused');
+});
+
+test('Codex never substitutes a saved gateway for a failed or conflicting live route', async t => {
+  const { open, calls, replies, click, find, listeners } = await savedCreditMenu(t, null);
+  open();
+  await wait(20);
+  replies.status = { status: 'ready', from: 'Provider' };
+  for (const account of [{ mode: 'unavailable', reason: 'backend' }, { mode: 'official' }]) {
+    replies.account = account;
+    listeners.get('cca:codex-account:route-changed')();
+    await wait(20);
+    assert.equal(find('.badge').textContent, '线路未知');
+    assert.equal(find('.row .val').textContent, '—');
+    const button = find('.actions button:first-child');
+    assert.equal(button.style.display, '');
+    assert.equal(button.disabled, true);
+    click('.actions button:first-child');
+    assert.equal(calls.some(([action]) => ['preview', 'thread-info'].includes(action)), false);
+  }
+  replies.account = { mode: 'provider', keyStatus: 'unknown' };
+  listeners.get('cca:codex-account:route-changed')();
+  await wait(20);
+  assert.equal(find('.badge').textContent, '使用中');
+  assert.equal(find('.row .val').textContent, 'Fixture 网关（未验证）');
+  assert.equal(find('.actions button:first-child').disabled, false);
 });
 
 test('Codex route changes during an account read reconcile once and leave the balance alone', async t => {
@@ -834,6 +894,7 @@ test('Codex schedules from the actual host attempt and retries an early wakeup w
   host.state.result = null;
   await fire(299_250);
   assert.equal(host.calls.length, 3);
+  assert.deepEqual(host.state.reasons, ['startup', 'timer', 'timer']);
   assert.ok([...timers].some(timer => timer.delay === 300_000), 'failures count as attempts');
   close();
   assert.ok(![...timers].some(timer => timer.delay === 300_000));
@@ -867,7 +928,7 @@ test('Codex preload coalesces completed turns after 15 seconds and never queries
   const { window, calls, listeners } = await savedCreditMenu(t, { amountCny: 12.34, updatedAt: now }, clock);
   const completed = listeners.get('cca:codex-account:turn-completed');
   const reads = () => calls.filter(([action]) => action === 'saved-balance');
-  assert.deepEqual(reads(), [['saved-balance', undefined]]);
+  assert.deepEqual(reads(), [['saved-balance', 'startup']]);
   completed();
   tick(100);
   completed();
@@ -877,7 +938,7 @@ test('Codex preload coalesces completed turns after 15 seconds and never queries
   assert.equal(reads().length, 1);
   tick(1);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(reads(), [['saved-balance', undefined], ['saved-balance', 'turn']]);
+  assert.deepEqual(reads(), [['saved-balance', 'startup'], ['saved-balance', 'turn']]);
   tick(30_000);
   assert.equal(reads().length, 2, 'the burst must leave no trailing duplicate');
   completed();
@@ -892,7 +953,7 @@ test('Codex shows saved credit on official at startup and keeps the amount durin
   const first = Promise.withResolvers();
   const { find, click, open, calls, replies } = await savedCreditMenu(t, first.promise);
   const reads = () => calls.filter(([action]) => action === 'saved-balance');
-  assert.deepEqual(reads(), [['saved-balance', undefined]]);
+  assert.deepEqual(reads(), [['saved-balance', 'startup']]);
   open();
   await wait(10);
   assert.equal(reads().length, 1, 'opening during initialization must reuse the pending query');
@@ -979,6 +1040,7 @@ test('Codex sign-in screen can open the fallback, use a saved gateway and explic
   assert.equal(find('.trigger').getAttribute('aria-expanded'), 'true');
   assert.equal(find('.error-line').textContent, '');
   assert.equal(find('.badge').getAttribute('data-state'), 'standby');
+  assert.equal(find('.row .val').textContent, '官方订阅（未登录）');
   assert.equal(find('.actions button:first-child').textContent, '切换至 Fixture 网关');
   click('.actions button:first-child');
   await wait(10);
@@ -1015,7 +1077,74 @@ test('A normal signed-in switch never offers a sign-in window reload', async t =
   assert.equal(reload.mock.callCount(), 0);
 });
 
-test('Only an explicit sign-out and a ready official route can clear the Codex account warning', async t => {
+test('Codex separates unknown routes and disconnections from saved credit, then clears warnings on recovery', async t => {
+  const { state, event, handler } = await savedBalanceMainFixture();
+  const local = state.local = turnNotificationFixture();
+  const provider = {
+    wire_api: 'responses', requires_openai_auth: false,
+    base_url: 'http://127.0.0.1:45111/v1', experimental_bearer_token: 'synthetic-test-key',
+  };
+  local.sendAppServerRequest = async () => ({
+    config: { model_provider: 'cca_managed', model_providers: { cca_managed: provider } },
+  });
+  const account = () => handler(event, 'account');
+  const { find, listeners, open, replies } = await codexMenuFixture(t, {
+    initial: {
+      meta: { brandName: 'Fixture', savedBalanceEnabled: true }, account: await account(),
+      status: { status: 'unavailable' }, privacy: { hidden: false },
+      'saved-balance': { amountCny: 12.34, updatedAt: Date.now() },
+    },
+    webActions: [['balance', '充值']],
+  });
+  open();
+  await wait(20);
+  assert.equal(find('.row .val').textContent, '—');
+  assert.equal(find('.badge').textContent, '线路未知');
+  assert.match(find('.error-line').textContent, /核对.*网关地址/);
+  assert.equal(find('.link-amount').textContent, '¥12.34');
+  local.connected = false;
+  replies.account = await account();
+  listeners.get('cca:codex-account:route-changed')();
+  await wait(20);
+  assert.equal(find('.row .val').textContent, '—');
+  assert.equal(find('.badge').textContent, '线路未知');
+  assert.match(find('.error-line').textContent, /线路待核实/);
+  assert.doesNotMatch(find('.error-line').textContent, /后端|连接异常/);
+  assert.equal(find('.link-amount').textContent, '¥12.34');
+  local.connected = true;
+  provider.base_url = 'https://api.fixture.test/v1';
+  replies.account = await account();
+  replies.status = { status: 'ready', from: 'Provider' };
+  listeners.get('cca:codex-account:route-changed')();
+  await wait(20);
+  assert.match(find('.row .val').textContent, /Fixture 网关/);
+  assert.equal(find('.error-line').textContent, '');
+  assert.equal(find('.link-amount').textContent, '¥12.34');
+});
+
+test('A signed-out official account keeps the verified gateway badge across config changes', async t => {
+  const { open, find, replies, listeners, calls } = await codexMenuFixture(t, { initial: {
+    meta: { brandName: 'Fixture', savedBalanceEnabled: true, routeWatched: true },
+    account: { mode: 'signed-out' }, status: { status: 'unconfigured' },
+  } });
+  open();
+  await wait(20);
+  for (const [status, badge] of [
+    [null, '未配置'], [{ status: 'ready', from: 'Official' }, '未启用'], [{ status: 'unconfigured' }, '未配置'],
+  ]) {
+    if (status) {
+      replies.status = status;
+      listeners.get('cca:codex-account:route-changed')();
+      await wait(20);
+    }
+    assert.equal(find('.badge').textContent, badge);
+    assert.equal(find('.row .val').textContent, '官方订阅（未登录）');
+    assert.equal(find('.error-line').textContent, '');
+  }
+  assert.equal(calls.filter(([action]) => action === 'status').length, 3);
+});
+
+test('An unreadable gateway status never implies an unconfigured gateway, even when signed out', async t => {
   const { find, click, open, replies } = await codexMenuFixture(t, { initial: { account: { mode: 'unavailable' } } });
   open();
   await wait(10);
@@ -1024,8 +1153,11 @@ test('Only an explicit sign-out and a ready official route can clear the Codex a
   replies.status = { status: 'unavailable' };
   click('.actions .refresh');
   await wait(10);
-  assert.match(find('.error-line').textContent, /账户状态暂不可用/);
-  assert.equal(find('.actions button:first-child').style.display, 'none');
+  assert.match(find('.error-line').textContent, /网关配置待核实/);
+  assert.equal(find('.badge').dataset.state, 'unknown');
+  assert.equal(find('.row .val').textContent, '官方订阅（未登录）');
+  assert.equal(find('.actions button:first-child').style.display, '');
+  assert.equal(find('.actions button:first-child').disabled, true);
 });
 
 test('Windows menu opens the same Codex panel once and unavailable reads never imply official mode', async t => {
@@ -1055,13 +1187,71 @@ test('Codex distinguishes an unreadable route from a missing configuration', asy
   await wait(10);
   assert.equal(find('.badge').getAttribute('data-state'), 'unknown');
   assert.match(find('.error-line').textContent, /线路状态暂不可用/);
-  assert.equal(find('.actions button:first-child').style.display, 'none');
+  assert.equal(find('.actions button:first-child').style.display, '');
+  assert.equal(find('.actions button:first-child').disabled, true);
   replies.status = { status: 'unconfigured' };
   click('.actions .refresh');
   await wait(10);
   assert.equal(find('.badge').getAttribute('data-state'), 'unconfigured');
   click('.actions button:first-child');
-  assert.equal(find('.error-line').textContent, '尚未配置网关线路');
+  assert.equal(find('.actions button:first-child').disabled, true);
+  assert.equal(find('.error-line').textContent, '');
+});
+
+test('Codex can select a saved gateway regardless of its key status', async t => {
+  for (const keyStatus of ['missing', 'invalid']) {
+    const { find, open, click, replies, calls } = await codexMenuFixture(t, { initial: {
+      account: { mode: 'official', keyStatus },
+      'thread-info': { status: 'ok', totalThreads: 0 },
+      confirm: () => {
+        replies.status = { status: 'ready', from: 'Provider' };
+        replies.account = { mode: 'provider', keyStatus, hidden: true };
+        return { status: 'committed', to: 'Provider' };
+      },
+    } });
+    open();
+    await wait(10);
+    assert.equal(find('.badge').textContent, '未启用');
+    assert.equal(find('.actions button:first-child').disabled, false);
+    click('.actions button:first-child');
+    await wait(10);
+    assert.equal(calls.some(([a]) => a === 'confirm'), false);
+    click('.actions .primary');
+    await wait(10);
+    assert.deepEqual(calls.filter(([a]) => a === 'confirm'), [['confirm', 'ticket']]);
+    assert.equal(find('.badge').textContent, '密钥无效');
+    assert.equal(find('.actions button:first-child').disabled, false);
+  }
+});
+
+test('Codex can confirm the return to Official with a missing or invalid gateway key', async t => {
+  for (const keyStatus of ['missing', 'invalid']) {
+    const { find, open, click, replies, calls } = await codexMenuFixture(t, { initial: {
+      status: { status: keyStatus === 'missing' ? 'unconfigured' : 'ready', from: 'Provider' },
+      account: { mode: 'provider', keyStatus, hidden: true },
+      preview: { status: 'preview', from: 'Provider', to: 'Official', id: 'return' },
+      'thread-info': { status: 'ok', totalThreads: 0 },
+      confirm: () => {
+        replies.account = { mode: 'official' };
+        return { status: 'committed', to: 'Official' };
+      },
+    } });
+    open();
+    await wait(10);
+    assert.equal(find('.badge').textContent, '密钥无效');
+    assert.equal(find('.row .val').textContent, 'Fixture 网关（不可用）');
+    const back = find('.actions button:first-child');
+    assert.equal(back.textContent, '切回官方订阅');
+    assert.equal(back.disabled, false);
+    click('.actions button:first-child');
+    await wait(10);
+    assert.equal(find('.actions .primary').style.display, '');
+    assert.equal(calls.some(([a]) => a === 'confirm'), false);
+    click('.actions .primary');
+    await wait(10);
+    assert.deepEqual(calls.filter(([a]) => a === 'confirm'), [['confirm', 'return']]);
+    assert.equal(find('.row .val').textContent, '官方订阅');
+  }
 });
 
 test('Codex fails closed on rejected details without claiming missing credentials or losing fallback links', async t => {
@@ -1083,7 +1273,9 @@ test('Codex fails closed on rejected details without claiming missing credential
   replies.display = { active: true, hidden: true };
   click('.actions .refresh');
   await wait(10);
-  assert.match(find('.row .val').textContent, /密钥未配置/);
+  assert.equal(find('.row .val').textContent, 'Fixture 网关（不可用）');
+  assert.equal(find('.badge').textContent, '密钥无效');
+  assert.equal(find('.actions button:first-child').disabled, false);
   assert.ok(find(homepage));
   assert.equal(find('.error-line').textContent, '');
 });
@@ -1174,6 +1366,9 @@ test('Codex keeps a live reconnect check through a ready disk status until expli
   open();
   await wait(10);
   assert.match(find('.note-line').textContent, /重连后核对/);
+  assert.equal(find('.badge').textContent, '线路未知');
+  assert.equal(find('.row .val').textContent, '—');
+  assert.equal(find('button.feedback'), null);
   assert.equal(find(recover).style.display, '');
   assert.equal(calls.some(([name]) => name === 'recover'), false);
   replies.recover = { status: 'recovered', to: 'Provider' };
@@ -1217,9 +1412,13 @@ test('Codex separates a blocked migration from a verified pending route after a 
   assert.match(find('.note-line').textContent, /已切换至Fixture 网关/);
   assert.equal(find(recover).style.display, 'none');
 
+  assert.equal(find('.conversation-toggle'), null);
   replies['sync-history'] = { status: 'pending' };
+  replies.preview = { status: 'preview', id: 'second', from: 'Provider', to: 'Official' };
+  click('.actions button:first-child');
+  await wait(10);
   click('.conversation-toggle');
-  assert.match(find('[data-cca-codex-secondary]').textContent, /迁移 1 条/);
+  assert.match(find('[data-cca-codex-secondary]').textContent, /迁移全部旧会话到Fixture 网关/);
   click('[data-cca-codex-secondary]');
   await wait(10);
   assert.equal(calls.at(-1)[0], 'sync-history');
@@ -1279,9 +1478,9 @@ test('Codex shows the preview destination during both commits and submits the ti
     else request.reject(new Error('IPC failed'));
     await wait(10);
     assert.equal(button.getAttribute('aria-busy'), 'false');
-    assert.equal(button.disabled, false);
+    assert.equal(button.disabled, migrate);
     assert.equal(find('.row .muted').textContent, '当前线路');
-    assert.equal(find('.row .val').textContent, 'Fixture 网关');
+    assert.equal(find('.row .val').textContent, migrate ? '—' : 'Fixture 网关（未验证）');
     if (migrate) assert.match(find('.note-line').textContent, /已切换至.*迁移全部旧会话/);
     else assert.match(find('.error-line').textContent, /线路切换暂不可用/);
   }
@@ -1325,14 +1524,23 @@ test('Codex offers migration only in the switch preview and can leave old conver
   await wait(10);
   assert.deepEqual(calls.filter(([action]) => action.startsWith('confirm')), [['confirm', 'ticket']]);
   assert.equal(secondary.style.display, 'none');
-  assert.match(find('.note-line').textContent, /展开对话详情/);
+  assert.doesNotMatch(find('.note-line').textContent, /旧会话|对话详情/);
+  assert.equal(find('.conversation-toggle'), null);
+  assert.equal(calls.filter(([action]) => action === 'thread-info').length, 1);
+  replies.preview = { status: 'preview', id: 'second', from: 'Provider', to: 'Official' };
+  click('.actions button:first-child');
+  await wait(10);
   assert.equal(find('.conversation-toggle').getAttribute('aria-expanded'), 'false');
   assert.equal(find('.sub-actions').style.display, 'none');
   click('.conversation-toggle');
   assert.equal(find('.sub-actions').style.display, 'flex');
-  assert.match(find('[data-cca-codex-secondary]').textContent, /迁移 1 条旧会话到Fixture 网关/);
+  assert.match(find('[data-cca-codex-secondary]').textContent, /迁移全部旧会话到Fixture 网关/);
   assert.match(find('[data-cca-codex-tertiary]').textContent, /分支当前对话.*免重启/);
   assert.equal(calls.some(([action]) => ['sync-history', 'fork'].includes(action)), false);
+  click('[data-cca-codex-tertiary]');
+  await wait(10);
+  assert.deepEqual(calls.slice(-2), [['cancel', 'second'], ['fork', undefined]]);
+  assert.equal(find('.conversation-toggle'), null);
 });
 
 test('Codex does not ask to restart an empty history', async t => {

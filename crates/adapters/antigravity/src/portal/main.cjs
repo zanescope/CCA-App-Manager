@@ -1,7 +1,7 @@
 'use strict';
 
 // CCA-App-Manager in-process Antigravity App portal runtime (main process).
-// - The optional digest-pinned manager is started only for a one-shot balance query.
+// - Balance queries and key changes use the plugin's native worker.
 // - Never exposes raw API keys to renderer; balance follows the manager's privacy setting.
 // - Zero test-only environment backdoors or cleartext HTTP in production.
 // - Supports in-window Official OAuth <-> Provider Gateway (`AGY_LLM_GATEWAY_*`) switching
@@ -57,8 +57,7 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 function hasConfiguredRoute(route) {
-  return isSafeHttpsUrl(route?.gatewayUrl) &&
-    typeof route.secretRef === 'string' && route.secretRef.trim().length > 0;
+  return isSafeHttpsUrl(route?.gatewayUrl);
 }
 
 function sameOrigin(urlA, urlB) {
@@ -94,12 +93,12 @@ function readUserConfigGatewaySlot(explicitPath) {
   try {
     const cfgPath = explicitPath || path.join(os.homedir(), '.gemini', 'config', 'config.json');
     const st = fs.lstatSync(cfgPath);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
+    if (st.isSymbolicLink() || !st.isFile()) return { slot: 'unknown' };
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     const gw = parsed && typeof parsed === 'object' ? parsed.gateway : null;
     if (!gw || typeof gw !== 'object' || gw.enabled !== true) return null;
     const url = typeof gw.url === 'string' ? gw.url.trim() : '';
-    if (!url) return null;
+    if (!url) return { slot: 'unknown' };
     let hostLabel = '';
     try {
       hostLabel = new URL(url).host || '';
@@ -109,8 +108,8 @@ function readUserConfigGatewaySlot(explicitPath) {
       wireProtocol: gw.wireProtocol === 'genai' ? 'genai' : 'openai',
       providerLabel: hostLabel,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return err?.code === 'ENOENT' ? null : { slot: 'unknown' };
   }
 }
 
@@ -152,17 +151,10 @@ function disableUserConfigGatewayIfEnabled(explicitPath) {
   };
 }
 
-// Only the manager installed with the portal may query the saved profile.
-// No renderer-controlled arguments or account data are passed to the process.
-async function readManagerBalance(helper) {
+// The pinned plugin handles saved credentials off the main thread.
+async function readPluginBalance(helper, reason) {
   return execPinnedBalanceHelper({
-    helper,
-    flag: '--cca-antigravity-portal-balance',
-    platform: process.platform,
-    createHash: (alg) => require('node:crypto').createHash(alg),
-    createReadStream: (exe) => fs.createReadStream(exe),
-    execFile: (...args) => require('node:child_process').execFile(...args),
-    checkFile: async (exe) => (await fs.promises.lstat(exe)).isFile(),
+    helper, reason, client: "antigravity", load: require, platform: process.platform,
   });
 }
 
@@ -185,7 +177,11 @@ function createRuntime(deps) {
   const websiteUrl = isSafeHttpsUrl(config.websiteUrl) ? config.websiteUrl : null;
   const hasBalanceEndpoint = isSafeHttpsUrl(config.balanceEndpointUrl);
   const hasBalanceHelper = config.balanceHelper != null;
-  const readBalance = deps.readBalance || readManagerBalance;
+  const verification = __ccaShared.createRouteVerifier("antigravity", config.balanceHelper, require, process.platform);
+  const liveChecks = new WeakMap();
+  const editKey = __ccaShared.createKeyEditor("antigravity", config.balanceHelper, require, process.platform, verification);
+  let rejected = false;
+  const readBalance = deps.readBalance || readPluginBalance;
   let balanceRequest = null;
   let lastBalance = null;
   let balanceEpoch = 0;
@@ -197,6 +193,8 @@ function createRuntime(deps) {
   let routeStateResult = loadRouteStateWithMeta(config.routeStatePath);
   let startupRoute = routeStateResult;
   let activeRoute = routeStateResult.state;
+  // Only keep the outcome of the credential read the language server already needs.
+  const missingCredential = new WeakSet();
   let snapshotSeq = 0;
   let routeRestartCount = 0;
   let routeSummary = null;
@@ -235,18 +233,25 @@ function createRuntime(deps) {
   };
 
   function revokeManagerBalance() {
+    rejected = false;
     ++balanceEpoch;
     balanceRequest = lastBalance = null;
   }
 
-  function queryManager() {
+  function queryManager(reason) {
     const helper = config.balanceHelper;
     if (!validBalanceHelper(helper)) return null;
     if (balanceRequest?.generation === routeRestartCount) return balanceRequest.value;
     const request = { generation: routeRestartCount };
-    request.value = Promise.resolve().then(() => readBalance(helper)).catch(() => null).then(value => {
+    request.value = Promise.resolve().then(() => readBalance(helper, reason)).catch(() => null).then(value => {
       // Publish a single result and timestamp for every window sharing this attempt.
       if (balanceRequest !== request) return null;
+      rejected = value?.keyStatus === 'invalid';
+      if (rejected) {
+        verification.reset();
+        liveChecks.delete(activeRoute);
+        routeSummary = null;
+      }
       const legacy = typeof value === 'number';
       const identity = legacy ? Symbol() : typeof value?.identity === 'string' && /^[a-f0-9]{64}$/i.test(value.identity)
         ? value.identity : null;
@@ -264,6 +269,18 @@ function createRuntime(deps) {
     return request.value;
   }
 
+  function verifyRouteKey(route, apiKey) {
+    const check = { status: 'unverified' };
+    liveChecks.set(route, check);
+    verification.check(route.gatewayUrl, apiKey).then(status => {
+      if (liveChecks.get(route) !== check) return;
+      check.status = status;
+      if (activeRoute !== route || status === 'unverified') return;
+      routeSummary = null;
+      if (!switching) routes.notify();
+    });
+  }
+
   function applyLsEnv(envObj) {
     if (!envObj || typeof envObj !== 'object') return;
     for (const key of GATEWAY_ENV_KEYS) {
@@ -275,13 +292,19 @@ function createRuntime(deps) {
     if (!isSafeHttpsUrl(activeRoute.gatewayUrl)) {
       return;
     }
-    const apiKey = String(readSecret(activeRoute.secretRef || '') || '').trim();
-    if (!apiKey || /[\r\n\0]/.test(apiKey)) {
-      return;
+    const apiKey = activeRoute.secretRef && validSecret(readSecret(activeRoute.secretRef));
+    routeSummary = null;
+    // Keep the selected endpoint even when no key exists. Never inherit an old key.
+    liveChecks.delete(activeRoute);
+    if (apiKey) {
+      missingCredential.delete(activeRoute);
+      if (hasBalanceHelper) verifyRouteKey(activeRoute, apiKey);
+      envObj.AGY_LLM_GATEWAY_API_KEY = apiKey;
+    } else {
+      missingCredential.add(activeRoute);
     }
     const wire = activeRoute.wireProtocol === 'genai' ? 'genai' : 'openai';
     envObj.AGY_LLM_GATEWAY_URL = activeRoute.gatewayUrl;
-    envObj.AGY_LLM_GATEWAY_API_KEY = apiKey;
     envObj.AGY_LLM_GATEWAY_WIRE_PROTOCOL = wire;
     if (Array.isArray(activeRoute.models) && activeRoute.models.length > 0) {
       envObj.AGY_LLM_GATEWAY_MODELS = activeRoute.models.join(',');
@@ -297,13 +320,17 @@ function createRuntime(deps) {
     if (!routeSummary) {
       const fallback = !routeStateResult.fromDisk && activeRoute.slot === 'official' && !activeRoute.gatewayUrl
         ? readUserConfigGatewaySlot(config.userConfigPath) : null;
-      const activeSlot = fallback?.slot || activeRoute.slot;
+      const disk = loadRouteStateWithMeta(config.routeStatePath, startupRoute);
+      const uncertain = disk.unreadable || (routeStateResult.unreadable &&
+        (!disk.fromDisk || disk.state.slot !== activeRoute.slot));
+      const activeSlot = uncertain ? 'unknown' : fallback?.slot || activeRoute.slot;
       routeSummary = {
-        hasProviderConfig: hasConfiguredRoute(loadRouteStateWithMeta(config.routeStatePath, startupRoute).state),
+        hasProviderConfig: hasConfiguredRoute(disk.state) || fallback?.slot === 'provider',
         activeSlot,
         wireProtocol: fallback?.wireProtocol || activeRoute.wireProtocol || null,
         providerLabel: fallback ? fallback.providerLabel || config.brandName : activeRoute.providerLabel || null,
-        keyStatus: activeSlot === 'provider' ? 'unverified' : 'official',
+        keyStatus: activeSlot !== 'provider' ? 'official'
+          : !fallback && (!activeRoute.secretRef.trim() || missingCredential.has(activeRoute)) ? 'missing' : liveChecks.get(activeRoute)?.status || 'unverified',
         routeRestartCount,
       };
       startupRoute = null;
@@ -314,6 +341,8 @@ function createRuntime(deps) {
   async function querySnapshot(opts, sender) {
     const privacyLocked = Boolean(isPrivacyHidden());
     const includeAmount = !privacyLocked && opts?.includeAmount === true;
+    const reason = opts?.manual === true ? 'manual' : opts?.turnCompleted === true ? 'turn'
+      : __ccaShared.isAutomaticBalanceReason(opts?.autoReason) ? opts.autoReason : 'auto';
     const seq = ++snapshotSeq;
     if (!hasBalanceHelper || opts?.manual === true) routeSummary = null;
     const route = currentRoute();
@@ -337,15 +366,11 @@ function createRuntime(deps) {
     // not show an uncommitted route or initiate a balance probe.
     if (switching) return { stale: true, seq, switchProgress: { ...switching }, brandName: config.brandName };
     if (hasBalanceHelper) {
-      // A failed manager check must never fall back to the live gateway or its credential.
+      // A failed saved-profile check must never fall back to the live gateway or its credential.
       let visible = null;
       if (privacyLocked) revokeManagerBalance();
       else if (includeAmount || opts?.autoBalance === true) {
-        const interval = opts?.manual === true
-          ? BALANCE_INTERVALS.manual
-          : opts?.turnCompleted === true
-            ? BALANCE_INTERVALS.turn
-            : BALANCE_INTERVALS.auto;
+        const interval = BALANCE_INTERVALS[reason] ?? BALANCE_INTERVALS.auto;
         const generation = routeRestartCount;
         const pending = balanceRequest?.generation === generation;
         const elapsed = now() - lastAttempt;
@@ -360,7 +385,7 @@ function createRuntime(deps) {
         // Only a privacy/route transition makes the shared result obsolete.
         const epoch = balanceEpoch;
         visible = cached ? (typeof lastBalance?.identity === 'string' ? lastBalance.visible : null)
-          : await queryManager();
+          : await queryManager(reason);
         if (epoch !== balanceEpoch || switching) return { stale: true, seq };
         base.privacyLocked = Boolean(isPrivacyHidden());
         if (base.privacyLocked) {
@@ -374,6 +399,7 @@ function createRuntime(deps) {
         amountMasked: !visible, amountDisplay: visible?.amountDisplay ?? null,
         balanceUpdatedAt: visible?.balanceUpdatedAt ?? null, lastError: null,
       };
+      if (rejected && lastState.activeSlot === 'provider') lastState.keyStatus = 'invalid';
       if (opts?.autoBalance === true && !base.privacyLocked) {
         return __ccaShared.balanceWithSchedule(lastState, now() - lastAttempt);
       }
@@ -382,7 +408,7 @@ function createRuntime(deps) {
     // The legacy path never reads the provider credential on Official OAuth.
     if (!base.hasBalanceEndpoint) {
       lastState = Object.assign({}, base, {
-        keyStatus: effectiveSlot === 'provider' ? 'unverified' : 'official',
+        keyStatus: route.keyStatus,
         amountMasked: true,
         amountDisplay: null,
         lastError: null,
@@ -393,7 +419,7 @@ function createRuntime(deps) {
     try {
       const token = String(readSecret(activeRoute.secretRef || '') || '').trim();
       if (!token || /[\r\n\0]/.test(token)) throw new Error('no_key');
-      const data = await fetchJson(config.balanceEndpointUrl, token);
+      const data = await fetchJson(config.balanceEndpointUrl, token, reason);
       if (seq !== snapshotSeq) {
         return { stale: true, seq };
       }
@@ -452,7 +478,7 @@ function createRuntime(deps) {
     }
     switching = { targetSlot, phase: targetSlot === 'provider' ? 'credential' : 'restart' };
     let undoGatewayChange;
-    const previousRoute = Object.assign({}, activeRoute);
+    const previousRoute = activeRoute;
     const previousMeta = routeStateResult;
     try {
       // Re-read full route state from disk so cleared/deleted provider metadata is respected.
@@ -460,18 +486,20 @@ function createRuntime(deps) {
       if (targetSlot === 'provider') {
         if (!hasConfiguredRoute(diskRoute)) return { ok: false, error: 'provider_not_configured' };
         const ref = diskRoute.secretRef;
-        if (typeof deps.readSecret === 'function') {
-          if (!validSecret(readSecret(ref))) return { ok: false, error: 'secret_unavailable' };
-        } else {
+        if (ref && typeof deps.readSecret === 'function') {
+          const secret = readSecret(ref);
+          if (secret && !validSecret(secret)) return { ok: false, error: 'secret_unavailable' };
+        } else if (ref) {
           // Do not reuse a previous switch's credential after a profile edit.
           // Waiting for Windows must not block Electron's main thread.
           const checked = await checkGatewayCredential(ref);
-          if (checked.error) return { ok: false, error: checked.error };
+          if (checked.error && checked.error !== 'secret_missing') return { ok: false, error: checked.error };
           const current = loadRouteStateWithMeta(config.routeStatePath);
           if (!current.fromDisk || JSON.stringify(current.state) !== JSON.stringify(diskRoute)) {
             return { ok: false, error: 'route_changed' };
           }
-          secretCache.set(ref, checked.value);
+          // Cache an explicit absence too, so restart cannot reuse a stale credential.
+          secretCache.set(ref, checked.value ?? '');
         }
       }
       if (typeof languageServer?.ccaRestartForRoute !== 'function') {
@@ -571,6 +599,22 @@ function createRuntime(deps) {
         }
         return hasBalanceHelper ? Boolean(lastBalance && displayedAccounts.get(evt.sender) === lastBalance.identity)
           : activeRoute.slot === 'provider';
+      });
+      electron.ipcMain.handle('cca:ag-portal:edit-key', (evt, mode, input) => {
+        if (!isTrustedPortalEvent(evt)) return 'unavailable';
+        if (activeRoute.slot !== (mode === 'replace' ? 'provider' : 'official')) return 'changed';
+        if (!hasBalanceHelper || !config.allowRouteSwitch || switching) return 'unavailable';
+        const slot = activeRoute.slot;
+        return editKey(mode, () => isTrustedPortalEvent(evt) && !switching && activeRoute.slot === slot, async result => {
+          revokeManagerBalance();
+          secretCache.clear();
+          verification.reset();
+          lastAttempt = -Infinity;
+          routeSummary = null;
+          if (mode === 'replace' && result === 'replaced' && !(await switchRoute('provider')).ok) return 'reload';
+          routes.notify();
+          return result;
+        }, evt.sender, input);
       });
       electron.ipcMain.handle('cca:ag-portal:switch-route', (evt, slot) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
@@ -720,13 +764,15 @@ function loadRouteStateWithMeta(filePath, startup) {
   if (!filePath) return { state: fallback, fromDisk: false };
   try {
     const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return { state: fallback, fromDisk: false };
+    if (st.isSymbolicLink() || !st.isFile()) return { state: fallback, fromDisk: false, unreadable: true };
     // The language server loads its configuration before the first window
     // subscribes. Reuse that read only if the file is still the same.
     const revision = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join('|');
     if (startup?.revision === revision) return startup;
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!raw || typeof raw !== 'object') return { state: fallback, fromDisk: false };
+    if (!raw || !['official', 'provider'].includes(raw.slot)) {
+      return { state: fallback, fromDisk: false, unreadable: true };
+    }
     return {
       fromDisk: true,
       revision,
@@ -742,8 +788,8 @@ function loadRouteStateWithMeta(filePath, startup) {
         tierFlashLite: typeof raw.tierFlashLite === 'string' ? raw.tierFlashLite : '',
       }),
     };
-  } catch {
-    return { state: fallback, fromDisk: false };
+  } catch (err) {
+    return { state: fallback, fromDisk: false, unreadable: err?.code !== "ENOENT" };
   }
 }
 
@@ -784,13 +830,13 @@ function pinnedLookup(hostname, opts, cb) {
   });
 }
 
-function defaultFetchJson(url, bearerToken) {
+function defaultFetchJson(url, bearerToken, reason) {
   return new Promise((resolve, reject) => {
     if (!isSafeHttpsUrl(url)) {
       reject(new Error('unsafe_url'));
       return;
     }
-    const headers = { Accept: 'application/json' };
+    const headers = { Accept: 'application/json', ...__ccaShared.balanceHeaders('antigravity', reason) };
     if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
     const req = https.request(url, { method: 'GET', headers, timeout: 6000, lookup: pinnedLookup }, (res) => {
       res.on('error', reject);

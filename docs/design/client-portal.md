@@ -106,7 +106,7 @@ Windows `26.1120.6357.0` 核对 `app.asar` 和 `ChatGPT.exe` 的原版摘要。`
 
 官网入口仅在当前受管线路的密钥经独立核验确认无效，或确认未配置时显示。点击时重新核对线路和密钥，发现密钥已恢复、线路已切换或核验结果不明确就撤下入口。当前已显示的金额和条件官网入口随原宿主连接与线路失效，隐私变更会清空金额。界面检查只读本机状态，服务商请求仍由手动刷新和点击条件官网触发。
 
-通用独立核验使用 HTTP 状态和 JSON 错误码共同判定。HTTP 401 携带 `error.code: "invalid_api_key"` 或 Sub2API 的 `INVALID_API_KEY`、`API_KEY_DISABLED`，以及 HTTP 403 携带 Sub2API 的 `API_KEY_EXPIRED`，可确认密钥失效。缺少明确错误码、额度耗尽或权限限制时显示「密钥暂未核验」。配置专用 New API 额度读取时沿用两路同源复核。无余额探针的发行版不会将模型列表响应中的金额或错误正文传入界面。[Sub2API 密钥核验实现](https://github.com/Wei-Shaw/sub2api/blob/v0.2.27/backend/internal/server/middleware/api_key_auth.go) · [New API 令牌状态](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.52/model/token.go)
+通用独立核验使用 HTTP 状态和 JSON 错误码共同判定。HTTP 401 携带 `error.code: "invalid_api_key"` 或 Sub2API 的 `INVALID_API_KEY`、`API_KEY_DISABLED`，以及 HTTP 403 携带 Sub2API 的 `API_KEY_EXPIRED`，可确认密钥失效。缺少明确错误码、额度耗尽或权限限制时，网关线路标注「（未验证）」。已确认在网关时，密钥缺失或失效仍可请求切回官方订阅。详见[三端插件线路判定](connections.md#三端插件线路判定)。配置专用 New API 额度读取时沿用两路同源复核。无余额探针的发行版不会将模型列表响应中的金额或错误正文传入界面。[Sub2API 密钥核验实现](https://github.com/Wei-Shaw/sub2api/blob/v0.2.27/backend/internal/server/middleware/api_key_auth.go) · [New API 令牌状态](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.52/model/token.go)
 
 同一宿主进程中的窗口共享当前线路的密钥核验结论。另一个窗口取得新的密钥状态后，旧金额和旧官网入口随原结论失效。窗口仍须分别取得和展示当前状态，界面校验不会为清除其他窗口的旧值额外发送网络请求。
 

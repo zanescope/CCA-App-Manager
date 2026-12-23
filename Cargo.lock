@@ -701,10 +701,19 @@ version = "1.0.0"
 name = "codex-sidebar-native"
 version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "connections",
+ "hex",
+ "png",
+ "ring",
+ "roxmltree",
  "serde",
  "serde_json",
+ "tokio",
+ "ts-rs",
  "tx-engine",
+ "url",
+ "windows-sys 0.61.2",
  "workbench",
  "zeroize",
 ]

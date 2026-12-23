@@ -42,12 +42,16 @@ struct Vault(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<LibraryFault>);
 
 #[derive(Default)]
 struct LibraryFault {
+    block_intent: bool,
     fail_publish: bool,
     fail_cleanup: bool,
     writes: usize,
 }
 impl CredentialVault for Vault {
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        if id.ends_with("-intent") && self.1.lock().unwrap().block_intent {
+            return Err(ConnectionError::Vault("test interruption".into()));
+        }
         Ok(self
             .0
             .lock()
@@ -111,6 +115,205 @@ fn profile() -> ProviderProfile {
 fn official() -> Selection<'static> {
     Selection::Official(OfficialProfile)
 }
+
+#[test]
+fn portal_key_setup_rotation_and_stale_panel_on_three_clients() {
+    for client in [Client::Codex, Client::ClaudeDesktop, Client::Antigravity] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let e = f.engine();
+        let setup = e.portal_key_target(&f.home, client).unwrap();
+        assert!(setup.profile().is_none());
+        e.apply_portal_key(&f.home, client, &setup, &profile(), KEY)
+            .unwrap();
+        assert_eq!(
+            e.status(&f.home, client).unwrap().slot,
+            Some(Slot::Official)
+        );
+        assert!(e
+            .apply_portal_key(&f.home, client, &setup, &profile(), "stale")
+            .is_err());
+        let standby = e.portal_key_target(&f.home, client).unwrap();
+        assert!(!standby.live());
+        e.apply_portal_key(&f.home, client, &standby, &profile(), "standby-test-key")
+            .unwrap();
+        assert_eq!(
+            e.status(&f.home, client).unwrap().slot,
+            Some(Slot::Official)
+        );
+        let next = e.portal_key_target(&f.home, client).unwrap();
+        assert_ne!(standby.revision(), next.revision());
+        assert_eq!(
+            e.saved_provider_credentials(&f.home, client)
+                .unwrap()
+                .unwrap()
+                .2
+                .as_str(),
+            "standby-test-key"
+        );
+        e.apply_portal_key(&f.home, client, &next, &profile(), KEY)
+            .unwrap();
+        let switch = |s: Selection<'_>| {
+            let preview = e.preview(&f.home, client, s).unwrap();
+            e.confirm(&f.home, client, s, &preview.confirmation, CLOSED)
+                .unwrap()
+        };
+        assert_eq!(switch(Selection::SavedProvider), Slot::Provider);
+        let target = e.portal_key_target(&f.home, client).unwrap();
+        let changed = "fixture-replacement-credential";
+        let config = f.home.join(match client {
+            Client::Codex => "config.toml",
+            Client::ClaudeDesktop => "configLibrary/7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b.json",
+            _ => "config.json",
+        });
+        let original = fs::read_to_string(&config).unwrap();
+        assert!(original.contains(KEY));
+        assert!(e
+            .apply_portal_key(&f.home, client, &target, &profile(), "")
+            .is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        fs::write(&config, original.replace(KEY, "")).unwrap();
+        assert!(e
+            .apply_portal_key(&f.home, client, &target, &profile(), changed)
+            .is_err());
+        let target = e.portal_key_target(&f.home, client).unwrap();
+        e.apply_portal_key(&f.home, client, &target, &profile(), changed)
+            .unwrap();
+        assert!(fs::read_to_string(&config).unwrap().contains(changed));
+        assert!(e
+            .apply_portal_key(&f.home, client, &target, &profile(), "stale")
+            .is_err());
+        assert_eq!(
+            e.saved_provider_credentials(&f.home, client)
+                .unwrap()
+                .unwrap()
+                .2
+                .as_str(),
+            changed
+        );
+        assert_eq!(
+            e.list_provider_profiles(&f.home, client)
+                .unwrap()
+                .iter()
+                .filter(|r| r.is_active)
+                .count(),
+            1
+        );
+        assert_eq!(switch(official()), Slot::Official);
+        assert_eq!(switch(Selection::SavedProvider), Slot::Provider);
+        assert_eq!(
+            e.saved_provider_credentials(&f.home, client)
+                .unwrap()
+                .unwrap()
+                .2
+                .as_str(),
+            changed
+        );
+    }
+}
+
+#[test]
+fn codex_portal_key_preserves_background_edits_and_checks_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Codex;
+    let path = f.home.join("config.toml");
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    e.apply_portal_key(&f.home, client, &target, &profile(), KEY)
+        .unwrap();
+    let preview = e
+        .preview(&f.home, client, Selection::SavedProvider)
+        .unwrap();
+    e.confirm(
+        &f.home,
+        client,
+        Selection::SavedProvider,
+        &preview.confirmation,
+        CLOSED,
+    )
+    .unwrap();
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    let background = format!("notify = ['synthetic']\r\n{original}\r\n[plugins.local]\r\nenabled = true\r\n[mcp_servers.demo]\r\ncommand = 'sample'\r\n");
+    fs::write(&path, &background).unwrap();
+    assert_eq!(
+        target.revision(),
+        e.portal_key_target(&f.home, client).unwrap().revision()
+    );
+    e.apply_portal_key(&f.home, client, &target, &profile(), "test-updated-key")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        background.replace(KEY, "test-updated-key")
+    );
+    let old = e.portal_key_target(&f.home, client).unwrap();
+    for change in [
+        background.replace(KEY, "new-external-key"),
+        background.replace("gateway.fixture.test", "changed.example"),
+    ] {
+        fs::write(&path, &change).unwrap();
+        assert!(e
+            .apply_portal_key(&f.home, client, &old, &profile(), "bad-overwrite")
+            .is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), change);
+    }
+}
+
+#[test]
+fn codex_portal_key_recovers_committed_rotation_without_overwriting_a_newer_gateway() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Codex;
+    let path = f.home.join("config.toml");
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    e.apply_portal_key(&f.home, client, &target, &profile(), KEY)
+        .unwrap();
+    let preview = e
+        .preview(&f.home, client, Selection::SavedProvider)
+        .unwrap();
+    e.confirm(
+        &f.home,
+        client,
+        Selection::SavedProvider,
+        &preview.confirmation,
+        CLOSED,
+    )
+    .unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    // Stop materialization after the WAL decision and also fail the bounded retry.
+    f.vault.1.lock().unwrap().block_intent = true;
+    assert!(e
+        .apply_portal_key(&f.home, client, &target, &profile(), "recover-me")
+        .is_err());
+    f.vault.1.lock().unwrap().block_intent = false;
+    assert!(e.status(&f.home, client).unwrap().recovery_pending);
+    let concurrent = original.replace(KEY, "other-key");
+    fs::write(&path, &concurrent).unwrap();
+    assert!(e.codex_portal_status(&f.home).unwrap().recovery_pending);
+    assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
+    let with_mcp = format!("{original}\r\n[mcp_servers.editor]\r\ncommand = 'sample'\r\n");
+    fs::write(&path, &with_mcp).unwrap();
+    assert!(!e.codex_portal_status(&f.home).unwrap().recovery_pending);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        with_mcp.replace(KEY, "recover-me")
+    );
+    assert_eq!(
+        e.saved_provider_credentials(&f.home, client)
+            .unwrap()
+            .unwrap()
+            .2
+            .as_str(),
+        "recover-me"
+    );
+}
+
 struct Fixture {
     home: PathBuf,
     shared: SharedStateRoot,

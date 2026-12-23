@@ -194,6 +194,25 @@ test("production requests use the pinned HTTPS origin and reject untrusted or mi
   assert.equal(pinning.length, 3);
 });
 
+test("direct Codex balance requests tag the HTTPS call without tagging the model key check", async t => {
+  const { client, wire } = await fixture(t);
+  const seen = [];
+  wire.respond = (req, res) => {
+    const tags = ["x-cca-source", "x-cca-client", "x-cca-refresh-reason"].map(name => req.headers[name]);
+    seen.push([req.url, ...tags]);
+    if (req.url === "/balance") { res.writeHead(403); res.end(); }
+    else json(res, { data: [{ id: "synthetic-model" }] });
+  };
+  const sidebar = client();
+  await sidebar.read("account", "manual\r\nOther: ignored");
+  assert.deepEqual(seen, []);
+  await sidebar.read("account", "manual");
+  assert.deepEqual(seen, [
+    ["/balance", "plugin", "codex", "manual"],
+    ["/v1/models", undefined, undefined, undefined],
+  ]);
+});
+
 test("production DNS pins public IPv6 and rejects an answer set containing any local or reserved address", async t => {
   const { client, requests, pinning, wire } = await fixture(t);
   wire.answers = [publicV6];
@@ -239,7 +258,7 @@ test("independent key evidence and cooldowns belong to the active credential and
   ]);
 
   sidebar.connected(false);
-  assert.deepEqual(await sidebar.read(), unavailable);
+  assert.deepEqual(await sidebar.read(), { ...unavailable, reason: "backend" });
   sidebar.connected(true);
   assert.deepEqual(await sidebar.read(), status("valid"));
   sidebar.replaceConnection();
@@ -356,7 +375,7 @@ test("a separate balance origin requires explicit approval and independent model
   assert.equal(separateRequests.length, 3);
 
   sidebar.provider.base_url = sidebar.origin.replace(host, "outside.example.test") + "/v1";
-  assert.deepEqual(await sidebar.read(), unavailable);
+  assert.deepEqual(await sidebar.read(), { ...unavailable, reason: "unrecognized-route" });
   assert.equal(separateRequests.length, 3);
 });
 
@@ -504,7 +523,7 @@ test("Sub2API billing refusals still show the same-origin balance and leave the 
     assert.deepEqual(requests.slice(before).map(({ url }) => url), ["/v1/models", "/balance"]);
     await setPrivacy(true);
     sidebar.connected(false);
-    assert.deepEqual(await sidebar.read(), unavailable);
+    assert.deepEqual(await sidebar.read(), { ...unavailable, reason: "backend" });
     sidebar.connected(true);
     sidebar.replaceConnection();
     assert.deepEqual(await sidebar.read(), { ...status("unknown"), hidden: true });
@@ -675,7 +694,7 @@ test("malformed or ambiguous balance responses and routes stay out of the render
     sidebar.origin + "/v1?", sidebar.origin + "/v1#", sidebar.origin.replace(host, "outside.example.test"),
   ]) {
     sidebar.provider.base_url = url;
-    assert.deepEqual(await sidebar.read(), unavailable);
+    assert.deepEqual(await sidebar.read(), { ...unavailable, reason: "unrecognized-route" });
   }
   assert.equal(requests.length, count);
 });
@@ -827,7 +846,7 @@ test("validation-only sidebars use one scoped endpoint and discard stale route e
   wire.respond = (_, res) => res.destroy();
   assert.deepEqual(await sidebar.read(), { ...status("unknown"), hidden: true });
   sidebar.connected(false);
-  assert.deepEqual(await sidebar.read(), unavailable);
+  assert.deepEqual(await sidebar.read(), { ...unavailable, reason: "backend" });
   sidebar.connected(true);
   wire.respond = (_, res) => json(res, models);
   assert.deepEqual(await sidebar.read(), { ...status("valid"), hidden: true });

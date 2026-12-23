@@ -3,7 +3,7 @@ name = "codex-sidebar-native"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "In-process Node-API binding for the pinned Windows Codex side panel."
+description = "Windows Node-API binding for the desktop portal plugins."
 
 [lib]
 crate-type = ["cdylib"]
@@ -16,3 +16,17 @@ workbench = { path = "../../workbench" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize = "1"
+tokio = { workspace = true, features = ["net", "io-util"] }
+url.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
+
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ts-rs.workspace = true
+url.workspace = true
+ring.workspace = true
+hex = "0.4"
+base64 = "0.22"
+png = "0.18"
+roxmltree = "0.20"

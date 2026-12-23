@@ -12,7 +12,7 @@ pub(crate) use claude::{
     desktop_applied_entry_rel_path, desktop_gateway_matches, desktop_is_official,
     displaced_gateway, interrupted_desktop_official, reselected_desktop_baseline, DormantGateway,
 };
-pub(crate) use codex::{codex_live_route, is_official_auth, CodexRoute};
+pub(crate) use codex::{codex_live_route, is_official_auth, portal_config_identity, CodexRoute};
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, ts_rs::TS)]
@@ -88,6 +88,49 @@ impl ProbeRoute {
 pub(crate) use antigravity::antigravity_probe_route;
 pub(crate) use claude::desktop_probe_route;
 pub(crate) use codex::codex_probe_route;
+
+/// Change a single credential on an already selected route. Never import a
+/// host, selector or model from the window requesting the edit.
+pub(crate) fn replace_portal_key(
+    client: Client,
+    files: &mut ProfileFiles,
+    profile: &ProviderProfile,
+    key: &str,
+) -> Result<(), ProfileError> {
+    let route = match client {
+        Client::Codex => codex_probe_route(file(files, "config.toml")?)?,
+        Client::ClaudeDesktop => desktop_probe_route(files)?,
+        Client::Antigravity => antigravity_probe_route(files)?,
+        _ => None,
+    };
+    if !route.is_some_and(|r| r.matches_profile(client, profile)) {
+        return Err(ProfileError::Conflict("gateway"));
+    }
+    let invalid = || ProfileError::Invalid("gateway");
+    if client == Client::Codex {
+        codex::replace_codex_portal_key(files, key)?;
+    } else {
+        let desktop = client == Client::ClaudeDesktop;
+        let path = if desktop {
+            claude::GATEWAY
+        } else {
+            antigravity::CONFIG
+        };
+        let mut config: serde_json::Value =
+            serde_json::from_slice(file(files, path)?.ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+        if desktop {
+            config["inferenceGatewayApiKey"] = key.into();
+        } else {
+            config["gateway"]["apiKey"] = key.into();
+        }
+        files.insert(
+            path.into(),
+            Some(serde_json::to_vec_pretty(&config).map_err(|_| invalid())?),
+        );
+    }
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {

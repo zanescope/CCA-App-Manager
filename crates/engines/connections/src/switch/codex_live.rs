@@ -219,6 +219,9 @@ impl ConnectionEngine<'_> {
             return Ok(scope.active()?.slot);
         };
         let pending = Pending::parse(&bytes)?;
+        if pending.format == Format::V1 && transaction.is_none() {
+            return self.recover_switch_locked(&scope, &pending, &|| Ok(()), true);
+        }
         if pending.format != Format::CodexLiveV4 || transaction.is_some_and(|id| id != pending.tx) {
             return Err(Error::Pending);
         }

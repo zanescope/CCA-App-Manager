@@ -19,6 +19,7 @@
   let noteText = '';
   let saveWarning = null;
   let errorText = '';
+  const portalMenu = { brandName: "CCA", actions: [] };
   let lastSnap = null;
   let widgetApi = null;
   let snapshotUnavailable = false;
@@ -197,21 +198,17 @@
     if (!widgetApi || !snap) return;
     const brand = snap.brandName || 'CCA';
     const isProvider = snap.activeSlot === 'provider';
-    const hasConfig = Boolean(snap.hasProviderConfig);
     const keyInvalid = snap.keyStatus === 'invalid' || snap.keyStatus === 'missing';
-    const gatewayState = isProvider
-      ? (keyInvalid ? 'unconfigured' : 'active')
-      : (hasConfig ? 'standby' : 'unconfigured');
-    const slotBadge = snapshotUnavailable ? '待核实' : keyInvalid ? '密钥异常' :
-      gatewayState === 'active' ? '使用中' : gatewayState === 'standby' ? '未启用' : '未配置';
-    const slotName = isProvider ? (snap.providerLabel || `${brand} 网关`) : '官方订阅';
+    const route = ccaPortalRoute({
+      brand, slot: snapshotUnavailable ? 'unknown' : snap.activeSlot, configured: snap.hasProviderConfig,
+      signedOut: snap.signedOut, keyStatus: snap.keyStatus, allowSwitch: snap.allowRouteSwitch,
+    });
     const list = Array.isArray(snap.actions) && snap.actions.length > 0
       ? snap.actions
       : (snap.websiteUrl ? [{ id: '__website__', label: `打开 ${brand} 控制台` }] : []);
     const amtLabel = (!snap.amountMasked && snap.amountDisplay) ? snap.amountDisplay : '****';
     const managerAmount = Boolean(snap.hasBalanceHelper && !snap.privacyLocked &&
       snap.amountMasked === false && snap.amountDisplay);
-    const savedBalance = managerAmount && !isProvider;
     const target = switchProgress?.targetSlot === 'provider' ? `${brand} 网关` : '官方订阅';
     const phase = switchProgress?.phase === 'credential' ? '正在读取网关密钥'
       : switchProgress?.phase === 'retry' ? '语言服务启动超时，正在重试' : '正在重启语言服务';
@@ -221,22 +218,19 @@
       brandName: brand,
       badgeIconDataUrl: snap.badgeIconDataUrl || null,
       themeAccent: snap.themeAccent || null,
-      activeSlot: snapshotUnavailable ? 'unknown' : snap.activeSlot,
-      gatewayState: snapshotUnavailable ? 'unknown' : gatewayState,
-      slotBadge: switchProgress ? '切换中' : slotBadge,
+      ...route,
+      canEditKey: Boolean(snap.hasBalanceHelper && snap.allowRouteSwitch),
       routeLabel: switchProgress ? '目标线路' : '当前线路',
-      routeText: switchProgress ? target : snapshotUnavailable ? '暂时无法读取' : slotName,
+      routeText: switchProgress ? target : route.routeText,
       switchHint: switchProgress ? `${phase}，请勿关闭 Antigravity。` : '',
-      keyStatus: snapshotUnavailable ? '' : snap.keyStatus || '',
       showBalance: !snapshotUnavailable && (managerAmount || (isProvider && !keyInvalid && Boolean(snap.hasBalanceEndpoint))),
-      savedBalance,
+      savedBalance: managerAmount,
       balanceUpdatedAt: managerAmount ? snap.balanceUpdatedAt : null,
       balanceText: `账户余额：${amtLabel}`,
       remainingText: snap.amountDisplay,
       amountMasked: snap.amountMasked !== false,
       canToggleMask: !snap.hasBalanceHelper && !snap.privacyLocked && !busy,
       actions: list,
-      allowSwitch: !snapshotUnavailable && snap.allowRouteSwitch !== false,
       confirmPending: Boolean(pendingSwitch),
       confirmLabel: pendingSwitch?.canCopy ? '复制当前对话并切换' : '确认切换',
       confirmHint: pendingSwitch?.canCopy ? '最多复制最近 1.2 万个可见字符，粘贴后请检查敏感内容再发送' : '',
@@ -259,6 +253,8 @@
 
   ipc.on?.('cca:ag-portal:route-changed', (_event, route) => {
     if (!route || !lastSnap?.hasBalanceHelper || busy) return;
+    snapshotUnavailable = !['official', 'provider'].includes(route.activeSlot);
+    snapshotError = snapshotUnavailable ? formatError(null, 'snapshot_failed') : '';
     if (pendingSwitch) {
       pendingSwitch = null;
       noteText = '线路配置已变化，请重新确认';
@@ -323,7 +319,7 @@
     refreshTimer = window.setTimeout(() => {
       if (!panelOpen || !focused || document.hidden) return;
       if (busy || pendingSwitch || managerRequest) return scheduleManagerRefresh();
-      void refresh(false, true);
+      void refresh(false, true, 'timer');
     }, balanceSchedule.retryDelay());
   }
 
@@ -333,8 +329,8 @@
     if (autoBalance) managerRequest = reqSeq;
     const snap = await ipc.invoke('cca:ag-portal:snapshot', {
       includeAmount: Boolean(includeAmount), autoBalance,
-      ...(reason === 'manual' && { manual: true }),
-      ...(reason === 'turn' && { turnCompleted: true }),
+      ...(reason === 'manual' ? { manual: true } : reason === 'turn' ? { turnCompleted: true }
+        : reason && { autoReason: reason }),
     }).catch(() => null);
     if (managerRequest === reqSeq) managerRequest = 0;
     if (reqSeq !== activeSeq) return null;
@@ -374,7 +370,7 @@
       // A failed follow-up read must not replace a switch error or a save warning.
       snapshotError = formatError(snap?.error, 'snapshot_failed');
       concealBalance();
-      if (!lastSnap) renderSnapshot({});
+      if (!lastSnap) renderSnapshot(portalMenu);
       scheduleManagerRefresh();
       return false;
     }
@@ -382,7 +378,7 @@
     if (saveWarning && snap.activeSlot !== saveWarning.slot) saveWarning = null;
     if (pendingSwitch && (snap.activeSlot !== lastSnap.activeSlot || snap.allowRouteSwitch === false ||
       snap.routeRestartCount !== lastSnap.routeRestartCount ||
-      (snap.activeSlot === 'official' && snap.hasProviderConfig === false))) {
+      (snap.activeSlot === 'official' && !snap.hasProviderConfig))) {
       pendingSwitch = null;
       noteText = '线路状态已变化，请重新确认';
     }
@@ -403,7 +399,7 @@
     if (revealRequested) watchDisplayedBalance(snap);
     renderSnapshot(lastSnap);
     scheduleManagerRefresh();
-    if (resumed && snap.hasBalanceHelper && focused && !document.hidden) void refresh(false, true);
+    if (resumed && snap.hasBalanceHelper && focused && !document.hidden) void refresh(false, true, 'switch');
     return !snapshotError && !revealFailure;
   }
 
@@ -413,7 +409,7 @@
   }
   function resumeManager() {
     if (focused && !document.hidden && !busy && (!lastSnap || (panelOpen && lastSnap.hasBalanceHelper))) {
-      void refresh(false, true);
+      void refresh(false, true, lastSnap ? 'focus' : 'startup');
     }
   }
   window.addEventListener('blur', () => { focused = false; hideOnFocusLoss(); });
@@ -431,6 +427,7 @@
       !el.closest('[hidden],[inert],[aria-hidden="true"],[role="dialog"]') && el.getClientRects().length);
     const stop = '[data-testid="input-cancel-button"]';
     const send = '[data-testid="send-button"]';
+    const voice = '[data-testid="voice-start-button"]';
     let running, completed, sample, timer, cancelled;
     function reset() {
       running = completed = null;
@@ -443,18 +440,21 @@
       const id = views.length === 1 && views[0].dataset.cascadeId;
       if (!id || id === 'conversation') return reset();
       if ((running || completed) && (running || completed) !== id) reset();
-      const buttons = visible(stop + ',' + send).filter(button =>
-        button.closest('[data-testid="agent-input-box"]') &&
-        button.closest('[data-testid="conversation-view"]') === views[0]);
-      if (buttons.length !== 1) return reset();
-      if (buttons[0].matches(stop)) {
+      const boxes = visible('[data-testid="agent-input-box"]').filter(box =>
+        box.closest('[data-testid="conversation-view"]') === views[0]);
+      if (boxes.length !== 1) return reset();
+      const inBox = button => button.closest('[data-testid="agent-input-box"]') === boxes[0];
+      const buttons = visible(stop + ',' + send).filter(inBox);
+      if (buttons.length > 1) return reset();
+      if (buttons[0]?.matches(stop)) {
         reset();
         if (cancelled !== id) running = id;
         return;
       }
       cancelled = null;
-      // A non-empty draft can also replace Stop with an enabled Send.
-      if (!buttons[0].disabled) return reset();
+      // 2.40 keeps Voice next to Stop during generation, then leaves Voice
+      // alone when idle. Never let it override Stop or an enabled Send.
+      if (buttons.length ? !buttons[0].disabled : visible(voice).filter(inBox).length !== 1) return reset();
       if (visible('[data-testid="agent-loading"],[data-testid="interaction-takeover-card"],[data-testid="send-button-loading"],[data-testid="send-button-pending"]').length ||
           visible('[data-testid="conversation-row-sidebar"]').some(row => row.dataset.cascadeId === id &&
             row.querySelector('[data-testid="status-loading-spinner"],[data-testid="status-task-running"]'))) {
@@ -535,8 +535,8 @@
           ? { slot: action.target, message: `${label}，但未能保存，重启后请核对线路` } : null;
         noteText = copy && !saveWarning ? '对话已复制' : '';
       }
-      await refresh(false);
-      if (panelOpen && focused && !document.hidden && lastSnap?.hasBalanceHelper) void refresh(false, true);
+      await refresh(false, false, 'switch');
+      if (panelOpen && focused && !document.hidden && lastSnap?.hasBalanceHelper) void refresh(false, true, 'switch');
     } finally {
       busy = false;
       switchProgress = null;
@@ -567,10 +567,11 @@
     },
     onMounted: async (api) => {
       widgetApi = api;
+      renderSnapshot(portalMenu);
       // Keep navigation and route switching available while the manager reads the balance.
-      const ready = await refresh(false);
+      const ready = await refresh(false, false, 'startup');
       if (ready && lastSnap?.hasBalanceHelper && focused && !document.hidden && !panelOpen) {
-        await refresh(false, true);
+        await refresh(false, true, 'startup');
       }
     },
     onOpen: () => {
@@ -582,6 +583,16 @@
       errorText = '';
       if (lastSnap) renderSnapshot(lastSnap);
       return refresh(false, true, 'open');
+    },
+    keyClient: "antigravity",
+    onEditKey: async (mode, input) => {
+      const result = await ipc.invoke('cca:ag-portal:edit-key', mode, input);
+      if (result === 'saved' || result === 'replaced' || result === 'reload') {
+        managerRequest = 0;
+        lastManualRefresh = -Infinity;
+        concealBalance();
+      }
+      return result;
     },
     onRefresh: () => {
       if (busy) return null;
@@ -602,7 +613,7 @@
       if (revealRequested) return concealBalance();
       errorText = '';
       revealRequested = true;
-      return refresh(true);
+      return refresh(true, false, 'manual');
     },
     onOpenAction: async (id) => {
       const request = ++linkSeq;
@@ -625,7 +636,7 @@
         renderSnapshot(lastSnap);
         return;
       }
-      if (target === 'provider' && lastSnap.hasProviderConfig === false) {
+      if (target === 'provider' && !lastSnap.hasProviderConfig) {
         noteText = '';
         errorText = ERROR_LABELS.provider_not_configured;
         renderSnapshot(lastSnap);

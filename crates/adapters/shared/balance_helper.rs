@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Match the Windows executable and lowercase SHA-256 contract used by the
+//! Match the Windows plugin module and SHA-256 pin used by the
 //! three main-process balance readers, even when planning an ASAR on Unix.
 
 pub(super) fn valid(exe: &str, digest: &str) -> bool {
@@ -17,7 +17,7 @@ pub(super) fn valid(exe: &str, digest: &str) -> bool {
         && tail
             .rsplit(['/', '\\'])
             .next()
-            .is_some_and(|name| name.len() > 4 && name.to_ascii_lowercase().ends_with(".exe"))
+            .is_some_and(|name| name == format!("portal-{digest}.node"))
         && digest.len() == 64
         && digest
             .bytes()

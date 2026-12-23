@@ -4,7 +4,7 @@
 // Shared pure-JS helpers for Electron main-process portal runtimes (Antigravity,
 // Claude Desktop, Codex). Concatenated ahead of each adapter's main.cjs when
 // bundled into target app.asar archives, and require()-able directly in Node tests.
-// Must remain dependency-free (no require() calls) and must not contain adapter
+// Only the isolated worker loads built-ins directly. Do not include adapter
 // sentinel markers.
 const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
   const BALANCE_INTERVALS = Object.freeze({
@@ -12,6 +12,20 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     manual: 5000,
     turn: 15000,
   });
+  const isAutomaticBalanceReason = reason =>
+    ["auto", "startup", "timer", "open", "focus", "switch"].includes(reason);
+  const isBalanceReason = reason =>
+    reason === "manual" || reason === "turn" || isAutomaticBalanceReason(reason);
+
+  // Older configurations query the balance endpoint directly from Electron.
+  // Keep these tags identical to the native helper's plugin-only HTTP headers.
+  function balanceHeaders(client, reason) {
+    return {
+      "x-cca-source": "plugin",
+      "x-cca-client": client,
+      "x-cca-refresh-reason": isBalanceReason(reason) ? reason : "auto",
+    };
+  }
 
   // Measure from the actual attempt, including failures. The renderer may
   // have sent its request before IPC and privacy checks, or joined another
@@ -255,14 +269,12 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   function validBalanceHelper(helper) {
     if (!Array.isArray(helper) || helper.length !== 2) return false;
-    const [exe, digest] = helper;
-    return (
-      typeof exe === "string" &&
-      !/[\r\n\0]/.test(exe) &&
-      /^[a-z]:[\\/].+\.exe$/i.test(exe) &&
-      typeof digest === "string" &&
-      /^[a-f0-9]{64}$/.test(digest)
-    );
+    const [file, digest] = helper;
+    return typeof file === "string" && typeof digest === "string" &&
+      /^[a-f0-9]{64}$/.test(digest) && /^[a-z]:[\\/]/i.test(file) &&
+      !/[\x00-\x1f:"<>|?*]/.test(file.slice(3)) &&
+      file.slice(3).split(/[\\/]/).every(part => part && !/[ .]$/.test(part)) &&
+      file.split(/[\\/]/).pop() === "portal-" + digest + ".node";
   }
 
   function isPrivacyPreferenceHidden(rawText) {
@@ -273,42 +285,120 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     }
   }
 
-  // Executes a digest-pinned local manager executable with a fixed flag and
-  // zero renderer-controlled arguments. Callers inject Node primitives so this
-  // helper module stays dependency-free and compatible with VM test sandboxes.
-  async function execPinnedBalanceHelper({
-    helper,
-    flag,
-    platform,
-    createHash,
-    createReadStream,
-    execFile,
-    checkFile,
-  }) {
+  // An explicit key submission travels only as structured worker data.
+  // Native code owns the endpoint, credential vault and guarded transaction.
+  // Never construct JavaScript from IPC arguments or provider responses.
+  function pluginWorker() {
+    const { workerData, parentPort } = require("node:worker_threads");
+    const { file, digest, request } = workerData;
+    const fs = require("node:fs");
+    if (!fs.lstatSync(file).isFile() ||
+        require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== digest) {
+      parentPort.postMessage(null);
+      return;
+    }
+    parentPort.postMessage(JSON.parse(require(file).exchange(JSON.stringify(request))));
+  }
+
+  function invokePlugin(helper, load, platform, request) {
     if (platform !== "win32" || !validBalanceHelper(helper)) return null;
-    const [exe, digest] = helper;
-    if (typeof checkFile === "function" && !(await checkFile(exe))) return null;
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(exe)) hash.update(chunk);
-    if (hash.digest("hex") !== digest) return null;
-    return new Promise((resolve) => {
-      execFile(
-        exe,
-        [flag],
-        { windowsHide: true, timeout: 15000, maxBuffer: 1024, encoding: "utf8" },
-        (error, stdout) => {
-          try {
-            resolve(error ? null : JSON.parse(stdout));
-          } catch {
-            resolve(null);
-          }
-        },
-      );
+    const [file, digest] = helper;
+    return new Promise(resolve => {
+      const { Worker } = load("node:worker_threads");
+      const worker = new Worker("(" + pluginWorker.toString() + ")()", {
+        eval: true, execArgv: [], workerData: { file, digest, request },
+      });
+      worker.once("message", resolve);
+      worker.once("error", () => resolve(null));
+      worker.once("exit", () => resolve(null));
     });
+  }
+
+  // Only main-process snapshots supply the effective destination and key.
+  // Cache the decision by credential, never by panel, balance or elapsed time.
+  function createRouteVerifier(client, helper, load, platform) {
+    let current, saving;
+    // File watchers can observe the new key before the native commit writes
+    // its receipt. Let the commit finish before checking that credential.
+    async function trackSave(operation) {
+      saving = operation;
+      try { return await operation; }
+      finally { if (saving === operation) saving = undefined; }
+    }
+    function reset() { current = undefined; }
+    async function check(gateway, key, fingerprintOnly = false) {
+      if (platform !== "win32" || !validBalanceHelper(helper) ||
+          typeof key !== "string" || !key || key.length > 16384 ||
+          typeof gateway !== "string" || !gateway.startsWith("https://")) return "unverified";
+      try {
+        if (saving) await saving;
+        const id = load("node:crypto").createHash("sha256").update(gateway).update(fingerprintOnly ? "\u0001" : "\0").update(key).digest("hex");
+        if (current?.id === id) return current.pending;
+        const entry = { id };
+        current = entry;
+        entry.pending = Promise.resolve(invokePlugin(helper, load, platform, {
+          portalClient: client, action: "verification", route: fingerprintOnly ? { gateway, fingerprint: key } : { gateway, key },
+        })).then(result => {
+          if (entry !== current) return "unverified";
+          if (result === "valid" || result === "verified") return "valid";
+          if (result === "invalid") return "invalid";
+          reset();
+          return "unverified";
+        });
+        return await entry.pending;
+      } catch { reset(); return "unverified"; }
+    }
+    return { check, reset, trackSave };
+  }
+
+  // Keep the native revision in the main process, scoped to the trusted window.
+  // The panel receives only a short-lived ticket. It cannot choose an endpoint.
+  function createKeyEditor(client, helper, load, platform, verification) {
+    const editors = new WeakMap();
+    let pending = false;
+    return async function edit(mode, trusted, apply, owner, input) {
+      if (pending || !owner || !trusted() || !["setup", "standby", "replace"].includes(mode) ||
+          !["codex", "claude", "antigravity"].includes(client)) return "unavailable";
+      pending = true;
+      try {
+        const request = { portalClient: client, action: mode };
+        if (input == null) {
+          editors.delete(owner);
+          const info = await invokePlugin(helper, load, platform, request);
+          if (info === "changed") return info;
+          if (!trusted() || typeof info?.revision !== "string" || !/^[a-f0-9]{64}$/.test(info.revision)) return "unavailable";
+          const ticket = load("node:crypto").randomUUID();
+          editors.set(owner, { mode, ticket, revision: info.revision, opened: Date.now() });
+          return { ticket };
+        }
+        const editor = editors.get(owner);
+        if (!editor || editor.mode !== mode || editor.ticket !== input.ticket ||
+            Date.now() - editor.opened > 300000) return "changed";
+        if (typeof input.key !== "string" || !/^[!-~]{1,2048}$/.test(input.key)) return "invalid";
+        request.submission = { key: input.key, revision: editor.revision };
+        const operation = invokePlugin(helper, load, platform, request);
+        const result = await (verification ? verification.trackSave(operation) : operation);
+        if (result === "invalid" || result === "denied" || result === "unverified") return result;
+        editors.delete(owner);
+        if (result === "changed") return result;
+        if (result !== "reload" && result !== (mode === "setup" ? "saved" : "replaced")) return "unavailable";
+        if (!trusted()) return "reload";
+        try { return await apply(result); } catch { return "reload"; }
+      } catch { return "unavailable"; }
+      finally { pending = false; }
+    };
+  }
+
+  async function execPinnedBalanceHelper({ helper, load, client, reason = "auto", platform }) {
+    if (!isBalanceReason(reason) || !["codex", "claude", "antigravity"].includes(client)) return null;
+    return invokePlugin(helper, load, platform, { portalClient: client, action: "balance", reason });
   }
 
   return Object.freeze({
     BALANCE_INTERVALS,
+    isAutomaticBalanceReason,
+    isBalanceReason,
+    balanceHeaders,
     balanceWithSchedule,
     createRouteEvents,
     PRIVACY_STATE,
@@ -324,6 +414,8 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     validBalanceHelper,
     isPrivacyPreferenceHidden,
     execPinnedBalanceHelper,
+    createKeyEditor,
+    createRouteVerifier,
   });
 })();
 

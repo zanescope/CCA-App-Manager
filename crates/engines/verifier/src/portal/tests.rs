@@ -36,6 +36,69 @@ async fn request_fixture(response: String, kind: PortalProbeKind) -> PortalProbe
 }
 
 #[tokio::test]
+async fn plugin_balance_headers_reach_tls_origin_without_leaking_to_other_requests() {
+    let mut probes = Vec::new();
+    for client in ["codex", "claude", "antigravity"] {
+        for reason in [
+            "startup", "timer", "manual", "turn", "open", "focus", "switch", "auto",
+        ] {
+            probes.push(PortalProbeKind::PluginBalance { client, reason });
+        }
+        // Exercise the same origin and client pool after the tagged requests.
+        probes.extend([PortalProbeKind::Balance, PortalProbeKind::KeyValidation]);
+    }
+    let responses = probes
+        .iter()
+        .map(|kind| match kind {
+            PortalProbeKind::KeyValidation => json_response(r#"{"data":[{"id":"fixture"}]}"#),
+            _ => json_response(r#"{"currency":"CNY","balance":1.25}"#),
+        })
+        .collect();
+    let (origin, pool, server) = tls_origin(responses);
+    for &kind in &probes {
+        let result = probe(
+            &format!("{origin}/account"),
+            FAKE_KEY,
+            kind,
+            AddressPolicy::PublicHttpsOrLocalService,
+            &pool,
+            Duration::from_secs(5),
+        )
+        .await;
+        let expected = if kind == PortalProbeKind::KeyValidation {
+            PortalProbeResult::KeyAccepted
+        } else {
+            PortalProbeResult::Balance { amount_cny: 1.25 }
+        };
+        assert_eq!(result, expected);
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), probes.len());
+    for (request, kind) in requests.iter().zip(probes) {
+        assert!(request.starts_with("GET /account HTTP/1.1\r\n"));
+        assert_eq!(request.matches(FAKE_KEY).count(), 1);
+        let tags: Vec<_> = request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(name, _)| name.to_ascii_lowercase().starts_with("x-cca-"))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value))
+            .collect();
+        if let PortalProbeKind::PluginBalance { client, reason } = kind {
+            assert_eq!(tags.len(), 3);
+            for (name, value) in [
+                ("x-cca-source", "plugin"),
+                ("x-cca-client", client),
+                ("x-cca-refresh-reason", reason),
+            ] {
+                assert!(tags.contains(&(name.to_owned(), value)));
+            }
+        } else {
+            assert!(tags.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn exact_read_only_endpoint_and_protocol_evidence_expose_no_remote_text() {
     let response = json_response(&format!(
         r#"{{"data":{{"currency":"CNY","balance":64.50,"receipt":"{FAKE_KEY}"}}}}"#
@@ -89,6 +152,31 @@ async fn redirects_never_receive_credentials_and_non_success_does_not_read_error
 #[tokio::test]
 async fn key_rejection_requires_a_complete_typed_credential_error() {
     for (status, body, expected) in [
+        (
+            401,
+            r#"{"error":{"type":"new_api_error","code":"","message":"无效的令牌 (request id: example)"}}"#,
+            PortalProbeResult::AuthRejected,
+        ),
+        (
+            403,
+            r#"{"error":{"type":"new_api_error","code":"","message":"无权使用该分组"}}"#,
+            PortalProbeResult::PermissionDenied,
+        ),
+        (
+            401,
+            r#"{"error":{"type":"new_api_error","code":"","message":"无效的令牌或余额不足"}}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            403,
+            r#"{"error":{"type":"new_api_error","code":"","message":"分组额度不足"}}"#,
+            PortalProbeResult::Unavailable,
+        ),
+        (
+            401,
+            r#"{"error":{"type":"unknown","code":"","message":"无效的令牌"}}"#,
+            PortalProbeResult::Unavailable,
+        ),
         (
             401,
             r#"{"error":{"code":"invalid_api_key"}}"#,

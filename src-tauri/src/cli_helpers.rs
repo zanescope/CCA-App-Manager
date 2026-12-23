@@ -107,7 +107,7 @@ pub fn maybe_run_cli_helper(args: impl IntoIterator<Item = OsString>) -> Option<
                 let (identity, amount) =
                     tauri::async_runtime::block_on(crate::commands::profile_balance_snapshot(
                         client,
-                        None,
+                        &std::env::var("CCA_PORTAL_BALANCE_REASON").unwrap_or_default(),
                         &privacy,
                         &state,
                         &connections,

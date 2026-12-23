@@ -223,7 +223,9 @@ fn run_window(case: String) {
     let account = PortalAccount::new(account_policy, move |_, key, kind| {
         assert_eq!(key, KEY);
         let result = match kind {
-            PortalProbeKind::Balance => {
+            PortalProbeKind::Balance => panic!("plugin window sent a workbench probe"),
+            PortalProbeKind::PluginBalance { reason, .. } => {
+                assert!(matches!(reason, "open" | "manual"));
                 match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                     0 => PortalProbeResult::Balance { amount_cny: 36.75 },
                     1 => PortalProbeResult::Unavailable,

@@ -84,7 +84,7 @@ function fixture(t) {
       switch (operation.kind) {
         case "status":
           if (state.statusError) return JSON.stringify({ error: state.statusError });
-          return JSON.stringify({ value: { hasSavedProvider: true, slot: state.from, recoveryPending: Boolean(state.target) } });
+          return JSON.stringify({ value: { hasSavedProvider: state.hasSavedProvider ?? true, slot: state.from, recoveryPending: Boolean(state.target) } });
         case "preview":
           return JSON.stringify({ value: { from: state.from, to: operation.to,
             providerHost: "example.test", confirmation: reviewSecret, ignored: apiKey } });
@@ -140,6 +140,17 @@ function fixture(t) {
   };
   return { invoke, state, event, local, sentMessages, getReloadCount: () => reloadCount };
 }
+
+test("missing saved gateway preserves a confirmed Provider source only for returning to Official", async t => {
+  const { invoke, state } = fixture(t);
+  state.hasSavedProvider = false;
+  state.from = "Official";
+  assert.deepEqual(await invoke("status"), { status: "unconfigured" });
+  state.from = "Provider";
+  assert.deepEqual(await invoke("status"), { status: "unconfigured", from: "Provider" });
+  const preview = await invoke("preview");
+  assert.equal(preview.to, "Official");
+});
 
 test("native route status keeps read errors distinct from a missing gateway", async t => {
   const { invoke, state } = fixture(t);

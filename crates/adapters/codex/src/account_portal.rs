@@ -1513,7 +1513,10 @@ mod tests {
             18,
         )
         .unwrap();
-        let helper = Some((r"C:\工作台 目录\Manager.EXE".into(), "a".repeat(64)));
+        let helper = Some((
+            format!("C:/工作台 目录/portal-{}.node", "a".repeat(64)),
+            "a".repeat(64),
+        ));
         let pinned = policy.clone().with_balance_helper(helper.clone());
         assert_ne!(pinned.signature().unwrap(), policy.signature().unwrap());
         for (exe, digest) in [
@@ -1692,7 +1695,10 @@ mod tests {
         )
         .unwrap()
         .with_windows_menu()
-        .with_balance_helper(Some(("C:/fixture/manager.exe".into(), "a".repeat(64))));
+        .with_balance_helper(Some((
+            format!("C:/fixture/portal-{}.node", "a".repeat(64)),
+            "a".repeat(64),
+        )));
         let raw = serde_json::to_string(&policy).unwrap();
         let main = format!(
             r#"{connection}{CCA_CODEX_PORTAL_BEGIN},require("./cca-account-portal.cjs").install(()=>this.appServerConnectionRegistry.getMaybeConnection("local"),{raw}){CCA_CODEX_PORTAL_END};"#
@@ -1715,12 +1721,16 @@ mod tests {
                 .outdated
         );
         for (exe, digest) in [
-            ("C:/fixture/new.exe", "a".repeat(64)),
-            ("C:/fixture/manager.exe", "b".repeat(64)),
+            (
+                format!("C:/other/portal-{}.node", "a".repeat(64)),
+                "a".repeat(64),
+            ),
+            (
+                format!("C:/fixture/portal-{}.node", "b".repeat(64)),
+                "b".repeat(64),
+            ),
         ] {
-            let wanted = policy
-                .clone()
-                .with_balance_helper(Some((exe.into(), digest)));
+            let wanted = policy.clone().with_balance_helper(Some((exe, digest)));
             assert!(
                 probe_archive(&installed, Some(assets), Some(&wanted))
                     .unwrap()

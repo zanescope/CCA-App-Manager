@@ -220,7 +220,10 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
         const { value: state, error: code } = call({ kind: "status" });
         if (!state) return error(code);
         if (state.recoveryPending) return { status: "pending" };
-        if (!state.hasSavedProvider) return { status: "unconfigured" };
+        // A missing saved key only prevents entering the gateway. Keep the
+        // native source slot so a live gateway can still return to Official.
+        if (!state.hasSavedProvider) return state.slot === "Provider"
+          ? { status: "unconfigured", from: "Provider" } : { status: "unconfigured" };
         return Object.hasOwn(providers, state.slot) ? { status: "ready", from: state.slot } : unavailable;
       }
       if (["preview-thread", "confirm-thread", "cancel-thread"].includes(action)) {

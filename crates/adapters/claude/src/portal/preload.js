@@ -22,6 +22,8 @@
   let switchTarget = "";
   let noteText = "";
   let errorText = "";
+  const portalMenu = { brandName: "CCA", actions: [] };
+  const routeReadError = "无法读取线路状态，请刷新后重试";
   let lastState = null;
   let widgetApi = null;
   let remaining = "";
@@ -30,6 +32,7 @@
   const hasDetails = () => Boolean(remaining || usageDisplay || groupName);
   const balanceSchedule = createCcaPortalBalanceSchedule();
   let balanceUpdatedAt = 0;
+  let rejectedKey = false;
   let generation = 0;
   let stateRequest = 0;
   let routeDirty = true;
@@ -87,8 +90,8 @@
   function resumeWindow() {
     // Focus and visibility events can arrive together, even before mount.
     if (!widgetApi || !focused || document.hidden || readingState || busy) return;
-    if (!lastState || routeDirty) void refresh();
-    else void readBalance("auto");
+    if (!lastState || routeDirty) void refresh({ reason: "focus" });
+    else void readBalance("focus");
   }
   window.addEventListener("blur", () => { focused = false; leaveWindow(); });
   window.addEventListener("focus", () => {
@@ -241,11 +244,18 @@
   // The official landing page and the local sign-in screen have no account
   // footer. Use the floating trigger even in a narrow window. Read the current
   // path each time because the host can navigate without loading a new page.
-  function isSignInView() {
+  function isSignInView(requireEvidence = false) {
     const official = loc.origin === "https://claude.ai";
     const local = loc.protocol === "app:" && loc.host === "localhost";
-    return (official && loc.pathname === "/" && !document.querySelector('nav, aside, [data-testid="user-menu-button"]')) ||
-      ((official || local) && /^\/login(?:\/|$)/.test(loc.pathname));
+    if ((official || local) && /^\/login(?:\/|$)/.test(loc.pathname)) return true;
+    if (!official || loc.pathname !== "/" || document.querySelector('nav, aside, [data-testid="user-menu-button"]')) return false;
+    // A missing sidebar during hydration is sufficient for layout only.
+    return !requireEvidence || Boolean(document.querySelector('form input[type="email"]'));
+  }
+
+  let showingSignIn = false;
+  function updateSignInView() {
+    if (lastState?.mode === "1p" && showingSignIn !== isSignInView(true)) renderState(lastState);
   }
 
   function findClaudeSidebarAnchor(helpers) {
@@ -309,10 +319,13 @@
     if (!widgetApi || !st) return;
     const brand = st.brandName || "CCA";
     const isProvider = st.mode === "3p";
-    const hasConfig = Boolean(st.hasSaved3pProfile);
-    const gatewayState = isProvider ? "active" : (hasConfig ? "standby" : "unconfigured");
-    const slotBadge =
-      gatewayState === "active" ? "使用中" : gatewayState === "standby" ? "未启用" : "未配置";
+    showingSignIn = st.mode === "1p" && isSignInView(true);
+    const route = ccaPortalRoute({
+      brand, slot: isProvider ? "provider" : st.mode === "1p" ? "official" : "unknown",
+      configured: st.hasSaved3pProfile, keyStatus: rejectedKey && isProvider ? "invalid" : st.keyStatus,
+      signedOut: st.signedOut || showingSignIn,
+      allowSwitch: st.allowModeRelaunch,
+    });
     const list = Array.isArray(st.actions) && st.actions.length > 0
       ? st.actions
       : (st.hasWebsiteUrl ? [{ id: "__website__", label: `打开 ${brand} 控制台` }] : []);
@@ -339,23 +352,20 @@
       brandName: brand,
       badgeIconDataUrl: st.badgeIconDataUrl || null,
       themeAccent: st.themeAccent || null,
-      activeSlot: isProvider ? "provider" : "official",
-      gatewayState,
-      slotBadge,
+      ...route,
+      canEditKey: Boolean(st.balanceEnabled && st.allowModeRelaunch),
       routeLabel: switchTarget ? "目标线路" : "当前线路",
-      routeText: switchTarget || (isProvider ? `${brand} 网关` : "官方订阅"),
+      routeText: switchTarget || route.routeText,
       switchHint: switchTarget ? "Claude 将重启，请勿关闭" : "",
-      keyStatus: "",
       showBalance: Boolean(remaining),
       savedBalance: Boolean(remaining),
       balanceUpdatedAt,
-      balanceText: remaining ? "剩余额度 " + remaining : "",
+      balanceText: remaining ? "账户余额：" + remaining : "",
       remainingText: remaining,
       usageDisplay,
       groupName,
       amountMasked: !hasDetails(),
       actions: list,
-      allowSwitch: st.allowModeRelaunch !== false,
       secondaryActionLabel,
       secondaryActionHint,
       secondaryActionHighlight,
@@ -374,7 +384,7 @@
     if (routeDirty && !busy && !readingState && focused && !document.hidden) return refresh({ routeOnly: true });
   }
 
-  async function refresh({ reportMount = false, manual = false, routeOnly = false } = {}) {
+  async function refresh({ reportMount = false, reason = "auto", routeOnly = false } = {}) {
     // Balance visibility can stay unchanged across overlapping state reads.
     const request = ++stateRequest;
     const before = generation;
@@ -386,20 +396,21 @@
     const st = await ipc.invoke("cca-claude-portal:get-state", payload).catch(() => null);
     if (request === stateRequest) readingState = false;
     if (request !== stateRequest) return null;
-    if (routeDirty) return refresh({ manual, routeOnly });
+    if (routeDirty) return refresh({ reason, routeOnly });
     if (!routeOnly && before !== generation) { routeDirty = true; return null; }
     if (!st || st.ok === false || !["1p", "3p"].includes(st.mode)) {
       pendingSwitch = null;
       noteText = "";
       clearError();
-      const brandName = lastState?.brandName || "CCA";
       lastState = null;
       conceal();
-      widgetApi?.render({ brandName, activeSlot: "unknown", allowSwitch: false,
-        errorText: "无法读取线路状态，请刷新后重试" });
+      errorText = routeReadError;
+      renderState(portalMenu);
       return false;
     }
-    if (pendingSwitch && (st.mode !== lastState?.mode || !st.allowModeRelaunch || (st.mode === "1p" && !st.hasSaved3pProfile) ||
+    if (errorText === routeReadError) clearError();
+    if (pendingSwitch && (st.mode !== lastState?.mode || !st.allowModeRelaunch ||
+        (st.mode === "1p" && !st.hasSaved3pProfile) ||
         (pendingSwitch.chat && st.hasPendingHandoff) || (pendingSwitch.code && !st.hasCodeSessions))) {
       pendingSwitch = null;
       noteText = "";
@@ -417,7 +428,7 @@
       if (modeChanged) scheduleBalance();
       return true;
     }
-    return readBalance(manual ? "manual" : "auto");
+    return readBalance(reason);
   }
 
   async function readBalance(reason) {
@@ -441,6 +452,7 @@
     scheduleBalance();
     remaining = usageDisplay = groupName = "";
     const amount = typeof account === "number" ? account : account?.amountCny;
+    rejectedKey = account?.keyStatus === "invalid";
     remaining = formatCcaCnyAmount(amount);
     if (typeof account?.usageDisplay === "string") usageDisplay = account.usageDisplay.trim();
     if (typeof account?.groupName === "string") groupName = account.groupName.trim();
@@ -457,16 +469,20 @@
   function scheduleBalance() {
     clearTimeout(retry);
     if (!widgetApi?.isOpen?.() || !focused || document.hidden || !lastState?.balanceEnabled) return;
-    retry = setTimeout(() => void readBalance("auto"), balanceSchedule.retryDelay());
+    retry = setTimeout(() => void readBalance("timer"), balanceSchedule.retryDelay());
   }
 
   // A stopped or failed request also returns the composer to idle. Require
   // a new, finished reply in the same conversation, without reading its text.
   function watchClaudeTurns() {
     if (!window.MutationObserver || !document.body) return;
-    const input = '[data-testid="chat-input"]';
-    const stop = '[data-testid="chat-input-stop"]';
-    const send = '[data-testid="chat-input-send"]';
+    const chatInput = '[data-testid="chat-input"]';
+    const codeInput = '[data-testid="code-prompt-input"]';
+    const input = chatInput + "," + codeInput;
+    const stop = '[data-testid="chat-input-stop"],[data-testid="code-prompt-stop"]';
+    const send = '[data-testid="chat-input-send"],[data-testid="code-prompt-send"]';
+    const codeCell = '[data-testid="code-prompt-send-cell"]';
+    const tailActions = '[data-testid="transcript-tail-actions"] [data-testid="message-actions"]';
     const assistant = '[data-testid="assistant-message"]';
     const actions = '[data-testid="message-actions"]';
     const failure = '[data-testid="session-error-banner"],[data-testid="chat-error"]';
@@ -485,13 +501,17 @@
       if (!focused || document.hidden || busy || pendingSwitch || !lastState?.balanceEnabled) return reset();
       const page = loc.pathname + loc.hash;
       if (running && running.page !== page) reset();
-      if (!/\/(chat|cowork)\/[^/?#]+/.test(page)) return reset();
+      const code = /\/epitaxy\/local_[^/?#]+/.test(page);
+      if (!code && !/\/(chat|cowork)\/[^/?#]+/.test(page)) return reset();
       const inputs = [...document.querySelectorAll(input)].filter(visible);
-      const composer = inputs.length === 1 && inputs[0].closest('[data-cds="ChatComposer"]');
+      const composer = inputs.length === 1 && inputs[0].matches(code ? codeInput : chatInput) &&
+        inputs[0].closest('[data-cds="ChatComposer"]');
       if (!composer) return reset();
       const buttons = [...composer.querySelectorAll(stop + "," + send)].filter(visible);
-      if (buttons.length !== 1) return reset();
-      const working = buttons[0].matches(stop);
+      // Code removes the send button entirely when its draft is empty. Require
+      // the still-mounted send cell so a disappearing composer cannot finish a turn.
+      if (code ? !composer.querySelector(codeCell) || buttons.length > 1 : buttons.length !== 1) return reset();
+      const working = buttons[0]?.matches(stop);
       if (!working) cancelledPage = null;
       if (!working && !running) return;
       const pane = composer.closest('[data-testid="primary-pane"]') || document;
@@ -512,20 +532,23 @@
         if (timer) reset();
         return;
       }
-      if (!buttons[0].disabled || inputs[0].dataset.docEmpty === "false" ||
-          !key || key === running.previous || (running.key && key !== running.key)) {
+      const empty = code ? !buttons.length && inputs[0].dataset.docEmpty === "true"
+        : buttons[0].disabled && inputs[0].dataset.docEmpty !== "false";
+      if (!empty || !key || key === running.previous || (running.key && key !== running.key)) {
         return reset();
       }
       if (settled) {
         reset();
-        if (reply.dataset.isStreaming !== "false" || !visible(reply) || !reply.querySelector(actions)) return;
+        if (reply.dataset.isStreaming !== "false" || !visible(reply)) return;
+        // The Code transcript renders its final toolbar below the virtualized rows.
+        if (code ? [...pane.querySelectorAll(tailActions)].filter(visible).length !== 1 : !reply.querySelector(actions)) return;
         if (!querying && !balanceSchedule.remaining("turn")) void readBalance("turn");
       } else if (!timer) {
         running.key = key;
         timer = setTimeout(() => inspect(true), balanceSchedule.turnDelay());
       }
     }
-    const controls = [input, stop, send, assistant, actions, failure, '[data-cds="ChatComposer"]'].join(",");
+    const controls = [input, stop, send, codeCell, assistant, actions, failure, '[data-cds="ChatComposer"]'].join(",");
     const relevant = node => node.nodeType === 1 && (node.matches(controls) || node.querySelector(controls));
     const observer = new window.MutationObserver(records => {
       if (records.some(r => r.type === "attributes" ? r.target.matches(controls)
@@ -603,6 +626,14 @@
     findAnchor: findClaudeSidebarAnchor,
     onMounted: (api) => {
       widgetApi = api;
+      renderState(portalMenu);
+      window.navigation?.addEventListener("currententrychange", updateSignInView);
+      window.addEventListener("popstate", updateSignInView);
+      if (window.MutationObserver && document.body) {
+        new window.MutationObserver(() => {
+          if (loc.pathname === "/") updateSignInView();
+        }).observe(document.body, { childList: true, subtree: true });
+      }
       ipc.on?.("cca-claude-portal:route-changed", () => {
         routeDirty = true;
         if (pendingSwitch) {
@@ -612,7 +643,7 @@
         }
         void checkChangedRoute();
       });
-      void refresh({ reportMount: true });
+      void refresh({ reportMount: true, reason: "startup" });
     },
     onOpenChange: (open) => {
       if (!open) {
@@ -633,17 +664,27 @@
       if (busy || readingState) return;
       if (lastState && !routeDirty && lastState.routeWatched !== false && typeof ipc.on === "function" &&
           !(lastState.handoffExpiresAt && Date.now() > lastState.handoffExpiresAt)) {
-        void readBalance("auto");
+        void readBalance("open");
         return;
       }
-      void refresh();
+      void refresh({ reason: "open" });
+    },
+    keyClient: "claude",
+    onEditKey: async (mode, input) => {
+      const result = await ipc.invoke("cca-claude-portal:edit-key", mode, input);
+      if (result === "saved" || result === "replaced" || result === "reload") {
+        rejectedKey = false;
+        routeDirty = true;
+        conceal();
+      }
+      return result;
     },
     onRefresh: () => {
       pendingSwitch = null;
       noteText = "";
       clearError();
       if (lastState) renderState(lastState);
-      return refresh({ manual: true });
+      return refresh({ reason: "manual" });
     },
     onOpenAction: async (id) => {
       const request = ++linkRequest;
@@ -672,7 +713,7 @@
         renderState(lastState);
         return;
       }
-      if (targetMode === "3p" && lastState.hasSaved3pProfile === false) {
+      if (targetMode === "3p" && !lastState.hasSaved3pProfile) {
         pendingSwitch = null;
         noteText = "";
         errorText = ERROR_LABELS["no-saved-3p-profile"];

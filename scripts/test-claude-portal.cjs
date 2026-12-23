@@ -628,15 +628,16 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   let now = 0, calls = 0;
   t.mock.method(performance, "now", () => now);
   const identity = "a".repeat(64);
+  const reasons = [];
   let response = null;
   const { electron, inspect } = createMockElectron();
   portal.installClaudePortalMain(electron, {
     rootDir, force: true, env: { LOCALAPPDATA: rootDir },
     config: { brandName: "Fixture", balanceHelper: ["private-path", "digest"], actions: [] },
-    readBalance: async () => { calls++; return response; },
+    readBalance: async (_, reason) => { reasons.push(reason); calls++; return response; },
   });
   const read = inspect().handlers.get("cca-claude-portal:balance");
-  assert.equal(await read(first, "auto"), null);
+  assert.equal(await read(first, "startup"), null);
   now += 299_999;
   assert.equal(await read(second), null);
   assert.deepEqual(await read(second, "auto", "with-schedule"), { autoRetryMs: 1 });
@@ -645,7 +646,7 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   assert.equal(calls, 1);
   now++;
   response = { identity, amountCny: 8.76 };
-  const saved = await read(second, "auto");
+  const saved = await read(second, "timer");
   assert.equal(saved.amountCny, 8.76);
   assert.equal(calls, 2);
   now += 4_999;
@@ -674,6 +675,7 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   pending.resolve({ identity, amountCny: 0 });
   assert.deepEqual((await Promise.all(reads)).map(item => item.amountCny), [0, 0]);
   assert.equal(calls, 5);
+  assert.deepEqual(reasons, ["startup", "timer", "manual", "auto", "manual"]);
 
   // Hold the first window at its final privacy check. The second window
   // must see the new result even if it finishes that check first.
@@ -744,6 +746,152 @@ async function mountClaudePreload(t, handlers = {}, clock = {}, isOpen = () => t
   await new Promise(resolve => setImmediate(resolve));
   return { adapter, state, document, view: () => view, listeners };
 }
+
+test("Claude compares a sealed managed key by fingerprint only and fails closed on a different field", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../crates/adapters/claude/src/portal/main.cjs"), "utf8");
+  const code = source.slice(source.indexOf("async function verifyManagedGateway"), source.indexOf("// An active 3p profile"));
+  const key = "fixture-only";
+  const sealed = "__sealed__:v1:" + Buffer.from("fixture").toString("base64");
+  const crypto = require("node:crypto");
+  const digest = crypto.createHash("sha256").update(key).digest("hex");
+  const gateway = "https://gateway.example";
+  const check = (url, value, fingerprintOnly) => {
+    assert.equal(url, gateway);
+    assert.equal(value, digest);
+    assert.equal(fingerprintOnly, true);
+    return "valid";
+  };
+  for (const name of ["inferenceGatewayApiKey", "otherField"]) {
+    const data = Buffer.from("anthropic.claude.crossProfileSecret.v1:" + JSON.stringify({ configLibrary: { key:name, value:key } }));
+    const host = {userDpapiUnprotect: async () => data};
+    const run = require("node:vm").runInNewContext(code + "\nverifyManagedGateway", {
+      Buffer, process: {platform:"win32"}, require: id => id === "@ant/claude-native" ? host : require(id),
+    });
+    assert.equal(await run({check}, gateway, sealed),name === "inferenceGatewayApiKey" ? "valid" : "unverified");
+    assert.ok(data.every(b => b === 0));
+    assert.equal(await run({check}, gateway, "__sealed__:v2:future"), "unverified");
+  }
+});
+
+test("Claude follows official login navigation without rereading the route or changing the gateway", async t => {
+  let reads = 0;
+  let snapshot = { mode: "1p", hasSaved3pProfile: false, allowModeRelaunch: true };
+  const { adapter, state, document, view } = await mountClaudePreload(t, {
+    "get-state": () => { reads++; return { ...snapshot }; },
+  });
+  await adapter.onRefresh();
+  const win = document.defaultView;
+  const go = url => {
+    win.history.replaceState(null, "", url);
+    win.dispatchEvent(new win.Event("popstate"));
+  };
+  const initial = reads;
+  go("/login?returnTo=/new");
+  assert.equal(view().routeText, "官方订阅（未登录）");
+  assert.equal(view().gatewayState, "unconfigured");
+  assert.equal(view().allowSwitch, false);
+  go("/");
+  assert.equal(view().routeText, "官方订阅");
+  document.body.innerHTML = '<form><input type="email"></form>';
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(view().routeText, "官方订阅（未登录）");
+  document.body.innerHTML = '<aside></aside>';
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(view().routeText, "官方订阅");
+  go("/new?next=/login");
+  assert.equal(view().routeText, "官方订阅");
+  assert.equal(reads, initial);
+  snapshot = { ...state, mode: "3p", brandName: "Fixture", keyStatus: "valid" };
+  await adapter.onRefresh();
+  go("/login");
+  assert.equal(view().routeText, "Fixture 网关");
+});
+
+test("Claude can select a saved endpoint with a missing or rejected key and return to Official", async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-select-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const lib = path.join(rootDir, "configLibrary");
+  fs.mkdirSync(lib);
+  const meta = path.join(lib, "_meta.json");
+  const cfg = path.join(rootDir, "claude_desktop_config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ deploymentMode: "1p" }));
+  fs.writeFileSync(meta, JSON.stringify({ entries: [{ id: "saved" }] }));
+  const { electron, inspect } = createMockElectron();
+  portal.installClaudePortalMain(electron, {
+    force: true, rootDir, skipRelaunch: true, firstPartyRootDir: path.join(rootDir, "official"),
+    claudeHome: path.join(rootDir, "home"), config: { brandName: "Fixture", allowModeRelaunch: true },
+  });
+  const { event } = routeWindow(t);
+  const read = () => inspect().handlers.get("cca-claude-portal:get-state")(event);
+  const select = payload => inspect().handlers.get("cca-claude-portal:switch-mode")(event, payload);
+  const profile = path.join(lib, "saved.json");
+  fs.writeFileSync(profile, JSON.stringify({ inferenceGatewayBaseUrl: "https://" }));
+  assert.equal((await read()).hasSaved3pProfile, false);
+  for (const key of [undefined, "  ", "rejected-fixture"]) {
+    const saved = JSON.stringify({ inferenceGatewayBaseUrl: "https://fixture.example", inferenceGatewayApiKey: key });
+    fs.writeFileSync(profile, saved);
+    const { adapter, view } = await mountClaudePreload(t, { "get-state": read, "switch-mode": select });
+    assert.equal(view().slotBadge, "未启用");
+    assert.equal(view().allowSwitch, true);
+    await adapter.onSwitch();
+    assert.equal(view().confirmPending, true);
+    assert.equal(JSON.parse(fs.readFileSync(cfg)).deploymentMode, "1p");
+    await adapter.onConfirmSwitch();
+    assert.equal(JSON.parse(fs.readFileSync(cfg)).deploymentMode, "3p");
+    assert.equal(JSON.parse(fs.readFileSync(meta)).appliedId, "saved");
+    assert.equal((await read()).keyStatus, key?.trim() ? "unverified" : "missing");
+    assert.equal((await select({ targetMode: "1p", confirmed: true })).ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(cfg)).deploymentMode, "1p");
+    assert.notEqual(JSON.parse(fs.readFileSync(meta)).appliedId, "saved");
+    assert.equal(fs.readFileSync(profile, "utf8"), saved);
+  }
+});
+
+test("Claude allows leaving a broken gateway without a valid key or alternate profile", async t => {
+  for (const keyStatus of ["missing", "invalid"]) {
+    const targets = [];
+    const { adapter, view } = await mountClaudePreload(t, {
+      "get-state": () => ({ mode: "3p", hasSaved3pProfile: false, keyStatus, allowModeRelaunch: true }),
+      "switch-mode": payload => { targets.push(payload.targetMode); return { ok: true }; },
+    });
+    assert.equal(view().slotBadge, "密钥无效");
+    assert.match(view().routeText, /网关（不可用）$/);
+    assert.equal(view().allowSwitch, true);
+    await adapter.onSwitch();
+    assert.equal(view().confirmPending, true);
+    assert.deepEqual(targets, []);
+    await adapter.onConfirmSwitch();
+    assert.deepEqual(targets, ["1p"]);
+  }
+});
+
+test("Claude reports corrupt mode and missing active credentials even with a second saved gateway", async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-route-state-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const { electron, inspect } = createMockElectron();
+  portal.installClaudePortalMain(electron, { force: true, rootDir, config: { brandName: "Fixture" } });
+  const read = inspect().handlers.get("cca-claude-portal:get-state");
+  const cfg = path.join(rootDir, "claude_desktop_config.json");
+  const win = routeWindow(t);
+  fs.writeFileSync(cfg, "{");
+  assert.equal((await read(win.event)).mode, "unknown");
+  const lib = path.join(rootDir, "configLibrary");
+  fs.mkdirSync(lib);
+  fs.writeFileSync(cfg, JSON.stringify({ deploymentMode: "3p" }));
+  fs.writeFileSync(path.join(lib, "_meta.json"), JSON.stringify({ appliedId: "broken", entries: [{ id: "other" }] }));
+  const profile = JSON.stringify({ inferenceGatewayBaseUrl: "https://fixture.example", inferenceGatewayApiKey: "fixture" });
+  fs.writeFileSync(path.join(lib, "other.json"), profile);
+  assert.equal((await read(win.event)).keyStatus, "missing");
+  const file = path.join(lib, "broken.json");
+  fs.writeFileSync(file, "{");
+  assert.equal((await read(win.event)).hasSaved3pProfile, null);
+  fs.writeFileSync(file, JSON.stringify({ inferenceGatewayApiKey: "fixture" }));
+  assert.equal((await read(win.event)).keyStatus, "unverified");
+  fs.writeFileSync(file, JSON.stringify({ inferenceGatewayBaseUrl: "https://fixture.example", inferenceGatewayApiKey: "  " }));
+  assert.equal((await read(win.event)).keyStatus, "missing");
+  fs.writeFileSync(file, profile);
+  assert.equal((await read(win.event)).keyStatus, "unverified");
+});
 
 test("Claude route watch follows late profile creation and atomic replacement, and drops old frames", async t => {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-watch-"));
@@ -856,7 +1004,7 @@ test("Claude coalesces route changes during a read and revokes a stale switch pr
 
 // Claude Desktop 19.9903 uses the same send button after a successful reply,
 // cancellation and failure. Exercise the observed controls with no message text.
-async function claudeTurns(t) {
+async function claudeTurns(t, code = false) {
   let now = 100_000;
   const timers = new Map(), calls = [];
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -887,7 +1035,7 @@ async function claudeTurns(t) {
     now = until;
   }
   const win = document.defaultView;
-  win.history.replaceState({}, "", "/cowork/local_example");
+  win.history.replaceState({}, "", code ? "/epitaxy/local_example" : "/cowork/local_example");
   const add = (parent, id, tag = "div") => {
     const el = document.createElement(tag);
     el.dataset.testid = id;
@@ -896,13 +1044,23 @@ async function claudeTurns(t) {
   };
   const composer = add(document.body, "composer");
   composer.dataset.cds = "ChatComposer";
-  const input = add(composer, "chat-input");
-  const button = add(composer, "chat-input-send", "button");
+  const input = add(composer, code ? "code-prompt-input" : "chat-input");
+  const cell = code ? add(composer, "code-prompt-send-cell") : composer;
+  const button = add(cell, code ? "code-prompt-send" : "chat-input-send", "button");
   button.disabled = true;
+  const tail = code && add(document.body, "transcript-tail-actions");
+  if (code) {
+    button.remove();
+    input.dataset.docEmpty = "true";
+  }
   let turn = 0;
   async function start() {
     composer.dataset.busy = "true";
-    button.dataset.testid = "chat-input-stop";
+    if (code) {
+      tail.replaceChildren();
+      cell.appendChild(button);
+    }
+    button.dataset.testid = code ? "code-prompt-stop" : "chat-input-stop";
     button.disabled = false;
     await settle();
     const reply = add(document.body, "assistant-message");
@@ -912,6 +1070,17 @@ async function claudeTurns(t) {
     return reply;
   }
   async function finish(reply) {
+    if (code) {
+      // In the desktop Code view the stop control can vanish before the
+      // streaming flag clears. The action bar is outside the message.
+      delete composer.dataset.busy;
+      button.remove();
+      await settle();
+      reply.dataset.isStreaming = "false";
+      add(tail, "message-actions");
+      await settle();
+      return;
+    }
     reply.dataset.isStreaming = "false";
     add(reply, "message-actions");
     await settle();
@@ -920,8 +1089,43 @@ async function claudeTurns(t) {
     button.disabled = true;
     await settle();
   }
-  return { win, adapter, view, composer, input, button, calls, start, finish, advance, add };
+  return { win, adapter, view, composer, input, button, cell, tail, calls, start, finish, advance, add };
 }
+
+test("Claude Code refreshes after the empty send cell and detached transcript toolbar settle", async t => {
+  const { start, finish, advance, calls } = await claudeTurns(t, true);
+  await advance(20_000);
+  for (let i = 0; i < 2; i++) {
+    await finish(await start());
+    await advance(1499);
+    assert.equal(calls.length, i + 1);
+    await advance(1);
+    assert.equal(calls.at(-1), "turn");
+    await advance(16_000);
+  }
+  assert.deepEqual(calls, ["startup", "turn", "turn"]);
+});
+
+test("Claude Code skips cancelled, failed, ambiguous and incomplete turns", async t => {
+  const { win, input, button, tail, cell, add, start, finish, advance, calls } = await claudeTurns(t, true);
+  await advance(20_000);
+  for (const action of ["stop", "error", "draft", "toolbar missing", "other input", "other page", "unmounted cell"]) {
+    const reply = await start();
+    let extra;
+    if (action === "stop") button.click();
+    if (action === "error") extra = add(win.document.body, "session-error-banner");
+    if (action === "draft") input.dataset.docEmpty = "false";
+    if (action === "other input") extra = add(win.document.body, "chat-input");
+    await finish(reply);
+    if (action === "toolbar missing") tail.replaceChildren();
+    if (action === "other page") win.history.replaceState({}, "", "/epitaxy/local_other");
+    if (action === "unmounted cell") cell.remove();
+    await advance(20_000);
+    assert.deepEqual(calls, ["startup"], action);
+    input.dataset.docEmpty = "true";
+    extra?.remove();
+  }
+});
 
 test("Claude refreshes a closed panel once after the reply and composer settle, merging quick turns", async t => {
   const { start, finish, advance, calls, view, adapter } = await claudeTurns(t);
@@ -929,9 +1133,9 @@ test("Claude refreshes a closed panel once after the reply and composer settle, 
   await advance(5000);
   await finish(await start());
   await advance(9999);
-  assert.deepEqual(calls, ["auto"]);
+  assert.deepEqual(calls, ["startup"]);
   await advance(1);
-  assert.deepEqual(calls, ["auto", "turn"]);
+  assert.deepEqual(calls, ["startup", "turn"]);
   assert.equal(view().remainingText, "¥2.00");
   await advance(18_000);
   const reply = await start();
@@ -942,12 +1146,12 @@ test("Claude refreshes a closed panel once after the reply and composer settle, 
   await advance(1499);
   assert.equal(calls.length, 2);
   await advance(1);
-  assert.deepEqual(calls, ["auto", "turn", "turn"]);
+  assert.deepEqual(calls, ["startup", "turn", "turn"]);
   await advance(5000);
   await finish(await start());
   await adapter.onRefresh();
   await advance(30_000);
-  assert.deepEqual(calls, ["auto", "turn", "turn", "manual"]);
+  assert.deepEqual(calls, ["startup", "turn", "turn", "manual"]);
 });
 
 test("Claude skips history, stops, drafts, errors, ambiguous panes, navigation and late focus loss", async t => {
@@ -956,7 +1160,7 @@ test("Claude skips history, stops, drafts, errors, ambiguous panes, navigation a
   historical.dataset.turnKey = "old";
   await finish(historical);
   await advance(20_000);
-  assert.deepEqual(calls, ["auto"]);
+  assert.deepEqual(calls, ["startup"]);
   for (const action of ["stop", "escape", "draft", "failure", "split", "different chat", "busy again", "blur"]) {
     const reply = await start();
     let extra;
@@ -970,7 +1174,7 @@ test("Claude skips history, stops, drafts, errors, ambiguous panes, navigation a
     if (action === "busy again") composer.dataset.busy = "true";
     if (action === "blur") win.dispatchEvent(new win.Event("blur"));
     await advance(2500);
-    assert.deepEqual(calls, ["auto"], action);
+    assert.deepEqual(calls, ["startup"], action);
     extra?.remove();
   }
 });
@@ -1017,6 +1221,7 @@ test("Claude narrow sign-in views can open the portal and confirm a saved gatewa
     click(toggle);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    if (url.includes("/login")) assert.equal(shadow.querySelector(".row .val").textContent, "官方订阅（未登录）");
     const action = shadow.querySelector(".actions .pill:not(.primary):not(.compact)");
     assert.match(action.textContent, /切换至 Fixture 网关/);
     click(action);
@@ -1039,7 +1244,7 @@ test("Claude newly mounted windows follow the shared attempt deadline, even when
   const { adapter, view } = await mountClaudePreload(t, {
     "get-state": () => ({ mode: "1p", balanceEnabled: true }),
     balance: (reason, timing) => {
-      assert.equal(reason, "auto");
+      assert.equal(reason, reads === 0 ? "startup" : "timer");
       assert.equal(timing, "with-schedule");
       return ++reads === 1
         ? { amountCny: 9, updatedAt: 100_000, autoRetryMs: 27_000 }
@@ -1117,17 +1322,17 @@ test("Claude preload distinguishes five-minute panel refresh from a manual click
     balance: reason => { calls.push(reason); return { amountCny: 9, updatedAt: 50_000 }; },
     display: () => true,
   }, clock);
-  assert.deepEqual(calls, ["auto"]);
-  assert.equal(view().balanceText, "剩余额度 ¥9.00");
+  assert.deepEqual(calls, ["startup"]);
+  assert.equal(view().balanceText, "账户余额：¥9.00");
   assert.equal(poll().delay, 300_000);
   now += 4_999;
   await adapter.onRefresh();
   adapter.onOpen();
   await settle();
-  assert.deepEqual(calls, ["auto"]);
+  assert.deepEqual(calls, ["startup"]);
   now++;
   await adapter.onRefresh();
-  assert.deepEqual(calls, ["auto", "manual"]);
+  assert.deepEqual(calls, ["startup", "manual"]);
   assert.equal(poll().delay, 300_000);
   const win = document.defaultView;
   win.dispatchEvent(new win.Event("blur"));
@@ -1136,12 +1341,12 @@ test("Claude preload distinguishes five-minute panel refresh from a manual click
   now += 60_000;
   win.dispatchEvent(new win.Event("focus"));
   await settle();
-  assert.deepEqual(calls, ["auto", "manual", "auto"]);
+  assert.deepEqual(calls, ["startup", "manual", "focus"]);
   assert.equal(poll().delay, 240_000);
   now += poll().delay;
   poll().run();
   await settle();
-  assert.deepEqual(calls, ["auto", "manual", "auto", "auto"]);
+  assert.deepEqual(calls, ["startup", "manual", "focus", "timer"]);
   assert.equal(routeReads, 3, "only mount and the two explicit refresh clicks read the route");
   assert.equal(poll().delay, 300_000);
   adapter.onOpenChange(false);

@@ -30,7 +30,7 @@ const {
 const channel = "cca:codex-account:read";
 const maxBody = 64 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const unavailable = () => ({ mode: "unavailable", keyStatus: "unknown" });
+const unavailable = reason => ({ mode: "unavailable", keyStatus: "unknown", ...(reason && { reason }) });
 const hasValue = value => value !== undefined && value !== null && value !== false;
 const balanceFormats = new Set(["reportedBalance", "cnyUsage", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
 const balanceScopes = new Set(["accountAvailable", "wallet", "subscription", "rebate", "keyBudget"]);
@@ -112,14 +112,17 @@ function errorEnvelope(value, successStatuses = successCodes, allowedCodes = suc
     (Object.hasOwn(value, "status") && !successStatuses.includes(value.status));
 }
 
-function getJson(endpoint, token, signal, readStatuses = [200]) {
+function getJson(endpoint, token, signal, readStatuses = [200], balanceReason) {
   return new Promise(resolve => {
     const secure = endpoint.protocol === "https:";
     const transport = secure ? https : http;
     const request = transport.get(endpoint, {
       signal, agent: false,
       ...(secure ? { lookup: pinLookup, rejectUnauthorized: true } : {}),
-      headers: { authorization: "Bearer " + token, accept: "application/json" },
+      headers: {
+        authorization: "Bearer " + token, accept: "application/json",
+        ...(balanceReason && __ccaShared.balanceHeaders("codex", balanceReason)),
+      },
     }, response => {
       const code = response.statusCode;
       const mime = String(response.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
@@ -274,7 +277,8 @@ function activeManagedRoute(config, origin, fixture) {
   if (provider?.wire_api !== "responses" || provider.requires_openai_auth !== false ||
       ["auth","env_key","gateway_oauth","aws","credential_file","query_params","http_headers","env_http_headers"]
         .some(field => hasValue(provider[field]))) return null;
-  const base = allowedUrl(provider.base_url, fixture);
+  let base;
+  try { base = allowedUrl(provider.base_url, fixture); } catch { return null; }
   const token = provider.experimental_bearer_token;
   if (base.origin !== origin) return null;
   if (token == null || token === "") return { token: null, baseUrl: base.href };
@@ -395,16 +399,10 @@ function withWindowsMenu(template, viewId) {
     : item);
 }
 
-// The installer selects this executable. No argument, URL or key comes from
-// the renderer. Only the amount and the timestamp can cross the IPC boundary.
-async function readSavedBalance(helper) {
+// The pinned plugin handles saved credentials off the main thread.
+async function readSavedBalance(helper, reason) {
   return execPinnedBalanceHelper({
-    helper,
-    flag: "--cca-codex-portal-balance",
-    platform: process.platform,
-    createHash: (alg) => require("node:crypto").createHash(alg),
-    createReadStream: (exe) => require("node:fs").createReadStream(exe),
-    execFile: (...args) => require("node:child_process").execFile(...args),
+    helper, reason, client: "codex", load: require, platform: process.platform,
   });
 }
 
@@ -428,6 +426,9 @@ function install(getLocalConnection, rawPolicy) {
   const fixture = rawPolicy.fixture === true;
   const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
   const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
+  const verification = __ccaShared.createRouteVerifier("codex", rawPolicy.balanceHelper, require, process.platform);
+  const editKey = __ccaShared.createKeyEditor("codex", rawPolicy.balanceHelper, require, process.platform, verification);
+  let rejected = false;
   const displayedAccounts = new WeakMap();
   let credit = null;
   let reading = null;
@@ -436,14 +437,12 @@ function install(getLocalConnection, rawPolicy) {
     if (!savedBalanceEnabled || await privacyHidden()) { credit = null; return null; }
     // Keep the throttle here so all renderer windows share the same clock,
     // including when a previous lookup failed or an old panel was destroyed.
-    const interval = reason === "manual"
-      ? BALANCE_INTERVALS.manual
-      : reason === "turn"
-        ? BALANCE_INTERVALS.turn
-        : BALANCE_INTERVALS.auto;
+    const interval = BALANCE_INTERVALS[reason] ?? BALANCE_INTERVALS.auto;
     if (!reading && performance.now() - attempted >= interval) {
       attempted = performance.now();
-      reading = readSavedBalance(rawPolicy.balanceHelper).catch(() => null).then(value => {
+      reading = readSavedBalance(rawPolicy.balanceHelper, reason).catch(() => null).then(value => {
+        rejected = value?.keyStatus === "invalid";
+        if (rejected) verification.reset();
         if (!/^[a-f0-9]{64}$/.test(value?.identity)) { credit = null; return; }
         if (Number.isFinite(value.amountCny) && value.amountCny >= 0) {
           credit = { identity: value.identity, amountCny: value.amountCny, updatedAt: Date.now() };
@@ -454,7 +453,8 @@ function install(getLocalConnection, rawPolicy) {
     if (await privacyHidden()) { credit = null; return null; }
     if (!trustedWindow(event)) return null;
     if (credit) displayedAccounts.set(event.sender, credit.identity);
-    const display = credit ? { amountCny: credit.amountCny, updatedAt: credit.updatedAt } : null;
+    const display = rejected ? { keyStatus: "invalid" } :
+      credit ? { amountCny: credit.amountCny, updatedAt: credit.updatedAt } : null;
     return withSchedule ? __ccaShared.balanceWithSchedule(display, performance.now() - attempted) : display;
   }
   const validation = allowedUrl(rawPolicy.validation, fixture);
@@ -491,8 +491,9 @@ function install(getLocalConnection, rawPolicy) {
   const readStatuses = format === "sub2ApiUsage" ? [200, 401, 403, 429] : [200, 401, 403];
   const probeKey = async (token, signal) =>
     validatedKey(await getJson(validation, token, signal, readStatuses), format);
-  const confirmKeyRejection = async (token, signal) =>
-    (await getJson(balance, token, signal)).code === 401 ? "invalid" : "unknown";
+  const readBalance = (token, signal, reason) => getJson(balance, token, signal, [200], reason);
+  const confirmKeyRejection = async (token, signal, reason = "auto") =>
+    (await readBalance(token, signal, reason)).code === 401 ? "invalid" : "unknown";
   let running = false;
   let session;
   let accountEvidence;
@@ -584,17 +585,31 @@ function install(getLocalConnection, rawPolicy) {
   ipcMain.handle(channel, async (event, action, ...extra) => {
     try {
       if (!trustedWindow(event)) return unavailable();
+      if (action === "edit-key" && savedBalanceEnabled && extra.length === 2) {
+        return editKey(extra[0], () => trustedWindow(event), async result => {
+          if (reading) await reading;
+          attempted = -Infinity;
+          verification.reset();
+          rejected = false;
+          credit = null;
+          routes.notify();
+          return result;
+        }, event.sender, extra[1]);
+      }
       if (action === "open-link" && extra.length === 1) return await openLink(event, extra[0]);
       if (action === "saved-balance") {
         const withSchedule = extra.length === 2 && extra[1] === "with-schedule";
-        const reason = extra[0];
+        const reason = extra[0] ?? "auto";
         if (extra.length > 1 && !withSchedule) return unavailable();
-        const automatic = extra.length === 0 || (withSchedule && reason === undefined);
-        if (!automatic && !["manual", "turn"].includes(reason)) return unavailable();
+        if (extra.length && !__ccaShared.isBalanceReason(extra[0]) &&
+            !(withSchedule && extra[0] === undefined)) return unavailable();
         if (savedBalanceEnabled) observeConnection(event);
         return await savedBalance(event, reason, withSchedule);
       }
-      if (extra.length > 0) return unavailable();
+      // Without a saved-account helper, the account lookup itself may read a balance.
+      if (extra.length && !(action === "account" && !savedBalanceEnabled && extra.length === 1 &&
+          __ccaShared.isBalanceReason(extra[0]))) return unavailable();
+      const balanceReason = extra[0] ?? "auto";
       if (savedBalanceEnabled && action === "account") observeConnection(event, true);
       if (action === "meta") return { brandName, badgeIconDataUrl, themeAccent,
         ...(savedBalanceEnabled ? { savedBalanceEnabled: true, routeWatched: routes.subscribe(event) } : {}) };
@@ -614,8 +629,14 @@ function install(getLocalConnection, rawPolicy) {
       try {
         const signal = AbortSignal.timeout(7500);
         const initiallyHidden = await privacyHidden();
-        const local = getLocalConnection();
-        const config = await snapshot(local, signal);
+        let local, config;
+        try {
+          local = getLocalConnection();
+          config = await snapshot(local, signal);
+        } catch {
+          // A startup or reconnect race has no verified route or key evidence.
+          config = null;
+        }
         if (!trustedWindow(event)) return unavailable();
         const scoped = activeManagedRoute(config, validation.origin, fixture);
         if (!scoped?.token) {
@@ -626,10 +647,14 @@ function install(getLocalConnection, rawPolicy) {
             });
           }
           accountEvidence = undefined;
-          if (!config || (config.model_provider ?? "openai") !== "openai") return unavailable();
-          const method = await local.getAuthMethod?.();
-          if (!trustedWindow(event) || local !== getLocalConnection() ||
-              local.getConnectionState() !== "connected") return unavailable();
+          if (!config) return unavailable("backend");
+          if ((config.model_provider ?? "openai") !== "openai") return unavailable("unrecognized-route");
+          let method;
+          try {
+            method = await local.getAuthMethod?.();
+            if (!trustedWindow(event)) return unavailable();
+            if (local !== getLocalConnection() || local.getConnectionState() !== "connected") return unavailable("backend");
+          } catch { return unavailable("backend"); }
           // A missing method on an unsupported client yields undefined. Only
           // the explicit null returned by a signed-out local server qualifies.
           if (method === null) return { mode: "signed-out" };
@@ -637,13 +662,15 @@ function install(getLocalConnection, rawPolicy) {
               ["chatgpt", "chatgptAuthTokens"].includes(method?.type)) {
             return { mode: "official", keyStatus: "not-applicable" };
           }
-          return unavailable();
+          return unavailable(method == null ? "unknown-login" : "unrecognized-route");
         }
-        // The manager already queries the saved account, including on the
+        // The native plugin already queries the saved account, including on the
         // gateway route. Reading the local route must not bill a second probe.
         if (savedBalanceEnabled) {
+          const keyStatus = await verification.check(scoped.baseUrl, scoped.token);
+          if (!trustedWindow(event) || local !== getLocalConnection()) return unavailable();
           return showAccount(event, local, identityFor(scoped), {
-            mode: "provider", keyStatus: "unknown", hidden: initiallyHidden,
+            mode: "provider", keyStatus, hidden: initiallyHidden,
           });
         }
         const {token} = scoped;
@@ -693,9 +720,9 @@ function install(getLocalConnection, rawPolicy) {
               return unavailable();
             }
             if (confirmRejection) {
-              keyStatus = await confirmKeyRejection(token, signal);
+              keyStatus = await confirmKeyRejection(token, signal, balanceReason);
             } else {
-              const result = await getJson(balance, token, signal);
+              const result = await readBalance(token, signal, balanceReason);
               balanceFields = inspectBalance(result, format, token, newApiQuota).fields;
             }
           }
@@ -703,7 +730,7 @@ function install(getLocalConnection, rawPolicy) {
             keyStatus = "unknown";
           }
         } else {
-          const result = await getJson(balance, token, signal);
+          const result = await readBalance(token, signal, balanceReason);
           const { successfulJson, fields } = inspectBalance(result, format, token);
           balanceFields = fields;
           keyStatus = fields ? "valid" : "unknown";

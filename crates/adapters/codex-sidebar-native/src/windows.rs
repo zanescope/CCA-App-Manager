@@ -1,6 +1,4 @@
-use connections::{
-    vault::SystemVault, Client, ConnectionEngine, ConnectionError, EndpointPolicy, Slot,
-};
+use connections::{vault::SystemVault, ConnectionEngine, ConnectionError, EndpointPolicy, Slot};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -70,6 +68,9 @@ fn json<T: Serialize>(result: Result<T, ConnectionError>) -> Option<Zeroizing<St
 }
 
 fn exchange(input: &[u8]) -> Option<Zeroizing<String>> {
+    if let Ok(command) = serde_json::from_slice::<crate::portal::Command>(input) {
+        return Some(Zeroizing::new(crate::portal::execute(command).to_string()));
+    }
     let request: Request = serde_json::from_slice(input).ok()?;
     if !request.home.is_absolute() || tx_engine::validate_id(&request.flavor).is_err() {
         return None;
@@ -90,7 +91,7 @@ fn exchange(input: &[u8]) -> Option<Zeroizing<String>> {
     };
     let home = &request.home;
     match request.operation {
-        Operation::Status => json(engine.status(home, Client::Codex)),
+        Operation::Status => json(engine.codex_portal_status(home)),
         Operation::Preview { to } => json(engine.preview_codex_live(home, to)),
         Operation::Prepare { to, confirmation } => {
             json(engine.prepare_codex_live(home, to, &confirmation))
@@ -111,8 +112,26 @@ type Callback = unsafe extern "C" fn(Handle, Handle) -> Handle;
 const NAPI_OK: c_int = 0;
 const MAX_REQUEST_BYTES: usize = 32 * 1024;
 
-#[link(name = "chrome", kind = "raw-dylib")]
-extern "C" {
+// Electron exports Node-API from the host executable or chrome.dll depending
+// on its build. Resolve the already-loaded module without a DLL search.
+macro_rules! node_exports {
+    ($(fn $name:ident($($arg:ident: $typ:ty),* $(,)?) -> c_int;)*) => {$(
+        unsafe fn $name($($arg: $typ),*) -> c_int {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            let symbol = concat!(stringify!($name), "\0");
+            for module in [ptr::null(), windows_sys::w!("chrome.dll"), windows_sys::w!("node.dll")] {
+                let host = unsafe { GetModuleHandleW(module) };
+                if host.is_null() {continue;}
+                if let Some(address) = unsafe { GetProcAddress(host, symbol.as_ptr()) } {
+                    let call: unsafe extern "C" fn($($typ),*) -> c_int = unsafe { std::mem::transmute(address) };
+                    return unsafe { call($($arg),*) };
+                }
+            }
+            -1
+        }
+    )*}
+}
+node_exports! {
     fn napi_get_cb_info(
         env: Handle,
         info: Handle,

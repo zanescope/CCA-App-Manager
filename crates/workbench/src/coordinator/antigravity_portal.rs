@@ -172,6 +172,59 @@ impl OperationCoordinator {
         self.write_antigravity_route(&state, &tx_id, persist_secret.then_some(api_key))
     }
 
+    // A running language server may have selected a different slot from the
+    // workbench. Rotate the credential without rebuilding that route or its tiers.
+    pub(super) fn rotate_antigravity_portal_secret(
+        &self,
+        profile: &::connections::ProviderProfile,
+        key: Option<&str>,
+    ) -> Result<(), WorkbenchError> {
+        let path = self.antigravity_portal_route_state_path();
+        let conflict = || WorkbenchError::precondition("Antigravity 网关已变化，请重新核对线路。");
+        let parent = path.parent().ok_or_else(conflict)?;
+        if is_symlink_or_reparse(parent).unwrap_or(true) {
+            return Err(conflict());
+        }
+        let tx = tx_engine::next_tx_id("ag-portal-key");
+        let _lock = self.shared_state.try_acquire_lock(
+            parent,
+            &self.flavor_id,
+            &tx,
+            "antigravity-route-save",
+        )?;
+        let metadata = fs::symlink_metadata(&path).map_err(|_| conflict())?;
+        if !metadata.is_file()
+            || metadata.len() > 64 * 1024
+            || is_symlink_or_reparse(&path).unwrap_or(true)
+        {
+            return Err(conflict());
+        }
+        let mut route: AntigravityPortalRouteState =
+            serde_json::from_slice(&fs::read(&path).map_err(|_| conflict())?)
+                .map_err(|_| conflict())?;
+        let wire = if profile.wire_protocol.as_deref() == Some("genai") {
+            AntigravityGatewayWireProtocol::GenAi
+        } else {
+            AntigravityGatewayWireProtocol::OpenAi
+        };
+        let reference = ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET;
+        if !matches!(route.slot.as_str(), "official" | "provider")
+            || (!route.secret_ref.is_empty() && route.secret_ref != reference)
+            || route.wire_protocol != wire.as_str()
+            || route.gateway_url != normalize_gateway_url(&profile.base_url, wire)?
+        {
+            return Err(conflict());
+        }
+        if let Some(key) = key {
+            ::connections::vault::write_antigravity_portal_secret(key)?;
+            if route.secret_ref.is_empty() {
+                route.secret_ref = reference.into();
+                tx_engine::write_atomic_json(&path, &route, &tx)?;
+            }
+        }
+        Ok(())
+    }
+
     fn write_antigravity_route(
         &self,
         state: &AntigravityPortalRouteState,
@@ -610,6 +663,17 @@ mod tests {
         );
         assert_eq!(parsed.models, vec!["gemini-4-carbon".to_string()]);
 
+        coordinator
+            .rotate_antigravity_portal_secret(&profile, None)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let other = ::connections::ProviderProfile {
+            base_url: "https://other.example.com".into(),
+            ..profile.clone()
+        };
+        assert!(coordinator
+            .rotate_antigravity_portal_secret(&other, None)
+            .is_err());
         let genai_profile = ::connections::ProviderProfile {
             base_url: "https://gateway.example.com/v1beta".into(),
             wire_protocol: Some("genai".into()),

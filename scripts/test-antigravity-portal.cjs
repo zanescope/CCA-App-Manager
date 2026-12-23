@@ -528,13 +528,90 @@ async function preloadFixture(t, invoke, clipboard, clock) {
   return { adapter, window, state: () => state, listeners };
 }
 
+test('Antigravity can select a saved endpoint with a missing or rejected key and return to Official', async t => {
+  for (const secret of [undefined, '', 'rejected-fixture']) {
+    const config = { ...managerConfig(t), allowRouteSwitch: true };
+    if (secret) delete config.balanceHelper; // Exercise the direct endpoint's 401 handling.
+    const route = JSON.parse(fs.readFileSync(config.routeStatePath));
+    if (secret === undefined) delete route.secretRef;
+    fs.writeFileSync(config.routeStatePath, JSON.stringify(route));
+    const env = { AGY_LLM_GATEWAY_API_KEY: 'old' };
+    let restarts = 0, probes = 0;
+    const runtime = portalMain.createRuntime({
+      config, readSecret: () => secret, isPrivacyHidden: () => true,
+      fetchJson: async () => { probes++; throw new Error('http_401'); },
+      languageServer: { async ccaRestartForRoute() { restarts++; runtime.applyLsEnv(env); } },
+    });
+    const { adapter, state } = await preloadFixture(t, async (ch, arg) => {
+      if (ch.endsWith('switch-route')) return runtime.switchRoute(arg);
+      return runtime.querySnapshot(arg);
+    });
+    assert.equal(state().slotBadge, '未启用');
+    assert.equal(state().allowSwitch, true);
+    adapter.onSwitch();
+    assert.equal(state().confirmPending, true);
+    assert.equal(restarts, 0);
+    assert.equal(probes, 0);
+    await adapter.onConfirmSwitch();
+    assert.equal(restarts, 1);
+    assert.equal(probes, secret ? 1 : 0);
+    assert.equal(env.AGY_LLM_GATEWAY_URL, route.gatewayUrl);
+    assert.equal(env.AGY_LLM_GATEWAY_API_KEY, secret || undefined);
+    assert.equal(state().slotBadge, '密钥无效');
+    assert.equal(state().allowSwitch, true);
+    adapter.onSwitch();
+    await adapter.onConfirmSwitch();
+    assert.equal(state().activeSlot, 'official');
+    assert.deepEqual(env, {});
+  }
+});
+
+test('Antigravity confirms a return to Official without using the missing or rejected key', async t => {
+  for (const keyStatus of ['missing', 'invalid']) {
+    const config = managerConfig(t, 'provider');
+    config.allowRouteSwitch = true;
+    let restarts = 0, secretReads = 0;
+    const runtime = portalMain.createRuntime({
+      config, languageServer: { async ccaRestartForRoute() { restarts++; } },
+      readSecret: () => { secretReads++; return ''; }, isPrivacyHidden: () => true,
+    });
+    const { adapter, state } = await preloadFixture(t, async (ch, arg) => {
+      if (ch.endsWith('switch-route')) return runtime.switchRoute(arg);
+      const snapshot = await runtime.querySnapshot(arg);
+      return snapshot.activeSlot === 'provider' ? { ...snapshot, keyStatus, hasProviderConfig: false } : snapshot;
+    });
+    assert.equal(state().slotBadge, '密钥无效');
+    assert.match(state().routeText, /网关（不可用）$/);
+    assert.equal(state().allowSwitch, true);
+    adapter.onSwitch();
+    assert.equal(state().confirmPending, true);
+    assert.equal(restarts, 0);
+    await adapter.onConfirmSwitch();
+    assert.equal(restarts, 1);
+    assert.equal(secretReads, 0);
+    assert.equal(state().activeSlot, 'official');
+  }
+});
+
+test('Antigravity fails closed on corrupt route files and detects a missing live credential without probing', async t => {
+  const config = managerConfig(t, 'provider');
+  const runtime = portalMain.createRuntime({ config, readSecret: () => '', isPrivacyHidden: () => true });
+  const original = fs.readFileSync(config.routeStatePath);
+  runtime.applyLsEnv({});
+  assert.equal((await runtime.querySnapshot()).keyStatus, 'missing');
+  fs.writeFileSync(config.routeStatePath, '{');
+  assert.equal((await runtime.querySnapshot({ manual: true })).activeSlot, 'unknown');
+  fs.writeFileSync(config.routeStatePath, original);
+  assert.equal((await runtime.querySnapshot({ manual: true })).activeSlot, 'provider');
+});
+
 test('Antigravity masks on blur, ignores late reveals and recovers from unavailable IPC', async t => {
   let failed = false, pending = false, finish;
   const { adapter, window, state } = await preloadFixture(t, async (ch, args) => {
     if (failed) throw new Error('private diagnostic details');
     if (ch.endsWith('open-action')) return { ok: false, error: 'unknown_action' };
     if (pending) await new Promise(resolve => { finish = resolve; });
-    return { activeSlot: 'provider', hasBalanceEndpoint: true,
+    return { activeSlot: 'provider', hasProviderConfig: true, hasBalanceEndpoint: true,
       amountMasked: !args.includeAmount, amountDisplay: args.includeAmount ? '¥8.88' : null };
   });
   pending = true;
@@ -587,7 +664,9 @@ test('Antigravity only reports a failed legacy balance probe when the amount was
   assert.match(state().errorText, /余额查询失败/);
   failure = 'http_401';
   assert.equal(await adapter.onRefresh(), false);
-  assert.equal(state().slotBadge, '密钥异常');
+  assert.equal(state().slotBadge, '密钥无效');
+  assert.match(state().routeText, /网关（不可用）$/);
+  assert.equal(state().allowSwitch, true);
   assert.match(state().errorText, /拒绝了当前密钥/);
 });
 
@@ -852,11 +931,32 @@ function managerConfig(t, slot = 'official') {
   return {
     routeStatePath,
     userConfigPath: path.join(dir, 'user.json'),
-    balanceHelper: ['C:/fixture/manager.exe', 'a'.repeat(64)],
+    balanceHelper: ['C:/fixture/portal-' + 'a'.repeat(64) + '.node', 'a'.repeat(64)],
     balanceEndpointUrl: 'https://example.com/balance',
     actions: [{ id: 'balance', label: '查余额 · 充值', url: 'https://example.com/finance' }],
   };
 }
+
+test('Antigravity uses the credential passed to the first language server, not later disk changes', async t => {
+  const previous = globalThis.__ccaAgPortalApplyLsEnv;
+  t.after(() => { globalThis.__ccaAgPortalApplyLsEnv = previous; });
+  let key = '', reads = 0;
+  const runtime = portalMain.createRuntime({
+    config: managerConfig(t, 'provider'),
+    isPrivacyHidden: () => true,
+    readSecret: () => { reads++; return key; },
+  });
+  runtime.install();
+  const env = {};
+  globalThis.__ccaAgPortalApplyLsEnv(env);
+  key = 'fixture-key';
+  assert.equal((await runtime.querySnapshot()).keyStatus, 'missing');
+  assert.equal(reads, 1);
+  globalThis.__ccaAgPortalApplyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY, key);
+  assert.equal((await runtime.querySnapshot()).keyStatus, 'unverified');
+  assert.equal(reads, 2);
+});
 
 test('Antigravity signed-out Hub can open the floating portal and switch with a saved gateway', async t => {
   const { Window } = await import('happy-dom');
@@ -1018,7 +1118,6 @@ test('Antigravity switch distinguishes Windows preflight outcomes and never comm
   for (const [error, value, code] of [
     [{ killed: true }, 'fixture-only', 'secret_timeout'],
     [{ code: 2 }, 'fixture-only', 'secret_read_failed'],
-    [null, '', 'secret_missing'],
     [null, 'bad\ninput', 'secret_read_failed'],
   ]) {
     outcome = [error, value];
@@ -1034,7 +1133,7 @@ test('Antigravity switch distinguishes Windows preflight outcomes and never comm
   assert.equal(restarts, 0);
   save({ ...route, secretRef: 'cca-ag-portal:unrelated' });
   assert.equal((await runtime.switchRoute('provider')).error, 'provider_not_configured');
-  assert.equal(calls, 5);
+  assert.equal(calls, 4);
   save(route);
   const switching = runtime.switchRoute('provider');
   assert.equal((await runtime.switchRoute('provider')).error, 'switch_in_progress');
@@ -1051,43 +1150,96 @@ test('Antigravity switch distinguishes Windows preflight outcomes and never comm
   assert.equal(restarts, 2);
   assert.deepEqual(serviceEnv, {});
   assert.equal(JSON.parse(fs.readFileSync(config.routeStatePath)).slot, 'official');
-  assert.equal(calls, 6, 'neither a duplicate click nor returning to official should re-read the key');
+  assert.equal(calls, 5, 'neither a duplicate click nor returning to official should re-read the key');
+  outcome = [null, ''];
+  assert.equal((await runtime.switchRoute('provider')).ok, true);
+  assert.equal(serviceEnv.AGY_LLM_GATEWAY_URL, route.gatewayUrl);
+  assert.equal(serviceEnv.AGY_LLM_GATEWAY_API_KEY, undefined);
+  assert.equal((await runtime.querySnapshot()).keyStatus, 'missing');
+  assert.equal((await runtime.switchRoute('official')).ok, true);
+  assert.equal(calls, 6);
 });
 
-test('Antigravity invokes only the pinned manager with a fixed argument, never on digest mismatch', async t => {
+test('Antigravity direct balance requests also send plugin tags to the HTTPS origin', async t => {
+  const https = require('node:https');
+  const fixture = name => fs.readFileSync(path.join(__dirname, '..', 'tests', 'fixtures', 'codex-account-test-' + name + '.pem'));
+  const cert = fixture('cert');
+  const received = [];
+  const server = https.createServer({ cert, key: fixture('key') }, (req, res) => {
+    received.push([req.url, req.headers['x-cca-source'], req.headers['x-cca-client'], req.headers['x-cca-refresh-reason']]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ currency: 'CNY', scope: 'accountAvailable', balance: 1.25 }));
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const config = managerConfig(t, 'provider');
+  delete config.balanceHelper;
+  const origin = 'https://cca-account.example.test:' + server.address().port;
+  fs.writeFileSync(config.routeStatePath, JSON.stringify({ slot: 'provider', gatewayUrl: origin, secretRef: 'ref' }));
+  config.balanceEndpointUrl = origin + '/balance';
+  const request = https.request;
+  t.mock.method(https, 'request', (url, options, callback) => {
+    assert.equal(url, config.balanceEndpointUrl);
+    assert.equal(typeof options.lookup, 'function');
+    return request(url, { ...options, ca: cert, agent: false, lookup: (_, opts, done) =>
+      opts.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4) }, callback);
+  });
+  const runtime = portalMain.createRuntime({ config, readSecret: () => 'synthetic-key', isPrivacyHidden: () => false });
+  assert.equal((await runtime.querySnapshot({ includeAmount: true, manual: true })).amountDisplay, '¥1.25');
+  assert.deepEqual(received, [['/balance', 'plugin', 'antigravity', 'manual']]);
+});
+
+test('Antigravity loads only the pinned native module, never on digest mismatch', async t => {
   const { createHash } = require('node:crypto');
-  const binary = Buffer.from('synthetic manager image');
+  const binary = Buffer.from('synthetic addon');
   const digest = createHash('sha256').update(binary).digest('hex');
   const calls = [];
   const config = managerConfig(t);
+  const file = 'C:/fixture/portal-' + digest + '.node';
   const ipcModule = { exports: {} };
   const source = loadPortalMainSource('../crates/adapters/antigravity/src/portal/main.cjs');
   require('node:vm').runInNewContext(source, {
     module: ipcModule, process: { platform: 'win32' }, URL,
     require: name => {
-      if (name === 'fs') return {
-        ...fs,
-        promises: { lstat: async () => ({ isFile: () => true }) },
-        createReadStream: () => [binary],
-      };
-      if (name.endsWith('child_process')) return {
-        execFile: (exe, args, options, cb) => {
-          calls.push([exe, ...args, options.windowsHide]);
-          cb(null, JSON.stringify({ identity: 'b'.repeat(64), amountCny: 0 }));
-        },
-      };
+      if (name === 'node:worker_threads') return { Worker: class extends require('node:events').EventEmitter {
+        constructor(script, { workerData }) {
+          super();
+          const parentPort = { postMessage: value => queueMicrotask(() => this.emit('message', value)) };
+          require('node:vm').runInNewContext(script, { require: id => {
+            if (id === 'node:worker_threads') return { workerData, parentPort };
+            if (id === 'node:fs') return { lstatSync: () => ({ isFile: () => true }), readFileSync: () => binary };
+            if (id === 'node:crypto') return require(id);
+            assert.equal(id, file);
+            return { exchange: input => {
+              const req = JSON.parse(input);
+              calls.push([id, req.portalClient, req.action, req.reason]);
+              return JSON.stringify({ identity: 'b'.repeat(64), amountCny: 0 });
+            } };
+          } });
+        }
+      }};
       return require(name);
     },
   });
-  const read = helper => ipcModule.exports.createRuntime({
+  const read = (helper, opts = {}) => ipcModule.exports.createRuntime({
     config: { ...config, balanceHelper: helper }, isPrivacyHidden: () => false,
-  }).querySnapshot({ autoBalance: true });
-  for (const invalid of [config.balanceHelper, ['manager.exe', digest], [config.balanceHelper[0], digest.toUpperCase()]]) {
+  }).querySnapshot({ autoBalance: true, ...opts });
+  for (const invalid of [config.balanceHelper, ['C:/fixture/manager.exe', digest], [config.balanceHelper[0], digest.toUpperCase()]]) {
     assert.equal((await read(invalid)).amountDisplay, null);
   }
   assert.deepEqual(calls, []);
-  assert.equal((await read([config.balanceHelper[0], digest])).amountDisplay, '¥0.00');
-  assert.deepEqual(calls, [[config.balanceHelper[0], '--cca-antigravity-portal-balance', true]]);
+  for (const [options, reason] of [
+    [{}, 'auto'], [{ autoReason: 'open' }, 'open'], [{ autoReason: 'switch' }, 'switch'],
+    [{ autoReason: 'manual' }, 'auto'], [{ autoReason: 'turn\r\nOther: data' }, 'auto'],
+    [{ manual: true }, 'manual'], [{ turnCompleted: true }, 'turn'],
+  ]) {
+    assert.equal((await read([file, digest], options)).amountDisplay, '¥0.00');
+    assert.deepEqual(calls.pop(), [file, 'antigravity', 'balance', reason]);
+  }
+  assert.deepEqual(calls, []);
 });
 
 for (const slot of ['official', 'provider']) {
@@ -1382,6 +1534,7 @@ test('Antigravity schedules from the host attempt after IPC latency, including a
 
 test('Antigravity reuses the startup result across focus and open, with manual and 5 minute limits', async t => {
   const config = managerConfig(t);
+  const reasons = [];
   const clock = managerClock();
   let calls = 0, hidden = false, finish = null;
   const identity = 'c'.repeat(64);
@@ -1391,7 +1544,8 @@ test('Antigravity reuses the startup result across focus and open, with manual a
     electron: { ipcMain: { handle: (name, handler) => handlers.set(name, handler) } },
     isPrivacyHidden: () => hidden,
     now: clock.now,
-    readBalance: async () => {
+    readBalance: async (_, reason) => {
+      reasons.push(reason);
       calls++;
       if (calls === 2) return new Promise(resolve => { finish = resolve; });
       return { identity, amountCny: calls };
@@ -1445,6 +1599,7 @@ test('Antigravity reuses the startup result across focus and open, with manual a
   window.dispatchEvent(new window.Event('focus'));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(state().remainingText, '¥4.00');
+  assert.deepEqual(reasons, ['startup', 'manual', 'timer', 'focus']);
   await adapter.onOpenChange(false);
   assert.equal(state().remainingText, null);
   assert.ok(!clock.hasRefresh());
@@ -1499,6 +1654,32 @@ test('Antigravity refreshes once after the same main composer finishes, respecti
   assert.equal(requests.length, 2);
   await clock.advance(1);
   assert.equal(requests.length, 3);
+});
+
+test('Antigravity 2.40 keeps Voice beside Stop and leaves Voice alone after a reply', async t => {
+  const { clock, start, requests, change, button, box, add } = await turnFixture(t);
+  add('voice-start-button', box, 'button');
+  button.remove();
+  await clock.advance(20000);
+  assert.equal(requests.length, 1);
+  box.appendChild(button);
+  await start();
+  await clock.advance(2000);
+  assert.equal(requests.length, 1);
+  button.remove();
+  await clock.advance(1700);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].turnCompleted, true);
+  box.appendChild(button);
+  await start();
+  button.click();
+  button.remove();
+  await clock.advance(20000);
+  box.appendChild(button);
+  await start();
+  await change('send-button');
+  await clock.advance(2000);
+  assert.equal(requests.length, 2);
 });
 
 test('Antigravity ignores drafts, cancellation, other conversations, loading, and lost focus', async t => {

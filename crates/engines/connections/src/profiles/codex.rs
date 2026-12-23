@@ -83,6 +83,40 @@ pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, Profi
     })
 }
 
+// The desktop app updates these tables independently, including during startup.
+// Keep every route selector, provider (including the old key) and override in
+// the revision. A background write must never authorize a different route.
+pub(crate) fn portal_config_identity(
+    files: &ProfileFiles,
+) -> Result<zeroize::Zeroizing<String>, ProfileError> {
+    let mut doc = document(file(files, CONFIG)?)?;
+    require_unshadowed_route(&doc)?;
+    require_builtin_openai(&doc)?;
+    for name in ["plugins", "marketplaces", "mcp_servers", "notify"] {
+        doc.remove(name);
+    }
+    Ok(zeroize::Zeroizing::new(doc.to_string()))
+}
+
+pub(crate) fn replace_codex_portal_key(
+    files: &mut ProfileFiles,
+    key: &str,
+) -> Result<(), ProfileError> {
+    let original = file(files, CONFIG)?;
+    let mut doc = document(original)?;
+    let provider = &mut doc[PROVIDERS][CODEX_PROVIDER_ID];
+    let mut token = value(key);
+    if let Some(old) = provider
+        .get("experimental_bearer_token")
+        .and_then(Item::as_value)
+    {
+        *token.as_value_mut().unwrap().decor_mut() = old.decor().clone();
+    }
+    provider["experimental_bearer_token"] = token;
+    files.insert(CONFIG.into(), Some(encode(&doc, original)));
+    Ok(())
+}
+
 fn document(bytes: Option<&[u8]>) -> Result<DocumentMut, ProfileError> {
     std::str::from_utf8(bytes.unwrap_or_default())
         .ok()

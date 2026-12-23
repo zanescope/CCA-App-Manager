@@ -86,7 +86,7 @@ impl Upstream {
         let recorded = calls.clone();
         let account = PortalAccount::new(policy, move |url, key, kind| {
             let expected_url = match kind {
-                Kind::Balance => BALANCE,
+                Kind::Balance | Kind::PluginBalance { .. } => BALANCE,
                 Kind::KeyValidation => MODELS,
             };
             let valid = url == expected_url && (key == KEY || key == ROTATED);

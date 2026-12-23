@@ -266,6 +266,73 @@ impl OperationCoordinator {
         }
     }
 
+    pub fn portal_key_target(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<::connections::PortalKeyTarget, WorkbenchError> {
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let target = self
+            .connection_engine(policy, vault)
+            .portal_key_target(&self.connection_home(client)?, client)?;
+        if client == Client::Antigravity && self.antigravity_route_mirror {
+            if let Some(profile) = target.profile() {
+                self.rotate_antigravity_portal_secret(profile, None)?;
+            }
+        }
+        Ok(target)
+    }
+
+    /// A false result means that the credential committed but the running
+    /// client's companion store could not be updated. Never retry the commit.
+    pub fn apply_portal_key(
+        &self,
+        client: Client,
+        target: &::connections::PortalKeyTarget,
+        profile: &::connections::ProviderProfile,
+        key: &str,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<bool, WorkbenchError> {
+        if client == Client::ClaudeDesktop {
+            ::connections::require_local_desktop_configuration()?;
+        }
+        let home = self.connection_home(client)?;
+        let engine = self.connection_engine(policy, vault);
+        let mirror = client == Client::Antigravity && self.antigravity_route_mirror;
+        if mirror && target.profile().is_some() {
+            self.rotate_antigravity_portal_secret(profile, None)?;
+        }
+        engine.apply_portal_key(&home, client, target, profile, key)?;
+        if !mirror {
+            return Ok(true);
+        }
+        let synced = engine.with_antigravity_portal_profile(&home, |_, saved, secret| {
+            if saved != profile || secret != key {
+                return false;
+            }
+            if target.profile().is_none() {
+                self.sync_antigravity_portal_route_from_profile(
+                    "official",
+                    saved,
+                    secret,
+                    vault.is_system_vault(),
+                )
+                .is_ok()
+            } else {
+                self.rotate_antigravity_portal_secret(
+                    saved,
+                    vault.is_system_vault().then_some(secret),
+                )
+                .is_ok()
+            }
+        });
+        Ok(matches!(synced, Ok(Some(true))))
+    }
+
     pub fn sync_claude_desktop_dormant_provider_with_services(
         &self,
         policy: &EndpointPolicy,

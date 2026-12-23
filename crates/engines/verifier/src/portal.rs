@@ -15,6 +15,10 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortalProbeKind {
     Balance,
+    PluginBalance {
+        client: &'static str,
+        reason: &'static str,
+    },
     KeyValidation,
 }
 
@@ -25,6 +29,7 @@ pub enum PortalProbeResult {
     Balance { amount_cny: f64 },
     KeyAccepted,
     AuthRejected,
+    PermissionDenied,
     Unsupported,
     Unavailable,
 }
@@ -70,13 +75,20 @@ async fn probe(
         return PortalProbeResult::Unavailable;
     };
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    // Request-local telemetry only. The pooled client also serves the workbench
+    // and credential checks, neither of which should inherit these headers.
+    if let PortalProbeKind::PluginBalance { client, reason } = kind {
+        headers.insert("x-cca-source", HeaderValue::from_static("plugin"));
+        headers.insert("x-cca-client", HeaderValue::from_static(client));
+        headers.insert("x-cca-refresh-reason", HeaderValue::from_static(reason));
+    }
     tokio::time::timeout(timeout, async {
         let Ok(response) = pool.get(policy, &url, headers, timeout).await else {
             return PortalProbeResult::Unavailable;
         };
         let status = response.status().as_u16();
         match status {
-            401 | 403 if kind == PortalProbeKind::Balance => {
+            401 | 403 if kind != PortalProbeKind::KeyValidation => {
                 return PortalProbeResult::AuthRejected
             }
             404 | 405 | 501 => return PortalProbeResult::Unsupported,
@@ -107,6 +119,35 @@ fn parse_key_rejection(bytes: &[u8], status: u16) -> PortalProbeResult {
     };
     let code = json.get("code").filter(|code| !code.is_null());
     let error_code = json.pointer("/error/code").filter(|code| !code.is_null());
+    // New API uses an empty code for both bad tokens and forbidden groups.
+    // Do not forward server messages (which can echo secrets) to the renderer.
+    if code.is_none()
+        && error_code.and_then(Value::as_str) == Some("")
+        && json.pointer("/error/type").and_then(Value::as_str) == Some("new_api_error")
+    {
+        let message = json
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let reason = message
+            .split_once(" (request id:")
+            .map_or(message, |(reason, _)| reason);
+        if status == 401
+            && matches!(
+                reason,
+                "无效的令牌" | "令牌无效" | "Invalid token" | "invalid token"
+            )
+        {
+            return PortalProbeResult::AuthRejected;
+        }
+        if status == 403
+            && ((reason.contains("分组") && reason.contains("无权"))
+                || reason.to_ascii_lowercase().contains("permission denied"))
+        {
+            return PortalProbeResult::PermissionDenied;
+        }
+    }
     let confirmed = match (status, code, error_code) {
         (401, None, Some(code)) => code.as_str() == Some("invalid_api_key"),
         (401, Some(code), None) => {
@@ -155,7 +196,7 @@ fn parse_payload(bytes: &[u8], key: &str, kind: PortalProbeKind) -> PortalProbeR
                 PortalProbeResult::Unavailable
             }
         }
-        PortalProbeKind::Balance => {
+        PortalProbeKind::Balance | PortalProbeKind::PluginBalance { .. } => {
             let data = json.get("data").unwrap_or(&json);
             if signals_error(data) || data.get("currency").and_then(Value::as_str) != Some("CNY") {
                 return PortalProbeResult::Unavailable;
