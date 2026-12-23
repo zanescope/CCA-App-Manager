@@ -2055,11 +2055,21 @@ fn publish_portal_native(file: &std::path::Path, bytes: &[u8]) -> Result<(), Wor
 #[test]
 fn portal_native_is_immutable_and_requires_no_manager_executable() {
     let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("portal-native").join("fixture.node");
+    // macOS may expose the system temp directory through /var -> /private/var.
+    // Resolve only the test root, leaving the publisher's link checks intact.
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("portal-native").join("fixture.node");
     publish_portal_native(&file, b"one").unwrap();
     publish_portal_native(&file, b"one").unwrap();
     assert!(publish_portal_native(&file, b"two").is_err());
     assert_eq!(std::fs::read(file).unwrap(), b"one");
+
+    #[cfg(unix)]
+    {
+        let alias = root.join("linked");
+        std::os::unix::fs::symlink(root.join("portal-native"), &alias).unwrap();
+        assert!(publish_portal_native(&alias.join("fixture.node"), b"one").is_err());
+    }
 }
 
 #[cfg(any(cca_client_portal, test))]
