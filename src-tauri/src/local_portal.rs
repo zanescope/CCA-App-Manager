@@ -398,21 +398,25 @@ pub fn create_window<R: Runtime>(
         .on_navigation(trusted_page)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
-    let profile = BrowserProfile {
-        directory,
-        #[cfg(windows)]
-        release: windows_profile::BrowserRelease::default(),
-    };
     #[cfg(windows)]
-    profile.release.watch(&window);
+    let profile = {
+        let release = windows_profile::BrowserRelease::default();
+        release.watch(&window);
+        BrowserProfile { directory, release }
+    };
+    #[cfg(not(windows))]
+    let profile: BrowserProfile = directory;
     app.manage(Mutex::new(Some(profile)));
     Ok(window)
 }
 
-/// The only browser files we clean up are inside this process's freshly created temp directory.
+// Other platforms release the profile by simply dropping the temporary directory.
+#[cfg(not(windows))]
+type BrowserProfile = tempfile::TempDir;
+
+#[cfg(windows)]
 struct BrowserProfile {
     directory: tempfile::TempDir,
-    #[cfg(windows)]
     release: windows_profile::BrowserRelease,
 }
 
