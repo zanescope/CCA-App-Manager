@@ -80,9 +80,9 @@ pub use config_health::{
 pub use connections::{
     vault::{CredentialVault, SystemVault},
     Client as ConnectionClient, ConnectionError, ConnectionStatus, EndpointPolicy, OfficialProfile,
-    PortalKeyTarget, PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry, ProviderProfile,
-    SavedConnectionProfile, SecretBytes, Selection as ConnectionSelection, Slot as ConnectionSlot,
-    SwitchPreview,
+    PortalKeyTarget, PortalProbeContext, PortalProbeCredential, ProfileChoice, ProfileEntry,
+    ProviderProfile, SavedConnectionProfile, SecretBytes, Selection as ConnectionSelection,
+    Slot as ConnectionSlot, SwitchPreview,
 };
 pub use coordinator::{
     default_claude_portable_dir, AcceptUnverifiedVersionReport, AntigravityAppPluginInstallResult,

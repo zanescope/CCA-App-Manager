@@ -20,27 +20,26 @@ fn write_connection_flavor() -> Result<(), &'static str> {
         if portal.codex_in_process_sidebar {
             println!("cargo:rustc-cfg=cca_codex_account_sidebar");
         }
-        if portal.codex_in_process_sidebar || compiled.account.balance.is_some() {
-            if env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
-                let workspace = PathBuf::from(
-                    env::var_os("CARGO_MANIFEST_DIR").ok_or("missing Cargo manifest directory")?,
-                );
-                let addon = workspace.join("../target/release/codex_sidebar_native.dll");
-                println!("cargo:rerun-if-changed={}", addon.display());
-                let policy = serde_json::to_vec(&(&flavor, &compiled.account))
-                    .map_err(|_| "invalid plugin policy")?;
-                let stamp = format!(
-                    "cca-portal-inline-v1-{}",
-                    hex::encode(ring::digest::digest(&ring::digest::SHA256, &policy))
-                );
-                let binary = fs::read(addon).unwrap_or_default();
-                if binary.windows(stamp.len()).any(|w| w == stamp.as_bytes()) {
-                    fs::write(out.join("codex-sidebar-native.dll"), binary)
-                        .map_err(|_| "cannot embed Codex route switch addon")?;
-                    println!("cargo:rustc-cfg=cca_codex_route_switch");
-                } else if env::var("PROFILE").as_deref() == Ok("release") {
-                    return Err("build the matching x64 desktop plugin with npm run tauri:build");
-                }
+        let needs_native = portal.codex_in_process_sidebar || compiled.account.balance.is_some();
+        if needs_native && env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+            let workspace = PathBuf::from(
+                env::var_os("CARGO_MANIFEST_DIR").ok_or("missing Cargo manifest directory")?,
+            );
+            let addon = workspace.join("../target/release/codex_sidebar_native.dll");
+            println!("cargo:rerun-if-changed={}", addon.display());
+            let policy = serde_json::to_vec(&(&flavor, &compiled.account))
+                .map_err(|_| "invalid plugin policy")?;
+            let stamp = format!(
+                "cca-portal-inline-v1-{}",
+                hex::encode(ring::digest::digest(&ring::digest::SHA256, &policy))
+            );
+            let binary = fs::read(addon).unwrap_or_default();
+            if binary.windows(stamp.len()).any(|w| w == stamp.as_bytes()) {
+                fs::write(out.join("codex-sidebar-native.dll"), binary)
+                    .map_err(|_| "cannot embed Codex route switch addon")?;
+                println!("cargo:rustc-cfg=cca_codex_route_switch");
+            } else if env::var("PROFILE").as_deref() == Ok("release") {
+                return Err("build the matching x64 desktop plugin with npm run tauri:build");
             }
         }
         for placement in &portal.requested_host_placements {

@@ -49,12 +49,39 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
   function createRouteEvents({ fs, path, targets, trusted, channel, changed, onSubscribe }) {
     const windows = new Map();
     const watchers = [];
-    let timer, watching = false, reattach = false;
+    let timer, watching = false, reattach = false, failed = false;
+    let sources = [], revision;
+
+    // A directory event can refer to the watch root itself, including its
+    // creation before subscribe(). Ignore directory mtime and unrelated files.
+    // Only keep local metadata, never read the credentials or send paths.
+    function routeRevision() {
+      try {
+        const state = [];
+        const stat = file => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+        for (const [dir, match] of sources) {
+          let parent = dir, root = stat(parent);
+          while (!root && path.dirname(parent) !== parent) {
+            parent = path.dirname(parent);
+            root = stat(parent);
+          }
+          state.push([parent, String(root?.dev), String(root?.ino)]);
+          if (parent !== dir || !root) continue;
+          for (const file of fs.readdirSync(dir).filter(name => match(name.toLowerCase())).sort()) {
+            const info = stat(path.join(dir, file));
+            if (info) state.push([file, String(info.ino), String(info.size), String(info.mtimeNs), String(info.ctimeNs)]);
+          }
+        }
+        return JSON.stringify(state);
+      } catch { return null; }
+    }
 
     function stop() {
       clearTimeout(timer);
       watching = false;
-      reattach = false;
+      reattach = failed = false;
+      sources = [];
+      revision = null;
       for (const watcher of watchers.splice(0)) watcher.close();
     }
 
@@ -70,11 +97,17 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       }
     }
 
-    function schedule() {
+    function schedule(reconcile = false) {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        // Also covers a newly created config directory or a replaced profile library.
-        if (reattach) start();
+        const next = routeRevision();
+        if (!failed && next === revision && (next !== null || reconcile)) {
+          reattach = false;
+          return;
+        }
+        revision = next;
+        // A silent change during registration can also create a profile directory.
+        if (reattach || reconcile) start();
         notify();
       }, 120);
       timer.unref?.();
@@ -89,8 +122,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
           if (!dirs.has(dir)) dirs.set(dir, []);
           dirs.get(dir).push(match);
         }
-        for (const [dir, match] of targets()) {
-          if (!dir || !path.isAbsolute(dir)) continue;
+        sources = targets().filter(([dir]) => dir && path.isAbsolute(dir));
+        revision = routeRevision();
+        for (const [dir, match] of sources) {
           let current = path.resolve(dir);
           if (fs.existsSync(current)) add(current, match);
           // Watch the nearest existing parent for directory creation/removal.
@@ -114,9 +148,12 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
             if (!file || checks.some(match => match(String(file).toLowerCase(), kind))) schedule();
           });
           watchers.push(watcher);
-          watcher.on("error", () => { reattach = true; schedule(); });
+          watcher.on("error", () => { failed = reattach = true; schedule(); });
         }
         watching = watchers.length > 0;
+        // macOS can miss a change made immediately after fs.watch returns.
+        // Reconcile once per attachment, then rely solely on native events.
+        if (watching && revision !== null) schedule(true);
       } catch {
         // Let the next explicit read try again if watches are unavailable.
         stop();

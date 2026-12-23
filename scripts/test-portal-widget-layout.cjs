@@ -295,6 +295,43 @@ test("settings use the same inline editor in each state and never submit on badg
   assert.equal(refreshes,5);
 });
 
+test("route watches reconcile a missed first write and ignore stale directory events", async t => {
+  const { EventEmitter } = require("node:events");
+  const { routeWindow } = require("./portal-main-fixture.cjs");
+  const { createRouteEvents } = require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "cca-route-attach-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const dir = path.join(temp, "profile");
+  fs.mkdirSync(dir);
+  const file = path.join(dir, "route.json");
+  fs.writeFileSync(file, "{}");
+  const events = new Map();
+  const host = routeWindow(t);
+  const routes = createRouteEvents({
+    fs: { ...fs, watch(root, opts, receive) {
+      events.set(root, receive);
+      return Object.assign(new EventEmitter(), { close() { events.delete(root); } });
+    } },
+    path, trusted: () => true, channel: "changed",
+    targets: () => [[dir, name => name === "route.json"]],
+  });
+  assert.equal(routes.subscribe(host.event), true);
+  // No callback for this write. It happened before native event delivery started.
+  fs.writeFileSync(file, '{"slot":"provider"}');
+  assert.deepEqual(await host.next(), ["changed"]);
+  fs.writeFileSync(path.join(dir, "history.jsonl"), "{}");
+  events.get(temp)("rename", "profile");
+  events.get(dir)("rename", null);
+  events.get(dir)("change", "route.json");
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.deepEqual(host.messages, []);
+  fs.unlinkSync(file);
+  events.get(dir)("rename", "route.json");
+  assert.deepEqual(await host.next(), ["changed"]);
+  host.event.sender.emit("destroyed");
+  assert.equal(events.size, 0);
+});
+
 test("verification follows the live destination and credential, never a balance response", async () => {
   const { createRouteVerifier } = require("../crates/adapters/shared/portal-main-helpers.cjs");
   const digest = "a".repeat(64);
