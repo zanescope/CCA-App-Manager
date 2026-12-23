@@ -20,7 +20,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::WebviewWindow;
+use tauri::{Listener, WebviewWindow};
 
 struct Stopped;
 impl ProcessProbe for Stopped {
@@ -212,46 +212,72 @@ pub fn run_verification() {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.any_thread();
-    let app = configure(builder, state)
-        .setup(move |app| {
-            let builder = tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("M3B isolated verification")
-            .inner_size(1080., 760.)
-            .incognito(true);
-            #[cfg(windows)]
-            let builder = builder.data_directory(profile);
-            let window = builder.build()?;
-            let (endpoint, count, server) = loopback::start();
-            let count: Arc<AtomicUsize> = count;
-            thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    verify(&window, &endpoint, &count);
-                    server.join().unwrap();
-                    let runs = desktop::verify(&window);
-                    let record = fs::read_to_string(audit).unwrap();
-                    assert_eq!(record.matches("verify-evidence").count(), 1 + runs);
-                    assert!(!record.contains(loopback::KEY));
-                    assert!(!record.contains(desktop::CONTROL_KEY));
-                    assert!(!record.contains("fixture-private"));
-                }));
-                let _ = result_tx.send(result);
-                #[cfg(windows)]
-                let _ = window.close();
-                #[cfg(target_os = "macos")]
-                {
-                    use tauri::Manager;
-                    window.app_handle().exit(0);
+    // A second Builder::setup would replace the application's progress observer.
+    // Start after the real setup and prove that cancellation isn't relying on polling.
+    let app = configure(builder, state).build(context).unwrap();
+    let mut start = Some(move |app: &tauri::AppHandle| {
+        let (progress_tx, progress_rx) = mpsc::sync_channel(1);
+        app.listen("cca://operation-progress", move |event| {
+            let progress: Value = serde_json::from_str(event.payload()).unwrap();
+            if progress["operationKind"] == "verify-evidence" && progress["cancellable"] == true {
+                let _ = progress_tx.try_send(());
+            }
+        });
+        let builder = tauri::WebviewWindowBuilder::new(
+            app,
+            "main",
+            tauri::WebviewUrl::App("index.html".into()),
+        )
+        .title("M3B isolated verification")
+        .inner_size(1080., 760.)
+        .incognito(true);
+        #[cfg(windows)]
+        let builder = builder.data_directory(profile);
+        // WKWebView queues scripts before navigation commits, but drops their callbacks.
+        let (loaded_tx, loaded_rx) = mpsc::sync_channel(1);
+        let window = builder
+            .on_page_load(move |_, payload| {
+                if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                    let _ = loaded_tx.try_send(());
                 }
-            });
-            Ok(())
-        })
-        .build(context)
-        .unwrap();
-    assert_eq!(app.run_return(|_, _| {}), 0);
+            })
+            .build()
+            .unwrap();
+        let (endpoint, count, server) = loopback::start();
+        let count: Arc<AtomicUsize> = count;
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loaded_rx
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("verification page did not finish loading");
+                verify(&window, &endpoint, &count);
+                progress_rx
+                    .try_recv()
+                    .expect("missing verification progress event");
+                server.join().unwrap();
+                let runs = desktop::verify(&window);
+                let record = fs::read_to_string(audit).unwrap();
+                assert_eq!(record.matches("verify-evidence").count(), 1 + runs);
+                assert!(!record.contains(loopback::KEY));
+                assert!(!record.contains(desktop::CONTROL_KEY));
+                assert!(!record.contains("fixture-private"));
+            }));
+            let _ = result_tx.send(result);
+            #[cfg(windows)]
+            let _ = window.close();
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::Manager;
+                window.app_handle().exit(0);
+            }
+        });
+    });
+    let code = app.run_return(move |handle, event| {
+        if matches!(event, tauri::RunEvent::Ready) {
+            start.take().expect("single Ready event")(handle);
+        }
+    });
+    assert_eq!(code, 0);
     if let Err(error) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
         std::panic::resume_unwind(error);
     }

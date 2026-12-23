@@ -5,12 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, ExitRequestApi, Manager, Runtime, WebviewWindow};
+use tokio::sync::oneshot;
 use webview2_com::{
     BrowserProcessExitedEventHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2Environment5,
 };
 use windows_core::Interface;
 
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+// The window and single-instance lock are already gone during normal teardown.
+// A busy runtime can keep its GPU process alive for tens of seconds after close.
+// This ceiling is only for a lost notification. Never infer release from elapsed time.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(45);
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 thread_local! {
@@ -34,57 +38,47 @@ pub(super) fn detach() {
     SUBSCRIPTION.with(|subscription| drop(subscription.take()));
 }
 
-#[derive(Default, PartialEq, Debug)]
+#[derive(Default, Debug)]
 enum State {
     #[default]
     Unavailable,
     Watching,
-    Waiting(i32),
+    Waiting(oneshot::Sender<()>),
     Released,
     TimedOut,
 }
 
+enum ExitDecision {
+    Proceed,
+    KeepWaiting,
+    StartWaiting(oneshot::Receiver<()>),
+}
+
 impl State {
-    fn request_exit(&mut self, code: i32) -> ExitDecision {
-        match *self {
+    fn request_exit(&mut self) -> ExitDecision {
+        match self {
             Self::Watching => {
-                *self = Self::Waiting(code);
-                ExitDecision::StartWaiting
+                let (tx, rx) = oneshot::channel();
+                *self = Self::Waiting(tx);
+                ExitDecision::StartWaiting(rx)
             }
             Self::Waiting(_) => ExitDecision::KeepWaiting,
             _ => ExitDecision::Proceed,
         }
     }
 
-    fn released(&mut self) -> Option<i32> {
-        match std::mem::replace(self, Self::Released) {
-            Self::Waiting(code) => Some(code),
-            _ => None,
+    fn released(&mut self) {
+        if let Self::Waiting(tx) = std::mem::replace(self, Self::Released) {
+            let _ = tx.send(());
         }
     }
-
-    fn time_out(&mut self) -> Option<i32> {
-        let Self::Waiting(code) = *self else {
-            return None;
-        };
-        *self = Self::TimedOut;
-        Some(code)
-    }
-}
-
-#[derive(PartialEq, Debug)]
-enum ExitDecision {
-    Proceed,
-    StartWaiting,
-    KeepWaiting,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct BrowserRelease(Arc<Mutex<State>>);
 
 impl BrowserRelease {
-    pub(super) fn watch<R: Runtime>(&self, app: &AppHandle<R>, window: &WebviewWindow<R>) {
-        let app = app.clone();
+    pub(super) fn watch<R: Runtime>(&self, window: &WebviewWindow<R>) {
         let state = Arc::clone(&self.0);
         let registered = window.with_webview(move |view| {
             let Ok(environment) = view.environment().cast::<ICoreWebView2Environment5>() else {
@@ -93,10 +87,8 @@ impl BrowserRelease {
             };
             let callback_state = Arc::clone(&state);
             let callback = BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
-                let code = callback_state.lock().unwrap().released();
-                if let Some(code) = code {
-                    app.exit(code);
-                }
+                // Do not re-enter the event loop or close the environment from its COM callback.
+                callback_state.lock().unwrap().released();
                 Ok(())
             }));
             let mut token = 0;
@@ -120,14 +112,13 @@ impl BrowserRelease {
         api: &ExitRequestApi,
         code: Option<i32>,
     ) {
-        let decision = self.0.lock().unwrap().request_exit(code.unwrap_or(0));
-        if decision == ExitDecision::Proceed {
-            return;
-        }
+        let decision = self.0.lock().unwrap().request_exit();
+        let released = match decision {
+            ExitDecision::Proceed => return,
+            ExitDecision::KeepWaiting => return api.prevent_exit(),
+            ExitDecision::StartWaiting(rx) => rx,
+        };
         api.prevent_exit();
-        if decision == ExitDecision::KeepWaiting {
-            return;
-        }
         // An explicit exit can arrive before the window has closed its controller.
         if code.is_some() {
             if let Some(window) = app.get_webview_window(super::LABEL) {
@@ -135,23 +126,27 @@ impl BrowserRelease {
             }
         }
         let app = app.clone();
-        let state = Arc::clone(&self.0);
+        let release = self.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(RELEASE_TIMEOUT).await;
-            let code = state.lock().unwrap().time_out();
-            if let Some(code) = code {
-                app.exit(code);
-            }
+            release.wait_for_browser(released, RELEASE_TIMEOUT).await;
+            app.exit(code.unwrap_or(0));
         });
+    }
+
+    async fn wait_for_browser(&self, released: oneshot::Receiver<()>, limit: Duration) {
+        if !matches!(tokio::time::timeout(limit, released).await, Ok(Ok(()))) {
+            let mut state = self.0.lock().unwrap();
+            // A release racing the deadline still authorizes cleanup.
+            if matches!(*state, State::Waiting(_)) {
+                *state = State::TimedOut;
+            }
+        }
     }
 
     pub(super) fn clean(&self, directory: &mut tempfile::TempDir) {
         // This function owns deletion, including the decision to leave an in-use profile alone.
         directory.disable_cleanup(true);
-        if !matches!(
-            *self.0.lock().unwrap(),
-            State::Released | State::Unavailable
-        ) {
+        if !matches!(*self.0.lock().unwrap(), State::Released) {
             eprintln!("The local status page exited before WebView2 confirmed profile release.");
             return;
         }
@@ -174,24 +169,59 @@ impl BrowserRelease {
 mod tests {
     use super::*;
 
-    #[test]
-    fn browser_event_releases_a_pending_exit_once_with_its_original_code() {
-        let mut state = State::Watching;
-        assert_eq!(state.request_exit(7), ExitDecision::StartWaiting);
-        assert_eq!(state.request_exit(0), ExitDecision::KeepWaiting);
-        assert_eq!(state.released(), Some(7));
-        assert_eq!(state.time_out(), None);
-        assert_eq!(state.request_exit(7), ExitDecision::Proceed);
+    fn watching() -> (BrowserRelease, oneshot::Receiver<()>) {
+        let release = BrowserRelease(Arc::new(Mutex::new(State::Watching)));
+        let ExitDecision::StartWaiting(rx) = release.0.lock().unwrap().request_exit() else {
+            panic!("first exit must wait");
+        };
+        (release, rx)
+    }
+
+    #[tokio::test]
+    async fn one_browser_event_unblocks_only_the_first_exit_and_retires_its_profile() {
+        let mut profile = tempfile::tempdir().unwrap();
+        let (release, rx) = watching();
+        assert!(matches!(
+            release.0.lock().unwrap().request_exit(),
+            ExitDecision::KeepWaiting
+        ));
+        release.0.lock().unwrap().released();
+        release.wait_for_browser(rx, RELEASE_TIMEOUT).await;
+        assert!(matches!(
+            release.0.lock().unwrap().request_exit(),
+            ExitDecision::Proceed
+        ));
+        release.clean(&mut profile);
+        assert!(!profile.path().exists());
     }
 
     #[test]
-    fn timed_out_browser_never_loses_its_in_use_profile() {
+    fn release_before_exit_needs_no_timer() {
+        let mut state = State::Watching;
+        state.released();
+        assert!(matches!(state.request_exit(), ExitDecision::Proceed));
+    }
+
+    #[tokio::test]
+    async fn timeout_or_failed_subscription_never_deletes_an_unconfirmed_profile() {
+        let (release, rx) = watching();
+        release.wait_for_browser(rx, Duration::ZERO).await;
+        assert!(matches!(*release.0.lock().unwrap(), State::TimedOut));
+        for unavailable in [release, BrowserRelease::default()] {
+            let mut profile = tempfile::tempdir().unwrap();
+            unavailable.clean(&mut profile);
+            assert!(profile.path().is_dir());
+            profile.close().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_notification_before_cleanup_can_still_release_the_directory() {
+        let (release, rx) = watching();
+        release.wait_for_browser(rx, Duration::ZERO).await;
+        release.0.lock().unwrap().released();
         let mut profile = tempfile::tempdir().unwrap();
-        let path = profile.path().to_path_buf();
-        let state = BrowserRelease(Arc::new(Mutex::new(State::Waiting(0))));
-        assert_eq!(state.0.lock().unwrap().time_out(), Some(0));
-        state.clean(&mut profile);
-        assert!(path.is_dir());
-        std::fs::remove_dir(path).unwrap();
+        release.clean(&mut profile);
+        assert!(!profile.path().exists());
     }
 }

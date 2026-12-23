@@ -1,5 +1,6 @@
 //! Local HTTP fixtures for the bundled verification WebView. No production IPC is stubbed.
 use super::{evaluate, loopback};
+use cca_app_manager_lib::AppState;
 use serde_json::{json, Value};
 use std::{
     net::TcpListener,
@@ -10,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 
 pub const CONTROL_KEY: &str = "SYNTHETIC_CONTROL_KEY";
 const SIGNATURE: &str = "Afixture-private-signature";
@@ -231,6 +232,11 @@ fn reply(method: &str, path: &str, b: Value) -> (u16, Value) {
 }
 
 pub fn verify(window: &WebviewWindow) -> usize {
+    // Give the real progress bar a competing cancellable task, as on a slow startup.
+    // Only the operation guard is needed here. No external catalog request is made.
+    let app = window.state::<AppState>();
+    let tracker = &app.coordinator.operation_tracker;
+    let background = tracker.enter("catalog-fetch", "", workbench::OperationPhase::Preparing);
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     let control = TcpListener::bind("127.0.0.1:0").unwrap();
     // Deliberately withhold a response until cancellation. Do not rely on a
@@ -313,6 +319,15 @@ pub fn verify(window: &WebviewWindow) -> usize {
     assert_eq!(state["done"], true, "desktop timeout: {state}");
     assert!(state["error"].is_null(), "desktop assertion: {state}");
     assert!(held.is_some());
+    assert!(
+        tracker
+            .snapshot()
+            .operations
+            .iter()
+            .any(|op| { op.operation_kind == "catalog-fetch" && op.cancellable }),
+        "cancelling verification must not cancel catalog discovery"
+    );
+    drop(background);
     assert_eq!(
         pending.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

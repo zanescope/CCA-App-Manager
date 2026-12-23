@@ -354,6 +354,12 @@ pub fn configure_local_portal<R: Runtime>(
         .manage(services)
         .manage(Lease(Mutex::new(Instant::now())))
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label() == LABEL && matches!(event, tauri::WindowEvent::Destroyed) {
+                // No window remains to receive another activation. A new portal can open
+                // with its own temporary profile while this WebView2 environment drains.
+                tauri_plugin_single_instance::destroy(window.app_handle());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if crate::evaluate_quit_block(&window.state::<AppState>()).is_some() {
                     api.prevent_close();
@@ -380,24 +386,25 @@ pub fn create_window<R: Runtime>(
     let services = app.state::<ConnectionIpcState>();
     let title = portal::enabled_portal(&services.flavor, target.client)
         .map_or("CCA", |p| p.display_name.as_str());
-    let profile = BrowserProfile {
-        directory: tempfile::Builder::new().prefix("cca-portal-").tempdir()?,
-        #[cfg(windows)]
-        release: windows_profile::BrowserRelease::default(),
-    };
+    let directory = tempfile::Builder::new().prefix("cca-portal-").tempdir()?;
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
         .title(title)
         .inner_size(470., 530.)
         .min_inner_size(320., 320.)
         .incognito(true)
-        .data_directory(profile.directory.path().join("webview"))
+        .data_directory(directory.path().join("webview"))
         .devtools(false)
         .disable_drag_drop_handler()
         .on_navigation(trusted_page)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build()?;
+    let profile = BrowserProfile {
+        directory,
+        #[cfg(windows)]
+        release: windows_profile::BrowserRelease::default(),
+    };
     #[cfg(windows)]
-    profile.release.watch(app, &window);
+    profile.release.watch(&window);
     app.manage(Mutex::new(Some(profile)));
     Ok(window)
 }

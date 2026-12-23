@@ -162,7 +162,12 @@ async ({ target, control, key, controlKey, pending }) => {
     await press("确认预算并核验");
     state.cancelling = true;
     await wait(() => state.connected && base().disabled && !secret().value, "pending verification");
-    await press("取消此操作");
+    // Other startup operations can have a cancel button at the same time.
+    await wait(() => all(".op-progress-cancel").length >= 2, "concurrent cancel buttons");
+    const cancel = () => all(".op-progress-toast")
+      .find(toast => toast.querySelector('[role="status"]')?.textContent.includes("深度核验"))
+      ?.querySelector(".op-progress-cancel");
+    await click(cancel, "verification cancel");
     await wait(() => !base().disabled && one(".verify-unified-card [role=alert]")?.innerText.includes("取消"), "cancelled state");
     assert(!report() && !budget(), "cancelled run retained a report or quote");
     state.cancelling = false;

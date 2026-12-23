@@ -244,6 +244,10 @@ fn run_window(case: String) {
     let services = ConnectionIpcState::new(flavor, Box::new(vault)).with_portal_account(account);
     let builder = tauri::Builder::default()
         .any_thread()
+        // Exercise the real single-instance lock using the process-specific identifier above.
+        .plugin(tauri_plugin_single_instance::init(|_, _, _| {
+            panic!("unexpected second activation of the isolated test portal");
+        }))
         .manage(PortalDesktop::new(None, |_| {
             panic!("test unexpectedly launched an external URL")
         }));

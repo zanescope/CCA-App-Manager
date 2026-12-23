@@ -58,10 +58,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
-    # Hosted Apple Silicon jobs can be cancelled before GitHub assigns a runner.
-    # Keep the matrix key stable for retries and run the same checks on Intel.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.run_attempt > 1 && 'macos-15-intel' || matrix.os }}
+        os: [ubuntu-24.04, windows-latest, macos-latest, macos-26-intel]
+    # Retrying a queued Apple Silicon job must still exercise Apple Silicon.
+    runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
@@ -84,6 +83,16 @@ jobs:
       - run: npm run build
       - run: npm run test:privacy
       - run: cargo fmt --all -- --check
+      - name: Exercise native WKWebView with the bundled verification UI
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          expected=arm64
+          if [[ "${{ matrix.os }}" == *-intel ]]; then expected=x86_64; fi
+          echo "Native architecture: $(uname -m)"
+          test "$(uname -m)" = "$expected"
+          cargo test --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview -- --run-wkwebview
       - id: lint
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       - name: Run cargo test --workspace --locked
@@ -119,9 +128,11 @@ jobs:
           set -euo pipefail
           npm run tauri:build -- --bundles app --ci -- --locked
           node scripts/check-macos-bundle.mjs --arch "$(uname -m)" target/release/bundle/macos/*.app
-      - name: Check the opt-in WKWebView main-thread harness
-        if: runner.os == 'macOS'
-        run: cargo check --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview
+      - name: Exercise WebView2 cancellation and per-window profile cleanup
+        if: runner.os == 'Windows'
+        env:
+          CCA_FLAVOR_CONFIG: ${{ github.workspace }}/src-tauri/tests/fixtures/portal-locked.json
+        run: cargo test --locked -p cca-app-manager --features tauri/custom-protocol --test deep_verification_webview --test local_portal_webview --no-fail-fast -- --ignored --test-threads=1
       - name: Test Antigravity DOM in headless Edge
         if: runner.os == 'Windows'
         run: npm run test:dom-edge

@@ -257,7 +257,9 @@ Claude Desktop 的 macOS 自动发现覆盖 `/Applications` 和 `~/Applications`
 
 2026-12-05 更新的根目录人工验收 EXE 使用三端合成发行配置，包含 New API、Sub2API 只读额度和 Codex 原侧栏独立核验修复。Windows x64 本地未签名构建为 21,819,904 字节，SHA-256 为 `603e20d2e3ac0cdc0416586ac99842e530a2d610ec1d86f9e55f1e720735f521`。隔离 WebView2 实际导出 Codex 兼容包、Claude 连接器、Antigravity App 插件和 IDE VSIX。取消 Codex 原侧栏预览后三份目标文件摘要一致，导出期间 WebView2 外部请求为零。实际导出的 Codex 侧栏页面通过七项 Chromium 鼠标与焦点回归。另用省略余额端点的独立发行配置验收安装策略。[Windows 本机收尾记录](../acceptance/windows-m3a-closeout.json)
 
-兼容用的 Windows 轻量状态页在关闭时等待独立 WebView2 环境的 `BrowserProcessExited` 事件，再清理该页临时配置目录。等待超过 10 秒时保留尚未释放的目录并记录错误。读取状态、取消预览、确认切回官方与确认切至保存的线路共四条真实路径，通过一次单独复验和两轮并发复验，退出后对应目录均已删除。[WebView2 进程事件](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-related-events#clearing-the-user-data-folder) · [Windows 本机收尾记录](../acceptance/windows-m3a-closeout.json)
+Windows 轻量状态页使用独立的临时配置目录。窗口销毁时先释放该页的单实例锁，用户可以立即重新打开。旧进程继续处理 WebView2 消息，收到 [`BrowserProcessExited`](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2environment5#add_browserprocessexited) 后才清理自己的目录。高负载时，窗口关闭和浏览器子进程全部退出可能相隔数十秒。监听失败或等待 45 秒后仍未确认释放，进程会记录错误并保留目录，避免误删仍在使用的文件。
+
+原生窗口回归覆盖读取状态、取消预览、确认切回官方和切至保存的线路。每个子进程使用独立的临时目录和单实例标识，父测试在子进程退出后检查配置目录已删除。核验窗口另外通过本地回环服务并发显示两项可取消任务，确保只有选中的请求被取消。
 
 前一版 Windows x64 人工验收 EXE 为 21,782,528 字节，SHA-256 为 `d6cd1c5a198d63114eafe2db943ca7bc303a95749f278620dbc0a9232180ab8a`，包含轻量状态页关闭修复。此前的 21,746,176 字节构建 SHA-256 为 `9914cff14bbf7056e9974d6606dd0546f1430a83b2fc8e68116ea39afef4c117`，包含 Antigravity App `2.38.0` 的面板入口和线路边界说明。更早一版的同体积产物 SHA-256 为 `2d715eb263ece925fb12bd72614b36a07d9d74db0ec1af6ff6f46db8e207175c`。[Windows 本机收尾记录](../acceptance/windows-m3a-closeout.json)
 
