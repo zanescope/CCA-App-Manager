@@ -257,6 +257,21 @@
     renderSnapshot(lastSnap);
   });
 
+  ipc.on?.('cca:ag-portal:route-changed', (_event, route) => {
+    if (!route || !lastSnap?.hasBalanceHelper || busy) return;
+    if (pendingSwitch) {
+      pendingSwitch = null;
+      noteText = '线路配置已变化，请重新确认';
+    }
+    if (lastSnap.routeRestartCount !== route.routeRestartCount || lastSnap.activeSlot !== route.activeSlot) {
+      concealBalance();
+      scheduleManagerRefresh();
+    }
+    // Preserve the privacy guard's snapshot identity on a profile-only change.
+    Object.assign(lastSnap, route);
+    renderSnapshot(lastSnap);
+  });
+
   function maskedSnapshot(snap) {
     return { ...snap, amountMasked: true, amountDisplay: null, balanceUpdatedAt: null };
   }
@@ -316,7 +331,6 @@
     const reqSeq = ++activeSeq;
     const autoBalance = querySaved && focused && !document.hidden;
     if (autoBalance) managerRequest = reqSeq;
-    if (autoBalance) balanceSchedule.record(reason);
     const snap = await ipc.invoke('cca:ag-portal:snapshot', {
       includeAmount: Boolean(includeAmount), autoBalance,
       ...(reason === 'manual' && { manual: true }),
@@ -324,6 +338,8 @@
     }).catch(() => null);
     if (managerRequest === reqSeq) managerRequest = 0;
     if (reqSeq !== activeSeq) return null;
+    if (autoBalance) balanceSchedule.record(reason, snap?.autoRetryMs);
+    const validRoute = snap && snap.ok !== false && ['official', 'provider'].includes(snap.activeSlot);
     if (snap?.stale && snap.switchProgress && (!busy || resumeTimer)) {
       // Only a renderer that missed the original invoke needs to recheck.
       // These local snapshots request neither a balance nor the credential.
@@ -351,7 +367,7 @@
       scheduleManagerRefresh();
       return null;
     }
-    if (!snap || snap.ok === false || !['official', 'provider'].includes(snap.activeSlot)) {
+    if (!validRoute) {
       snapshotUnavailable = true;
       if (pendingSwitch) noteText = '';
       pendingSwitch = null;
@@ -565,7 +581,7 @@
       noteText = '';
       errorText = '';
       if (lastSnap) renderSnapshot(lastSnap);
-      return refresh(false, true);
+      return refresh(false, true, 'open');
     },
     onRefresh: () => {
       if (busy) return null;

@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { runPortalPreload } = require("./portal-preload-fixture.cjs");
-const { loadPortalMainSource } = require("./portal-main-fixture.cjs");
+const { loadPortalMainSource, routeWindow } = require("./portal-main-fixture.cjs");
 const portalMain = require('../crates/adapters/antigravity/src/portal/main.cjs');
 
 test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly without touching OAuth', async () => {
@@ -516,15 +516,16 @@ async function preloadFixture(t, invoke, clipboard, clock) {
   t.after(() => window.happyDOM.close());
   clock?.install(window);
   let adapter, state;
+  const listeners = new Map();
   const source = fs.readFileSync(path.join(__dirname, '../crates/adapters/antigravity/src/portal/preload.js'), 'utf8');
   runPortalPreload(source, {
     window, document: window.document, navigator: { clipboard }, Date: clock || Date,
-    ipcRenderer: { invoke },
+    ipcRenderer: { invoke, on: (channel, listener) => listeners.set(channel, listener) },
     createCcaUnifiedPortalWidget: (options) => { adapter = options; },
   });
   adapter.onMounted({ render: (next) => { state = next; } });
   await new Promise(resolve => setImmediate(resolve));
-  return { adapter, window, state: () => state };
+  return { adapter, window, state: () => state, listeners };
 }
 
 test('Antigravity masks on blur, ignores late reveals and recovers from unavailable IPC', async t => {
@@ -1178,6 +1179,206 @@ function managerClock() {
     hasRefresh: () => [...timers.values()].some(timer => timer.at - time > 1000),
   };
 }
+
+test('Antigravity joins balance reads across windows without letting a route-only snapshot revoke them', async t => {
+  const handlers = new Map();
+  const pending = Promise.withResolvers();
+  let calls = 0, now = 0;
+  portalMain.createRuntime({
+    config: managerConfig(t), electron: { ipcMain: { handle: (name, fn) => handlers.set(name, fn) } },
+    isPrivacyHidden: () => false, now: () => now,
+    readBalance: () => ++calls === 1 ? pending.promise : { identity: 'b'.repeat(64), amountCny: 7 },
+  }).install();
+  const a = routeWindow(t).event, b = routeWindow(t).event;
+  const snapshot = handlers.get('cca:ag-portal:snapshot');
+  const canDisplay = handlers.get('cca:ag-portal:can-display');
+  const first = snapshot(a, { autoBalance: true });
+  const second = snapshot(b, { autoBalance: true });
+  assert.equal((await snapshot(b)).amountMasked, true);
+  now = 240;
+  pending.resolve({ identity: 'a'.repeat(64), amountCny: 15 });
+  for (const result of await Promise.all([first, second])) {
+    assert.equal(result.amountDisplay, '¥15.00');
+    assert.equal(result.autoRetryMs, 299760);
+  }
+  assert.equal(calls, 1);
+  await snapshot(b);
+  assert.equal(canDisplay(a, 0), true);
+  now += 5000;
+  assert.equal((await snapshot(b, { autoBalance: true, manual: true })).amountDisplay, '¥7.00');
+  assert.equal(canDisplay(a, 0), false, 'a different account cannot keep the old amount visible');
+  assert.equal(canDisplay(b, 0), true);
+  assert.equal(calls, 2);
+});
+
+test('Antigravity drops a pending balance across a privacy transition even after visibility returns', async t => {
+  const pending = Promise.withResolvers();
+  let hidden = false;
+  const runtime = portalMain.createRuntime({
+    config: managerConfig(t), isPrivacyHidden: () => hidden, readBalance: () => pending.promise,
+  });
+  const first = runtime.querySnapshot({ autoBalance: true });
+  hidden = true;
+  assert.equal((await runtime.querySnapshot()).amountMasked, true);
+  hidden = false;
+  pending.resolve({ identity: 'a'.repeat(64), amountCny: 12 });
+  assert.equal((await first).stale, true);
+  assert.equal((await runtime.querySnapshot({ autoBalance: true })).amountDisplay, null);
+});
+
+test('Antigravity route watch updates saved profiles during a balance read without treating them as live', async t => {
+  const config = managerConfig(t);
+  const handlers = new Map();
+  const pending = Promise.withResolvers();
+  let probes = 0;
+  const runtime = portalMain.createRuntime({
+    config, electron: { ipcMain: { handle: (name, fn) => handlers.set(name, fn) } },
+    isPrivacyHidden: () => false,
+    readBalance: () => { probes++; return pending.promise; },
+  });
+  runtime.install();
+  const host = routeWindow(t);
+  const snapshot = handlers.get('cca:ag-portal:snapshot');
+  const initial = await snapshot(host.event);
+  assert.equal(initial.hasProviderConfig, true);
+  const balance = snapshot(host.event, { autoBalance: true });
+  fs.writeFileSync(config.routeStatePath, JSON.stringify({ slot: 'provider' }));
+  const [channel, update] = await host.next();
+  assert.equal(channel, 'cca:ag-portal:route-changed');
+  assert.equal(update.activeSlot, 'official');
+  assert.equal(update.hasProviderConfig, false);
+  assert.doesNotMatch(JSON.stringify(update), /secretRef|gatewayUrl|amount|identity/);
+  pending.resolve({ identity: 'a'.repeat(64), amountCny: 15 });
+  const result = await balance;
+  assert.equal(result.hasProviderConfig, false);
+  assert.equal(result.amountDisplay, '¥15.00');
+  assert.equal(probes, 1);
+  host.event.sender.emit('destroyed');
+  fs.writeFileSync(config.routeStatePath, JSON.stringify({ slot: 'provider', gatewayUrl: 'https://example.com', secretRef: 'ref' }));
+  const reopened = await snapshot(routeWindow(t).event);
+  assert.equal(reopened.hasProviderConfig, true);
+  assert.equal(reopened.activeSlot, 'official');
+});
+
+test('Antigravity reconciles edits made while the route watch was unavailable', async t => {
+  const config = managerConfig(t);
+  const handlers = new Map();
+  const host = routeWindow(t);
+  portalMain.createRuntime({
+    config, electron: { ipcMain: { handle: (name, fn) => handlers.set(name, fn) } },
+    isPrivacyHidden: () => false,
+  }).install();
+  const snapshot = () => handlers.get('cca:ag-portal:snapshot')(host.event);
+  const unavailable = t.mock.method(fs, 'watch', () => { throw new Error('watch unavailable'); });
+  assert.equal((await snapshot()).hasProviderConfig, true);
+  fs.writeFileSync(config.routeStatePath, '{}');
+  unavailable.mock.restore();
+  assert.equal((await snapshot()).hasProviderConfig, false);
+});
+
+test('Antigravity route notifications update the user fallback and cancel an outdated preview without a probe', async t => {
+  const config = managerConfig(t);
+  fs.unlinkSync(config.routeStatePath);
+  let probes = 0;
+  const handlers = new Map();
+  const runtime = portalMain.createRuntime({
+    config, electron: { ipcMain: { handle: (name, fn) => handlers.set(name, fn) } },
+    isPrivacyHidden: () => false,
+    readBalance: async () => { probes++; return { identity: 'a'.repeat(64), amountCny: 8 }; },
+  });
+  runtime.install();
+  const host = routeWindow(t);
+  const { adapter, state, listeners } = await preloadFixture(t,
+    async (channel, opts) => handlers.get(channel)?.(host.event, opts));
+  const receive = async () => {
+    const [channel, route] = await host.next();
+    listeners.get(channel)({}, route);
+  };
+  assert.equal(state().activeSlot, 'official');
+  fs.writeFileSync(config.userConfigPath, JSON.stringify({ gateway: { enabled: true, url: 'https://example.com' } }));
+  await receive();
+  assert.equal(state().activeSlot, 'provider');
+  adapter.onSwitch();
+  assert.equal(state().confirmPending, true);
+  fs.unlinkSync(config.userConfigPath);
+  await receive();
+  assert.equal(state().activeSlot, 'official');
+  assert.equal(state().confirmPending, false);
+  assert.equal(probes, 1);
+});
+
+test('Antigravity reuses the route across time and focus but respects privacy and manual refresh', async t => {
+  const config = managerConfig(t);
+  const clock = managerClock();
+  let reads = 0, hidden = false;
+  const readFile = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === config.routeStatePath) reads++;
+    return readFile(file, ...args);
+  });
+  const runtime = portalMain.createRuntime({
+    config, now: clock.now, isPrivacyHidden: () => hidden,
+    readBalance: async () => ({ identity: 'b'.repeat(64), amountCny: 7 }),
+  });
+  const { adapter, state, window } = await preloadFixture(t, async (name, args) => {
+    if (name.endsWith('snapshot')) return runtime.querySnapshot(args);
+  }, undefined, clock);
+  const initial = reads;
+  assert.equal(initial, 1);
+  await adapter.onOpen();
+  assert.equal(state().remainingText, '¥7.00');
+  adapter.onOpenChange(false);
+  hidden = true;
+  await clock.advance(30_000);
+  await adapter.onOpen();
+  assert.equal(reads, initial);
+  assert.equal(state().showBalance, false);
+  adapter.onOpenChange(false);
+  await clock.advance(86_400_000);
+  await adapter.onOpen();
+  assert.equal(reads, initial);
+  await adapter.onRefresh();
+  assert.equal(reads, initial + 1);
+  adapter.onOpenChange(false);
+  window.dispatchEvent(new window.Event('blur'));
+  window.dispatchEvent(new window.Event('focus'));
+  await adapter.onOpen();
+  assert.equal(reads, initial + 1);
+});
+
+test('Antigravity schedules from the host attempt after IPC latency, including a failed first probe', async t => {
+  const clock = managerClock();
+  const start = Promise.withResolvers();
+  const attempts = [];
+  const runtime = portalMain.createRuntime({
+    config: managerConfig(t), now: clock.now, isPrivacyHidden: () => false,
+    readBalance: async () => {
+      attempts.push(clock.now());
+      return attempts.length === 1 ? null : { identity: 'e'.repeat(64), amountCny: 5 };
+    },
+  });
+  const { adapter, state } = await preloadFixture(t, async (name, opts) => {
+    if (name.endsWith('snapshot')) {
+      if (opts.autoBalance) await start.promise;
+      return runtime.querySnapshot(opts);
+    }
+    return true;
+  }, undefined, clock);
+  await clock.advance(240);
+  start.resolve();
+  await clock.advance(0);
+  assert.equal(attempts.length, 1);
+  await clock.advance(60_000);
+  await adapter.onOpen();
+  await clock.advance(239_999);
+  assert.equal(attempts.length, 1);
+  await clock.advance(1);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1] - attempts[0], 300_000);
+  assert.equal(state().remainingText, '¥5.00');
+  await adapter.onOpenChange(false);
+  assert.ok(!clock.hasRefresh());
+});
 
 test('Antigravity reuses the startup result across focus and open, with manual and 5 minute limits', async t => {
   const config = managerConfig(t);

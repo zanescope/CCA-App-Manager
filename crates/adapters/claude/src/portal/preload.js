@@ -32,6 +32,9 @@
   let balanceUpdatedAt = 0;
   let generation = 0;
   let stateRequest = 0;
+  let routeDirty = true;
+  let readingState = false;
+  let turnWatcher;
   let linkRequest = 0;
   let focused = !document.hidden;
   let querying = false;
@@ -48,7 +51,10 @@
       return id === generation && allowed === true && !document.hidden && focused;
     },
     onHide: () => {
-      if (watchedGeneration === generation) conceal();
+      if (watchedGeneration === generation) {
+        conceal();
+        scheduleBalance();
+      }
     },
   });
 
@@ -59,6 +65,7 @@
 
   function conceal() {
     ++generation;
+    turnWatcher?.reset();
     clearTimeout(retry);
     displayGuard.stop();
     remaining = usageDisplay = groupName = "";
@@ -71,14 +78,26 @@
     displayGuard.start(false);
   }
 
-  window.addEventListener("blur", () => { focused = false; conceal(); });
+  function leaveWindow() {
+    ++stateRequest;
+    if (readingState) routeDirty = true;
+    readingState = false;
+    conceal();
+  }
+  function resumeWindow() {
+    // Focus and visibility events can arrive together, even before mount.
+    if (!widgetApi || !focused || document.hidden || readingState || busy) return;
+    if (!lastState || routeDirty) void refresh();
+    else void readBalance("auto");
+  }
+  window.addEventListener("blur", () => { focused = false; leaveWindow(); });
   window.addEventListener("focus", () => {
     focused = true;
-    if (!lastState || lastState.balanceEnabled) void refresh(false);
+    resumeWindow();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) conceal();
-    else if (focused && lastState?.balanceEnabled) void refresh(false);
+    if (document.hidden) leaveWindow();
+    else resumeWindow();
   });
 
   const ERROR_LABELS = {
@@ -351,15 +370,24 @@
     });
   }
 
-  async function refresh(reportMount, manual = false) {
+  function checkChangedRoute() {
+    if (routeDirty && !busy && !readingState && focused && !document.hidden) return refresh({ routeOnly: true });
+  }
+
+  async function refresh({ reportMount = false, manual = false, routeOnly = false } = {}) {
     // Balance visibility can stay unchanged across overlapping state reads.
     const request = ++stateRequest;
     const before = generation;
     const payload = reportMount
       ? { footerMounted: true, protocol: String(proto || "") }
       : undefined;
+    readingState = true;
+    routeDirty = false;
     const st = await ipc.invoke("cca-claude-portal:get-state", payload).catch(() => null);
-    if (request !== stateRequest || before !== generation) return null;
+    if (request === stateRequest) readingState = false;
+    if (request !== stateRequest) return null;
+    if (routeDirty) return refresh({ manual, routeOnly });
+    if (!routeOnly && before !== generation) { routeDirty = true; return null; }
     if (!st || st.ok === false || !["1p", "3p"].includes(st.mode)) {
       pendingSwitch = null;
       noteText = "";
@@ -376,15 +404,26 @@
       pendingSwitch = null;
       noteText = "";
     }
-    if (lastState && st.mode !== lastState.mode) conceal();
+    const modeChanged = lastState && st.mode !== lastState.mode;
+    if (modeChanged) conceal();
     lastState = st;
+    if (st.balanceEnabled && !turnWatcher) turnWatcher = watchClaudeTurns();
     if (!st.balanceEnabled || !focused || document.hidden) {
       conceal();
       return true;
     }
     renderState(st);
+    if (routeOnly) {
+      if (modeChanged) scheduleBalance();
+      return true;
+    }
+    return readBalance(manual ? "manual" : "auto");
+  }
+
+  async function readBalance(reason) {
+    if (!lastState?.balanceEnabled || !focused || document.hidden) return null;
     if (querying) return null;
-    if (hasDetails() && balanceSchedule.remaining(manual ? "manual" : "auto")) {
+    if (hasDetails() && balanceSchedule.remaining(reason)) {
       scheduleBalance();
       return null;
     }
@@ -392,12 +431,13 @@
     querying = true;
     // Leave the previous amount and its privacy monitor intact during the read.
     const id = generation;
-    const account = await ipc.invoke("cca-claude-portal:balance", manual ? "manual" : "auto").catch(() => null);
+    const account = await ipc.invoke("cca-claude-portal:balance", reason, "with-schedule").catch(() => null);
     if (id !== generation) return null;
     querying = false;
     if (!focused || document.hidden) return null;
     // A cache read on focus must not postpone a scheduled refresh.
-    const refreshedAt = balanceSchedule.record(manual ? "manual" : "auto");
+    const refreshedAt = balanceSchedule.record(reason, account?.autoRetryMs);
+    balanceSchedule.observeResult(account?.updatedAt);
     scheduleBalance();
     remaining = usageDisplay = groupName = "";
     const amount = typeof account === "number" ? account : account?.amountCny;
@@ -417,7 +457,92 @@
   function scheduleBalance() {
     clearTimeout(retry);
     if (!widgetApi?.isOpen?.() || !focused || document.hidden || !lastState?.balanceEnabled) return;
-    retry = setTimeout(() => void refresh(false), balanceSchedule.remaining());
+    retry = setTimeout(() => void readBalance("auto"), balanceSchedule.retryDelay());
+  }
+
+  // A stopped or failed request also returns the composer to idle. Require
+  // a new, finished reply in the same conversation, without reading its text.
+  function watchClaudeTurns() {
+    if (!window.MutationObserver || !document.body) return;
+    const input = '[data-testid="chat-input"]';
+    const stop = '[data-testid="chat-input-stop"]';
+    const send = '[data-testid="chat-input-send"]';
+    const assistant = '[data-testid="assistant-message"]';
+    const actions = '[data-testid="message-actions"]';
+    const failure = '[data-testid="session-error-banner"],[data-testid="chat-error"]';
+    const inactive = '[hidden],[inert],[aria-hidden="true"],[role="dialog"],aside,nav';
+    const visible = el => !el.closest(inactive) && el.getClientRects().length > 0;
+    let running, timer, cancelledPage;
+    function reset() {
+      clearTimeout(timer);
+      timer = running = null;
+    }
+    function cancel() {
+      cancelledPage = loc.pathname + loc.hash;
+      reset();
+    }
+    function inspect(settled = false) {
+      if (!focused || document.hidden || busy || pendingSwitch || !lastState?.balanceEnabled) return reset();
+      const page = loc.pathname + loc.hash;
+      if (running && running.page !== page) reset();
+      if (!/\/(chat|cowork)\/[^/?#]+/.test(page)) return reset();
+      const inputs = [...document.querySelectorAll(input)].filter(visible);
+      const composer = inputs.length === 1 && inputs[0].closest('[data-cds="ChatComposer"]');
+      if (!composer) return reset();
+      const buttons = [...composer.querySelectorAll(stop + "," + send)].filter(visible);
+      if (buttons.length !== 1) return reset();
+      const working = buttons[0].matches(stop);
+      if (!working) cancelledPage = null;
+      if (!working && !running) return;
+      const pane = composer.closest('[data-testid="primary-pane"]') || document;
+      if (cancelledPage === page || pane.querySelector(failure)) return reset();
+      const replies = pane.querySelectorAll(assistant);
+      const reply = replies[replies.length - 1];
+      const key = reply?.dataset.turnKey;
+      const streaming = reply?.dataset.isStreaming === "true" || reply?.hasAttribute("data-busy");
+      if (working) {
+        if (!running || timer) {
+          reset();
+          running = { page, previous: streaming ? null : key };
+        }
+        if (key && streaming) running.key = key;
+        return;
+      }
+      if (composer.hasAttribute("data-busy") || streaming) {
+        if (timer) reset();
+        return;
+      }
+      if (!buttons[0].disabled || inputs[0].dataset.docEmpty === "false" ||
+          !key || key === running.previous || (running.key && key !== running.key)) {
+        return reset();
+      }
+      if (settled) {
+        reset();
+        if (reply.dataset.isStreaming !== "false" || !visible(reply) || !reply.querySelector(actions)) return;
+        if (!querying && !balanceSchedule.remaining("turn")) void readBalance("turn");
+      } else if (!timer) {
+        running.key = key;
+        timer = setTimeout(() => inspect(true), balanceSchedule.turnDelay());
+      }
+    }
+    const controls = [input, stop, send, assistant, actions, failure, '[data-cds="ChatComposer"]'].join(",");
+    const relevant = node => node.nodeType === 1 && (node.matches(controls) || node.querySelector(controls));
+    const observer = new window.MutationObserver(records => {
+      if (records.some(r => r.type === "attributes" ? r.target.matches(controls)
+          : [...r.addedNodes, ...r.removedNodes].some(relevant))) inspect();
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+      attributeFilter: ["data-testid", "data-busy", "data-is-streaming", "data-turn-key", "data-doc-empty", "disabled"] });
+    document.addEventListener("click", e => {
+      if (e.target?.closest?.(stop)) cancel();
+    }, true);
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape" && document.querySelector(stop)) cancel();
+    }, true);
+    document.addEventListener("input", e => {
+      if (running && e.target?.closest?.(input)) cancel();
+    }, true);
+    return { reset };
   }
 
   async function confirmSwitch(carry) {
@@ -428,6 +553,9 @@
     const targetMode = fromMode === "3p" ? "1p" : "3p";
     busy = true;
     ++stateRequest;
+    readingState = false;
+    routeDirty = true;
+    turnWatcher?.reset();
     switchTarget = pendingSwitch.toLabel;
     pendingSwitch = null;
     noteText = "";
@@ -464,6 +592,7 @@
       switchTarget = "";
       busy = false;
       if (lastState) renderState(lastState);
+      await checkChangedRoute();
     }
   }
 
@@ -474,7 +603,16 @@
     findAnchor: findClaudeSidebarAnchor,
     onMounted: (api) => {
       widgetApi = api;
-      void refresh(true);
+      ipc.on?.("cca-claude-portal:route-changed", () => {
+        routeDirty = true;
+        if (pendingSwitch) {
+          pendingSwitch = null;
+          noteText = "线路配置已变化，请重新确认";
+          if (lastState) renderState(lastState);
+        }
+        void checkChangedRoute();
+      });
+      void refresh({ reportMount: true });
     },
     onOpenChange: (open) => {
       if (!open) {
@@ -492,14 +630,20 @@
       noteText = "";
       clearError();
       if (lastState) renderState(lastState);
-      void refresh(false);
+      if (busy || readingState) return;
+      if (lastState && !routeDirty && lastState.routeWatched !== false && typeof ipc.on === "function" &&
+          !(lastState.handoffExpiresAt && Date.now() > lastState.handoffExpiresAt)) {
+        void readBalance("auto");
+        return;
+      }
+      void refresh();
     },
     onRefresh: () => {
       pendingSwitch = null;
       noteText = "";
       clearError();
       if (lastState) renderState(lastState);
-      return refresh(false, true);
+      return refresh({ manual: true });
     },
     onOpenAction: async (id) => {
       const request = ++linkRequest;
@@ -511,8 +655,13 @@
       errorText = result?.ok ? "" : failure;
       if (lastState) renderState(lastState);
     },
-    onSwitch: () => {
-      if (busy || !lastState) return;
+    onSwitch: async () => {
+      if (busy || !lastState || readingState) return;
+      turnWatcher?.reset();
+      // Code sessions and handoffs can change while the default route stays
+      // the same. Recheck them when the user requests a switch preview.
+      const intent = ++linkRequest;
+      if (!await refresh({ routeOnly: true }) || intent !== linkRequest || busy || !lastState) return;
       const brand = lastState.brandName || "CCA";
       const targetMode = lastState.mode === "3p" ? "1p" : "3p";
       clearError();
@@ -559,7 +708,7 @@
         const handoff = taken && taken.handoff;
         if (!handoff || !handoff.content) {
           noteText = "接力上下文已过期或已被使用";
-          await refresh(false);
+          await refresh();
           return;
         }
         const header =
@@ -585,6 +734,7 @@
       } finally {
         busy = false;
         if (lastState) renderState(lastState);
+        checkChangedRoute();
       }
     },
   });

@@ -57,6 +57,11 @@
   let errorText = "";
   let busy = false;
   let accountPending = false;
+  let routeDirty = false;
+  let routeReady = false;
+  let inspectedThread;
+  let threadRequest = 0;
+  let checkingSlot = null;
   let seq = 0;
   let previewGeneration = 0;
   let linkRequest = 0;
@@ -324,6 +329,7 @@
     onHide: () => {
       if (watchedCreditVersion !== creditGeneration) return;
       hideSavedCredit();
+      scheduleSavedCredit();
       render();
     },
   });
@@ -356,16 +362,22 @@
     }, balanceSchedule.turnDelay());
   }
 
+  function scheduleSavedCredit() {
+    clearTimeout(creditTimer);
+    if (!widgetApi?.isOpen() || !focused || document.hidden || !meta.savedBalanceEnabled) return;
+    creditTimer = setTimeout(() => void refreshSavedCredit(), balanceSchedule.retryDelay());
+  }
+
   async function refreshSavedCredit(reason) {
     if (!meta.savedBalanceEnabled || !focused || document.hidden || creditInFlight) return;
     if (reason === "manual") pendingTurn = false;
-    balanceSchedule.record(reason);
     const version = creditGeneration;
     creditInFlight = true;
     clearTimeout(creditTimer);
-    const latest = await (reason ? invoke("saved-balance", reason) : invoke("saved-balance")).catch(() => null);
+    const latest = await invoke("saved-balance", reason, "with-schedule").catch(() => null);
     if (version !== creditGeneration) return;
     creditInFlight = false;
+    balanceSchedule.record(reason, latest?.autoRetryMs);
     const credit = Number.isFinite(latest?.amountCny) && latest.amountCny >= 0 ? latest : null;
     balanceSchedule.observeResult(credit?.updatedAt);
     if (pendingTurn) queueTurnRead();
@@ -376,7 +388,7 @@
     render();
     if (savedCredit) checkSavedPrivacy(version);
     else savedPrivacyGuard.stop();
-    creditTimer = setTimeout(() => void refreshSavedCredit(), balanceSchedule.retryDelay());
+    scheduleSavedCredit();
   }
 
   function visibleWebActions() {
@@ -407,7 +419,8 @@
   function render() {
     if (!widgetApi) return;
     const brand = meta.brandName || "CCA";
-    const currentSlotName = currentSlot();
+    // Keep the previous label during a read, without using it to verify a switch.
+    const currentSlotName = currentSlot() || (accountPending ? checkingSlot : null);
     const isProvider = currentSlotName === "Provider";
     const keyStatus = accountInfo?.keyStatus || "";
     const keyLabels = {
@@ -419,7 +432,7 @@
 
     let routeText = "暂不可用";
     if (accountPending && !accountInfo) {
-      routeText = "正在查询…";
+      routeText = currentSlotName ? routeLabel(currentSlotName) : "正在查询…";
     } else if (accountInfo?.mode === "official") {
       routeText = "官方订阅";
     } else if (accountInfo?.mode === "provider") {
@@ -670,26 +683,45 @@
 
   async function refreshThreadInfo(id) {
     if (!routeSwitchEnabled) return;
+    const request = ++threadRequest;
     threadInfo = null;
     const threadId = currentThreadId();
+    const thread = threadId || blockedThreadId();
     try {
       const res = await invokeSwitch("thread-info", threadId);
-      if (id === seq && threadId === currentThreadId() && res?.status === "ok") {
+      if (request === threadRequest && id === seq && thread === (currentThreadId() || blockedThreadId()) &&
+          res?.status === "ok") {
+        inspectedThread = thread;
         threadInfo = res;
       }
     } catch {}
   }
 
+  function checkChangedRoute() {
+    if (!routeDirty || busy || accountPending || !focused || document.hidden) return;
+    cancelPendingPreview();
+    justSwitchedTo = null;
+    if (!routeReady) errorText = "";
+    void refreshAll();
+  }
+
   async function refreshAll(reuseAccount = false) {
     if (accountPending || busy || document.hidden) return null;
     const id = reuseAccount ? seq : ++seq;
+    checkingSlot = meta.savedBalanceEnabled ? currentSlot() : null;
+    routeDirty = false;
+    routeReady = false;
     accountPending = true;
     const reads = [refreshRouteStatus(id), refreshThreadInfo(id)];
     if (!reuseAccount) reads.push(refreshAccount(id));
+    if (meta.routeWatched === false) {
+      reads.push(invoke("meta").then(next => { meta.routeWatched = next?.routeWatched === true; }).catch(() => {}));
+    }
     render();
     const [, , accountCheck] = await Promise.all(reads);
     if (id !== seq) return null;
     accountPending = false;
+    if (routeDirty) return refreshAll();
     // The saved gateway is usable without an official login. Require the
     // separate route read to agree before offering a clean switch.
     if (accountCheck === "signed-out" && routeState === "ready" && routeSlotFromSwitch === "Official") {
@@ -698,6 +730,9 @@
     if (accountCheck === "unverified-display") errorText = "账户详情尚未核实，已隐藏，请刷新";
     else if (!accountInfo) errorText = "账户状态暂不可用，请稍后刷新";
     else if (routeState === "unavailable") errorText = "线路状态暂不可用，请稍后刷新";
+    routeReady = Boolean(meta.savedBalanceEnabled && accountInfo &&
+      (!routeSwitchEnabled || routeState === "unconfigured" ||
+        (routeState === "ready" && routeSlotFromSwitch === currentSlot())));
     render();
     return Boolean(accountInfo) && routeState !== "unavailable";
   }
@@ -715,6 +750,7 @@
     errorText = "";
     noteText = "";
     if (confirming || action === "recover") {
+      routeReady = false;
       seq++;
       hideSavedCredit();
       clearSensitiveDisplay();
@@ -753,6 +789,7 @@
         const nextRouteName = routeLabel(res.to);
         noteText = `默认线路已切换至${nextRouteName}（新对话生效）`;
         await Promise.all([refreshAccount(seq), refreshThreadInfo(seq), refreshSavedCredit()]);
+        routeReady = Boolean(meta.savedBalanceEnabled && accountInfo && currentSlot() === routeSlotFromSwitch);
         if (res.syncStatus) {
           errorText = migrationError(res.syncStatus);
         } else if (fromSignIn && res.to === "Provider" && !isViewingLocalConversation() && !document.querySelector(activeRow)) {
@@ -783,6 +820,7 @@
           unconfigured: "尚未配置网关线路",
           busy: "旧会话库正在被其他 Codex 进程占用，请关闭后重试",
         };
+        if (res?.status === "stale" || res?.status === "unconfigured") routeReady = false;
         errorText = map[res?.status] || "线路切换暂不可用";
       }
     } catch {
@@ -794,6 +832,7 @@
       switchHint = "";
       busy = false;
       render();
+      checkChangedRoute();
     }
   }
 
@@ -830,6 +869,7 @@
     } finally {
       busy = false;
       render();
+      checkChangedRoute();
     }
   }
 
@@ -862,6 +902,7 @@
     } finally {
       busy = false;
       render();
+      checkChangedRoute();
     }
   }
 
@@ -990,6 +1031,7 @@
   }
 
   const resetOnBlur = () => {
+    if (accountPending && meta.savedBalanceEnabled) routeDirty = true;
     hideSavedCredit();
     previewGeneration++;
     seq++;
@@ -998,12 +1040,17 @@
     cancelPendingPreview();
     render();
   };
-  window.addEventListener("offline", resetOnBlur);
+  window.addEventListener("offline", () => { resetOnBlur(); routeDirty = Boolean(meta.savedBalanceEnabled); });
+  window.addEventListener("online", checkChangedRoute);
   window.addEventListener("blur", () => { focused = false; resetOnBlur(); });
-  window.addEventListener("focus", () => { focused = true; void refreshSavedCredit(); });
+  function resumeWindow() {
+    checkChangedRoute();
+    void refreshSavedCredit();
+  }
+  window.addEventListener("focus", () => { focused = true; resumeWindow(); });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) resetOnBlur();
-    else if (focused) void refreshSavedCredit();
+    else if (focused) resumeWindow();
   });
 
   createCcaUnifiedPortalWidget({
@@ -1027,7 +1074,13 @@
         if (m && typeof m.brandName === "string") meta = m;
       } catch {}
       if (meta.savedBalanceEnabled && typeof ipcRenderer.on === "function") {
+        ipcRenderer.on("cca:codex-account:route-changed", (_event, watching) => {
+          if (typeof watching === "boolean") meta.routeWatched = watching;
+          routeDirty = true;
+          checkChangedRoute();
+        });
         ipcRenderer.on("cca:codex-account:turn-completed", () => {
+          if (threadInfo?.threadActive) threadInfo = null;
           pendingTurn = true;
           queueTurnRead();
         });
@@ -1055,8 +1108,16 @@
       noteText = "";
       errorText = "";
       render();
-      // A second account query during cooldown returns status only.
       void refreshSavedCredit();
+      // A different conversation can have its own provider without changing
+      // the default route. Refresh only the conversation in that case.
+      if (routeReady && !routeDirty && meta.routeWatched !== false) {
+        if (routeSwitchEnabled && (!threadInfo || inspectedThread !== (currentThreadId() || blockedThreadId()))) {
+          void refreshThreadInfo(seq).then(render);
+        }
+        return;
+      }
+      // A second account query during cooldown returns status only.
       void refreshAll(hasDetails() && Date.now() - balanceReadAt < 60000);
     },
     onRefresh: () => {

@@ -666,6 +666,7 @@ test("All 3 clients share inline switch confirmation and Antigravity keeps progr
     assert.equal(badge.textContent, "未配置");
     assert.equal(badge.getAttribute("data-state"), "unconfigured");
     trustedClick(win, switchBtn);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(errLine.textContent, "尚未配置网关线路");
     assert.equal(confirmBtn.style.display, "none");
     assert.equal(switchPayloads.length, 0);
@@ -677,6 +678,7 @@ test("All 3 clients share inline switch confirmation and Antigravity keeps progr
     assert.equal(badge.textContent, "未启用");
     assert.equal(badge.getAttribute("data-state"), "standby");
     trustedClick(win, switchBtn);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(confirmBtn.style.display, "");
     assert.match(noteLine.textContent, /^官方订阅 → Fixture 网关，/);
     assert.equal(noteLine.textContent.includes("3P"), false);
@@ -1010,6 +1012,7 @@ test("Claude Chat relays visible turns in both directions without submitting the
       if (from === mode) {
         assert.equal(shadow.querySelector(".sub-actions").style.display, "none");
         trustedClick(win, shadow.querySelector(".actions .pill:not(.primary):not(.compact)"));
+        await new Promise(resolve => setImmediate(resolve));
         assert.equal(shadow.querySelector(".choice-title").textContent, "如何处理旧会话？");
         assert.equal(shadow.querySelector(".actions .primary").textContent, "带上当前对话并切换");
         assert.equal(shadow.querySelector("[data-cca-claude-confirm-secondary]").textContent, "仅切换线路");

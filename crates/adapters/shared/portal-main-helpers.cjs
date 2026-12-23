@@ -13,12 +13,125 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     turn: 15000,
   });
 
+  // Measure from the actual attempt, including failures. The renderer may
+  // have sent its request before IPC and privacy checks, or joined another
+  // window's request. Only send a duration, never a process clock or identity.
+  function balanceWithSchedule(display, elapsed) {
+    const value = typeof display === "number" ? { amountCny: display } : display;
+    const autoRetryMs = Math.max(0, Math.ceil(BALANCE_INTERVALS.auto - Math.max(0, elapsed)));
+    return { ...value, autoRetryMs };
+  }
+
   const PRIVACY_STATE = Object.freeze({
     dirName: "CCA-Shared-State",
     guardFile: "privacy-display.guard",
     modeFile: "privacy-mode.json",
     maxBytes: 64,
   });
+
+  // One set of directory watches per portal, shared by its trusted main frames.
+  // Editors and the manager replace files atomically. A watch on the old file
+  // would stop working after the first replacement. No paths cross IPC.
+  function createRouteEvents({ fs, path, targets, trusted, channel, changed, onSubscribe }) {
+    const windows = new Map();
+    const watchers = [];
+    let timer, watching = false, reattach = false;
+
+    function stop() {
+      clearTimeout(timer);
+      watching = false;
+      reattach = false;
+      for (const watcher of watchers.splice(0)) watcher.close();
+    }
+
+    function notify() {
+      if (!windows.size) return;
+      const update = changed?.(watching);
+      for (const [sender, entry] of windows) {
+        try {
+          if (!trusted({ sender, senderFrame: entry.frame })) { entry.dispose(); continue; }
+          if (update === undefined) sender.send(channel);
+          else sender.send(channel, update);
+        } catch { entry.dispose(); }
+      }
+    }
+
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        // Also covers a newly created config directory or a replaced profile library.
+        if (reattach) start();
+        notify();
+      }, 120);
+      timer.unref?.();
+    }
+
+    function start() {
+      stop();
+      if (!windows.size) return;
+      try {
+        const dirs = new Map();
+        function add(dir, match) {
+          if (!dirs.has(dir)) dirs.set(dir, []);
+          dirs.get(dir).push(match);
+        }
+        for (const [dir, match] of targets()) {
+          if (!dir || !path.isAbsolute(dir)) continue;
+          let current = path.resolve(dir);
+          if (fs.existsSync(current)) add(current, match);
+          // Watch the nearest existing parent for directory creation/removal.
+          while (path.dirname(current) !== current) {
+            const parent = path.dirname(current);
+            if (fs.existsSync(parent)) {
+              const child = path.basename(current).toLowerCase();
+              add(parent, (name, kind) => {
+                if (kind !== "rename" || name !== child) return false;
+                reattach = true;
+                return true;
+              });
+              break;
+            }
+            current = parent;
+          }
+        }
+        for (const [dir, checks] of dirs) {
+          const watcher = fs.watch(dir, { persistent: false }, (kind, file) => {
+            if (!file) reattach = true;
+            if (!file || checks.some(match => match(String(file).toLowerCase(), kind))) schedule();
+          });
+          watchers.push(watcher);
+          watcher.on("error", () => { reattach = true; schedule(); });
+        }
+        watching = watchers.length > 0;
+      } catch {
+        // Let the next explicit read try again if watches are unavailable.
+        stop();
+      }
+    }
+
+    function subscribe({ sender, senderFrame }) {
+      if (typeof fs.watch !== "function" || typeof sender?.send !== "function" || typeof sender.once !== "function") return false;
+      const entry = windows.get(sender);
+      if (entry) entry.frame = senderFrame;
+      else {
+        const dispose = () => {
+          sender.removeListener("destroyed", dispose);
+          windows.delete(sender);
+          if (!windows.size) stop();
+        };
+        windows.set(sender, { frame: senderFrame, dispose });
+        sender.once("destroyed", dispose);
+      }
+      if (!watching) {
+        // A file may have changed while there were no windows, or after a
+        // failed watch. Reconcile once when the next window attaches.
+        start();
+        onSubscribe?.();
+      }
+      return watching;
+    }
+    return { subscribe, notify };
+  }
 
   function isTunFakeIpV4(ip) {
     const parts = String(ip || "").split(".").map((n) => Number(n));
@@ -196,6 +309,8 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   return Object.freeze({
     BALANCE_INTERVALS,
+    balanceWithSchedule,
+    createRouteEvents,
     PRIVACY_STATE,
     isTunFakeIpV4,
     isPublicIpv4,

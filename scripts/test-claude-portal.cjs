@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { runPortalPreload } = require("./portal-preload-fixture.cjs");
+const { routeWindow } = require("./portal-main-fixture.cjs");
 
 const portal = require("../crates/adapters/claude/src/portal/main.cjs");
 
@@ -638,6 +639,7 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   assert.equal(await read(first, "auto"), null);
   now += 299_999;
   assert.equal(await read(second), null);
+  assert.deepEqual(await read(second, "auto", "with-schedule"), { autoRetryMs: 1 });
   assert.equal(await read(first, "manual", "unexpected"), null);
   assert.equal(await read(first, "unrecognized"), null);
   assert.equal(calls, 1);
@@ -648,10 +650,13 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   assert.equal(calls, 2);
   now += 4_999;
   assert.deepEqual(await read(first, "manual"), saved);
+  assert.deepEqual(await read(first, "auto", "with-schedule"), { ...saved, autoRetryMs: 295_001 });
   assert.equal(calls, 2);
   now++;
   response = { identity, amountCny: null };
   assert.deepEqual(await read(second, "manual"), saved);
+  const canDisplay = inspect().handlers.get("cca-claude-portal:display");
+  assert.equal(await canDisplay(first), true, "a temporary error keeps the same account visible");
   assert.equal(calls, 3);
   now += 299_999;
   assert.deepEqual(await read(first, "auto"), saved);
@@ -659,6 +664,7 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   now++;
   response = { identity: "b".repeat(64), amountCny: null };
   assert.equal(await read(first, "auto"), null);
+  assert.equal(await canDisplay(second), false, "an account change revokes other windows on the same route");
   assert.equal(await read(second, "auto"), null);
   assert.equal(calls, 4);
   now += 5_000;
@@ -695,14 +701,25 @@ test("Claude main shares five-minute automatic attempts across windows, includin
   assert.equal(fast?.amountCny, 4.25);
   assert.deepEqual(await slow, fast);
   assert.equal(calls, 6);
+
+  now += 14_999;
+  await read(second, "turn");
+  assert.equal(calls, 6, "a different window cannot shorten the turn cooldown");
+  now++;
+  response = null;
+  assert.equal(await read(first, "turn"), null);
+  now += 14_999;
+  assert.equal(await read(second, "turn"), null);
+  assert.equal(calls, 7, "a failed turn read still starts the cooldown");
 });
 
-async function mountClaudePreload(t, handlers = {}, clock = {}) {
+async function mountClaudePreload(t, handlers = {}, clock = {}, isOpen = () => true) {
   const { Window } = await import("happy-dom");
   const win = new Window({ url: "https://claude.ai/new" });
   t.after(() => win.happyDOM.close());
   const document = win.document;
   const state = { mode: "1p", hasSaved3pProfile: true, allowModeRelaunch: true };
+  const listeners = new Map();
   let adapter;
   let view;
   const sandbox = {
@@ -710,12 +727,13 @@ async function mountClaudePreload(t, handlers = {}, clock = {}) {
     setTimeout, clearTimeout, ...clock, navigator: { clipboard: { writeText: async () => { throw new Error("denied"); } } },
     createCcaUnifiedPortalWidget: (callbacks) => {
       adapter = callbacks;
-      callbacks.onMounted({ render: (next) => { view = next; }, isOpen: () => true });
+      callbacks.onMounted({ render: (next) => { view = next; }, isOpen });
     },
     ipcRenderer: {
-      invoke: async (channel, arg) => {
+      on: (channel, listener) => listeners.set(channel, listener),
+      invoke: async (channel, ...args) => {
         const action = channel.split(":").pop();
-        if (handlers[action]) return handlers[action](arg);
+        if (handlers[action]) return handlers[action](...args);
         if (action === "get-state") return { ...state };
         return { ok: true };
       },
@@ -724,8 +742,238 @@ async function mountClaudePreload(t, handlers = {}, clock = {}) {
   const preload = fs.readFileSync(path.join(__dirname, "../crates/adapters/claude/src/portal/preload.js"), "utf8");
   runPortalPreload(preload, sandbox);
   await new Promise(resolve => setImmediate(resolve));
-  return { adapter, state, document, view: () => view };
+  return { adapter, state, document, view: () => view, listeners };
 }
+
+test("Claude route watch follows late profile creation and atomic replacement, and drops old frames", async t => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-claude-watch-"));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  const { electron, inspect } = createMockElectron();
+  portal.installClaudePortalMain(electron, { force: true, rootDir, config: { brandName: "Fixture" } });
+  const read = inspect().handlers.get("cca-claude-portal:get-state");
+  const a = routeWindow(t), b = routeWindow(t);
+  assert.equal((await read(a.event)).routeWatched, true);
+  assert.equal((await read(a.event)).hasSaved3pProfile, false);
+  assert.equal((await read(b.event)).routeWatched, true);
+  const changed = ["cca-claude-portal:route-changed"];
+  const lib = path.join(rootDir, "configLibrary");
+  fs.mkdirSync(lib);
+  fs.writeFileSync(path.join(lib, "_meta.json"), JSON.stringify({ appliedId: "test" }));
+  const profile = path.join(lib, "test.json");
+  fs.writeFileSync(profile, JSON.stringify({ inferenceGatewayBaseUrl: "https://fixture.example", inferenceGatewayApiKey: "fixture" }));
+  assert.deepEqual(await a.next(), changed);
+  assert.deepEqual(await b.next(), changed);
+  assert.equal((await read(a.event)).hasSaved3pProfile, true);
+  b.event.sender.mainFrame = { url: "https://untrusted.invalid/" };
+  fs.unlinkSync(profile);
+  assert.deepEqual(await a.next(), changed);
+  assert.equal((await read(a.event)).hasSaved3pProfile, false);
+  for (const mode of ["3p", "1p"]) {
+    const temp = path.join(rootDir, "new.tmp");
+    fs.writeFileSync(temp, JSON.stringify({ deploymentMode: mode }));
+    fs.renameSync(temp, path.join(rootDir, "claude_desktop_config.json"));
+    assert.deepEqual(await a.next(), changed);
+    assert.equal((await read(a.event)).mode, mode);
+  }
+  assert.equal(b.messages.length, 0);
+  assert.equal(b.event.sender.listenerCount("destroyed"), 0);
+});
+
+test("Claude reuses the route across time and focus, and config changes never request a balance", async t => {
+  let now = 1000, reads = 0, balances = 0, mode = "3p";
+  const { adapter, document, view, listeners } = await mountClaudePreload(t, {
+    "get-state": () => {
+      reads++;
+      return { mode, hasSaved3pProfile: true, balanceEnabled: true };
+    },
+    balance: () => { balances++; return null; },
+  }, { Date: { now: () => now } }, () => false);
+  const open = async () => {
+    adapter.onOpenChange(false);
+    adapter.onOpen();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await open();
+  now += 30_000;
+  await open();
+  assert.equal(reads, 1);
+  now += 86_400_000;
+  await open();
+  assert.equal(reads, 1);
+  mode = "1p";
+  const before = balances;
+  const changed = listeners.get("cca-claude-portal:route-changed");
+  changed();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(balances, before);
+  assert.equal(view().activeSlot, "official");
+  assert.equal(reads, 2);
+  await adapter.onRefresh();
+  assert.equal(reads, 3);
+  const win = document.defaultView;
+  win.dispatchEvent(new win.Event("blur"));
+  win.dispatchEvent(new win.Event("focus"));
+  await open();
+  assert.equal(reads, 3);
+  win.dispatchEvent(new win.Event("blur"));
+  mode = "3p";
+  changed();
+  changed();
+  assert.equal(reads, 3);
+  win.dispatchEvent(new win.Event("focus"));
+  await open();
+  assert.equal(reads, 4);
+  assert.equal(view().activeSlot, "provider");
+});
+
+test("Claude coalesces route changes during a read and revokes a stale switch preview", async t => {
+  const delayed = Promise.withResolvers();
+  let reads = 0, balances = 0, switches = 0;
+  const { adapter, listeners, view } = await mountClaudePreload(t, {
+    "get-state": () => {
+      if (++reads === 3) return delayed.promise;
+      return { mode: reads < 3 ? "1p" : "3p", allowModeRelaunch: true,
+        hasSaved3pProfile: true, balanceEnabled: true };
+    },
+    balance: () => { balances++; return null; },
+    "switch-mode": () => { switches++; },
+  }, {}, () => false);
+  await adapter.onSwitch();
+  assert.equal(view().confirmPending, true);
+  const changed = listeners.get("cca-claude-portal:route-changed");
+  changed();
+  changed();
+  changed();
+  assert.equal(view().confirmPending, false);
+  delayed.resolve({ mode: "1p" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view().activeSlot, "provider");
+  assert.equal(reads, 4);
+  assert.equal(balances, 1);
+  await adapter.onConfirmSwitch();
+  assert.equal(switches, 0);
+});
+
+// Claude Desktop 19.9903 uses the same send button after a successful reply,
+// cancellation and failure. Exercise the observed controls with no message text.
+async function claudeTurns(t) {
+  let now = 100_000;
+  const timers = new Map(), calls = [];
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const { document, view, adapter } = await mountClaudePreload(t, {
+    "get-state": () => ({ mode: "3p", balanceEnabled: true, hasSaved3pProfile: true }),
+    balance: reason => { calls.push(reason); return { amountCny: calls.length, updatedAt: now }; },
+    display: () => true,
+  }, {
+    Date: { now: () => now },
+    setTimeout(fn, ms) {
+      const key = Symbol();
+      timers.set(key, { fn, at: now + ms });
+      return key;
+    },
+    clearTimeout: key => timers.delete(key),
+  }, () => false);
+  async function advance(ms) {
+    const until = now + ms;
+    await settle();
+    for (;;) {
+      const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > until) break;
+      timers.delete(next[0]);
+      now = next[1].at;
+      next[1].fn();
+      await settle();
+    }
+    now = until;
+  }
+  const win = document.defaultView;
+  win.history.replaceState({}, "", "/cowork/local_example");
+  const add = (parent, id, tag = "div") => {
+    const el = document.createElement(tag);
+    el.dataset.testid = id;
+    el.getClientRects = () => [{ width: 12, height: 12 }];
+    return parent.appendChild(el);
+  };
+  const composer = add(document.body, "composer");
+  composer.dataset.cds = "ChatComposer";
+  const input = add(composer, "chat-input");
+  const button = add(composer, "chat-input-send", "button");
+  button.disabled = true;
+  let turn = 0;
+  async function start() {
+    composer.dataset.busy = "true";
+    button.dataset.testid = "chat-input-stop";
+    button.disabled = false;
+    await settle();
+    const reply = add(document.body, "assistant-message");
+    reply.dataset.turnKey = "reply-" + ++turn;
+    reply.dataset.isStreaming = "true";
+    await settle();
+    return reply;
+  }
+  async function finish(reply) {
+    reply.dataset.isStreaming = "false";
+    add(reply, "message-actions");
+    await settle();
+    delete composer.dataset.busy;
+    button.dataset.testid = "chat-input-send";
+    button.disabled = true;
+    await settle();
+  }
+  return { win, adapter, view, composer, input, button, calls, start, finish, advance, add };
+}
+
+test("Claude refreshes a closed panel once after the reply and composer settle, merging quick turns", async t => {
+  const { start, finish, advance, calls, view, adapter } = await claudeTurns(t);
+  await finish(await start());
+  await advance(5000);
+  await finish(await start());
+  await advance(9999);
+  assert.deepEqual(calls, ["auto"]);
+  await advance(1);
+  assert.deepEqual(calls, ["auto", "turn"]);
+  assert.equal(view().remainingText, "¥2.00");
+  await advance(18_000);
+  const reply = await start();
+  reply.dataset.isStreaming = "false";
+  await advance(2500);
+  assert.equal(calls.length, 2, "tool pause while the composer is still busy");
+  await finish(reply);
+  await advance(1499);
+  assert.equal(calls.length, 2);
+  await advance(1);
+  assert.deepEqual(calls, ["auto", "turn", "turn"]);
+  await advance(5000);
+  await finish(await start());
+  await adapter.onRefresh();
+  await advance(30_000);
+  assert.deepEqual(calls, ["auto", "turn", "turn", "manual"]);
+});
+
+test("Claude skips history, stops, drafts, errors, ambiguous panes, navigation and late focus loss", async t => {
+  const { win, composer, input, button, add, start, finish, advance, calls } = await claudeTurns(t);
+  const historical = add(win.document.body, "assistant-message");
+  historical.dataset.turnKey = "old";
+  await finish(historical);
+  await advance(20_000);
+  assert.deepEqual(calls, ["auto"]);
+  for (const action of ["stop", "escape", "draft", "failure", "split", "different chat", "busy again", "blur"]) {
+    const reply = await start();
+    let extra;
+    if (action === "stop") button.click();
+    if (action === "escape") win.document.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape" }));
+    if (action === "draft") input.dispatchEvent(new win.Event("input", { bubbles: true }));
+    if (action === "failure") extra = add(win.document.body, "session-error-banner");
+    if (action === "split") extra = add(win.document.body, "chat-input");
+    await finish(reply);
+    if (action === "different chat") win.history.replaceState({}, "", "/chat/other");
+    if (action === "busy again") composer.dataset.busy = "true";
+    if (action === "blur") win.dispatchEvent(new win.Event("blur"));
+    await advance(2500);
+    assert.deepEqual(calls, ["auto"], action);
+    extra?.remove();
+  }
+});
 
 test("Claude narrow sign-in views can open the portal and confirm a saved gateway without an account", async t => {
   const { Window } = await import("happy-dom");
@@ -772,6 +1020,7 @@ test("Claude narrow sign-in views can open the portal and confirm a saved gatewa
     const action = shadow.querySelector(".actions .pill:not(.primary):not(.compact)");
     assert.match(action.textContent, /切换至 Fixture 网关/);
     click(action);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(inspect().relaunchCalls.length, 0);
     assert.equal(JSON.parse(fs.readFileSync(meta, "utf8")).appliedId, undefined);
     click(shadow.querySelector(".actions .primary"));
@@ -784,8 +1033,73 @@ test("Claude narrow sign-in views can open the portal and confirm a saved gatewa
   }
 });
 
+test("Claude newly mounted windows follow the shared attempt deadline, even when a failed probe retained an old amount", async t => {
+  const timers = new Set();
+  let now = 1_000_000, reads = 0;
+  const { adapter, view } = await mountClaudePreload(t, {
+    "get-state": () => ({ mode: "1p", balanceEnabled: true }),
+    balance: (reason, timing) => {
+      assert.equal(reason, "auto");
+      assert.equal(timing, "with-schedule");
+      return ++reads === 1
+        ? { amountCny: 9, updatedAt: 100_000, autoRetryMs: 27_000 }
+        : { amountCny: 10, updatedAt: now, autoRetryMs: 300_000 };
+    },
+    display: () => true,
+  }, {
+    Date: { now: () => now },
+    setTimeout(run, delay) {
+      const timer = { run, delay };
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout: timer => timers.delete(timer),
+  });
+  const next = [...timers].find(timer => timer.delay === 27_000);
+  assert.ok(next);
+  assert.equal(view().balanceUpdatedAt, 100_000);
+  now += next.delay;
+  next.run();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.equal(view().remainingText, "¥10.00");
+  assert.ok([...timers].some(timer => timer.delay === 300_000));
+  adapter.onOpenChange(false);
+});
+
+test("Claude keeps the open panel deadline after a failed display check without exposing old credit", async t => {
+  let now = 1000, reads = 0, visible = false;
+  const timers = new Set();
+  const { adapter, view } = await mountClaudePreload(t, {
+    "get-state": () => ({ mode: "1p", balanceEnabled: true }),
+    balance: () => ({ amountCny: ++reads, autoRetryMs: 300_000 }),
+    display: () => visible,
+  }, {
+    Date: { now: () => now },
+    setTimeout(fn, ms) { const timer = { fn, ms }; timers.add(timer); return timer; },
+    clearTimeout: timer => timers.delete(timer),
+  });
+  const fire = async ms => {
+    const timer = [...timers].find(t => t.ms === ms);
+    assert.ok(timer, "missing timer at " + ms);
+    timers.delete(timer);
+    now += ms;
+    await timer.fn();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await fire(750);
+  assert.equal(view().remainingText, "");
+  assert.equal(reads, 1);
+  visible = true;
+  await fire(299_250);
+  assert.equal(view().remainingText, "¥2.00");
+  adapter.onOpenChange(false);
+  assert.ok(![...timers].some(t => t.ms > 2000));
+});
+
 test("Claude preload distinguishes five-minute panel refresh from a manual click and preserves the deadline on focus", async t => {
   const calls = [], timers = new Set();
+  let routeReads = 0;
   let now = 50_000;
   const clock = {
     Date: { now: () => now },
@@ -799,7 +1113,7 @@ test("Claude preload distinguishes five-minute panel refresh from a manual click
   const poll = () => [...timers].find(timer => timer.delay > 2000);
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const { adapter, document, view } = await mountClaudePreload(t, {
-    "get-state": () => ({ mode: "1p", balanceEnabled: true }),
+    "get-state": () => { routeReads++; return { mode: "1p", balanceEnabled: true }; },
     balance: reason => { calls.push(reason); return { amountCny: 9, updatedAt: 50_000 }; },
     display: () => true,
   }, clock);
@@ -828,6 +1142,7 @@ test("Claude preload distinguishes five-minute panel refresh from a manual click
   poll().run();
   await settle();
   assert.deepEqual(calls, ["auto", "manual", "auto", "auto"]);
+  assert.equal(routeReads, 3, "only mount and the two explicit refresh clicks read the route");
   assert.equal(poll().delay, 300_000);
   adapter.onOpenChange(false);
   assert.equal(poll(), undefined);
@@ -870,7 +1185,7 @@ test("Claude shows the confirmed destination only during the switch and restores
   state.brandName = "Fixture";
   state.hasCodeSessions = true;
   await adapter.onRefresh();
-  adapter.onSwitch();
+  await adapter.onSwitch();
   assert.equal(view().switchHint, "");
   assert.equal(view().routeText, "官方订阅");
   assert.match(view().noteText, /重启.*Code/);
@@ -882,7 +1197,7 @@ test("Claude shows the confirmed destination only during the switch and restores
   assert.equal(view().activeSlot, "official");
   assert.match(view().switchHint, /重启/);
   assert.equal(view().noteText, "");
-  adapter.onSwitch();
+  await adapter.onSwitch();
   await adapter.onConfirmSwitch();
   await adapter.onConfirmSecondary();
   assert.deepEqual(switches, [{ targetMode: "3p", confirmed: true }]);
@@ -912,18 +1227,18 @@ test("Claude handoff is offered at confirmation and keeps repeated short turns o
   assert.equal(view().secondaryActionLabel, "");
   await adapter.onSecondaryAction();
   assert.equal(saved, undefined);
-  adapter.onSwitch();
+  await adapter.onSwitch();
   assert.equal(view().confirmLabel, "带上当前对话并切换");
   assert.equal(view().confirmSecondaryLabel, "仅切换线路");
   assert.match(view().noteText, /网关.*重启.*本机.*不会自动发送/);
   adapter.onCancelSwitch();
   await adapter.onConfirmSwitch();
   assert.deepEqual(switches, []);
-  adapter.onSwitch();
+  await adapter.onSwitch();
   await adapter.onConfirmSecondary();
   assert.equal(saved, undefined);
   assert.deepEqual(switches, [{ targetMode: "3p", confirmed: true }]);
-  adapter.onSwitch();
+  await adapter.onSwitch();
   await adapter.onConfirmSwitch();
   assert.equal(saved.content, "【用户】\n好\n\n---\n\n【Claude】\nnext\n\n---\n\n【用户】\n好");
   assert.equal(switches.length, 2);
@@ -937,20 +1252,19 @@ test("Claude offers Code sync without a chat and skips it on route-only switches
     "switch-mode": (payload) => { switches.push({ ...payload }); return { ok: true }; },
   });
   document.body.innerHTML = "<main><p>Welcome</p><article><button>Menu</button></article></main>";
-  adapter.onSwitch();
+  await adapter.onSwitch();
   assert.equal(view().confirmLabel, "确认切换");
   assert.equal(view().confirmSecondaryLabel, "");
   await adapter.onConfirmSecondary();
   assert.equal(switches.length, 0);
   state.mode = "3p";
   state.hasCodeSessions = true;
-  await adapter.onRefresh();
-  adapter.onSwitch();
+  await adapter.onSwitch();
   assert.equal(view().confirmLabel, "带上任务进展并切换");
   assert.equal(view().confirmSecondaryLabel, "仅切换线路");
   assert.match(view().noteText, /官方订阅.*重启.*Code/);
   await adapter.onConfirmSecondary();
-  adapter.onSwitch();
+  await adapter.onSwitch();
   const switching = adapter.onConfirmSwitch();
   assert.equal(view().routeLabel, "目标线路");
   assert.equal(view().routeText, "官方订阅");
@@ -1011,7 +1325,7 @@ test("Claude refresh and link errors are visible and stale switches cannot be co
   assert.equal(await adapter.onRefresh(), true);
   await adapter.onOpenAction("missing");
   assert.match(view().errorText, /打开/);
-  adapter.onSwitch();
+  await adapter.onSwitch();
   assert.equal(view().confirmPending, true);
   handlers["get-state"] = () => { throw new Error("unavailable"); };
   assert.equal(await adapter.onRefresh(), false);
@@ -1064,7 +1378,7 @@ test("Claude ignores superseded link replies without masking a real switch error
   assert.equal(view().errorText, "");
   state.hasSaved3pProfile = false;
   await adapter.onRefresh();
-  adapter.onSwitch();
+  await adapter.onSwitch();
   await adapter.onOpenAction("balance");
   assert.equal(view().errorText, "尚未配置网关线路");
 });

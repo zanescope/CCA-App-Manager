@@ -766,6 +766,16 @@ function installClaudePortalMain(electron, options = {}) {
   const getRootDir = () => options.rootDir || resolve3pConfigRoot(app, env, platform);
   const get1pRootDir = () => options.firstPartyRootDir || resolve1pConfigRoot(app, env, platform);
   const getClaudeHome = () => options.claudeHome || path.join(os.homedir(), ".claude");
+  const routes = __ccaShared.createRouteEvents({
+    fs, path, trusted: isTrustedPortalIpcEvent, channel: "cca-claude-portal:route-changed",
+    targets: () => {
+      const root = getRootDir();
+      return root ? [
+        [root, name => name === "claude_desktop_config.json" || name === HANDOFF_FILENAME],
+        [path.join(root, "configLibrary"), name => name.endsWith(".json")],
+      ] : [];
+    },
+  });
 
   const websiteUrl = validateHttpsUrl(config.websiteUrl);
   const openLink = async (url) => {
@@ -853,9 +863,10 @@ function installClaudePortalMain(electron, options = {}) {
     let lastCredit = null;
     let lastAttempt = -Infinity;
     let lastRoute = null;
-    const displayRoutes = new WeakMap();
+    const displayedAccounts = new WeakMap();
     safeRegister("cca-claude-portal:balance", async (event, reason = "auto", ...extra) => {
-      if (extra.length || (reason !== "auto" && reason !== "manual")) return null;
+      const withSchedule = extra.length === 1 && extra[0] === "with-schedule";
+      if ((extra.length && !withSchedule) || !["auto", "manual", "turn"].includes(reason)) return null;
       if (!config.balanceHelper || !isTrustedPortalIpcEvent(event)) return null;
       const route = await balanceRoute(event, getRootDir(), env);
       if (!route) { lastCredit = null; return null; }
@@ -867,7 +878,7 @@ function installClaudePortalMain(electron, options = {}) {
       }
       // One clock for every renderer. Failed and concurrent reads must not
       // allow a tab change or reopening the panel to trigger another probe.
-      const interval = reason === "manual" ? BALANCE_INTERVALS.manual : BALANCE_INTERVALS.auto;
+      const interval = BALANCE_INTERVALS[reason];
       if (!balanceRequest && performance.now() - lastAttempt >= interval) {
         lastAttempt = performance.now();
         balanceRequest = {
@@ -886,10 +897,12 @@ function installClaudePortalMain(electron, options = {}) {
         lastCredit = null;
         return null;
       }
+      const reply = display => withSchedule
+        ? __ccaShared.balanceWithSchedule(display, performance.now() - lastAttempt) : display;
       if (!request || request !== balanceRequest) {
-        if (lastCredit?.route !== route) return null;
-        displayRoutes.set(event.sender, route);
-        return lastCredit.display;
+        if (lastCredit?.route !== route) return reply(null);
+        displayedAccounts.set(event.sender, lastCredit.identity);
+        return reply(lastCredit.display);
       }
       balanceRequest = null;
       // A failed probe can only reuse a successful read of the same saved
@@ -901,10 +914,10 @@ function installClaudePortalMain(electron, options = {}) {
         }
         if (lastCredit?.identity !== identity || lastCredit.route !== route) {
           lastCredit = null;
-          return null;
+          return reply(null);
         }
-        displayRoutes.set(event.sender, route);
-        return lastCredit.display;
+        displayedAccounts.set(event.sender, identity);
+        return reply(lastCredit.display);
       }
       lastCredit = null;
       // Older helpers return only a number. Never forward arbitrary helper properties.
@@ -913,14 +926,16 @@ function installClaudePortalMain(electron, options = {}) {
       const usageDisplay = typeof result?.usageDisplay === "string" ? result.usageDisplay.trim() : "";
       const groupName = typeof result?.groupName === "string" ? result.groupName.trim() : "";
       const value = usageDisplay || groupName ? { amountCny, usageDisplay, groupName } : amountCny;
-      if (value === null) return null;
-      lastCredit = { route, display: value };
-      displayRoutes.set(event.sender, route);
-      return value;
+      if (value === null) return reply(null);
+      lastCredit = { route, display: value, identity: Symbol() };
+      displayedAccounts.set(event.sender, lastCredit.identity);
+      return reply(value);
     });
     safeRegister("cca-claude-portal:display", async (event) => {
-      const shown = displayRoutes.get(event?.sender);
-      return Boolean(shown && shown === await balanceRoute(event, getRootDir(), env));
+      const shown = displayedAccounts.get(event?.sender);
+      if (!shown) return false;
+      const route = await balanceRoute(event, getRootDir(), env);
+      return shown === lastCredit?.identity && route === lastCredit.route;
     });
 
     safeRegister("cca-claude-portal:get-state", async (event, report) => {
@@ -930,6 +945,7 @@ function installClaudePortalMain(electron, options = {}) {
       if (report && typeof report === "object" && report.footerMounted) {
         runtimeTelemetry.footerMounted = true;
       }
+      const routeWatched = routes.subscribe(event);
       const rootDir = getRootDir();
       const mode = detectModeFromEvent(event, rootDir);
       const handoff = readPendingHandoff(rootDir);
@@ -939,11 +955,13 @@ function installClaudePortalMain(electron, options = {}) {
         badgeIconDataUrl: sanitizeBadgeIcon(config.badgeIconDataUrl),
         themeAccent: sanitizeThemeAccent(config.themeAccent),
         mode,
+        routeWatched,
         hasSaved3pProfile: hasSaved3pProfile(rootDir),
         hasCodeSessions: Boolean(config.allowModeRelaunch) && (mode === "3p"
           ? hasCodeSessions(rootDir, firstPartyRoot)
           : hasCodeSessions(firstPartyRoot, rootDir)),
         hasPendingHandoff: Boolean(handoff),
+        handoffExpiresAt: handoff ? handoff.createdAt + HANDOFF_TTL_MS : null,
         pendingHandoffFrom: handoff ? handoff.fromMode : null,
         allowModeRelaunch: config.allowModeRelaunch,
         actions: publicActions,

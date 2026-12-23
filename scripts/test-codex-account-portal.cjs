@@ -8,7 +8,7 @@ const http=require('node:http');
 const Module=require('node:module');
 const vm = require('node:vm');
 const { runPortalPreload } = require("./portal-preload-fixture.cjs");
-const { loadPortalMainSource } = require("./portal-main-fixture.cjs");
+const { loadPortalMainSource, routeWindow } = require("./portal-main-fixture.cjs");
 const {setTimeout:wait}=require('node:timers/promises');
 
 test('Codex account portal masks native results before and after probes and rechecks the active route',async t=>{
@@ -106,7 +106,7 @@ test('Codex account portal masks native results before and after probes and rech
 
 // Run the installed-policy branch without touching the real privacy preference,
 // an executable, a live client, or any network endpoint.
-async function savedBalanceMainFixture() {
+async function savedBalanceMainFixture(home, fileSystem) {
   const source = loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
   const exe = 'C:\\fixture\\manager.exe';
   const bytes = Buffer.from('fixture manager contents');
@@ -132,7 +132,7 @@ async function savedBalanceMainFixture() {
         close: async () => {},
       }),
     },
-    'node:fs': { createReadStream: file => { assert.equal(file, exe); return [state.bytes]; } },
+    'node:fs': fileSystem || { createReadStream: file => { assert.equal(file, exe); return [state.bytes]; } },
     'node:child_process': {
       execFile: (file, args, options, done) => {
         calls.push([file, ...args]);
@@ -144,7 +144,8 @@ async function savedBalanceMainFixture() {
   const module = { exports: {} };
   vm.runInNewContext(source, {
     module, Buffer, TextDecoder, URL, AbortSignal, Date: { now: () => state.now }, performance: { now: () => state.now },
-    process: { platform: 'win32', env: { LOCALAPPDATA: 'C:\\fixture' } },
+    setTimeout, clearTimeout,
+    process: { platform: 'win32', env: { LOCALAPPDATA: home ? path.dirname(home) : 'C:\\fixture', CODEX_HOME: home } },
     require: id => mocks[id] ?? (['node:crypto', 'node:path', 'node:net'].includes(id) ? require(id) : assert.fail(id)),
   });
   module.exports.install(() => state.local ?? null, {
@@ -154,6 +155,50 @@ async function savedBalanceMainFixture() {
   const read = (...extra) => handler(event, 'saved-balance', ...extra);
   return { calls, exe, state, read, handler, event };
 }
+
+test('Codex route watch ignores unrelated writes, coalesces changes and recovers after a watch failure', async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'cca-codex-watch-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const home = path.join(temp, '.codex');
+  await fs.mkdir(home);
+  const real = require('node:fs');
+  let fail = true;
+  const watches = new Set();
+  const fileSystem = {
+    ...real, watch(...args) {
+      if (fail) throw new Error('unavailable');
+      const watcher = real.watch(...args);
+      watches.add(watcher);
+      watcher.once('close', () => watches.delete(watcher));
+      return watcher;
+    },
+  };
+  const { handler, calls } = await savedBalanceMainFixture(home, fileSystem);
+  const host = routeWindow(t);
+  const meta = () => handler(host.event, 'meta');
+  assert.equal((await meta()).routeWatched, false);
+  fail = false;
+  assert.equal((await meta()).routeWatched, true);
+  await fs.writeFile(path.join(home, 'history.jsonl'), '{}');
+  await wait(250);
+  assert.deepEqual(host.messages, []);
+  const changed = ['cca:codex-account:route-changed', true];
+  for (const file of ['config.toml', 'auth.json']) {
+    for (let i = 0; i < 5; i++) real.writeFileSync(path.join(home, file), 'fixture-' + i);
+    assert.deepEqual(await host.next(), changed);
+  }
+  fail = true;
+  [...watches][0].emit('error', new Error('watch interrupted'));
+  assert.deepEqual(await host.next(), ['cca:codex-account:route-changed', false]);
+  fail = false;
+  assert.equal((await meta()).routeWatched, true);
+  await fs.unlink(path.join(home, 'config.toml'));
+  assert.deepEqual(await host.next(), changed);
+  assert.equal(calls.length, 0);
+  host.event.sender.emit('destroyed');
+  await wait(50);
+  assert.equal(watches.size, 0);
+});
 
 function turnNotificationFixture() {
   const fixture = {
@@ -208,7 +253,7 @@ test('Codex sends only a signal for a new, successfully completed, non-ephemeral
   assert.equal((await handler(event, 'account')).mode, 'official');
   await read();
   assert.equal(local.subscriptions, 1);
-  assert.deepEqual(local.options, { methods: ['turn/started', 'turn/completed'], excludeEphemeralTurnCompletions: true });
+  assert.deepEqual(local.options, { methods: ['turn/started', 'turn/completed', 'account/updated'], excludeEphemeralTurnCompletions: true });
   local.end('unseen');
   local.start('history', 'one', state.now / 1000 - 3600);
   local.end('history');
@@ -244,10 +289,13 @@ test('Codex binds completion notifications to the current local, trusted frame a
   first.start('reconnect');
   first.onState('disconnected');
   first.onState('connected');
+  first.notify({ method: 'account/updated', params: { data: 'do not forward' } });
+  assert.deepEqual(messages.splice(0), Array(3).fill(['cca:codex-account:route-changed']));
   first.end('reconnect');
   first.start('old');
   const next = state.local = turnNotificationFixture();
   await read();
+  assert.deepEqual(messages.splice(0), [['cca:codex-account:route-changed']]);
   assert.equal(first.disposed, 1);
   assert.equal(first.onState, null);
   first.end('old');
@@ -301,14 +349,31 @@ test('Codex saved balance retains only a matching identity and exposes just amou
   assert.equal(await read('manual'), null);
 });
 
+test('Codex masks the old window when another window reads a different saved account', async () => {
+  const { state, read, handler, event, calls } = await savedBalanceMainFixture();
+  const other = { ...event, sender: { ...event.sender } };
+  state.result = { identity: 'a'.repeat(64), amountCny: 1 };
+  assert.equal((await read()).amountCny, 1);
+  assert.equal((await handler(event, 'privacy')).hidden, false);
+  state.now += 5000;
+  state.result = { identity: 'b'.repeat(64), amountCny: 2 };
+  assert.equal((await handler(other, 'saved-balance', 'manual')).amountCny, 2);
+  assert.equal((await handler(event, 'privacy')).hidden, true);
+  assert.equal((await handler(other, 'privacy')).hidden, false);
+  assert.equal(calls.length, 2);
+});
+
 test('Codex saved balance verifies the helper, frame and privacy before exposing any result', async () => {
   const { calls, state, read, handler, event } = await savedBalanceMainFixture();
   const deferred = Promise.withResolvers();
   state.result = deferred.promise;
   state.hidden = true;
   assert.equal(await read(), null);
+  assert.equal(await read(undefined, 'with-schedule'), null);
   state.hidden = false;
   assert.equal((await read('extra')).mode, 'unavailable');
+  assert.equal((await read('extra', 'with-schedule')).mode, 'unavailable');
+  assert.equal((await read('manual', 'with-schedule', true)).mode, 'unavailable');
   assert.equal((await handler({ ...event, senderFrame: { ...event.senderFrame } }, 'saved-balance')).mode, 'unavailable');
   const original = state.bytes;
   state.bytes = Buffer.from('different manager contents');
@@ -447,9 +512,10 @@ async function codexMenuFixture(t, { initial = {}, webActions = [], clock = {} }
   };
   const ipcRenderer = {
     on: (channel, listener) => listeners.set(channel, listener),
-    invoke: async (_, action, id) => {
-      calls.push([action, id]);
-      return replies[action];
+    invoke: async (_, action, ...args) => {
+      calls.push([action, args[0]]);
+      const reply = replies[action];
+      return typeof reply === 'function' ? reply(...args) : reply;
     },
   };
   const sandbox = {
@@ -647,6 +713,132 @@ function savedCreditMenu(t, credit, clock) {
     webActions: [['balance', '查余额 · 充值'], ['usage', '使用记录'], ['keys', 'API 密钥']],
   });
 }
+
+test('Codex separates default route changes, thread navigation and balance privacy across opens', async t => {
+  let now = 100_000;
+  const { open, close, calls, window, replies, click, find, listeners } = await savedCreditMenu(t, null, {
+    Date: class extends Date { static now() { return now; } },
+  });
+  const count = action => calls.filter(([name]) => name === action).length;
+  const reopen = async () => {
+    close();
+    open();
+    await wait(10);
+  };
+  open();
+  await wait(10);
+  now += 30_000;
+  await reopen();
+  for (const action of ['account', 'status', 'thread-info']) assert.equal(count(action), 1);
+  assert.equal(count('saved-balance'), 3);
+  now += 86_400_000;
+  await reopen();
+  assert.equal(count('status'), 1);
+  const pending = Promise.withResolvers();
+  replies.account = pending.promise;
+  listeners.get('cca:codex-account:route-changed')();
+  await wait(10);
+  assert.equal(count('account'), 2);
+  assert.equal(count('saved-balance'), 4);
+  assert.equal(find('.badge').dataset.slot, 'official');
+  assert.doesNotMatch(find('.panel').textContent, /正在查询/);
+  pending.resolve({ mode: 'official' });
+  await wait(10);
+  window.location.hash = '#/local/abcdefgh';
+  await reopen();
+  assert.equal(count('thread-info'), 3);
+  window.dispatchEvent(new window.Event('blur'));
+  window.dispatchEvent(new window.Event('focus'));
+  await reopen();
+  assert.equal(count('status'), 2);
+  assert.equal(count('account'), 2);
+  replies.status = { status: 'unavailable' };
+  click('.actions .refresh');
+  await wait(10);
+  assert.equal(count('status'), 3);
+  await reopen();
+  assert.equal(count('status'), 4, 'a failed read cannot be reused');
+});
+
+test('Codex route changes during an account read reconcile once and leave the balance alone', async t => {
+  const { open, close, calls, replies, find, listeners } = await savedCreditMenu(t, null);
+  const changed = listeners.get('cca:codex-account:route-changed');
+  const count = action => calls.filter(([name]) => name === action).length;
+  const pending = Promise.withResolvers();
+  replies.account = pending.promise;
+  changed();
+  replies.status = { status: 'ready', from: 'Provider' };
+  replies.account = { mode: 'provider', keyStatus: 'unknown' };
+  changed();
+  changed();
+  pending.resolve({ mode: 'official' });
+  await wait(20);
+  assert.equal(find('.badge').dataset.slot, 'provider');
+  assert.equal(count('saved-balance'), 1);
+  assert.equal(count('status'), 3);
+  open();
+  close();
+  open();
+  await wait(20);
+  assert.equal(count('account'), 3);
+  assert.equal(count('status'), 3);
+});
+
+test('Codex schedules from the actual host attempt and retries an early wakeup without losing five minutes', async t => {
+  const host = await savedBalanceMainFixture();
+  let now = host.state.now;
+  const timers = new Set();
+  const clock = {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, delay) {
+      const timer = { fn, delay };
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout: timer => timers.delete(timer),
+  };
+  const fire = async ms => {
+    const timer = [...timers].find(timer => timer.delay === ms);
+    assert.ok(timer, 'expected balance timer for ' + ms + 'ms');
+    timers.delete(timer);
+    now += ms;
+    timer.fn();
+    await wait(10);
+  };
+  const identity = 'e'.repeat(64);
+  host.state.result = { identity, amountCny: 1 };
+  const { open, close, find, calls, replies } = await savedCreditMenu(t, (...args) => {
+    // The first IPC and privacy checks finish after the renderer sent its request.
+    if (!host.calls.length) { now += 240; host.state.now += 240; }
+    return host.read(...args);
+  }, clock);
+  open();
+  await wait(10);
+  assert.equal(find('.link-amount').textContent, '¥1.00');
+  assert.equal(host.calls.length, 1);
+  host.state.result = { identity, amountCny: 2 };
+  host.state.now += 299_880;
+  await fire(300_000);
+  assert.equal(host.calls.length, 1, 'a timer may not bypass the host limit');
+  host.state.now += 1_000;
+  await fire(1_000);
+  assert.equal(host.calls.length, 2);
+  assert.equal(find('.link-amount').textContent, '¥2.00');
+  replies.privacy = { hidden: true };
+  host.state.now += 750;
+  await fire(750);
+  assert.doesNotMatch(find('.panel').textContent, /¥2\.00/);
+  assert.equal(host.calls.length, 2);
+  replies.privacy = { hidden: false };
+  host.state.now += 299_250;
+  host.state.result = null;
+  await fire(299_250);
+  assert.equal(host.calls.length, 3);
+  assert.ok([...timers].some(timer => timer.delay === 300_000), 'failures count as attempts');
+  close();
+  assert.ok(![...timers].some(timer => timer.delay === 300_000));
+  assert.equal(calls.filter(([action]) => action === 'status').length, 1);
+});
 
 test('Codex preload coalesces completed turns after 15 seconds and never queries while blurred', async t => {
   // Keep the DOM and the test runner on their real clocks.

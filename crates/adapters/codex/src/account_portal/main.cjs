@@ -292,20 +292,40 @@ function trustedWindow({sender: contents, senderFrame: frame}) {
     !view.port && ["/","/index.html"].includes(view.pathname);
 }
 
+const routeChanged = "cca:codex-account:route-changed";
+
+function routeWatchTargets() {
+  const home = process.env.CODEX_HOME?.trim() || path.join(require("node:os").homedir(), ".codex");
+  const targets = [[home, name => name === "config.toml" || name === "auth.json"]];
+  // The manager can save a gateway without changing the active config.toml.
+  // Match tx_engine::canonical_install_root_id for the Windows home scope.
+  if (process.platform === "win32" && process.env.LOCALAPPDATA && path.isAbsolute(home)) {
+    const fs = require("node:fs");
+    const physical = fs.existsSync(home) ? fs.realpathSync.native(home) : path.resolve(home);
+    const key = path.toNamespacedPath(physical).replaceAll("\\", "/").replace(/[A-Z]/g, c => c.toLowerCase());
+    const rootId = require("node:crypto").createHash("sha256").update(key).digest("hex");
+    targets.push([path.join(process.env.LOCALAPPDATA, PRIVACY_STATE.dirName, rootId, "connection-codex"),
+      name => ["current.json", "pending.json", "library-publish.json"].includes(name)]);
+  }
+  return targets;
+}
+
 // Only pair live notifications from the same local connection. Never send the
 // notification, a thread ID or a turn ID to the renderer.
-function turnCompletionObserver(getLocalConnection) {
+function connectionObserver(getLocalConnection) {
   const subscriptions = new WeakMap();
-  return ({ sender, senderFrame }) => {
+  return ({ sender, senderFrame }, readingAccount = false) => {
     const prior = subscriptions.get(sender);
     try {
       const local = getLocalConnection();
       if (prior && prior.local === local && prior.frame === senderFrame) return;
       prior?.dispose();
+      if (!readingAccount && prior?.frame === senderFrame && prior.local !== local) sender.send(routeChanged);
       if (typeof local?.registerInternalNotificationHandler !== "function") return;
       const pending = new Map();
       const finished = new Set();
       const subscribedAt = Math.floor(Date.now() / 1000);
+      let connectionState = local.getConnectionState();
       let unsubscribe, stopState;
       function dispose() {
         if (subscriptions.get(sender)?.dispose !== dispose) return;
@@ -317,8 +337,13 @@ function turnCompletionObserver(getLocalConnection) {
       function observe({ method, params }) {
         if (subscriptions.get(sender)?.dispose !== dispose) return;
         try {
-          if (local !== getLocalConnection() || !trustedWindow({ sender, senderFrame })) return dispose();
+          if (!trustedWindow({ sender, senderFrame })) return dispose();
+          if (local !== getLocalConnection()) {
+            dispose();
+            return sender.send(routeChanged);
+          }
           if (local.getConnectionState() !== "connected") return pending.clear();
+          if (method === "account/updated") return sender.send(routeChanged);
           const { threadId, turn } = params ?? {};
           if (typeof threadId !== "string" || !threadId || typeof turn?.id !== "string" || !turn.id) return;
           if (method === "turn/started") {
@@ -336,10 +361,16 @@ function turnCompletionObserver(getLocalConnection) {
       subscriptions.set(sender, { local, frame: senderFrame, dispose });
       sender.once?.("destroyed", dispose);
       unsubscribe = local.registerInternalNotificationHandler(observe, {
-        methods: ["turn/started", "turn/completed"], excludeEphemeralTurnCompletions: true,
+        methods: ["turn/started", "turn/completed", "account/updated"], excludeEphemeralTurnCompletions: true,
       });
       stopState = local.registerInternalConnectionStateHandler?.(state => {
         if (state !== "connected") pending.clear();
+        if (state === connectionState || subscriptions.get(sender)?.dispose !== dispose) return;
+        connectionState = state;
+        try {
+          if (!trustedWindow({ sender, senderFrame })) return dispose();
+          sender.send(routeChanged);
+        } catch { dispose(); }
       });
     } catch {
       // Older clients without this optional API can still refresh manually.
@@ -397,10 +428,11 @@ function install(getLocalConnection, rawPolicy) {
   const fixture = rawPolicy.fixture === true;
   const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
   const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
+  const displayedAccounts = new WeakMap();
   let credit = null;
   let reading = null;
   let attempted = -Infinity;
-  async function savedBalance(event, reason) {
+  async function savedBalance(event, reason, withSchedule) {
     if (!savedBalanceEnabled || await privacyHidden()) { credit = null; return null; }
     // Keep the throttle here so all renderer windows share the same clock,
     // including when a previous lookup failed or an old panel was destroyed.
@@ -420,8 +452,10 @@ function install(getLocalConnection, rawPolicy) {
     }
     if (reading) await reading;
     if (await privacyHidden()) { credit = null; return null; }
-    if (!credit || !trustedWindow(event)) return null;
-    return { amountCny: credit.amountCny, updatedAt: credit.updatedAt };
+    if (!trustedWindow(event)) return null;
+    if (credit) displayedAccounts.set(event.sender, credit.identity);
+    const display = credit ? { amountCny: credit.amountCny, updatedAt: credit.updatedAt } : null;
+    return withSchedule ? __ccaShared.balanceWithSchedule(display, performance.now() - attempted) : display;
   }
   const validation = allowedUrl(rawPolicy.validation, fixture);
   const webActions = new Map();
@@ -542,25 +576,41 @@ function install(getLocalConnection, rawPolicy) {
     await shell.openExternal(target.href);
     return true;
   }
-  const observeTurns = turnCompletionObserver(getLocalConnection);
+  const observeConnection = connectionObserver(getLocalConnection);
+  const routes = __ccaShared.createRouteEvents({
+    fs: require("node:fs"), path, targets: routeWatchTargets, trusted: trustedWindow,
+    channel: routeChanged, changed: watching => watching,
+  });
   ipcMain.handle(channel, async (event, action, ...extra) => {
     try {
       if (!trustedWindow(event)) return unavailable();
       if (action === "open-link" && extra.length === 1) return await openLink(event, extra[0]);
-      if (action === "saved-balance" && extra.length === 1 && ["manual", "turn"].includes(extra[0])) {
-        if (savedBalanceEnabled) observeTurns(event);
-        return await savedBalance(event, extra[0]);
+      if (action === "saved-balance") {
+        const withSchedule = extra.length === 2 && extra[1] === "with-schedule";
+        const reason = extra[0];
+        if (extra.length > 1 && !withSchedule) return unavailable();
+        const automatic = extra.length === 0 || (withSchedule && reason === undefined);
+        if (!automatic && !["manual", "turn"].includes(reason)) return unavailable();
+        if (savedBalanceEnabled) observeConnection(event);
+        return await savedBalance(event, reason, withSchedule);
       }
       if (extra.length > 0) return unavailable();
-      if (savedBalanceEnabled && (action === "account" || action === "saved-balance")) observeTurns(event);
+      if (savedBalanceEnabled && action === "account") observeConnection(event, true);
       if (action === "meta") return { brandName, badgeIconDataUrl, themeAccent,
-        ...(savedBalanceEnabled ? { savedBalanceEnabled: true } : {}) };
-      if (action === "saved-balance") return await savedBalance(event);
-      if (action === "privacy") return { hidden: await privacyHidden() };
+        ...(savedBalanceEnabled ? { savedBalanceEnabled: true, routeWatched: routes.subscribe(event) } : {}) };
+      if (action === "privacy") {
+        const hidden = await privacyHidden();
+        if (hidden) credit = null;
+        // Another window can replace the saved account without changing the default route.
+        return { hidden: hidden || (savedBalanceEnabled &&
+          (!credit || displayedAccounts.get(event.sender) !== credit.identity)) };
+      }
       if (action === "display") return await displayState(event);
       if (action !== "account" || running) return unavailable();
       displayed.delete(event.sender);
-      running = true;
+      // File events reach all windows together. Local-only reads do not use
+      // the shared credential probe session.
+      if (!savedBalanceEnabled) running = true;
       try {
         const signal = AbortSignal.timeout(7500);
         const initiallyHidden = await privacyHidden();
@@ -687,7 +737,7 @@ function install(getLocalConnection, rawPolicy) {
           session.validationStatus = "unknown";
         }
         return unavailable();
-      } finally { running = false; }
+      } finally { if (!savedBalanceEnabled) running = false; }
     } catch { return unavailable(); }
   });
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Renderer deadlines only. The host independently limits balance requests
-// across windows. Reading its cache on focus must not move these deadlines.
+// The host owns the shared cooldown. Reconstruct the attempt time on our
+// clock after IPC, including replies with a cached amount or no amount.
 function createCcaPortalBalanceSchedule() {
   const intervals = { auto: 5 * 60_000, manual: 5_000, turn: 15_000 };
   const settleMs = 1_500;
@@ -13,8 +13,13 @@ function createCcaPortalBalanceSchedule() {
   }
   return {
     remaining,
-    record(reason) {
-      if (reason === "manual" || reason === "turn" || !remaining()) lastRead = Date.now();
+    record(reason, autoRetryMs) {
+      if (Number.isFinite(autoRetryMs) && autoRetryMs >= 0 && autoRetryMs <= intervals.auto) {
+        lastRead = Date.now() - (intervals.auto - autoRetryMs);
+      } else if (reason === "manual" || reason === "turn" || !remaining()) {
+        // No timing information on a masked, unavailable or older host.
+        lastRead = Date.now();
+      }
       return lastRead;
     },
     observeResult(time) {

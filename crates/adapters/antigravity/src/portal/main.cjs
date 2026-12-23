@@ -188,15 +188,34 @@ function createRuntime(deps) {
   const readBalance = deps.readBalance || readManagerBalance;
   let balanceRequest = null;
   let lastBalance = null;
+  let balanceEpoch = 0;
+  const displayedAccounts = new WeakMap();
   const now = deps.now || Date.now;
   let lastAttempt = -Infinity;
   let lastGeneration;
 
   let routeStateResult = loadRouteStateWithMeta(config.routeStatePath);
+  let startupRoute = routeStateResult;
   let activeRoute = routeStateResult.state;
   let snapshotSeq = 0;
   let routeRestartCount = 0;
+  let routeSummary = null;
   let switching = null;
+  const routes = __ccaShared.createRouteEvents({
+    fs, path, trusted: isTrustedPortalEvent, channel: 'cca:ag-portal:route-changed',
+    targets: () => [
+      config.routeStatePath,
+      config.userConfigPath || path.join(os.homedir(), '.gemini', 'config', 'config.json'),
+    ].filter(Boolean).map(file => [path.dirname(file), name => name === path.basename(file).toLowerCase()]),
+    changed() {
+      routeSummary = null;
+      if (switching) return;
+      const route = currentRoute();
+      lastState = { ...lastState, ...route };
+      return route;
+    },
+    onSubscribe() { routeSummary = null; },
+  });
   let lastState = {
     brandName: config.brandName,
     badgeIconDataUrl,
@@ -215,12 +234,30 @@ function createRuntime(deps) {
     lastError: null,
   };
 
+  function revokeManagerBalance() {
+    ++balanceEpoch;
+    balanceRequest = lastBalance = null;
+  }
+
   function queryManager() {
     const helper = config.balanceHelper;
     if (!validBalanceHelper(helper)) return null;
     if (balanceRequest?.generation === routeRestartCount) return balanceRequest.value;
     const request = { generation: routeRestartCount };
-    request.value = Promise.resolve().then(() => readBalance(helper)).catch(() => null).finally(() => {
+    request.value = Promise.resolve().then(() => readBalance(helper)).catch(() => null).then(value => {
+      // Publish a single result and timestamp for every window sharing this attempt.
+      if (balanceRequest !== request) return null;
+      const legacy = typeof value === 'number';
+      const identity = legacy ? Symbol() : typeof value?.identity === 'string' && /^[a-f0-9]{64}$/i.test(value.identity)
+        ? value.identity : null;
+      const amount = legacy ? value : value?.amountCny;
+      if (identity && Number.isFinite(amount) && amount >= 0) {
+        lastBalance = { identity, visible: { amountDisplay: '¥' + amount.toFixed(2), balanceUpdatedAt: Date.now() } };
+      } else if (!identity || amount !== null || identity !== lastBalance?.identity) {
+        lastBalance = null;
+      }
+      return lastBalance?.visible ?? null;
+    }).finally(() => {
       if (balanceRequest === request) balanceRequest = null;
     });
     balanceRequest = request;
@@ -254,22 +291,35 @@ function createRuntime(deps) {
     if (activeRoute.tierFlashLite) envObj.AGY_LLM_GATEWAY_TIER_FLASH_LITE = activeRoute.tierFlashLite;
   }
 
-  async function querySnapshot(opts) {
+  // Only a completed language-server restart changes the running route.
+  // A saved profile can change independently. Keep secrets out of this projection.
+  function currentRoute() {
+    if (!routeSummary) {
+      const fallback = !routeStateResult.fromDisk && activeRoute.slot === 'official' && !activeRoute.gatewayUrl
+        ? readUserConfigGatewaySlot(config.userConfigPath) : null;
+      const activeSlot = fallback?.slot || activeRoute.slot;
+      routeSummary = {
+        hasProviderConfig: hasConfiguredRoute(loadRouteStateWithMeta(config.routeStatePath, startupRoute).state),
+        activeSlot,
+        wireProtocol: fallback?.wireProtocol || activeRoute.wireProtocol || null,
+        providerLabel: fallback ? fallback.providerLabel || config.brandName : activeRoute.providerLabel || null,
+        keyStatus: activeSlot === 'provider' ? 'unverified' : 'official',
+        routeRestartCount,
+      };
+      startupRoute = null;
+    }
+    return routeSummary;
+  }
+
+  async function querySnapshot(opts, sender) {
     const privacyLocked = Boolean(isPrivacyHidden());
     const includeAmount = !privacyLocked && opts?.includeAmount === true;
     const seq = ++snapshotSeq;
-    const diskMeta = loadRouteStateWithMeta(config.routeStatePath);
-    const hasProviderConfig = hasConfiguredRoute(diskMeta.state);
-    const userFallback =
-      !routeStateResult.fromDisk && activeRoute.slot === 'official' && !activeRoute.gatewayUrl
-        ? readUserConfigGatewaySlot(config.userConfigPath)
-        : null;
-    const effectiveSlot = userFallback ? userFallback.slot : activeRoute.slot;
-    const effectiveWire = userFallback ? userFallback.wireProtocol : (activeRoute.wireProtocol || null);
-    const effectiveProviderLabel = userFallback
-      ? (userFallback.providerLabel || config.brandName)
-      : (activeRoute.providerLabel || null);
+    if (!hasBalanceHelper || opts?.manual === true) routeSummary = null;
+    const route = currentRoute();
+    const effectiveSlot = route.activeSlot;
     const base = {
+      ...route,
       seq,
       brandName: config.brandName,
       badgeIconDataUrl,
@@ -278,14 +328,9 @@ function createRuntime(deps) {
       hasBalanceEndpoint: !hasBalanceHelper && effectiveSlot === 'provider' && hasBalanceEndpoint &&
         isSafeHttpsUrl(activeRoute.gatewayUrl) && sameOrigin(config.balanceEndpointUrl, activeRoute.gatewayUrl),
       privacyLocked,
-      hasProviderConfig,
       actions: publicActions,
-      activeSlot: effectiveSlot,
-      wireProtocol: effectiveWire,
-      providerLabel: effectiveProviderLabel,
       websiteUrl,
       allowRouteSwitch: Boolean(config.allowRouteSwitch),
-      routeRestartCount,
     };
 
     // A Hub reload may replace the renderer waiting for the switch. It must
@@ -294,7 +339,7 @@ function createRuntime(deps) {
     if (hasBalanceHelper) {
       // A failed manager check must never fall back to the live gateway or its credential.
       let visible = null;
-      if (privacyLocked) lastBalance = null;
+      if (privacyLocked) revokeManagerBalance();
       else if (includeAmount || opts?.autoBalance === true) {
         const interval = opts?.manual === true
           ? BALANCE_INTERVALS.manual
@@ -311,31 +356,27 @@ function createRuntime(deps) {
         }
         // Reopening the same account reuses both the amount and its original
         // timestamp. A failed lookup also counts towards the request limit.
-        const value = cached ? null : await queryManager();
-        if (seq !== snapshotSeq || switching) return { stale: true, seq };
+        // Other windows may read just the route or join this same probe.
+        // Only a privacy/route transition makes the shared result obsolete.
+        const epoch = balanceEpoch;
+        visible = cached ? (typeof lastBalance?.identity === 'string' ? lastBalance.visible : null)
+          : await queryManager();
+        if (epoch !== balanceEpoch || switching) return { stale: true, seq };
         base.privacyLocked = Boolean(isPrivacyHidden());
-        const legacy = typeof value === 'number';
-        const identity = typeof value?.identity === 'string' && /^[a-f0-9]{64}$/i.test(value.identity)
-          ? value.identity : null;
-        const amount = legacy ? value : value?.amountCny;
-        if (cached && !base.privacyLocked) {
-          visible = lastBalance?.visible ?? null;
-        } else if (base.privacyLocked || (!legacy && !identity)) {
-          lastBalance = null;
-        } else if (Number.isFinite(amount) && amount >= 0) {
-          visible = { amountDisplay: '¥' + amount.toFixed(2), balanceUpdatedAt: Date.now() };
-          lastBalance = identity ? { identity, visible } : null;
-        } else if (amount === null && identity && identity === lastBalance?.identity) {
-          visible = lastBalance.visible;
-        } else {
-          lastBalance = null;
-        }
+        if (base.privacyLocked) {
+          revokeManagerBalance();
+          visible = null;
+        } else if (sender && visible) displayedAccounts.set(sender, lastBalance.identity);
       }
       lastState = {
-        ...base, keyStatus: effectiveSlot === 'provider' ? 'unverified' : 'official',
+        // A config notification may have arrived while the helper was running.
+        ...base, ...currentRoute(),
         amountMasked: !visible, amountDisplay: visible?.amountDisplay ?? null,
         balanceUpdatedAt: visible?.balanceUpdatedAt ?? null, lastError: null,
       };
+      if (opts?.autoBalance === true && !base.privacyLocked) {
+        return __ccaShared.balanceWithSchedule(lastState, now() - lastAttempt);
+      }
       return lastState;
     }
     // The legacy path never reads the provider credential on Official OAuth.
@@ -441,6 +482,7 @@ function createRuntime(deps) {
         undoGatewayChange = disableUserConfigGatewayIfEnabled(config.userConfigPath);
       }
       ++snapshotSeq; // Drop any in-flight balance reply for the previous route.
+      revokeManagerBalance();
       activeRoute = { ...diskRoute, slot: targetSlot };
       routeStateResult = { state: activeRoute, fromDisk: true };
       // Wait for the host's own startup deadline; racing a second restart
@@ -486,6 +528,8 @@ function createRuntime(deps) {
         ? 'language_server_not_initialized' : 'route_switch_failed' };
     } finally {
       switching = null;
+      routeSummary = null;
+      if (hasBalanceHelper) routes.notify();
     }
   }
 
@@ -515,16 +559,18 @@ function createRuntime(deps) {
     if (electron && electron.ipcMain && typeof electron.ipcMain.handle === 'function') {
       electron.ipcMain.handle('cca:ag-portal:snapshot', async (evt, opts) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
-        const snap = await querySnapshot(opts);
+        if (hasBalanceHelper && !routes.subscribe(evt)) routeSummary = null;
+        const snap = await querySnapshot(opts, evt.sender);
         return isTrustedPortalEvent(evt) ? snap : { ok: false, error: 'untrusted_sender' };
       });
       electron.ipcMain.handle('cca:ag-portal:can-display', (evt, generation) => {
         if (!isTrustedPortalEvent(evt) || switching || routeRestartCount !== generation) return false;
         if (isPrivacyHidden()) {
-          lastBalance = null;
+          revokeManagerBalance();
           return false;
         }
-        return hasBalanceHelper ? !lastState.amountMasked : activeRoute.slot === 'provider';
+        return hasBalanceHelper ? Boolean(lastBalance && displayedAccounts.get(evt.sender) === lastBalance.identity)
+          : activeRoute.slot === 'provider';
       });
       electron.ipcMain.handle('cca:ag-portal:switch-route', (evt, slot) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
@@ -659,7 +705,7 @@ function readPrivacyModeHidden(routeStatePath, explicitPrivacyPath) {
   }
 }
 
-function loadRouteStateWithMeta(filePath) {
+function loadRouteStateWithMeta(filePath, startup) {
   const fallback = {
     slot: 'official',
     gatewayUrl: '',
@@ -675,10 +721,15 @@ function loadRouteStateWithMeta(filePath) {
   try {
     const st = fs.lstatSync(filePath);
     if (st.isSymbolicLink() || !st.isFile()) return { state: fallback, fromDisk: false };
+    // The language server loads its configuration before the first window
+    // subscribes. Reuse that read only if the file is still the same.
+    const revision = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join('|');
+    if (startup?.revision === revision) return startup;
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (!raw || typeof raw !== 'object') return { state: fallback, fromDisk: false };
     return {
       fromDisk: true,
+      revision,
       state: Object.assign({}, fallback, {
         slot: raw.slot === 'provider' ? 'provider' : 'official',
         gatewayUrl: typeof raw.gatewayUrl === 'string' ? raw.gatewayUrl : '',
