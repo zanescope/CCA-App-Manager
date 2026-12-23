@@ -1,4 +1,5 @@
 use super::*;
+use crate::compatibility_feed::tests::TestChannel;
 use crate::{
     audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot, SignatureVerifierRegistry,
 };
@@ -32,6 +33,10 @@ struct Host<'a>(&'a OperationCoordinator);
 impl PluginHost for Host<'_> {
     fn enabled(&self, app: TargetApp) -> bool {
         app == TargetApp::Antigravity
+            && !self
+                .0
+                .flavor_id
+                .eq_ignore_ascii_case(crate::default_flavor_id())
     }
     fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError> {
         assert_eq!(app, TargetApp::Antigravity);
@@ -58,6 +63,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let mut fixture = Self::fresh();
+        let channel = TestChannel::new(&mut fixture.coord);
+        fixture.feed = channel.seed(&fixture.coord);
+        fixture
+    }
+
+    fn fresh() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("Antigravity");
@@ -103,6 +115,13 @@ impl Fixture {
             fixture::antigravity_asar(version),
         )
         .unwrap();
+    }
+
+    async fn refresh(&mut self) {
+        self.feed = crate::compatibility::refresh(&self.coord, false, None, None)
+            .await
+            .unwrap()
+            .feed;
     }
 
     fn inspect(&mut self, version: &str, active: bool) -> (bool, ClientCompatibility) {
@@ -162,6 +181,133 @@ impl Fixture {
             )
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn first_install_offline_upgrade_waits_for_a_verified_retry_without_losing_intent() {
+    let mut f = Fixture::fresh();
+    let channel = TestChannel::new(&mut f.coord);
+    let history = preferences::key(&f.coord, &f.target).unwrap();
+    let original = fs::read(&f.target.primary_asar).unwrap();
+    f.refresh().await;
+    assert!(f.feed.configured && f.feed.revision == 0 && f.feed.warning.is_some());
+    let offline_warning = f.feed.warning.clone();
+    assert!(!f.inspect("2.38.0", false).0);
+    assert!(!history.exists());
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+
+    // Explicit user choices are still available with built-in resources.
+    f.localize();
+    #[cfg(windows)]
+    f.install();
+    let intent = fs::read(&history).unwrap();
+    f.upgrade("2.41.1");
+    let stock = fs::read(&f.target.primary_asar).unwrap();
+    f.state = RunState::default();
+    channel.serve_once(&mut f.coord, false);
+    f.refresh().await;
+    assert_eq!(
+        f.feed.warning, offline_warning,
+        "cooldown must not hide missing policy"
+    );
+    let (changed, paused) = f.inspect("2.41.1", false);
+    assert!(!changed && paused.localization == "deferred", "{paused:?}");
+    #[cfg(windows)]
+    assert_eq!(paused.plugin, "deferred");
+    channel.retry_due(&f.coord);
+    f.refresh().await;
+    assert_eq!(f.feed.revision, 0, "untrusted first response");
+    assert!(!f.inspect("2.41.1", false).0);
+    assert_eq!(fs::read(&history).unwrap(), intent);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), stock);
+
+    channel.serve_once(&mut f.coord, true);
+    f.refresh().await;
+    assert_eq!(f.feed.revision, 0, "no retry storm");
+    channel.retry_due(&f.coord);
+    f.refresh().await;
+    assert_eq!(f.feed.revision, 1);
+    assert!(f.feed.warning.is_none());
+    assert!(!f.inspect("2.41.1", true).0);
+    let (changed, ready) = f.inspect("2.41.1", false);
+    assert!(changed && ready.localization == "restored", "{ready:?}");
+    #[cfg(windows)]
+    assert_eq!(ready.plugin, "restored");
+    f.state = RunState::default();
+    f.refresh().await;
+    assert_eq!(f.feed.revision, 1);
+    assert!(!f.inspect("2.41.1", false).0);
+}
+
+#[tokio::test]
+async fn first_install_with_sync_disabled_never_downloads_or_silently_opts_in() {
+    let mut f = Fixture::fresh();
+    let channel = TestChannel::new(&mut f.coord);
+    channel.serve_once(&mut f.coord, true);
+    let before = fs::read(&f.target.primary_asar).unwrap();
+    let snapshot = crate::compatibility::refresh(&f.coord, false, None, Some(false))
+        .await
+        .unwrap();
+    assert!(!snapshot.settings.sync_enabled);
+    assert!(
+        snapshot.feed.configured && snapshot.feed.revision == 0 && snapshot.feed.warning.is_some()
+    );
+    f.refresh().await;
+    assert_eq!(f.feed.revision, 0);
+    let manual = crate::compatibility::refresh(&f.coord, true, None, None)
+        .await
+        .unwrap();
+    assert!(!manual.settings.sync_enabled);
+    assert_eq!(manual.feed.revision, 1);
+    f.feed = manual.feed;
+    assert!(!f.inspect("2.38.0", false).0);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), before);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "Downloads the embedded signed channel and language packs into a fresh Windows test profile"]
+async fn windows_first_install_live_channel_recovery() {
+    let mut f = Fixture::fresh();
+    f.coord.flavor_id = std::env::var("CCA_TEST_COMPATIBILITY_FLAVOR")
+        .unwrap_or_else(|_| crate::default_flavor_id().into());
+    let empty = crate::compatibility_feed::load(&f.coord);
+    assert!(empty.configured && empty.revision == 0);
+    let original = fs::read(&f.target.primary_asar).unwrap();
+    f.refresh().await;
+    assert!(
+        f.feed.revision > 0 && f.feed.warning.is_none(),
+        "{:?}",
+        f.feed.warning
+    );
+    assert!(f.feed.catalog_sha256.is_some() && f.feed.manifest_sha256.is_some());
+    assert!(!f.inspect("2.38.0", false).0);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+    f.localize();
+    let plugin = Host(&f.coord).enabled(TargetApp::Antigravity);
+    if plugin {
+        f.install();
+    }
+    f.upgrade("2.41.1");
+    f.state = RunState::default();
+    let revision = f.feed.revision;
+    f.refresh().await;
+    assert_eq!(f.feed.revision, revision);
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(changed && status.localization == "restored", "{status:?}");
+    assert_eq!(
+        status.plugin,
+        if plugin { "restored" } else { "unsupported" }
+    );
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (plugin, true)
+    );
+    assert!(!f.inspect("2.41.1", false).0);
+    println!(
+        "Verified first install and upgrade on {} r{revision}",
+        f.coord.flavor_id
+    );
 }
 
 #[cfg(windows)]
@@ -273,7 +419,7 @@ fn recovery_revalidates_selection_under_lock_and_does_not_leak_into_manual_calls
     let result = recovery::apply(
         &key,
         "2.40.1",
-        0,
+        f.feed.revision,
         recovery::Feature::Plugin(previous),
         || {
             f.coord
@@ -347,7 +493,7 @@ fn mismatched_downgraded_untrusted_and_blocked_clients_are_untouched() {
     assert!(!f.inspect("2.35.0", false).0);
     f.upgrade("2.40.0");
     assert!(!f.inspect("2.41.0", false).0);
-    f.feed.configured = true;
+    f.feed.revision = 0;
     assert_eq!(f.inspect("2.40.0", false).1.localization, "deferred");
     f.feed.revision = 10;
     f.feed.rules.push(
@@ -355,7 +501,7 @@ fn mismatched_downgraded_untrusted_and_blocked_clients_are_untouched() {
             .unwrap(),
     );
     assert_eq!(f.inspect("2.40.0", false).1.localization, "blocked");
-    f.feed = CompatibilityFeed::default();
+    f.feed = crate::compatibility_feed::load(&f.coord);
     f.coord.signature_verifiers = SignatureVerifierRegistry::conservative();
     assert_eq!(f.inspect("2.40.0", false).1.localization, "deferred");
     assert_eq!(

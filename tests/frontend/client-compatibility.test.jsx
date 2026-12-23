@@ -235,6 +235,55 @@ test("focus checks have a cooldown, periodic checks resume and listeners detach"
   expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
 });
 
+test("first launch offline retries with backoff and resumes once online without forcing sync", async () => {
+  vi.useFakeTimers();
+  const empty = { ...report, revision: 0, warning: "尚未取得已验证的兼容规则" };
+  ipc.reconcileClientCompatibility.mockResolvedValue(empty);
+  await render();
+  const reconnect = () => window.dispatchEvent(new Event("online"));
+  await act(async () => { reconnect(); reconnect(); await vi.advanceTimersByTimeAsync(59_999); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  await act(async () => { reconnect(); await vi.advanceTimersByTimeAsync(1); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, changed: true });
+  await act(async () => { reconnect(); reconnect(); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith(undefined);
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); reconnect(); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
+});
+
+test("cold checks back off to the normal interval and stop at unmount", async () => {
+  vi.useFakeTimers();
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, revision: 0 });
+  await render();
+  let calls = 1;
+  for (const minutes of [1, 2, 4, 8, 15]) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1); });
+    expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(calls);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(++calls);
+  }
+  await act(async () => root.render(null));
+  await act(async () => { await vi.advanceTimersByTimeAsync(15 * 60_000); window.dispatchEvent(new Event("online")); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(calls);
+});
+
+test("a disabled or unconfigured channel never starts cold retries, even on reconnection", async () => {
+  vi.useFakeTimers();
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, syncEnabled: false, revision: 0 });
+  await render();
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000); window.dispatchEvent(new Event("online")); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, configured: false, revision: 0 });
+  await act(async () => lifecycle.refreshAll(true));
+  await act(async () => { await vi.advanceTimersByTimeAsync(120_000); window.dispatchEvent(new Event("online")); });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
+});
+
 test("a user may disable both automatic behaviors and still explicitly sync", async () => {
   let settings = report;
   ipc.reconcileClientCompatibility.mockImplementation(async options => {

@@ -288,11 +288,13 @@ impl RunState {
             return Ok(false);
         }
         if !automatic_allowed(coord, run.feed, run.settings) {
-            status.defer(
-                language.is_some(),
-                plugin,
-                "保留之前的功能选择，自动恢复已暂停。",
-            );
+            let reason =
+                if run.settings.auto_restore && run.feed.configured && run.feed.revision == 0 {
+                    "已保留功能选择，等待验证兼容规则后恢复。"
+                } else {
+                    "保留之前的功能选择，自动恢复已暂停。"
+                };
+            status.defer(language.is_some(), plugin, reason);
             return Ok(false);
         }
         if self.retry.get(&app).is_some_and(|(prior, when)| {

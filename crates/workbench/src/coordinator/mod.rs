@@ -215,6 +215,8 @@ impl GuardedTargetLocks {
 }
 
 pub struct OperationCoordinator {
+    #[cfg(test)]
+    pub(crate) test_compatibility_source: Option<crate::compatibility_feed::Source>,
     pub(crate) compatibility_history_error: std::sync::atomic::AtomicBool,
     pub shared_state: SharedStateRoot,
     pub path_guard: PathGuard,
@@ -239,6 +241,8 @@ impl OperationCoordinator {
         flavor_id: impl Into<String>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            test_compatibility_source: None,
             compatibility_history_error: Default::default(),
             shared_state,
             path_guard,

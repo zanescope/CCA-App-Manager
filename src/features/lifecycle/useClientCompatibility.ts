@@ -20,6 +20,7 @@ export function useClientCompatibility(generation: number, busy: boolean, refres
   const ready = generation > 0 && !busy && isTauriRuntime();
   const latest = useRef({ generation, ready, refresh });
   latest.current = { generation, ready, refresh };
+  const waitingForFirstSync = report?.configured === true && report.syncEnabled && report.revision === 0;
 
   const check = useCallback(async (options?: Options) => {
     if (running.current || !mounted.current || !latest.current.ready) return;
@@ -56,16 +57,47 @@ export function useClientCompatibility(generation: number, busy: boolean, refres
     const onFocus = () => {
       if (!document.hidden && Date.now() - lastFinished.current >= FOCUS_COOLDOWN_MS) void check();
     };
-    const timer = window.setInterval(onFocus, RECHECK_MS);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
     return () => {
       mounted.current = false;
-      window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onFocus);
     };
   }, [check]);
+
+  // A first launch may precede Wi-Fi or VPN setup. Retry only an empty
+  // channel, without forcing a download or changing the user's settings.
+  useEffect(() => {
+    if (!ready) return;
+    // Keep a single timer. The fourth cold retry and the ordinary first
+    // check would otherwise coincide at minute 15 and restart the backoff.
+    let delay = waitingForFirstSync ? FOCUS_COOLDOWN_MS : RECHECK_MS;
+    let timer: number;
+    function schedule(wait = delay) {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!document.hidden && !running.current && Date.now() - lastFinished.current >= FOCUS_COOLDOWN_MS) {
+          void check();
+          delay = Math.min(delay * 2, RECHECK_MS);
+        }
+        schedule();
+      }, wait);
+    }
+    function online() {
+      delay = FOCUS_COOLDOWN_MS;
+      const remaining = FOCUS_COOLDOWN_MS - (Date.now() - lastFinished.current);
+      if (!document.hidden && remaining <= 0) void check();
+      // Repeated network changes must not push back an already due retry.
+      schedule(remaining > 0 ? Math.min(remaining, delay) : delay);
+    }
+    schedule();
+    if (waitingForFirstSync) window.addEventListener("online", online);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("online", online);
+    };
+  }, [waitingForFirstSync, ready, check]);
 
   // A newer completed scan can arrive while a slow check is pending. Coalesce
   // intermediate requests and always use the most recent installation.

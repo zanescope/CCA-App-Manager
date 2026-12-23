@@ -103,24 +103,31 @@ pub async fn refresh(
     sync_enabled: Option<bool>,
 ) -> Result<Snapshot, WorkbenchError> {
     let settings = preferences::settings(coordinator, auto_restore, sync_enabled)?;
-    let feed = if force || settings.sync_enabled {
+    let mut feed = if force || settings.sync_enabled {
         compatibility_feed::sync(coordinator, force)
             .await
             .unwrap_or_else(|_| {
                 let mut cached = compatibility_feed::load(coordinator);
-                cached.warning = Some(
-                    if cached.revision > 0 {
-                        "同步失败，继续使用有效的已签名缓存。"
-                    } else {
-                        "兼容规则暂不可用，使用内置规则，暂停自动写入。"
-                    }
-                    .into(),
-                );
+                if cached.revision > 0 {
+                    cached.warning = Some("同步失败，继续使用有效的已签名缓存。".into());
+                }
                 cached
             })
     } else {
         compatibility_feed::load(coordinator)
     };
+    // A throttled retry returns an empty snapshot too. Preserve the reason for
+    // pausing writes on every scan, including after reopening the application.
+    if feed.configured && feed.revision == 0 && feed.warning.is_none() {
+        feed.warning = Some(
+            if settings.sync_enabled {
+                "尚未取得已验证的兼容规则，已暂停自动恢复。联网后会重试，也可立即同步。"
+            } else {
+                "未启用同步且没有已验证的兼容规则，已暂停自动恢复。可立即同步。"
+            }
+            .into(),
+        );
+    }
     Ok(Snapshot { settings, feed })
 }
 

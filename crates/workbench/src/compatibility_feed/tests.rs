@@ -25,6 +25,69 @@ fn key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&random).unwrap().as_ref()).unwrap()
 }
 
+// A coordinator gets its own signing key and cache. A build-time channel
+// override must not change the meaning of an offline recovery fixture.
+pub(crate) struct TestChannel(Ed25519KeyPair);
+
+impl TestChannel {
+    pub(crate) fn new(coord: &mut OperationCoordinator) -> Self {
+        let key = key();
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        coord.test_compatibility_source = Some(
+            Source::new(
+                &format!("http://{addr}/compatibility.json"),
+                &hex(key.public_key().as_ref()),
+                AddressPolicy::PublicHttpsOrLocalService,
+            )
+            .unwrap(),
+        );
+        Self(key)
+    }
+
+    fn directory(&self, coord: &OperationCoordinator) -> PathBuf {
+        coord
+            .test_compatibility_source
+            .as_ref()
+            .unwrap()
+            .directory(coord)
+            .unwrap()
+    }
+
+    pub(crate) fn seed(&self, coord: &OperationCoordinator) -> CompatibilityFeed {
+        let dir = self.directory(coord);
+        create_synced_directories(&dir).unwrap();
+        let cache = Cache {
+            checked_at: Utc::now().timestamp(),
+            envelope: signed(&self.0, &release(1)),
+        };
+        write_atomic_json(&dir.join("active.json"), &cache, "fixture").unwrap();
+        let feed = load(coord);
+        assert_eq!(feed.revision, 1);
+        feed
+    }
+
+    pub(crate) fn retry_due(&self, coord: &OperationCoordinator) {
+        let attempt = self.directory(coord).join("attempt.json");
+        assert!(attempt.is_file());
+        write_atomic_json(
+            &attempt,
+            &(Utc::now().timestamp() - FIRST_SYNC_RETRY),
+            "elapsed",
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn serve_once(&self, coord: &mut OperationCoordinator, valid: bool) {
+        let signing_key = if valid { &self.0 } else { &key() };
+        let served = serve(signing_key, release(1), vec![]);
+        // Only the endpoint changes. The trusted public key remains pinned.
+        coord.test_compatibility_source.as_mut().unwrap().url = served.url;
+    }
+}
+
 fn signed(key: &Ed25519KeyPair, release: &Value) -> Envelope {
     let payload = release.to_string();
     let signature = key.sign(&[DOMAIN, payload.as_bytes()].concat());

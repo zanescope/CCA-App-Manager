@@ -1,6 +1,9 @@
 //! Public command compatibility, checked through Tauri's production invoke handler.
 #[path = "support/ipc_contract.rs"]
 mod contract;
+#[cfg(windows)]
+#[path = "support/first_install.rs"]
+mod first_install;
 
 use cca_app_manager_lib::{
     audit_store::AuditStore, configure, coordinator::OperationCoordinator, path_guard::PathGuard,

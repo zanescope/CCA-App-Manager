@@ -25,6 +25,9 @@ const DOMAIN: &[u8] = b"CCA compatibility feed v1\n";
 const MAX_BYTES: usize = 256 * 1024;
 const CHECK_INTERVAL: i64 = 6 * 60 * 60;
 const RETRY_INTERVAL: i64 = 15 * 60;
+// A first launch can precede network availability. Keep the normal refresh
+// interval for existing snapshots, including the rollback floor of expired ones.
+const FIRST_SYNC_RETRY: i64 = 60;
 const TIMEOUT_SECONDS: u64 = 15;
 
 #[derive(Clone, Debug, Default)]
@@ -318,13 +321,22 @@ impl Release {
     }
 }
 
-struct Source {
+#[derive(Clone)]
+pub(crate) struct Source {
     url: String,
     key: [u8; 32],
     policy: AddressPolicy,
 }
 
 impl Source {
+    fn for_coordinator(coord: &OperationCoordinator) -> Result<Option<Self>, WorkbenchError> {
+        #[cfg(test)]
+        if let Some(source) = &coord.test_compatibility_source {
+            return Ok(Some(source.clone()));
+        }
+        Self::embedded(&coord.flavor_id)
+    }
+
     fn embedded(flavor: &str) -> Result<Option<Self>, WorkbenchError> {
         let (url, key) = match (
             option_env!("CCA_COMPATIBILITY_URL"),
@@ -452,10 +464,15 @@ impl Source {
             let fresh = cached.as_ref().is_some_and(|(cache, release)| {
                 release.expires_at > now && recent(cache.checked_at, CHECK_INTERVAL)
             });
+            let retry_after = if cached.is_none() {
+                FIRST_SYNC_RETRY
+            } else {
+                RETRY_INTERVAL
+            };
             if fresh
                 || read_file(&attempt, 64)?
                     .and_then(|b| serde_json::from_slice::<i64>(&b).ok())
-                    .is_some_and(|last| recent(last, RETRY_INTERVAL))
+                    .is_some_and(|last| recent(last, retry_after))
             {
                 return Ok(
                     cached.map_or_else(CompatibilityFeed::empty, |(_, release)| release.active())
@@ -622,7 +639,7 @@ fn prune_packs(root: &Path, current: Option<&str>, previous: Option<&str>) {
 
 /// Read the locally verified cache only. Never use an expired release for decisions.
 pub fn load(coord: &OperationCoordinator) -> CompatibilityFeed {
-    match Source::embedded(&coord.flavor_id) {
+    match Source::for_coordinator(coord) {
         Ok(Some(source)) => source.load(coord).unwrap_or_else(|_| CompatibilityFeed {
             warning: Some("兼容缓存校验失败，正在使用内置规则。".into()),
             ..CompatibilityFeed::empty()
@@ -639,14 +656,14 @@ pub async fn sync(
     coord: &OperationCoordinator,
     force: bool,
 ) -> Result<CompatibilityFeed, WorkbenchError> {
-    match Source::embedded(&coord.flavor_id)? {
+    match Source::for_coordinator(coord)? {
         Some(source) => source.sync(coord, force).await,
         None => Ok(CompatibilityFeed::default()),
     }
 }
 
 pub(crate) fn active_pack_dir(coord: &OperationCoordinator) -> Option<PathBuf> {
-    let source = Source::embedded(&coord.flavor_id).ok()??;
+    let source = Source::for_coordinator(coord).ok()??;
     let base = source.directory(coord).ok()?;
     let (_, release) = source.cached(&base, &coord.flavor_id).ok()??;
     let hash = release.active().manifest_sha256?;
@@ -655,4 +672,4 @@ pub(crate) fn active_pack_dir(coord: &OperationCoordinator) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
