@@ -1,0 +1,74 @@
+name: Retry Apple Silicon runner allocation
+
+on:
+  workflow_run:
+    workflows: ["CI (Auditable Build & Tests)"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    # Scope the write token to the trusted workflow. Never check out the triggering revision.
+    if: >-
+      github.repository == 'zanescope/CCA-App-Manager' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 4 &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    concurrency: apple-silicon-retry-${{ github.event.workflow_run.id }}
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Retry only a confirmed macOS ARM64 capacity cancellation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const { GITHUB_EVENT_PATH, GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN } = process.env;
+          const { workflow_run: run } = JSON.parse(readFileSync(GITHUB_EVENT_PATH, 'utf8'));
+          const base = GITHUB_API_URL + '/repos/' + GITHUB_REPOSITORY;
+          async function api(path, method = 'GET') {
+            const response = await fetch(base + path, {
+              method, redirect: 'error', headers: { authorization: 'Bearer ' + GH_TOKEN }
+            });
+            if (!response.ok) throw new Error(method + ' ' + path + ' returned ' + response.status);
+            if (method === 'GET') return response.json();
+          }
+
+          async function retry() {
+            const path = '/actions/runs/' + run.id;
+            const { jobs, total_count } = await api(path + '/attempts/' + run.run_attempt + '/jobs?per_page=100');
+            const job = jobs.find(j => j.name === 'rust-workspace (macos-latest)');
+            if (jobs.length !== total_count || !job || job.conclusion !== 'cancelled' ||
+                job.runner_id || job.runner_name || job.steps?.length ||
+                !job.labels.some(label => ['macos-latest', 'macos-15'].includes(label)) ||
+                jobs.some(j => j !== job && j.conclusion !== 'success')) {
+              return 'Skipped: not an isolated Apple Silicon queue cancellation.';
+            }
+
+            const annotations = await api('/check-runs/' + job.id + '/annotations');
+            const reason = annotations.map(a => a.message).join('\n');
+            if (!reason.includes('The job was not acquired by Runner of type hosted') ||
+                !/capacity constraints.*macOS arm64/i.test(reason)) {
+              return 'Skipped: no confirmed hosted ARM64 capacity shortage.';
+            }
+
+            // A newer push or a manual retry may have overtaken this completion event.
+            const branch = await api('/branches/' + encodeURIComponent(run.head_branch));
+            const latest = await api(path);
+            if (branch.commit.sha !== run.head_sha || latest.run_attempt !== run.run_attempt ||
+                latest.status !== 'completed' || latest.conclusion !== 'failure') {
+              return 'Skipped: branch or workflow run changed.';
+            }
+            await api('/actions/jobs/' + job.id + '/rerun', 'POST');
+            return 'Requested Apple Silicon attempt ' + (run.run_attempt + 1) + ' of 4 for ' + run.head_sha;
+          }
+          console.log(await retry());
+          NODE
