@@ -1,6 +1,6 @@
 use std::{ptr, slice};
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_NOT_FOUND},
+    Foundation::{GetLastError, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND},
     Security::Credentials::{
         CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_MAX_CREDENTIAL_BLOB_SIZE,
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
@@ -18,6 +18,15 @@ fn wide_key(key: &str) -> Vec<u16> {
 
 fn failure(code: u32) -> ConnectionError {
     ConnectionError::Vault(format!("Windows Credential Manager returned {code}"))
+}
+
+fn write_failure(code: u32) -> ConnectionError {
+    // CredWriteW reports this when the store cannot accommodate another block.
+    // The same code from reads, deletes or unrelated I/O is not a capacity signal.
+    match code {
+        ERROR_NOT_ENOUGH_MEMORY => ConnectionError::VaultFull,
+        _ => failure(code),
+    }
 }
 
 struct Credential(*mut CREDENTIALW);
@@ -80,7 +89,7 @@ impl NativeEntries for NativeStore {
         };
         // SAFETY: target and bytes stay valid for this synchronous input-only call.
         if unsafe { CredWriteW(&credential, 0) } == 0 {
-            Err(failure(unsafe { GetLastError() }))
+            Err(write_failure(unsafe { GetLastError() }))
         } else {
             Ok(())
         }
@@ -95,5 +104,21 @@ impl NativeEntries for NativeStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn only_a_capacity_failure_on_credential_write_reports_a_full_store() {
+        assert!(matches!(write_failure(8), ConnectionError::VaultFull));
+        assert!(matches!(failure(8), ConnectionError::Vault(_)));
+        assert!(matches!(
+            write_failure(ERROR_ACCESS_DENIED),
+            ConnectionError::Vault(_)
+        ));
     }
 }

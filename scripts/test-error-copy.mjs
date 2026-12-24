@@ -132,6 +132,25 @@ test("only structured cancellations produce a neutral notice without technical d
   }
 });
 
+test("credential storage errors keep private diagnostics out of banners and their details", async () => {
+  const { resolveFailure, parseStatusBanner, formatFailureBanner } = await loadTsModule("src/shared/errorCopy.ts");
+  for (const [code, expected] of [
+    ["credential_store_full", /系统凭据库空间不足/],
+    ["credential_store_unavailable", /系统凭据库不可用/],
+  ]) {
+    const failure = { code, message: "网络超时 private-diagnostics" };
+    for (const cause of [failure, JSON.stringify(failure)]) {
+      assert.equal(resolveFailure(cause).detail, null);
+      const banner = formatFailureBanner("应用配置失败", cause);
+      assert.doesNotMatch(banner, /private-diagnostics/);
+      const parsed = parseStatusBanner(banner);
+      assert.equal(parsed.code, code);
+      assert.match(parsed.primary, expected);
+      assert.equal(parsed.detail, null);
+    }
+  }
+});
+
 test("explicit IPC codes control direct and serialized banners despite misleading diagnostic words", async () => {
   const { resolveFailure, parseStatusBanner, formatFailureBanner } = await loadTsModule("src/shared/errorCopy.ts");
   const message = "签名 / 网络 / SHA-256 / 正在运行";

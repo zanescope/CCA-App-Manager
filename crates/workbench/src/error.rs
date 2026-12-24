@@ -16,6 +16,8 @@ pub enum ErrorCode {
     IntegrityMismatch,
     UnsafePath,
     Permission,
+    CredentialStoreFull,
+    CredentialStoreUnavailable,
     Timeout,
     Network,
     PreconditionFailed,
@@ -122,7 +124,8 @@ fn connection_code(error: &connections::ConnectionError) -> ErrorCode {
         Invalid | Conflict | Endpoint | ManagedDesktop => ErrorCode::PreconditionFailed,
         Pending => ErrorCode::ManualReviewRequired,
         Busy => ErrorCode::ProcessRunning,
-        Vault(_) => ErrorCode::Unknown,
+        VaultFull => ErrorCode::CredentialStoreFull,
+        Vault(_) => ErrorCode::CredentialStoreUnavailable,
         Io(err) => io_code(err),
         Transaction(err) => tx_code(err),
     }
@@ -357,6 +360,20 @@ mod tests {
             (
                 WorkbenchError::from(io::Error::new(io::ErrorKind::TimedOut, DETAIL)),
                 ErrorCode::Timeout,
+            ),
+            (
+                WorkbenchError::from(connections::ConnectionError::VaultFull),
+                ErrorCode::CredentialStoreFull,
+            ),
+            (
+                WorkbenchError::from(connections::ConnectionError::Vault(DETAIL.into())),
+                ErrorCode::CredentialStoreUnavailable,
+            ),
+            (
+                WorkbenchError::from(tx_engine::TxError::CommitGate(Box::new(
+                    connections::ConnectionError::VaultFull,
+                ))),
+                ErrorCode::CredentialStoreFull,
             ),
             (WorkbenchError::unknown(DETAIL), ErrorCode::Unknown),
         ];

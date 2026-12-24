@@ -1,3 +1,5 @@
+import { credentialStoreError } from "../../shared/errorCopy";
+
 // IPC messages can include operating-system diagnostics. Only stable error codes
 // and explicitly allowlisted precondition reasons participate in the UI.
 const PRECONDITION_MESSAGES: Record<string, string> = {
@@ -27,7 +29,10 @@ export function errorCodeOf(cause: unknown): string | null {
 }
 
 export function operationError(cause: unknown): string {
-  switch (errorCodeOf(cause)) {
+  const code = errorCodeOf(cause);
+  const storeError = credentialStoreError(code);
+  if (storeError) return storeError;
+  switch (code) {
     case "process_running": return "请完全退出目标客户端及其命令行进程后重试。";
     case "operation_busy": return "客户端配置正被其他操作使用，请稍后重试。";
     case "operation_cancelled": return "操作已取消。";

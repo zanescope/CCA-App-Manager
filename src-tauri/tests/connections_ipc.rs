@@ -48,6 +48,7 @@ impl ProcessProbe for Stopped {
 #[derive(Default)]
 struct Memory {
     values: Mutex<BTreeMap<String, Vec<u8>>>,
+    full_on_intent_write: AtomicBool,
     fail_intent: AtomicBool,
     fail_slot: AtomicBool,
 }
@@ -72,6 +73,9 @@ impl CredentialVault for Vault {
             .map(SecretBytes::new))
     }
     fn put(&self, id: &str, b: &[u8]) -> Result<(), ConnectionError> {
+        if id.ends_with("-intent") && self.0.full_on_intent_write.swap(false, Ordering::SeqCst) {
+            return Err(ConnectionError::VaultFull);
+        }
         self.0.values.lock().unwrap().insert(id.into(), b.to_vec());
         Ok(())
     }
@@ -445,6 +449,32 @@ fn desktop_preview_receipts_are_private_client_bound_single_use_and_enforce_lock
 }
 
 #[test]
+fn credential_store_full_rolls_back_prepared_snapshot_and_allows_retry() {
+    let f = Fixture::new();
+    let host = "gateway.fixture.test";
+    let (_app, view) = f.open(&[host]);
+    let p = preview(&view, selection(host));
+    f.memory.full_on_intent_write.store(true, Ordering::SeqCst);
+    let error = confirm(&view, &p).unwrap_err();
+    assert_eq!(error["code"], "credential_store_full");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("凭据库空间不足"));
+    let current = status(&view);
+    assert_eq!(current["slot"], "Official");
+    assert_eq!(current["recoveryPending"], false);
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    let retry = preview(&view, selection(host));
+    assert_eq!(confirm(&view, &retry).unwrap(), "Provider");
+}
+
+#[test]
 fn interrupted_switch_reopens_with_no_receipt_rechecks_flavor_and_replays_official_under_lockdown()
 {
     let f = Fixture::new();
@@ -452,7 +482,9 @@ fn interrupted_switch_reopens_with_no_receipt_rechecks_flavor_and_replays_offici
     let (app, view) = f.open(host);
     let p = preview(&view, selection(host[0]));
     f.memory.fail_intent.store(true, Ordering::SeqCst);
-    assert!(confirm(&view, &p).is_err());
+    let error = confirm(&view, &p).unwrap_err();
+    assert_eq!(error["code"], "credential_store_unavailable");
+    assert!(error["message"].as_str().unwrap().contains("凭据库不可用"));
     assert_eq!(status(&view)["recoveryPending"], true);
     assert_eq!(
         fs::read(f.home.join("config.toml")).unwrap(),

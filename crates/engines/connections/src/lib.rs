@@ -21,6 +21,8 @@ impl fmt::Debug for SecretBytes {
 pub enum ConnectionError {
     #[error("管理员配置接管了 Claude Desktop，或系统无法确认本地配置的优先级。")]
     ManagedDesktop,
+    #[error("系统凭据库存储空间不足。")]
+    VaultFull,
     #[error("系统凭据存储不可用：{0}")]
     Vault(String),
     #[error("连接配置或槽位记录无法验证。")]

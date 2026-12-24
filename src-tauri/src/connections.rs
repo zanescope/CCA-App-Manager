@@ -517,6 +517,12 @@ pub(crate) fn public_error(error: WorkbenchError) -> IpcError {
             ErrorCode::ManualReviewRequired => "存在未完成的切换或需要核对的配置，请检查恢复状态。",
             ErrorCode::UnsafePath => "配置目录未通过本机路径检查。",
             ErrorCode::Permission => "当前用户无权读写此连接配置。",
+            ErrorCode::CredentialStoreFull => {
+                "系统凭据库空间不足，无法保存连接数据。请释放凭据库空间后重试。"
+            }
+            ErrorCode::CredentialStoreUnavailable => {
+                "系统凭据库不可用，请检查解锁状态和访问权限后重试。"
+            }
             ErrorCode::OperationCancelled => "切换已取消。",
             ErrorCode::PreconditionFailed => "无法验证连接配置或预览，请核对后重新预览。",
             _ => "连接操作未能完成，请检查系统凭据库和本机配置后重试。",

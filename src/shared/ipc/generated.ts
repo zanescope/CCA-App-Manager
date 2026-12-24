@@ -221,7 +221,7 @@ selectedL1Targets?: Array<string>, };
 
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
 
-export type ErrorCode = "process_running" | "operation_busy" | "install_id_conflict" | "l4_confirmation_required" | "manual_review_required" | "signature_failed" | "integrity_mismatch" | "unsafe_path" | "permission" | "timeout" | "network" | "precondition_failed" | "operation_cancelled" | "unknown";
+export type ErrorCode = "process_running" | "operation_busy" | "install_id_conflict" | "l4_confirmation_required" | "manual_review_required" | "signature_failed" | "integrity_mismatch" | "unsafe_path" | "permission" | "credential_store_full" | "credential_store_unavailable" | "timeout" | "network" | "precondition_failed" | "operation_cancelled" | "unknown";
 
 export type FetchedCatalogManifest = { manifestSource: string, publishedAt: string, manifestSha256: string, pinned: boolean, rawCatalog: string, apps: Array<CatalogArtifactSummary>, };
 

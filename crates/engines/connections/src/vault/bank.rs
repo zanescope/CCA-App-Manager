@@ -7,6 +7,8 @@ use zeroize::Zeroizing;
 // on both platforms also lets the crash tests exercise every publication boundary.
 pub(super) const BLOCK_SIZE: usize = 2560;
 const SERVICE: &str = "org.cca-app-manager.connections/v1";
+// Bound the one-shot decode buffer. Larger inputs retain the original raw format.
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) trait NativeEntries {
     fn read(&self, key: &str) -> Result<Option<SecretBytes>, ConnectionError>;
@@ -17,8 +19,37 @@ pub(super) trait NativeEntries {
 #[derive(Clone, Serialize, Deserialize)]
 struct Generation {
     bank: u8,
+    // Always the physical length: even interrupted writes must reclaim exactly
+    // the blocks owned by this generation.
     bytes: usize,
     hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zstd: Option<Snapshot>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Snapshot {
+    decoded_bytes: usize,
+    decoded_hash: String,
+}
+
+impl Snapshot {
+    fn decode(&self, data: &[u8]) -> Result<Vec<u8>, ConnectionError> {
+        // Require one complete frame, with no trailing data. Bulk decoding uses
+        // our bounded destination rather than a window sized by the input.
+        if zstd::zstd_safe::find_frame_compressed_size(data) != Ok(data.len())
+            || zstd::zstd_safe::get_frame_content_size(data).ok().flatten()
+                != Some(self.decoded_bytes as u64)
+        {
+            return Err(corrupted());
+        }
+        let mut decoded = Zeroizing::new(vec![0; self.decoded_bytes]);
+        let len = zstd::bulk::decompress_to_buffer(data, &mut decoded).map_err(|_| corrupted())?;
+        if len != self.decoded_bytes || sha256_hex(&decoded) != self.decoded_hash {
+            return Err(corrupted());
+        }
+        Ok(std::mem::take(&mut decoded))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +60,23 @@ struct Directory {
     spare: Option<Generation>,
 }
 
+impl Directory {
+    // A v1 reader must reject packed data, including while one bank is staged.
+    // Once the last packed bank is retired, raw-only slots are v1 again.
+    fn format_version(&self) -> u8 {
+        if self
+            .active
+            .iter()
+            .chain(&self.spare)
+            .any(|g| g.zstd.is_some())
+        {
+            2
+        } else {
+            1
+        }
+    }
+}
+
 fn corrupted() -> ConnectionError {
     ConnectionError::Vault("credential snapshot is incomplete or belongs to another slot".into())
 }
@@ -37,13 +85,22 @@ pub(super) struct Slot<'a> {
     native: &'a dyn NativeEntries,
     owner: String,
     key: String,
+    snapshot: bool,
 }
 
 impl<'a> Slot<'a> {
     pub(super) fn new(native: &'a dyn NativeEntries, id: &str) -> Self {
         let owner = sha256_hex(id.as_bytes());
         let key = format!("{SERVICE}/{owner}");
-        Self { native, owner, key }
+        // Scope::key identifies the two full-file snapshots. Keep provider
+        // libraries and other shared records readable by existing helpers.
+        let snapshot = id.ends_with("-slot") || id.ends_with("-intent");
+        Self {
+            native,
+            owner,
+            key,
+            snapshot,
+        }
     }
 
     fn directory(&self) -> Result<Directory, ConnectionError> {
@@ -57,12 +114,22 @@ impl<'a> Slot<'a> {
         };
         let directory: Directory =
             serde_json::from_slice(data.as_slice()).map_err(|_| corrupted())?;
-        if directory.version != 1 || directory.owner != self.owner {
+        if directory.version != directory.format_version() || directory.owner != self.owner {
             return Err(corrupted());
         }
         for entry in directory.active.iter().chain(&directory.spare) {
             if entry.bank > 1 || !tx_engine::is_sha256_hex(&entry.hash) {
                 return Err(corrupted());
+            }
+            if let Some(snapshot) = &entry.zstd {
+                if entry.bytes == 0
+                    || snapshot.decoded_bytes > MAX_SNAPSHOT_BYTES
+                    || entry.bytes.div_ceil(BLOCK_SIZE)
+                        >= snapshot.decoded_bytes.div_ceil(BLOCK_SIZE)
+                    || !tx_engine::is_sha256_hex(&snapshot.decoded_hash)
+                {
+                    return Err(corrupted());
+                }
             }
         }
         if let (Some(active), Some(spare)) = (&directory.active, &directory.spare) {
@@ -73,7 +140,8 @@ impl<'a> Slot<'a> {
         Ok(directory)
     }
 
-    fn publish(&self, directory: &Directory) -> Result<(), ConnectionError> {
+    fn publish(&self, directory: &mut Directory) -> Result<(), ConnectionError> {
+        directory.version = directory.format_version();
         let bytes = serde_json::to_vec(directory).map_err(|_| corrupted())?;
         self.native.write(&self.key, &bytes)
     }
@@ -100,6 +168,9 @@ impl<'a> Slot<'a> {
         if sha256_hex(&data) != entry.hash {
             return Err(corrupted());
         }
+        if let Some(snapshot) = entry.zstd {
+            return Ok(Some(SecretBytes::new(snapshot.decode(&data)?)));
+        }
         Ok(Some(SecretBytes::new(std::mem::take(&mut data))))
     }
 
@@ -117,20 +188,36 @@ impl<'a> Slot<'a> {
     pub(super) fn put(&self, value: &[u8]) -> Result<(), ConnectionError> {
         let mut directory = self.directory()?;
         self.reclaim(&mut directory)?;
+        // Compression is optional. Only change formats if we save a native
+        // entry. Never spill secrets to disk when the store is full.
+        let packed =
+            if self.snapshot && (BLOCK_SIZE + 1..=MAX_SNAPSHOT_BYTES).contains(&value.len()) {
+                zstd::bulk::compress(value, 3)
+                    .ok()
+                    .map(Zeroizing::new)
+                    .filter(|v| v.len().div_ceil(BLOCK_SIZE) < value.len().div_ceil(BLOCK_SIZE))
+            } else {
+                None
+            };
+        let stored = packed.as_ref().map_or(value, |v| v.as_slice());
         let next = Generation {
             bank: directory.active.as_ref().map_or(0, |entry| 1 - entry.bank),
-            bytes: value.len(),
-            hash: sha256_hex(value),
+            bytes: stored.len(),
+            hash: sha256_hex(stored),
+            zstd: packed.as_ref().map(|_| Snapshot {
+                decoded_bytes: value.len(),
+                decoded_hash: sha256_hex(value),
+            }),
         };
         // Record ownership before writing the first block. An interrupted write leaves
         // the old active version readable and all partial blocks discoverable for cleanup.
         directory.spare = Some(next.clone());
-        self.publish(&directory)?;
-        for (index, bytes) in value.chunks(BLOCK_SIZE).enumerate() {
+        self.publish(&mut directory)?;
+        for (index, bytes) in stored.chunks(BLOCK_SIZE).enumerate() {
             self.native.write(&self.part(&next, index), bytes)?;
         }
         std::mem::swap(&mut directory.active, &mut directory.spare);
-        self.publish(&directory)?;
+        self.publish(&mut directory)?;
         self.reclaim(&mut directory)
     }
 
@@ -139,7 +226,7 @@ impl<'a> Slot<'a> {
         self.reclaim(&mut directory)?;
         if directory.active.is_some() {
             directory.spare = directory.active.take();
-            self.publish(&directory)?;
+            self.publish(&mut directory)?;
             self.reclaim(&mut directory)?;
         }
         self.native.delete(&self.key)

@@ -7,11 +7,16 @@ use std::{
     collections::BTreeMap,
 };
 
+mod snapshots;
+
 #[derive(Default)]
 struct Entries {
     items: RefCell<BTreeMap<String, Vec<u8>>>,
     operations: Cell<usize>,
     fail_at: Cell<Option<usize>>,
+    limit: Cell<Option<usize>>,
+    peak: Cell<usize>,
+    full_on_intent: Cell<bool>,
 }
 
 impl Entries {
@@ -35,7 +40,13 @@ impl NativeEntries for Entries {
 
     fn write(&self, key: &str, value: &[u8]) -> Result<(), ConnectionError> {
         self.mutating()?;
-        self.items.borrow_mut().insert(key.into(), value.to_vec());
+        assert!(value.len() <= BLOCK_SIZE);
+        let mut items = self.items.borrow_mut();
+        if self.limit.get() == Some(items.len()) && !items.contains_key(key) {
+            return Err(ConnectionError::VaultFull);
+        }
+        items.insert(key.into(), value.to_vec());
+        self.peak.set(self.peak.get().max(items.len()));
         Ok(())
     }
 
@@ -50,9 +61,9 @@ fn bytes(size: usize, salt: usize) -> Vec<u8> {
     (0..size).map(|i| ((i + salt) % 256) as u8).collect()
 }
 
-fn mutation_count(replace: bool, before: &[u8], after: &[u8]) -> usize {
+fn mutation_count(id: &str, replace: bool, before: &[u8], after: &[u8]) -> usize {
     let store = Entries::default();
-    let slot = Slot::new(&store, "first/official/oauth");
+    let slot = Slot::new(&store, id);
     slot.put(before).unwrap();
     store.operations.set(0);
     if replace {
@@ -67,25 +78,29 @@ fn mutation_count(replace: bool, before: &[u8], after: &[u8]) -> usize {
 fn interrupted_native_writes_expose_only_whole_generations_and_clean_both_banks_on_retry() {
     let old = bytes(BLOCK_SIZE * 3 + 1, 17);
     let new = bytes(BLOCK_SIZE * 2 + 307, 43);
+    check_interruptions("first/official/oauth", &old, &new);
+}
+
+fn check_interruptions(id: &str, old: &[u8], new: &[u8]) {
     for replace in [true, false] {
-        let count = mutation_count(replace, &old, &new);
+        let count = mutation_count(id, replace, old, new);
         for index in 0..count {
             let store = Entries::default();
             let other = Slot::new(&store, "second/official/oauth");
             other.put(&[4, 0, 255]).unwrap();
             let other_keys = store.items.borrow().keys().cloned().collect::<Vec<_>>();
-            let slot = Slot::new(&store, "first/official/oauth");
-            slot.put(&old).unwrap();
+            let slot = Slot::new(&store, id);
+            slot.put(old).unwrap();
             store.operations.set(0);
             store.fail_at.set(Some(index));
             let failed = if replace {
-                slot.put(&new)
+                slot.put(new)
             } else {
                 slot.remove()
             };
             assert!(failed.is_err());
             store.fail_at.set(None);
-            let reopened = Slot::new(&store, "first/official/oauth");
+            let reopened = Slot::new(&store, id);
             match reopened.get().unwrap() {
                 Some(visible) => assert!(
                     visible.as_slice() == old || (replace && visible.as_slice() == new),
@@ -94,7 +109,7 @@ fn interrupted_native_writes_expose_only_whole_generations_and_clean_both_banks_
                 None => assert!(!replace),
             }
             if replace {
-                reopened.put(&new).unwrap();
+                reopened.put(new).unwrap();
                 assert!(reopened.get().unwrap().unwrap().as_slice() == new);
             }
             reopened.remove().unwrap();
@@ -214,6 +229,24 @@ fn native_credential_store_roundtrips_binary_overwrites_and_deletes_disposable_e
         .unwrap()
         .as_slice()
         .is_empty());
+    SystemVault.remove(&id.0).unwrap();
+    assert!(SystemVault.get(&id.0).unwrap().is_none());
+
+    // Keep the raw multi-block check above, then exercise a packed generation
+    // and a subsequent v1 overwrite with the same native backend.
+    let id = FixtureId(format!(
+        "{}-slot",
+        tx_engine::next_tx_id("test-native-connections-vault")
+    ));
+    assert!(SystemVault.get(&id.0).unwrap().is_none());
+    let snapshot = bytes(249_511, 29);
+    SystemVault.put(&id.0, &snapshot).unwrap();
+    assert_eq!(
+        SystemVault.get(&id.0).unwrap().unwrap().as_slice(),
+        snapshot
+    );
+    SystemVault.put(&id.0, b"raw").unwrap();
+    assert_eq!(SystemVault.get(&id.0).unwrap().unwrap().as_slice(), b"raw");
     SystemVault.remove(&id.0).unwrap();
     assert!(SystemVault.get(&id.0).unwrap().is_none());
 }

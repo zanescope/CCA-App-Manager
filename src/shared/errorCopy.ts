@@ -30,11 +30,21 @@ const FAILURE_COPY: Record<FailureCode, string> = {
   integrity_mismatch: "安装包或关键文件完整性校验未通过，请核对文件后重试。",
   unsafe_path: "目标路径存在符号链接或不在受信任目录范围内，已拦截操作。",
   permission: "缺少读写目标目录的权限，请检查目录归属或改选可写路径。",
+  credential_store_full: "系统凭据库空间不足，无法保存连接数据。请释放凭据库空间后重试。",
+  credential_store_unavailable: "系统凭据库不可用，请检查解锁状态和访问权限后重试。",
   timeout: "操作超时，请稍后重试。如涉及网络请求，请检查网络或代理设置。",
   network: "网络请求失败或重定向被安全策略拦截，请检查网络后重试。",
   precondition_failed: "当前安装状态不满足操作前提，请刷新扫描或查看详情。",
   unknown: "操作未能完成，请展开技术详情排查后重试。",
 };
+
+// Credential diagnostics may contain private data. Use only the public code,
+// including for the technical detail of a serialized status banner.
+export function credentialStoreError(code: string | null): string | null {
+  return code === "credential_store_full" || code === "credential_store_unavailable"
+    ? FAILURE_COPY[code]
+    : null;
+}
 
 const NON_RECOVERABLE_BY_RETRY = new Set<FailureCode>([
   "signature_failed",
@@ -76,14 +86,16 @@ function extractStructuredError(cause: unknown): { code: FailureCode | null; raw
 
 /**
  * Serialize any thrown Tauri IPC error (including structured `{ code, message }` `IpcError`
- * objects, `Error` instances, or plain strings) into a loss-free string for status banners so
- * structured backend error codes are preserved and objects NEVER stringify as `[object Object]`.
+ * objects, `Error` instances, or plain strings) for status banners. Preserve structured
+ * error codes, replacing private credential diagnostics with their public guidance.
  */
 export function serializeErrorForBanner(cause: unknown): string {
-  if (cause && typeof cause === "object") {
-    const obj = cause as { code?: unknown; message?: unknown };
+  const obj = cause && typeof cause === "object" ? cause as { code?: unknown; message?: unknown } : null;
+  const code = obj ? readFailureCode(obj.code) : extractStructuredError(cause).code;
+  const safeMessage = credentialStoreError(code);
+  if (safeMessage) return JSON.stringify({ code, message: safeMessage });
+  if (obj) {
     if (typeof obj.message === "string") {
-      const code = readFailureCode(obj.code);
       if (code !== null) {
         return JSON.stringify({ code, message: obj.message });
       }
@@ -229,7 +241,7 @@ export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSu
     baseMessage = "退出流程遇到访问限制，请核对技术详情后重试。";
   }
   const message = actionPrefix ? `${actionPrefix}：${baseMessage}` : baseMessage;
-  const detail = raw && raw !== baseMessage && raw !== message ? raw : null;
+  const detail = raw && raw !== baseMessage && raw !== message && !credentialStoreError(code) ? raw : null;
   return {
     code,
     message,

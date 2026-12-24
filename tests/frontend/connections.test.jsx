@@ -1282,6 +1282,32 @@ test.each(["antigravity", "claude-desktop", "codex"])("switching %s does not mis
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
+test.each([
+  ["credential_store_full", "系统凭据库空间不足"],
+  ["credential_store_unavailable", "系统凭据库不可用"],
+])("applying a verified Antigravity profile shows safe guidance for %s", async (code, guidance) => {
+  const onNotify = vi.fn();
+  const failure = { code, message: "private diagnostics " + fakeKey };
+  ipc.listConnectionProfiles.mockResolvedValue([{
+    id: "one", name: "Saved", profile: { base_url: preset.baseUrl, model: preset.model, wire_protocol: "genai" },
+  }]);
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  ipc.confirmConnectionSwitch.mockRejectedValueOnce(code === "credential_store_full" ? failure : JSON.stringify(failure));
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="antigravity" privacyMode={false} onApplied={applied} onNotify={onNotify} />
+  </BusyProvider></FlavorProvider>));
+  await select("connection-mode", "one");
+  await click("应用配置");
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledOnce();
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledWith("antigravity", preview.confirmation);
+  expect(onNotify).toHaveBeenCalledWith(expect.objectContaining({
+    client: "antigravity", error: true, text: expect.stringContaining(guidance),
+  }));
+  expect(JSON.stringify(onNotify.mock.calls)).not.toContain(fakeKey);
+  expect(applied).not.toHaveBeenCalled();
+  expect(byId("connection-mode").textContent).toContain("Saved");
+});
+
 test("a process started during verification needs a new ticket and an explicit confirmation", async () => {
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Saved", profile: { base_url: preset.baseUrl, model: preset.model } }]);
   ipc.confirmConnectionSwitch.mockRejectedValueOnce({code:"process_running"});
