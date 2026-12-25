@@ -1,0 +1,685 @@
+{
+  "schemaVersion": 1,
+  "publishedAt": "2026-12-25T02:43:05Z",
+  "allowedRedirectHosts": [
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ],
+  "apps": [
+    {
+      "id": "antigravity-desktop",
+      "kind": "desktop",
+      "platform": "linux-x64",
+      "version": "2.41.3",
+      "installerKind": "native-installer",
+      "sizeBytes": 197344188,
+      "sha256": "c888bfe3f0a73d6ed1c48607bd6bd78ba97fe46787bf3d01e041503b15ccb239",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/antigravity-desktop-2.41.3/Antigravity-2.41.3-linux-x64.deb"
+        }
+      ]
+    },
+    {
+      "id": "antigravity-desktop",
+      "kind": "desktop",
+      "platform": "macos-arm64",
+      "version": "2.43.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 241390574,
+      "sha256": "1b0b45291f70cfb827e4d2447ec88b44d49c52a9e0e20af9508ea2eda329e765",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/antigravity-desktop-2.43.1/Antigravity-2.43.1-macos-arm64.zip"
+        }
+      ]
+    },
+    {
+      "id": "antigravity-desktop",
+      "kind": "desktop",
+      "platform": "macos-x64",
+      "version": "2.43.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 247152886,
+      "sha256": "09cfb5c041b7015628fbd3bc078b5c9521d2fe6e186e6b71505367c138102f73",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/antigravity-desktop-2.43.1/Antigravity-2.43.1-macos-x64.zip"
+        }
+      ]
+    },
+    {
+      "id": "antigravity-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "version": "2.43.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 196003072,
+      "sha256": "51fb9863b2837c00d2d2c636af2fa8d2ea643c8157fbbb4d0095cb8b27864210",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/antigravity-desktop-2.43.1/Antigravity-2.43.1-windows-x64.exe"
+        }
+      ]
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-arm64",
+      "version": "2.1.352",
+      "installerKind": "cli-binary",
+      "sizeBytes": 127023618,
+      "sha256": "1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.352/Claude-Code-2.1.352-linux-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.352\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"commit\": \"123a529f7471a9db5873bcac0e7d7b3e5e95eb5f\",\n  \"buildDate\": \"2026-12-17T02:55:54Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"04078d14d71f7b91cac2d3b219c3b0cb2cb0e43e28e720d0655a689bd1b31a70\",\n      \"size\": 117905048,\n      \"bundle\": {\n        \"checksum\": \"ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03\",\n        \"size\": 117921505\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5d8631896564231d878d7447690e082ce2bb88c98df8f66e3ecf5c780b9e13c0\",\n      \"size\": 122514062,\n      \"bundle\": {\n        \"checksum\": \"a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432\",\n        \"size\": 122518248\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b\",\n      \"size\": 127023618\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db\",\n      \"size\": 128209291\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"d224d6500c44b66e34b71734a03d51dee8e9b643c7588221cc5bf9ace20c6fd1\",\n      \"size\": 123020294\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"133dc58f8d6c39185f0af661864c22aa0d473fca75fd67a3bf7138ef3511099c\",\n      \"size\": 124124885\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48\",\n      \"size\": 130679967\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7\",\n      \"size\": 126706051\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.317\",\n      \"0.3.318\",\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"ALeLSU3DiiM9SxxUI7DyoQmqqtqwCXf1tmItp9M12PkzqnKYoIrRH74O1I2GyE99ZS/C3q1lbwtm2mWlGoN+9JLJ0UADoaKqTT6oS50Rn7X8LlbB1tttae6lP+/FgF3Jb4qls0mEm2U2/2b4R06n41tgKCFeJC2m4yigxGWYaT79rW1buYGTIGm3J8QiroF4foPy7EoawW07jujOGHsUmme3iA5BVj1l1HBnDMdpGAFvXJD0QcFodVsQsqUqARxDzzIEGRFNVGbbgOznstI94m2/9OWZqAdqMY6Yem6dxK+ps0sLnv/pAh3TlfgcbPR8qlXF6quk8/FD0Y2psf9ckBS+j7fUFZPpuPxQxj0+k9UEBzSlx933zprOJ9gDH7fMlxH6dFPX7YlsAylpwXkh14TnPPsG7FP+rHc0k//AvQ8ObSRFvfEhzsvsoIGpfsPikAn/AsAjmHQZ9pgytc2aF8s49j5wLw7XvZwvekiYj4LzGulAg0EdNOBJfIwX5UYHmehi3+ceyIZRDmaGbzPqXXJVpIE60x8WXAx+D43CftfYfPxarcucDojmYOdBOLk4rEdERGkiLuUzhwx8IbjJ2kL8jwWaw4PJFPf/IdD14mTkqc56zUZhs+A4fUHW9VeQWGHDqNzku22YjrTwej8Sg6QAxJJuwwfl6gmOy+DQIJc=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-arm64",
+      "version": "2.1.354",
+      "installerKind": "cli-binary",
+      "sizeBytes": 129609680,
+      "sha256": "c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.354/Claude-Code-2.1.354-linux-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.354\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"953b9dcc1f3e9f855ae1ace54305cac95e733823\",\n  \"buildDate\": \"2026-12-21T04:16:01Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0\",\n      \"size\": 120487646,\n      \"bundle\": {\n        \"checksum\": \"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7\",\n        \"size\": 120487424\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"286138e9a6566233e8cae934e310bc314535e6dcc281d18397daf6a55b609ee9\",\n      \"size\": 125044509,\n      \"bundle\": {\n        \"checksum\": \"e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d\",\n        \"size\": 125037605\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c\",\n      \"size\": 129609680\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b\",\n      \"size\": 130706259\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5b08dd6159e06a04c3ad7e0c88deac5ca90550e41412907537dc294d153fe27f\",\n      \"size\": 125620632\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"933553374d10b91c6095fc7fa001e1e0abd4f81d6e6ad31bd6703aca84d9ccbb\",\n      \"size\": 126649561\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047\",\n      \"size\": 133244463\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca\",\n      \"size\": 129355723\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"CGnH6D/DAvRAeet6+hEvMLrR/Wu/S8xq5T2y41yD6cscdTUl4POg/2ua7HQx9VHUfT27sklqU3ST2hJC//j7AwK594NV1/DN55QwaWE5YGonvfZD7VyCw6/mMQEa+F3cAAIN6VfWTP2ivnJKdpHSq3tDlpzN+uMBv+b9j1gGQKhQ1GTzsmwxlPAAS9ODwDshbKZYt33+AaN0O0A3p2QgDcBiUKcbd+OVf5m6h0CB9i8LxcMbMhq+/XyPgHkDk4nVTj97w2sahM6MY9h+7sjgX2n/4rGyXkvKDauOogZ3Xrdtrt97ziQNZduwiNNEFrxUqbkhxb0HUka+JTuQMU4ufZAzZpEl14mm220eAdgnG0FFsi6mEOrUciqdV07sG0Jg5l9BROo8RNR2lJ0SeRa9OpV2rHCFkx03BhEbDNXKE5i02aN+yAiaUVatpoKVV158FmrfsslEvtaK4/I1NmcTPJ01s/s4tFb/740dUPL64Bcm7YQNi4S1BUPQ7DHJuOky7bcpo4Hj/NtNknh57PQQrwjKN3KXlklTcl4Om+ZF6Vnod2YmF4rhNXwiKUi98b1htCc60G0EiecPEpIYVZeraaVA5j0gSZGVZj1Y7jyHfx1fpm+FcVEyEIRQy5yQrg1zD6dza928SNCR7WwW1oEnVGnXwHQm7Ys0hvsomR5hcvY=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-arm64",
+      "version": "2.1.355",
+      "installerKind": "cli-binary",
+      "sizeBytes": 129610919,
+      "sha256": "95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.355/Claude-Code-2.1.355-linux-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.355\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"19164ba72eec79de40fc30ae8e6ecc23bb2584a9\",\n  \"buildDate\": \"2026-12-22T02:56:24Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026\",\n      \"size\": 120472894,\n      \"bundle\": {\n        \"checksum\": \"ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6\",\n        \"size\": 120486604\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"8e0dad10ec0077a812886ea72a9f563617185e55238de5e0fbf27f16391662fe\",\n      \"size\": 125047285,\n      \"bundle\": {\n        \"checksum\": \"50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6\",\n        \"size\": 125039439\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869\",\n      \"size\": 129610919\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426\",\n      \"size\": 130720506\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"801ebc49b0d3a9276cd99f8fb514ac57af88b9acc8afdfe6007ec5084ee4b9fb\",\n      \"size\": 125623885\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"34fca3199647e76a253f8bd43f202f44800f16feb5fba9cc29bf476a31ccad38\",\n      \"size\": 126618465\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430\",\n      \"size\": 133249737\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a\",\n      \"size\": 129354086\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"KpLnHV3CPlQEts8Am1/jRD/NLjDR8savKa/xi2dzHhReXgT7dyOQzdo0oIYHhf2wk3oQQRTjvLxQhvNwqaepjVH72p2MiTv0P/GEE0n5gMQ9uDcSkdfPcukhIMLLvGggtom2qY64xemHISzgF0SKlhb3z/EOiJUMvgYJ80SPDInIfVe+9KyEI0ZY7n5xbiYkjdeW1tzbTa6ThH3ESwLqpEN1jlSsFjJ9Q9tmC61AEaUSppMlHKNnPbI9LoWbb+7+/X87zk6BNowkYMkoFASbBC+D4NOTo/GdCbkwwuy+mvqBGt+YstXT/Nki14dmjRg645rFPhB2WKE+f4cETrv0w6/R3u6E9iEL73UbttpnETq8D6NKh4WTKuSovFgAlkb2zOvXc4ziISUr18PZx+N1AxuMAHdYYAs7ijp/CccEcRGZJpiuEHFmcDYGghSSsej4fhL14levLRap+LXqCCop3k/4OuRZ4DCkjbt3K9g8DU9NFh7+AAg2AvG9Roqu43hleEIwotkdEiXDVqjKHGPi5O9tidFVWOd1SDYoUJHWVPTKnSkgmpBQ6IEMJoDjErdCjNTO4iXUsQ02kIbK02f8uo0LJnpGkMyXZfcKua5TVB3tK2aMhajkv97+/W5xxTdoRJDdTC4h/kzk1Y5dNELlLu4LNxAUdBubc7qwppK6+hM=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-arm64",
+      "version": "2.1.358",
+      "installerKind": "cli-binary",
+      "sizeBytes": 129634243,
+      "sha256": "06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.358/Claude-Code-2.1.358-linux-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.358\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"f6d7097ae9a8616c0119112997c410bb12a086dc\",\n  \"buildDate\": \"2026-12-24T02:08:49Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817\",\n      \"size\": 120507149,\n      \"bundle\": {\n        \"checksum\": \"2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40\",\n        \"size\": 120508774\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"44833f3324092a27d7f2b4fe5a3f1103b10dbeaf51fb44650162fefec99537a3\",\n      \"size\": 125083756,\n      \"bundle\": {\n        \"checksum\": \"25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6\",\n        \"size\": 125079104\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa\",\n      \"size\": 129634243\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612\",\n      \"size\": 130767065\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"94cea2891e78c6f848d6e079d1f3c2a1c32175f7328984e0ec27c46c76a8908f\",\n      \"size\": 125677237\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1e544a7523a089a4c2ea45232aca11965814db8e6cea3bbb1fa671529369f36b\",\n      \"size\": 126642573\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b\",\n      \"size\": 133278016\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab\",\n      \"size\": 129393262\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\",\n      \"0.3.355\",\n      \"0.3.356\",\n      \"0.3.357\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"OQENLe6S0/jsSCzQOsJSlXsxZ/aRZAQDPl1kf+RyYIO5t8KbFQDMr6/NjoMPIYpKje1Jy7fn9TiRnBpJWulB7IVptxFze9Mzp47lHeNvGh00XQq2pLBbMlSmDrzFa3Cz7KRytLTk7fas/YVbJjbr4Fr9Y0HpD1E3tAFRLIgwdVBY7wSLNc6niTAUalRtvJhe41jT+PrZ4GrITJ6LQEfOYiH/i9oMX0T+gtlEifYOd5meRwY362kIutop4HcJSomv5236cXDaAh6sGMDkIAh9RWyoD4/iPiZrIwdaFrlsZ4snTpU1uN8VLfHb8w1WADFmOHJIgYEPJUej2ehbRbeoK43VYcUmO04rpbpqVwcxrdw9VfNXRyL+4phJqrGWBC4bvPluBLGqGjyOzUQsbXd58MhMYjb/VqvzZ+Yzc5TIM5d/YnEd9I5x5VBOSgOv7k0LX4/wGwB51H7UI0PaT1IASQwgQh1W/fVhbYefoOntztrnhI+7Ybq87w95IBMEuVHKLX4LDHK7FqQFEUn2FReCbysiNBPwwg7oiqo3/zHsw7FnVs6F5SVJi/Gx7+l6BsdBpUGkNRSpGd9oTbekSif9VAnDlVl6FL4kFXmJ0yxnZBXu4Ul5gDT4vV2lfabz/dm8H/O1nRfdOM5by2ZDzI8XdSYpJQb+YHSB1g7YMi7I1Ow=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-x64",
+      "version": "2.1.352",
+      "installerKind": "cli-binary",
+      "sizeBytes": 128209291,
+      "sha256": "300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.352/Claude-Code-2.1.352-linux-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.352\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"commit\": \"123a529f7471a9db5873bcac0e7d7b3e5e95eb5f\",\n  \"buildDate\": \"2026-12-17T02:55:54Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"04078d14d71f7b91cac2d3b219c3b0cb2cb0e43e28e720d0655a689bd1b31a70\",\n      \"size\": 117905048,\n      \"bundle\": {\n        \"checksum\": \"ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03\",\n        \"size\": 117921505\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5d8631896564231d878d7447690e082ce2bb88c98df8f66e3ecf5c780b9e13c0\",\n      \"size\": 122514062,\n      \"bundle\": {\n        \"checksum\": \"a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432\",\n        \"size\": 122518248\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b\",\n      \"size\": 127023618\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db\",\n      \"size\": 128209291\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"d224d6500c44b66e34b71734a03d51dee8e9b643c7588221cc5bf9ace20c6fd1\",\n      \"size\": 123020294\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"133dc58f8d6c39185f0af661864c22aa0d473fca75fd67a3bf7138ef3511099c\",\n      \"size\": 124124885\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48\",\n      \"size\": 130679967\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7\",\n      \"size\": 126706051\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.317\",\n      \"0.3.318\",\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"ALeLSU3DiiM9SxxUI7DyoQmqqtqwCXf1tmItp9M12PkzqnKYoIrRH74O1I2GyE99ZS/C3q1lbwtm2mWlGoN+9JLJ0UADoaKqTT6oS50Rn7X8LlbB1tttae6lP+/FgF3Jb4qls0mEm2U2/2b4R06n41tgKCFeJC2m4yigxGWYaT79rW1buYGTIGm3J8QiroF4foPy7EoawW07jujOGHsUmme3iA5BVj1l1HBnDMdpGAFvXJD0QcFodVsQsqUqARxDzzIEGRFNVGbbgOznstI94m2/9OWZqAdqMY6Yem6dxK+ps0sLnv/pAh3TlfgcbPR8qlXF6quk8/FD0Y2psf9ckBS+j7fUFZPpuPxQxj0+k9UEBzSlx933zprOJ9gDH7fMlxH6dFPX7YlsAylpwXkh14TnPPsG7FP+rHc0k//AvQ8ObSRFvfEhzsvsoIGpfsPikAn/AsAjmHQZ9pgytc2aF8s49j5wLw7XvZwvekiYj4LzGulAg0EdNOBJfIwX5UYHmehi3+ceyIZRDmaGbzPqXXJVpIE60x8WXAx+D43CftfYfPxarcucDojmYOdBOLk4rEdERGkiLuUzhwx8IbjJ2kL8jwWaw4PJFPf/IdD14mTkqc56zUZhs+A4fUHW9VeQWGHDqNzku22YjrTwej8Sg6QAxJJuwwfl6gmOy+DQIJc=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-x64",
+      "version": "2.1.354",
+      "installerKind": "cli-binary",
+      "sizeBytes": 130706259,
+      "sha256": "0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.354/Claude-Code-2.1.354-linux-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.354\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"953b9dcc1f3e9f855ae1ace54305cac95e733823\",\n  \"buildDate\": \"2026-12-21T04:16:01Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0\",\n      \"size\": 120487646,\n      \"bundle\": {\n        \"checksum\": \"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7\",\n        \"size\": 120487424\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"286138e9a6566233e8cae934e310bc314535e6dcc281d18397daf6a55b609ee9\",\n      \"size\": 125044509,\n      \"bundle\": {\n        \"checksum\": \"e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d\",\n        \"size\": 125037605\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c\",\n      \"size\": 129609680\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b\",\n      \"size\": 130706259\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5b08dd6159e06a04c3ad7e0c88deac5ca90550e41412907537dc294d153fe27f\",\n      \"size\": 125620632\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"933553374d10b91c6095fc7fa001e1e0abd4f81d6e6ad31bd6703aca84d9ccbb\",\n      \"size\": 126649561\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047\",\n      \"size\": 133244463\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca\",\n      \"size\": 129355723\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"CGnH6D/DAvRAeet6+hEvMLrR/Wu/S8xq5T2y41yD6cscdTUl4POg/2ua7HQx9VHUfT27sklqU3ST2hJC//j7AwK594NV1/DN55QwaWE5YGonvfZD7VyCw6/mMQEa+F3cAAIN6VfWTP2ivnJKdpHSq3tDlpzN+uMBv+b9j1gGQKhQ1GTzsmwxlPAAS9ODwDshbKZYt33+AaN0O0A3p2QgDcBiUKcbd+OVf5m6h0CB9i8LxcMbMhq+/XyPgHkDk4nVTj97w2sahM6MY9h+7sjgX2n/4rGyXkvKDauOogZ3Xrdtrt97ziQNZduwiNNEFrxUqbkhxb0HUka+JTuQMU4ufZAzZpEl14mm220eAdgnG0FFsi6mEOrUciqdV07sG0Jg5l9BROo8RNR2lJ0SeRa9OpV2rHCFkx03BhEbDNXKE5i02aN+yAiaUVatpoKVV158FmrfsslEvtaK4/I1NmcTPJ01s/s4tFb/740dUPL64Bcm7YQNi4S1BUPQ7DHJuOky7bcpo4Hj/NtNknh57PQQrwjKN3KXlklTcl4Om+ZF6Vnod2YmF4rhNXwiKUi98b1htCc60G0EiecPEpIYVZeraaVA5j0gSZGVZj1Y7jyHfx1fpm+FcVEyEIRQy5yQrg1zD6dza928SNCR7WwW1oEnVGnXwHQm7Ys0hvsomR5hcvY=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-x64",
+      "version": "2.1.355",
+      "installerKind": "cli-binary",
+      "sizeBytes": 130720506,
+      "sha256": "e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.355/Claude-Code-2.1.355-linux-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.355\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"19164ba72eec79de40fc30ae8e6ecc23bb2584a9\",\n  \"buildDate\": \"2026-12-22T02:56:24Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026\",\n      \"size\": 120472894,\n      \"bundle\": {\n        \"checksum\": \"ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6\",\n        \"size\": 120486604\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"8e0dad10ec0077a812886ea72a9f563617185e55238de5e0fbf27f16391662fe\",\n      \"size\": 125047285,\n      \"bundle\": {\n        \"checksum\": \"50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6\",\n        \"size\": 125039439\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869\",\n      \"size\": 129610919\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426\",\n      \"size\": 130720506\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"801ebc49b0d3a9276cd99f8fb514ac57af88b9acc8afdfe6007ec5084ee4b9fb\",\n      \"size\": 125623885\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"34fca3199647e76a253f8bd43f202f44800f16feb5fba9cc29bf476a31ccad38\",\n      \"size\": 126618465\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430\",\n      \"size\": 133249737\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a\",\n      \"size\": 129354086\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"KpLnHV3CPlQEts8Am1/jRD/NLjDR8savKa/xi2dzHhReXgT7dyOQzdo0oIYHhf2wk3oQQRTjvLxQhvNwqaepjVH72p2MiTv0P/GEE0n5gMQ9uDcSkdfPcukhIMLLvGggtom2qY64xemHISzgF0SKlhb3z/EOiJUMvgYJ80SPDInIfVe+9KyEI0ZY7n5xbiYkjdeW1tzbTa6ThH3ESwLqpEN1jlSsFjJ9Q9tmC61AEaUSppMlHKNnPbI9LoWbb+7+/X87zk6BNowkYMkoFASbBC+D4NOTo/GdCbkwwuy+mvqBGt+YstXT/Nki14dmjRg645rFPhB2WKE+f4cETrv0w6/R3u6E9iEL73UbttpnETq8D6NKh4WTKuSovFgAlkb2zOvXc4ziISUr18PZx+N1AxuMAHdYYAs7ijp/CccEcRGZJpiuEHFmcDYGghSSsej4fhL14levLRap+LXqCCop3k/4OuRZ4DCkjbt3K9g8DU9NFh7+AAg2AvG9Roqu43hleEIwotkdEiXDVqjKHGPi5O9tidFVWOd1SDYoUJHWVPTKnSkgmpBQ6IEMJoDjErdCjNTO4iXUsQ02kIbK02f8uo0LJnpGkMyXZfcKua5TVB3tK2aMhajkv97+/W5xxTdoRJDdTC4h/kzk1Y5dNELlLu4LNxAUdBubc7qwppK6+hM=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "linux-x64",
+      "version": "2.1.358",
+      "installerKind": "cli-binary",
+      "sizeBytes": 130767065,
+      "sha256": "b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.358/Claude-Code-2.1.358-linux-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.358\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"f6d7097ae9a8616c0119112997c410bb12a086dc\",\n  \"buildDate\": \"2026-12-24T02:08:49Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817\",\n      \"size\": 120507149,\n      \"bundle\": {\n        \"checksum\": \"2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40\",\n        \"size\": 120508774\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"44833f3324092a27d7f2b4fe5a3f1103b10dbeaf51fb44650162fefec99537a3\",\n      \"size\": 125083756,\n      \"bundle\": {\n        \"checksum\": \"25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6\",\n        \"size\": 125079104\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa\",\n      \"size\": 129634243\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612\",\n      \"size\": 130767065\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"94cea2891e78c6f848d6e079d1f3c2a1c32175f7328984e0ec27c46c76a8908f\",\n      \"size\": 125677237\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1e544a7523a089a4c2ea45232aca11965814db8e6cea3bbb1fa671529369f36b\",\n      \"size\": 126642573\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b\",\n      \"size\": 133278016\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab\",\n      \"size\": 129393262\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\",\n      \"0.3.355\",\n      \"0.3.356\",\n      \"0.3.357\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"OQENLe6S0/jsSCzQOsJSlXsxZ/aRZAQDPl1kf+RyYIO5t8KbFQDMr6/NjoMPIYpKje1Jy7fn9TiRnBpJWulB7IVptxFze9Mzp47lHeNvGh00XQq2pLBbMlSmDrzFa3Cz7KRytLTk7fas/YVbJjbr4Fr9Y0HpD1E3tAFRLIgwdVBY7wSLNc6niTAUalRtvJhe41jT+PrZ4GrITJ6LQEfOYiH/i9oMX0T+gtlEifYOd5meRwY362kIutop4HcJSomv5236cXDaAh6sGMDkIAh9RWyoD4/iPiZrIwdaFrlsZ4snTpU1uN8VLfHb8w1WADFmOHJIgYEPJUej2ehbRbeoK43VYcUmO04rpbpqVwcxrdw9VfNXRyL+4phJqrGWBC4bvPluBLGqGjyOzUQsbXd58MhMYjb/VqvzZ+Yzc5TIM5d/YnEd9I5x5VBOSgOv7k0LX4/wGwB51H7UI0PaT1IASQwgQh1W/fVhbYefoOntztrnhI+7Ybq87w95IBMEuVHKLX4LDHK7FqQFEUn2FReCbysiNBPwwg7oiqo3/zHsw7FnVs6F5SVJi/Gx7+l6BsdBpUGkNRSpGd9oTbekSif9VAnDlVl6FL4kFXmJ0yxnZBXu4Ul5gDT4vV2lfabz/dm8H/O1nRfdOM5by2ZDzI8XdSYpJQb+YHSB1g7YMi7I1Ow=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-arm64",
+      "version": "2.1.352",
+      "installerKind": "cli-binary",
+      "sizeBytes": 117921505,
+      "sha256": "ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.352/Claude-Code-2.1.352-macos-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.352\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"commit\": \"123a529f7471a9db5873bcac0e7d7b3e5e95eb5f\",\n  \"buildDate\": \"2026-12-17T02:55:54Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"04078d14d71f7b91cac2d3b219c3b0cb2cb0e43e28e720d0655a689bd1b31a70\",\n      \"size\": 117905048,\n      \"bundle\": {\n        \"checksum\": \"ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03\",\n        \"size\": 117921505\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5d8631896564231d878d7447690e082ce2bb88c98df8f66e3ecf5c780b9e13c0\",\n      \"size\": 122514062,\n      \"bundle\": {\n        \"checksum\": \"a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432\",\n        \"size\": 122518248\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b\",\n      \"size\": 127023618\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db\",\n      \"size\": 128209291\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"d224d6500c44b66e34b71734a03d51dee8e9b643c7588221cc5bf9ace20c6fd1\",\n      \"size\": 123020294\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"133dc58f8d6c39185f0af661864c22aa0d473fca75fd67a3bf7138ef3511099c\",\n      \"size\": 124124885\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48\",\n      \"size\": 130679967\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7\",\n      \"size\": 126706051\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.317\",\n      \"0.3.318\",\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"ALeLSU3DiiM9SxxUI7DyoQmqqtqwCXf1tmItp9M12PkzqnKYoIrRH74O1I2GyE99ZS/C3q1lbwtm2mWlGoN+9JLJ0UADoaKqTT6oS50Rn7X8LlbB1tttae6lP+/FgF3Jb4qls0mEm2U2/2b4R06n41tgKCFeJC2m4yigxGWYaT79rW1buYGTIGm3J8QiroF4foPy7EoawW07jujOGHsUmme3iA5BVj1l1HBnDMdpGAFvXJD0QcFodVsQsqUqARxDzzIEGRFNVGbbgOznstI94m2/9OWZqAdqMY6Yem6dxK+ps0sLnv/pAh3TlfgcbPR8qlXF6quk8/FD0Y2psf9ckBS+j7fUFZPpuPxQxj0+k9UEBzSlx933zprOJ9gDH7fMlxH6dFPX7YlsAylpwXkh14TnPPsG7FP+rHc0k//AvQ8ObSRFvfEhzsvsoIGpfsPikAn/AsAjmHQZ9pgytc2aF8s49j5wLw7XvZwvekiYj4LzGulAg0EdNOBJfIwX5UYHmehi3+ceyIZRDmaGbzPqXXJVpIE60x8WXAx+D43CftfYfPxarcucDojmYOdBOLk4rEdERGkiLuUzhwx8IbjJ2kL8jwWaw4PJFPf/IdD14mTkqc56zUZhs+A4fUHW9VeQWGHDqNzku22YjrTwej8Sg6QAxJJuwwfl6gmOy+DQIJc=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-arm64",
+      "version": "2.1.354",
+      "installerKind": "cli-binary",
+      "sizeBytes": 120487424,
+      "sha256": "b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.354/Claude-Code-2.1.354-macos-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.354\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"953b9dcc1f3e9f855ae1ace54305cac95e733823\",\n  \"buildDate\": \"2026-12-21T04:16:01Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0\",\n      \"size\": 120487646,\n      \"bundle\": {\n        \"checksum\": \"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7\",\n        \"size\": 120487424\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"286138e9a6566233e8cae934e310bc314535e6dcc281d18397daf6a55b609ee9\",\n      \"size\": 125044509,\n      \"bundle\": {\n        \"checksum\": \"e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d\",\n        \"size\": 125037605\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c\",\n      \"size\": 129609680\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b\",\n      \"size\": 130706259\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5b08dd6159e06a04c3ad7e0c88deac5ca90550e41412907537dc294d153fe27f\",\n      \"size\": 125620632\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"933553374d10b91c6095fc7fa001e1e0abd4f81d6e6ad31bd6703aca84d9ccbb\",\n      \"size\": 126649561\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047\",\n      \"size\": 133244463\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca\",\n      \"size\": 129355723\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"CGnH6D/DAvRAeet6+hEvMLrR/Wu/S8xq5T2y41yD6cscdTUl4POg/2ua7HQx9VHUfT27sklqU3ST2hJC//j7AwK594NV1/DN55QwaWE5YGonvfZD7VyCw6/mMQEa+F3cAAIN6VfWTP2ivnJKdpHSq3tDlpzN+uMBv+b9j1gGQKhQ1GTzsmwxlPAAS9ODwDshbKZYt33+AaN0O0A3p2QgDcBiUKcbd+OVf5m6h0CB9i8LxcMbMhq+/XyPgHkDk4nVTj97w2sahM6MY9h+7sjgX2n/4rGyXkvKDauOogZ3Xrdtrt97ziQNZduwiNNEFrxUqbkhxb0HUka+JTuQMU4ufZAzZpEl14mm220eAdgnG0FFsi6mEOrUciqdV07sG0Jg5l9BROo8RNR2lJ0SeRa9OpV2rHCFkx03BhEbDNXKE5i02aN+yAiaUVatpoKVV158FmrfsslEvtaK4/I1NmcTPJ01s/s4tFb/740dUPL64Bcm7YQNi4S1BUPQ7DHJuOky7bcpo4Hj/NtNknh57PQQrwjKN3KXlklTcl4Om+ZF6Vnod2YmF4rhNXwiKUi98b1htCc60G0EiecPEpIYVZeraaVA5j0gSZGVZj1Y7jyHfx1fpm+FcVEyEIRQy5yQrg1zD6dza928SNCR7WwW1oEnVGnXwHQm7Ys0hvsomR5hcvY=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-arm64",
+      "version": "2.1.355",
+      "installerKind": "cli-binary",
+      "sizeBytes": 120486604,
+      "sha256": "ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.355/Claude-Code-2.1.355-macos-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.355\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"19164ba72eec79de40fc30ae8e6ecc23bb2584a9\",\n  \"buildDate\": \"2026-12-22T02:56:24Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026\",\n      \"size\": 120472894,\n      \"bundle\": {\n        \"checksum\": \"ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6\",\n        \"size\": 120486604\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"8e0dad10ec0077a812886ea72a9f563617185e55238de5e0fbf27f16391662fe\",\n      \"size\": 125047285,\n      \"bundle\": {\n        \"checksum\": \"50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6\",\n        \"size\": 125039439\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869\",\n      \"size\": 129610919\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426\",\n      \"size\": 130720506\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"801ebc49b0d3a9276cd99f8fb514ac57af88b9acc8afdfe6007ec5084ee4b9fb\",\n      \"size\": 125623885\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"34fca3199647e76a253f8bd43f202f44800f16feb5fba9cc29bf476a31ccad38\",\n      \"size\": 126618465\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430\",\n      \"size\": 133249737\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a\",\n      \"size\": 129354086\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"KpLnHV3CPlQEts8Am1/jRD/NLjDR8savKa/xi2dzHhReXgT7dyOQzdo0oIYHhf2wk3oQQRTjvLxQhvNwqaepjVH72p2MiTv0P/GEE0n5gMQ9uDcSkdfPcukhIMLLvGggtom2qY64xemHISzgF0SKlhb3z/EOiJUMvgYJ80SPDInIfVe+9KyEI0ZY7n5xbiYkjdeW1tzbTa6ThH3ESwLqpEN1jlSsFjJ9Q9tmC61AEaUSppMlHKNnPbI9LoWbb+7+/X87zk6BNowkYMkoFASbBC+D4NOTo/GdCbkwwuy+mvqBGt+YstXT/Nki14dmjRg645rFPhB2WKE+f4cETrv0w6/R3u6E9iEL73UbttpnETq8D6NKh4WTKuSovFgAlkb2zOvXc4ziISUr18PZx+N1AxuMAHdYYAs7ijp/CccEcRGZJpiuEHFmcDYGghSSsej4fhL14levLRap+LXqCCop3k/4OuRZ4DCkjbt3K9g8DU9NFh7+AAg2AvG9Roqu43hleEIwotkdEiXDVqjKHGPi5O9tidFVWOd1SDYoUJHWVPTKnSkgmpBQ6IEMJoDjErdCjNTO4iXUsQ02kIbK02f8uo0LJnpGkMyXZfcKua5TVB3tK2aMhajkv97+/W5xxTdoRJDdTC4h/kzk1Y5dNELlLu4LNxAUdBubc7qwppK6+hM=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-arm64",
+      "version": "2.1.358",
+      "installerKind": "cli-binary",
+      "sizeBytes": 120508774,
+      "sha256": "2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.358/Claude-Code-2.1.358-macos-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.358\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"f6d7097ae9a8616c0119112997c410bb12a086dc\",\n  \"buildDate\": \"2026-12-24T02:08:49Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817\",\n      \"size\": 120507149,\n      \"bundle\": {\n        \"checksum\": \"2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40\",\n        \"size\": 120508774\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"44833f3324092a27d7f2b4fe5a3f1103b10dbeaf51fb44650162fefec99537a3\",\n      \"size\": 125083756,\n      \"bundle\": {\n        \"checksum\": \"25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6\",\n        \"size\": 125079104\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa\",\n      \"size\": 129634243\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612\",\n      \"size\": 130767065\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"94cea2891e78c6f848d6e079d1f3c2a1c32175f7328984e0ec27c46c76a8908f\",\n      \"size\": 125677237\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1e544a7523a089a4c2ea45232aca11965814db8e6cea3bbb1fa671529369f36b\",\n      \"size\": 126642573\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b\",\n      \"size\": 133278016\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab\",\n      \"size\": 129393262\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\",\n      \"0.3.355\",\n      \"0.3.356\",\n      \"0.3.357\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"OQENLe6S0/jsSCzQOsJSlXsxZ/aRZAQDPl1kf+RyYIO5t8KbFQDMr6/NjoMPIYpKje1Jy7fn9TiRnBpJWulB7IVptxFze9Mzp47lHeNvGh00XQq2pLBbMlSmDrzFa3Cz7KRytLTk7fas/YVbJjbr4Fr9Y0HpD1E3tAFRLIgwdVBY7wSLNc6niTAUalRtvJhe41jT+PrZ4GrITJ6LQEfOYiH/i9oMX0T+gtlEifYOd5meRwY362kIutop4HcJSomv5236cXDaAh6sGMDkIAh9RWyoD4/iPiZrIwdaFrlsZ4snTpU1uN8VLfHb8w1WADFmOHJIgYEPJUej2ehbRbeoK43VYcUmO04rpbpqVwcxrdw9VfNXRyL+4phJqrGWBC4bvPluBLGqGjyOzUQsbXd58MhMYjb/VqvzZ+Yzc5TIM5d/YnEd9I5x5VBOSgOv7k0LX4/wGwB51H7UI0PaT1IASQwgQh1W/fVhbYefoOntztrnhI+7Ybq87w95IBMEuVHKLX4LDHK7FqQFEUn2FReCbysiNBPwwg7oiqo3/zHsw7FnVs6F5SVJi/Gx7+l6BsdBpUGkNRSpGd9oTbekSif9VAnDlVl6FL4kFXmJ0yxnZBXu4Ul5gDT4vV2lfabz/dm8H/O1nRfdOM5by2ZDzI8XdSYpJQb+YHSB1g7YMi7I1Ow=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-x64",
+      "version": "2.1.352",
+      "installerKind": "cli-binary",
+      "sizeBytes": 122518248,
+      "sha256": "a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.352/Claude-Code-2.1.352-macos-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.352\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"commit\": \"123a529f7471a9db5873bcac0e7d7b3e5e95eb5f\",\n  \"buildDate\": \"2026-12-17T02:55:54Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"04078d14d71f7b91cac2d3b219c3b0cb2cb0e43e28e720d0655a689bd1b31a70\",\n      \"size\": 117905048,\n      \"bundle\": {\n        \"checksum\": \"ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03\",\n        \"size\": 117921505\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5d8631896564231d878d7447690e082ce2bb88c98df8f66e3ecf5c780b9e13c0\",\n      \"size\": 122514062,\n      \"bundle\": {\n        \"checksum\": \"a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432\",\n        \"size\": 122518248\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b\",\n      \"size\": 127023618\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db\",\n      \"size\": 128209291\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"d224d6500c44b66e34b71734a03d51dee8e9b643c7588221cc5bf9ace20c6fd1\",\n      \"size\": 123020294\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"133dc58f8d6c39185f0af661864c22aa0d473fca75fd67a3bf7138ef3511099c\",\n      \"size\": 124124885\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48\",\n      \"size\": 130679967\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7\",\n      \"size\": 126706051\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.317\",\n      \"0.3.318\",\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"ALeLSU3DiiM9SxxUI7DyoQmqqtqwCXf1tmItp9M12PkzqnKYoIrRH74O1I2GyE99ZS/C3q1lbwtm2mWlGoN+9JLJ0UADoaKqTT6oS50Rn7X8LlbB1tttae6lP+/FgF3Jb4qls0mEm2U2/2b4R06n41tgKCFeJC2m4yigxGWYaT79rW1buYGTIGm3J8QiroF4foPy7EoawW07jujOGHsUmme3iA5BVj1l1HBnDMdpGAFvXJD0QcFodVsQsqUqARxDzzIEGRFNVGbbgOznstI94m2/9OWZqAdqMY6Yem6dxK+ps0sLnv/pAh3TlfgcbPR8qlXF6quk8/FD0Y2psf9ckBS+j7fUFZPpuPxQxj0+k9UEBzSlx933zprOJ9gDH7fMlxH6dFPX7YlsAylpwXkh14TnPPsG7FP+rHc0k//AvQ8ObSRFvfEhzsvsoIGpfsPikAn/AsAjmHQZ9pgytc2aF8s49j5wLw7XvZwvekiYj4LzGulAg0EdNOBJfIwX5UYHmehi3+ceyIZRDmaGbzPqXXJVpIE60x8WXAx+D43CftfYfPxarcucDojmYOdBOLk4rEdERGkiLuUzhwx8IbjJ2kL8jwWaw4PJFPf/IdD14mTkqc56zUZhs+A4fUHW9VeQWGHDqNzku22YjrTwej8Sg6QAxJJuwwfl6gmOy+DQIJc=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-x64",
+      "version": "2.1.354",
+      "installerKind": "cli-binary",
+      "sizeBytes": 125037605,
+      "sha256": "e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.354/Claude-Code-2.1.354-macos-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.354\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"953b9dcc1f3e9f855ae1ace54305cac95e733823\",\n  \"buildDate\": \"2026-12-21T04:16:01Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0\",\n      \"size\": 120487646,\n      \"bundle\": {\n        \"checksum\": \"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7\",\n        \"size\": 120487424\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"286138e9a6566233e8cae934e310bc314535e6dcc281d18397daf6a55b609ee9\",\n      \"size\": 125044509,\n      \"bundle\": {\n        \"checksum\": \"e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d\",\n        \"size\": 125037605\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c\",\n      \"size\": 129609680\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b\",\n      \"size\": 130706259\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5b08dd6159e06a04c3ad7e0c88deac5ca90550e41412907537dc294d153fe27f\",\n      \"size\": 125620632\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"933553374d10b91c6095fc7fa001e1e0abd4f81d6e6ad31bd6703aca84d9ccbb\",\n      \"size\": 126649561\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047\",\n      \"size\": 133244463\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca\",\n      \"size\": 129355723\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"CGnH6D/DAvRAeet6+hEvMLrR/Wu/S8xq5T2y41yD6cscdTUl4POg/2ua7HQx9VHUfT27sklqU3ST2hJC//j7AwK594NV1/DN55QwaWE5YGonvfZD7VyCw6/mMQEa+F3cAAIN6VfWTP2ivnJKdpHSq3tDlpzN+uMBv+b9j1gGQKhQ1GTzsmwxlPAAS9ODwDshbKZYt33+AaN0O0A3p2QgDcBiUKcbd+OVf5m6h0CB9i8LxcMbMhq+/XyPgHkDk4nVTj97w2sahM6MY9h+7sjgX2n/4rGyXkvKDauOogZ3Xrdtrt97ziQNZduwiNNEFrxUqbkhxb0HUka+JTuQMU4ufZAzZpEl14mm220eAdgnG0FFsi6mEOrUciqdV07sG0Jg5l9BROo8RNR2lJ0SeRa9OpV2rHCFkx03BhEbDNXKE5i02aN+yAiaUVatpoKVV158FmrfsslEvtaK4/I1NmcTPJ01s/s4tFb/740dUPL64Bcm7YQNi4S1BUPQ7DHJuOky7bcpo4Hj/NtNknh57PQQrwjKN3KXlklTcl4Om+ZF6Vnod2YmF4rhNXwiKUi98b1htCc60G0EiecPEpIYVZeraaVA5j0gSZGVZj1Y7jyHfx1fpm+FcVEyEIRQy5yQrg1zD6dza928SNCR7WwW1oEnVGnXwHQm7Ys0hvsomR5hcvY=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-x64",
+      "version": "2.1.355",
+      "installerKind": "cli-binary",
+      "sizeBytes": 125039439,
+      "sha256": "50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.355/Claude-Code-2.1.355-macos-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.355\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"19164ba72eec79de40fc30ae8e6ecc23bb2584a9\",\n  \"buildDate\": \"2026-12-22T02:56:24Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026\",\n      \"size\": 120472894,\n      \"bundle\": {\n        \"checksum\": \"ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6\",\n        \"size\": 120486604\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"8e0dad10ec0077a812886ea72a9f563617185e55238de5e0fbf27f16391662fe\",\n      \"size\": 125047285,\n      \"bundle\": {\n        \"checksum\": \"50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6\",\n        \"size\": 125039439\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869\",\n      \"size\": 129610919\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426\",\n      \"size\": 130720506\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"801ebc49b0d3a9276cd99f8fb514ac57af88b9acc8afdfe6007ec5084ee4b9fb\",\n      \"size\": 125623885\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"34fca3199647e76a253f8bd43f202f44800f16feb5fba9cc29bf476a31ccad38\",\n      \"size\": 126618465\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430\",\n      \"size\": 133249737\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a\",\n      \"size\": 129354086\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"KpLnHV3CPlQEts8Am1/jRD/NLjDR8savKa/xi2dzHhReXgT7dyOQzdo0oIYHhf2wk3oQQRTjvLxQhvNwqaepjVH72p2MiTv0P/GEE0n5gMQ9uDcSkdfPcukhIMLLvGggtom2qY64xemHISzgF0SKlhb3z/EOiJUMvgYJ80SPDInIfVe+9KyEI0ZY7n5xbiYkjdeW1tzbTa6ThH3ESwLqpEN1jlSsFjJ9Q9tmC61AEaUSppMlHKNnPbI9LoWbb+7+/X87zk6BNowkYMkoFASbBC+D4NOTo/GdCbkwwuy+mvqBGt+YstXT/Nki14dmjRg645rFPhB2WKE+f4cETrv0w6/R3u6E9iEL73UbttpnETq8D6NKh4WTKuSovFgAlkb2zOvXc4ziISUr18PZx+N1AxuMAHdYYAs7ijp/CccEcRGZJpiuEHFmcDYGghSSsej4fhL14levLRap+LXqCCop3k/4OuRZ4DCkjbt3K9g8DU9NFh7+AAg2AvG9Roqu43hleEIwotkdEiXDVqjKHGPi5O9tidFVWOd1SDYoUJHWVPTKnSkgmpBQ6IEMJoDjErdCjNTO4iXUsQ02kIbK02f8uo0LJnpGkMyXZfcKua5TVB3tK2aMhajkv97+/W5xxTdoRJDdTC4h/kzk1Y5dNELlLu4LNxAUdBubc7qwppK6+hM=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "macos-x64",
+      "version": "2.1.358",
+      "installerKind": "cli-binary",
+      "sizeBytes": 125079104,
+      "sha256": "25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.358/Claude-Code-2.1.358-macos-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.358\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"f6d7097ae9a8616c0119112997c410bb12a086dc\",\n  \"buildDate\": \"2026-12-24T02:08:49Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817\",\n      \"size\": 120507149,\n      \"bundle\": {\n        \"checksum\": \"2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40\",\n        \"size\": 120508774\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"44833f3324092a27d7f2b4fe5a3f1103b10dbeaf51fb44650162fefec99537a3\",\n      \"size\": 125083756,\n      \"bundle\": {\n        \"checksum\": \"25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6\",\n        \"size\": 125079104\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa\",\n      \"size\": 129634243\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612\",\n      \"size\": 130767065\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"94cea2891e78c6f848d6e079d1f3c2a1c32175f7328984e0ec27c46c76a8908f\",\n      \"size\": 125677237\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1e544a7523a089a4c2ea45232aca11965814db8e6cea3bbb1fa671529369f36b\",\n      \"size\": 126642573\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b\",\n      \"size\": 133278016\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab\",\n      \"size\": 129393262\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\",\n      \"0.3.355\",\n      \"0.3.356\",\n      \"0.3.357\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"OQENLe6S0/jsSCzQOsJSlXsxZ/aRZAQDPl1kf+RyYIO5t8KbFQDMr6/NjoMPIYpKje1Jy7fn9TiRnBpJWulB7IVptxFze9Mzp47lHeNvGh00XQq2pLBbMlSmDrzFa3Cz7KRytLTk7fas/YVbJjbr4Fr9Y0HpD1E3tAFRLIgwdVBY7wSLNc6niTAUalRtvJhe41jT+PrZ4GrITJ6LQEfOYiH/i9oMX0T+gtlEifYOd5meRwY362kIutop4HcJSomv5236cXDaAh6sGMDkIAh9RWyoD4/iPiZrIwdaFrlsZ4snTpU1uN8VLfHb8w1WADFmOHJIgYEPJUej2ehbRbeoK43VYcUmO04rpbpqVwcxrdw9VfNXRyL+4phJqrGWBC4bvPluBLGqGjyOzUQsbXd58MhMYjb/VqvzZ+Yzc5TIM5d/YnEd9I5x5VBOSgOv7k0LX4/wGwB51H7UI0PaT1IASQwgQh1W/fVhbYefoOntztrnhI+7Ybq87w95IBMEuVHKLX4LDHK7FqQFEUn2FReCbysiNBPwwg7oiqo3/zHsw7FnVs6F5SVJi/Gx7+l6BsdBpUGkNRSpGd9oTbekSif9VAnDlVl6FL4kFXmJ0yxnZBXu4Ul5gDT4vV2lfabz/dm8H/O1nRfdOM5by2ZDzI8XdSYpJQb+YHSB1g7YMi7I1Ow=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-arm64",
+      "version": "2.1.352",
+      "installerKind": "cli-binary",
+      "sizeBytes": 126706051,
+      "sha256": "b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.352/Claude-Code-2.1.352-windows-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.352\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"commit\": \"123a529f7471a9db5873bcac0e7d7b3e5e95eb5f\",\n  \"buildDate\": \"2026-12-17T02:55:54Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"04078d14d71f7b91cac2d3b219c3b0cb2cb0e43e28e720d0655a689bd1b31a70\",\n      \"size\": 117905048,\n      \"bundle\": {\n        \"checksum\": \"ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03\",\n        \"size\": 117921505\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5d8631896564231d878d7447690e082ce2bb88c98df8f66e3ecf5c780b9e13c0\",\n      \"size\": 122514062,\n      \"bundle\": {\n        \"checksum\": \"a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432\",\n        \"size\": 122518248\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b\",\n      \"size\": 127023618\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db\",\n      \"size\": 128209291\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"d224d6500c44b66e34b71734a03d51dee8e9b643c7588221cc5bf9ace20c6fd1\",\n      \"size\": 123020294\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"133dc58f8d6c39185f0af661864c22aa0d473fca75fd67a3bf7138ef3511099c\",\n      \"size\": 124124885\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48\",\n      \"size\": 130679967\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7\",\n      \"size\": 126706051\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.317\",\n      \"0.3.318\",\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"ALeLSU3DiiM9SxxUI7DyoQmqqtqwCXf1tmItp9M12PkzqnKYoIrRH74O1I2GyE99ZS/C3q1lbwtm2mWlGoN+9JLJ0UADoaKqTT6oS50Rn7X8LlbB1tttae6lP+/FgF3Jb4qls0mEm2U2/2b4R06n41tgKCFeJC2m4yigxGWYaT79rW1buYGTIGm3J8QiroF4foPy7EoawW07jujOGHsUmme3iA5BVj1l1HBnDMdpGAFvXJD0QcFodVsQsqUqARxDzzIEGRFNVGbbgOznstI94m2/9OWZqAdqMY6Yem6dxK+ps0sLnv/pAh3TlfgcbPR8qlXF6quk8/FD0Y2psf9ckBS+j7fUFZPpuPxQxj0+k9UEBzSlx933zprOJ9gDH7fMlxH6dFPX7YlsAylpwXkh14TnPPsG7FP+rHc0k//AvQ8ObSRFvfEhzsvsoIGpfsPikAn/AsAjmHQZ9pgytc2aF8s49j5wLw7XvZwvekiYj4LzGulAg0EdNOBJfIwX5UYHmehi3+ceyIZRDmaGbzPqXXJVpIE60x8WXAx+D43CftfYfPxarcucDojmYOdBOLk4rEdERGkiLuUzhwx8IbjJ2kL8jwWaw4PJFPf/IdD14mTkqc56zUZhs+A4fUHW9VeQWGHDqNzku22YjrTwej8Sg6QAxJJuwwfl6gmOy+DQIJc=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-arm64",
+      "version": "2.1.354",
+      "installerKind": "cli-binary",
+      "sizeBytes": 129355723,
+      "sha256": "01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.354/Claude-Code-2.1.354-windows-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.354\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"953b9dcc1f3e9f855ae1ace54305cac95e733823\",\n  \"buildDate\": \"2026-12-21T04:16:01Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0\",\n      \"size\": 120487646,\n      \"bundle\": {\n        \"checksum\": \"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7\",\n        \"size\": 120487424\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"286138e9a6566233e8cae934e310bc314535e6dcc281d18397daf6a55b609ee9\",\n      \"size\": 125044509,\n      \"bundle\": {\n        \"checksum\": \"e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d\",\n        \"size\": 125037605\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c\",\n      \"size\": 129609680\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b\",\n      \"size\": 130706259\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5b08dd6159e06a04c3ad7e0c88deac5ca90550e41412907537dc294d153fe27f\",\n      \"size\": 125620632\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"933553374d10b91c6095fc7fa001e1e0abd4f81d6e6ad31bd6703aca84d9ccbb\",\n      \"size\": 126649561\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047\",\n      \"size\": 133244463\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca\",\n      \"size\": 129355723\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"CGnH6D/DAvRAeet6+hEvMLrR/Wu/S8xq5T2y41yD6cscdTUl4POg/2ua7HQx9VHUfT27sklqU3ST2hJC//j7AwK594NV1/DN55QwaWE5YGonvfZD7VyCw6/mMQEa+F3cAAIN6VfWTP2ivnJKdpHSq3tDlpzN+uMBv+b9j1gGQKhQ1GTzsmwxlPAAS9ODwDshbKZYt33+AaN0O0A3p2QgDcBiUKcbd+OVf5m6h0CB9i8LxcMbMhq+/XyPgHkDk4nVTj97w2sahM6MY9h+7sjgX2n/4rGyXkvKDauOogZ3Xrdtrt97ziQNZduwiNNEFrxUqbkhxb0HUka+JTuQMU4ufZAzZpEl14mm220eAdgnG0FFsi6mEOrUciqdV07sG0Jg5l9BROo8RNR2lJ0SeRa9OpV2rHCFkx03BhEbDNXKE5i02aN+yAiaUVatpoKVV158FmrfsslEvtaK4/I1NmcTPJ01s/s4tFb/740dUPL64Bcm7YQNi4S1BUPQ7DHJuOky7bcpo4Hj/NtNknh57PQQrwjKN3KXlklTcl4Om+ZF6Vnod2YmF4rhNXwiKUi98b1htCc60G0EiecPEpIYVZeraaVA5j0gSZGVZj1Y7jyHfx1fpm+FcVEyEIRQy5yQrg1zD6dza928SNCR7WwW1oEnVGnXwHQm7Ys0hvsomR5hcvY=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-arm64",
+      "version": "2.1.355",
+      "installerKind": "cli-binary",
+      "sizeBytes": 129354086,
+      "sha256": "081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.355/Claude-Code-2.1.355-windows-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.355\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"19164ba72eec79de40fc30ae8e6ecc23bb2584a9\",\n  \"buildDate\": \"2026-12-22T02:56:24Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026\",\n      \"size\": 120472894,\n      \"bundle\": {\n        \"checksum\": \"ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6\",\n        \"size\": 120486604\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"8e0dad10ec0077a812886ea72a9f563617185e55238de5e0fbf27f16391662fe\",\n      \"size\": 125047285,\n      \"bundle\": {\n        \"checksum\": \"50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6\",\n        \"size\": 125039439\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869\",\n      \"size\": 129610919\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426\",\n      \"size\": 130720506\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"801ebc49b0d3a9276cd99f8fb514ac57af88b9acc8afdfe6007ec5084ee4b9fb\",\n      \"size\": 125623885\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"34fca3199647e76a253f8bd43f202f44800f16feb5fba9cc29bf476a31ccad38\",\n      \"size\": 126618465\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430\",\n      \"size\": 133249737\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a\",\n      \"size\": 129354086\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"KpLnHV3CPlQEts8Am1/jRD/NLjDR8savKa/xi2dzHhReXgT7dyOQzdo0oIYHhf2wk3oQQRTjvLxQhvNwqaepjVH72p2MiTv0P/GEE0n5gMQ9uDcSkdfPcukhIMLLvGggtom2qY64xemHISzgF0SKlhb3z/EOiJUMvgYJ80SPDInIfVe+9KyEI0ZY7n5xbiYkjdeW1tzbTa6ThH3ESwLqpEN1jlSsFjJ9Q9tmC61AEaUSppMlHKNnPbI9LoWbb+7+/X87zk6BNowkYMkoFASbBC+D4NOTo/GdCbkwwuy+mvqBGt+YstXT/Nki14dmjRg645rFPhB2WKE+f4cETrv0w6/R3u6E9iEL73UbttpnETq8D6NKh4WTKuSovFgAlkb2zOvXc4ziISUr18PZx+N1AxuMAHdYYAs7ijp/CccEcRGZJpiuEHFmcDYGghSSsej4fhL14levLRap+LXqCCop3k/4OuRZ4DCkjbt3K9g8DU9NFh7+AAg2AvG9Roqu43hleEIwotkdEiXDVqjKHGPi5O9tidFVWOd1SDYoUJHWVPTKnSkgmpBQ6IEMJoDjErdCjNTO4iXUsQ02kIbK02f8uo0LJnpGkMyXZfcKua5TVB3tK2aMhajkv97+/W5xxTdoRJDdTC4h/kzk1Y5dNELlLu4LNxAUdBubc7qwppK6+hM=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-arm64",
+      "version": "2.1.358",
+      "installerKind": "cli-binary",
+      "sizeBytes": 129393262,
+      "sha256": "a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.358/Claude-Code-2.1.358-windows-arm64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.358\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"f6d7097ae9a8616c0119112997c410bb12a086dc\",\n  \"buildDate\": \"2026-12-24T02:08:49Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817\",\n      \"size\": 120507149,\n      \"bundle\": {\n        \"checksum\": \"2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40\",\n        \"size\": 120508774\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"44833f3324092a27d7f2b4fe5a3f1103b10dbeaf51fb44650162fefec99537a3\",\n      \"size\": 125083756,\n      \"bundle\": {\n        \"checksum\": \"25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6\",\n        \"size\": 125079104\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa\",\n      \"size\": 129634243\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612\",\n      \"size\": 130767065\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"94cea2891e78c6f848d6e079d1f3c2a1c32175f7328984e0ec27c46c76a8908f\",\n      \"size\": 125677237\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1e544a7523a089a4c2ea45232aca11965814db8e6cea3bbb1fa671529369f36b\",\n      \"size\": 126642573\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b\",\n      \"size\": 133278016\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab\",\n      \"size\": 129393262\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\",\n      \"0.3.355\",\n      \"0.3.356\",\n      \"0.3.357\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"OQENLe6S0/jsSCzQOsJSlXsxZ/aRZAQDPl1kf+RyYIO5t8KbFQDMr6/NjoMPIYpKje1Jy7fn9TiRnBpJWulB7IVptxFze9Mzp47lHeNvGh00XQq2pLBbMlSmDrzFa3Cz7KRytLTk7fas/YVbJjbr4Fr9Y0HpD1E3tAFRLIgwdVBY7wSLNc6niTAUalRtvJhe41jT+PrZ4GrITJ6LQEfOYiH/i9oMX0T+gtlEifYOd5meRwY362kIutop4HcJSomv5236cXDaAh6sGMDkIAh9RWyoD4/iPiZrIwdaFrlsZ4snTpU1uN8VLfHb8w1WADFmOHJIgYEPJUej2ehbRbeoK43VYcUmO04rpbpqVwcxrdw9VfNXRyL+4phJqrGWBC4bvPluBLGqGjyOzUQsbXd58MhMYjb/VqvzZ+Yzc5TIM5d/YnEd9I5x5VBOSgOv7k0LX4/wGwB51H7UI0PaT1IASQwgQh1W/fVhbYefoOntztrnhI+7Ybq87w95IBMEuVHKLX4LDHK7FqQFEUn2FReCbysiNBPwwg7oiqo3/zHsw7FnVs6F5SVJi/Gx7+l6BsdBpUGkNRSpGd9oTbekSif9VAnDlVl6FL4kFXmJ0yxnZBXu4Ul5gDT4vV2lfabz/dm8H/O1nRfdOM5by2ZDzI8XdSYpJQb+YHSB1g7YMi7I1Ow=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-x64",
+      "version": "2.1.352",
+      "installerKind": "cli-binary",
+      "sizeBytes": 130679967,
+      "sha256": "5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.352/Claude-Code-2.1.352-windows-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.352\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"commit\": \"123a529f7471a9db5873bcac0e7d7b3e5e95eb5f\",\n  \"buildDate\": \"2026-12-17T02:55:54Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"04078d14d71f7b91cac2d3b219c3b0cb2cb0e43e28e720d0655a689bd1b31a70\",\n      \"size\": 117905048,\n      \"bundle\": {\n        \"checksum\": \"ab4ef419b2ae1d0e49928903d62343b4591fa45c82169d3fc48dd09ed4de8a03\",\n        \"size\": 117921505\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5d8631896564231d878d7447690e082ce2bb88c98df8f66e3ecf5c780b9e13c0\",\n      \"size\": 122514062,\n      \"bundle\": {\n        \"checksum\": \"a05b03499dfd6673ed310e7c09dd692e72bb9dcbe8bfe645912e7fcbffadd432\",\n        \"size\": 122518248\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1f3b1201fc96e87f68cb2653db49673242c8b1035b24847db9e0db0354316a2b\",\n      \"size\": 127023618\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"300b913d935ff95808859086b1e9c5649cc1218ff62ec6922085f005719eb5db\",\n      \"size\": 128209291\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"d224d6500c44b66e34b71734a03d51dee8e9b643c7588221cc5bf9ace20c6fd1\",\n      \"size\": 123020294\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"133dc58f8d6c39185f0af661864c22aa0d473fca75fd67a3bf7138ef3511099c\",\n      \"size\": 124124885\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"5edfc5887702be4cb7896be314422926166aeff9ed65e49d45204c9a237e1f48\",\n      \"size\": 130679967\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"b73e51cd9b707366d4d278826841b023af6a372aec0bb530f17ca90577c288f7\",\n      \"size\": 126706051\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.317\",\n      \"0.3.318\",\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"ALeLSU3DiiM9SxxUI7DyoQmqqtqwCXf1tmItp9M12PkzqnKYoIrRH74O1I2GyE99ZS/C3q1lbwtm2mWlGoN+9JLJ0UADoaKqTT6oS50Rn7X8LlbB1tttae6lP+/FgF3Jb4qls0mEm2U2/2b4R06n41tgKCFeJC2m4yigxGWYaT79rW1buYGTIGm3J8QiroF4foPy7EoawW07jujOGHsUmme3iA5BVj1l1HBnDMdpGAFvXJD0QcFodVsQsqUqARxDzzIEGRFNVGbbgOznstI94m2/9OWZqAdqMY6Yem6dxK+ps0sLnv/pAh3TlfgcbPR8qlXF6quk8/FD0Y2psf9ckBS+j7fUFZPpuPxQxj0+k9UEBzSlx933zprOJ9gDH7fMlxH6dFPX7YlsAylpwXkh14TnPPsG7FP+rHc0k//AvQ8ObSRFvfEhzsvsoIGpfsPikAn/AsAjmHQZ9pgytc2aF8s49j5wLw7XvZwvekiYj4LzGulAg0EdNOBJfIwX5UYHmehi3+ceyIZRDmaGbzPqXXJVpIE60x8WXAx+D43CftfYfPxarcucDojmYOdBOLk4rEdERGkiLuUzhwx8IbjJ2kL8jwWaw4PJFPf/IdD14mTkqc56zUZhs+A4fUHW9VeQWGHDqNzku22YjrTwej8Sg6QAxJJuwwfl6gmOy+DQIJc=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-x64",
+      "version": "2.1.354",
+      "installerKind": "cli-binary",
+      "sizeBytes": 133244463,
+      "sha256": "3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.354/Claude-Code-2.1.354-windows-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.354\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"953b9dcc1f3e9f855ae1ace54305cac95e733823\",\n  \"buildDate\": \"2026-12-21T04:16:01Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"a1b0784bb7e33f44664f9d5017838ccd266b2d63264b9087eb4b24e790a58ec0\",\n      \"size\": 120487646,\n      \"bundle\": {\n        \"checksum\": \"b8afcb8ba8716f0b7a743747088b3715735c8fbff08da877e0b441d30d606db7\",\n        \"size\": 120487424\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"286138e9a6566233e8cae934e310bc314535e6dcc281d18397daf6a55b609ee9\",\n      \"size\": 125044509,\n      \"bundle\": {\n        \"checksum\": \"e9252094c5327342be74e1919fc117a1356b27fcfde7285e7babc87876f9048d\",\n        \"size\": 125037605\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"c7b5fbd26effa3ae3de5dfd302e590cba4e4fc334869b5010550899d2440512c\",\n      \"size\": 129609680\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"0c55b4b22dc71e21a9083c3850a413c9659d820ef7fd56dd3faaacd463317b3b\",\n      \"size\": 130706259\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"5b08dd6159e06a04c3ad7e0c88deac5ca90550e41412907537dc294d153fe27f\",\n      \"size\": 125620632\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"933553374d10b91c6095fc7fa001e1e0abd4f81d6e6ad31bd6703aca84d9ccbb\",\n      \"size\": 126649561\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3c0bcad9fa80dc5c31343815bd265e524e1b0e1287d127e1da342611ee663047\",\n      \"size\": 133244463\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"01b2e3996cbf6a8eff42b12b9ff101c4320ff335d49599953bf9ac25d0d659ca\",\n      \"size\": 129355723\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.319\",\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"CGnH6D/DAvRAeet6+hEvMLrR/Wu/S8xq5T2y41yD6cscdTUl4POg/2ua7HQx9VHUfT27sklqU3ST2hJC//j7AwK594NV1/DN55QwaWE5YGonvfZD7VyCw6/mMQEa+F3cAAIN6VfWTP2ivnJKdpHSq3tDlpzN+uMBv+b9j1gGQKhQ1GTzsmwxlPAAS9ODwDshbKZYt33+AaN0O0A3p2QgDcBiUKcbd+OVf5m6h0CB9i8LxcMbMhq+/XyPgHkDk4nVTj97w2sahM6MY9h+7sjgX2n/4rGyXkvKDauOogZ3Xrdtrt97ziQNZduwiNNEFrxUqbkhxb0HUka+JTuQMU4ufZAzZpEl14mm220eAdgnG0FFsi6mEOrUciqdV07sG0Jg5l9BROo8RNR2lJ0SeRa9OpV2rHCFkx03BhEbDNXKE5i02aN+yAiaUVatpoKVV158FmrfsslEvtaK4/I1NmcTPJ01s/s4tFb/740dUPL64Bcm7YQNi4S1BUPQ7DHJuOky7bcpo4Hj/NtNknh57PQQrwjKN3KXlklTcl4Om+ZF6Vnod2YmF4rhNXwiKUi98b1htCc60G0EiecPEpIYVZeraaVA5j0gSZGVZj1Y7jyHfx1fpm+FcVEyEIRQy5yQrg1zD6dza928SNCR7WwW1oEnVGnXwHQm7Ys0hvsomR5hcvY=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-x64",
+      "version": "2.1.355",
+      "installerKind": "cli-binary",
+      "sizeBytes": 133249737,
+      "sha256": "3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.355/Claude-Code-2.1.355-windows-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.355\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"19164ba72eec79de40fc30ae8e6ecc23bb2584a9\",\n  \"buildDate\": \"2026-12-22T02:56:24Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"ab57703c66f6da53767aba34309ba69dea142dcc1a39bd4845878ec6db94b026\",\n      \"size\": 120472894,\n      \"bundle\": {\n        \"checksum\": \"ade3ec381d7fc6af66345d12a76290387ad6dce70c29850d60c6a83cf4a141a6\",\n        \"size\": 120486604\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"8e0dad10ec0077a812886ea72a9f563617185e55238de5e0fbf27f16391662fe\",\n      \"size\": 125047285,\n      \"bundle\": {\n        \"checksum\": \"50232f6a54c999da4eb15d2753a6d2cfeb1422f18d9d3d254a0f1bc2cd4424d6\",\n        \"size\": 125039439\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"95a32606169178802aeb6196df14ba3b79dab9ce77c7d10e7ca36f8dbe2ee869\",\n      \"size\": 129610919\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"e0e4c62c5d9c9ae6b8c66104ab3dedca89d8b702fddd21a219a44e4a57a18426\",\n      \"size\": 130720506\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"801ebc49b0d3a9276cd99f8fb514ac57af88b9acc8afdfe6007ec5084ee4b9fb\",\n      \"size\": 125623885\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"34fca3199647e76a253f8bd43f202f44800f16feb5fba9cc29bf476a31ccad38\",\n      \"size\": 126618465\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"3a052a0fad0ab96eb6e6447c5e5aaf40cd1b8b49e8af8a3ff3959257e4c60430\",\n      \"size\": 133249737\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"081c14f6eb49fed54533bc2b1543a2094d8e9f721d8c05c825772101ae0b193a\",\n      \"size\": 129354086\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.321\",\n      \"0.3.322\",\n      \"0.3.323\",\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"KpLnHV3CPlQEts8Am1/jRD/NLjDR8savKa/xi2dzHhReXgT7dyOQzdo0oIYHhf2wk3oQQRTjvLxQhvNwqaepjVH72p2MiTv0P/GEE0n5gMQ9uDcSkdfPcukhIMLLvGggtom2qY64xemHISzgF0SKlhb3z/EOiJUMvgYJ80SPDInIfVe+9KyEI0ZY7n5xbiYkjdeW1tzbTa6ThH3ESwLqpEN1jlSsFjJ9Q9tmC61AEaUSppMlHKNnPbI9LoWbb+7+/X87zk6BNowkYMkoFASbBC+D4NOTo/GdCbkwwuy+mvqBGt+YstXT/Nki14dmjRg645rFPhB2WKE+f4cETrv0w6/R3u6E9iEL73UbttpnETq8D6NKh4WTKuSovFgAlkb2zOvXc4ziISUr18PZx+N1AxuMAHdYYAs7ijp/CccEcRGZJpiuEHFmcDYGghSSsej4fhL14levLRap+LXqCCop3k/4OuRZ4DCkjbt3K9g8DU9NFh7+AAg2AvG9Roqu43hleEIwotkdEiXDVqjKHGPi5O9tidFVWOd1SDYoUJHWVPTKnSkgmpBQ6IEMJoDjErdCjNTO4iXUsQ02kIbK02f8uo0LJnpGkMyXZfcKua5TVB3tK2aMhajkv97+/W5xxTdoRJDdTC4h/kzk1Y5dNELlLu4LNxAUdBubc7qwppK6+hM=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-code-runtime",
+      "kind": "cli",
+      "platform": "windows-x64",
+      "version": "2.1.358",
+      "installerKind": "cli-binary",
+      "sizeBytes": 133278016,
+      "sha256": "30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-code-runtime-2.1.358/Claude-Code-2.1.358-windows-x64.zst"
+        }
+      ],
+      "claudeCodeRelease": {
+        "manifest": "{\n  \"version\": \"2.1.358\",\n  \"manifestSignatureEnforcement\": \"flag\",\n  \"rollbackIndex\": 1,\n  \"commit\": \"f6d7097ae9a8616c0119112997c410bb12a086dc\",\n  \"buildDate\": \"2026-12-24T02:08:49Z\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"10d701d71c8f1905ae74e59ce61f726a2a2e728f4759c0d3d8e700e15ea6d817\",\n      \"size\": 120507149,\n      \"bundle\": {\n        \"checksum\": \"2e91923ba1d1121e3d2d51415efdacae04d89bfe34b1fc494afc33faa0d62d40\",\n        \"size\": 120508774\n      }\n    },\n    \"darwin-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"44833f3324092a27d7f2b4fe5a3f1103b10dbeaf51fb44650162fefec99537a3\",\n      \"size\": 125083756,\n      \"bundle\": {\n        \"checksum\": \"25171ae025d220093d6970e600b1f37293d6a29f4fe45bc58587188679589fe6\",\n        \"size\": 125079104\n      }\n    },\n    \"linux-arm64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"06b31a022bdd171be6f45e47456ef284a6f0219c697a7ca806373a8c97e5d3fa\",\n      \"size\": 129634243\n    },\n    \"linux-x64\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"b6c7bb2d1f4e027908d26d995486368c4e28b394a9f2534d3dadfbc1660b3612\",\n      \"size\": 130767065\n    },\n    \"linux-arm64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"94cea2891e78c6f848d6e079d1f3c2a1c32175f7328984e0ec27c46c76a8908f\",\n      \"size\": 125677237\n    },\n    \"linux-x64-musl\": {\n      \"binary\": \"claude.zst\",\n      \"checksum\": \"1e544a7523a089a4c2ea45232aca11965814db8e6cea3bbb1fa671529369f36b\",\n      \"size\": 126642573\n    },\n    \"win32-x64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"30b9c0b19dc4a4854024b87e50fe206ac40378034c7a3ad314ca9ecabd76183b\",\n      \"size\": 133278016\n    },\n    \"win32-arm64\": {\n      \"binary\": \"claude.exe.zst\",\n      \"checksum\": \"a4da0f7302725d581a6d6d13dc1e0aa48f92ef8985ac82919cd4a8461f04a1ab\",\n      \"size\": 129393262\n    }\n  },\n  \"sdkCompat\": {\n    \"testedWrapperVersions\": [\n      \"0.3.324\",\n      \"0.3.325\",\n      \"0.3.326\",\n      \"0.3.327\",\n      \"0.3.328\",\n      \"0.3.329\",\n      \"0.3.330\",\n      \"0.3.331\",\n      \"0.3.332\",\n      \"0.3.333\",\n      \"0.3.334\",\n      \"0.3.335\",\n      \"0.3.336\",\n      \"0.3.337\",\n      \"0.3.339\",\n      \"0.3.340\",\n      \"0.3.341\",\n      \"0.3.345\",\n      \"0.3.346\",\n      \"0.3.347\",\n      \"0.3.348\",\n      \"0.3.349\",\n      \"0.3.350\",\n      \"0.3.351\",\n      \"0.3.352\",\n      \"0.3.353\",\n      \"0.3.354\",\n      \"0.3.355\",\n      \"0.3.356\",\n      \"0.3.357\"\n    ],\n    \"harnessSchema\": 1\n  }\n}\n",
+        "signature": "{\"schema\":1,\"algorithm\":\"RSASSA-PKCS1-v1_5-SHA512\",\"signature\":\"OQENLe6S0/jsSCzQOsJSlXsxZ/aRZAQDPl1kf+RyYIO5t8KbFQDMr6/NjoMPIYpKje1Jy7fn9TiRnBpJWulB7IVptxFze9Mzp47lHeNvGh00XQq2pLBbMlSmDrzFa3Cz7KRytLTk7fas/YVbJjbr4Fr9Y0HpD1E3tAFRLIgwdVBY7wSLNc6niTAUalRtvJhe41jT+PrZ4GrITJ6LQEfOYiH/i9oMX0T+gtlEifYOd5meRwY362kIutop4HcJSomv5236cXDaAh6sGMDkIAh9RWyoD4/iPiZrIwdaFrlsZ4snTpU1uN8VLfHb8w1WADFmOHJIgYEPJUej2ehbRbeoK43VYcUmO04rpbpqVwcxrdw9VfNXRyL+4phJqrGWBC4bvPluBLGqGjyOzUQsbXd58MhMYjb/VqvzZ+Yzc5TIM5d/YnEd9I5x5VBOSgOv7k0LX4/wGwB51H7UI0PaT1IASQwgQh1W/fVhbYefoOntztrnhI+7Ybq87w95IBMEuVHKLX4LDHK7FqQFEUn2FReCbysiNBPwwg7oiqo3/zHsw7FnVs6F5SVJi/Gx7+l6BsdBpUGkNRSpGd9oTbekSif9VAnDlVl6FL4kFXmJ0yxnZBXu4Ul5gDT4vV2lfabz/dm8H/O1nRfdOM5by2ZDzI8XdSYpJQb+YHSB1g7YMi7I1Ow=\",\"publicKeySha256\":\"89a24e2e18d2f8fa4627a0a47cf76c3682aef237b60d2cd115d6f5202e2e9896\"}\n"
+      }
+    },
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "linux-x64",
+      "version": "20.3155.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 191152460,
+      "sha256": "b4182c37a38a98a48b48e0d578f4a5af97ec6994f9dc590a3487ee0ec4276a82",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-desktop-20.3155.1/Claude-20.3155.1-linux-x64.deb"
+        }
+      ]
+    },
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "macos-arm64",
+      "version": "20.3155.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 436325091,
+      "sha256": "4b4a53ddcb87600bd85201cc1c5a4bc753b8c41355cef050890aa7fb9c8d127e",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-desktop-20.3155.1/Claude-20.3155.1-macos-universal.dmg"
+        }
+      ]
+    },
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "macos-x64",
+      "version": "20.3155.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 436325091,
+      "sha256": "4b4a53ddcb87600bd85201cc1c5a4bc753b8c41355cef050890aa7fb9c8d127e",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-desktop-20.3155.1/Claude-20.3155.1-macos-x64.dmg"
+        }
+      ]
+    },
+    {
+      "id": "claude-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "version": "20.3155.1",
+      "installerKind": "native-installer",
+      "sizeBytes": 284246176,
+      "sha256": "cf6de227d08983f21944e3df51c447c1789e523f9f5f5ca0bf7205ad8d5ae93a",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/claude-desktop-20.3155.1/Claude-20.3155.1-windows-x64.exe"
+        }
+      ]
+    },
+    {
+      "id": "codex-desktop",
+      "kind": "desktop",
+      "platform": "macos-arm64",
+      "version": "26.1218.51550",
+      "installerKind": "native-installer",
+      "sizeBytes": 746947955,
+      "sha256": "c8dac12ed4fc2bfb8cb8c4cffde6069229f1a1e70ec3d6f550afd621dc13299b",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/codex-desktop-26.1218.51550/Codex-26.1218.51550-macos-arm64.zip"
+        }
+      ]
+    },
+    {
+      "id": "codex-desktop",
+      "kind": "desktop",
+      "platform": "windows-x64",
+      "version": "26.1218.51550",
+      "installerKind": "native-installer",
+      "sizeBytes": 781693486,
+      "sha256": "c784cd8f3c195f21e593a54f6b918727a4b257af7b148655e08d5ada595d0bf4",
+      "sources": [
+        {
+          "kind": "mirror",
+          "regionHint": "global",
+          "priority": 1,
+          "url": "https://github.com/zanescope/cca-app-mirror/releases/download/codex-desktop-26.1218.51550/Codex-26.1218.51550-windows-x64.msix"
+        }
+      ],
+      "systemProductId": "9PLM9XGG6VKS"
+    }
+  ]
+}
