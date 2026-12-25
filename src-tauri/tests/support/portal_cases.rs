@@ -72,8 +72,11 @@ fn portal_click_and_exported_link_require_new_explicit_consent_before_restoring_
         true
     );
     assert!(confirm(&view, &receipt).is_err());
-    let link =
-        "cca://portal?flavor=test-distribution&portal=account&app=codex&action=switch_official";
+    let expected = format!(
+        "{}://portal?flavor=test-distribution&portal=account&app=codex&action=switch_official",
+        external_scheme()
+    );
+    let link = expected.as_str();
     #[cfg(cca_client_portal)]
     let exported =
         legacy_equivalent_of_exported_sidebar_link(&f, &view, "codex", "switch_official");
@@ -128,8 +131,11 @@ fn claude_shortcut_selects_desktop_and_leaves_other_slots_untouched() {
     let (app, view) = f.with_flavor(flavor);
     let pending = || invoke(&view, "get_pending_connection_import", json!({})).unwrap();
     let receiver = app.state::<ConnectionIpcState>();
-    let link =
-        "cca://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official";
+    let expected = format!(
+        "{}://portal?flavor=test-distribution&portal=account&app=claude&action=switch_official",
+        external_scheme()
+    );
+    let link = expected.as_str();
     #[cfg(cca_client_portal)]
     let exported =
         legacy_equivalent_of_exported_sidebar_link(&f, &view, "claude", "switch_official");
@@ -305,6 +311,45 @@ fn embedded_portal_exports_only_enabled_clients_to_the_native_download_folder() 
     assert!(f.memory.values.lock().unwrap().is_empty());
 }
 
+#[cfg(all(target_os = "macos", cca_client_portal))]
+#[test]
+fn mac_app_plugin_with_only_public_links_can_be_installed_without_a_connector() {
+    let f = Fixture::new();
+    let flavor = locked_fixture();
+    let (_app, view) = f.with_flavor(flavor);
+    let plugins = f.home.join(".gemini/config/plugins");
+    let file = invoke(
+        &view,
+        "export_client_portal_package",
+        json!({"client":"antigravity"}),
+    )
+    .unwrap();
+    assert!(!plugins.exists());
+    let zip = fs::read(f.root.join("downloads").join(file.as_str().unwrap())).unwrap();
+    let exported = f.root.join("unpacked-static");
+    installer::extract_zip_bytes_safely(&zip, &exported, installer::ExtractLimits::default())
+        .unwrap();
+    let install = || invoke(&view, "install_antigravity_app_plugin", json!({})).unwrap();
+    assert_eq!(install(), "installed");
+    let mut entries = fs::read_dir(&plugins).unwrap();
+    let path = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    assert!(!path.join("mcp_config.json").exists());
+    for item in ["plugin.json", "README.md", "skills/cca-portal/SKILL.md"] {
+        assert_eq!(
+            fs::read(path.join(item)).unwrap(),
+            fs::read(exported.join(item)).unwrap()
+        );
+    }
+    assert_eq!(install(), "already-exists");
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    assert!(f.opened.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+}
+
 #[test]
 fn antigravity_plugin_install_is_opt_in_and_publishes_the_same_artifact_as_export() {
     verify_antigravity_plugin_install(false);
@@ -336,7 +381,10 @@ fn verify_antigravity_plugin_install(account_panel_only: bool) {
     let plugins = f.home.join(".gemini/config/plugins");
     assert!(!plugins.exists());
     let result = invoke(&view, "install_antigravity_app_plugin", request);
-    if cfg!(all(any(windows, target_os = "linux"), cca_client_portal)) {
+    if cfg!(all(
+        any(windows, target_os = "linux", target_os = "macos"),
+        cca_client_portal
+    )) {
         assert_eq!(result.unwrap(), "installed");
         let mut entries = fs::read_dir(&plugins).unwrap();
         let installed = entries.next().unwrap().unwrap().path();
@@ -454,6 +502,13 @@ fn legacy_equivalent_of_exported_sidebar_link(
     };
     let html = fs::read_to_string(&view_path).unwrap();
     let action_suffix = format!("&action={action}");
+    let scheme = external_scheme();
+    let component = format!("{scheme}-portal:");
+    let prefix = if cfg!(target_os = "macos") {
+        format!("{scheme}://portal?")
+    } else {
+        format!("{component}//portal?")
+    };
     let find_link = |attribute| {
         html.split(attribute)
             .skip(1)
@@ -461,14 +516,7 @@ fn legacy_equivalent_of_exported_sidebar_link(
                 rest.split_once('"')
                     .map(|(link, _)| link.replace("&amp;", "&"))
             })
-            .find(|link| {
-                let prefix = if cfg!(target_os = "macos") {
-                    "cca://portal?"
-                } else {
-                    "cca-portal://portal?"
-                };
-                link.starts_with(prefix) && link.ends_with(&action_suffix)
-            })
+            .find(|link| link.starts_with(&prefix) && link.ends_with(&action_suffix))
     };
     let exported = if client == "codex" {
         let (button, route_field) = match action {
@@ -491,7 +539,7 @@ fn legacy_equivalent_of_exported_sidebar_link(
         find_link("data-url=\"").expect("exported sidebar action")
     };
     if cfg!(target_os = "macos") {
-        assert!(exported.starts_with("cca://portal?"));
+        assert!(exported.starts_with(&prefix));
         return exported;
     }
     let flavor =
@@ -499,7 +547,7 @@ fn legacy_equivalent_of_exported_sidebar_link(
     assert!(cca_app_manager_lib::local_portal::LocalPortal::from_uri(&exported, &flavor).is_some());
     // These tests exercise the full manager's historical Tab 3 contract. Its
     // links bind the same action but are delivered to the original scheme.
-    format!("cca:{}", exported.strip_prefix("cca-portal:").unwrap())
+    format!("{scheme}:{}", exported.strip_prefix(&component).unwrap())
 }
 
 #[cfg(cca_client_portal)]

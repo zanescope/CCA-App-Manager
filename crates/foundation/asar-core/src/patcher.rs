@@ -205,6 +205,28 @@ impl AsarPatchSpec {
         self.insertions.insert(path.into(), sink(bytes)?);
         Ok(())
     }
+    /// Verify the reviewed input even when an empty plan needs no repacking.
+    pub fn verify_source(&self, source: &ParsedAsar) -> Result<()> {
+        source.verify_header_snapshot()?;
+        if self
+            .source_header_sha256
+            .as_ref()
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&source.header_sha256()))
+        {
+            return Err(AsarError::ValidationFailed(
+                "ASAR header changed since planning".into(),
+            ));
+        }
+        if let Some(expected) = &self.source_archive_sha256 {
+            if !expected.eq_ignore_ascii_case(&source.archive_sha256()?) {
+                return Err(AsarError::ValidationFailed(
+                    "ASAR digest changed since planning".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.replacements.is_empty() && self.insertions.is_empty()
     }
@@ -332,23 +354,7 @@ fn repack(
     spec: &AsarPatchSpec,
     writer: &mut dyn Write,
 ) -> Result<StagedAsarOutcome> {
-    source.verify_header_snapshot()?;
-    if spec
-        .source_header_sha256
-        .as_ref()
-        .is_some_and(|expected| !expected.eq_ignore_ascii_case(&source.header_sha256()))
-    {
-        return Err(AsarError::ValidationFailed(
-            "ASAR header changed since planning".into(),
-        ));
-    }
-    if let Some(expected) = &spec.source_archive_sha256 {
-        if !expected.eq_ignore_ascii_case(&source.archive_sha256()?) {
-            return Err(AsarError::ValidationFailed(
-                "ASAR digest changed since planning".into(),
-            ));
-        }
-    }
+    spec.verify_source(source)?;
     let mut header = source.header.clone();
     for path in spec.replacements.keys() {
         split_relative_path(path)?;

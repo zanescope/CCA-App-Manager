@@ -133,6 +133,9 @@ impl OperationCoordinator {
             plan.patched_secondary_entries.len(),
         );
 
+        if plan.ion_catalog_unavailable() {
+            note.push_str("，未能加载前端主词库，部分界面可能仍显示英文");
+        }
         let mismatches = plan
             .analysis_degradations
             .iter()

@@ -22,6 +22,10 @@ use tauri::test::{
 use tauri::webview::InvokeRequest;
 use workbench::{ConnectionError, CredentialVault, SecretBytes};
 
+#[path = "support/desktop_scheme.rs"]
+mod desktop_scheme;
+use desktop_scheme::external_scheme;
+
 #[path = "support/connection_import_cases.rs"]
 mod connection_import_cases;
 #[path = "support/local_portal_cases.rs"]
@@ -180,7 +184,7 @@ impl Fixture {
                 Ok(())
             },
         );
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let desktop = desktop.with_user_home(Some(self.home.clone()));
         let services = ConnectionIpcState::new(flavor, Box::new(Vault(Arc::clone(&self.memory))));
         let services = match account {

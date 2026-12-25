@@ -995,3 +995,30 @@
   background: var(--bg-subtle);
   color: var(--text-primary);
 }
+
+dialog.language-reference {
+  width: min(560px, calc(100% - 40px));
+  max-height: min(600px, calc(100% - 56px));
+  margin: auto;
+  gap: 12px;
+}
+dialog.language-reference:not([open]) { display: none; }
+dialog.language-reference::backdrop { background: rgb(0 0 0 / 0.38); }
+.language-reference-status { color: var(--text-secondary); font-size: 13px; }
+.language-reference-list {
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.language-reference-list > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.language-reference-list dd { margin: 0; font-weight: 500; }

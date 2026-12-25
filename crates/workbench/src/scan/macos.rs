@@ -72,6 +72,23 @@ pub(crate) fn discover(client: &str) -> Result<Installation, WorkbenchError> {
 }
 
 fn discover_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, WorkbenchError> {
+    let found = inspect_in(client, dirs)?;
+    // Finder can copy Info.plist, MacOS and app.asar before the rest of the
+    // bundle. Confirm the contents, without claiming an official publisher.
+    #[cfg(target_os = "macos")]
+    if let Some(root) = &found.1 {
+        let verified = electron_state::platform_signature::check_macos_resource_seal(root)
+            .is_ok_and(|result| result.success);
+        if !verified || inspect_in(client, dirs)? != found {
+            return Err(WorkbenchError::precondition(
+                "应用包尚未完整复制或校验未通过。请等访达完成复制后重新扫描。",
+            ));
+        }
+    }
+    Ok(found)
+}
+
+fn inspect_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, WorkbenchError> {
     let invalid =
         || WorkbenchError::precondition("无法确认应用包的身份、完整性或版本，请在访达中核对。");
     let expected = identity(client).ok_or_else(invalid)?;
@@ -128,10 +145,23 @@ fn discover_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, Workbench
                     return Err(invalid());
                 }
             }
+            // A partial drag can leave a placeholder or a non-executable file.
+            // This is a structural check, separate from publisher verification.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if exe.metadata()?.permissions().mode() & 0o111 == 0 {
+                    return Err(invalid());
+                }
+            }
+            if exe.metadata()?.len() < 32 || !electron_state::has_macho_magic(&exe)? {
+                return Err(invalid());
+            }
             let parsed = asar_core::open_header(&asar).map_err(|_| invalid())?;
-            if parsed.extract_package_version().is_some_and(|v| {
-                installer::compare_dotted_versions(&v, &version) != Some(std::cmp::Ordering::Equal)
-            }) {
+            let package = parsed.extract_package_version().ok_or_else(invalid)?;
+            if installer::compare_dotted_versions(&package, &version)
+                != Some(std::cmp::Ordering::Equal)
+            {
                 return Err(invalid());
             }
             found = Some((Some(version), Some(root)));
@@ -149,7 +179,15 @@ mod tests {
         let contents = root.join("Contents");
         fs::create_dir_all(contents.join("Resources")).unwrap();
         fs::create_dir_all(contents.join("MacOS")).unwrap();
-        fs::write(contents.join("MacOS").join(executable), b"fixture").unwrap();
+        let exe = contents.join("MacOS").join(executable);
+        let mut header = [0; 32];
+        header[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        fs::write(&exe, header).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut archive = AsarFixtureBuilder::new();
         archive.add_text("package.json", r#"{"version":"2.38.0"}"#);
         fs::write(
@@ -187,6 +225,23 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_handoff_rejects_partial_copy_with_readable_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().canonicalize().unwrap()];
+        assert_eq!(discover_in("codex", &dirs).unwrap(), (None, None));
+        let root = dirs[0].join("ChatGPT.app");
+        // The main executable and both version strings can precede the frameworks
+        // and resource seal during a Finder copy.
+        bundle(&root, "com.openai.codex", "ChatGPT", "2.38", true);
+        assert_eq!(
+            inspect_in("codex", &dirs).unwrap().0.as_deref(),
+            Some("2.38")
+        );
+        assert!(discover_in("codex", &dirs).is_err());
+    }
+
     #[test]
     fn macos_handoff_ignores_classic_and_rejects_ambiguous_or_incomplete_installations() {
         let temp = tempfile::tempdir().unwrap();
@@ -199,19 +254,50 @@ mod tests {
             "2.38",
             false,
         );
-        assert_eq!(discover_in("codex", &dirs).unwrap(), (None, None));
+        assert_eq!(inspect_in("codex", &dirs).unwrap(), (None, None));
         let app = dirs[1].join("ChatGPT.app");
         bundle(&app, "com.openai.codex", "ChatGPT", "2.38", true);
         assert_eq!(
-            discover_in("codex", &dirs).unwrap(),
+            inspect_in("codex", &dirs).unwrap(),
             (Some("2.38".into()), Some(app.clone()))
         );
         let second = dirs[0].join("Codex.app");
         bundle(&second, "com.openai.codex", "Codex", "2.38", false);
-        assert!(discover_in("codex", &dirs).is_err());
+        assert!(inspect_in("codex", &dirs).is_err());
         fs::remove_file(app.join("Contents/MacOS/ChatGPT")).unwrap();
-        assert!(discover_in("codex", &dirs[1..]).is_err());
-        assert_eq!(discover_in("codex", &dirs[..1]).unwrap().1, Some(second));
+        assert!(inspect_in("codex", &dirs[1..]).is_err());
+        assert_eq!(inspect_in("codex", &dirs[..1]).unwrap().1, Some(second));
+    }
+
+    #[test]
+    fn macos_handoff_rejects_placeholders_and_missing_package_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().canonicalize().unwrap()];
+        let app = dirs[0].join("Claude.app");
+        let exe = app.join("Contents/MacOS/Claude");
+        let create = || bundle(&app, identity("claude").unwrap(), "Claude", "2.38", true);
+        create();
+        assert!(inspect_in("claude", &dirs).unwrap().0.is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(inspect_in("claude", &dirs).is_err());
+            create();
+        }
+        fs::write(&exe, [0; 64]).unwrap();
+        assert!(inspect_in("claude", &dirs).is_err());
+        fs::write(&exe, 0xfeedfacfu32.to_le_bytes()).unwrap();
+        assert!(inspect_in("claude", &dirs).is_err());
+        create();
+        let mut archive = AsarFixtureBuilder::new();
+        archive.add_text("package.json", "{}");
+        fs::write(
+            app.join("Contents/Resources/app.asar"),
+            archive.build_bytes().unwrap().0,
+        )
+        .unwrap();
+        assert!(inspect_in("claude", &dirs).is_err());
     }
 
     #[test]
@@ -226,11 +312,11 @@ mod tests {
                 (identity(client).unwrap(), "2.39"),
             ] {
                 bundle(&app, id, exe, release, false);
-                assert!(discover_in(client, &dirs).is_err());
+                assert!(inspect_in(client, &dirs).is_err());
             }
             bundle(&app, identity(client).unwrap(), exe, "2.38.0", false);
             assert_eq!(
-                discover_in(client, &dirs).unwrap().0.as_deref(),
+                inspect_in(client, &dirs).unwrap().0.as_deref(),
                 Some("2.38.0")
             );
             fs::write(app.join("Contents/Info.plist"), vec![0; 1024 * 1024 + 1]).unwrap();

@@ -15,11 +15,12 @@ import {
   CLAUDE_ACCOUNT_ENTRY,
   CODEX_SETUP_OPTION,
   HOST_ENTRIES,
-  MAC_SERVICES_ENTRY,
+  macServicesEntry,
   PORTAL_CLIENTS,
 } from "./portalCatalog";
 
 interface PortalInstallSectionProps {
+  mac: boolean;
   portal: ClientPortal;
   activeClient: PortalClient;
   presentation: PortalPresentation | "";
@@ -48,6 +49,7 @@ interface PortalInstallSectionProps {
 }
 
 export function PortalInstallSection({
+  mac,
   portal,
   activeClient,
   presentation,
@@ -76,9 +78,10 @@ export function PortalInstallSection({
 }: PortalInstallSectionProps) {
   const hostEntry =
     activeClient === "claude" && portal.claudeAppMcpUrl ? CLAUDE_ACCOUNT_ENTRY : HOST_ENTRIES[activeClient];
+  const services = macServicesEntry(portal.displayName);
   const selected =
     presentation === "macServicesMenu"
-      ? MAC_SERVICES_ENTRY
+      ? services
       : presentation
         ? hostEntry
         : PORTAL_CLIENTS[activeClient];
@@ -87,19 +90,21 @@ export function PortalInstallSection({
     activeClient === "antigravity" && !presentation ? portal.antigravityAppMcpUrl : null;
   const quickInstall = canInstallAntigravityApp && activeClient === "antigravity" && !presentation;
 
+  const macSidebar = mac && activeClient === "codex" && presentation === "sidebar";
+  const macAppPlugin = mac && activeClient === "antigravity" && !presentation;
   const options: SelectOption[] = [
     ...(codexSetupAvailable ? [{ value: CODEX_SETUP_OPTION, label: "Codex 原侧栏" }] : []),
     { value: "", label: activeClient === "antigravity" ? "Antigravity App 插件" : "静态快捷入口" },
     ...(hostPresentation
       ? [{ value: hostPresentation, label: codexSetupAvailable ? "Codex 全局侧栏（兼容包）" : hostEntry.name }]
       : []),
-    ...(menuAvailable ? [{ value: "macServicesMenu", label: MAC_SERVICES_ENTRY.name }] : []),
+    ...(menuAvailable ? [{ value: "macServicesMenu", label: services.name }] : []),
   ];
 
   return (
-    <details className="portal-advanced-export">
+    <details className="portal-advanced-export" open={mac || undefined}>
       <summary className="portal-advanced-summary">
-        高级：离线扩展包与兼容入口导出（{PORTAL_CLIENTS[activeClient].name}）
+        {mac ? "安装客户端插件" : "高级：离线扩展包与兼容入口导出"}（{PORTAL_CLIENTS[activeClient].name}）
       </summary>
       <div className="portal-install">
         <div className="portal-install-head">
@@ -131,6 +136,13 @@ export function PortalInstallSection({
           )}
         </div>
 
+        {mac && activeClient === "claude" && !presentation && !portal.claudeAppMcpUrl && (
+          <p>本版未配置远程账户面板。网关模式下，若客户端支持本地扩展，可安装 .mcpb 后从提示词列表打开服务链接。</p>
+        )}
+        {macAppPlugin && !antigravityAppMcp && <p>此插件仅提供服务链接。安装后请在 App 中启用。</p>}
+        {macSidebar && canInstallCodexNativeMcp && (
+          <p>免 Node 方式需要从固定位置打开工作台，再生成安装命令。也可使用下方 Node.js 安装包。</p>
+        )}
         {showCodexSetup ? (
           <div className="portal-install-cta-row">
             <p className="portal-install-desc">
@@ -175,7 +187,9 @@ export function PortalInstallSection({
             )}
             <details className="details-box">
               <summary>手动安装说明</summary>
-              <p>{selected.install}</p>
+              <p>{macAppPlugin
+                ? <>将 ZIP 解压为独立文件夹，直接在该文件夹内看到 plugin.json 后，将整个文件夹放入 <code>~/.gemini/config/plugins/</code>。保留已有插件。</>
+                : selected.install}</p>
             </details>
           </>
         ) : (
@@ -288,15 +302,21 @@ export function PortalInstallSection({
                   })
                 }
               >
-                本机免 Node 部署原生 MCP 侧栏
+                {mac ? "生成免 Node 安装命令" : "本机免 Node 部署原生 MCP 侧栏"}
               </BusyButton>
               {codexNativeMcp && (
                 <p role="status">
-                  {codexNativeMcp.alreadyInstalled
+                  {mac
+                    ? "插件文件已就绪，仍需在终端执行安装命令，再到 Codex 插件列表核对。"
+                    : codexNativeMcp.alreadyInstalled
                     ? "免 Node 原生 MCP 侧栏插件已就绪。"
                     : "已部署免 Node 原生 MCP 侧栏插件（无需 Node.js 与 CCA 常驻）。"}
                   <br />
-                  <code>{maskSensitive(codexNativeMcp.marketplaceCommand, privacyMode)}</code>
+                  {mac && privacyMode ? (
+                    "关闭隐私模式后可查看命令。"
+                  ) : (
+                    <code style={{ overflowWrap: "anywhere" }}>{maskSensitive(codexNativeMcp.marketplaceCommand, privacyMode)}</code>
+                  )}
                 </p>
               )}
             </div>
@@ -314,7 +334,13 @@ export function PortalInstallSection({
             </BusyButton>
           </div>
         )}
-        {saved && <p role="status">已保存到系统下载目录：{saved}</p>}
+        {saved && (
+          <p role="status">
+            已保存到系统下载目录：{saved}
+            {mac && !claudeAppMcp && presentation !== "macServicesMenu" &&
+              !(activeClient === "claude" && presentation === "sidebar") && "。还需在客户端安装。"}
+          </p>
+        )}
         {notices.length > 0 && (
           <ul className="portal-notices-list" aria-label="平台支持说明">
             {notices.map((note) => (

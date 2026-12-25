@@ -215,11 +215,15 @@ pub fn sync_macos_plist_asar_hash(
 
 /// Read `CFBundleIdentifier` from either an XML or binary (`bplist00`) macOS `Info.plist`.
 pub fn read_macos_plist_bundle_id(bytes: &[u8]) -> Result<Option<String>> {
+    read_macos_plist_string(bytes, "CFBundleIdentifier")
+}
+
+fn read_macos_plist_string(bytes: &[u8], key: &str) -> Result<Option<String>> {
     if let Some(xml) = utf8_xml(bytes) {
         let doc = xml_document(xml)?;
         let root = xml_root_dictionary(&doc)?;
         let id = root
-            .get("CFBundleIdentifier")
+            .get(key)
             .filter(|n| n.has_tag_name("string"))
             .map(|n| xml_text(*n, "string"))
             .transpose()?;
@@ -235,30 +239,40 @@ pub fn read_macos_plist_bundle_id(bytes: &[u8]) -> Result<Option<String>> {
         .as_dictionary()
         .ok_or_else(|| AsarError::InvalidArchive("Info.plist must be a dictionary".into()))?;
     Ok(dict
-        .get("CFBundleIdentifier")
+        .get(key)
         .and_then(plist::Value::as_string)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string))
 }
 
-/// Match a bundle identifier from a bounded `Info.plist` read for discovery.
-pub fn macos_plist_file_has_bundle_id(path: &std::path::Path, expected: &str) -> bool {
+fn macos_plist_file_string(path: &std::path::Path, key: &str) -> Option<String> {
     use std::io::Read;
 
     const MAX_PLIST_BYTES: u64 = 1024 * 1024;
-    if !path.is_file() {
-        return false;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
     let mut bytes = Vec::new();
-    file.take(MAX_PLIST_BYTES + 1)
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PLIST_BYTES + 1)
         .read_to_end(&mut bytes)
-        .is_ok()
-        && bytes.len() as u64 <= MAX_PLIST_BYTES
-        && read_macos_plist_bundle_id(&bytes).ok().flatten().as_deref() == Some(expected)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
+    read_macos_plist_string(&bytes, key).ok().flatten()
+}
+
+/// Match a bundle identifier from a bounded `Info.plist` read for discovery.
+pub fn macos_plist_file_has_bundle_id(path: &std::path::Path, expected: &str) -> bool {
+    macos_plist_file_string(path, "CFBundleIdentifier").as_deref() == Some(expected)
+}
+
+/// Read the executable name without resolving or launching any executable.
+pub fn macos_plist_file_executable(path: &std::path::Path) -> Option<String> {
+    macos_plist_file_string(path, "CFBundleExecutable")
 }
 
 pub type MacIntegrityEntries = BTreeMap<String, (String, String)>;

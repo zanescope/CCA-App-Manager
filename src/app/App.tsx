@@ -9,6 +9,7 @@ import { CONNECTION_REFRESH_EVENT } from "../features/connections/clientIdentity
 import { AdvancedToolsPage } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
+import { isMacOs } from "../features/localization/clientMetadata";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { RunningProcessDialog } from "../features/localization/RunningProcessDialog";
 import { UnverifiedVersionDialog } from "../features/localization/UnverifiedVersionDialog";
@@ -18,7 +19,7 @@ import { ErrorBoundary } from "../shared/ErrorBoundary";
 import type { PortalClient } from "../shared/ipc";
 import { useLayoutMode, useThemeMode } from "../ui/usePreferences";
 import { ToastStack, useToastProcessClose } from "./ToastStack";
-import { useDesktopShortcuts } from "./useDesktopShortcuts";
+import { privacyShortcut, useDesktopShortcuts } from "./useDesktopShortcuts";
 import { usePrivacyMode } from "./usePrivacyMode";
 import { useWorkbench } from "./useWorkbench";
 import { useWorkbenchNavigation } from "./useWorkbenchNavigation";
@@ -73,9 +74,10 @@ function Workbench() {
 
   const [theme, toggleTheme] = useThemeMode();
   const [layout, changeLayout] = useLayoutMode();
-  const privacy = usePrivacyMode();
-  const privacyMode = privacy.hidden;
+  const privacyState = usePrivacyMode();
+  const privacyMode = privacyState.hidden;
   const workbench = useWorkbench(privacyMode);
+  const privacy = { ...privacyState, shortcut: privacyShortcut(workbench.lifecycle.scan?.os) };
   const nav = useWorkbenchNavigation({
     layout,
     changeLayout,
@@ -144,7 +146,7 @@ function Workbench() {
         scan={lifecycle.scan}
         privacyMode={privacyMode}
         canInstallAntigravityApp={
-          lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux"
+          lifecycle.scan?.os === "windows" || lifecycle.scan?.os === "linux" || isMacOs(lifecycle.scan?.os)
         }
         canInstallCodexNativeMcp={Boolean(
           lifecycle.scan?.os && lifecycle.scan.os !== "browser-preview",

@@ -243,6 +243,8 @@ export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in
 
 export type LaunchDesktopAppReport = { app: string, installRoot: string, launchedPath: string, };
 
+export type LocalizationTerm = { source: string, target: string, };
+
 export type ManagedInstallRecord = { installId: string, appId: string, kind: CatalogAppKind, scope: string, installMethod: InstallerKind, version: string, artifactSha256: string, installRoot: string, binaryPath?: string, systemProductId?: string, ownedShortcuts: Array<string>, ownedPathEntries: Array<OwnedPathEntry>, provenance: ManifestProvenance, installedAt: string, updatedAt: string, };
 
 export type ManifestProvenance = { "trustedPinnedDigest": { source_label: string, manifest_sha256: string, } } | { "userSuppliedLocal": { source_path: string, manifest_sha256: string, } } | { "unverifiedRemote": { source_label: string, manifest_sha256: string, } };
@@ -427,6 +429,7 @@ export interface IpcCommands {
   get_client_portal_status: { args: { client: PortalClient; refresh: boolean }; result: PortalAccountStatus };
   get_config_health: { args: Record<string, never>; result: ConfigHealthReport };
   get_connection_status: { args: { client: ConnectionClient }; result: ConnectionStatus };
+  get_localization_terms: { args: { app: TargetApp; locale?: string | null }; result: Array<LocalizationTerm> };
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };
   get_pending_connection_import: { args: Record<string, never>; result: PendingConnectionImport | null };
   get_privacy_mode: { args: Record<string, never>; result: boolean };

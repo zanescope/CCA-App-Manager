@@ -111,6 +111,8 @@ async function main() {
     [
       "--headless",
       "--disable-background-networking",
+      "--host-resolver-rules=MAP * ~NOTFOUND",
+      ...(process.platform === "darwin" ? ["--use-mock-keychain", "--password-store=basic"] : []),
       "--disable-gpu",
       "--no-first-run",
       "--disable-sync",

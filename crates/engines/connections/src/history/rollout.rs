@@ -12,8 +12,10 @@ use sha2::{Digest, Sha256};
 
 use super::{deny_link, scoped_path, Change, HistoryError, JsonProvider, Result};
 
+pub(super) const ROOTS: [&str; 2] = ["sessions", "archived_sessions"];
+
 pub(super) fn is_rollout_path(path: &Path) -> bool {
-    (path.starts_with("sessions") || path.starts_with("archived_sessions"))
+    ROOTS.iter().any(|root| path.starts_with(root))
         && path.extension().is_some_and(|ext| ext == "jsonl")
 }
 
@@ -24,7 +26,7 @@ pub(super) fn files(home: &Path) -> Result<Vec<PathBuf>> {
 fn collect_files(home: &Path, deadline: Option<Instant>) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     let mut dirs = Vec::new();
-    for name in ["sessions", "archived_sessions"] {
+    for name in ROOTS {
         let path = scoped_path(home, Path::new(name))?;
         if path.try_exists()? {
             dirs.push(PathBuf::from(name));

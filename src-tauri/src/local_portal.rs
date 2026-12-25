@@ -506,6 +506,7 @@ mod tests {
         let mut flavor = BuildFlavor::embedded().clone();
         flavor.client_portal = None;
         let launch = |args: &[&str]| launch_target(args.iter().map(OsString::from), &flavor);
+        let malformed = format!("{}invalid", SCHEME.to_ascii_uppercase());
         let uri = "cca-portal://portal?flavor=x&portal=y&app=codex&action=account_status";
         assert!(matches!(launch(&[]), Launch::Manager));
         assert!(matches!(
@@ -514,7 +515,7 @@ mod tests {
         ));
         for args in [
             vec![uri],
-            vec!["CCA-PORTAL:invalid"],
+            vec![malformed.as_str()],
             vec![uri, uri],
             vec!["--extra", uri],
             vec![uri, "cca://switch-mode?app=codex&mode=official"],

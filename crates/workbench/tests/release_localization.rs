@@ -20,7 +20,13 @@ fn release_locales() -> impl Iterator<Item = PackLocale> {
 }
 
 /// Compare every emitted byte without writing a modified client to disk.
-fn record_plan(client: &str, locale: PackLocale, archive: &str, spec: &asar_core::AsarPatchSpec) {
+fn record_plan(
+    client: &str,
+    locale: PackLocale,
+    archive: &str,
+    spec: &asar_core::AsarPatchSpec,
+    fixture_digest: Option<&str>,
+) {
     if std::env::var_os("CCA_MEASURE_PLANS").is_none() {
         return;
     }
@@ -37,12 +43,15 @@ fn record_plan(client: &str, locale: PackLocale, archive: &str, spec: &asar_core
             tx_engine::sha256_hex(&data.read_bytes().unwrap()),
         );
     }
-    // Compare the archive each planner actually used with the input digest
-    // from the launcher, without introducing an extra timed file read.
+    // Offset-based plans carry their own digest. Generic macOS plans
+    // use the exact fixture digest verified before and after planning.
     println!(
         "SOURCE {client} {} {archive} {}",
         locale.as_str(),
-        spec.source_archive_sha256.as_deref().unwrap()
+        spec.source_archive_sha256
+            .as_deref()
+            .or(fixture_digest)
+            .unwrap()
     );
     println!(
         "PLAN {client} {} {archive} {}",
@@ -52,13 +61,20 @@ fn record_plan(client: &str, locale: PackLocale, archive: &str, spec: &asar_core
 }
 
 #[test]
-#[ignore = "Set CCA_AG_ASAR to the original 2.40.0 standalone app.asar"]
+#[ignore = "Set CCA_AG_ASAR to the original 2.40.0 or reviewed macOS 2.42.0/2.43.0/2.43.1 standalone app.asar"]
 fn antigravity_release() {
     run_case("antigravity", check_antigravity);
 }
 
 fn check_antigravity() {
     let file = PathBuf::from(std::env::var_os("CCA_AG_ASAR").unwrap());
+    // The reviewed macOS arm64 samples have no matching native menu anchor.
+    // Verify its renderer-only plan independently of the pinned 2.40.0 case.
+    const MAC_ARM_242: &str = "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05";
+    const MAC_ARM_243: &str = "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f";
+    const MAC_ARM_2431: &str = "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2";
+    let digest = asar_core::file_sha256_hex(&file).unwrap();
+    let renderer_only = matches!(digest.as_str(), MAC_ARM_242 | MAC_ARM_243 | MAC_ARM_2431);
     let dir = tempfile::tempdir().unwrap();
     for locale in release_locales() {
         let pack = builtin_pack(TargetApp::Antigravity, locale).unwrap();
@@ -69,13 +85,25 @@ fn check_antigravity() {
             &spooled_replacements(dir.path()),
         )
         .unwrap();
-        record_plan("antigravity", locale, "app", &plan.spec);
         assert_eq!(plan.preload_entry_path, "dist/preload.js");
-        assert!(plan.spec.source_archive_sha256.is_some());
-        assert!(plan
-            .spec
-            .replacements
-            .contains_key(&plan.preload_entry_path));
+        let preload = &plan.spec.replacements[&plan.preload_entry_path];
+        if renderer_only {
+            assert!(plan.spec.source_archive_sha256.is_none());
+            assert_eq!(plan.spec.replacements.len(), 1);
+            assert!(plan.spec.insertions.is_empty());
+            assert_eq!(plan.entry_count, pack.entries.len());
+            let text = String::from_utf8(preload.read_bytes().unwrap()).unwrap();
+            assert_eq!(text.matches(adapter_antigravity::CCA_I18N_BEGIN).count(), 1);
+            assert_eq!(text.matches(adapter_antigravity::CCA_I18N_END).count(), 1);
+            assert_eq!(asar_core::file_sha256_hex(&file).unwrap(), digest);
+            record_plan("antigravity", locale, "app", &plan.spec, Some(&digest));
+            continue;
+        }
+        assert_eq!(
+            plan.spec.source_archive_sha256,
+            Some(asar_core::file_sha256_hex(&file).unwrap())
+        );
+        record_plan("antigravity", locale, "app", &plan.spec, None);
         assert!(plan.spec.replacements.contains_key("dist/main.js"));
         assert!(plan.spec.replacements.contains_key("dist/menu.js"));
         println!(
@@ -87,13 +115,25 @@ fn check_antigravity() {
 }
 
 #[test]
-#[ignore = "Set CCA_CODEX_ASAR to a reviewed 26.1209 or 26.1212 app.asar or primary_asar.bak"]
+#[ignore = "Set CCA_CODEX_ASAR to a reviewed 26.1209, 26.1212, 26.1215 or 26.1218 app.asar or primary_asar.bak"]
 fn codex_release() {
     run_case("codex", check_codex);
 }
 
 fn check_codex() {
     let file = PathBuf::from(std::env::var_os("CCA_CODEX_ASAR").unwrap());
+    // Only reviewed macOS arm64 archives with all three native catalogues
+    // may take the no-patch branch. A version string alone is insufficient.
+    const MAC_ARM_41890: &str = "2039e630e0478e900e0a8ae00306ef03118d775a2092292279ca840ebbe6f8ca";
+    const MAC_ARM_46709: &str = "dad0d677fc16ed36a19b3a2ff694bc83db3964f05cff5bbd386fdc4435c03e97";
+    const MAC_ARM_47485: &str = "570cb30a72896ff474fc12611ad51dbea549ceeed23e26ccd1a69ce8877bd067";
+    const MAC_ARM_48034: &str = "1239f6424b6b10fccfea89d68932b626e4f9b8039e7bdb0f8f111d3e13a83c30";
+    let digest = asar_core::file_sha256_hex(&file).unwrap();
+    let native_entries = match digest.as_str() {
+        MAC_ARM_41890 | MAC_ARM_46709 => Some(275),
+        MAC_ARM_47485 | MAC_ARM_48034 => Some(278),
+        _ => None,
+    };
     let dir = tempfile::tempdir().unwrap();
     for locale in release_locales() {
         let pack = builtin_pack(TargetApp::Codex, locale).unwrap();
@@ -106,11 +146,41 @@ fn check_codex() {
             plan.menu_stats,
             plan.patched_entries.len()
         );
-        record_plan("codex", locale, "app", &plan.spec);
+        if let Some(expected_entries) = native_entries {
+            let path = format!("native-menu-locales/{}.json", locale.as_str());
+            let raw = asar_core::open_header(&file)
+                .unwrap()
+                .read_entry_bytes(&path)
+                .unwrap();
+            let catalog: BTreeMap<String, String> = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(catalog.len(), expected_entries);
+            assert!(catalog.values().all(|value| !value.trim().is_empty()));
+            let new_tab = if locale.is_traditional() {
+                "新增分頁"
+            } else {
+                "新建标签页"
+            };
+            assert_eq!(catalog["codex.command.newTab"], new_tab);
+            assert_eq!(catalog["codex.commandMenuTitle.newTab"], new_tab);
+            assert_eq!(plan.menu_stats.already_localized_count, catalog.len());
+            assert_eq!(plan.menu_stats.replaced_count, 0);
+            assert_eq!(plan.i18n_gate.changed_count, 0);
+            assert!(plan.patched_entries.is_empty());
+            assert!(plan.spec.replacements.is_empty() && plan.spec.insertions.is_empty());
+            // A no-op has no patch source. Bind the measurement to the real
+            // archive before and after planning without inventing a patch.
+            assert!(plan.spec.source_archive_sha256.is_none());
+            assert_eq!(asar_core::file_sha256_hex(&file).unwrap(), digest);
+            record_plan("codex", locale, "app", &plan.spec, Some(&digest));
+            continue;
+        }
         assert_eq!(
-            plan.spec.source_archive_sha256,
-            Some(asar_core::file_sha256_hex(&file).unwrap())
+            plan.spec.source_archive_sha256.as_deref(),
+            Some(digest.as_str()),
+            "Expected a patch tied to this archive. Review any new native macOS fixture before accepting a no-op."
         );
+        assert_eq!(asar_core::file_sha256_hex(&file).unwrap(), digest);
+        record_plan("codex", locale, "app", &plan.spec, None);
         assert!(plan.menu_stats.replaced_count >= 53);
         let name = format!("native-menu-locales/{}.json", locale.as_str());
         let catalog: BTreeMap<String, String> =
@@ -250,7 +320,7 @@ fn claude_relocalization() {
 }
 
 #[test]
-#[ignore = "Set CCA_CLAUDE_DIR to 19.9903.1 resources containing both original archives"]
+#[ignore = "Set CCA_CLAUDE_DIR to 19.9903.1 or macOS 19.39161.4 / 19.39161.7 resources containing both original archives"]
 fn claude_release() {
     run_case("claude", check_claude);
 }
@@ -301,6 +371,29 @@ fn check_gated_messages(js: &str, catalog: &BTreeMap<String, String>) {
 
 fn check_claude() {
     let root = PathBuf::from(std::env::var_os("CCA_CLAUDE_DIR").unwrap());
+    // macOS uses different chunks even at the same version. Only dispatch
+    // exact, independently verified pairs. Unknown inputs retain all existing
+    // Windows-specific assertions, including the reviewed literal sites.
+    let app = tx_engine::file_sha256_hex(&root.join("app.asar")).unwrap();
+    let ion = tx_engine::file_sha256_hex(&root.join("ion-dist.asar")).unwrap();
+    let mac_counts = match (app.as_str(), ion.as_str()) {
+        (
+            "bc01b0c628d8d6f1ccb5db623061c88107ce9c74f97787b6bb8866e117afee33",
+            "252808c73214ca12b9f3cc8bd7e8f07bbcbfb2e313477b495be5ee341286dfb7",
+        ) => Some((53085, 52)),
+        (
+            // The signed universal and arm64 builds of 19.39161.4 share ion-dist.asar.
+            "1e2acbf93fa34721c37ba0c332c8837c45e785025db1960eba60520e39831172"
+            | "d5ce71cc6ba57c4e12e693c7def73db57751cfe0f4b9634679b0d7824f05db7c",
+            "3c1742e17faef5a55234acb80b0bdeb8d91c22d1a976d704229b53bc3ecd481a",
+        )
+        | (
+            // Separate signed 19.39161.7 arm64 pair. Do not accept mixed archives.
+            "0d5e48a8d464006724006078b1638df4381508d8266023b8071541b25a13e98d",
+            "36cbbf6c51c702d4a2ebef385d252a3cc8789025b8ba8bb4112cbc14f1e0a312",
+        ) => Some((62240, 42)),
+        _ => None,
+    };
     let dir = tempfile::tempdir().unwrap();
     for locale in release_locales() {
         let pack = builtin_pack(TargetApp::Claude, locale).unwrap();
@@ -318,36 +411,55 @@ fn check_claude() {
             plan.patched_secondary_entries.len()
         );
         let spec = plan.secondary_spec.unwrap();
-        for (archive, sites) in [
-            (
-                &plan.primary_spec,
-                include_str!("../../adapters/claude/src/reviewed/app.json"),
-            ),
-            (
-                &spec,
-                include_str!("../../adapters/claude/src/reviewed/ion.json"),
-            ),
-        ] {
-            let reviewed: BTreeMap<String, Vec<(usize, String)>> =
-                serde_json::from_str(sites).unwrap();
-            for (file, labels) in reviewed {
-                let js = archive.replacements[&file].read_bytes().unwrap();
-                let js = std::str::from_utf8(&js).unwrap();
-                for (_, source) in labels {
-                    let entry = pack.entries.iter().find(|e| e.source == source).unwrap();
-                    assert!(
-                        js.contains(&serde_json::to_string(&entry.target).unwrap()),
-                        "{file}: {source}"
-                    );
+        check_subscription_preload(&plan.primary_spec, locale);
+        if mac_counts.is_some() {
+            // These are generic plans. The Windows digest-specific offset
+            // rules must not fire. Bind each plan to the actual Mac header.
+            for (name, spec) in [("app.asar", &plan.primary_spec), ("ion-dist.asar", &spec)] {
+                let expected = asar_core::open_header(&root.join(name))
+                    .unwrap()
+                    .header_sha256();
+                assert_eq!(
+                    spec.source_header_sha256.as_deref(),
+                    Some(expected.as_str())
+                );
+                assert!(spec.source_archive_sha256.is_none());
+            }
+            assert!(!plan
+                .primary_spec
+                .replacements
+                .contains_key(".vite/build/index.chunk-K_OoaTDe.js"));
+        } else {
+            for (archive, sites) in [
+                (
+                    &plan.primary_spec,
+                    include_str!("../../adapters/claude/src/reviewed/app.json"),
+                ),
+                (
+                    &spec,
+                    include_str!("../../adapters/claude/src/reviewed/ion.json"),
+                ),
+            ] {
+                let reviewed: BTreeMap<String, Vec<(usize, String)>> =
+                    serde_json::from_str(sites).unwrap();
+                for (file, labels) in reviewed {
+                    let js = archive.replacements[&file].read_bytes().unwrap();
+                    let js = std::str::from_utf8(&js).unwrap();
+                    for (_, source) in labels {
+                        let entry = pack.entries.iter().find(|e| e.source == source).unwrap();
+                        assert!(
+                            js.contains(&serde_json::to_string(&entry.target).unwrap()),
+                            "{file}: {source}"
+                        );
+                    }
                 }
             }
+            let gated = plan.primary_spec.replacements[".vite/build/index.chunk-K_OoaTDe.js"]
+                .read_bytes()
+                .unwrap();
+            let gated = std::str::from_utf8(&gated).unwrap();
+            check_gated_messages(gated, &pack.json_catalog);
         }
-        check_subscription_preload(&plan.primary_spec, locale);
-        let gated = plan.primary_spec.replacements[".vite/build/index.chunk-K_OoaTDe.js"]
-            .read_bytes()
-            .unwrap();
-        let gated = std::str::from_utf8(&gated).unwrap();
-        check_gated_messages(gated, &pack.json_catalog);
         let shell_path = if locale.is_traditional() {
             "resources/i18n/zh-Hant.json"
         } else {
@@ -366,15 +478,28 @@ fn check_claude() {
                 assert!(!body.contains("網路"));
             }
         }
-        record_plan("claude", locale, "app", &plan.primary_spec);
-        record_plan("claude", locale, "ion-dist", &spec);
+        record_plan(
+            "claude",
+            locale,
+            "app",
+            &plan.primary_spec,
+            mac_counts.map(|_| app.as_str()),
+        );
+        record_plan(
+            "claude",
+            locale,
+            "ion-dist",
+            &spec,
+            mac_counts.map(|_| ion.as_str()),
+        );
         let tag = if locale.is_traditional() {
             "zh-Hant"
         } else {
             "zh-Hans"
         };
         let mut gaps = Vec::new();
-        for (base, count) in [("i18n", 53085), ("i18n/dynamic", 52)] {
+        let (main_count, dynamic_count) = mac_counts.unwrap_or((53085, 52));
+        for (base, count) in [("i18n", main_count), ("i18n/dynamic", dynamic_count)] {
             let path = format!("{base}/{tag}.json");
             let body = spec
                 .insertions
@@ -410,7 +535,12 @@ fn check_claude() {
                 }
                 assert_eq!(map["BootstrapHdrKeyPh"], "Authorization");
                 assert_eq!(map["McpBuiltinM365CaePh"], "enabled");
-                assert_eq!(map["xtiAZTB83A"], "Linear");
+                if mac_counts == Some((62240, 42)) {
+                    // Both reviewed macOS 19.39161 builds omit this ID.
+                    assert!(!map.contains_key("xtiAZTB83A"));
+                } else {
+                    assert_eq!(map["xtiAZTB83A"], "Linear");
+                }
                 assert_eq!(map["8VYHC7fnjL"], "Control");
                 assert_eq!(map["NZ9+vvlgrj"], "控制");
                 assert_eq!(map["h6ir7jilEZ"], "原子");
@@ -443,6 +573,16 @@ fn check_claude() {
             gaps.iter().take(40).collect::<Vec<_>>()
         );
         assert!(gaps.is_empty());
+    }
+    if mac_counts.is_some() {
+        assert_eq!(
+            tx_engine::file_sha256_hex(&root.join("app.asar")).unwrap(),
+            app
+        );
+        assert_eq!(
+            tx_engine::file_sha256_hex(&root.join("ion-dist.asar")).unwrap(),
+            ion
+        );
     }
 }
 
@@ -697,4 +837,60 @@ mod measurement {
             }
         }
     }
+}
+
+// The Mac 19.56994.1 pair has a dynamic dictionary but no main English source.
+// Keep this negative case separate from the full-localization release checks.
+#[test]
+#[ignore = "Set CCA_CLAUDE_DIR to unmodified macOS 19.56994.1 resources"]
+fn claude_macos_missing_primary_catalog_stays_unavailable() {
+    let root = PathBuf::from(std::env::var_os("CCA_CLAUDE_DIR").unwrap());
+    let primary = root.join("app.asar");
+    let secondary = root.join("ion-dist.asar");
+    let verify_pair = || {
+        assert_eq!(
+            tx_engine::file_sha256_hex(&primary).unwrap(),
+            "d3d3823906ac44b8030fb2c7bd448f76fe99ce940a5bc8874396948d81d812c4"
+        );
+        assert_eq!(
+            tx_engine::file_sha256_hex(&secondary).unwrap(),
+            "87edc78c43d461bdd4b71c35e00525e8e3d20dbf0677fa671bc28660dbbff638"
+        );
+    };
+    verify_pair();
+    let header = asar_core::open_header(&secondary).unwrap();
+    assert!(header.entry("i18n/en-US.json").is_none());
+    for &locale in PackLocale::bundled() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = builtin_pack(TargetApp::Claude, locale).unwrap();
+        let plan = adapter_claude::plan_claude_asar_files(
+            &primary,
+            Some(&secondary),
+            &pack,
+            &spooled_replacements(dir.path()),
+        )
+        .unwrap();
+        assert!(plan.ion_catalog_unavailable(), "{locale:?}");
+        let spec = plan.secondary_spec.unwrap();
+        for name in ["i18n/zh-Hans.json", "i18n/zh-Hant.json"] {
+            assert!(!spec.insertions.contains_key(name));
+            assert!(!spec.replacements.contains_key(name));
+        }
+        let catalog = if locale.is_traditional() {
+            "i18n/dynamic/zh-Hant.json"
+        } else {
+            "i18n/dynamic/zh-Hans.json"
+        };
+        let bytes = spec
+            .insertions
+            .get(catalog)
+            .or_else(|| spec.replacements.get(catalog))
+            .unwrap()
+            .read_bytes()
+            .unwrap();
+        let labels: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(labels.len(), 42, "{locale:?}");
+        println!("Claude {locale:?}: main catalogue unavailable, 42 dynamic messages");
+    }
+    verify_pair();
 }

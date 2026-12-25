@@ -266,6 +266,42 @@ pub(crate) fn verify_windows_installer(
     Ok(version)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopAction {
+    Launch,
+    ReconcileOnly,
+}
+
+fn plan_desktop_install(
+    client: &str,
+    root: Option<&Path>,
+    current: Option<&str>,
+    expected: &str,
+    interactive_handoff: bool,
+    probe: &dyn ProcessProbe,
+) -> Result<DesktopAction, WorkbenchError> {
+    // Ask to quit a running client only when the installer can actually run.
+    if let Some(version) = current {
+        match compare_dotted_versions(version, expected) {
+            Some(Ordering::Equal) if interactive_handoff => {
+                return Ok(DesktopAction::ReconcileOnly)
+            }
+            Some(Ordering::Less | Ordering::Equal) => (),
+            _ => {
+                return Err(WorkbenchError::precondition(
+                    "安装包版本较低或无法比较，已保留当前版本。",
+                ))
+            }
+        }
+    }
+    if let Some(blocked) =
+        check_app_processes_for_installer_launch(client, root, probe).into_blocking_error()
+    {
+        return Err(blocked);
+    }
+    Ok(DesktopAction::Launch)
+}
+
 struct DesktopInstaller<'a, F> {
     coordinator: &'a OperationCoordinator,
     client: &'a str,
@@ -342,6 +378,32 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDri
 }
 
 impl OperationCoordinator {
+    fn reconcile_macos_handoff(
+        &self,
+        client: &str,
+        root: Option<&Path>,
+        version: Option<&str>,
+    ) -> installer::Result<Option<String>> {
+        installer::native_installer::reconcile_desktop_handoff(
+            &self.shared_state,
+            client,
+            &self.flavor_id,
+            &self.audit_store,
+            || {
+                let (observed, path) = crate::scan::macos::discover(client)
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
+                if path.as_deref() != root
+                    || !observed.as_deref().zip(version).is_some_and(|(a, b)| {
+                        compare_dotted_versions(a, b) == Some(Ordering::Equal)
+                    })
+                {
+                    return Ok(None);
+                }
+                Ok(observed)
+            },
+        )
+    }
+
     /// Run after the complete scan only. Keep discovery and progress events read-only.
     pub fn reconcile_macos_handoffs(&self, report: &mut crate::scan::AllAppsScanReport) {
         if !cfg!(target_os = "macos") || report.os != "macos" {
@@ -349,24 +411,7 @@ impl OperationCoordinator {
         }
         let reconcile =
             |client: &str, root: Option<&str>, version: Option<&str>, notes: &mut Vec<String>| {
-                let outcome = installer::native_installer::reconcile_desktop_handoff(
-                    &self.shared_state,
-                    client,
-                    &self.flavor_id,
-                    &self.audit_store,
-                    || {
-                        let (observed, path) = crate::scan::macos::discover(client)
-                            .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
-                        if path.as_deref() != root.map(Path::new)
-                            || !observed.as_deref().zip(version).is_some_and(|(a, b)| {
-                                compare_dotted_versions(a, b) == Some(Ordering::Equal)
-                            })
-                        {
-                            return Ok(None);
-                        }
-                        Ok(observed)
-                    },
-                );
+                let outcome = self.reconcile_macos_handoff(client, root.map(Path::new), version);
                 match outcome {
                     Ok(Some(v)) => notes.push(format!("重新扫描已确认安装版本 {v}。")),
                     Ok(None) => (),
@@ -436,50 +481,55 @@ impl OperationCoordinator {
             observed: RefCell::default(),
         };
         let (current, root) = driver.discover()?;
-        // Compare versions BEFORE asking the user to close a running client so an older or
-        // incomparable installer never kills an active app just to abort with a downgrade error.
-        if current.as_deref().is_some_and(|v| {
-            !matches!(
-                compare_dotted_versions(v, &expected),
-                Some(Ordering::Less | Ordering::Equal)
-            )
-        }) {
-            return Err(WorkbenchError::precondition(
-                "安装包版本较低或无法比较，已保留当前版本。",
-            ));
-        }
-        if let Some(blocked) =
-            check_app_processes_for_installer_launch(client, root.as_deref(), probe)
-                .into_blocking_error()
-        {
-            return Err(blocked);
-        }
+        let action = plan_desktop_install(
+            client,
+            root.as_deref(),
+            current.as_deref(),
+            &expected,
+            driver.interactive_handoff(),
+            probe,
+        )?;
         let tx_id = tx_engine::next_tx_id("native");
         let _guard = self.operation_tracker.enter(
             format!("installer-launch:{client}"),
             tx_id.clone(),
             OperationPhase::Applying,
         );
-        let resolution = installer::run_or_reconcile_native_installer(
-            &self.shared_state,
-            &format!("{client}-native"),
-            client,
-            client,
-            &expected,
-            &file.path,
-            &file.sha256,
-            provenance,
-            &driver,
-            &tx_id,
-            &self.flavor_id,
-            &self.audit_store,
-        );
+        use installer::{InstallerError, NativeInstallResolution};
+        let resolution = match action {
+            DesktopAction::ReconcileOnly => {
+                // The client may be running. Recheck under the product lock, without
+                // ever falling through to a launch if the app changed in the meantime.
+                let version = self
+                    .reconcile_macos_handoff(client, root.as_deref(), Some(&expected))?
+                    .ok_or_else(|| {
+                        WorkbenchError::precondition("已安装目标版本，无需再次打开安装包。")
+                    })?;
+                Ok(NativeInstallResolution::ReconciledAlreadyInstalled {
+                    version,
+                    invoked_installer: false,
+                })
+            }
+            DesktopAction::Launch => installer::run_or_reconcile_native_installer(
+                &self.shared_state,
+                &format!("{client}-native"),
+                client,
+                client,
+                &expected,
+                &file.path,
+                &file.sha256,
+                provenance,
+                &driver,
+                &tx_id,
+                &self.flavor_id,
+                &self.audit_store,
+            ),
+        };
         let process = driver.result.into_inner();
         let (launch_mode, exit_code, waited) =
             process.unwrap_or_else(|| ("reconciled".into(), None, false));
         // An asynchronous handoff leaves a durable pending intent. Preserve real
         // exit codes and observed versions. Never invent a successful process.
-        use installer::{InstallerError, NativeInstallResolution};
         let (status, observed_version) = match resolution {
             Ok(NativeInstallResolution::InstalledFresh { version, .. }) => {
                 (NativeInstallStatus::Verified, Some(version))
@@ -699,5 +749,33 @@ fn catalog_actions_require_matching_client_platform_provenance_and_format() {
     assert_eq!(
         actions(&entry, Some("verified.msix")),
         CatalogInstallActions::default()
+    );
+}
+
+#[test]
+fn macos_handoff_only_checks_processes_for_a_possible_launch() {
+    struct Running;
+    impl ProcessProbe for Running {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(vec!["Claude".into(), "Claude.exe".into()])
+        }
+    }
+    let plan = |current, interactive| {
+        plan_desktop_install("claude", None, Some(current), "2.38", interactive, &Running)
+    };
+    assert_eq!(plan("2.38.0", true).unwrap(), DesktopAction::ReconcileOnly);
+    for version in ["2.39", "unknown"] {
+        assert_eq!(
+            plan(version, true).unwrap_err().code,
+            ErrorCode::PreconditionFailed
+        );
+    }
+    assert_eq!(
+        plan("2.37", true).unwrap_err().code,
+        ErrorCode::ProcessRunning
+    );
+    assert_eq!(
+        plan("2.38", false).unwrap_err().code,
+        ErrorCode::ProcessRunning
     );
 }

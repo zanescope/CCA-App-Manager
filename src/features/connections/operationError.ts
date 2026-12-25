@@ -1,10 +1,8 @@
 // IPC messages can include operating-system diagnostics. Only stable error codes
 // and explicitly allowlisted precondition reasons participate in the UI.
-const PRECONDITION_MESSAGES: Record<string, string> = {
-  "配置在预览后发生变化，请重新预览或核对未决切换。":
-    "本地配置与上次记录不一致。请退出客户端，刷新状态后重新选择配置。",
-  "管理员配置接管了 Claude Desktop，或系统无法确认本地配置的优先级。":
-    "请检查 Claude Desktop 的管理员配置是否允许切换本地线路。",
+const LEGACY_REASONS: Record<string, string> = {
+  "配置在预览后发生变化，请重新预览或核对未决切换。": "config_drift",
+  "管理员配置接管了 Claude Desktop，或系统无法确认本地配置的优先级。": "managed_desktop",
 };
 
 const PRECONDITION_REASONS: Record<string, string> = {
@@ -26,7 +24,7 @@ export function errorCodeOf(cause: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
-export function operationError(cause: unknown): string {
+export function operationError(cause: unknown, context?: "claude-official-preview"): string {
   switch (errorCodeOf(cause)) {
     case "process_running": return "请完全退出目标客户端及其命令行进程后重试。";
     case "operation_busy": return "客户端配置正被其他操作使用，请稍后重试。";
@@ -39,12 +37,17 @@ export function operationError(cause: unknown): string {
     case "precondition_failed": {
       const data = parseError(cause);
       if (data && typeof data === "object") {
-        if ("reason" in data && typeof data.reason === "string" && Object.hasOwn(PRECONDITION_REASONS, data.reason)) {
-          return PRECONDITION_REASONS[data.reason];
+        const reason = "reason" in data ? data.reason : null;
+        const message = "message" in data ? data.message : null;
+        const known = typeof reason === "string" && Object.hasOwn(PRECONDITION_REASONS, reason)
+          ? reason
+          : typeof message === "string" && Object.hasOwn(LEGACY_REASONS, message)
+            ? LEGACY_REASONS[message]
+            : null;
+        if (known === "config_drift" && context === "claude-official-preview") {
+          return "无法预览切回官方订阅。请核对 Claude Desktop 的线路配置。当前线路未更改。";
         }
-        if ("message" in data && typeof data.message === "string" && Object.hasOwn(PRECONDITION_MESSAGES, data.message)) {
-          return PRECONDITION_MESSAGES[data.message];
-        }
+        if (known) return PRECONDITION_REASONS[known];
       }
       return "请核对服务商授权、配置和凭据，然后重试。";
     }

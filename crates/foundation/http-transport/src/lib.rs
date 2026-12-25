@@ -527,6 +527,16 @@ impl PinnedClients {
         read_timeout: Duration,
         single_attempt: bool,
     ) -> Result<Client, TransportError> {
+        addresses.sort_unstable();
+        addresses.dedup();
+        // Some TUN resolvers pair the supported Fake-IP A with a benchmarking
+        // AAAA (2001:2::/48). Never dial that AAAA. Only discard it for this
+        // exact pair, then apply the usual domain and HTTPS checks to the A.
+        if let [SocketAddr::V4(v4), SocketAddr::V6(v6)] = addresses.as_slice() {
+            if is_tun_fake_ip_v4(*v4.ip()) && v6.ip().segments()[..3] == [0x2001, 2, 0] {
+                addresses.pop();
+            }
+        }
         if addresses.is_empty()
             || addresses
                 .iter()
@@ -534,8 +544,6 @@ impl PinnedClients {
         {
             return Err(TransportError::Policy("主机解析结果包含禁止访问的网络地址"));
         }
-        addresses.sort_unstable();
-        addresses.dedup();
         let host = url.host_str().unwrap().to_owned();
         let key = PoolKey::Direct {
             host: host.clone(),
@@ -582,6 +590,48 @@ impl PinnedClients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dual_stack_tun_answers_pin_only_the_supported_ipv4_address() {
+        let pool = PinnedClients::default();
+        let url = Url::parse("https://example.test/artifact").unwrap();
+        let v4 = "198.18.1.49:443".parse().unwrap();
+        let v6 = "[2001:2::2b]:443".parse().unwrap();
+        let public = "93.184.216.34:443".parse().unwrap();
+        let connect = |answers| {
+            pool.for_answers(
+                AddressPolicy::PublicHttps,
+                &url,
+                answers,
+                READ_TIMEOUT,
+                false,
+            )
+        };
+        connect(vec![v6, v4]).unwrap();
+        connect(vec![v4, v6, v4]).unwrap();
+        {
+            let entries = pool.entries.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            let PoolKey::Direct { addresses, .. } = &entries[0].0 else {
+                panic!("expected pinned DNS");
+            };
+            assert_eq!(addresses, &[v4]);
+        }
+        // Neither a standalone benchmark AAAA nor an unexpected mixed response
+        // may use a cached client, even if the IPv4 answer was seen before.
+        for answers in [
+            vec![v6],
+            vec![public, v6],
+            vec![v4, v6, public],
+            vec![v4, "[2001:2:1::1]:443".parse().unwrap()],
+            vec![v4, v6, "[::1]:443".parse().unwrap()],
+            vec![v4, v6, "192.168.1.2:443".parse().unwrap()],
+            vec![v4, v6, "169.254.169.254:443".parse().unwrap()],
+        ] {
+            assert!(connect(answers).is_err());
+        }
+        assert_eq!(pool.entries.lock().unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn each_resolution_is_filtered_before_pool_reuse_and_pinned_dns_cannot_fallback() {
@@ -656,6 +706,7 @@ mod tests {
             "fe80::1",
             "64:ff9b::1",
             "ff02::1",
+            "2001:2::2b",
             "2001:db8::1",
             "2002::1",
             "3fff::a",

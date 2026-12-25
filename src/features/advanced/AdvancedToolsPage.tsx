@@ -136,7 +136,7 @@ export function AdvancedToolsPage({
               <div className="row-wrap">
                 <h3 className="card-title">屏幕与导出隐私遮罩</h3>
                 <span className="inline-tip">
-                  隐藏本机路径、私有地址、余额与导出日志敏感信息（Ctrl+Shift+P）
+                  隐藏本机路径、私有地址、余额与导出日志敏感信息（{privacy.shortcut}）
                 </span>
               </div>
               <button

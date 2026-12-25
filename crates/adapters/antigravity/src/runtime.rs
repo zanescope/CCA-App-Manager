@@ -120,6 +120,10 @@ pub(crate) const DEFAULT_CONTENT_SKIP_SELECTORS: &[&str] = &[
     "[data-testid='terminal-tab-surface']",
     "[data-testid='csv-file-viewer']",
     "[data-testid='code-gutter-diff']",
+    "[data-testid='file-title-name']",
+    "[data-testid='doc-row-title']",
+    "[data-testid='inline-artifact-comment-quote']",
+    "[data-testid='inline-artifact-comment-body']",
     "[data-testid='vcs-commit-message']",
     "[data-testid='automation-instructions-markdown']",
 ];
@@ -974,28 +978,19 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
         "id",
         "role",
         "contenteditable",
-        "data-message-content",
-        "data-message-id",
-        "data-message-role",
-        "data-user-input-step",
-        "data-planner-response-text",
-        "data-testid",
         "data-title",
         "data-step-index",
         "data-screenshot-volatile",
-        "data-project-name",
-        "data-project-label",
-        "data-base-ui-portal",
-        "data-radix-popper-content-wrapper",
-        "data-file-tree",
-        "data-breadcrumb",
-        "data-cca-no-i18n",
-        "data-cca-i18n-scope",
+        "data-model",
+        "aria-current",
+        "aria-labelledby",
       ]);
+      // Frameworks can reuse a node and change only its scope attributes.
+      // Observe the built-in selectors too, even when a pack adds no extra ones.
       const attrRe = /\[([a-zA-Z][a-zA-Z0-9_-]*)/g;
-      for (let i = 0; i < VALID_EXTRA_SKIP_SELECTORS.length; i++) {{
+      for (const selector of [MANDATORY_SKIP_QUERY, APP_CHROME_QUERY, VERIFIED_UI_SCOPE_QUERY, ...VALID_EXTRA_SKIP_SELECTORS]) {{
         let m;
-        while ((m = attrRe.exec(VALID_EXTRA_SKIP_SELECTORS[i])) !== null) {{
+        while ((m = attrRe.exec(selector)) !== null) {{
           set.add(m[1].toLowerCase());
         }}
       }}

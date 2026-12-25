@@ -10,19 +10,19 @@ pub enum AntigravityAppPluginInstallResult {
     AlreadyExists,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use super::{fs, OperationCoordinator, OperationPhase, Path, WorkbenchError};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::ErrorCode;
 #[cfg(windows)]
 use std::io::ErrorKind;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::io::Read;
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn validate_package_name(name: &str) -> Result<(), WorkbenchError> {
     if !name.strip_prefix("cca-portal-").is_some_and(|id| {
         id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -82,7 +82,7 @@ fn manifest_name(path: &Path) -> Option<String> {
     read_manifest_name(file)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn read_manifest_name(file: fs::File) -> Option<String> {
     #[derive(Deserialize)]
     struct Manifest {
@@ -215,7 +215,7 @@ impl OperationCoordinator {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "linux")))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
@@ -355,7 +355,7 @@ mod tests {
                 .unwrap();
             assert!(result.status.success(), "{:?}", result.stderr);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), &plugins).unwrap();
         let error = coordinator(home.path())
             .install_antigravity_app_plugin(home.path(), NAME, &package(NAME))
@@ -364,8 +364,32 @@ mod tests {
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         #[cfg(windows)]
         fs::remove_dir(&plugins).unwrap();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         fs::remove_file(&plugins).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_ancestor_and_occupied_destination_never_redirect_installation() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let manager = coordinator(home.path());
+        let gemini = home.path().join(".gemini");
+        symlink(outside.path(), &gemini).unwrap();
+        let install = || manager.install_antigravity_app_plugin(home.path(), NAME, &package(NAME));
+        assert_eq!(install().unwrap_err().code, ErrorCode::UnsafePath);
+        fs::remove_file(&gemini).unwrap();
+        let plugins = gemini.join("config/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        let occupied = plugins.join(NAME);
+        symlink(outside.path(), &occupied).unwrap();
+        assert_eq!(
+            install().unwrap(),
+            AntigravityAppPluginInstallResult::AlreadyExists
+        );
+        assert_eq!(fs::read_link(occupied).unwrap(), outside.path());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[cfg(windows)]

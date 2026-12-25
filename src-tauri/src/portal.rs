@@ -258,7 +258,7 @@ type OpenWebsite = dyn Fn(&Url) -> std::io::Result<()> + Send + Sync;
 /// Native services supplied by the desktop shell. IPC callers can only choose configured IDs.
 pub struct PortalDesktop {
     downloads: Option<std::path::PathBuf>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     user_home: Option<std::path::PathBuf>,
     open: Box<OpenWebsite>,
 }
@@ -270,13 +270,13 @@ impl PortalDesktop {
     ) -> Self {
         Self {
             downloads,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             user_home: None,
             open: Box::new(open),
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn with_user_home(mut self, home: Option<std::path::PathBuf>) -> Self {
         self.user_home = home;
         self
@@ -285,7 +285,7 @@ impl PortalDesktop {
     pub(crate) fn system<R: tauri::Runtime>(app: &tauri::App<R>) -> Self {
         use tauri::Manager;
         let desktop = Self::new(app.path().download_dir().ok(), system_open);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let desktop = desktop.with_user_home(app.path().home_dir().ok());
         desktop
     }
@@ -658,7 +658,10 @@ pub(crate) fn install_antigravity_app_plugin(
     flavor: &BuildFlavor,
     coordinator: &workbench::coordinator::OperationCoordinator,
 ) -> Result<AntigravityAppPluginInstallResult, IpcError> {
-    #[cfg(all(any(windows, target_os = "linux"), any(cca_client_portal, test)))]
+    #[cfg(all(
+        any(windows, target_os = "linux", target_os = "macos"),
+        any(cca_client_portal, test)
+    ))]
     {
         let client = PortalClient::Antigravity;
         let portal = enabled_portal(flavor, client).ok_or_else(unavailable)?;
@@ -674,10 +677,13 @@ pub(crate) fn install_antigravity_app_plugin(
                     .into()
             })
     }
-    #[cfg(not(all(any(windows, target_os = "linux"), any(cca_client_portal, test))))]
+    #[cfg(not(all(
+        any(windows, target_os = "linux", target_os = "macos"),
+        any(cca_client_portal, test)
+    )))]
     {
         let _ = (&desktop, flavor, coordinator);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let _ = &desktop.user_home;
         Err(unavailable())
     }

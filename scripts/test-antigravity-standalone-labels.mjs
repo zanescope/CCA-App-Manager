@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Production preload in an isolated world, with the separate React text nodes
-// and UI/content boundaries used by Antigravity Desktop 2.40.
+// and UI/content boundaries used by Antigravity Desktop 2.40 and 2.43.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -89,6 +89,11 @@ function mountLabels() {
   document.body.className = "theme-standalone";
   document.body.innerHTML = `
     <div id="root"><main class="agy-shell">
+      <section id="reused"><button id="caption" title="Settings" aria-label="Settings">Settings</button></section>
+      <span id="fileTitle" data-testid="file-title-name">Settings</span>
+      <span id="docTitle" data-testid="doc-row-title">Settings</span>
+      <div id="quote" data-testid="inline-artifact-comment-quote" title="Settings">Settings</div>
+      <div data-testid="inline-artifact-comment-body"><span id="comment">Settings</span></div>
       <nav role="navigation">
         <div data-testid="section-header" data-title="Projects"><h2><button aria-expanded="true"><span id="projects">Projects</span></button></h2></div>
         <button id="userTitle">Projects</button>
@@ -186,7 +191,8 @@ function mountLabels() {
       <span id="group">Models within this group: Gemini 4 Neon, Orchestrator (Carbon)</span>
       <div role="textbox" contenteditable="true" aria-label="Message input" id="draft">Review</div>
       <div data-testid="automation-schedule-editor"><span data-testid="schedule-time" id="clock">9:00 AM</span></div>
-    </main></div>`;
+    </main></div>
+    <div id="layer"><button id="overlayLabel">Settings</button></div>`;
   window.labelById = id => document.getElementById(id);
   // React uses separate numeric nodes in the renderer's context panel, budgets and output counts.
   labelById("tokenSummary").append("59K", " of", " ", "1M", " tokens");
@@ -420,6 +426,26 @@ export async function checkStandaloneLabels({ send, ev, runtime, locale }) {
       draft:"Review","draft@aria-label":traditional?"訊息輸入框":"消息输入",
     };
     assert.deepEqual(await snapshot(expected), expected);
+    // Antigravity 2.43 can render user titles and inline comments outside a message.
+    // Also exercise changes of scope on existing nodes, without a childList mutation.
+    const localized = traditional ? "設定" : "设置";
+    const caption = (text, overlayLabel) => ({ caption:text, "caption@title":text, "caption@aria-label":text, overlayLabel });
+    const before = caption(localized, "Settings");
+    assert.deepEqual(await snapshot(before), before);
+    await run(`labelById("reused").setAttribute("data-markdown-root", "");
+      labelById("layer").setAttribute("data-slot", "dialog-overlay")`);
+    assert.deepEqual(await snapshot(before), caption("Settings", localized));
+    await run(`labelById("reused").removeAttribute("data-markdown-root");
+      labelById("layer").removeAttribute("data-slot")`);
+    assert.deepEqual(await snapshot(before), before);
+    await run(`labelById("reused").setAttribute("data-uri", "fixture");
+      labelById("reused").setAttribute("data-quotable-inline", "")`);
+    assert.deepEqual(await snapshot(before), caption("Settings", "Settings"));
+    await run(`labelById("caption").textContent = "User text";
+      labelById("reused").removeAttribute("data-quotable-inline")`);
+    assert.deepEqual(await snapshot(before), { ...before, caption:"User text" });
+    const content = {fileTitle:"Settings", docTitle:"Settings", quote:"Settings", "quote@title":"Settings", comment:"Settings"};
+    assert.deepEqual(await snapshot(content), content);
     assert.deepEqual(await run('["api","feedback","project"].map(id=>labelById(id).value)'), ["Projects","Review","Find"]);
     assert.doesNotMatch(await run('labelById("quota").textContent'), /hours?|days?|weekly/);
     assert.doesNotMatch(await run('labelById("reset").textContent'), /\d[dh]/);

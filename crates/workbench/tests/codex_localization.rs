@@ -2114,6 +2114,70 @@ fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
 }
 
 #[test]
+fn macos_codex_split_renderer_uses_native_locale_without_rewriting_the_preload() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let bundle = base.join("ChatGPT.app");
+    let resources = bundle.join("Contents/Resources");
+    let asar = resources.join("app.asar");
+    AsarFixtureBuilder::new()
+        .with_package_version("codex-desktop", "26.1218.42203")
+        .add_text(
+            ".vite/build/preload.js",
+            r#"api.contextBridge.exposeInMainWorld("electronBridge",{});api.contextBridge.exposeInMainWorld("codexWindowType",{});"#,
+        )
+        .add_text(
+            "native-menu-locales/zh-CN.json",
+            r#"{"codex.command.newTab":"新建标签页"}"#,
+        )
+        .write_to_disk(&asar)
+        .unwrap();
+    AsarFixtureBuilder::new()
+        .add_text(
+            "webview/assets/async/42.abcdef.js",
+            r#"var __webpack_modules__={A:(function(a,b,z){var p=z("dep");let l=o.CG.localeOverride,{initialMessages:k}=x,D=p.O("72216192");D?.get("enable_i18n",!1),D?.get("locale_source","IDE"),x.ideLocale,x.systemLocale})}"#,
+        )
+        .write_to_disk(&resources.join("webview.asar"))
+        .unwrap();
+    fs::write(bundle.join("Contents/Info.plist"), "<plist><dict/></plist>").unwrap();
+    let target = InstallTargetFiles {
+        app: "codex".into(),
+        install_root: bundle.clone(),
+        primary_asar: asar,
+        secondary_asar: None,
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    let home = base.join("home");
+    fs::create_dir(&home).unwrap();
+    let config = home.join("config.toml");
+    let original = snapshot_dir_sha256(&bundle, false).unwrap();
+    let coord = make_codex_coordinator(&base, &target, &home, workbench::default_flavor_id());
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let idle = StaticProbe(vec![]);
+    for tx in ["native-first", "native-repeat"] {
+        let result = coord
+            .execute_guarded_codex_localize(
+                &target,
+                &CodexLocalizeOptions::default(),
+                tx,
+                &sig,
+                &idle,
+            )
+            .unwrap();
+        assert_eq!(result.i18n_gate.status, I18nGateStatus::Missing);
+        assert_eq!(result.menu_stats.already_localized_count, 1);
+        assert!(fs::read_to_string(&config).unwrap().contains("zh-CN"));
+        assert_eq!(snapshot_dir_sha256(&bundle, false).unwrap(), original);
+    }
+    coord
+        .execute_guarded_codex_restore(&target, "native-restore", &sig, &idle)
+        .unwrap();
+    assert!(!config.exists());
+    assert_eq!(snapshot_dir_sha256(&bundle, false).unwrap(), original);
+}
+
+#[test]
 fn macos_codex_keeps_sealed_plugin_metadata_out_of_generic_extra_writes() {
     for (case, resources, plugin) in [
         ("standard", "Resources", true),

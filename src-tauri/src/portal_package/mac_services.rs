@@ -31,10 +31,9 @@ pub(crate) fn export(
     }
     let name = package_name(flavor, &portal.portal_id);
     let workflow = format!("{name}-{host}-official.workflow");
-    let title = xml_text(&portal.display_name);
     let info = format!(
         include_str!("mac_services/info.plist"),
-        title = title,
+        title = xml_text(&portal.display_name),
         bundle_id = bundle_id
     );
     let document = format!(
@@ -42,7 +41,15 @@ pub(crate) fn export(
         url = xml_text(&url),
         bundle_id = bundle_id
     );
-    let readme = format!("解压后双击 `{workflow}`，在 macOS 的提示中安装快速操作，或将它复制到个人目录 `~/Library/Services/`。在系统设置的「键盘 → 键盘快捷键 → 服务」中启用相应服务，重新打开目标应用后，从该应用的「服务」菜单选择「预览切回官方」。\n\n请先在同一台 Mac 安装并打开此发行版的 CCA 管理器，使其注册预览链接。服务将链接交给系统，在管理器中核对变更并确认后才会切换。\n\n卸载时从 `~/Library/Services/` 移出这一项 `{workflow}`，然后重新打开宿主应用。\n");
+    let title = super::markdown_label(&portal.display_name);
+    let manager = super::markdown_label(&flavor.branding.app_name);
+    let readme = format!(
+        "请先安装并打开「{manager}」，使它注册预览链接。\n\n\
+         解压后双击 `{workflow}` 安装快速操作，或将它复制到个人目录 `~/Library/Services/`。\
+         在系统设置的「键盘 → 键盘快捷键 → 服务」中启用该服务。重新打开目标应用，从应用菜单选择「服务 → {title} · 预览切回官方」。\
+         在管理器中核对变更，确认后才会切换。\n\n\
+         卸载时从 `~/Library/Services/` 移出 `{workflow}`，然后重新打开目标应用。\n"
+    );
     let files = Files::from([
         ("README.md".into(), readme.into_bytes()),
         (format!("{workflow}/Contents/Info.plist"), info.into_bytes()),

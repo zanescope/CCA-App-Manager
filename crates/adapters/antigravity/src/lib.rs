@@ -241,8 +241,12 @@ pub fn default_antigravity_userdata_roots() -> Vec<PathBuf> {
 const MACOS_APP_ASAR: &str = "Contents/Resources/app.asar";
 
 #[cfg(any(target_os = "macos", test))]
+#[path = "../../shared/macos_bundle.rs"]
+mod macos_bundle;
+
+#[cfg(any(target_os = "macos", test))]
 fn select_macos_antigravity_app(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    let mut apps = directories
+    let apps = directories
         .into_iter()
         .map(|directory| directory.join("Antigravity.app"))
         .filter(|app| {
@@ -252,13 +256,7 @@ fn select_macos_antigravity_app(directories: impl IntoIterator<Item = PathBuf>) 
                     "com.google.antigravity",
                 )
         });
-    let first = apps.next()?;
-    let has_asar = |app: &PathBuf| app.join(MACOS_APP_ASAR).is_file();
-    if has_asar(&first) {
-        Some(first)
-    } else {
-        apps.find(has_asar).or(Some(first))
-    }
+    macos_bundle::preferred(apps, &["Antigravity"], false)
 }
 
 pub fn detect_antigravity_installation() -> AntigravityInstallation {

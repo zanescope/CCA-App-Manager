@@ -153,20 +153,16 @@ pub fn discover_macos_codex_bundles() -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[path = "../../shared/macos_bundle.rs"]
+mod macos_bundle;
+
+#[cfg(any(target_os = "macos", test))]
 fn select_macos_codex_bundle(
     bundles: impl Iterator<Item = PathBuf>,
 ) -> Option<(PathBuf, Option<PathBuf>)> {
-    let mut incomplete = None;
-    for bundle in bundles {
-        let asar = bundle.join("Contents/Resources/app.asar");
-        if asar.is_file() {
-            return Some((bundle, Some(asar)));
-        }
-        if incomplete.is_none() {
-            incomplete = Some((bundle, None));
-        }
-    }
-    incomplete
+    let app = macos_bundle::preferred(bundles, &["Codex", "ChatGPT"], false)?;
+    let asar = app.join("Contents/Resources/app.asar");
+    Some((app, asar.is_file().then_some(asar)))
 }
 
 /// Discover valid Windows Microsoft Store (MSIX) `OpenAI.Codex_*` package roots from BOTH:
@@ -476,8 +472,39 @@ mod tests {
         fs::write(&legacy_asar, b"fixture").unwrap();
         assert_eq!(
             select_macos_codex_bundle(discover()),
-            Some((legacy, Some(legacy_asar)))
+            Some((legacy.clone(), Some(legacy_asar)))
         );
+        let current = user.join("ChatGPT.app");
+        let add_exe = |app: &Path, name: &str| {
+            let dir = app.join("Contents/MacOS");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                app.join("Contents/Info.plist"),
+                format!("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.openai.codex</string><key>CFBundleExecutable</key><string>{name}</string></dict></plist>"),
+            )
+            .unwrap();
+            let exe = dir.join(name);
+            fs::write(&exe, b"executable fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            exe
+        };
+        add_exe(&current, "ChatGPT");
+        let selected = || select_macos_codex_bundle(discover()).unwrap().0;
+        assert_eq!(selected(), current);
+        let exe = add_exe(&legacy, "Codex");
+        assert_eq!(selected(), legacy);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(selected(), current);
+        }
+        fs::write(&exe, b"").unwrap();
+        assert_eq!(selected(), current);
         fs::remove_dir_all(root).unwrap();
     }
 

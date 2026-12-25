@@ -113,6 +113,10 @@ export async function acceptUnverifiedVersion(
   return invokeCommand("accept_unverified_version", { app, asarPath });
 }
 
+export function getLocalizationTerms(app: "claude" | "antigravity", locale: PackLocale) {
+  return invokeCommand("get_localization_terms", { app, locale });
+}
+
 export async function getActivePackSummaries(): Promise<PackSummary[]> {
   return invokeCommand("get_active_pack_summaries");
 }

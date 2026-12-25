@@ -2,6 +2,10 @@ import { useEffect } from "react";
 import type { LayoutMode } from "../ui/usePreferences";
 import type { SidebarTabKey, TabKey } from "./WorkbenchNavigation";
 
+export function privacyShortcut(os?: string) {
+  return os === "macos" ? "⌘⇧P" : "Ctrl+Shift+P";
+}
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;

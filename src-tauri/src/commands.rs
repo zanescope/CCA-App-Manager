@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use tauri::State;
-use workbench::queries::{AsarSummary, PackSummary};
+use workbench::queries::{AsarSummary, LocalizationTerm, PackSummary};
 use workbench::{
     default_codex_portable_dir, AcceptUnverifiedVersionReport, ActiveOperationSnapshot,
     AntigravityAppPluginInstallResult, AntigravityPortalApplyResult, AntigravityPortalRemoveResult,
@@ -764,6 +764,15 @@ pub fn close_app_processes(
     state
         .coordinator
         .close_app_processes(&app, root.as_deref(), state.process_probe.as_ref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn get_localization_terms(
+    app: TargetApp,
+    locale: Option<String>,
+) -> IpcResult<Vec<LocalizationTerm>> {
+    workbench::queries::get_localization_terms(app, parse_pack_locale(locale.as_deref())?)
         .map_err(Into::into)
 }
 
@@ -2024,6 +2033,8 @@ fn format_safe_statusline_command(exe: &std::path::Path) -> Result<String, Workb
             ));
         }
     }
+    #[cfg(target_os = "macos")]
+    workbench::path_guard::require_persistent_manager_path(exe)?;
     let raw = exe
         .to_str()
         .ok_or_else(|| WorkbenchError::precondition("CCA 可执行文件路径包含非 UTF-8 字符。"))?;
@@ -2197,4 +2208,31 @@ pub fn sync_client_protocol_handler(
             open_system_settings.unwrap_or(false),
         )
         .map_err(Into::into)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_statusline_requires_a_persistent_executable() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    for (folder, persistent) in [
+        ("Applications/测试 工作台.app", true),
+        ("AppTranslocation 示例/测试 工作台.app", true),
+        (
+            "T/AppTranslocation/A20BBC31-232D-41BA-AAFA-8408E3C4FE2D/d/测试 工作台.app",
+            false,
+        ),
+    ] {
+        let exe = root.join(folder).join("Contents/MacOS/manager");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"fixture").unwrap();
+        let command = format_safe_statusline_command(&exe);
+        if persistent {
+            assert!(command.unwrap().ends_with(CCA_STATUSLINE_MARKER));
+        } else {
+            let error = command.unwrap_err();
+            assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+            assert!(error.message.contains("应用程序"));
+        }
+    }
 }

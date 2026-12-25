@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isIP } from "node:net";
+import { pathToFileURL } from "node:url";
 import { apps, locales, parseUniqueJson } from "./pack-schema.mjs";
 import { channel, policy, isPreviousPayload } from "./compatibility-identity.mjs";
 import { ALLOWED_PLATFORMS, catalogEntry, catalogSource, SHA256_RE } from "../mirror-kit/scripts/lib/catalog-entry.mjs";
@@ -251,8 +252,7 @@ function sign() {
   console.log("Signed compatibility revision", release.revision, "with public key", key);
 }
 
-function verify(envelope, allowExpired = false) {
-  const raw = process.env.CCA_COMPATIBILITY_PUBLIC_KEY?.trim();
+function verify(envelope, allowExpired = false, raw = process.env.CCA_COMPATIBILITY_PUBLIC_KEY?.trim()) {
   check(raw && SHA256_RE.test(raw), "Set CCA_COMPATIBILITY_PUBLIC_KEY to the 32-byte hex public key");
   const key = crypto.createPublicKey({
     key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(raw, "hex").toString("base64url") },
@@ -267,7 +267,14 @@ function verify(envelope, allowExpired = false) {
   return release;
 }
 
-try {
+// Bundle verification must use the pinned key and a current signed release.
+export function verifyCurrentFeed(bytes, publicKey, url) {
+  validateUrl(url);
+  check(bytes.length <= limit && typeof publicKey === "string", "Expected a bounded feed and a public key");
+  return verify(json(bytes), false, publicKey);
+}
+
+function main() {
   if (command === "check-key" && !input) {
     checkKey();
   } else if (command === "keygen" && input && !output) {
@@ -282,7 +289,13 @@ try {
   } else {
     throw new Error("Expected keygen <private.pem> | sign|stage <release.json> <output> [--catalog file] [--manifest file] [--previous file] | verify <feed.json>");
   }
-} catch (error) {
-  console.error(error.message);
-  process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }

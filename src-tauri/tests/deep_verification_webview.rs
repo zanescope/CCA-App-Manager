@@ -7,7 +7,7 @@ mod desktop;
 mod loopback;
 
 use cca_app_manager_lib::{
-    audit_store::AuditStore, configure, coordinator::OperationCoordinator, path_guard::PathGuard,
+    audit_store::AuditStore, coordinator::OperationCoordinator, path_guard::PathGuard,
     process_guard::ProcessProbe, AppState, SharedStateRoot,
 };
 use serde_json::Value;
@@ -182,6 +182,30 @@ fn windows_verification_uses_native_budget_confirmation_and_report() {
     run_verification();
 }
 
+/// Both macOS WebView scenarios use an empty credential store, even when a
+/// developer runs the test from a session with an unlocked login keychain.
+#[cfg(target_os = "macos")]
+pub(crate) fn isolated_connections(
+    flavor: cca_app_manager_lib::flavor::BuildFlavor,
+) -> cca_app_manager_lib::connections::ConnectionIpcState {
+    use workbench::{ConnectionError, CredentialVault, SecretBytes};
+
+    struct EmptyVault;
+    impl CredentialVault for EmptyVault {
+        fn get(&self, _: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+            Ok(None)
+        }
+        fn put(&self, _: &str, _: &[u8]) -> Result<(), ConnectionError> {
+            panic!("unexpected vault put")
+        }
+        fn remove(&self, _: &str) -> Result<(), ConnectionError> {
+            panic!("unexpected vault remove")
+        }
+    }
+
+    cca_app_manager_lib::connections::ConnectionIpcState::new(flavor, Box::new(EmptyVault))
+}
+
 pub fn run_verification() {
     assert!(!tauri::is_dev(), "the WebView must load bundled assets");
     let temp = tempfile::tempdir().unwrap();
@@ -212,46 +236,87 @@ pub fn run_verification() {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.any_thread();
-    let app = configure(builder, state)
-        .setup(move |app| {
-            let builder = tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("M3B isolated verification")
-            .inner_size(1080., 760.)
-            .incognito(true);
-            #[cfg(windows)]
-            let builder = builder.data_directory(profile);
-            let window = builder.build()?;
-            let (endpoint, count, server) = loopback::start();
-            let count: Arc<AtomicUsize> = count;
-            thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    verify(&window, &endpoint, &count);
-                    server.join().unwrap();
-                    let runs = desktop::verify(&window);
-                    let record = fs::read_to_string(audit).unwrap();
-                    assert_eq!(record.matches("verify-evidence").count(), 1 + runs);
-                    assert!(!record.contains(loopback::KEY));
-                    assert!(!record.contains(desktop::CONTROL_KEY));
-                    assert!(!record.contains("fixture-private"));
-                }));
-                let _ = result_tx.send(result);
-                #[cfg(windows)]
-                let _ = window.close();
+    // A second Builder::setup would replace production progress event registration.
+    #[cfg(windows)]
+    let builder = cca_app_manager_lib::configure(builder, state);
+    #[cfg(target_os = "macos")]
+    let builder = cca_app_manager_lib::configure_with_connections(
+        builder,
+        state,
+        isolated_connections(cca_app_manager_lib::flavor::BuildFlavor::embedded().clone()),
+    );
+    let app = builder.build(context).unwrap();
+    #[cfg(target_os = "macos")]
+    let background = std::env::args().any(|arg| arg == "--background");
+    #[cfg(target_os = "macos")]
+    let app = if background {
+        let mut app = app;
+        app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+        app
+    } else {
+        app
+    };
+    let mut start = Some(move |app: &tauri::AppHandle| -> tauri::Result<()> {
+        let builder = tauri::WebviewWindowBuilder::new(
+            app,
+            "main",
+            tauri::WebviewUrl::App("index.html".into()),
+        )
+        .title("M3B isolated verification")
+        .inner_size(1080., 760.)
+        .incognito(true);
+        #[cfg(windows)]
+        let builder = builder.data_directory(profile);
+        #[cfg(target_os = "macos")]
+        let builder = if background {
+            builder.visible(false).focused(false)
+        } else {
+            builder
+        };
+        // WKWebView queues pre-navigation scripts without preserving their callbacks.
+        #[cfg(target_os = "macos")]
+        let (loaded, ready) = mpsc::channel();
+        #[cfg(target_os = "macos")]
+        let builder = builder.on_page_load(move |_, event| {
+            if matches!(event.event(), tauri::webview::PageLoadEvent::Finished) {
+                let _ = loaded.send(());
+            }
+        });
+        let window = builder.build()?;
+        let (endpoint, count, server) = loopback::start();
+        let count: Arc<AtomicUsize> = count;
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 #[cfg(target_os = "macos")]
-                {
-                    use tauri::Manager;
-                    window.app_handle().exit(0);
-                }
-            });
-            Ok(())
-        })
-        .build(context)
-        .unwrap();
-    assert_eq!(app.run_return(|_, _| {}), 0);
+                ready
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("WKWebView did not load bundled assets");
+                verify(&window, &endpoint, &count);
+                server.join().unwrap();
+                let runs = desktop::verify(&window);
+                let record = fs::read_to_string(audit).unwrap();
+                assert_eq!(record.matches("verify-evidence").count(), 1 + runs);
+                assert!(!record.contains(loopback::KEY));
+                assert!(!record.contains(desktop::CONTROL_KEY));
+                assert!(!record.contains("fixture-private"));
+            }));
+            let _ = result_tx.send(result);
+            #[cfg(windows)]
+            let _ = window.close();
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::Manager;
+                window.app_handle().exit(0);
+            }
+        });
+        Ok(())
+    });
+    let exit = app.run_return(move |app, event| {
+        if let tauri::RunEvent::Ready = event {
+            start.take().unwrap()(app).unwrap();
+        }
+    });
+    assert_eq!(exit, 0);
     if let Err(error) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
         std::panic::resume_unwind(error);
     }

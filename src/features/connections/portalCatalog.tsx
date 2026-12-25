@@ -54,11 +54,12 @@ export const CLAUDE_ACCOUNT_ENTRY = {
     "使用 Claude Desktop 标准版时，从左侧打开「Plugins → Add → Add custom connector」，粘贴地址并按提示授权。之后可从 Artifacts 打开账户面板，支持固定的账户可将面板固定到侧栏。",
 };
 
-export const MAC_SERVICES_ENTRY = {
-  name: "macOS「服务」菜单",
-  install:
-    "解压 ZIP，将包内 .workflow 放入 Mac 的 ~/Library/Services。回到目标客户端，在应用菜单的「服务」中选择切回官方订阅，再在管理器预览并确认。移除此工作流即可卸载。需要匹配发行版已注册 cca://。",
-};
+export function macServicesEntry(displayName: string) {
+  return {
+    name: "macOS「服务」菜单",
+    install: `解压 ZIP，将 .workflow 放入 Mac 的 ~/Library/Services。在目标客户端的「服务」菜单中选择「${displayName} · 预览切回官方」。请在管理器核对预览，确认后才会切换。移除此工作流即可卸载。需要匹配发行版已注册 cca://。`,
+  };
+}
 
 export function availableAction(action: PortalAction, client: PortalClient): boolean {
   return (

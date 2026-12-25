@@ -123,3 +123,33 @@ fn refuses_linked_or_public_dirs_and_leaves_link_targets_alone() {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Store::open(&root).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn nonprivate_cache_key_disables_persistence_without_touching_other_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("analysis");
+    let file = root.join("seal-v1.key");
+    let protected = ["backups/original", "tx/journal"].map(|entry| temp.path().join(entry));
+    for p in &protected {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"untouched").unwrap();
+    }
+    let first = Store::open(&root).unwrap();
+    first.store(&[1; 32], vec![1]);
+    assert_eq!(first.load(&[1; 32]).unwrap(), [1]);
+    drop(first);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let next = Store::open(&root).unwrap();
+    assert!(next.load(&[1; 32]).is_none());
+    next.store(&[2; 32], vec![2]);
+    assert!(!next.path(&[2; 32]).exists());
+    drop(next);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let reopened = Store::open(&root).unwrap();
+    assert_eq!(reopened.load(&[1; 32]).unwrap(), [1]);
+    for p in &protected {
+        assert_eq!(fs::read(p).unwrap(), b"untouched");
+    }
+}

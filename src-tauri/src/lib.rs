@@ -6,8 +6,17 @@ pub mod cli_helpers;
 mod codex_sidebar;
 pub mod commands;
 pub mod connections;
+#[cfg(test)]
+#[path = "../tests/support/desktop_scheme.rs"]
+mod desktop_scheme;
 pub mod flavor;
 pub mod local_portal;
+#[cfg(target_os = "macos")]
+mod macos_focus;
+#[cfg(target_os = "macos")]
+mod macos_quit;
+#[cfg(target_os = "macos")]
+pub use macos_quit::install as install_macos_quit_guard;
 pub mod portal;
 pub mod portal_account;
 #[cfg(any(cca_client_portal, test))]
@@ -69,6 +78,36 @@ pub fn evaluate_quit_block(state: &AppState) -> Option<workbench::QuitPolicy> {
         Some(policy)
     } else {
         None
+    }
+}
+
+/// Both AppKit and Tauri can request termination. Report the same policy to the UI.
+pub fn block_application_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    let Some(policy) = evaluate_quit_block(&app.state::<AppState>()) else {
+        return false;
+    };
+    let _ = app.emit("cca://quit-blocked", &policy);
+    true
+}
+
+/// Shared by the desktop application and the isolated native window tests.
+pub fn desktop_window_event<R: tauri::Runtime>(
+    window: &tauri::Window<R>,
+    event: &tauri::WindowEvent,
+) {
+    #[cfg(target_os = "macos")]
+    if matches!(
+        event,
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(true)
+    ) {
+        macos_focus::restore(window);
+    }
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let state = window.state::<AppState>();
+        if let Some(policy) = evaluate_quit_block(&state) {
+            api.prevent_close();
+            let _ = window.emit("cca://quit-blocked", &policy);
+        }
     }
 }
 
@@ -150,15 +189,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
                 });
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<AppState>();
-                if let Some(policy) = evaluate_quit_block(&state) {
-                    api.prevent_close();
-                    let _ = window.emit("cca://quit-blocked", &policy);
-                }
-            }
-        })
+        .on_window_event(desktop_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::scan_all_apps,
             commands::reconcile_client_compatibility,
@@ -185,6 +216,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::check_app_processes,
             commands::close_app_processes,
             commands::get_builtin_pack_summaries,
+            commands::get_localization_terms,
             commands::get_active_pack_summaries,
             commands::sync_remote_i18n_packs,
             commands::clear_override_i18n_packs,
@@ -301,8 +333,12 @@ pub fn run() {
     let app = configure_with_connections(builder, state, connections)
         .build(context)
         .expect("error while building CCA-App-Manager");
+    #[cfg(target_os = "macos")]
+    install_macos_quit_guard(app.handle()).expect("unable to install native quit guard");
     #[cfg(cca_client_portal)]
     let mut sidebar = sidebar_bridge::start(app.handle());
+    #[cfg(target_os = "macos")]
+    let mut mac_opens = protocol_activation::MacOpenBatch::default();
     app.run(move |app_handle, event| {
         #[cfg(cca_client_portal)]
         match &event {
@@ -319,14 +355,13 @@ pub fn run() {
             _ => {}
         }
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Opened { ref urls } = event {
-            protocol_activation::opened(app_handle, urls);
+        if let tauri::RunEvent::Opened { urls } = event {
+            mac_opens.receive(app_handle, urls);
+            return;
         }
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
-            let state = app_handle.state::<AppState>();
-            if let Some(policy) = evaluate_quit_block(&state) {
+            if block_application_exit(app_handle) {
                 api.prevent_exit();
-                let _ = app_handle.emit("cca://quit-blocked", &policy);
             }
         }
     });

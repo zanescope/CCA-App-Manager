@@ -1,7 +1,14 @@
 import type { LocalizationController } from "./useLocalization";
-import type { AllAppsScanReport, ClientCompatibility, CompatibilityReport, TargetApp } from "../../shared/ipc";
+import type { AllAppsScanReport, ClientCompatibility, CodexLocalizeResult, CompatibilityReport, TargetApp } from "../../shared/ipc";
 
 export type ClientKey = TargetApp;
+
+export function codexLanguageWarning(result: CodexLocalizeResult | null) {
+  if (!result) return;
+  if (result.localeStatus === "skipped-user-modified") return "modified";
+  if (result.localeStatus === "disabled") return "disabled";
+  if (result.i18nGate?.status === "missing" && result.menuStats.replacedCount === 0) return "unverified";
+}
 
 export function currentCompatibility(
   client: ClientKey, scan: AllAppsScanReport | null, report?: CompatibilityReport | null,
@@ -149,10 +156,14 @@ export function localizationAction(
   const blocked = compatibility?.localization === "blocked";
   const unsupported = !autoPortable && compatibility?.localization === "unsupported";
   const canLocalize = target.canLocalize && !blocked && !unsupported;
-  const localizationHint = blocked
+  const referenceClient = target.detected && isMacOs(scan?.os) && client !== "codex" &&
+    !target.isLocalized && (blocked || unsupported) ? client : null;
+  const localizationHint = referenceClient
+    ? client === "antigravity" ? "优先使用应用内语言设置" : "保留原版，可离线查词"
+    : blocked
     ? "当前版本汉化受限，请查看「版本兼容性」"
     : unsupported ? "当前版本暂不支持汉化" : undefined;
-  return { ...target, canLocalize, localizationHint, busyKey, runLocalize };
+  return { ...target, canLocalize, referenceClient, localizationHint, busyKey, runLocalize };
 }
 
 export function clientLaunchInfo(

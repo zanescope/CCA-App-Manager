@@ -14,6 +14,19 @@ const {setTimeout:wait}=require('node:timers/promises');
 test('Codex account portal masks native results before and after probes and rechecks the active route',async t=>{
   const original=process.env.LOCALAPPDATA;
   const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'cca-codex-portal-fixture-'));
+  let server;
+  t.after(async ()=>{
+    try {
+      if(server?.listening){
+        server.closeAllConnections();
+        await new Promise(resolve=>server.close(resolve));
+      }
+    } finally {
+      if(original===undefined)delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA=original;
+      await fs.rm(tmp,{recursive:true,force:true});
+    }
+  });
   const shared=path.join(tmp,'CCA-Shared-State');
   await fs.mkdir(shared);
   const preference=path.join(shared,'privacy-mode.json');
@@ -21,7 +34,7 @@ test('Codex account portal masks native results before and after probes and rech
   process.env.LOCALAPPDATA=tmp;
   const key='cca-fixture-isolated-key';
   let status='valid', calls=0;
-  const server=http.createServer((req,res)=>{
+  server=http.createServer((req,res)=>{
     assert.equal(req.headers.authorization,'Bearer '+key);
     calls++;
     if(status==='offline'){ req.socket.destroy(); return; }
@@ -39,12 +52,6 @@ test('Codex account portal masks native results before and after probes and rech
     res.end(JSON.stringify(payload));
   });
   await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject));
-  t.after(async ()=>{
-    server.closeAllConnections();
-    await new Promise(resolve=>server.close(resolve));
-    if(original===undefined)delete process.env.LOCALAPPDATA;
-    else process.env.LOCALAPPDATA=original;
-  });
   let handler;
   const load=Module._load;
   Module._load=function(id,...args){

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ChineseReference } from "./ChineseReference";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport, ClientCompatibility } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
@@ -34,7 +35,7 @@ export function ClientLocalizationCard({
   }, [client]);
   const { handleRestore } = actions;
   const {
-    detected, installRoot, asarPath, hasBackup, autoPortable, canLocalize, canRestore, localizationHint, busyKey, runLocalize,
+    detected, installRoot, asarPath, hasBackup, autoPortable, canLocalize, canRestore, referenceClient, localizationHint, busyKey, runLocalize,
   } = localizationAction(client, scan, actions, compatibility);
   const backupPending = isBackupPending(client, scan);
   const locale = actions.packLocales?.[client];
@@ -141,15 +142,19 @@ export function ClientLocalizationCard({
 
         {detected && (
           <div className="step-inline-actions">
-            <BusyButton
-              busyKey={busyKey}
-              className="btn btn-primary step-cta-btn"
-              disabled={!canLocalize}
-              title={localizationHint}
-              onAction={runLocalize}
-            >
-              一键汉化
-            </BusyButton>
+            {referenceClient ? (
+              <ChineseReference key={referenceClient} client={referenceClient} locale={locale} className="btn btn-primary step-cta-btn" />
+            ) : (
+              <BusyButton
+                busyKey={busyKey}
+                className="btn btn-primary step-cta-btn"
+                disabled={!canLocalize}
+                title={localizationHint}
+                onAction={runLocalize}
+              >
+                一键汉化
+              </BusyButton>
+            )}
             {packMenuItem.length > 0 && (
               <StepMoreMenu
                 ariaLabel="更多汉化操作"

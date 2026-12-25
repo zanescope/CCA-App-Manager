@@ -239,6 +239,7 @@ pub fn verify(window: &WebviewWindow) -> usize {
     pending.set_nonblocking(true).unwrap();
     let mut held = None;
     let args = json!({
+        "nativeTick": cfg!(target_os = "macos"),
         "pending":format!("http://{}/waiting", pending.local_addr().unwrap()),
         "target":format!("http://{}",target.local_addr().unwrap()), "key":loopback::KEY,
         "control":format!("http://{}/control",control.local_addr().unwrap()), "controlKey":CONTROL_KEY
@@ -269,8 +270,14 @@ pub fn verify(window: &WebviewWindow) -> usize {
     window.eval(format!("({script})({args})")).unwrap();
     let until = Instant::now() + Duration::from_secs(165);
     let mut stage = String::new();
+    // Drive the test from the existing native poll when WebKit throttles timers.
+    let poll = if cfg!(target_os = "macos") {
+        r#"(window.dispatchEvent(new Event("cca-verification-tick")), window.__verificationTest || null)"#
+    } else {
+        "window.__verificationTest || null"
+    };
     let state = loop {
-        let s = evaluate(window, "window.__verificationTest || null");
+        let s = evaluate(window, poll);
         let name = s["stage"].as_str().unwrap_or("starting");
         if stage != name {
             stage = name.to_string();

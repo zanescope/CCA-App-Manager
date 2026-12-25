@@ -16,6 +16,7 @@ import {
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
+import { isMacOs } from "../localization/clientMetadata";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { portalBusyKey as buildPortalBusyKey, toConnectionClient } from "./clientIdentity";
@@ -110,7 +111,11 @@ export function ClientPortalPage({
   const isWindowsHost = scan?.os === "windows";
   const codexSetupAvailable = canConfigureCodexSidebar && activeClient === "codex";
   const showCodexSetup = codexSetupAvailable && packageChoice === null;
-  const presentation = packageChoice ?? (activeClient === "claude" && portal.claudeAppMcpUrl ? "sidebar" : "");
+  const mac = isMacOs(scan?.os);
+  const defaultSidebar =
+    (mac && activeClient === "codex" && portal.presentations?.codex === "sidebar") ||
+    (activeClient === "claude" && portal.claudeAppMcpUrl);
+  const presentation = packageChoice ?? (defaultSidebar ? "sidebar" : "");
 
   const resetExportFeedback = () => {
     feedbackVersion.current++;
@@ -309,6 +314,7 @@ export function ClientPortalPage({
       )}
 
       <PortalInstallSection
+        mac={mac}
         portal={portal}
         activeClient={activeClient}
         presentation={presentation}

@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, posix, win32 } from "node:path";
+import { dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 
@@ -109,7 +109,101 @@ export function examine(app, paths, before) {
   return { stats, files };
 }
 
+// Codex uses either state_5.sqlite or sqlite/state_5.sqlite. Compare the committed
+// thread index, not the database bytes, which also change on a WAL checkpoint.
+function readThreadIndex(DatabaseSync, file) {
+  function exists(path) {
+    const item = lstatSync(path, { throwIfNoEntry: false });
+    if (item && !item.isFile()) throw new Error("Expected a regular database file");
+    return !!item;
+  }
+  if (linkedAncestor(file)) throw new Error("Linked database root");
+  const present = exists(file);
+  const wal = exists(file + "-wal");
+  const shm = exists(file + "-shm");
+  if (exists(file + "-journal") || wal !== shm || (!present && wal)) {
+    throw new Error("Inconsistent sidecars");
+  }
+  if (!present) return null;
+
+  // Opening a clean WAL-mode DB with mode=ro alone can create -shm and -wal.
+  // A live WAL, in contrast, must be consulted for the latest committed rows.
+  const uri = pathToFileURL(file).href + (wal ? "?mode=ro" : "?mode=ro&immutable=1");
+  const db = new DatabaseSync(uri, { readOnly: true });
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
+    if (db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok") {
+      throw new Error("Invalid database");
+    }
+    const records = new Map();
+    let archived = 0;
+    const rows = db.prepare("SELECT id, rollout_path, archived FROM main.threads");
+    for (const row of rows.iterate()) {
+      if (typeof row.id !== "string" || !row.id || typeof row.rollout_path !== "string" ||
+          !row.rollout_path || ![0, 1].includes(row.archived)) throw new Error("Invalid thread");
+      const key = createHash("sha256").update(row.id).digest("hex");
+      if (records.has(key)) throw new Error("Duplicate thread");
+      const value = JSON.stringify([row.rollout_path, row.archived]);
+      records.set(key, createHash("sha256").update(value).digest("hex"));
+      archived += row.archived;
+    }
+    if (!records.size || wal !== exists(file + "-wal") || shm !== exists(file + "-shm")) {
+      throw new Error("Empty or unstable database");
+    }
+    return { records, archived };
+  } finally {
+    db.close();
+  }
+}
+
+export async function examineCodexDatabases(home, before) {
+  if (!home || !isAbsolute(home)) throw new Error("Expected an absolute CODEX_HOME");
+  const { DatabaseSync } = await import("node:sqlite");
+  const indexes = new Map();
+  const stats = { app: "codex-sqlite", databases: 0, threads: 0, archived: 0, errors: 0 };
+  if (before) Object.assign(stats, { missing: 0, changed: 0, added: 0 });
+  for (const name of ["state_5.sqlite", "sqlite/state_5.sqlite"]) {
+    const old = before?.get(name);
+    try {
+      const current = readThreadIndex(DatabaseSync, join(home, name));
+      if (!current) {
+        if (old) stats.missing += old.size;
+        continue;
+      }
+      const { records, archived } = current;
+      indexes.set(name, records);
+      stats.databases++;
+      stats.threads += records.size;
+      stats.archived += archived;
+      if (before) {
+        for (const [key, hash] of old ?? []) {
+          if (!records.has(key)) stats.missing++;
+          else if (records.get(key) !== hash) stats.changed++;
+        }
+        for (const key of records.keys()) if (!old?.has(key)) stats.added++;
+      }
+    } catch {
+      stats.errors++;
+    }
+  }
+  if (!stats.databases && !stats.errors && !stats.missing) stats.errors++;
+  return { stats, indexes };
+}
+
 async function main() {
+  const flags = process.argv.slice(2);
+  if (flags.length > 1 || (flags.length && flags[0] !== "--codex-sqlite")) {
+    throw new Error("Unexpected argument");
+  }
+  const checkDatabases = flags.length === 1;
+  async function reportDatabases(before) {
+    const { stats, indexes } = await examineCodexDatabases(process.env.CODEX_HOME, before);
+    console.log(JSON.stringify(stats));
+    if (stats.errors || stats.missing || stats.changed) process.exitCode = 1;
+    return indexes;
+  }
+  const indexes = checkDatabases ? await reportDatabases() : undefined;
+  if (process.exitCode) return;
   const packageNames = [];
   if (process.platform === "win32") {
     const packages = join(process.env.LOCALAPPDATA, "Packages");
@@ -130,6 +224,7 @@ async function main() {
     return files;
   }
   const baseline = new Map(Object.entries(roots).map(([app, paths]) => [app, report(app, paths)]));
+  if (process.exitCode) return;
   const input = createInterface({ input: process.stdin, output: process.stdout });
   try {
     await input.question("Baseline ready. Press Enter after acceptance.\n");
@@ -137,6 +232,7 @@ async function main() {
     input.close();
   }
   for (const [app, paths] of Object.entries(roots)) report(app, paths, baseline.get(app));
+  if (checkDatabases) await reportDatabases(indexes);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

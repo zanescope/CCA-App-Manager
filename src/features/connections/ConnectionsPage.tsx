@@ -23,6 +23,7 @@ import {
   type Flavor,
 } from "./ProviderFields";
 import { useFlavor } from "../../app/FlavorContext";
+import { privacyShortcut } from "../../app/useDesktopShortcuts";
 import { EyeIcon, RefreshIcon } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
@@ -350,6 +351,7 @@ function ConnectionPanel({
   });
 
   const primaryBtnClass = "btn btn-primary step-cta-btn";
+  const dismissLabel = pendingImport?.kind === "provider" ? "关闭导入" : "取消请求";
 
   const balance =
     vm.balanceEnabled &&
@@ -425,7 +427,7 @@ function ConnectionPanel({
             <span>请在变更预览中核对目标主机。</span>
           )}
           {!vm.allowPreview && vm.pending && (
-            <p className="m-0">请关闭导入，先处理上次未完成的切换。</p>
+            <p className="m-0">请点击「{dismissLabel}」，先处理上次未完成的切换。</p>
           )}
           {vm.savedPortal && !vm.pending && !vm.statusError && vm.status && !vm.savedPortalReady && (
             <p className="m-0">
@@ -456,7 +458,7 @@ function ConnectionPanel({
                 disabled={vm.mutating}
                 onClick={() => finishImport()}
               >
-                关闭导入
+                {dismissLabel}
               </button>
             </div>
           )}
@@ -497,11 +499,17 @@ function ConnectionPanel({
             <>
               <div className="field">
                 {profileHeading}
+                {privacyMode && (
+                  <span id="connection-privacy-hint" className="inline-tip">
+                    在顶部关闭隐私模式（{privacyShortcut(os)}），即可编辑名称和模型。
+                  </span>
+                )}
                 <input
                   id="connection-profile-name"
+                  aria-describedby={privacyMode ? "connection-privacy-hint" : undefined}
                   autoComplete="off"
                   maxLength={120}
-                  placeholder={privacyMode ? "已隐藏" : "留空时使用接口域名和模型"}
+                  placeholder={privacyMode ? "名称已隐藏" : "留空时使用接口域名和模型"}
                   disabled={vm.mutating || privacyMode}
                   value={privacyMode ? "" : vm.profileName}
                   onChange={(event) => vm.changeProfileName(event.target.value)}

@@ -1878,6 +1878,66 @@ test("a failed MSIX recovery still refreshes the already created portable copy",
   expect(refreshAll).toHaveBeenCalledWith(true);
 });
 
+test.each([
+  ["skipped-user-modified", "patched", "保留当前选择"],
+  ["disabled", "patched", "未写入语言设置"],
+  ["applied", "missing", "未检测到可调整的语言开关"],
+  ["already-applied", "already-enabled", "无需重复替换"],
+])("Codex localization reports %s / %s accurately for either install path", async (localeStatus, status, text) => {
+  const onStatus = vi.fn();
+  let actions;
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll: vi.fn(async () => {}) });
+    return null;
+  }
+  ipc.localizeCodex.mockResolvedValue({
+    localeStatus, i18nGate: { status }, menuStats: { replacedCount: 0 },
+  });
+  ipc.prepareCodexPortableCopy.mockResolvedValue({
+    asarPath: "portable/app.asar", destRoot: "portable", appVersion: "26.1212.42035",
+  });
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  for (const run of [
+    () => actions.handleLocalizeCodex("portable/app.asar", "portable"),
+    () => actions.handleOneClickLocalizeMsixCodex("store"),
+  ]) {
+    await act(async () => run());
+    const [message, options] = onStatus.mock.lastCall;
+    expect(message).toContain(text);
+    expect(message).not.toMatch(/汉化完成|替换 0/);
+    if (status !== "already-enabled") expect(options).toMatchObject({ level: "warning", persist: true });
+  }
+});
+
+test.each([
+  ["skipped-user-modified", "patched", "保留当前选择"],
+  ["disabled", "patched", "未写入语言设置"],
+  ["applied", "missing", "未检测到可调整的语言开关"],
+  ["already-applied", "missing", "未检测到可调整的语言开关"],
+])("Codex macOS keeps the manifest notice with %s / %s", async (localeStatus, status, text) => {
+  const onStatus = vi.fn();
+  let actions;
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll: vi.fn(async () => {}) });
+    return null;
+  }
+  ipc.localizeCodex.mockResolvedValue({
+    localeStatus, i18nGate: { status }, menuStats: { replacedCount: 0, alreadyLocalizedCount: 278 },
+  });
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  for (const name of ["Codex", "ChatGPT"]) {
+    const app = `/Applications/${name}.app`;
+    await act(async () => actions.handleLocalizeCodex(`${app}/Contents/Resources/app.asar`, app));
+    const [message, options] = onStatus.mock.lastCall;
+    expect(message).toContain(text);
+    expect(message.match(/macOS 保留应用包内置插件清单原文。/g)).toHaveLength(1);
+    expect(message).not.toMatch(/汉化完成|替换 0/);
+    expect(options).toMatchObject({ level: "warning", persist: true });
+  }
+  await act(async () => actions.handleLocalizeCodex("C:/Codex/resources/app.asar", "C:/Codex"));
+  expect(onStatus.mock.lastCall[0]).not.toContain("macOS");
+});
+
 test("Codex localization reports sealed plugin manifests only for macOS applications", async () => {
   const onStatus = vi.fn();
   const refreshAll = vi.fn(async () => {});
@@ -3005,4 +3065,77 @@ test.each(["switch client", "dismiss preview"])("DeepCleanSection discards a pen
     await Promise.resolve();
   });
   expect(handlePreviewDeepClean).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["dock", LocalizationPage],
+  ["sidebar", SidebarAppManagementPage],
+])("%s offers read-only Chinese help on restricted Mac apps without sending the search", async (_, Page) => {
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null });
+  const scan = {
+    os: "macos", arch: "aarch64", codex: { detected: false, notes: [] },
+    claude: { detected: true, installKind: "macos-app", installRoot: "/fixture/Claude.app", appAsarPath: "app.asar", notes: [] },
+    antigravity: { detected: true, installKind: "macos-app", installRoot: "/fixture/Antigravity.app", asarPath: "app.asar", notes: [] },
+  };
+  const report = { clients: ["claude", "antigravity"].map(app =>
+    ({ app, matchKind: "blocked", localization: "blocked", plugin: "unsupported" })) };
+  function Harness({ client }) {
+    const actions = useLocalization({ onStatus: vi.fn(), refreshAll: vi.fn() });
+    return <Page scan={scan} privacyMode={false} actions={actions} selectedClient={client}
+      lifecycle={{ compatibility: { report, check: vi.fn() } }} />;
+  }
+  const view = client => <FlavorProvider><BusyProvider><Harness client={client} /></BusyProvider></FlavorProvider>;
+  const button = text => [...container.querySelectorAll("button")].find(b => b.textContent.trim() === text);
+  const modal = () => document.body.querySelector("dialog.language-reference");
+  const lookup = text => act(async () => {
+    const el = modal().querySelector("input");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, text);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  ipc.getLocalizationTerms.mockResolvedValue([
+    {source:"Open Settings",target:"打开设置"}, {source:"Settings",target:"设置"},
+    {source:"Preview",target:"预览"},
+  ]);
+  await act(async () => root.render(view("claude")));
+  expect(ipc.getLocalizationTerms).not.toHaveBeenCalled();
+  expect(button("一键汉化")).toBeUndefined();
+  await act(async () => button("中文对照").click());
+  expect(modal().open).toBe(true);
+  await lookup("  SETtings ");
+  expect(modal().querySelector("dd").textContent).toBe("设置");
+  await lookup("预览");
+  expect(modal().querySelector("dt").textContent).toBe("Preview");
+  await lookup("unmatched local term");
+  expect(modal().textContent).toContain("未找到");
+  expect(ipc.getLocalizationTerms.mock.calls).toEqual([["claude", "zh-CN"]]);
+  const escape = isComposing => act(async () => {
+    modal().querySelector("input").dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true, isComposing,
+    }));
+  });
+  await escape(true);
+  expect(modal().open).toBe(true);
+  await escape(false);
+  expect(modal()).toBeNull();
+  await act(async () => button("中文对照").click());
+  expect(modal().querySelector("input").value).toBe("");
+  await act(async () => modal().querySelector("button").click());
+  expect(modal()).toBeNull();
+  await act(async () => root.render(view("antigravity")));
+  ipc.getLocalizationTerms.mockRejectedValueOnce(new Error("private exception"));
+  await act(async () => button("中文设置").click());
+  expect(modal().textContent).toContain("Appearance → Language");
+  expect(modal().textContent).toContain("加载失败");
+  expect(modal().textContent).not.toContain("private exception");
+  expect(modal().querySelector("input").value).toBe("");
+  await act(async () => modal().dispatchEvent(new Event("cancel", { cancelable:true })));
+  expect(modal()).toBeNull();
+  expect(ipc.localizeClaude).not.toHaveBeenCalled();
+  expect(ipc.localizeAntigravity).not.toHaveBeenCalled();
+  expect(ipc.syncRemoteI18nPacks).not.toHaveBeenCalled();
+  scan.os = "windows";
+  await act(async () => root.render(view("claude")));
+  expect(button("中文对照")).toBeUndefined();
+  expect(button("一键汉化").disabled).toBe(true);
 });

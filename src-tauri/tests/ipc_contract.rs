@@ -68,6 +68,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("check_app_processes", "app"),
     ("close_app_processes", "app installRoot?"),
     ("get_builtin_pack_summaries", ""),
+    ("get_localization_terms", "app locale?"),
     ("get_active_pack_summaries", ""),
     (
         "sync_remote_i18n_packs",

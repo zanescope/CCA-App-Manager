@@ -1,9 +1,14 @@
 // Executed by the opt-in Tauri WebView integration test against bundled assets.
 // Drive rendered controls only. The real IPC, HTTP transport and audit log stay active.
-async ({ target, control, key, controlKey, pending }) => {
+async ({ target, control, key, controlKey, pending, nativeTick }) => {
   const state = window.__verificationTest = { stage: "start", runs: 0, expected: 0, cards: 0, dock: [innerWidth, innerHeight] };
   const assert = (ok, why) => { if (!ok) throw new Error(why); };
-  const tick = () => new Promise(resolve => setTimeout(resolve, 25));
+  // Background WKWebView may coalesce a 25 ms timer to a full second.
+  // Only advance the driver. The application and its timers are unchanged.
+  const tick = () => new Promise(resolve => {
+    if (nativeTick) window.addEventListener("cca-verification-tick", resolve, { once: true });
+    else setTimeout(resolve, 25);
+  });
   const visible = el => el?.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
   const all = sel => [...document.querySelectorAll(sel)].filter(visible);
   const one = sel => all(sel)[0];
@@ -168,13 +173,13 @@ async ({ target, control, key, controlKey, pending }) => {
     state.cancelling = false;
   };
   const mask = async () => {
-    const toggle = () => one('button[title*="Ctrl+Shift+P"]');
-    await click(toggle, "privacy on");
+    // The shortcut in the tooltip varies by platform. Require the expected initial state.
+    await click(() => one('button[title^="隐私模式："][aria-pressed="false"]'), "privacy on");
     await wait(() => base().value === "https://***", "masked URL");
     assert(base().disabled && input("模型标识").value === "***", "editable hidden fields");
     assert(!report().textContent.includes("127.0.0.1") && !report().textContent.includes("wrong-block"), "unmasked report");
     assert(report().innerText.includes(unknown) && report().innerText.includes("HTTP 400"), "privacy removed evidence");
-    await click(toggle, "privacy off");
+    await click(() => one('button[title^="隐私模式："][aria-pressed="true"]'), "privacy off");
     await wait(() => report()?.textContent.includes("127.0.0.1"), "restored records");
     safe();
   };

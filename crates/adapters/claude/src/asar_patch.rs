@@ -41,6 +41,16 @@ pub struct ClaudeDualAsarPatchPlan {
     pub pack_sha256: String,
 }
 
+const ION_CATALOG_UNAVAILABLE: &str = "i18n-unavailable:i18n/en-US.json";
+
+impl ClaudeDualAsarPatchPlan {
+    pub fn ion_catalog_unavailable(&self) -> bool {
+        self.analysis_degradations
+            .iter()
+            .any(|reason| reason == ION_CATALOG_UNAVAILABLE)
+    }
+}
+
 fn claude_js_options() -> JsPatchOptions<'static> {
     JsPatchOptions {
         extra_structural_props: &["aria-keyshortcuts"],
@@ -183,7 +193,17 @@ fn patch_json_i18n_catalog(
     args: &JsonCatalogPatchArgs<'_>,
     target: &mut JsonCatalogTarget<'_>,
 ) -> Result<()> {
-    let Some(mut catalog) = read_embedded_json_object(parsed, args.target_rel_path) else {
+    let catalog = read_embedded_json_object(parsed, args.target_rel_path);
+    // Some Ion builds ship the small dynamic catalog without the main English
+    // messages. Never use unrelated translations as the source for replacements.
+    if args.target_rel_path == "i18n/en-US.json"
+        && (parsed.entry(args.target_rel_path).is_some()
+            || parsed.entry("i18n/dynamic/en-US.json").is_some())
+        && catalog.as_ref().is_none_or(|entries| entries.is_empty())
+    {
+        target.diagnostics.push(ION_CATALOG_UNAVAILABLE.to_owned());
+    }
+    let Some(mut catalog) = catalog else {
         return Ok(());
     };
     let mut sibling = args
@@ -2792,6 +2812,34 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
     }
 
     #[test]
+    fn dynamic_messages_do_not_mask_an_unavailable_main_ion_catalog() {
+        let mut app = AsarFixtureBuilder::new();
+        app.with_package_version("@ant/desktop", "19.56994.1")
+            .add_text("resources/i18n/en-US.json", r#"{"DQTgg21B7g":"Show App"}"#);
+        let (app, _) = app.build_bytes().unwrap();
+        let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+        for source in [None, Some(""), Some("{"), Some("[]"), Some("{}")] {
+            let mut ion = AsarFixtureBuilder::new();
+            ion.add_text("i18n/ja-JP.json", r#"{"sample":"設定"}"#)
+                .add_text("i18n/dynamic/en-US.json", r#"{"abc1234567":"Try again"}"#);
+            if let Some(raw) = source {
+                ion.add_text("i18n/en-US.json", raw);
+            }
+            let (ion, _) = ion.build_bytes().unwrap();
+            let plan = build_claude_asar_patch_plan(&app, Some(&ion), &pack).unwrap();
+            assert!(plan.ion_catalog_unavailable());
+            assert!(plan
+                .patched_secondary_entries
+                .iter()
+                .any(|x| x.starts_with("i18n/dynamic/")));
+            assert!(!plan
+                .patched_secondary_entries
+                .iter()
+                .any(|x| x == "i18n/zh-Hans.json"));
+        }
+    }
+
+    #[test]
     fn merges_official_app_i18n_catalogs_and_patches_ion_json_idempotently() {
         let mut primary = AsarFixtureBuilder::new();
         primary
@@ -2825,6 +2873,7 @@ console.log(JSON.stringify([items[k] ?? null, Object.hasOwn(items, k), menu.labe
         let zh_cn = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
         let plan1 =
             build_claude_asar_patch_plan(&primary_bytes, Some(&secondary_bytes), &zh_cn).unwrap();
+        assert!(!plan1.ion_catalog_unavailable());
         assert_eq!(plan1.primary_stats.replaced_count, 3);
         assert_eq!(
             plan1.patched_primary_entries,

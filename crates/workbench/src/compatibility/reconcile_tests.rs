@@ -295,8 +295,50 @@ fn recovery_revalidates_selection_under_lock_and_does_not_leak_into_manual_calls
 }
 
 #[test]
-fn language_only_upgrade_defers_while_busy_and_recovers_once_without_plugin() {
+fn language_only_upgrade_respects_the_embedded_channel() {
     let mut f = Fixture::new();
+    // A custom build re-reads its signed feed under the installation lock.
+    // A fresh cache has no verified revision and must not be treated as opt-out.
+    f.feed = compatibility_feed::load(&f.coord);
+    let configured = option_env!("CCA_COMPATIBILITY_URL").is_some_and(|url| !url.is_empty());
+    assert_eq!(f.feed.configured, configured);
+    assert_eq!(f.feed.revision, 0);
+    if configured {
+        assert_missing_release_defers(&mut f);
+    } else {
+        assert_language_only_recovery(f);
+    }
+}
+
+fn assert_missing_release_defers(f: &mut Fixture) {
+    f.localize();
+    f.upgrade("2.41.1");
+    let original = fs::read(&f.target.primary_asar).unwrap();
+    let before = f.coord.audit_store.list().unwrap().len();
+    for busy in [true, false] {
+        let (changed, status) = f.inspect("2.41.1", busy);
+        assert!(!changed && status.localization == "deferred", "{status:?}");
+        assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+    }
+    assert_eq!(f.coord.audit_store.list().unwrap().len(), before);
+}
+
+#[tokio::test]
+#[ignore = "downloads the configured signed release and packs over HTTPS"]
+async fn signed_channel_language_only_recovery() {
+    let mut f = Fixture::new();
+    f.coord.flavor_id = std::env::var("CCA_TEST_COMPATIBILITY_FLAVOR").unwrap();
+    f.feed = compatibility_feed::load(&f.coord);
+    assert!(f.feed.configured && f.feed.revision == 0);
+    let synced = compatibility_feed::sync(&f.coord, true).await.unwrap();
+    assert!(synced.revision > 0 && synced.warning.is_none());
+    f.feed = compatibility_feed::load(&f.coord);
+    assert_eq!(f.feed.revision, synced.revision);
+    println!("reopened signed revision {}", f.feed.revision);
+    assert_language_only_recovery(f);
+}
+
+fn assert_language_only_recovery(mut f: Fixture) {
     f.localize();
     f.upgrade("2.41.1");
     let original = fs::read(&f.target.primary_asar).unwrap();
@@ -314,6 +356,23 @@ fn language_only_upgrade_defers_while_busy_and_recovers_once_without_plugin() {
     );
     let (changed, status) = f.inspect("2.41.1", false);
     assert!(!changed && status.localization == "installed");
+    f.coord
+        .execute_guarded_antigravity_restore(
+            &f.target,
+            &tx_engine::next_tx_id("restore"),
+            false,
+            None,
+            &Signed,
+            &Processes(false),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+    f.upgrade("2.41.2");
+    assert!(!f.inspect("2.41.2", false).0);
+    assert_eq!(
+        fs::read(&f.target.primary_asar).unwrap(),
+        fixture::antigravity_asar("2.41.2")
+    );
 }
 
 #[test]

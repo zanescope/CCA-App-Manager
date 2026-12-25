@@ -1482,6 +1482,23 @@ fn claude_desktop_switches_only_its_gateway_and_selectors_preserving_cookies_and
         .unwrap()
         .push(serde_json::json!({"id":"other-local-entry","name":"Later"}));
     fs::write(&meta, serde_json::to_vec(&index).unwrap()).unwrap();
+    // Dropping a switch-to-official preview must preserve the active 3p
+    // selection and the client's own opaque rewrite of the gateway key.
+    let files = [
+        &config, &meta, &gateway, &foreign, &history, &session, &cookies,
+    ];
+    let snapshot = || files.map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    let preview = e
+        .preview(&f.home, Client::ClaudeDesktop, official())
+        .unwrap();
+    assert!(!preview.synchronize_history);
+    assert!(!preview.fields.is_empty());
+    drop(preview);
+    assert!(
+        snapshot() == before,
+        "discarded preview changed desktop data"
+    );
     for selection in [official(), Selection::SavedProvider, official()] {
         let expected = if matches!(selection, Selection::Official(_)) {
             Slot::Official
@@ -2739,4 +2756,285 @@ fn desktop_plugin_and_workbench_share_routes_and_code_history() {
             .from,
         Slot::Official
     );
+}
+
+#[test]
+fn antigravity_retains_the_active_profile_when_the_vault_is_unavailable() {
+    struct Unavailable<'a> {
+        vault: &'a Vault,
+        readable: bool,
+    }
+
+    impl CredentialVault for Unavailable<'_> {
+        fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+            if self.readable {
+                self.vault.get(id)
+            } else {
+                Err(ConnectionError::Vault("locked".into()))
+            }
+        }
+        fn put(&self, _: &str, _: &[u8]) -> Result<(), ConnectionError> {
+            Err(ConnectionError::Vault("write denied".into()))
+        }
+        fn remove(&self, _: &str) -> Result<(), ConnectionError> {
+            Err(ConnectionError::Vault("delete denied".into()))
+        }
+    }
+
+    for protocol in ["openai", "genai"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        fs::create_dir_all(&f.home).unwrap();
+        let path = f.home.join("config.json");
+        let original = br#"{"skills":["fixture"],"models":{"defaultModelId":"original"}}"#;
+        fs::write(&path, original).unwrap();
+        let client = Client::Antigravity;
+        let p = ProviderProfile {
+            wire_protocol: Some(protocol.into()),
+            ..profile()
+        };
+        let provider = Selection::Provider(&p, KEY);
+        let unavailable = |readable, selection| {
+            let denied = Unavailable {
+                vault: &f.vault,
+                readable,
+            };
+            let e = ConnectionEngine {
+                vault: &denied,
+                ..f.engine()
+            };
+            let result = e.preview(&f.home, client, selection).and_then(|preview| {
+                e.confirm(&f.home, client, selection, &preview.confirmation, CLOSED)
+            });
+            assert!(matches!(result, Err(ConnectionError::Vault(_))));
+        };
+        for readable in [false, true] {
+            unavailable(readable, provider);
+            assert_file(&path, original);
+            assert!(f.audit.0.borrow().is_empty());
+            for _ in 0..2 {
+                assert_eq!(
+                    f.engine().recover(&f.home, client, CLOSED).unwrap(),
+                    Slot::Official
+                );
+            }
+            assert_file(&path, original);
+        }
+
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, provider),
+            Slot::Provider
+        );
+        let mut live: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // The Mac client populates these fields on first launch.
+        live["plugins"] = serde_json::json!({"swarm":{"enabled":true}});
+        live["userSettings"] = serde_json::json!({"theme":"dark"});
+        let applied = serde_json::to_vec(&live).unwrap();
+        fs::write(&path, &applied).unwrap();
+        let before = f.vault.0.lock().unwrap().clone();
+        let audits = f.audit.0.borrow().len();
+        unavailable(false, official());
+        assert_file(&path, &applied);
+        assert!(*f.vault.0.lock().unwrap() == before);
+        assert_eq!(f.audit.0.borrow().len(), audits);
+
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, official()),
+            Slot::Official
+        );
+        let mut expected: serde_json::Value = serde_json::from_slice(original).unwrap();
+        expected["plugins"] = live["plugins"].clone();
+        expected["userSettings"] = live["userSettings"].clone();
+        let restored = fs::read(&path).unwrap();
+        assert_no_secret(&restored);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&restored).unwrap(),
+            expected
+        );
+        check_public_state(f.shared.base_dir());
+        assert_no_secret(&serde_json::to_vec(&*f.audit.0.borrow()).unwrap());
+    }
+}
+
+#[test]
+fn saved_route_retains_its_key_across_same_endpoint_switches_and_recovery() {
+    for (client, config) in [
+        (Client::Codex, "config.toml"),
+        (Client::ClaudeCode, "settings.json"),
+        (Client::ClaudeDesktop, DESKTOP_GATEWAY),
+        (Client::Antigravity, "config.json"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        let mut p = profile();
+        fs::create_dir_all(&f.home).unwrap();
+        match client {
+            Client::Codex => f.initialize(),
+            Client::ClaudeDesktop => {
+                fixture_file(
+                    &f.home,
+                    "claude_desktop_config.json",
+                    br#"{"deploymentMode":"1p"}"#,
+                );
+            }
+            Client::ClaudeCode => {
+                fixture_file(&f.home, config, br#"{"theme":"dark"}"#);
+            }
+            Client::Antigravity => {
+                p.wire_protocol = Some("openai".into());
+                fixture_file(&f.home, config, br#"{"skills":["fixture"]}"#);
+            }
+        }
+        let file = f.home.join(config);
+        let before = fs::read(&file).ok();
+        let save = |label, key| {
+            f.engine()
+                .save_provider_profile(&f.home, client, None, Some(label), &p, key)
+                .unwrap()
+        };
+        let first = save("gateway-a", KEY);
+        let second = save("gateway-b", ROTATED_KEY);
+        assert_ne!(first, second);
+        // Cancel a preview, then build each following operation with a fresh engine.
+        let _preview = f
+            .engine()
+            .preview(&f.home, client, Selection::Provider(&p, KEY))
+            .unwrap();
+        assert_eq!(fs::read(&file).ok(), before);
+        let switch = |id: &str, expected: &str, other: &str| {
+            let credential = f
+                .engine()
+                .provider_profile_key(&f.home, client, id, &p.base_url)
+                .unwrap();
+            assert_eq!(credential.as_str(), expected);
+            assert_eq!(
+                select_on(
+                    &f.engine(),
+                    &f.home,
+                    client,
+                    Selection::Provider(&p, &credential)
+                ),
+                Slot::Provider
+            );
+            assert_eq!(
+                f.engine().recover(&f.home, client, CLOSED).unwrap(),
+                Slot::Provider
+            );
+            let bytes = fs::read_to_string(&file).unwrap();
+            assert!(
+                bytes.contains(expected) && !bytes.contains(other),
+                "{client:?}"
+            );
+        };
+        switch(&first, KEY, ROTATED_KEY);
+        switch(&second, ROTATED_KEY, KEY);
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, official()),
+            Slot::Official
+        );
+        assert_eq!(
+            f.engine().recover(&f.home, client, CLOSED).unwrap(),
+            Slot::Official
+        );
+        switch(&first, KEY, ROTATED_KEY);
+        assert_eq!(
+            select_on(&f.engine(), &f.home, client, official()),
+            Slot::Official
+        );
+        let audit = serde_json::to_string(&*f.audit.0.borrow()).unwrap();
+        assert!(!audit.contains(KEY) && !audit.contains(ROTATED_KEY));
+    }
+}
+
+// The CLI checks must obtain the saved key from the vault, not just reuse
+// whichever key was most recently active for this endpoint.
+fn select_saved_key(f: &Fixture, client: Client, id: &str, expected: &str) {
+    let p = profile();
+    let key = f
+        .engine()
+        .provider_profile_key(&f.home, client, id, &p.base_url)
+        .unwrap();
+    assert_eq!(key.as_str(), expected);
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, Selection::Provider(&p, &key)),
+        Slot::Provider
+    );
+    assert_eq!(
+        f.engine().recover(&f.home, client, CLOSED).unwrap(),
+        Slot::Provider
+    );
+}
+
+fn run_saved_routes(f: &Fixture, client: Client, mut run: impl FnMut(u8)) {
+    let save = |label, key| {
+        f.engine()
+            .save_provider_profile(&f.home, client, None, Some(label), &profile(), key)
+            .unwrap()
+    };
+    let a = save("A", KEY);
+    let b = save("B", ROTATED_KEY);
+    assert_ne!(a, b);
+    run(1);
+    select_saved_key(f, client, &a, KEY);
+    run(2);
+    select_saved_key(f, client, &b, ROTATED_KEY);
+    run(3);
+    assert_eq!(
+        select_on(&f.engine(), &f.home, client, official()),
+        Slot::Official
+    );
+    run(4);
+    select_saved_key(f, client, &a, KEY);
+    run(5);
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_switch_waits_for_linked_archive_without_touching_credentials_or_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(temp.path());
+    f.initialize();
+    let archive = f.home.join("archived_sessions");
+    let outside = f.home.with_file_name("other-archive");
+    let old = f.rollout("archived_sessions/old.jsonl", "old", "openai");
+    let original = fs::read(&old).unwrap();
+    let e = f.engine();
+    let candidate = profile();
+    let target = Selection::Provider(&candidate, KEY);
+    let p = e.preview(&f.home, Client::Codex, target).unwrap();
+    assert!(tx_engine::fault_injection::with(
+        tx_engine::CrashPoint::AfterTerminalBeforeAudit,
+        || e.confirm(&f.home, Client::Codex, target, &p.confirmation, CLOSED)
+    )
+    .is_err());
+    fs::rename(&archive, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &archive).unwrap();
+    for _ in 0..2 {
+        assert!(e.recover(&f.home, Client::Codex, CLOSED).is_err());
+        assert!(e.status(&f.home, Client::Codex).unwrap().recovery_pending);
+        assert_file(&f.home.join("config.toml"), CONFIG);
+        assert_file(&f.home.join("auth.json"), AUTH);
+        f.check_thread("original", "openai", "original title");
+        assert_jsonl(
+            &f.home.join("sessions/original.jsonl"),
+            "original",
+            "openai",
+        );
+        assert_file(&outside.join("old.jsonl"), &original);
+    }
+    fs::remove_file(&archive).unwrap();
+    fs::rename(&outside, &archive).unwrap();
+    assert_eq!(
+        e.recover(&f.home, Client::Codex, CLOSED).unwrap(),
+        Slot::Provider
+    );
+    assert!(!e.status(&f.home, Client::Codex).unwrap().recovery_pending);
+    f.check_thread("original", CODEX_PROVIDER_ID, "original title");
+    assert_jsonl(&old, "old", CODEX_PROVIDER_ID);
+    assert_eq!(f.select(official()), Slot::Official);
+    f.check_thread("original", "openai", "original title");
+    assert_file(&old, &original);
+    assert_file(&f.home.join("config.toml"), CONFIG);
+    assert_file(&f.home.join("auth.json"), AUTH);
 }

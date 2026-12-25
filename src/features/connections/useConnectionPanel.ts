@@ -643,13 +643,18 @@ export function useConnectionPanel({
         }
       } catch (cause) {
         if (id !== generation.current) return;
-        emitNotice({ text: operationError(cause), error: true });
+        if (pendingImport?.kind === "official" && client === "claude-desktop") {
+          // The request panel owns its preview error. A global notification outlives cancellation.
+          setNotice({ text: operationError(cause, "claude-official-preview"), error: true });
+        } else {
+          emitNotice({ text: operationError(cause), error: true });
+        }
         void readStatus();
       } finally {
         if (id === generation.current) setPhase(null);
       }
     },
-    [invalidate, readStatus, emitNotice],
+    [invalidate, readStatus, emitNotice, pendingImport?.kind, client],
   );
 
   const activeFormMode: "provider" | "savedProvider" | null = canUseNew

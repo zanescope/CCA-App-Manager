@@ -21,6 +21,20 @@ async function loadTsModule(relPath) {
   return import(`data:text/javascript;base64,${encoded}`);
 }
 
+test("unrecognized Codex language switches explain the refusal without retrying", async () => {
+  const { formatFailureBanner, parseStatusBanner, resolveFailure } = await loadTsModule("src/shared/errorCopy.ts");
+  const raw = "ambiguous enable_i18n usage (1 unrecognized occurrences); refusing to patch";
+  const cause = { code: "precondition_failed", message: raw };
+  const notice = parseStatusBanner(formatFailureBanner("Codex 汉化失败", cause));
+  assert.match(notice.primary, /无法确认.*语言开关/);
+  assert.doesNotMatch(notice.primary, /enable_i18n/);
+  assert.equal(notice.detail, raw);
+  assert.equal(resolveFailure(cause).recoverable, false);
+  assert.equal(resolveFailure(raw).code, "precondition_failed");
+  assert.doesNotMatch(resolveFailure({ ...cause, message: "other failure" }).message, /语言开关/);
+  assert.equal(resolveFailure({ ...cause, code: "permission" }).code, "permission");
+});
+
 test("shutdown feedback distinguishes a background hold, restart and unverified PID", async () => {
   const { parseStatusBanner, formatFailureBanner, inferClientFromProcessError } = await loadTsModule("src/shared/errorCopy.ts");
   for (const [raw, expected] of [

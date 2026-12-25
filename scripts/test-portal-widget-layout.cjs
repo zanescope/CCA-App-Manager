@@ -382,17 +382,24 @@ test("conversation repairs are collapsed by default and separated from the switc
   assert.equal(tools.style.display, "none");
 });
 
-test("Claude footer avoids right-side official icon button and collapsed rail avatar", async () => {
+test("Claude subscription footer avoids right-side official icon button and collapsed rail avatar", () =>
+  checkClaudeFooter("https://claude.ai/new", "1p"));
+
+test("Claude gateway footer avoids right-side official icon button and collapsed rail avatar", () =>
+  checkClaudeFooter("app://localhost/new", "3p"));
+
+async function checkClaudeFooter(url, mode) {
   const { Window } = await import("happy-dom");
-  const win = new Window({ url: "https://claude.ai/new", width: 1024, height: 682 });
+  const win = new Window({ url, width: 1024, height: 682 });
   const doc = win.document;
 
   const nav = doc.createElement("nav");
   const footer = doc.createElement("div");
   const userBtn = doc.createElement("button");
-  userBtn.setAttribute("data-testid", "user-menu-button");
+  if (mode === "1p") userBtn.setAttribute("data-testid", "user-menu-button");
+  else userBtn.setAttribute("aria-label", "Settings");
   const nameSpan = doc.createElement("span");
-  nameSpan.textContent = "Minna · Free";
+  nameSpan.textContent = mode === "1p" ? "Minna · Free" : "Settings";
   const chevronSvg = doc.createElement("svg");
   userBtn.append(nameSpan, chevronSvg);
 
@@ -445,7 +452,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
         if (ch === "cca-claude-portal:get-state") {
           return {
             brandName: "Fixture",
-            mode: "1p",
+            mode,
             hasSaved3pProfile: true,
             allowModeRelaunch: true,
             actions: [],
@@ -520,7 +527,7 @@ test("Claude footer avoids right-side official icon button and collapsed rail av
   assert.equal(toggle.style.bottom, "10px");
 
   await win.happyDOM.close();
-});
+}
 
 test("Codex footer avoids trailing official circular button (both sibling button and inner trailing SVG)", async () => {
   const { Window } = await import("happy-dom");

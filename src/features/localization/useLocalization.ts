@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { StatusNoticeOptions } from "../../app/useWorkbench";
 import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AsarSummary,
@@ -28,13 +29,13 @@ import {
   restoreCodexLocalization,
   syncClientProtocolHandler,
 } from "../../shared/ipc";
-import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
+import { CLIENT_DISPLAY_NAMES, codexLanguageWarning, type ClientKey } from "./clientMetadata";
 import { useI18nPacks } from "./useI18nPacks";
 import { useLocalizationRecovery } from "./useLocalizationRecovery";
 
 interface LocalizationDependencies {
   compatibilityRevision?: number;
-  onStatus: (message: string) => void;
+  onStatus: (message: string, options?: StatusNoticeOptions) => void;
   clearCloseFailure?: (client: ClientKey, message: string) => void;
   refreshAll: (manual?: boolean) => Promise<void>;
   applyClaudeSnapshot?: (result: ClaudeProtocolApplyResult) => boolean;
@@ -126,6 +127,30 @@ export function useLocalization({
     );
   }
 
+  async function applyCodexLanguage(asarPath: string, portableVersion?: string) {
+    const locale = packLocales.codex;
+    const res = await localizeCodex(asarPath, { locale });
+    const manifestNotice = /\.app\/Contents\//i.test(asarPath) ? "macOS 保留应用包内置插件清单原文。" : "";
+    const warning = codexLanguageWarning(res);
+    if (warning) {
+      const guidance = `请在 Codex 设置中选择 ${locale}，然后完全退出并重新打开。`;
+      const messages = {
+        modified: `Codex 的语言设置已被手动修改，已保留当前选择。${guidance}`,
+        disabled: `Codex 未写入语言设置。${guidance}`,
+        unverified: `Codex 已设置 ${locale}，未检测到可调整的语言开关。请从管理器打开 Codex 核对界面语言。`,
+      };
+      setStatusMessage(messages[warning] + manifestNotice, { level: "warning", persist: true });
+      return;
+    }
+    const count = res.menuStats.replacedCount;
+    const message = count === 0
+      ? `Codex 已设置 ${locale}，无需重复替换菜单文案。请重新打开 Codex 核对界面语言。`
+      : portableVersion
+        ? `Codex 汉化完成（v${portableVersion}）。`
+        : `Codex 汉化完成（替换 ${count} 处菜单文案）。`;
+    setStatusMessage(message + manifestNotice);
+  }
+
   async function handleLocalizeCodex(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
     await runRecoverableAction(
@@ -137,12 +162,7 @@ export function useLocalization({
         failurePrefix: "Codex 汉化失败",
       },
       async () => {
-        const res = await localizeCodex(asarPath, { locale: packLocales.codex });
-        const sealedBundle = /\.app\/Contents\//i.test(asarPath);
-        setStatusMessage(
-          `Codex 汉化完成（替换 ${res.menuStats.replacedCount} 处菜单文案）。` +
-            (sealedBundle ? "macOS 保留应用包内置插件清单原文。" : ""),
-        );
+        await applyCodexLanguage(asarPath);
         await refreshAll();
       },
     );
@@ -165,8 +185,7 @@ export function useLocalization({
         setStatusMessage("正在准备 Codex 汉化环境，请稍候…");
         const report = await prepareCodexPortableCopy(sourceRoot);
         const executeLocalizeOnly = async () => {
-          await localizeCodex(report.asarPath, { locale: packLocales.codex });
-          setStatusMessage(`Codex 汉化完成（v${report.appVersion}）。`);
+          await applyCodexLanguage(report.asarPath, report.appVersion);
           await refreshAll(true);
         };
         await runRecoverableAction(

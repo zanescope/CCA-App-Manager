@@ -94,6 +94,9 @@ jobs:
             ulimit -n 8192 || true
           fi
           cargo test --workspace --locked --no-fail-fast
+      - name: Check macOS history retention with a live SQLite writer
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p workbench --lib deep_clean::tests::macos_cleanup::macos_cache_cleanup_with_history_guard -- --ignored --exact
       - name: Verify the signed feed, downloads and offline cache
         if: github.event_name == 'push' && github.repository == 'zanescope/CCA-App-Manager'
         run: cargo test --locked -p workbench --lib github_signed_compatibility_roundtrip -- --ignored --nocapture

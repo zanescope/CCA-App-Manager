@@ -1,4 +1,5 @@
 'use strict';
+const { exportedScheme } = require('./desktop_scheme.cjs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -67,9 +68,9 @@ async function main() {
       assert.equal(entry.contents[0].uri, uri);
       const portalButtons = [...entry.contents[0].text.matchAll(/data-url="([^"]+)"/g)]
         .map(match => match[1].replaceAll('&amp;', '&'))
-        .filter(url => url.startsWith('cca'));
+        .filter(url => !url.startsWith('https://'));
       assert.deepEqual(portalButtons, [
-        (process.platform === 'darwin' ? 'cca' : 'cca-portal') + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official',
+        exportedScheme + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official',
       ]);
       assert.ok(!entry.contents[0].text.includes('private.invalid'));
     }

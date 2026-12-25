@@ -122,11 +122,17 @@ fn sidebar_packages_have_distinct_identities_transports_and_explicit_global_entr
         unpack(tmp.path(), client);
         if client == PortalClient::Claude {
             check_view(&tmp.path().join("view.html"));
+            let guide = fs::read_to_string(tmp.path().join("README.md")).unwrap();
+            assert!(guide.contains("Claude Desktop") && guide.contains("预览变更"));
+            assert!(!guide.contains("「接口配置」"));
             assert!(tmp.path().join("claude_http.cjs").is_file());
             assert!(!tmp.path().join("manifest.json").exists());
             assert!(!tmp.path().join("stdio.cjs").exists());
             continue;
         }
+        let instructions = fs::read_to_string(tmp.path().join("README.md")).unwrap();
+        assert!(!instructions.contains("查看本机账户状态时"));
+        assert!(instructions.contains("预览并确认"));
         let market = json_file(&tmp.path().join(".agents/plugins/marketplace.json"));
         let root = tmp
             .path()
@@ -308,6 +314,9 @@ fn account_tool_and_privacy_lifecycle_are_local_to_the_enabled_codex_sidebar() {
         extract_zip_bytes_safely(&pkg.bytes, &root, ExtractLimits::default()).unwrap();
         assert_public_files(&root);
         let server = if client == PortalClient::Codex {
+            let instructions = fs::read_to_string(root.join("README.md")).unwrap();
+            assert!(instructions.contains("退出管理器后仍可查看服务目录"));
+            assert!(instructions.contains("查看本机账户状态时请先打开管理器"));
             let market = json_file(&root.join(".agents/plugins/marketplace.json"));
             root.join(market["plugins"][0]["source"]["path"].as_str().unwrap())
                 .join("server")
@@ -507,6 +516,49 @@ fn codex_native_mcp_plugin_installs_zero_node_command_and_blocks_default_build()
 
     let report2 = crate::portal::install_codex_native_mcp_plugin(&locked, &coordinator).unwrap();
     assert!(report2.already_installed);
+
+    // A relocated manager must replace the absolute command, even if the exported files
+    // are identical. Repeating the same deployment must then be a no-op.
+    let moved = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("新 位置")
+        .join("cca-app-manager");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::write(&moved, b"fixture").unwrap();
+    let package = export(&locked, PortalClient::Codex).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let transient = tmp.path().canonicalize().unwrap().join(
+            "T/AppTranslocation/9D630C71-CC0B-4019-9632-B88B420A8C33/d/工作台.app/Contents/MacOS/manager",
+        );
+        fs::create_dir_all(transient.parent().unwrap()).unwrap();
+        fs::write(&transient, b"fixture").unwrap();
+        let before = fs::read(&mcp_path).unwrap();
+        let error = coordinator
+            .install_codex_native_mcp_plugin(&report1.plugin_name, &package.bytes, &transient)
+            .unwrap_err();
+        assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+        assert_eq!(fs::read(&mcp_path).unwrap(), before);
+    }
+    let reinstall = || {
+        coordinator
+            .install_codex_native_mcp_plugin(&report1.plugin_name, &package.bytes, &moved)
+            .unwrap()
+    };
+    let updated = reinstall();
+    assert!(!updated.already_installed);
+    assert_eq!(updated.install_dir, report1.install_dir);
+    let mcp = json_file(&mcp_path);
+    let actual = &mcp["mcpServers"]["cca_portal"];
+    let path = moved.to_str().unwrap();
+    assert_eq!(
+        actual["command"],
+        path.strip_prefix(r"\\?\").unwrap_or(path)
+    );
+    assert_eq!(actual["args"], entry["args"]);
+    assert!(reinstall().already_installed);
 }
 
 fn tree(root: &Path, dir: &Path) -> Files {

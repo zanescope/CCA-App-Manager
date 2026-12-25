@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Scoped formatter regressions and optional checks against the stock Codex 26.1212.32238 webview.
+// Scoped formatter regressions and optional checks against stock Codex webviews.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -147,23 +147,81 @@ function stockReader(file) {
   const bytes = fs.readFileSync(file);
   const start = 8 + bytes.readUInt32LE(4);
   const tree = JSON.parse(bytes.subarray(16, 16 + bytes.readUInt32LE(12)));
-  return name => {
+  const read = name => {
     const item = ("webview/" + name).split("/").reduce((dir, k) => dir.files[k], tree);
-    assert.ok(item && !item.unpacked && !item.link);
+    assert.ok(item && !item.unpacked && !item.link, "Missing or invalid Codex webview asset " + name);
     return bytes.subarray(start + Number(item.offset), start + Number(item.offset) + item.size);
   };
+  return { read, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
-test("exercise the three stock locale modules with their actual compressed keys and values", {
+// The Chinese value tables name a particular key table. Pin both to the
+// signed archive, never run the older preload against these native builds.
+// Build 48034 ships multiple key tables.
+const mac1218Catalogs = {
+  dictionary: "keys.9a4479b386f00385", size: 49254, usage: 481, plugins: 825,
+  catalogs: { "zh-CN": "1d8f3847cbd1412d", "zh-TW": "28b42cf09ab1cb40", "zh-HK": "6edd896cbeb6d43a" },
+};
+
+const nativeMacCatalogs = new Map([
+  ["51036c796595ce6506a0a378d2479fafadb730059add4150d8d5c17c250ed611", {
+    build: 46709, dictionary: "keys.6d9c2159ae963ac0", size: 48791, usage: 477, plugins: 844,
+    catalogs: { "zh-CN": "86a0c237ababe834", "zh-TW": "faf7b78619f6e173", "zh-HK": "1a36a5d54d9506b8" },
+  }],
+  ["f04021257ee168f138eaf327a37da2ec86663c97db4a6248baafbbc2e2fd2134", { build: 47485, ...mac1218Catalogs }],
+  ["a41488522e51d771d7a0352c05ffe0d45a593b0532eb2ae06e48bc573faa2edd", { build: 48034, ...mac1218Catalogs }],
+]);
+
+function checkNativeMacCatalogs(read, { dictionary, size, usage, plugins, catalogs }) {
+  const json = name => JSON.parse(gunzipSync(read(`assets/locales/${name}.json.codex-gzip`)));
+  const keys = json(dictionary);
+  assert.equal(keys.length, size);
+  assert.equal(new Set(keys).size, keys.length);
+
+  assert.deepEqual(Object.keys(catalogs).sort(), ["zh-CN", "zh-HK", "zh-TW"]);
+  for (const [locale, suffix] of Object.entries(catalogs)) {
+    const values = json(`${locale}.${dictionary}.${suffix}`);
+    assert.equal(values.length, keys.length);
+    assert.ok(values.every(value => typeof value === "string"));
+    const labels = new Map(keys.map((key, i) => [key, values[i]]));
+    // The signed TW/HK catalogs have one known empty subtitle outside the
+    // workflow under test. Any new empty translation is a regression.
+    assert.deepEqual(keys.filter(key => !labels.get(key).trim()),
+      locale === "zh-CN" ? [] : ["amphora.accountBanned.banner.subtitle.v4"]);
+    for (const [prefix, count] of [["settings.usage.", usage], ["plugins.", plugins], ["settings.plugins.", 5]]) {
+      assert.equal(keys.filter(key => key.startsWith(prefix)).length, count, `${locale}: ${prefix}`);
+    }
+    for (const [key, args] of [
+      [contextID, ["contextWindow", "usedTokens"]],
+      ["tabThumbnail.goal.tokens", ["budget", "used"]],
+      ["settings.usage.billing.chart.tooltip.tokens", ["value"]],
+    ]) {
+      const placeholders = [...labels.get(key).matchAll(/\{(\w+)(?=[,}])/g)].map(m => m[1]).sort();
+      assert.deepEqual(placeholders, args, `${locale}: ${key}`);
+    }
+  }
+}
+
+test("verify the three Chinese locales of a pinned stock Codex webview", {
   skip: !process.env.CCA_CODEX_WEBVIEW_ASAR && "Set CCA_CODEX_WEBVIEW_ASAR",
 }, async t => {
-  const read = stockReader(process.env.CCA_CODEX_WEBVIEW_ASAR);
+  const { read, sha256 } = stockReader(process.env.CCA_CODEX_WEBVIEW_ASAR);
+  const native = nativeMacCatalogs.get(sha256);
+  if (native) {
+    t.diagnostic("macOS " + native.build + " native catalogs");
+    return checkNativeMacCatalogs(read, native);
+  }
   const pinnedSource = (filename, digest) => {
     const buf = read("assets/" + filename);
+    assert.ok(buf, "Unrecognized Codex webview " + sha256 + ", missing pinned asset " + filename);
     assert.equal(createHash("sha256").update(buf).digest("hex"), digest);
     return buf.toString();
   };
-  const bootstrap = pinnedSource("348410.8860f25ccb.js", "a7d5472443b6f47e230ad3e5f97c324d64a25b395b3449e3483b7e44075533e1");
+  // The signed macOS arm64 build 41890 has a different bootstrap. Pin the
+  // exact archive and loader before evaluating any part of the new fixture.
+  const bootstrap = sha256 === "235a93bc547bab5673e3a369c3ddf5c8d88f3e2315e4e980a76c7419edcd8eae"
+    ? pinnedSource("348410.980597fce2.js", "9f2c910de3c61e01a5c26ecc424aa3881a89838ac3be394db642320dea905996")
+    : pinnedSource("348410.8860f25ccb.js", "a7d5472443b6f47e230ad3e5f97c324d64a25b395b3449e3483b7e44075533e1");
   const composer = pinnedSource("async/76875.6671f84ec3.js", "5ad42dbd06c398032ff390d8e2082cd5d864b182f58790860ddee58bccadceba");
   const loader = bootstrap.slice(bootstrap.indexOf("u.f={}"), bootstrap.indexOf(",u.miniCssF="));
   const component = composer.slice(composer.indexOf("function l_(e)"), composer.indexOf("var lD=n(\"ze0a\")"));

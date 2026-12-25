@@ -951,6 +951,27 @@ impl ParsedAsar {
         trusted_blockmap: Option<(&Path, &str)>,
         verify_pe_authenticode: Option<&dyn Fn(&Path) -> bool>,
     ) -> Result<usize> {
+        self.verify_sidecar(asar_path, trusted_blockmap, verify_pe_authenticode, None)
+    }
+
+    /// For post-pack macOS signing, the caller must authenticate the original
+    /// bundle seal and compare each changed binary to its exact sealed path.
+    #[cfg(target_os = "macos")]
+    pub fn verify_unpacked_sidecar_with_macos_seal(
+        &self,
+        asar_path: &Path,
+        matches_seal: &dyn Fn(&Path) -> bool,
+    ) -> Result<usize> {
+        self.verify_sidecar(asar_path, None, None, Some(matches_seal))
+    }
+
+    fn verify_sidecar(
+        &self,
+        asar_path: &Path,
+        trusted_blockmap: Option<(&Path, &str)>,
+        verify_pe_authenticode: Option<&dyn Fn(&Path) -> bool>,
+        matches_seal: Option<&dyn Fn(&Path) -> bool>,
+    ) -> Result<usize> {
         let unpacked_files: Vec<&AsarEntryMeta> = self
             .entries()
             .iter()
@@ -998,6 +1019,10 @@ impl ParsedAsar {
                 if meta.integrity.is_some() {
                     copy_verified(meta, &mut File::open(&full)?, &mut io::sink())?;
                 }
+                continue;
+            }
+
+            if meta.integrity.is_some() && matches_seal.is_some_and(|verify| verify(&full)) {
                 continue;
             }
 

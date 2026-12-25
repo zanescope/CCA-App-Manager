@@ -1,7 +1,8 @@
 use std::{
     ffi::OsStr,
     io,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::OwnedFd,
+    os::unix::ffi::OsStrExt,
     path::{Component, PathBuf},
 };
 
@@ -11,7 +12,7 @@ use rustix::{
 };
 
 use super::{
-    fs, read_manifest_name, validate_package_name, AntigravityAppPluginInstallResult, ErrorCode,
+    read_manifest_name, validate_package_name, AntigravityAppPluginInstallResult, ErrorCode,
     OperationCoordinator, OperationPhase, Path, WorkbenchError,
 };
 
@@ -19,7 +20,10 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+#[cfg(target_os = "linux")]
 const TRAVERSE: OFlags = DIRECTORY.union(OFlags::PATH);
+#[cfg(target_os = "macos")]
+const TRAVERSE: OFlags = DIRECTORY;
 
 fn directory_error(error: Errno) -> WorkbenchError {
     match error {
@@ -32,6 +36,16 @@ fn directory_error(error: Errno) -> WorkbenchError {
 }
 
 fn open_home(path: &Path) -> Result<OwnedFd, WorkbenchError> {
+    // Darwin exposes its system temp directories through these two aliases.
+    // Never canonicalize user-controlled components of the destination.
+    #[cfg(target_os = "macos")]
+    let alias = if path.starts_with("/var") || path.starts_with("/tmp") {
+        Some(Path::new("/private").join(path.strip_prefix("/").unwrap()))
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let path = alias.as_deref().unwrap_or(path);
     let mut directory = unix_fs::open("/", TRAVERSE, Mode::empty()).map_err(directory_error)?;
     let mut components = path.components();
     if !matches!(components.next(), Some(Component::RootDir)) {
@@ -73,10 +87,24 @@ fn open_config(home: &OwnedFd, create: bool) -> Result<OwnedFd, WorkbenchError> 
     open_directory(&gemini, OsStr::new("config"), create)
 }
 
-// The archive extractor uses paths. Anchor them to the open Linux directory so a
-// renamed parent or a replacement symlink cannot redirect reads, writes or cleanup.
-fn directory_path(directory: &OwnedFd) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+// Extract outside the host's scanner. Linux can address a pinned folder by fd.
+// macOS uses a private staging folder in the system temp directory. Never
+// fall back to a non-atomic copy if that volume differs from the plugin volume.
+#[cfg(target_os = "linux")]
+fn staging_parent(config: &OwnedFd) -> Result<(PathBuf, OwnedFd), WorkbenchError> {
+    use std::os::fd::AsRawFd;
+    let path = PathBuf::from(format!("/proc/self/fd/{}", config.as_raw_fd()));
+    Ok((
+        path,
+        unix_fs::openat(config, ".", DIRECTORY, Mode::empty()).map_err(directory_error)?,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn staging_parent(_config: &OwnedFd) -> Result<(PathBuf, OwnedFd), WorkbenchError> {
+    let root = std::env::temp_dir().canonicalize()?;
+    let handle = open_home(&root)?;
+    Ok((root, handle))
 }
 
 fn manifest_name(directory: &OwnedFd) -> Option<String> {
@@ -91,9 +119,13 @@ fn plugin_already_present(directory: &OwnedFd, name: &str) -> Result<bool, Workb
         Err(Errno::NOENT) => (),
         Err(error) => return Err(directory_error(error)),
     }
-    for entry in fs::read_dir(directory_path(directory))? {
-        let name_on_disk = entry?.file_name();
-        let Ok(plugin) = open_directory(directory, &name_on_disk, false) else {
+    for entry in unix_fs::Dir::read_from(directory).map_err(directory_error)? {
+        let entry = entry.map_err(directory_error)?;
+        let name_on_disk = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name_on_disk == "." || name_on_disk == ".." {
+            continue;
+        }
+        let Ok(plugin) = open_directory(directory, name_on_disk, false) else {
             continue;
         };
         if manifest_name(&plugin).as_deref() == Some(name)
@@ -146,11 +178,13 @@ impl OperationCoordinator {
             return Ok(AlreadyExists);
         }
 
+        let (root, parent) = staging_parent(&config)?;
         let staged = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .prefix(".cca-plugin-")
-            .tempdir_in(directory_path(&config))?;
+            .tempdir_in(root)?;
         let staged_name = staged.path().file_name().expect("staging has a name");
-        let staged_directory = open_directory(&config, staged_name, false)?;
+        let staged_directory = open_directory(&parent, staged_name, false)?;
         installer::extract_zip_bytes_safely(
             archive,
             staged.path(),
@@ -166,7 +200,7 @@ impl OperationCoordinator {
             || !same_directory(&plugins, &open_directory(&current, plugins_name, false)?)?
             || !same_directory(
                 &staged_directory,
-                &open_directory(&config, staged_name, false)?,
+                &open_directory(&parent, staged_name, false)?,
             )?
         {
             return Err(WorkbenchError::precondition("插件目录已变更。"));
@@ -175,12 +209,12 @@ impl OperationCoordinator {
             return Ok(AlreadyExists);
         }
         phase.transition(OperationPhase::Committing)?;
-        match unix_fs::renameat_with(&config, staged_name, &plugins, name, RenameFlags::NOREPLACE) {
+        match unix_fs::renameat_with(&parent, staged_name, &plugins, name, RenameFlags::NOREPLACE) {
             Ok(()) => {
                 // The staging name no longer belongs to this transaction.
                 let _ = staged.keep();
                 unix_fs::fsync(&plugins).map_err(directory_error)?;
-                unix_fs::fsync(&config).map_err(directory_error)?;
+                unix_fs::fsync(&parent).map_err(directory_error)?;
                 Ok(Installed)
             }
             Err(Errno::EXIST) => Ok(AlreadyExists),

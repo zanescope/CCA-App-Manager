@@ -19,6 +19,7 @@ import { TabKey, WorkbenchNavigation } from "./WorkbenchNavigation";
 export interface PrivacyControl {
   hidden: boolean;
   label: string;
+  shortcut: string;
   disabled: boolean;
   onClick: () => void;
 }
@@ -72,7 +73,7 @@ export function PrivacyToggleButton({ privacy }: { privacy: PrivacyControl }) {
       className={`btn btn-sm btn-privacy ${privacy.hidden ? "btn-privacy-on" : ""}`}
       disabled={privacy.disabled}
       aria-pressed={privacy.hidden}
-      title={`${privacy.label}（Ctrl+Shift+P）`}
+      title={`${privacy.label}（${privacy.shortcut}）`}
       onClick={privacy.onClick}
     >
       <span>{privacy.label}</span>
@@ -204,7 +205,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
               disabled={privacy.disabled}
               aria-pressed={privacy.hidden}
               aria-label={privacy.label}
-              title={`${privacy.label}（Ctrl+Shift+P）`}
+              title={`${privacy.label}（${privacy.shortcut}）`}
               onClick={privacy.onClick}
             >
               {privacy.hidden ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}

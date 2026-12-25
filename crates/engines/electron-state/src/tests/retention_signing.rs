@@ -7,6 +7,276 @@ const FRAMEWORK: &str =
     "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework";
 const SEAL: &str = "Contents/_CodeSignature/CodeResources";
 
+#[cfg(target_os = "macos")]
+#[test]
+fn codex_locale_only_keeps_the_official_bundle_and_restores_external_state() {
+    let mut sample = Bundle::new();
+    sample.target.app = "codex".into();
+    sample.sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "test".into(),
+    });
+    let before = sample.snapshot();
+    let signer = FixtureSigner::new(true);
+    let mut lock = sample.lock("locale-only");
+    let cfg = sample.base.join("config.toml");
+    lock.allow_external_file(&cfg).unwrap();
+    let change = |payload| tx_engine::StagedFileWrite {
+        role: "codex_config".into(),
+        target_path: cfg.clone(),
+        payload,
+    };
+    let apply = |id: &str, spec: &AsarPatchSpec| {
+        execute_versioned_asar_patch_with_precommit(
+            &lock,
+            &sample.target,
+            spec,
+            None,
+            &[change(Some(b"locale".to_vec().into()))],
+            Some(&BTreeMap::from([("codex_config".to_string(), None)])),
+            MacosBundleSyncMode::PlistAndFramework,
+            id,
+            "unlocked",
+            "fixture",
+            &sample.sig,
+            &sample.audit,
+            &signer,
+            &mut || Ok(()),
+        )
+    };
+    let scan = || {
+        crate::baseline::scan_backup_status(
+            &sample.target,
+            &lock.backups_dir(),
+            &sample.sig,
+            &|| None,
+            &crate::ScanDigestCache::default(),
+        )
+        .unwrap()
+    };
+    let mut spec =
+        AsarPatchSpec::for_archive(&asar_core::open_header(&sample.target.primary_asar).unwrap());
+    spec.source_archive_sha256 = Some("0".repeat(64));
+    assert!(apply("wrong-source", &spec).is_err());
+    assert!(!cfg.exists());
+    spec.source_archive_sha256 = None;
+    let result = apply("locale-only", &spec).unwrap();
+    assert_eq!(result.journal.files.len(), 1);
+    assert_eq!(fs::read(&cfg).unwrap(), b"locale");
+    assert!(!signer.called.load(Ordering::SeqCst));
+    assert!(scan().is_patched);
+    assert_eq!(sample.snapshot(), before);
+    let restored = execute_versioned_restore(
+        &lock,
+        &sample.target,
+        &[change(None)],
+        "locale-restore",
+        "unlocked",
+        &sample.sig,
+        &sample.audit,
+    )
+    .unwrap();
+    assert_eq!(restored.files.len(), 1);
+    assert!(!cfg.exists());
+    assert!(!scan().is_patched);
+    assert_eq!(sample.snapshot(), before);
+    // A transient assessment failure must not cause a byte-identical
+    // official backup to overwrite the bundle during configuration restore.
+    apply("locale-again", &spec).unwrap();
+    let unavailable = MockSigVerifier(CodeSignatureStatus::VerificationFailed {
+        reason: "assessment unavailable".into(),
+    });
+    let restored = execute_versioned_restore(
+        &lock,
+        &sample.target,
+        &[change(None)],
+        "restore-offline",
+        "unlocked",
+        &unavailable,
+        &sample.audit,
+    )
+    .unwrap();
+    assert_eq!(restored.files.len(), 1);
+    assert!(!cfg.exists());
+    assert!(!scan().is_patched);
+    assert_eq!(sample.snapshot(), before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_post_pack_native_code_needs_an_authenticated_matching_seal() {
+    let sample = Bundle::new();
+    let target = &sample.target;
+    let root = &target.install_root;
+    let archive = &target.primary_asar;
+    let native = root.join("Contents/Resources/app.asar.unpacked/native/addon.node");
+    // Unlike the generic sidecar fixture, the client records a pre-sign hash.
+    let package = br#"{"name":"demo","version":"1.0"}"#;
+    let json = serde_json::json!({"files": {
+        "package.json":{"offset":"0","size":package.len(),
+            "integrity":asar_core::parser::compute_file_integrity(package)},
+        "native":{"files":{"addon.node":{"size":8,"unpacked":true,
+            "integrity":asar_core::parser::compute_file_integrity(b"pre-sign")}}}
+    }})
+    .to_string();
+    let mut body = asar_core::parser::encode_asar_header(&json);
+    body.extend_from_slice(package);
+    fs::write(archive, body).unwrap();
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    let header = asar_core::sha256_hex(json.as_bytes());
+    fs::write(
+        root.join("Contents/Info.plist"),
+        asar_core::fixture::build_binary_info_plist(
+            "example.demo",
+            &[("Resources/app.asar", &header)],
+        ),
+    )
+    .unwrap();
+    let seal = |archive_bytes: &[u8], module: &[u8]| {
+        let mut entries = plist::Dictionary::new();
+        for (name, data) in [
+            ("Resources/app.asar", archive_bytes),
+            ("Resources/app.asar.unpacked/native/addon.node", module),
+        ] {
+            let mut hash = tx_engine::hash::Sha256Hasher::default();
+            hash.update(data);
+            let mut resource = plist::Dictionary::new();
+            resource.insert(
+                "hash2".into(),
+                plist::Value::Data(hash.finish_bytes().to_vec()),
+            );
+            entries.insert(name.into(), plist::Value::Dictionary(resource));
+        }
+        let mut resources = plist::Dictionary::new();
+        resources.insert("files2".into(), plist::Value::Dictionary(entries));
+        plist::Value::Dictionary(resources)
+            .to_file_xml(root.join(SEAL))
+            .unwrap();
+    };
+    let official = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "test".into(),
+    });
+    let classify = |sig: &MockSigVerifier| {
+        classify_install_baseline(target, &sample.base.join("backups"), sig)
+            .unwrap()
+            .state
+    };
+    let invalid = InstallBaselineState::UpgradeIncomplete;
+    let bytes = fs::read(archive).unwrap();
+    let signed = b"\xcf\xfa\xed\xfesealed-code";
+    fs::write(&native, signed).unwrap();
+    seal(&bytes, signed);
+    assert!(asar_core::open_header(archive)
+        .unwrap()
+        .verify_unpacked_sidecar(archive)
+        .is_err());
+    assert_eq!(
+        classify(&official),
+        InstallBaselineState::VerifiedOfficialBaseline
+    );
+    assert_eq!(classify(&sample.sig), invalid);
+    seal(b"other archive", signed);
+    assert_eq!(classify(&official), invalid);
+    seal(&bytes, signed);
+    fs::write(&native, b"\xcf\xfa\xed\xfealtered-code").unwrap();
+    assert_eq!(classify(&official), invalid);
+    fs::write(&native, b"plain text").unwrap();
+    seal(&bytes, b"plain text");
+    assert_eq!(classify(&official), invalid);
+    fs::remove_file(&native).unwrap();
+    assert_eq!(classify(&official), invalid);
+    fs::remove_dir_all(&sample.base).unwrap();
+}
+
+#[test]
+fn codex_framework_tracks_the_signed_dictionary_and_rejects_ambiguity() {
+    let sample = Bundle::new();
+    let root = &sample.target.install_root;
+    let old = root.join("Contents/Frameworks/Electron Framework.framework");
+    let codex = old.with_file_name("Codex Framework.framework");
+    fs::rename(&old, &codex).unwrap();
+    let version = codex.join("Versions/159.0.8154.113");
+    fs::rename(codex.join("Versions/A"), &version).unwrap();
+    let binary = version.join("Codex Framework");
+    fs::rename(version.join("Electron Framework"), &binary).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("159.0.8154.113", codex.join("Versions/Current")).unwrap();
+    let discover = |mode| crate::baseline::discover_macos_bundle_sync_targets(&sample.target, mode);
+    assert_eq!(
+        discover(MacosBundleSyncMode::PlistAndFramework)
+            .unwrap()
+            .unwrap()
+            .electron_framework,
+        Some(binary)
+    );
+    assert!(discover(MacosBundleSyncMode::PlistOnly).is_err());
+    fs::create_dir(&old).unwrap();
+    assert!(discover(MacosBundleSyncMode::PlistAndFramework).is_err());
+    fs::remove_dir_all(&sample.base).unwrap();
+}
+
+#[test]
+fn signed_upgrade_tracks_new_framework_version_without_reusing_the_old_backup() {
+    let sample = Bundle::new();
+    let lock = sample.lock("versioned-framework");
+    let official = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "test".into(),
+    });
+    let inspect = |target: &InstallTargetFiles, sig: &MockSigVerifier| {
+        classify_install_baseline(target, &lock.backups_dir(), sig).unwrap()
+    };
+    let backup = |target: &InstallTargetFiles, id, archive| {
+        crate::baseline::create_versioned_backup_set_with_bundle_sync(
+            &lock,
+            target,
+            &inspect(target, &official),
+            BaselineProvenance::VerifiedOfficialBaseline,
+            id,
+            archive,
+            MacosBundleSyncMode::PlistAndFramework,
+        )
+        .unwrap()
+    };
+    let old = backup(&sample.target, "old-version", false);
+    let versions = sample
+        .target
+        .install_root
+        .join("Contents/Frameworks/Electron Framework.framework/Versions");
+    fs::rename(versions.join("A"), versions.join("B")).unwrap();
+    let fw = versions.join("B/Electron Framework");
+    let mut next = sample.target.clone();
+    next.explicit_app_version = Some("2.0".into());
+    assert_eq!(
+        inspect(&sample.target, &official).state,
+        InstallBaselineState::UpgradeIncomplete
+    );
+    assert_eq!(
+        inspect(&next, &sample.sig).state,
+        InstallBaselineState::UpgradeIncomplete
+    );
+    let clean = fs::read(&fw).unwrap();
+    fs::write(&fw, b"incomplete").unwrap();
+    assert_eq!(
+        inspect(&next, &official).state,
+        InstallBaselineState::UpgradeIncomplete
+    );
+    fs::write(&fw, clean).unwrap();
+    assert_eq!(
+        inspect(&next, &official).state,
+        InstallBaselineState::VerifiedUpstreamUpgrade
+    );
+    let new = backup(&next, "new-version", true);
+    assert!(old.files.iter().any(|f| f.relative_path == FRAMEWORK));
+    assert!(new
+        .files
+        .iter()
+        .any(|f| f.relative_path == FRAMEWORK.replace("/A/", "/B/")));
+    assert_eq!(
+        inspect(&next, &official).state,
+        InstallBaselineState::VerifiedOfficialBaseline
+    );
+    crate::baseline::verify_backup_contents(&lock.backups_dir(), &old).unwrap();
+}
+
 #[test]
 fn framework_discovery_checks_non_a_and_refuses_multiple_versions() {
     let sample = Bundle::new();

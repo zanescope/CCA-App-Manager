@@ -546,6 +546,34 @@ test("browser-only preview points to the desktop app without invoking native sta
   expect(container.querySelector("button")).toBeNull();
 });
 
+test("the masked Mac desktop profile explains how to edit and keeps the draft across privacy changes", async () => {
+  const panel = privacy => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage os="macos" lockedClient="claude-desktop" privacyMode={privacy} />
+  </BusyProvider></FlavorProvider>));
+  const name = () => byId("connection-profile-name");
+  await panel(true);
+  expect(name().disabled).toBe(true);
+  expect(name().value).toBe("");
+  const hint = name().getAttribute("aria-describedby");
+  expect(hint).toBeTruthy();
+  expect(byId(hint).textContent).toContain("关闭隐私模式");
+  expect(byId(hint).textContent).toContain("⌘⇧P");
+  await panel(false);
+  expect(name().disabled).toBe(false);
+  expect(name().hasAttribute("aria-describedby")).toBe(false);
+  expect(byId(hint)).toBeNull();
+  await input("connection-profile-name", "验收草稿");
+  expect(name().value).toBe("验收草稿");
+  await panel(true);
+  expect(name().disabled).toBe(true);
+  expect(name().value).toBe("");
+  expect(container.innerHTML).not.toContain("验收草稿");
+  await panel(false);
+  expect(name().value).toBe("验收草稿");
+  expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+});
+
 test("privacy mode hides all custom endpoint and model values, including closed role details and preset summaries", async () => {
   ipc.getBuildFlavor.mockResolvedValue({...defaultBuild, presets:[preset]});
   await render();

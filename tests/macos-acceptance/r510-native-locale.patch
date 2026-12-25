@@ -1,0 +1,170 @@
+diff --git a/crates/workbench/src/coordinator/codex.rs b/crates/workbench/src/coordinator/codex.rs
+index da45bb7..58f2f81 100644
+--- a/crates/workbench/src/coordinator/codex.rs
++++ b/crates/workbench/src/coordinator/codex.rs
+@@ -567,13 +567,22 @@ impl OperationCoordinator {
+             &pack,
+             &asar_core::spooled_replacements(scratch.path()),
+         )?;
+-        adapter_codex::adapt_split_renderer(
+-            &input.path,
+-            &target.primary_asar,
+-            &pack,
+-            &mut plan,
+-            &asar_core::spooled_replacements(scratch.path()),
+-        )?;
++        // The split renderer adapter writes a preload into app.asar. A signed
++        // macOS bundle with native menus can use the external locale setting
++        // without changing the preload or requiring a new signature.
++        let sealed_bundle = target
++            .install_root
++            .extension()
++            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
++        if !sealed_bundle {
++            adapter_codex::adapt_split_renderer(
++                &input.path,
++                &target.primary_asar,
++                &pack,
++                &mut plan,
++                &asar_core::spooled_replacements(scratch.path()),
++            )?;
++        }
+ 
+         if input.path != target.primary_asar {
+             adapter_codex::account_portal::preserve_active_codex_sidebar_in_plan(
+@@ -683,11 +692,7 @@ impl OperationCoordinator {
+         };
+ 
+         let mut plugin_patched_count = 0usize;
+-        if target
+-            .install_root
+-            .extension()
+-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+-        {
++        if sealed_bundle {
+             // Sealed JSON resources cannot be supplied as generic extra writes to a signed bundle.
+             locale_detail.push_str("。macOS 保留应用包内置插件清单原文。");
+         } else if let Some(payload_root) = target.primary_asar.parent().and_then(Path::parent) {
+diff --git a/crates/workbench/tests/codex_localization.rs b/crates/workbench/tests/codex_localization.rs
+index 656b65a..cd49463 100644
+--- a/crates/workbench/tests/codex_localization.rs
++++ b/crates/workbench/tests/codex_localization.rs
+@@ -2155,6 +2155,70 @@ fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
+     fs::remove_dir_all(base).unwrap();
+ }
+ 
++#[test]
++fn macos_codex_split_renderer_uses_native_locale_without_rewriting_the_preload() {
++    let temp = tempfile::tempdir().unwrap();
++    let base = temp.path().canonicalize().unwrap();
++    let bundle = base.join("ChatGPT.app");
++    let resources = bundle.join("Contents/Resources");
++    let asar = resources.join("app.asar");
++    AsarFixtureBuilder::new()
++        .with_package_version("codex-desktop", "26.1218.42203")
++        .add_text(
++            ".vite/build/preload.js",
++            r#"api.contextBridge.exposeInMainWorld("electronBridge",{});api.contextBridge.exposeInMainWorld("codexWindowType",{});"#,
++        )
++        .add_text(
++            "native-menu-locales/zh-CN.json",
++            r#"{"codex.command.newTab":"新建标签页"}"#,
++        )
++        .write_to_disk(&asar)
++        .unwrap();
++    AsarFixtureBuilder::new()
++        .add_text(
++            "webview/assets/async/42.abcdef.js",
++            r#"var __webpack_modules__={A:(function(a,b,z){var p=z("dep");let l=o.CG.localeOverride,{initialMessages:k}=x,D=p.O("72216192");D?.get("enable_i18n",!1),D?.get("locale_source","IDE"),x.ideLocale,x.systemLocale})}"#,
++        )
++        .write_to_disk(&resources.join("webview.asar"))
++        .unwrap();
++    fs::write(bundle.join("Contents/Info.plist"), "<plist><dict/></plist>").unwrap();
++    let target = InstallTargetFiles {
++        app: "codex".into(),
++        install_root: bundle.clone(),
++        primary_asar: asar,
++        secondary_asar: None,
++        exe_path: None,
++        explicit_app_version: None,
++    };
++    let home = base.join("home");
++    fs::create_dir(&home).unwrap();
++    let config = home.join("config.toml");
++    let original = snapshot_dir_sha256(&bundle, false).unwrap();
++    let coord = make_codex_coordinator(&base, &target, &home, workbench::default_flavor_id());
++    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
++    let idle = StaticProbe(vec![]);
++    for tx in ["native-first", "native-repeat"] {
++        let result = coord
++            .execute_guarded_codex_localize(
++                &target,
++                &CodexLocalizeOptions::default(),
++                tx,
++                &sig,
++                &idle,
++            )
++            .unwrap();
++        assert_eq!(result.i18n_gate.status, I18nGateStatus::Missing);
++        assert_eq!(result.menu_stats.already_localized_count, 1);
++        assert!(fs::read_to_string(&config).unwrap().contains("zh-CN"));
++        assert_eq!(snapshot_dir_sha256(&bundle, false).unwrap(), original);
++    }
++    coord
++        .execute_guarded_codex_restore(&target, "native-restore", &sig, &idle)
++        .unwrap();
++    assert!(!config.exists());
++    assert_eq!(snapshot_dir_sha256(&bundle, false).unwrap(), original);
++}
++
+ #[test]
+ fn macos_codex_keeps_sealed_plugin_metadata_out_of_generic_extra_writes() {
+     for (case, resources, plugin) in [
+diff --git a/scripts/test-error-copy.mjs b/scripts/test-error-copy.mjs
+index a9c59ad..4c88033 100644
+--- a/scripts/test-error-copy.mjs
++++ b/scripts/test-error-copy.mjs
+@@ -21,6 +21,20 @@ async function loadTsModule(relPath) {
+   return import(`data:text/javascript;base64,${encoded}`);
+ }
+ 
++test("unrecognized Codex language switches explain the refusal without retrying", async () => {
++  const { formatFailureBanner, parseStatusBanner, resolveFailure } = await loadTsModule("src/shared/errorCopy.ts");
++  const raw = "ambiguous enable_i18n usage (1 unrecognized occurrences); refusing to patch";
++  const cause = { code: "precondition_failed", message: raw };
++  const notice = parseStatusBanner(formatFailureBanner("Codex 汉化失败", cause));
++  assert.match(notice.primary, /无法确认.*语言开关/);
++  assert.doesNotMatch(notice.primary, /enable_i18n/);
++  assert.equal(notice.detail, raw);
++  assert.equal(resolveFailure(cause).recoverable, false);
++  assert.equal(resolveFailure(raw).code, "precondition_failed");
++  assert.doesNotMatch(resolveFailure({ ...cause, message: "other failure" }).message, /语言开关/);
++  assert.equal(resolveFailure({ ...cause, code: "permission" }).code, "permission");
++});
++
+ test("shutdown feedback distinguishes a background hold, restart and unverified PID", async () => {
+   const { parseStatusBanner, formatFailureBanner, inferClientFromProcessError } = await loadTsModule("src/shared/errorCopy.ts");
+   for (const [raw, expected] of [
+diff --git a/src/shared/errorCopy.ts b/src/shared/errorCopy.ts
+index d672b1b..f58435a 100644
+--- a/src/shared/errorCopy.ts
++++ b/src/shared/errorCopy.ts
+@@ -206,6 +206,18 @@ export function classifyFailureCode(raw: string): FailureCode {
+ 
+ export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSurface {
+   const { code: structuredCode, raw } = extractStructuredError(cause);
++  if (
++    (structuredCode === null || structuredCode === "precondition_failed") &&
++    /^ambiguous enable_i18n usage \([1-9]\d* unrecognized occurrences\); refusing to patch$/.test(raw)
++  ) {
++    const reason = "无法确认此版本 Codex 的语言开关，已停止汉化。请查看「版本兼容性」。";
++    return {
++      code: "precondition_failed",
++      message: actionPrefix ? `${actionPrefix}：${reason}` : reason,
++      detail: raw,
++      recoverable: false,
++    };
++  }
+   const code = structuredCode ?? classifyFailureCode(raw);
+   if (code === "process_running" && actionPrefix?.startsWith("关闭 ")) {
+     const client = actionPrefix.slice(3).replace(/ 失败$/, "");

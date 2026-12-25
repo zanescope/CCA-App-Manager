@@ -81,3 +81,15 @@ harness = false
 name = "macos_verification_webview"
 harness = false
 required-features = ["macos-webview-test"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Tauri 2.12 embeds WKWebView as a child in this mode. Keep Tao's original
+# content view attached when AppKit restores the window style on fullscreen exit.
+tauri = { version = "2", features = ["unstable"] }
+objc2 = "0.6.5"
+dispatch2 = "0.3.1"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSView", "NSWindow"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSRange", "NSString", "NSNotification", "NSObjCRuntime"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSMenu", "NSMenuItem"] }

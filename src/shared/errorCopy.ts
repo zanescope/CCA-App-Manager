@@ -206,6 +206,18 @@ export function classifyFailureCode(raw: string): FailureCode {
 
 export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSurface {
   const { code: structuredCode, raw } = extractStructuredError(cause);
+  if (
+    (structuredCode === null || structuredCode === "precondition_failed") &&
+    /^ambiguous enable_i18n usage \([1-9]\d* unrecognized occurrences\); refusing to patch$/.test(raw)
+  ) {
+    const reason = "无法确认此版本 Codex 的语言开关，已停止汉化。请查看「版本兼容性」。";
+    return {
+      code: "precondition_failed",
+      message: actionPrefix ? `${actionPrefix}：${reason}` : reason,
+      detail: raw,
+      recoverable: false,
+    };
+  }
   const code = structuredCode ?? classifyFailureCode(raw);
   if (code === "process_running" && actionPrefix?.startsWith("关闭 ")) {
     const client = actionPrefix.slice(3).replace(/ 失败$/, "");
