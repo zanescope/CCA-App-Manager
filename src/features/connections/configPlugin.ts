@@ -113,7 +113,8 @@ export function resolveConfigPluginOption(
       unsupportedReason: supported
         ? undefined
         : scan.claude.installKind === "msix-store"
-          ? "商店版请先创建便携副本"
+          ? scan.claudeInstallOptions?.some(o => o.installKind === "portable")
+            ? "请切换到便携版安装插件" : "商店版请先创建便携副本"
           : "未找到 Claude 应用文件，请重新检测",
       installed: Boolean(scan.claude.portalInstalled),
       busyKey: "claude:InProcessPortal",
@@ -138,7 +139,8 @@ export function resolveConfigPluginOption(
       available: true,
       supported,
       unsupportedReason: supported ? undefined : scan.codex.installKind !== "portable"
-        ? "请先创建 Codex 便携副本"
+        ? scan.codexInstallOptions?.some(o => o.installKind === "portable")
+          ? "请切换到便携版安装插件" : "请先创建 Codex 便携副本"
         : "未找到 Codex 应用文件，请重新检测",
       installed: Boolean(scan.codex.portalInstalled),
       busyKey: "codex:AccountSidebar",

@@ -200,6 +200,13 @@ export function buildDefaultDownloadSources(flavor: BuildFlavor | null): Downloa
   ];
 }
 
+export function routeOptions(sources: DownloadSourceProfile[], privacyMode: boolean) {
+  return [
+    { value: "auto", label: "自动选择线路" },
+    ...sources.map((src, index) => ({ value: src.id, label: downloadSourceLabel(src, privacyMode, index) })),
+  ];
+}
+
 export function loadCustomDownloadSources(): DownloadSourceProfile[] {
   try {
     if (typeof window === "undefined" || !window.localStorage) return [];
@@ -282,15 +289,26 @@ function validCachedEntry(entry: unknown): boolean {
       (source.regionHint == null || typeof source.regionHint === "string") && Number.isFinite(source.priority));
 }
 
+type CatalogCache = { sourceId?: unknown; manifest?: unknown; sourceKey?: unknown; checkedAt?: unknown; others?: CatalogCache[] };
+
+function snapshots(raw: string | null): CatalogCache[] {
+  if (!raw) return [];
+  try {
+    const { others, ...head } = JSON.parse(raw) as CatalogCache;
+    return [head, ...(Array.isArray(others) ? others.slice(0, 3) : [])].filter(item => item && typeof item === "object");
+  } catch { return []; }
+}
+
 export function loadCachedCatalogManifest(expectedSourceId?: string | null, source?: DownloadSourceProfile): {
   sourceId: string;
+  checkedAt: number;
   manifest: FetchedCatalogManifest;
 } | null {
   try {
     if (typeof window === "undefined" || !window.localStorage) return null;
     const raw = window.localStorage.getItem(LAST_FETCHED_CATALOG_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { sourceId?: unknown; manifest?: unknown; sourceKey?: unknown };
+    const parsed = snapshots(raw).find(item => !expectedSourceId || item.sourceId === expectedSourceId);
     if (!parsed || typeof parsed !== "object" || typeof parsed.sourceId !== "string" || !parsed.sourceId.trim()) {
       return null;
     }
@@ -316,6 +334,8 @@ export function loadCachedCatalogManifest(expectedSourceId?: string | null, sour
     }
     return {
       sourceId: parsed.sourceId,
+      checkedAt: typeof parsed.checkedAt === "number" && parsed.checkedAt > 0 && parsed.checkedAt <= Date.now()
+        ? parsed.checkedAt : 0,
       manifest: manifest as FetchedCatalogManifest,
     };
   } catch {
@@ -323,13 +343,22 @@ export function loadCachedCatalogManifest(expectedSourceId?: string | null, sour
   }
 }
 
-export function saveCachedCatalogManifest(sourceId: string, manifest: FetchedCatalogManifest, source?: DownloadSourceProfile): void {
+export function saveCachedCatalogManifest(sourceId: string, manifest: FetchedCatalogManifest, source?: DownloadSourceProfile, checkedAt = 0): void {
   try {
     if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(
-        LAST_FETCHED_CATALOG_STORAGE_KEY,
-        JSON.stringify({ sourceId, manifest, sourceKey: source && catalogSourceKey(source) }),
-      );
+      const head = { sourceId, manifest, checkedAt, sourceKey: source && catalogSourceKey(source) };
+      const others = snapshots(window.localStorage.getItem(LAST_FETCHED_CATALOG_STORAGE_KEY))
+        .filter(item => item.sourceId !== sourceId).slice(0, 3);
+      // Drop least recent sources first if this webview's quota is small.
+      for (;;) {
+        try {
+          window.localStorage.setItem(LAST_FETCHED_CATALOG_STORAGE_KEY, JSON.stringify({ ...head, others }));
+          break;
+        } catch {
+          if (!others.length) break;
+          others.pop();
+        }
+      }
     }
   } catch {
     // Ignore restricted storage environments or quota limits.

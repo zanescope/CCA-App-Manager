@@ -1,7 +1,7 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { discoverConnectionProfiles, importProvidedProfile, type ProviderProfile } from "../../shared/ipc";
 import { CC_SWITCH_IMPORT_PREFIX, MAX_IMPORT_BYTES } from "./clientIdentity";
-import { ConnectionDialog } from "./ConnectionDialog";
+import { ModalDialog } from "../../ui/ModalDialog";
 import { parseProvidedProfiles, providedClient, providedClientName, type ProvidedProfile } from "./providedProfiles";
 import type { Client } from "./ProviderFields";
 import { normalizedProfileKey } from "./routeValidation";
@@ -152,7 +152,7 @@ export function SyncProfilesDialog({ client, clientName, onSync, trigger, onClos
   }
 
   return (
-    <ConnectionDialog
+    <ModalDialog
       title="同步已有配置"
       descriptionId={descriptionId}
       trigger={trigger}
@@ -257,6 +257,6 @@ export function SyncProfilesDialog({ client, clientName, onSync, trigger, onClos
         <p className="inline-tip m-0">如果 CC Switch 正在运行，请完全退出后重试。</p>
       )}
       {error && <p className="inline-tip text-warn m-0" role="alert">{error}</p>}
-    </ConnectionDialog>
+    </ModalDialog>
   );
 }

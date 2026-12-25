@@ -74,6 +74,317 @@
   gap: 8px;
 }
 
+.catalog-item-card--compact {
+  flex-flow: row wrap;
+  align-items: center;
+}
+
+.catalog-item-card--compact .catalog-version-actions {
+  margin-left: auto;
+}
+
+.catalog-item-card--compact .catalog-node-select {
+  max-width: 180px;
+}
+
+.catalog-item-card--compact > .catalog-download-result,
+.catalog-item-card--compact > .text-warn {
+  flex-basis: 100%;
+}
+
+.btn.catalog-version-trigger {
+  min-height: 26px;
+  padding: 2px 8px;
+  gap: 4px;
+  font-size: 12px;
+}
+
+/* Scroll the backdrop so short dialogs don't clip the platform or source menu. */
+.modal-backdrop:has(> .installer-version-dialog) {
+  align-items: flex-start;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Reserve the original actions column even with a long MSIX and app version. */
+.step-title-group:has(.catalog-last-check) {
+  flex-basis: 340px;
+  column-gap: 8px;
+}
+
+.step-title-group:has(.catalog-last-check) .step-summary[data-dual-version] {
+  font-size: 12px;
+  letter-spacing: -0.01em;
+}
+
+.step-title-group .catalog-last-check {
+  flex-shrink: 0;
+}
+
+.catalog-last-check {
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.modal-dialog.installer-version-dialog {
+  width: min(680px, 100%);
+  max-height: none;
+  margin-block: auto;
+  overflow: visible;
+  container: workspace / inline-size;
+}
+
+/* Keep active downloads, cancellation and failures visible during version selection. */
+.app-shell:has(.installer-version-dialog) .toast-stack:has(.op-progress-toast, .op-tasks-toggle, .toast-item[data-level="error"]) {
+  z-index: 91;
+}
+
+.installer-version-dialog .catalog-list-section {
+  border-top: 0;
+  padding-top: 0;
+  gap: 14px;
+}
+
+.installer-version-dialog .catalog-item-card {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  gap: 12px;
+}
+
+.installer-version-dialog .catalog-toolbar > .row-wrap .catalog-platform-select {
+  min-width: 146px;
+  width: 146px;
+}
+
+.installer-version-dialog .catalog-toolbar > .row-wrap .catalog-platform-select:last-child {
+  width: 172px;
+}
+
+.installer-version-dialog .catalog-node-select {
+  max-width: 100%;
+}
+
+/* Keep the picker header stationary when switching to a shorter channel. */
+.modal-dialog.installer-version-dialog:has(.catalog-channels) {
+  margin-block-start: max(0px, calc(50dvh - 284px));
+}
+
+.catalog-channels {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  box-shadow: var(--shadow-well-inset);
+}
+
+.catalog-channel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  text-align: left;
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+button.catalog-channel {
+  cursor: pointer;
+}
+
+.catalog-channel:hover {
+  color: var(--text-primary);
+}
+
+.catalog-channel[aria-pressed="true"],
+.catalog-channel:only-child {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pill-active);
+}
+
+.catalog-channel:focus-visible {
+  outline: 2px solid var(--success);
+  outline-offset: -2px;
+}
+
+.catalog-channel:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.catalog-channel-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.catalog-channel-version {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.catalog-channel > svg {
+  position: absolute;
+  right: 10px;
+  top: 9px;
+  color: var(--success);
+}
+
+.catalog-channel-state {
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+@container workspace (max-width: 430px) {
+  .catalog-channels {
+    grid-auto-flow: row;
+  }
+
+  .catalog-channel {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 7px 30px 7px 10px;
+  }
+}
+
+.installer-version-dialog .catalog-version-actions {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 14px;
+}
+
+@media (max-height: 590px) {
+  .modal-dialog.installer-version-dialog {
+    padding: 14px 18px;
+    gap: 10px;
+  }
+
+  .installer-version-dialog .catalog-item-card,
+  .installer-version-dialog .catalog-list-section {
+    gap: 8px;
+  }
+}
+
+.catalog-versions {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  max-height: min(45vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.catalog-version {
+  display: flex;
+  align-items: center;
+}
+
+.catalog-version > label {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 16px minmax(135px, auto) 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.catalog-version + .catalog-version {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.catalog-version > label:has(input:disabled) {
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+.catalog-version > .btn {
+  flex-shrink: 0;
+  margin-right: 6px;
+}
+
+.catalog-version:hover {
+  background: var(--bg-subtle);
+}
+
+.catalog-version:has(input:checked) {
+  background: var(--success-bg);
+}
+
+.catalog-version input {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--success);
+}
+
+.catalog-version-number {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.catalog-expand {
+  align-self: center;
+}
+
+.catalog-version-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.catalog-version-actions .card-actions {
+  margin-left: auto;
+}
+
+@container workspace (max-width: 510px) {
+  .catalog-version > label {
+    grid-template-columns: 16px 1fr auto;
+    gap: 4px 8px;
+  }
+
+  .catalog-version > label > .row-wrap {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+
+  .catalog-version > label > .row-wrap:empty {
+    display: none;
+  }
+}
+
+@container workspace (max-width: 400px) {
+  .catalog-version > label {
+    grid-template-columns: 16px minmax(0, 1fr);
+  }
+
+  .catalog-version > label > .inline-tip {
+    grid-column: 2;
+  }
+}
+
 .import-fields-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

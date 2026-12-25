@@ -135,6 +135,34 @@ const pluginScan = {
 };
 const pluginSwitches = () => [...container.querySelectorAll('[role="switch"]')];
 
+test.each([
+  ["claude-desktop", "claude", "handleApplyClaudeInProcessPortal", "handleRemoveClaudeInProcessPortal"],
+  ["codex", "codex", "handleInstallCodexAccountSidebar", "handleRemoveCodexAccountSidebar"],
+  ["antigravity", "antigravity", "handleApplyAntigravityInProcessPortal", "handleRemoveAntigravityInProcessPortal"],
+])("%s in-app plugin actions use only the currently scanned root", async (client, app, apply, remove) => {
+  const { resolveConfigPluginOption } = await import("../../src/features/connections/configPlugin");
+  const actions = { [apply]: vi.fn(), [remove]: vi.fn() };
+  for (const name of ["first", "second"]) {
+    const installRoot = "C:/test/" + app + "/" + name;
+    const asarPath = installRoot + "/resources/app.asar";
+    const current = { ...pluginScan[app], detected: true, installRoot, asarPath, appAsarPath: asarPath,
+      installKind: app === "antigravity" ? "windows-user" : "portable", portalInstalled: name === "second" };
+    const plugin = resolveConfigPluginOption(client, { ...pluginScan, [app]: current }, customFlavor, actions);
+    expect(plugin.supported).toBe(true);
+    await plugin.onInstall();
+    await plugin.onRemove();
+    expect(actions[apply]).toHaveBeenLastCalledWith(asarPath, installRoot, name === "second");
+    expect(actions[remove]).toHaveBeenLastCalledWith(asarPath, installRoot);
+  }
+  if (app !== "antigravity") {
+    const locked = { ...pluginScan, [app]: { ...pluginScan[app], installKind: "msix-store" },
+      [app + "InstallOptions"]: [{ installKind: "portable" }] };
+    const plugin = resolveConfigPluginOption(client, locked, customFlavor, actions);
+    expect(plugin.supported).toBe(false);
+    expect(plugin.unsupportedReason).toContain("切换到便携版");
+  }
+});
+
 test("automatic plugin updates default on and persist per client independently from upgrade recovery", async () => {
   localStorage.setItem("cca.ui.autoInstallPlugin.claude-desktop", "false");
   ipc.getBuildFlavor.mockResolvedValue(customFlavor);
@@ -414,13 +442,13 @@ test("declining localization for the current import never requests it, even with
   expect(ipc.localizeCodex).not.toHaveBeenCalled();
 });
 
-test("Store fallback respects a global opt-out even on a previously localized client", async () => {
+test("a missing catalog never opens the Store or changes a previously localized client", async () => {
   ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, autoRestore: false });
   ipc.fetchCatalogManifest.mockRejectedValue({ code: "network", message: "offline" });
-  ipc.upgradeCodexMsixStore.mockResolvedValue({ method: "already-up-to-date" });
   await render();
   await act(async () => lifecycle.handleUpdateClient("codex"));
-  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledWith(expect.objectContaining({ autoRelocalize: false }));
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
 });
 
 test.each(["available", "blocked", "unknown"])("a catalog upgrade never enables localization for an %s client", async localization => {

@@ -4,7 +4,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
-import { downloadSourceLabel } from "../lifecycle/catalogSources";
+import { routeOptions } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
 import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
@@ -251,13 +251,10 @@ export function SidebarAppManagementPage({
               ariaLabel="快速切换更新源"
               size="sm"
               className="catalog-platform-select"
-              value={lifecycle.activeDownloadSource?.id ?? ""}
+              value={lifecycle.autoRoute ? "auto" : lifecycle.activeDownloadSource?.id ?? ""}
               disabled={lifecycle.busyAction}
-              options={quickSources.map((src, index) => ({
-                value: src.id,
-                label: downloadSourceLabel(src, privacyMode, index),
-              }))}
-              onChange={(next) => lifecycle.selectDownloadSource?.(next)}
+              options={routeOptions(quickSources, privacyMode)}
+              onChange={(next) => lifecycle.selectDownloadSource?.(next === "auto" ? "" : next)}
             />
             <BusyButton
               busyKey="localize:CheckUpdates"
@@ -416,7 +413,7 @@ export function SidebarAppManagementPage({
                 </button>
               </div>
               {activeSubTab === "overview" && (
-                <ClaudeTrackNotice inline client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
+                <ClaudeTrackNotice inline disabled={lifecycle?.busyByClient?.[focusedClient] ?? lifecycle?.busyAction} client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
               )}
             </div>
 

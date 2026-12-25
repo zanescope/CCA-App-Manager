@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createHash } from "node:crypto";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { catalogInstallActions } from "../../src/features/lifecycle/clientUpdates";
+import {
+  catalogInstallActions, catalogTargetStatus, compareCatalogReleases, selectClientCatalogEntry,
+} from "../../src/features/lifecycle/clientUpdates";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
 import { InstallerCatalogSection } from "../../src/features/lifecycle/InstallerCatalogSection";
 import { detectCurrentPlatform, loadCachedCatalogManifest, loadCustomDownloadSources, LAST_FETCHED_CATALOG_STORAGE_KEY } from "../../src/features/lifecycle/catalogSources";
@@ -22,7 +24,7 @@ function App() {
 const digest = "b".repeat(64);
 const downloadOnly = { native: false, store: false, portable: false };
 const nativeActions = { ...downloadOnly, native: true };
-const msixActions = { native: true, store: true, portable: true };
+const msixActions = { native: false, store: true, portable: true };
 const portableActions = { ...downloadOnly, portable: true };
 const verifiedLaunch = {
   appId: "claude-desktop", status: "verified", expectedVersion: "2.0.0", observedVersion: "2.0.0.0",
@@ -45,8 +47,8 @@ const entry = (id, kind = "native-installer", platform = "windows-x64") => ({
       host: "example.invalid",
       url:
         "https://example.invalid/" +
-        (id === "claude"
-          ? "Claude.exe"
+        (id !== "codex"
+          ? id === "claude" ? "Claude.exe" : "Antigravity.exe"
           : kind === "native-installer" && platform.startsWith("windows")
             ? "Codex.msix"
             : "Codex.zip"),
@@ -93,7 +95,7 @@ async function prepare(os = "windows", managed = []) {
     sizeBytes: 12,
     actions: os === "macos" ? downloadOnly : p.appId === "claude-desktop" ? nativeActions :
       lifecycle.fetchedCatalog?.apps?.find((item) => item.id === p.appId)?.actions ?? msixActions,
-    fileName: p.appId === "claude-desktop" ? "Claude.exe" : "Codex.zip",
+    fileName: p.selectedSourceUrl?.split("/").at(-1) ?? p.appId,
     verifiedPath: "staged",
     exportedPath: "export",
     sha256: digest,
@@ -203,13 +205,14 @@ test("a failed download on a previous source cannot replace a current notice", a
   expect(lifecycle.busyByClient.claude).toBe(false);
 });
 
-test("Store fallback delegates the default product ID to the backend", async () => {
+test("a network error without a catalog stops before installation", async () => {
   await prepare();
-  ipc.fetchCatalogManifest.mockRejectedValueOnce({ code: "network", message: "offline" });
+  ipc.fetchCatalogManifest.mockRejectedValue({ code: "network", message: "offline" });
   await act(async () => lifecycle.handleUpdateClient("codex"));
-  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledWith(expect.objectContaining({
-    storeProductId: null, archivePath: null, expectedSha256: null,
-  }));
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalledTimes(2);
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+  expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
+  expect(notice.mock.calls.at(-1)[0]).toContain("获取安装包列表失败");
 });
 
 test("a superseded network failure cannot launch a Store fallback", async () => {
@@ -241,10 +244,10 @@ test("simultaneous installs share the fresh manifest even with an older cache", 
   expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledTimes(1);
 });
 
-test("a fresh catalog cancels an offline Store retry before closing Codex", async () => {
+test("a changed catalog cancels an offline MSIX retry before closing Codex", async () => {
   await prepare();
-  ipc.fetchCatalogManifest.mockRejectedValueOnce({ code: "network", message: "offline" })
-    .mockResolvedValueOnce(manifest(entry("codex")));
+  ipc.fetchCatalogManifest.mockResolvedValueOnce(manifest(entry("codex")))
+    .mockResolvedValueOnce(manifest({ ...entry("codex"), version: "2.0.1" }));
   ipc.upgradeCodexMsixStore.mockRejectedValueOnce({ code: "process_running", message: "Codex.exe" });
   await act(async () => lifecycle.handleUpdateClient("codex"));
   expect(lifecycle.runningProcessPrompt?.client).toBe("codex");
@@ -365,7 +368,7 @@ test("cancelling artifact transfer is honored", async () => {
   });
   expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
 });
-test("primary MSIX portable install action must not deploy to Store", async () => {
+test("on a clean system an MSIX defaults to offline deployment and never falls back to another installer", async () => {
   await prepare();
   ipc.scanAllApps.mockResolvedValue({
     ...lifecycle.scan,
@@ -386,15 +389,15 @@ test("primary MSIX portable install action must not deploy to Store", async () =
   await act(async () => {
     await lifecycle.handleCheckClientUpdates();
   });
-  const btn = [...container.querySelectorAll("button")].find(
-    (b) => b.textContent === "下载并安装便携副本",
-  );
-  expect(btn).toBeTruthy();
-  await act(async () => {
-    btn.click();
+  ipc.upgradeCodexMsixStore.mockRejectedValueOnce({ code: "unsupported_platform", message: "MSIX" });
+  await act(async () => lifecycle.handleOneClickInstallClient("codex"));
+  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledExactlyOnceWith({
+    archivePath: "staged", expectedSha256: digest, catalogVersion: msix.version,
+    storeProductId: msix.systemProductId, syncPortableIfPresent: false, autoRelocalize: false,
+    acceptUnverifiedUpgrade: false, openStoreOnFallback: false,
   });
-  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
-  expect(ipc.importLocalCodexArchive).toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
+  expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
 });
 test("selecting a new pinned source invalidates previous catalog actions", async () => {
   await prepare();
@@ -432,11 +435,23 @@ test("catalog must not present an older version as an update", async () => {
   await act(async () => {
     await lifecycle.handleCheckClientUpdates();
   });
-  const row = [...container.querySelectorAll(".catalog-item-card")].find((r) =>
-    r.textContent.includes("0.9.0"),
-  );
+  const card = container.querySelector(".catalog-item-card");
+  const choose = card.querySelector('[aria-haspopup="dialog"]');
+  await act(async () => choose.click());
+  const row = container.querySelector('[role="dialog"] .catalog-item-card');
   expect(row).toBeTruthy();
-  expect(row.textContent).not.toContain("下载并更新");
+  const option = row.querySelector('input[value="0.9.0"]');
+  expect(option.disabled).toBe(true);
+  const oldRow = option.closest(".catalog-version");
+  expect(oldRow.textContent).toContain("低于当前版本");
+  expect(oldRow.textContent).toContain("仅下载");
+  expect(oldRow.textContent).not.toContain("下载并更新");
+  await act(async () => option.click());
+  expect(row.querySelector("input:checked").value).toBe("2.0.0");
+  await act(async () => {
+    expect(lifecycle.confirmCatalogTarget(older)).toBe(false);
+  });
+  expect(lifecycle.catalogTargets.claude).toBeFalsy();
 });
 test("local archive consent does not carry over to unrelated catalog upgrade", async () => {
   await prepare();
@@ -562,4 +577,150 @@ test("a different verified artifact never starts a Store or portable installatio
   expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
   expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
   expect(notice.mock.calls.at(-1)[0]).toContain("与所选清单条目不一致");
+});
+
+test("one-click prefers the offline MSIX, preserving catalog order for incomparable app and package builds", () => {
+  const items = [
+    { ...entry("codex", "portable-zip"), version: "26.1219.52133" },
+    { ...entry("codex"), version: "26.1218.200.0" },
+    { ...entry("codex"), version: "26.1218.41253" },
+    { ...entry("codex"), version: "26.1212.56288" },
+  ];
+  expect(compareCatalogReleases(items[1], items[2])).toBe(0);
+  expect(selectClientCatalogEntry("codex", manifest(...items), "windows-x64")).toBe(items[1]);
+  const versions = ["2.9", "2.10", "2.10-rc.1", "beta"].map(version => ({ ...entry("claude"), version }));
+  expect(versions.sort(compareCatalogReleases).map(v => v.version)).toEqual(["2.10", "2.10-rc.1", "2.9", "beta"]);
+});
+
+test.each(["codex", "claude", "antigravity"])("selected %s version is preserved for download and installation", async client => {
+  await prepare();
+  const chosen = { ...entry(client), version: "1.5.0" };
+  const newer = { ...entry(client), sha256: "c".repeat(64) };
+  const list = manifest(newer, chosen);
+  const identity = { catalog: list.rawCatalog, manifestSha256: list.manifestSha256 };
+  ipc.fetchCatalogManifest.mockResolvedValue(list);
+  ipc.launchVerifiedInstaller.mockResolvedValue({ ...verifiedLaunch, appId: chosen.id, expectedVersion: chosen.version, observedVersion: chosen.version });
+  await act(async () => lifecycle.handleCheckClientUpdates());
+  await act(async () => lifecycle.handleDownloadCatalogArtifact({
+    ...identity, appId: chosen.id, version: chosen.version, platform: chosen.platform,
+  }));
+  expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+  await act(async () => lifecycle.handleInstallOrUpdateCatalogArtifact({ ...identity, entry: chosen }));
+  expect(ipc.fetchCatalogManifest).toHaveBeenCalledTimes(1);
+  expect(ipc.downloadAndStageCatalogArtifact.mock.calls.map(([p]) => p.version)).toEqual(["1.5.0", "1.5.0"]);
+  if (client === "codex") {
+    expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      catalogVersion: chosen.version, expectedSha256: digest, openStoreOnFallback: false,
+    }));
+    expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+  } else {
+    expect(ipc.launchVerifiedInstaller).toHaveBeenCalledExactlyOnceWith(chosen.id, expect.any(String), digest);
+  }
+});
+
+test("a download returning another version is rejected even with the same checksum", async () => {
+  await prepare();
+  const chosen = entry("claude");
+  const list = manifest(chosen);
+  ipc.fetchCatalogManifest.mockResolvedValue(list);
+  await act(async () => lifecycle.handleCheckClientUpdates());
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({ ...chosen, appId: chosen.id, version: "9.0.1" });
+  await act(async () => lifecycle.handleDownloadCatalogArtifact({
+    catalog: list.rawCatalog, manifestSha256: list.manifestSha256,
+    appId: chosen.id, version: chosen.version, platform: chosen.platform,
+  }));
+  expect(lifecycle.downloadedArtifacts).toEqual({});
+  expect(notice.mock.calls.at(-1)[0]).toContain("与所选清单条目不一致");
+});
+
+test.each(["network", "timeout"])("Codex %s during transfer never triggers a Store fallback", async code => {
+  await prepare();
+  ipc.fetchCatalogManifest.mockResolvedValue(manifest(entry("codex")));
+  ipc.downloadAndStageCatalogArtifact.mockRejectedValue({ code, message: "offline" });
+  await act(async () => lifecycle.handleUpdateClient("codex"));
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
+  expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+  expect(notice.mock.calls.at(-1)[0]).toContain("下载并安装失败");
+});
+
+test("a portable-only download cannot override the requested official offline mode", async () => {
+  await prepare();
+  const app = entry("codex");
+  ipc.fetchCatalogManifest.mockResolvedValue(manifest(app));
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({
+    ...app, appId: app.id, actions: portableActions, fileName: "Codex.zip", verifiedPath: "staged",
+  });
+  await act(async () => lifecycle.handleUpdateClient("codex"));
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
+  expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+  expect(notice.mock.calls.at(-1)[0]).toContain("不支持所选的官方离线安装");
+});
+
+test("an older MSIX cannot bypass the downgrade guard by switching to portable mode", async () => {
+  await prepare();
+  const older = { ...entry("codex"), version: "0.9.0" };
+  const list = manifest(older);
+  ipc.scanAllApps.mockResolvedValue({
+    ...lifecycle.scan, codexMsixPackageVersion: "26.1209.2770.0", codexMsixAppVersion: "2.1.0",
+  });
+  await act(async () => lifecycle.refreshAll());
+  ipc.fetchCatalogManifest.mockResolvedValue(list);
+  await act(async () => lifecycle.handleCheckClientUpdates());
+  const params = { catalog: list.rawCatalog, manifestSha256: list.manifestSha256, entry: older };
+  expect(catalogTargetStatus(older, lifecycle.scan, "ahead", "system")).toBe("ahead");
+  expect(catalogTargetStatus(older, lifecycle.scan, "ahead", "portable")).toBe("ahead");
+  await act(async () => {
+    expect(lifecycle.confirmCatalogTarget(older, "portable")).toBe(false);
+  });
+  await act(async () => lifecycle.handleInstallOrUpdateCatalogArtifact(params));
+  await act(async () => lifecycle.handleInstallOrUpdateCatalogArtifact({ ...params, installMode: "portable" }));
+  expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+});
+
+test("a previously downloaded target cannot run or trigger a newer fallback after the local app updates", async () => {
+  await prepare();
+  const target = entry("claude");
+  const latest = { ...target, version: "4.0.0", sha256: "c".repeat(64) };
+  const list = manifest(latest, target);
+  ipc.fetchCatalogManifest.mockResolvedValue(list);
+  await act(async () => lifecycle.handleCheckClientUpdates());
+  await act(async () => {
+    expect(lifecycle.confirmCatalogTarget(target)).toBe(true);
+  });
+  await act(async () => lifecycle.handleDownloadCatalogArtifact({
+    catalog: list.rawCatalog, manifestSha256: list.manifestSha256, appId: target.id, version: target.version,
+    platform: target.platform, selectedSourceUrl: target.sources[0].url,
+  }));
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledTimes(1);
+  ipc.scanAllApps.mockResolvedValue({
+    ...lifecycle.scan, claude: { ...lifecycle.scan.claude, appVersion: "3.0.0" },
+  });
+  await act(async () => lifecycle.refreshAll());
+  await act(async () => lifecycle.handleLaunchVerifiedInstaller({
+    appId: target.id, version: target.version, fileName: "Claude.exe", expectedSha256: target.sha256,
+  }));
+  await act(async () => lifecycle.handleUpdateClient("claude"));
+  expect(ipc.downloadAndStageCatalogArtifact).toHaveBeenCalledTimes(1);
+  expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+});
+
+test("a confirmed newer portable MSIX keeps its mode and digest across a one-click refresh", async () => {
+  await prepare();
+  const selected = entry("codex");
+  const latest = { ...selected, version: "3.0.0", sha256: "c".repeat(64) };
+  ipc.fetchCatalogManifest.mockResolvedValue(manifest(latest, selected));
+  await act(async () => lifecycle.handleCheckClientUpdates());
+  await act(async () => {
+    expect(lifecycle.confirmCatalogTarget(selected, "portable")).toBe(true);
+  });
+  await act(async () => lifecycle.handleUpdateClient("codex"));
+  expect(ipc.importLocalCodexArchive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    destRoot: undefined, catalogVersion: selected.version, expectedSha256: digest, acceptUnverifiedUpgrade: false,
+  }));
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
 });

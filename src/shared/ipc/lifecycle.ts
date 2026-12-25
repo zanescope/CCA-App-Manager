@@ -40,6 +40,10 @@ export async function prepareClaudeRuntime(request: ClaudeRuntimeRequest): Promi
   return invokeCommand("prepare_claude_runtime", { request });
 }
 
+export function syncClaudePortableFromStore(expectedVersion: string, expectedInstallRoot?: string): Promise<string> {
+  return invokeCommand("sync_claude_portable_from_store", { expectedVersion, expectedInstallRoot });
+}
+
 export async function prepareClaudePortableCopy(
   sourceRoot: string,
   destRoot?: string,
@@ -48,6 +52,10 @@ export async function prepareClaudePortableCopy(
     sourceRoot,
     destRoot: destRoot ?? null,
   });
+}
+
+export function catalogPartialBytes(sha256: string, clearAt?: number): Promise<number> {
+  return invokeCommand("catalog_partial_bytes", { sha256, clearAt });
 }
 
 export async function listManagedInstallations(): Promise<ManagedInstallRecord[]> {
@@ -61,6 +69,8 @@ export async function importLocalCodexArchive(params: {
   archivePath: string;
   destRoot?: string;
   expectedSha256?: string;
+  catalogVersion?: string;
+  expectedInstallRoot?: string;
   autoRelocalize?: boolean;
   acceptUnverifiedUpgrade?: boolean;
   locale?: PackLocale;
@@ -69,6 +79,8 @@ export async function importLocalCodexArchive(params: {
     archivePath: params.archivePath,
     destRoot: params.destRoot?.trim() ? params.destRoot.trim() : null,
     expectedSha256: params.expectedSha256?.trim() ? params.expectedSha256.trim() : null,
+    catalogVersion: params.catalogVersion ?? null,
+    expectedInstallRoot: params.expectedInstallRoot,
     autoRelocalize: params.autoRelocalize ?? true,
     acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
     locale: params.locale ?? "zh-CN",
@@ -166,6 +178,8 @@ export async function downloadAndStageCatalogArtifact(params: {
   selectedSourceUrl?: string | null;
   mirrorPrefix?: string | null;
   exportToDownloads?: boolean;
+  automaticRoutes?: boolean;
+  resumeMirrors?: string[];
 }): Promise<CatalogDownloadResult> {
   return invokeCommand("download_and_stage_catalog_artifact", {
     catalog: params.catalog,
@@ -176,6 +190,8 @@ export async function downloadAndStageCatalogArtifact(params: {
     selectedSourceUrl: params.selectedSourceUrl ?? null,
     mirrorPrefix: params.mirrorPrefix ?? null,
     exportToDownloads: params.exportToDownloads ?? true,
+    automaticRoutes: params.automaticRoutes ?? false,
+    resumeMirrors: params.resumeMirrors ?? [],
   });
 }
 
@@ -199,8 +215,10 @@ export async function launchVerifiedInstaller(
   appId: string,
   fileName: string,
   expectedSha256: string,
+  expectedInstallRoot?: string,
 ): Promise<VerifiedInstallerLaunchResult> {
   return invokeCommand("launch_verified_installer", {
+    expectedInstallRoot,
     appId,
     fileName,
     expectedSha256,
@@ -208,23 +226,15 @@ export async function launchVerifiedInstaller(
 }
 
 export async function upgradeCodexMsixStore(params: {
-  archivePath?: string | null;
-  expectedSha256?: string | null;
-  catalogVersion?: string | null;
+  archivePath: string;
+  expectedSha256: string;
+  catalogVersion: string;
   storeProductId?: string | null;
-  syncPortableIfPresent?: boolean | null;
-  autoRelocalize?: boolean | null;
-  acceptUnverifiedUpgrade?: boolean | null;
-  openStoreOnFallback?: boolean | null;
+  expectedInstallRoot?: string;
+  syncPortableIfPresent: false;
+  autoRelocalize: false;
+  acceptUnverifiedUpgrade: false;
+  openStoreOnFallback: false;
 }): Promise<CodexStoreUpgradeResult> {
-  return invokeCommand("upgrade_codex_msix_store", {
-    archivePath: params.archivePath ?? null,
-    expectedSha256: params.expectedSha256 ?? null,
-    catalogVersion: params.catalogVersion ?? null,
-    storeProductId: params.storeProductId ?? null,
-    syncPortableIfPresent: params.syncPortableIfPresent ?? true,
-    autoRelocalize: params.autoRelocalize ?? true,
-    acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
-    openStoreOnFallback: params.openStoreOnFallback ?? true,
-  });
+  return invokeCommand("upgrade_codex_msix_store", params);
 }

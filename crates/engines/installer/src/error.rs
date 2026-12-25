@@ -22,6 +22,8 @@ pub enum InstallerError {
         #[source]
         last: Option<Box<InstallerError>>,
     },
+    #[error("当前线路不支持从第 {0} 字节续传，已保留下载进度")]
+    ResumeUnsupported(u64),
     #[error("{0}")]
     BadResponse(String),
     #[error("安装包完整性校验失败：{0}")]

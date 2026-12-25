@@ -868,6 +868,7 @@
 
 .claude-track-floating {
   pointer-events: auto;
+  flex-wrap: wrap;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -908,8 +909,8 @@
   padding: 2px;
   gap: 2px;
   border-radius: 8px;
-  flex-shrink: 0;
-  flex-wrap: nowrap;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .claude-track-pill {

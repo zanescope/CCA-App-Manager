@@ -450,6 +450,27 @@ test("restarts discover a pending switch, retain a safe actionable recovery erro
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
+test("changing the selected installation invalidates a delayed save and shows shared configuration scope", async () => {
+  const old = Promise.withResolvers();
+  ipc.stageConnectionProvider.mockReturnValueOnce(old.promise);
+  const show = async label => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="codex" privacyMode={false} os="windows"
+      installation={{ key: label, label, shared: true, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  await show("便携版");
+  expect(container.textContent).toContain("多版本共享配置");
+  await customForm();
+  await click("保存配置");
+  const before = ipc.getConnectionStatus.mock.calls.length;
+  await show("系统版");
+  await act(async () => old.resolve({ ...staged, confirmation: "old-copy" }));
+  expect(ipc.verifyConnectionPreview).not.toHaveBeenCalled();
+  expect(ipc.saveConnectionProvider).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.getConnectionStatus.mock.calls.length).toBeGreaterThan(before);
+  expect(byId("connection-url").value).toBe(preset.baseUrl);
+});
+
 test("switching clients or editing a route disposes stale native previews even when the reply arrives later", async () => {
   const old = Promise.withResolvers();
   ipc.stageConnectionProvider.mockReturnValueOnce(old.promise);

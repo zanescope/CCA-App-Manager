@@ -33,6 +33,16 @@ pub struct DownloadOptions {
     /// Maximum inactivity while waiting for headers or the next body chunk.
     pub timeout_secs: u64,
     pub max_artifact_bytes: u64,
+    pub resume_policy: ResumePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumePolicy {
+    // Background jobs without interactive controls retain their previous behavior.
+    AllowRestart,
+    RequireRange,
+    // Only a transfer still at the offset explicitly confirmed may restart.
+    RestartAt(u64),
 }
 
 impl Default for DownloadOptions {
@@ -42,6 +52,7 @@ impl Default for DownloadOptions {
             allowed_redirect_hosts: Vec::new(),
             timeout_secs: http_transport::READ_TIMEOUT.as_secs(),
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            resume_policy: ResumePolicy::AllowRestart,
         }
     }
 }
@@ -297,6 +308,31 @@ fn validate_staging_paths(dir: &Path, files: &[&Path]) -> Result<()> {
     Ok(())
 }
 
+/// Call only while holding the exclusive content lock for this download.
+pub fn partial_download_size(staging: &Path, id: &str) -> Result<u64> {
+    validate_id(id)?;
+    let path = staging.join(format!("{id}.part"));
+    validate_staging_paths(staging, &[&path])?;
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Err(InstallerError::UnsafePath(path.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Explicit cancellation while a transfer is suspended has no active HTTP future.
+pub fn discard_partial_download(staging: &Path, id: &str) -> Result<()> {
+    validate_id(id)?;
+    let path = staging.join(format!("{id}.part"));
+    validate_staging_paths(staging, &[&path])?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn run_download(
     entry: &CatalogAppEntry,
     staging_dir: &Path,
@@ -385,9 +421,14 @@ async fn run_download(
             0
         };
 
+        // Don't discard a partial file to probe a mirror. Even after confirmation
+        // wait for an actual full response before replacing the old progress.
+        let restart =
+            resume_offset > 0 && options.resume_policy == ResumePolicy::RestartAt(resume_offset);
+        let protected = resume_offset > 0 && options.resume_policy != ResumePolicy::AllowRestart;
         let request = policy.get(
             parsed.clone(),
-            resume_offset,
+            if restart { 0 } else { resume_offset },
             Duration::from_secs(options.timeout_secs),
         );
         let result = tokio::select! {
@@ -420,7 +461,10 @@ async fn run_download(
 
         validate_staging_paths(staging_dir, &[&part_path, &final_path])?;
         let (append_mode, actual_resumed) = match status {
-            StatusCode::PARTIAL_CONTENT if resume_offset > 0 => {
+            StatusCode::OK | StatusCode::RANGE_NOT_SATISFIABLE if protected && !restart => {
+                return Err(InstallerError::ResumeUnsupported(resume_offset));
+            }
+            StatusCode::PARTIAL_CONTENT if resume_offset > 0 && !restart => {
                 let valid_range = resp
                     .headers()
                     .get(CONTENT_RANGE)
@@ -434,6 +478,8 @@ async fn run_download(
                     });
                 if valid_range {
                     (true, resume_offset)
+                } else if protected {
+                    return Err(InstallerError::ResumeUnsupported(resume_offset));
                 } else {
                     let _ = fs::remove_file(&part_path);
                     failures.record(
@@ -443,7 +489,15 @@ async fn run_download(
                     continue;
                 }
             }
-            StatusCode::OK => (false, 0),
+            StatusCode::OK => {
+                if protected
+                    && (!restart
+                        || partial_download_size(staging_dir, download_id)? != resume_offset)
+                {
+                    return Err(InstallerError::ResumeUnsupported(resume_offset));
+                }
+                (false, 0)
+            }
             other => {
                 failures.record(
                     &display_url,
@@ -453,6 +507,11 @@ async fn run_download(
             }
         };
 
+        if restart && resp.content_length().is_some_and(|n| n != entry.size_bytes) {
+            return Err(InstallerError::BadResponse(
+                "完整响应与清单大小不符，已保留进度".into(),
+            ));
+        }
         let mut resp = resp;
         let write_res: Result<()> = async {
             let mut file = if append_mode {
@@ -488,6 +547,11 @@ async fn run_download(
                 progress(written, entry.size_bytes);
             }
             file.sync_all()?;
+            // An early EOF without a Content-Length is an interrupted stream.
+            // Keep the bytes and verify the complete digest only after recovery.
+            if written < entry.size_bytes && options.resume_policy != ResumePolicy::AllowRestart {
+                return Err(InstallerError::BadResponse("下载提前中断，已保留进度".into()));
+            }
             Ok(())
         }
         .await;

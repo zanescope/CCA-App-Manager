@@ -825,6 +825,24 @@ pre {
   gap: 8px;
 }
 
+.op-tasks-toggle {
+  align-self: flex-end;
+  pointer-events: auto;
+  flex-shrink: 0;
+  box-shadow: var(--shadow-card-hover);
+}
+
+.op-download-controls {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+}
+
+.op-download-controls .card-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .op-progress-head {
   display: flex;
   align-items: center;
@@ -918,6 +936,12 @@ pre {
   .btn-spinner {
     animation-duration: 1.5s;
   }
+}
+
+.toast-stack:has(.op-download-controls) {
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .toast-stack {

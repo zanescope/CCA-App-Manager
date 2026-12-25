@@ -1115,12 +1115,18 @@ impl OperationCoordinator {
         dest_root: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<CodexPortableCloneReport, WorkbenchError> {
-        self.prepare_codex_portable_copy_with_fault(
+        let report = self.prepare_codex_portable_copy_with_fault(
             source_root,
             dest_root,
             probe,
             PortableCopyFault::None,
-        )
+        )?;
+        if crate::claude_protocol::read_client_track(&self.shared_state, "codex").as_deref()
+            == Some("system")
+        {
+            crate::claude_protocol::write_client_track(&self.shared_state, "codex", "portable")?;
+        }
+        Ok(report)
     }
 
     /// Same as `prepare_codex_portable_copy`, with an injectable crash point for

@@ -21,7 +21,7 @@ use crate::deep_clean::roots::{profile_roots, HostDirs};
 pub struct CodexArchiveInstallOptions {
     #[serde(default)]
     pub install_id: Option<String>,
-    /// Optional expected client version label; when omitted, automatically read from `app.asar` `package.json`.
+    /// Optional selected application release or four-part MSIX package version.
     #[serde(default)]
     pub app_version: Option<String>,
     /// Optional expected SHA-256 of the local `.zip` package.
@@ -1320,6 +1320,31 @@ impl OperationCoordinator {
                         "安装包不是有效的 Codex 便携目录：{e}"
                     ))
                 })?;
+            if from_catalog || options.app_version.is_some() {
+                let package = installer::archive::read_appx_manifest_version(staging_dir);
+                if let Some(selected) = options.app_version.as_deref() {
+                    crate::store_upgrade::check_codex_version(
+                        selected,
+                        package.as_deref(),
+                        Some(&validated.app_version),
+                    )
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+                }
+                let roots = self
+                    .codex_portable_roots()
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+                crate::store_upgrade::check_codex_portable_roots(
+                    &roots,
+                    Some(&validated.app_version),
+                    package.as_deref().filter(|_| {
+                        options
+                            .app_version
+                            .as_deref()
+                            .is_some_and(|v| v.split('.').count() == 4)
+                    }),
+                )
+                .map_err(|e| InstallerError::PreconditionFailed(e.message))?;
+            }
             crate::store_upgrade::ensure_no_portable_downgrade(
                 &validated_dest,
                 &validated.app_version,

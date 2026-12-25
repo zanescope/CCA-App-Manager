@@ -1,0 +1,335 @@
+//! Older deployments of the public mirror publish only the latest record per platform.
+//! Enrich those catalogs using uploaded, digest-bearing assets on the same route.
+
+use super::{
+    resolve_with_mirror_prefix, OperationPhaseGuard, WorkbenchError, MAX_CATALOG_MANIFEST_BYTES,
+};
+use installer::{
+    compare_dotted_versions, fetch_bounded_bytes_with_policy, AddressPolicy, CatalogAppEntry,
+    CatalogAppKind, CatalogManifest, CatalogSource,
+};
+use serde::Deserialize;
+use std::cmp::Ordering;
+use tx_engine::is_sha256_hex;
+
+pub(super) const PUBLIC_CATALOG: &str =
+    "https://raw.githubusercontent.com/zanescope/cca-app-mirror/main/catalog/catalog.json";
+const RELEASES: &str = "https://api.github.com/repos/zanescope/cca-app-mirror/releases?per_page=30";
+const ASSET_BASE: &str = "https://github.com/zanescope/cca-app-mirror/releases/download/";
+const HISTORY_LIMIT: usize = 5;
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    state: String,
+    size: u64,
+    digest: Option<String>,
+    browser_download_url: String,
+}
+
+fn desktop(entry: &CatalogAppEntry) -> bool {
+    entry.kind == CatalogAppKind::Desktop
+        && matches!(
+            entry.id.as_str(),
+            "codex-desktop" | "claude-desktop" | "antigravity-desktop"
+        )
+}
+
+fn singleton(catalog: &CatalogManifest, entry: &CatalogAppEntry) -> bool {
+    desktop(entry)
+        && catalog
+            .apps
+            .iter()
+            .filter(|e| e.id == entry.id && e.platform == entry.platform)
+            .take(2)
+            .count()
+            == 1
+}
+
+// A release cannot inject a different host, architecture, file type or product.
+// Recreate its expected URL from the mirror's existing per-platform filename.
+fn archived(entry: &CatalogAppEntry, release: &Release) -> Option<CatalogAppEntry> {
+    if release.draft || release.prerelease {
+        return None;
+    }
+    let version = release.tag_name.strip_prefix(&format!("{}-", entry.id))?;
+    if version.len() > 64
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || compare_dotted_versions(version, &entry.version) != Some(Ordering::Less)
+    {
+        return None;
+    }
+    let prefix = format!("{ASSET_BASE}{}-{}/", entry.id, entry.version);
+    let file = entry
+        .sources
+        .iter()
+        .find_map(|s| s.url.strip_prefix(&prefix))?;
+    if !file.contains(&entry.version) || file.contains(['/', '?', '#']) {
+        return None;
+    }
+    let file = file.replacen(&entry.version, version, 1);
+    let url = format!("{ASSET_BASE}{}/{file}", release.tag_name);
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.browser_download_url == url)?;
+    let digest = asset.digest.as_deref()?.strip_prefix("sha256:")?;
+    if asset.state != "uploaded" || asset.size == 0 || !is_sha256_hex(digest) {
+        return None;
+    }
+    Some(CatalogAppEntry {
+        version: version.to_owned(),
+        size_bytes: asset.size,
+        sha256: digest.to_ascii_lowercase(),
+        release_notes_url: None,
+        sources: vec![CatalogSource {
+            kind: "mirror".into(),
+            region_hint: None,
+            priority: 1,
+            url,
+        }],
+        ..entry.clone()
+    })
+}
+
+fn with_history(original: &CatalogManifest, releases: &[Release]) -> CatalogManifest {
+    let mut expanded = original.clone();
+    let mut history = Vec::new();
+    for entry in &mut expanded.apps {
+        if !singleton(original, entry) {
+            continue;
+        }
+        let mut candidates: Vec<_> = releases.iter().filter_map(|r| archived(entry, r)).collect();
+        candidates.sort_by(|a, b| {
+            compare_dotted_versions(&a.version, &b.version).unwrap_or(Ordering::Equal)
+        });
+        // Multiple Codex feeds have advertised newer labels while still serving
+        // identical MSIX bytes. Keep the earliest label as a candidate only.
+        // The installer independently checks the actual signed archive version.
+        let mut unique: Vec<CatalogAppEntry> = Vec::new();
+        for older in candidates {
+            if older.sha256.eq_ignore_ascii_case(&entry.sha256) {
+                if older.size_bytes == entry.size_bytes
+                    && entry.id == "codex-desktop"
+                    && entry.platform.starts_with("windows-")
+                    && entry.version.matches('.').count() == 2
+                    && compare_dotted_versions(&older.version, &entry.version)
+                        == Some(Ordering::Less)
+                {
+                    *entry = older;
+                }
+                continue;
+            }
+            if !unique
+                .iter()
+                .any(|e| e.version == older.version || e.sha256 == older.sha256)
+            {
+                unique.push(older);
+            }
+        }
+        // The moving OpenAI URL is a source for the current package only. The
+        // downloader still requires the catalog's exact size and SHA-256.
+        let arch = match entry.platform.as_str() {
+            "windows-x64" => Some("x64"),
+            "windows-arm64" => Some("arm64"),
+            _ => None,
+        };
+        if let Some(cpu) = arch.filter(|_| {
+            entry.id == "codex-desktop" && entry.sources.iter().any(|s| s.url.ends_with(".msix"))
+        }) {
+            let url = format!("https://persistent.oaistatic.com/codex-app-prod/ChatGPT-{cpu}.msix");
+            if !entry.sources.iter().any(|s| s.url == url) {
+                entry.sources.push(CatalogSource {
+                    kind: "official".into(),
+                    region_hint: None,
+                    priority: 0,
+                    url,
+                });
+            }
+        }
+        unique.retain(|e| {
+            compare_dotted_versions(&e.version, &entry.version) == Some(Ordering::Less)
+        });
+        // Append below after iterating the original records.
+        history.extend(unique.into_iter().rev().take(HISTORY_LIMIT - 1));
+    }
+    expanded.apps.extend(history);
+    expanded
+}
+
+pub(super) async fn expand(
+    catalog: &CatalogManifest,
+    mirror_prefix: Option<&str>,
+    guard: &OperationPhaseGuard<'_>,
+) -> Result<Option<String>, WorkbenchError> {
+    if !catalog.apps.iter().any(|e| singleton(catalog, e)) {
+        return Ok(None);
+    }
+    let url = resolve_with_mirror_prefix(RELEASES, mirror_prefix)?;
+    // History is optional. Never retry via another route on error or silently
+    // continue an installation after the user cancels this request.
+    let response = fetch_bounded_bytes_with_policy(
+        &url,
+        MAX_CATALOG_MANIFEST_BYTES,
+        8,
+        AddressPolicy::PublicHttps,
+        guard.token(),
+    )
+    .await;
+    guard.checkpoint()?;
+    let releases = response
+        .ok()
+        .and_then(|(bytes, _)| serde_json::from_slice::<Vec<Release>>(&bytes).ok())
+        .unwrap_or_default();
+    let expanded = with_history(catalog, &releases);
+    if expanded == *catalog {
+        return Ok(None);
+    }
+    Ok(serde_json::to_string(&expanded)
+        .ok()
+        .filter(|s| s.len() <= MAX_CATALOG_MANIFEST_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use installer::{verify_and_parse_manifest, CatalogTrustPolicy, InstallerKind};
+
+    fn release(app: &str, version: &str, hash: &str) -> Release {
+        let tag_name = format!("{app}-desktop-{version}");
+        let extension = if app == "codex" { "msix" } else { "exe" };
+        let url = format!("{ASSET_BASE}{tag_name}/{app}-{version}-windows-x64.{extension}");
+        Release {
+            tag_name,
+            draft: false,
+            prerelease: false,
+            assets: vec![Asset {
+                state: "uploaded".into(),
+                size: 50,
+                digest: Some(format!("sha256:{}", hash.repeat(64))),
+                browser_download_url: url,
+            }],
+        }
+    }
+
+    fn catalog() -> CatalogManifest {
+        let apps = ["codex", "claude", "antigravity"].map(|app| {
+            let current = release(app, "2.10.0", "a");
+            CatalogAppEntry {
+                id: format!("{app}-desktop"),
+                kind: CatalogAppKind::Desktop,
+                version: "2.10.0".into(),
+                platform: "windows-x64".into(),
+                installer_kind: InstallerKind::NativeInstaller,
+                system_product_id: None,
+                size_bytes: 50,
+                sha256: "a".repeat(64),
+                sources: vec![CatalogSource {
+                    kind: "mirror".into(),
+                    region_hint: None,
+                    priority: 1,
+                    url: current.assets[0].browser_download_url.clone(),
+                }],
+                release_notes_url: None,
+                binary_name: None,
+            }
+        });
+        CatalogManifest {
+            schema_version: 1,
+            published_at: "2026-12-23".into(),
+            apps: apps.to_vec(),
+            allowed_redirect_hosts: vec![],
+        }
+    }
+
+    #[test]
+    fn old_singleton_catalog_gets_distinct_version_bound_binaries_for_all_three_clients() {
+        let mut releases = vec![release("codex", "2.9.0", "a")];
+        for app in ["codex", "claude", "antigravity"] {
+            releases.push(release(app, "2.7.0", "c"));
+            releases.push(release(app, "2.8.0", "b"));
+            releases.push(release(app, "2.7.1", "c"));
+        }
+        let result = with_history(&catalog(), &releases);
+        assert_eq!(result.apps[0].version, "2.9.0");
+        assert_eq!(result.apps[0].sources.len(), 2);
+        assert_eq!(result.apps.len(), 9);
+        for app in &result.apps[3..] {
+            assert_eq!(app.sources.len(), 1);
+            assert!(app.sources[0]
+                .url
+                .contains(&format!("-{}-windows-x64.", app.version)));
+            assert!(app.version == "2.7.0" || app.version == "2.8.0");
+        }
+        assert_eq!(with_history(&result, &releases), result);
+        let verified = verify_and_parse_manifest(
+            &serde_json::to_vec(&result).unwrap(),
+            PUBLIC_CATALOG,
+            None,
+            &CatalogTrustPolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verified.provenance,
+            installer::ManifestProvenance::UnverifiedRemote { .. }
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit read-only check of public release metadata, no installer downloads"]
+    async fn public_catalog_windows_versions() {
+        use crate::operation_guard::{OperationPhase, OperationStateTracker};
+        let tracker = OperationStateTracker::new();
+        let guard = tracker.enter("catalog-fetch", "", OperationPhase::Downloading);
+        let (bytes, _) = fetch_bounded_bytes_with_policy(
+            PUBLIC_CATALOG,
+            MAX_CATALOG_MANIFEST_BYTES,
+            20,
+            AddressPolicy::PublicHttps,
+            guard.token(),
+        )
+        .await
+        .unwrap();
+        let policy = CatalogTrustPolicy::default();
+        let parsed = verify_and_parse_manifest(&bytes, PUBLIC_CATALOG, None, &policy).unwrap();
+        let raw = expand(&parsed.manifest, None, &guard).await.unwrap();
+        let catalog = match raw {
+            Some(raw) => {
+                verify_and_parse_manifest(raw.as_bytes(), PUBLIC_CATALOG, None, &policy).unwrap()
+            }
+            None => parsed,
+        };
+        for client in ["codex-desktop", "claude-desktop", "antigravity-desktop"] {
+            let versions: Vec<_> = catalog
+                .manifest
+                .apps
+                .iter()
+                .filter(|a| a.id == client && a.platform == "windows-x64")
+                .map(|a| a.version.as_str())
+                .collect();
+            println!("{client}: {versions:?}");
+            assert!(versions.len() >= 2);
+        }
+    }
+
+    #[test]
+    fn ignores_missing_digests_wrong_assets_and_newer_tags() {
+        let entry = &catalog().apps[0];
+        let mut wrong = release("codex", "2.8.0", "b");
+        wrong.assets[0].browser_download_url = "https://example.org/x.msix".into();
+        assert!(archived(entry, &wrong).is_none());
+        let mut wrong = release("codex", "2.8.0", "b");
+        wrong.assets[0].digest = None;
+        assert!(archived(entry, &wrong).is_none());
+        assert!(archived(entry, &release("codex", "2.11.0", "b")).is_none());
+        assert!(archived(entry, &release("claude", "2.7.0", "b")).is_none());
+        assert!(archived(entry, &release("codex", "2../", "b")).is_none());
+    }
+}

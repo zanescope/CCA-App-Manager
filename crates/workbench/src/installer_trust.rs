@@ -158,9 +158,10 @@ fn install_actions(
         let is_archive = lower.ends_with(".msix") || lower.ends_with(".zip");
         let supported = allowed_installer_extension_for_platform(&lower, os).is_some();
         actions.portable |= codex && is_archive;
-        actions.native |= native && supported;
-        actions.store |=
-            codex && (native || entry.system_product_id.is_some()) && (is_archive || supported);
+        // Windows Codex uses only the signed MSIX path. Never launch the
+        // Store bootstrapper (.exe) or invoke the shell on a loose MSIX.
+        actions.native |= !codex && native && supported;
+        actions.store |= codex && lower.ends_with(".msix");
     };
     match file {
         Some(name) => include(name),
@@ -280,27 +281,28 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'
             return crate::scan::macos::discover(self.client);
         }
         if cfg!(windows) && self.client == "codex" {
-            let pkg = WindowsStoreUpgradeDriver::new(
-                self.coordinator.shared_state.base_dir().join("downloads"),
-            )
-            .query_installed_store_codex()?;
+            let pkg = WindowsStoreUpgradeDriver.query_installed_store_codex()?;
             return Ok(pkg
                 .map(|p| (Some(p.package_version), Some(p.install_location)))
                 .unwrap_or_default());
         }
         if self.client == "claude" {
-            let (native_ver, native_root, _is_store) =
+            // The official installer only writes to the native installation.
+            // Never poll the active Store/portable copy for its result.
+            let (version, root, store) =
                 crate::scan::discover_native_claude_installation(self.coordinator);
-            if native_root.is_some() || native_ver.is_some() {
-                return Ok((native_ver, native_root));
-            }
+            return Ok(if store { (None, None) } else { (version, root) });
         }
         // Installer polling only consumes version and root. Do not revalidate
         // all clients' backups or log each poll as a manual refresh.
         let scan = crate::scan::scan_all_apps_discovery_only(self.coordinator)?;
         let (version, root) = match self.client {
             "codex" => (scan.codex.app_version, scan.codex.install_root),
-            "claude" => (scan.claude.app_version, scan.claude.install_root),
+            "antigravity"
+                if scan.antigravity.install_kind.ends_with("portable") && cfg!(windows) =>
+            {
+                (None, None)
+            }
             _ => (scan.antigravity.app_version, scan.antigravity.install_root),
         };
         Ok((version, root.map(Into::into)))
@@ -425,7 +427,19 @@ impl OperationCoordinator {
             ));
         }
         #[cfg(windows)]
-        let expected = verify_windows_installer(&file.path, client)?;
+        let expected = {
+            let version = verify_windows_installer(&file.path, client)?;
+            if compare_dotted_versions(&version, &entry.version) != Some(Ordering::Equal) {
+                return Err(WorkbenchError::new(
+                    ErrorCode::IntegrityMismatch,
+                    format!(
+                        "所选版本 v{} 与已签名安装包的产品版本 v{version} 不符，已停止安装。",
+                        entry.version
+                    ),
+                ));
+            }
+            version
+        };
         #[cfg(not(windows))]
         let expected = entry.version.clone();
         let driver = DesktopInstaller {
@@ -438,12 +452,13 @@ impl OperationCoordinator {
         let (current, root) = driver.discover()?;
         // Compare versions BEFORE asking the user to close a running client so an older or
         // incomparable installer never kills an active app just to abort with a downgrade error.
-        if current.as_deref().is_some_and(|v| {
+        let would_downgrade = |v: &str| {
             !matches!(
                 compare_dotted_versions(v, &expected),
                 Some(Ordering::Less | Ordering::Equal)
             )
-        }) {
+        };
+        if current.as_deref().is_some_and(would_downgrade) {
             return Err(WorkbenchError::precondition(
                 "安装包版本较低或无法比较，已保留当前版本。",
             ));
@@ -503,27 +518,8 @@ impl OperationCoordinator {
             ),
             Err(error) => return Err(error.into()),
         };
-        let handoff = if client == "claude"
-            && matches!(
-                status,
-                NativeInstallStatus::Verified | NativeInstallStatus::Reconciled
-            ) {
-            if let Some((store_ver, store_root)) =
-                crate::scan::discover_store_claude_msix_installation(self)
-            {
-                let sig_verifier = self.signature_verifier_for("claude");
-                self.sync_existing_claude_portable_after_store_upgrade(
-                    &store_root,
-                    &store_ver,
-                    sig_verifier.as_ref(),
-                    probe,
-                )?
-            } else {
-                PortableHandoff::default()
-            }
-        } else {
-            PortableHandoff::default()
-        };
+        // An official install must never synchronize a different channel.
+        let handoff = PortableHandoff::default();
         Ok(VerifiedInstallerLaunchResult {
             status,
             expected_version: expected,
@@ -648,9 +644,16 @@ fn catalog_actions_require_matching_client_platform_provenance_and_format() {
                 entry.id = id.into();
                 for pinned in [false, true] {
                     let actions = install_actions(&entry, &host, pinned, Some(file));
-                    assert_eq!(actions.native, pinned || os == "windows");
+                    assert_eq!(
+                        actions.native,
+                        if os == "windows" {
+                            id != "codex-desktop"
+                        } else {
+                            pinned
+                        }
+                    );
                     assert!(!actions.portable);
-                    assert_eq!(actions.store, os == "windows" && id == "codex-desktop");
+                    assert!(!actions.store);
                     assert_eq!(
                         install_actions(&entry, &format!("{os}-{other}"), pinned, Some(file)),
                         CatalogInstallActions::default()
@@ -681,7 +684,15 @@ fn catalog_actions_require_matching_client_platform_provenance_and_format() {
     let actions =
         |entry: &CatalogAppEntry, file| install_actions(entry, "windows-arm64", false, file);
     let msix = actions(&entry, Some("verified.MSIX"));
-    assert!(msix.native && msix.portable && msix.store);
+    assert!(!msix.native && msix.portable && msix.store);
+    entry.sources.truncate(1);
+    for url in [
+        "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-arm64.msix",
+        "https://github.com/example/mirror/releases/download/26.1209.32027/Codex-windows-arm64.msix",
+    ] {
+        entry.sources[0].url = url.into();
+        assert_eq!(actions(&entry, None), msix);
+    }
     entry.installer_kind = installer::InstallerKind::PortableZip;
     entry.sources[0].url = "https://example.org/codex.zip?x=1".into();
     assert_eq!(

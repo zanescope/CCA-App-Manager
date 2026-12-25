@@ -256,12 +256,26 @@ fn desktop_ipc_exercises_codex_archive_install_managed_list_and_tiered_uninstall
         "acceptUnverifiedUpgrade without expectedSha256 must fail closed, got {missing_sha_err}"
     );
     let zip_v2_sha = file_sha256_hex(&zip_v2);
+    for invalid in ["../codex", "1.4.9"] {
+        let err = invoke(
+            "import_local_codex_archive",
+            serde_json::json!({
+                "archivePath": &zip_v2,
+                "destRoot": &dest,
+                "expectedSha256": &zip_v2_sha,
+                "catalogVersion": invalid,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("版本"), "{err}");
+    }
     let upgraded: CodexArchiveInstallResult = invoke(
         "import_local_codex_archive",
         serde_json::json!({
             "archivePath": &zip_v2,
             "destRoot": &dest,
             "expectedSha256": &zip_v2_sha,
+            "catalogVersion": "1.5.0",
             "autoRelocalize": true,
             "acceptUnverifiedUpgrade": true,
             "locale": "zh-CN",

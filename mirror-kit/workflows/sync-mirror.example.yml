@@ -78,6 +78,7 @@ jobs:
           node --input-type=module - <<'EOF'
           import fs from "node:fs";
           import { execFileSync } from "node:child_process";
+          import { pendingReleaseFiles } from "./scripts/lib/artifact.mjs";
 
           const result = JSON.parse(fs.readFileSync("probe-result.json", "utf8"));
           const byTag = new Map();
@@ -95,23 +96,19 @@ jobs:
               ...items.map((it) => `| ${it.id} | ${it.platform} | ${it.version} | \`${it.sha256}\` |`),
             ].join("\n");
 
-            let exists = false;
-            try {
-              execFileSync("gh", ["release", "view", tag], { stdio: "ignore" });
-              exists = true;
-            } catch {
-              exists = false;
-            }
-
-            const files = items.map((it) => it.localPath);
-            if (!exists) {
-              execFileSync("gh", ["release", "create", tag, "--title", tag, "--notes", notes, ...files], {
+            const response = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/releases/tags/${encodeURIComponent(tag)}`, {
+              headers: { Authorization: `Bearer ${process.env.GH_TOKEN}` },
+              redirect: "error",
+            });
+            if (response.status === 404) {
+              execFileSync("gh", ["release", "create", tag, "--title", tag, "--notes", notes, ...items.map(it => it.localPath)], {
                 stdio: "inherit",
               });
             } else {
-              execFileSync("gh", ["release", "upload", tag, "--clobber", ...files], {
-                stdio: "inherit",
-              });
+              if (!response.ok) throw new Error(`Could not inspect release ${tag} (HTTP ${response.status})`);
+              const { assets } = await response.json();
+              const files = pendingReleaseFiles(items, assets);
+              if (files.length) execFileSync("gh", ["release", "upload", tag, ...files], { stdio: "inherit" });
             }
           }
           EOF

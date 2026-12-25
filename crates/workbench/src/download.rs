@@ -30,6 +30,10 @@ use crate::{
 const MAX_CATALOG_MANIFEST_BYTES: usize = 512 * 1024;
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 20;
 
+mod release_history;
+mod route_history;
+mod transfer;
+
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSourceInfo {
@@ -550,7 +554,43 @@ fn catalog_download_operation_kind(app_id: &str) -> String {
 }
 
 impl OperationCoordinator {
-    /// Fetch and validate a remote `CatalogManifest` strictly on explicit user action.
+    /// Read the actual resumable length, or cancel only the partial file seen by the user.
+    pub fn catalog_partial_bytes(
+        &self,
+        sha256: &str,
+        clear_at: Option<u64>,
+    ) -> Result<u64, WorkbenchError> {
+        let id = validate_sha256_hex(sha256)?;
+        let staging = self.shared_state.base_dir().join("downloads");
+        let _lock = self.shared_state.try_acquire_lock(
+            &staging.join(&id),
+            &self.flavor_id,
+            &id,
+            "catalog-download",
+        )?;
+        let mut bytes = installer::downloader::partial_download_size(&staging, &id)?;
+        // A pause can land after the last write and atomic rename. This is a
+        // display hint only. The downloader rehashes .verified before reuse.
+        if bytes == 0 {
+            if let Ok(meta) = fs::symlink_metadata(staging.join(format!("{id}.verified"))) {
+                if !metadata_is_link(&meta) && meta.is_file() {
+                    bytes = meta.len();
+                }
+            }
+        }
+        if let Some(expected) = clear_at {
+            if bytes != expected {
+                return Err(WorkbenchError::precondition(
+                    "下载进度已变化，请刷新后再清除。",
+                ));
+            }
+            installer::downloader::discard_partial_download(&staging, &id)?;
+            return Ok(0);
+        }
+        Ok(bytes)
+    }
+
+    /// Fetch and validate a remote `CatalogManifest` on request or after cache expiry.
     /// Uses ONLY the specified source (optionally via a user-selected HTTPS mirror prefix)
     /// without silent fallback to another host.
     pub async fn fetch_catalog_manifest(
@@ -584,9 +624,9 @@ impl OperationCoordinator {
         )
         .await?;
         guard.transition(OperationPhase::Verifying)?;
-        let raw_catalog = String::from_utf8(bytes)
+        let mut raw_catalog = String::from_utf8(bytes)
             .map_err(|_| WorkbenchError::precondition("远程软件清单不是有效的 UTF-8 JSON。"))?;
-        let verified = verify_and_parse_manifest(
+        let mut verified = verify_and_parse_manifest(
             raw_catalog.as_bytes(),
             &provenance_url,
             None,
@@ -595,6 +635,21 @@ impl OperationCoordinator {
                 require_pinned_digest: cleaned_pin.is_some(),
             },
         )?;
+        // Only the built-in, unpinned public mirror can be augmented. Preserve
+        // signed, pinned and custom manifests byte-for-byte.
+        if cleaned_pin.is_none() && manifest_url == release_history::PUBLIC_CATALOG {
+            if let Some(expanded) =
+                release_history::expand(&verified.manifest, mirror_prefix, &guard).await?
+            {
+                verified = verify_and_parse_manifest(
+                    expanded.as_bytes(),
+                    &provenance_url,
+                    None,
+                    &CatalogTrustPolicy::default(),
+                )?;
+                raw_catalog = expanded;
+            }
+        }
         self.catalog_evidence.remember_manifest(&verified)?;
         let apps = verified
             .manifest
@@ -692,6 +747,17 @@ impl OperationCoordinator {
         allowed_redirect_hosts: &[String],
         guard: &OperationPhaseGuard<'_>,
     ) -> Result<(DownloadedArtifact, TargetLockGuard), WorkbenchError> {
+        self.download_entry_with_routes(entry, allowed_redirect_hosts, guard, None)
+            .await
+    }
+
+    async fn download_entry_with_routes(
+        &self,
+        entry: &CatalogAppEntry,
+        allowed_redirect_hosts: &[String],
+        guard: &OperationPhaseGuard<'_>,
+        routes: Option<transfer::Routes>,
+    ) -> Result<(DownloadedArtifact, TargetLockGuard), WorkbenchError> {
         let id = entry.sha256.to_ascii_lowercase();
         let staging = self.shared_state.base_dir().join("downloads");
         // A content-addressed slot permits a later operation to resume a partial transfer.
@@ -720,20 +786,24 @@ impl OperationCoordinator {
         } else {
             OperationPhase::Downloading
         })?;
-        let artifact = download_verified_artifact_controlled(
-            entry,
-            &staging,
-            &id,
-            &options,
-            guard.token(),
-            &|received, total| {
-                if started_as_cache && total > 0 && received < total {
-                    let _ = guard.transition(OperationPhase::Downloading);
-                }
-                guard.report_bytes(received, total);
-            },
-        )
-        .await?;
+        let artifact = if let Some(routes) = routes {
+            transfer::transfer(entry, &staging, &id, options, guard, routes).await?
+        } else {
+            download_verified_artifact_controlled(
+                entry,
+                &staging,
+                &id,
+                &options,
+                guard.token(),
+                &|received, total| {
+                    if started_as_cache && total > 0 && received < total {
+                        let _ = guard.transition(OperationPhase::Downloading);
+                    }
+                    guard.report_bytes(received, total);
+                },
+            )
+            .await?
+        };
         // A completed, verified content-addressed artifact remains reusable if cancellation
         // wins this last race; an interrupted operation never hands the path to its caller.
         guard.transition(OperationPhase::Finishing)?;
@@ -755,6 +825,33 @@ impl OperationCoordinator {
         mirror_prefix: Option<&str>,
         downloads_dir: Option<&Path>,
     ) -> Result<CatalogDownloadResult, WorkbenchError> {
+        self.download_and_stage_with_routes(
+            catalog,
+            manifest_sha256,
+            app_id,
+            version,
+            platform,
+            selected_source_url,
+            mirror_prefix,
+            downloads_dir,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_and_stage_with_routes(
+        &self,
+        catalog: &str,
+        manifest_sha256: &str,
+        app_id: &str,
+        version: &str,
+        platform: &str,
+        selected_source_url: Option<&str>,
+        mirror_prefix: Option<&str>,
+        downloads_dir: Option<&Path>,
+        resume: Option<(bool, &[String])>,
+    ) -> Result<CatalogDownloadResult, WorkbenchError> {
         let guard = self.operation_tracker.enter(
             catalog_download_operation_kind(app_id),
             "",
@@ -764,6 +861,7 @@ impl OperationCoordinator {
         let mut single_source_entry =
             select_catalog_entry(parsed.manifest.apps, app_id, version, platform)?;
 
+        let candidates = single_source_entry.sources.clone();
         let chosen_source: CatalogSource =
             match selected_source_url.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(url) => single_source_entry
@@ -788,11 +886,20 @@ impl OperationCoordinator {
             url: resolve_with_mirror_prefix(&chosen_source.url, mirror_prefix)?,
             ..chosen_source
         }];
+        let routes = resume.map(|(automatic, mirrors)| {
+            transfer::Routes::new(
+                single_source_entry.sources[0].clone(),
+                candidates,
+                automatic,
+                mirrors,
+            )
+        });
         let (artifact, _lock) = self
-            .download_catalog_entry(
+            .download_entry_with_routes(
                 &single_source_entry,
                 &parsed.manifest.allowed_redirect_hosts,
                 &guard,
+                routes,
             )
             .await?;
         let is_codex_msix_candidate = single_source_entry.platform.starts_with("windows")
@@ -919,7 +1026,7 @@ impl OperationCoordinator {
             let codex_store_versions = if cfg!(windows)
                 && codex_store_candidate_sha256.is_some_and(|sha| sha.eq_ignore_ascii_case(hex))
             {
-                let driver = WindowsStoreUpgradeDriver::new(staging.clone());
+                let driver = WindowsStoreUpgradeDriver;
                 cached_codex_store_versions(&entry.path(), hex, &driver)
             } else {
                 None
@@ -988,6 +1095,51 @@ mod tests {
         ] {
             assert_eq!(catalog_download_operation_kind(id), kind);
         }
+    }
+
+    #[test]
+    fn restored_progress_is_locked_and_clears_only_the_observed_partial_file() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let staging = state.join("downloads");
+        fs::create_dir_all(&staging).unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(state),
+            PathGuard::empty(),
+            AuditStore::open(root.path().join("audit.jsonl")),
+            crate::default_flavor_id(),
+        );
+        let id = "ab".repeat(32);
+        assert!(coord.catalog_partial_bytes("../file", Some(0)).is_err());
+        assert_eq!(coord.catalog_partial_bytes(&id, None).unwrap(), 0);
+        let part = staging.join(format!("{id}.part"));
+        fs::write(&part, b"progress").unwrap();
+        assert_eq!(
+            coord
+                .catalog_partial_bytes(&id.to_uppercase(), None)
+                .unwrap(),
+            8
+        );
+        let lock = coord
+            .shared_state
+            .try_acquire_lock(
+                &staging.join(&id),
+                &coord.flavor_id,
+                &id,
+                "catalog-download",
+            )
+            .unwrap();
+        assert!(coord.catalog_partial_bytes(&id, Some(8)).is_err());
+        drop(lock);
+        assert!(coord.catalog_partial_bytes(&id, Some(7)).is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"progress");
+        assert_eq!(coord.catalog_partial_bytes(&id, Some(8)).unwrap(), 0);
+        assert!(!part.exists());
+        let verified = staging.join(format!("{id}.verified"));
+        fs::write(&verified, b"complete").unwrap();
+        assert_eq!(coord.catalog_partial_bytes(&id, None).unwrap(), 8);
+        assert_eq!(coord.catalog_partial_bytes(&id, Some(8)).unwrap(), 0);
+        assert!(verified.exists());
     }
 
     #[test]

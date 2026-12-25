@@ -5,6 +5,7 @@ import { downloadSourceLabel, type DownloadSourceProfile } from "./catalogSource
 export interface SourceRouteMenuProps {
   sources: DownloadSourceProfile[];
   activeSourceId: string;
+  autoRoute?: boolean;
   activeSourceLabel: string | null;
   privacyMode: boolean;
   disabled?: boolean;
@@ -18,6 +19,7 @@ export interface SourceRouteMenuProps {
 export function SourceRouteMenu({
   sources,
   activeSourceId,
+  autoRoute,
   activeSourceLabel,
   privacyMode,
   disabled = false,
@@ -80,7 +82,7 @@ export function SourceRouteMenu({
 
   if (sources.length < 2) return null;
 
-  const tooltip = activeSourceLabel ? `切换下载线路（当前：${activeSourceLabel}）` : "切换下载线路";
+  const tooltip = autoRoute ? "自动选择下载线路，网络中断时重试并尝试备用节点" : activeSourceLabel ? `切换下载线路（当前：${activeSourceLabel}）` : "切换下载线路";
 
   return (
     <div ref={anchorRef} className={`source-menu-anchor ${open ? "source-menu-anchor--open" : ""}`}>
@@ -108,11 +110,19 @@ export function SourceRouteMenu({
           className={`custom-select-menu source-menu${openUpward ? " custom-select-menu--up" : ""}`}
         >
           <div className="custom-select-group-label" role="presentation">
-            下载线路
+            下载线路 · 三端共用
           </div>
+          {autoRoute !== undefined && (
+            <button type="button" role="menuitemradio" aria-checked={autoRoute}
+              className={`custom-select-option ${autoRoute ? "selected" : ""}`}
+              onClick={() => { onSelect(""); setOpen(false); triggerRef.current?.focus(); }}>
+              <span className="custom-select-option-label">自动选择 · 失败时切换</span>
+              {autoRoute && <span className="custom-select-check" aria-hidden="true"><CheckIcon size={13} /></span>}
+            </button>
+          )}
           {sources.map((src, index) => {
             const label = downloadSourceLabel(src, privacyMode, index);
-            const selected = src.id === activeSourceId;
+            const selected = !autoRoute && src.id === activeSourceId;
             return (
               <button
                 key={src.id}

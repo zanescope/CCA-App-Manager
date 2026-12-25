@@ -47,6 +47,8 @@ type PageProps = {
   /** Optional companion client synced alongside the primary provider switch (e.g. Claude Desktop -> Claude Code). */
   syncTarget?: Client;
   /** Optional left-side header content (e.g. Step 3 index + heading) merged into the top toolbar row. */
+  installation?: { key: string; label: string; shared: boolean; multiple: boolean };
+  switching?: boolean;
   headerPrefix?: ReactNode;
   /** Optional extra right-side header buttons (e.g. 打开应用) merged alongside status actions. */
   headerActions?: ReactNode;
@@ -114,6 +116,8 @@ function DesktopConnectionsPage({
   lockedClient,
   allowedClients,
   syncTarget,
+  installation,
+  switching,
   headerPrefix,
   headerActions,
   resolvePlugin,
@@ -276,6 +280,8 @@ function DesktopConnectionsPage({
         client={selectedClient}
         os={os}
         clientSelector={clientSelector}
+        installation={selectedClient === "claude-code" ? undefined : installation}
+        switching={switching}
         headerPrefix={headerPrefix}
         headerActions={headerActions}
         embedded={Boolean(embedded)}
@@ -303,6 +309,8 @@ type PanelProps = Pick<
   deferredBalanceIds: ReadonlySet<string>;
   client: Client;
   clientSelector?: ReactNode;
+  installation?: { key: string; label: string; shared: boolean; multiple: boolean };
+  switching?: boolean;
   headerPrefix?: ReactNode;
   headerActions?: ReactNode;
   embedded?: boolean;
@@ -319,6 +327,8 @@ function ConnectionPanel({
   deferredBalanceIds,
   os,
   clientSelector,
+  installation,
+  switching,
   headerPrefix,
   headerActions,
   embedded = false,
@@ -335,6 +345,7 @@ function ConnectionPanel({
   initialNotice,
 }: PanelProps) {
   const vm = useConnectionPanel({
+    installationKey: installation?.key,
     client,
     deferredBalanceIds,
     syncTarget,
@@ -407,6 +418,17 @@ function ConnectionPanel({
 
   const bodyContent = (
     <>
+      {installation?.multiple && (
+        <div className="inline-tip" role="status">
+          {installation.shared ? (
+            <><strong className="text-warn">多版本共享配置</strong> · {client === "claude-desktop"
+              ? "官网版和便携版共用，应用后两者都会生效。"
+              : "应用后当前用户的所有版本都会生效。"}</>
+          ) : <>{installation.label} · {client === "claude-desktop" && installation.label.includes("商店")
+            ? "使用商店版独立配置。" : "使用当前版本的配置目录。"}</>}
+          {plugin?.available && (plugin.supported ? " 应用内插件仅修改" + installation.label + "。" : " " + vm.pluginHint)}
+        </div>
+      )}
       {os === "macos" && client === "claude-desktop" && (
         <p className="inline-tip">
           在 Mac 上切换 Claude Desktop 线路时，官方和第三方模式各自保留 Code 会话历史，不会自动同步。请切回原模式查看原有会话。
@@ -643,7 +665,9 @@ function ConnectionPanel({
 
   return (
     <>
+      <div style={{ display: "contents" }} inert={switching || undefined}>
       <ConnectionToolbar
+        key={installation?.key}
         toolbarRef={vm.toolbarRef}
         headerPrefix={headerPrefix}
         clientSelector={clientSelector}
@@ -686,6 +710,7 @@ function ConnectionPanel({
         moreTriggerRef={vm.moreTrigger}
       />
       {indentBody ? <div className="connection-embedded-body">{bodyContent}</div> : bodyContent}
+      </div>
       {vm.canImport && vm.canUseNew && vm.importDialog === "sync" && (
         <SyncProfilesDialog
           trigger={vm.moreTrigger}

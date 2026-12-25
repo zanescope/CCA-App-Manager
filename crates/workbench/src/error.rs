@@ -186,9 +186,11 @@ fn installer_code(error: &installer::InstallerError) -> ErrorCode {
         }
         Http(e) if e.is_timeout() => ErrorCode::Timeout,
         Http(_) => ErrorCode::Network,
-        InvalidManifest(_) | InvalidUrl(_) | InvalidArchive(_) | PreconditionFailed(_) => {
-            ErrorCode::PreconditionFailed
-        }
+        ResumeUnsupported(_)
+        | InvalidManifest(_)
+        | InvalidUrl(_)
+        | InvalidArchive(_)
+        | PreconditionFailed(_) => ErrorCode::PreconditionFailed,
         Io(e) => io_code(e),
         Tx(e) => tx_code(e),
         Json(_) => ErrorCode::Unknown,

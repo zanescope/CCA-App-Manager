@@ -40,6 +40,79 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn active_copy_binds_receipts_and_protects_the_selected_plugin_directory() {
+    let f = Fixture::new();
+    let coordinator = &f.coordinator;
+    let roots: Vec<_> = ["system", "portable"]
+        .iter()
+        .map(|name| {
+            let path = f.dir.join(name);
+            fs::create_dir_all(&path).unwrap();
+            crate::path_guard::DetectedRoot {
+                app: "codex".into(),
+                path,
+                read_only: *name == "system",
+            }
+        })
+        .collect();
+    coordinator
+        .path_guard
+        .set_scan(roots.clone(), vec![])
+        .unwrap();
+    let before = coordinator.connection_binding(Client::Codex).unwrap();
+    assert!(coordinator
+        .require_active_root("codex", &roots[0].path)
+        .is_ok());
+    assert!(coordinator
+        .require_active_root("codex", &roots[1].path)
+        .is_err());
+    let guard = coordinator.hold_selection("codex-desktop").unwrap();
+    assert!(coordinator.lock_selection_change("codex").is_err());
+    assert!(coordinator.lock_selection_change("claude").is_ok());
+    drop(guard);
+    let _switch = coordinator.lock_selection_change("codex").unwrap();
+    coordinator
+        .path_guard
+        .set_scan(roots.iter().rev().cloned().collect(), vec![])
+        .unwrap();
+    assert_ne!(
+        coordinator.connection_binding(Client::Codex).unwrap(),
+        before
+    );
+    assert!(coordinator
+        .require_active_root("codex", &roots[0].path)
+        .is_err());
+    assert!(coordinator
+        .require_active_root("codex", &roots[1].path)
+        .is_ok());
+}
+
+#[test]
+fn claude_packaged_and_normal_configuration_are_resolved_separately() {
+    let f = Fixture::new();
+    let dirs = windows_desktop_homes(&f.dir.join("local"), &f.dir.join("roaming"));
+    for i in [0, 3] {
+        fs::create_dir_all(&dirs[i]).unwrap();
+    }
+    assert_eq!(
+        desktop_home_for_installation(&dirs, Some(false))
+            .unwrap()
+            .as_ref(),
+        Some(&dirs[0])
+    );
+    assert_eq!(
+        desktop_home_for_installation(&dirs, Some(true))
+            .unwrap()
+            .as_ref(),
+        Some(&dirs[3])
+    );
+    assert!(desktop_home_for_installation(&dirs, None).is_err());
+    fs::create_dir_all(&dirs[2]).unwrap();
+    assert!(desktop_home_for_installation(&dirs, Some(false)).is_err());
+    assert!(desktop_home_for_installation(&dirs, Some(true)).is_ok());
+}
+
+#[test]
 fn codex_localization_and_connection_recovery_exclude_each_others_unfinished_work() {
     let fixture = Fixture::new();
     let c = &fixture.coordinator;

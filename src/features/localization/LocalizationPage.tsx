@@ -1,14 +1,17 @@
+import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useId, useRef, useState } from "react";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
-import { BusyButton } from "../../shared/BusyButton";
+import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport, PendingConnectionImport } from "../../shared/ipc";
 import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu } from "../../ui/StepMoreMenu";
 import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
 import { ClientConnections } from "../connections/ClientConnections";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
+import { clientInstallView } from "../lifecycle/clientInstallView";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
+import { useInstallerVersionDialog } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
@@ -74,9 +77,11 @@ export function LocalizationPage({
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
   const [routeMenuOpen, setRouteMenuOpen] = useState(false);
   const [step1MenuOpen, setStep1MenuOpen] = useState(false);
+  const { openVersionPicker, openFromMenu, menuTrigger, versionDialog } = useInstallerVersionDialog(lifecycle, privacyMode);
   const [packDialogOpen, setPackDialogOpen] = useState(false);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
+  const switching = useBusyAction(`${focusedClient}:TrackProtocol`).pending;
   const compatibility = currentCompatibility(focusedClient, scan, lifecycle?.compatibility?.report);
 
   function selectClient(next: ClientKey) {
@@ -124,11 +129,20 @@ export function LocalizationPage({
   const detected = detectedByClient[focusedClient];
   const isLocalized = isClientLocalized(focusedClient, scan);
 
-  const updateInfo = lifecycle?.clientUpdates?.byClient?.[focusedClient] ?? null;
-  const localVersion = updateInfo?.localVersion ?? installedClientVersion(focusedClient, scan);
+  const { active, target, targetLabel, updateInfo, cached, canInstall } = clientInstallView(lifecycle, focusedClient);
+  const localVersion = target && updateInfo?.inAppVersion && !/^\d+(\.\d+){3}$/.test(target.version)
+    ? updateInfo.inAppVersion
+    : updateInfo?.remoteEntry ? updateInfo.localVersion : installedClientVersion(focusedClient, scan);
+  const inAppVersion = updateInfo?.inAppVersion ?? (focusedClient === "codex" &&
+    scan?.codex.installKind === "msix-store" ? scan.codexMsixAppVersion : null);
   const needsUpdate = updateInfo?.status === "update-available";
-  const updateCached = Boolean(needsUpdate && lifecycle?.cachedUpdatesByClient?.[focusedClient]);
-  const step1Done = detected && !needsUpdate;
+  const updateCached = Boolean(needsUpdate && cached);
+  const installDetected = updateInfo?.remoteEntry ? updateInfo.installed : detected;
+  const channelLabel = active?.label ?? (scan?.os === "windows" && updateInfo?.remoteEntry &&
+    (scan[focusedClient].installKind === "portable" || (focusedClient === "claude" && scan.claude.installKind === "msix-store"))
+    ? (updateInfo.installKind === "portable" ? "便携版" : focusedClient === "claude" ? "官网版" : "系统版")
+    : null);
+  const step1Done = installDetected && (!needsUpdate || active?.ambiguousInstaller);
   const step2State: "active" | "done" | "waiting" = !detected
     ? "waiting"
     : isLocalized
@@ -152,6 +166,18 @@ export function LocalizationPage({
     : null;
   const clientName = CLIENT_DISPLAY_NAMES[focusedClient];
   const canInstallOneClick = Boolean(lifecycle?.handleOneClickInstallClient && activeSource);
+  const installBusy = switching || (lifecycle?.busyByClient?.[focusedClient] ?? lifecycle?.busyAction);
+  const versionPicker = lifecycle && (
+    <button
+      type="button"
+      className="btn step-inline-btn"
+      aria-haspopup="dialog"
+      disabled={installBusy}
+      onClick={() => openVersionPicker({ client: focusedClient })}
+    >
+      版本选择
+    </button>
+  );
   const launchKindLabel = detected ? formatClientInstallKind(focusedClient, scan) : null;
   const launchTitle = canLaunchClient
     ? `打开 ${clientName}${launchKindLabel ? `（${launchKindLabel}）` : ""}`
@@ -203,7 +229,7 @@ export function LocalizationPage({
           <BusyButton
             busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : `${focusedClient}:LaunchApp`}
             className="btn client-launch-btn"
-            disabled={!canLaunchClient}
+            disabled={switching || !canLaunchClient}
             title={launchTitle}
             onAction={() =>
               canLaunchCodexPortable
@@ -220,6 +246,7 @@ export function LocalizationPage({
               buttonClassName="btn client-route-btn"
               sources={lifecycle.allDownloadSources ?? []}
               activeSourceId={activeSource?.id ?? ""}
+              autoRoute={lifecycle.autoRoute}
               activeSourceLabel={activeSourceLabel}
               privacyMode={privacyMode}
               disabled={Boolean(lifecycle.busyAction)}
@@ -254,44 +281,59 @@ export function LocalizationPage({
               <h3 className="step-heading">
                 {step1Done ? "安装客户端" : needsUpdate ? `更新 ${clientName}` : `安装 ${clientName}`}
               </h3>
-              {step1Done && (
-                <span className="step-summary step-summary--truncate" title={updateInfo?.versionNote ?? undefined}>
-                  已安装{localVersion ? ` v${localVersion}` : ""}
+              {targetLabel && (
+                <span className={`step-summary step-summary--truncate ${canInstall || updateInfo?.status === "up-to-date" ? "" : "text-warn"}`}
+                  title={targetLabel}>
+                  {localVersion && updateInfo?.status !== "up-to-date" ? `已安装 v${localVersion} · ` : ""}
+                  {targetLabel}
+                </span>
+              )}
+              {!targetLabel && step1Done && (
+                <span className="step-summary step-summary--truncate"
+                  data-dual-version={inAppVersion && inAppVersion !== localVersion ? "true" : undefined}
+                  title={inAppVersion && inAppVersion !== localVersion
+                    ? `MSIX 包 v${localVersion}（应用内版本 ${inAppVersion}）`
+                    : updateInfo?.versionNote ?? undefined}>
+                  {channelLabel && channelLabel + " · "}已安装{localVersion ? ` v${localVersion}` : ""}
                   {hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
-                  {updateInfo?.inAppVersion && updateInfo.inAppVersion !== localVersion
-                    ? `（应用内 ${updateInfo.inAppVersion}）`
+                  {inAppVersion && inAppVersion !== localVersion
+                    ? `（应用内 ${inAppVersion}）`
                     : ""}
                 </span>
               )}
-              {needsUpdate && (
+              {!targetLabel && needsUpdate && (
                 <span className={`status-badge ${updateCached ? "status-ok" : "status-warn"}`}>
-                  {updateInfo?.latestVersion
+                  {channelLabel && channelLabel + " · "}{updateInfo?.latestVersion
                     ? `v${updateInfo.latestVersion} ${updateCached ? "已下载" : "可用"}`
                     : "MSIX 版本待校验"}
                 </span>
               )}
-              {!step1Done && !needsUpdate && activeSourceLabel && (
+              {!targetLabel && !step1Done && !needsUpdate && activeSourceLabel && (
                 <span className="step-summary step-summary--truncate" title={`当前线路：${activeSourceLabel}`}>
                   {activeSourceLabel}
                 </span>
               )}
+              {!(focusedClient === "claude" && active && active.channel !== "system") &&
+                <LastChecked at={lifecycle?.lastCheckedAt} />}
             </div>
 
             {step1Done && lifecycle && (
               <div className="step-inline-actions">
+                {versionPicker}
                 <BusyButton
                   busyKey={`step1:CheckUpdates:${focusedClient}`}
                   className="btn step-inline-btn"
                   disabled={
-                    (lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction) ||
+                    installBusy ||
                     !activeSource
                   }
-                  onAction={() => lifecycle.handleCheckClientUpdates()}
+                  onAction={() => lifecycle.handleCheckClientUpdates(focusedClient)}
                 >
                   检查更新
                 </BusyButton>
                 <StepMoreMenu
                   ariaLabel="更多安装操作"
+                  triggerRef={menuTrigger}
                   disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                   onOpenChange={setStep1MenuOpen}
                   items={[
@@ -300,7 +342,7 @@ export function LocalizationPage({
                       ? [
                           {
                             id: "open-store-original",
-                            label: "打开商店原版",
+                            label: focusedClient === "codex" ? "打开官方 MSIX 版" : "打开商店原版",
                             onSelect: () =>
                               actions.handleLaunchApp(focusedClient, storeOriginalRootForMenu),
                           },
@@ -310,7 +352,8 @@ export function LocalizationPage({
                       id: "reinstall",
                       label: "重新安装",
                       disabled: !canInstallOneClick,
-                      onSelect: () => lifecycle.handleOneClickInstallClient(focusedClient),
+                      opensDialog: true,
+                      onSelect: () => openFromMenu(focusedClient),
                     },
                   ]}
                 />
@@ -319,19 +362,22 @@ export function LocalizationPage({
 
             {!step1Done && lifecycle && (
               <div className="step-inline-actions">
+                {versionPicker}
                 <BusyButton
                   busyKey={`step1:Install:${focusedClient}`}
                   className="btn btn-primary step-cta-btn"
                   title={
-                    needsUpdate
+                    targetLabel ?? (needsUpdate
                       ? updateCached && updateInfo?.latestVersion
                         ? `本地已缓存 v${updateInfo.latestVersion}，更新前会刷新清单`
-                        : "刷新安装包清单并更新"
-                      : undefined
+                        : focusedClient === "claude" && active?.channel === "portable" ? "从本机商店版同步到便携版" : "刷新安装包清单并更新"
+                      : focusedClient === "codex" && scan?.os === "windows"
+                        ? "默认使用最新的官方离线 MSIX，指定版本请点「版本选择」"
+                        : "安装当前来源推荐的最新版本")
                   }
                   disabled={
-                    (lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction) ||
-                    !canInstallOneClick
+                    installBusy ||
+                    !canInstallOneClick || !canInstall
                   }
                   onAction={() => lifecycle.handleOneClickInstallClient(focusedClient)}
                 >
@@ -340,6 +386,7 @@ export function LocalizationPage({
                 {needsUpdate && (
                   <StepMoreMenu
                     ariaLabel="更多安装操作"
+                    triggerRef={menuTrigger}
                     disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                     onOpenChange={setStep1MenuOpen}
                     items={[
@@ -348,13 +395,13 @@ export function LocalizationPage({
                         id: "check-updates",
                         label: "检查更新",
                         disabled: !activeSource,
-                        onSelect: () => lifecycle.handleCheckClientUpdates(),
+                        onSelect: () => lifecycle.handleCheckClientUpdates(focusedClient),
                       },
                       ...(storeOriginalRootForMenu && actions.handleLaunchApp
                         ? [
                             {
                               id: "open-store-original",
-                              label: "打开商店原版",
+                              label: focusedClient === "codex" ? "打开官方 MSIX 版" : "打开商店原版",
                               onSelect: () =>
                                 actions.handleLaunchApp(focusedClient, storeOriginalRootForMenu),
                             },
@@ -364,7 +411,8 @@ export function LocalizationPage({
                         id: "reinstall",
                         label: "重新安装",
                         disabled: !canInstallOneClick,
-                        onSelect: () => lifecycle.handleOneClickInstallClient(focusedClient),
+                        opensDialog: true,
+                        onSelect: () => openFromMenu(focusedClient),
                       },
                     ]}
                   />
@@ -429,6 +477,7 @@ export function LocalizationPage({
         />
       )}
 
+      {versionDialog}
       <PackUpdaterDialog
         open={packDialogOpen}
         client={focusedClient}
@@ -452,7 +501,7 @@ export function LocalizationPage({
         />
       )}
 
-      <ClaudeTrackNotice client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
+      <ClaudeTrackNotice disabled={installBusy} client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
     </div>
   );
 }

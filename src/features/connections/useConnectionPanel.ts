@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ConnectionPreviewBundle } from "./ConnectionPreviewBox";
 import type { ConnectionVerifyWarning } from "./ConnectionVerifyDialog";
 import { useAutoInstallPlugin, type ConfigPluginOption } from "./configPlugin";
@@ -67,6 +67,7 @@ export type ConnectionPanelPhase =
   | null;
 
 export interface UseConnectionPanelOptions {
+  installationKey?: string;
   client: Client;
   deferredBalanceIds: ReadonlySet<string>;
   syncTarget?: Client;
@@ -82,6 +83,7 @@ export interface UseConnectionPanelOptions {
 }
 
 export function useConnectionPanel({
+  installationKey,
   client,
   deferredBalanceIds,
   syncTarget,
@@ -306,6 +308,29 @@ export function useConnectionPanel({
     [client, clearKey, invalidate, pendingImport, savedPortal, refreshProfiles],
   );
 
+  const lastInstallation = useRef(installationKey);
+  useLayoutEffect(() => {
+    if (lastInstallation.current === installationKey) return;
+    lastInstallation.current = installationKey;
+    // Keep an unsaved form draft, but never carry an old ticket, password
+    // reference or active status into a different configuration directory.
+    invalidate();
+    readId.current++;
+    libraryRead.current++;
+    lastStatus.current = null;
+    retrySavedSwitch.current = false;
+    setStatus(null);
+    setProfiles([]);
+    setProfilesReady(false);
+    setProfileId("");
+    setLastSavedId(null);
+    setPluginProgress(null);
+    setNotice(null);
+    if (pendingImport && importStage.current === "previewRequested") {
+      finishImportRef.current({ text: "已切换安装版本，请重新打开链接预览配置。" });
+    }
+  }, [installationKey, invalidate, pendingImport]);
+
   useEffect(() => {
     void readStatus();
     const onCompletion = (event: Event) => {
@@ -326,7 +351,7 @@ export function useConnectionPanel({
         syncTicket.current = null;
       }
     };
-  }, [client, readStatus]);
+  }, [client, readStatus, installationKey]);
 
   useEffect(() => {
     if (!monitorBalance) {

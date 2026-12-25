@@ -1,5 +1,5 @@
 //! Unified 3-client (Claude / Codex / Antigravity) Windows URL protocol routing
-//! and Claude dual-channel (`"official"` vs `"store"`) track preference.
+//! and per-client active installation preferences.
 //!
 //! Architecture:
 //! - Claude, Codex, and Antigravity all share the same non-admin HKCU protocol router:
@@ -13,9 +13,7 @@
 //! - Registers standard user-scoped Win32 `Capabilities\URLAssociations` + `RegisteredApplications`
 //!   so Windows Settings → Default Apps lists the active track cleanly (never forging OS
 //!   `UserChoice` hashes).
-//! - For Claude dual-channel hosts (Official Squirrel + Microsoft Store MSIX), persists ONLY the
-//!   2 official distribution channels (`"official"` vs `"store"`), mirroring Codex's mental model
-//!   where the portable copy is an internal writable backing of the Store channel.
+//! - Only stable, validated installation kinds are persisted. A scan resolves all paths.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
@@ -87,11 +85,11 @@ pub fn protocol_spec_for_app(app: &str) -> Option<ClientProtocolSpec> {
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeInstallOption {
-    /// Stable distribution channel key: `"official"` or `"store"`.
+    /// Stable key for selecting one of the installations discovered by the backend.
     pub track: String,
-    /// Active install kind on this channel: `"official-installer"`, `"msix-store"`, or `"portable"`.
+    /// Actual installation kind reported by its adapter.
     pub install_kind: String,
-    /// User-facing channel label: `"官网安装版"` or `"微软商店版"`.
+    /// User-facing installation label.
     pub label: String,
     pub install_root: String,
     pub exe_path: Option<String>,
@@ -177,40 +175,72 @@ struct ProtocolBackupRecord {
     updated_at: String,
 }
 
-/// Normalize a Claude distribution channel key.
-/// Accepts `"official"` or `"store"`, and transparently folds legacy `"store-msix"` /
-/// `"store-portable"` values into `"store"` so old preference files keep working.
+/// "store" keeps the legacy portable-first behavior. New choices are explicit.
 pub fn normalize_track(raw: &str) -> Result<&'static str, WorkbenchError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "official" => Ok("official"),
+        "msix" => Ok("msix"),
+        "portable" => Ok("portable"),
         "store" | "store-msix" | "store-portable" => Ok("store"),
         other => Err(WorkbenchError::precondition(format!(
-            "不支持的 Claude 安装渠道标识：{other}（仅支持 official 或 store）。"
+            "不支持的 Claude 安装渠道标识：{other}。"
         ))),
     }
 }
 
-pub fn read_preferred_claude_track(state: &SharedStateRoot) -> Option<String> {
-    let path = state.base_dir().join(PREFERENCE_FILE_NAME);
-    let raw = fs::read_to_string(path).ok()?;
+fn track_file(app: &str) -> Result<&'static str, WorkbenchError> {
+    match app {
+        "claude" => Ok(PREFERENCE_FILE_NAME),
+        "codex" => Ok("codex-install-track.json"),
+        "antigravity" => Ok("antigravity-install-track.json"),
+        _ => Err(WorkbenchError::precondition("未知客户端。")),
+    }
+}
+
+pub(crate) fn client_track(app: &str, raw: &str) -> Result<&'static str, WorkbenchError> {
+    match (app, raw) {
+        ("claude", _) => normalize_track(raw),
+        ("codex", "system") => Ok("system"),
+        ("codex", "portable") => Ok("portable"),
+        ("antigravity", "windows-user") => Ok("windows-user"),
+        ("antigravity", "windows-user-alt") => Ok("windows-user-alt"),
+        ("antigravity", "windows-system") => Ok("windows-system"),
+        _ => Err(WorkbenchError::precondition("该客户端不支持此安装类型。")),
+    }
+}
+
+pub(crate) fn read_client_track(state: &SharedStateRoot, app: &str) -> Option<String> {
+    let raw = fs::read_to_string(state.base_dir().join(track_file(app).ok()?)).ok()?;
     let parsed: TrackPreferenceRecord = serde_json::from_str(&raw).ok()?;
-    normalize_track(&parsed.track).ok().map(str::to_string)
+    client_track(app, &parsed.track).ok().map(str::to_string)
+}
+
+pub(crate) fn write_client_track(
+    state: &SharedStateRoot,
+    app: &str,
+    track: &str,
+) -> Result<&'static str, WorkbenchError> {
+    let canonical = client_track(app, track)?;
+    create_synced_directories(state.base_dir())?;
+    let path = state.base_dir().join(track_file(app)?);
+    let record = TrackPreferenceRecord {
+        schema_version: 1,
+        track: canonical.into(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    write_atomic_json(&path, &record, &format!("{app}-track"))?;
+    Ok(canonical)
+}
+
+pub fn read_preferred_claude_track(state: &SharedStateRoot) -> Option<String> {
+    read_client_track(state, "claude")
 }
 
 pub fn write_preferred_claude_track(
     state: &SharedStateRoot,
     track: &str,
 ) -> Result<&'static str, WorkbenchError> {
-    let canonical = normalize_track(track)?;
-    create_synced_directories(state.base_dir())?;
-    let path = state.base_dir().join(PREFERENCE_FILE_NAME);
-    let record = TrackPreferenceRecord {
-        schema_version: 1,
-        track: canonical.into(),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-    };
-    write_atomic_json(&path, &record, "claude-track")?;
-    Ok(canonical)
+    write_client_track(state, "claude", track)
 }
 
 pub fn clear_preferred_claude_track(state: &SharedStateRoot) -> Result<(), WorkbenchError> {

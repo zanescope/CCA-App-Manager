@@ -81,7 +81,9 @@ export async function uploadFileToS3({
       if (remoteLen === sizeBytes && remoteSha === sha256) {
         return { uploaded: false, skipped: true, key: fullKey, sizeBytes, sha256 };
       }
+      throw new Error(`Refusing to replace immutable mirror object ${fullKey}.`);
     }
+    if (headResp.status !== 404) throw new Error(`S3 HEAD failed (${headResp.status}) for ${fullKey}`);
   }
 
   const putHeaders = {
@@ -89,6 +91,7 @@ export async function uploadFileToS3({
     "content-length": String(sizeBytes),
     "cache-control": cacheControl,
     "x-amz-meta-sha256": sha256,
+    ...(skipIfMatched ? { "if-none-match": "*" } : {}),
   };
   if (contentDisposition) {
     putHeaders["content-disposition"] = contentDisposition;

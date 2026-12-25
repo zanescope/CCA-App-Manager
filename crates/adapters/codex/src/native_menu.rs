@@ -19,6 +19,17 @@ const MODULES_1209: &[&str] = &[
     ".vite/build/mcp-annotation-runtime.js",
     ".vite/build/worker-862-2552257e795ccd53.js",
 ];
+// 26.1209.32027 has two rebuilt bootstrap chunks. The visible menu labels
+// and default messages match 26.1209.22210, as do preload and locale files.
+const MODULES_1209_32027: &[&str] = &[
+    MODULES_1209[0],
+    MODULES_1209[1],
+    MODULES_1209[2],
+    ".vite/build/early-bootstrap-868-4c75b10747a2d18f.js",
+    ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+    MODULES_1209[5],
+    MODULES_1209[6],
+];
 const MODULES_1212: &[&str] = &[
     ".vite/build/browser-page-preload.js",
     ".vite/build/early-bootstrap-200-d38b3a9b9da641da.js",
@@ -93,6 +104,11 @@ pub(super) fn reviewed_menu(
         Some("26.1209.22210") => (
             &["69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6"],
             MODULES_1209,
+            None,
+        ),
+        Some("26.1209.32027") => (
+            &["c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae"],
+            MODULES_1209_32027,
             None,
         ),
         Some("26.1212.32238") => (

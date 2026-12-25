@@ -83,7 +83,7 @@ fn wire_type(ty: &Type) -> String {
         "Vec" => format!("Array<{}>", wire_type(type_argument(args))),
         "Option" => format!("{} | null", wire_type(type_argument(args))),
         "bool" => "boolean".into(),
-        "f64" => "number".into(),
+        "f64" | "u64" => "number".into(),
         "String" | "PathBuf" | "ImportApiKey" => "string".into(),
         "VerificationInput" => "VerificationSelection".into(),
         // The scanner sends the same DTO over this optional preview channel and in its final reply.

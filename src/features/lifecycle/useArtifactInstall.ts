@@ -8,15 +8,15 @@ import {
   CompatibilityReport,
   ManagedInstallRecord,
   type VerifiedInstallerLaunchResult,
-  downloadAndStageCatalogArtifact,
   importLocalCodexArchive,
   launchVerifiedInstaller,
   prepareClaudePortableCopy,
+  syncClaudePortableFromStore,
   prepareCodexPortableCopy,
   revealDownloadedArtifact,
   upgradeCodexMsixStore,
 } from "../../shared/ipc";
-import { formatFailureBanner, resolveFailure } from "../../shared/errorCopy";
+import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   CLIENT_DISPLAY_NAMES,
   codexLanguageWarning,
@@ -30,16 +30,23 @@ import {
   catalogInstallActions,
   clientKeyForAppId,
   compareVersions,
-  evaluateClientUpdate,
+  clientInstallations,
+  defaultInstallMode,
+  evaluateCatalogEntry,
+  type CatalogInstallMode,
+  findCatalogEntry,
   hasNoClientUpdate,
-  isCodexStoreCatalogEntry,
   isCurrentHostPlatform,
   matchesCatalogDownload,
   NO_UPDATE_LABEL,
   normalizePathForCompare,
-  selectPreferredSourceUrl,
+  catalogDelivery,
+  selectClientCatalogEntry,
+  supportsInstallMode,
 } from "./clientUpdates";
 import type { InstallerCatalogState } from "./useInstallerCatalog";
+import { activeInstallation, installationKey, installRestriction } from "./activeInstallation";
+import { useDownloadTasks, nodeKey, type DownloadTask } from "./useDownloadTasks";
 import { useClaudeRuntime } from "./useClaudeRuntime";
 import type { ProcessClosePromptParams } from "./useProcessPromptQueue";
 import type { BusyScope } from "./useScopedBusy";
@@ -80,6 +87,27 @@ export function useArtifactInstall(deps: {
   } = deps;
 
   const runtime = useClaudeRuntime(deps);
+  const tasks = useDownloadTasks(setStatusMessage);
+  // A scan can finish during manifest verification, transfer, or a process
+  // prompt. Always apply the version gate to the latest available scan.
+  const latest = useRef({ scan, managedInstalls, catalog });
+  latest.current = { scan, managedInstalls, catalog };
+  function unchanged(client: ClientKey) {
+    return installationKey(scan, client) === installationKey(latest.current.scan, client);
+  }
+  function selectedRoot(client: ClientKey, mode: CatalogInstallMode) {
+    const active = activeInstallation(scan, client);
+    return active?.channel === mode ? active.installRoot : undefined;
+  }
+  function currentEntryStatus(entry: CatalogArtifactSummary, downloaded?: CatalogDownloadResult, mode?: CatalogInstallMode) {
+    const current = latest.current;
+    const key = catalogItemKey(entry.id, entry.version, entry.platform);
+    return evaluateCatalogEntry(entry, current.scan, {
+      managedInstalls: current.managedInstalls,
+      confirmedUpToDateShas: current.catalog.confirmedUpToDateShas,
+      cachedArtifacts: current.catalog.cacheSnapshot.current,
+    }, downloaded ?? current.catalog.downloadedArtifacts[key], mode)?.status;
+  }
   const [archivePath, setArchivePath] = useState("");
   const [destRoot, setDestRoot] = useState("");
   const [expectedSha256, setExpectedSha256] = useState("");
@@ -134,10 +162,38 @@ export function useArtifactInstall(deps: {
     }
   }
 
-  // Both the primary button and the downloaded row must target the same active
-  // portable copy. The manual import form's destination belongs to that form only.
+  async function handleClaudePortableUpdate(expectedVersion: string) {
+    const current = () => {
+      const copies = clientInstallations("claude", latest.current.scan);
+      return unchanged("claude") && !installRestriction(scan, "claude", "portable") &&
+        copies.store?.version === expectedVersion &&
+        compareVersions(copies.portable?.version, expectedVersion) === -1;
+    };
+    const execute = async () => {
+      if (!current()) return;
+      const root = selectedRoot("claude", "portable");
+      const message = await syncClaudePortableFromStore(expectedVersion, ...(root ? [root] : []));
+      await refreshAll(true);
+      setStatusMessage(message, { scope: "claude", persist: true });
+    };
+    beginBusy("claude");
+    try {
+      await execute();
+    } catch (err) {
+      const failurePrefix = "更新 Claude 便携副本失败";
+      if (!maybePromptProcessClose(err, {
+        client: "claude", installRoot: clientInstallations("claude", scan).portable?.root ?? null,
+        actionLabel: "更新", failurePrefix, busyKey: "claude:ClaudePortableClone",
+        retry: execute, isCurrent: current,
+      })) setStatusMessage(formatFailureBanner(failurePrefix, err), { scope: "claude" });
+    } finally {
+      endBusy("claude");
+    }
+  }
+
+  // Legacy in-place updates must use the active copy, never a manual form draft.
   function catalogPortableDestination(): string | undefined | null {
-    const active = scan?.codex.installKind === "portable" ? scan.codex.installRoot : null;
+    const active = clientInstallations("codex", scan).portable?.root;
     const portable = managedInstalls.filter(
       (rec) => clientKeyForAppId(rec.appId) === "codex" && rec.installMethod === "portable-zip",
     );
@@ -155,19 +211,20 @@ export function useArtifactInstall(deps: {
     return portable[0]?.installRoot;
   }
 
-  async function applyPortableArchive(
-    path: string,
-    destination: string | undefined,
-    sha: string | undefined,
-    accept = false,
-    manualImport = false,
-  ) {
+  async function applyPortableArchive(params: {
+    archivePath: string;
+    destRoot?: string;
+    expectedSha256?: string;
+    acceptUnverifiedUpgrade?: boolean;
+    manualImport?: boolean;
+    expectedInstallRoot?: string;
+    catalogVersion?: string;
+  }) {
+    const { manualImport, ...archive } = params;
     const res = await importLocalCodexArchive({
-      archivePath: path,
-      destRoot: destination,
-      expectedSha256: sha,
+      ...archive,
       autoRelocalize: manualImport ? autoRelocalize : restoreCodexOnUpgrade,
-      acceptUnverifiedUpgrade: accept,
+      acceptUnverifiedUpgrade: archive.acceptUnverifiedUpgrade ?? false,
     });
     setLastInstallResult(res);
     if (manualImport) setAutoRelocalize(null);
@@ -204,13 +261,13 @@ export function useArtifactInstall(deps: {
     }
     const execute = async () => {
       if (!current()) return;
-      await applyPortableArchive(
-        effectivePath,
-        destination,
-        effectiveSha || undefined,
-        allowThisArchive,
-        !override,
-      );
+      await applyPortableArchive({
+        archivePath: effectivePath,
+        destRoot: destination,
+        expectedSha256: effectiveSha || undefined,
+        acceptUnverifiedUpgrade: allowThisArchive,
+        manualImport: !override,
+      });
     };
     beginBusy("codex");
     try {
@@ -245,21 +302,30 @@ export function useArtifactInstall(deps: {
     platform: string;
     selectedSourceUrl?: string | null;
     mirrorPrefix?: string | null;
+    manualNode?: boolean;
   }) {
-    if (!catalog.isCurrentCatalog(params)) return;
+    const entry = catalog.fetchedCatalogRef.current?.apps.find(
+      (item) => item.id === params.appId && item.version === params.version && item.platform === params.platform,
+    );
+    if (!entry || !catalog.isCurrentCatalog(params, entry)) return;
     const sourceGen = catalog.sourceGeneration.current;
     const current = () =>
-      sourceGen === catalog.sourceGeneration.current && catalog.isCurrentCatalog(params);
+      sourceGen === catalog.sourceGeneration.current && catalog.isCurrentCatalog(params, entry);
     const client = clientKeyForAppId(params.appId);
     const scope: BusyScope = client ?? "global";
     const noticeOpts = client ? { scope: client } : undefined;
     beginBusy(scope);
     try {
-      const result = await downloadAndStageCatalogArtifact({
-        ...params,
-        exportToDownloads: true,
-      });
-      if (!current()) return;
+      const { manualNode, ...request } = params;
+      const result = await tasks.track({
+        sourceId: catalog.activeDownloadSource.id, manualNode,
+      }, entry, { ...request, exportToDownloads: true },
+        catalog.autoRoute && !manualNode, catalog.allDownloadSources, current,
+        message => setStatusMessage(message, noticeOpts));
+      if (!result || !current()) return;
+      if (!matchesCatalogDownload(entry, result)) {
+        throw new Error("下载结果与所选清单条目不一致，请重新拉取清单。");
+      }
       const key = catalogItemKey(result.appId, result.version, result.platform);
       catalog.setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
       void catalog.refreshCachedArtifacts();
@@ -272,26 +338,26 @@ export function useArtifactInstall(deps: {
     }
   }
 
-  async function runCodexStoreUpgrade(
+  async function installCodexOffline(
     current: () => boolean,
-    entry?: CatalogArtifactSummary,
-    download?: CatalogDownloadResult | null,
+    entry: CatalogArtifactSummary,
+    download: CatalogDownloadResult,
   ) {
     const upgrade = async () => {
       if (!current()) return;
       const res = await upgradeCodexMsixStore({
-        archivePath: download?.verifiedPath ?? null,
-        expectedSha256: download?.sha256 ?? null,
-        catalogVersion: entry?.version ?? null,
-        // Rust owns the fallback product ID and validates any explicit catalog ID.
-        storeProductId: entry?.systemProductId ?? null,
-        syncPortableIfPresent: true,
-        autoRelocalize: restoreCodexOnUpgrade,
+        archivePath: download.verifiedPath,
+        expectedSha256: download.sha256,
+        catalogVersion: entry.version,
+        storeProductId: entry.systemProductId ?? null,
+        expectedInstallRoot: selectedRoot("codex", "system"),
+        syncPortableIfPresent: false,
+        autoRelocalize: false,
         acceptUnverifiedUpgrade: false,
-        openStoreOnFallback: true,
+        openStoreOnFallback: false,
       });
       const alreadyUpToDate = res.method === "already-up-to-date";
-      if (alreadyUpToDate && entry && current()) {
+      if (alreadyUpToDate && current()) {
         catalog.setConfirmedUpToDateShas((prev) => ({
           ...prev,
           codex: entry.sha256.toLowerCase(),
@@ -299,15 +365,9 @@ export function useArtifactInstall(deps: {
       }
       closeUninstallPreview("codex");
       await refreshAll(true);
-      const warning = entry
-        ? res.method === "opened-msstore" ||
-          res.method === "portable-fallback" ||
-          Boolean(res.mirrorSkippedReason) ||
-          res.relocalizeStatus === "skipped-incompatible-client"
-        : !alreadyUpToDate;
       setStatusMessage(res.summary || NO_UPDATE_LABEL, {
         persist: true,
-        level: warning ? "warning" : "info",
+        level: res.mirrorSkippedReason ? "warning" : "info",
         scope: "codex",
       });
     };
@@ -318,9 +378,9 @@ export function useArtifactInstall(deps: {
       if (
         maybePromptProcessClose(err, {
           client: "codex",
-          installRoot: null,
-          actionLabel: scan?.codex.detected ? "更新" : "安装",
-          failurePrefix: "更新 Codex 失败",
+          installRoot: scan?.codexMsixInstallRoot ?? null,
+          actionLabel: "离线安装",
+          failurePrefix: "离线安装 Codex 失败",
           busyKey: "step1:Install:codex",
           isCurrent: current,
           retry: upgrade,
@@ -328,7 +388,7 @@ export function useArtifactInstall(deps: {
       ) {
         return;
       }
-      setStatusMessage(formatFailureBanner("更新 Codex 失败", err), { scope: "codex" });
+      setStatusMessage(formatFailureBanner("离线安装 Codex 失败", err), { scope: "codex" });
     }
   }
 
@@ -391,83 +451,59 @@ export function useArtifactInstall(deps: {
     installMode?: "portable" | "system";
     selectedSourceUrl?: string | null;
     mirrorPrefix?: string | null;
+    manualNode?: boolean;
   }) {
     if (!catalog.isCurrentCatalog(params, params.entry)) return;
     const sourceGen = catalog.sourceGeneration.current;
+    const client = clientKeyForAppId(params.entry.id);
+    const target = client && catalog.targetsRef.current[client];
     const stillCurrent = () =>
       sourceGen === catalog.sourceGeneration.current &&
+      (!client || (unchanged(client) && JSON.stringify(catalog.targetsRef.current[client]) === JSON.stringify(target))) &&
       catalog.isCurrentCatalog(params, params.entry);
-    const client = clientKeyForAppId(params.entry.id);
     const scope: BusyScope = client ?? "global";
     const scopeOpt = client ? { scope: client } : {};
     setAcceptUnverifiedUpgrade(false);
     beginBusy(scope);
     try {
-      const manifest = catalog.fetchedCatalogRef.current!;
-      const info =
-        client && isCurrentHostPlatform(scan, params.entry.platform)
-          ? evaluateClientUpdate(
-              client,
-              scan,
-              { ...manifest, apps: [params.entry] },
-              catalog.hostPlatform,
-              {
-                managedInstalls,
-                confirmedUpToDateShas: catalog.confirmedUpToDateShas,
-                cachedArtifacts: catalog.cacheSnapshot.current,
-              },
-            )
-          : null;
-      if (hasNoClientUpdate(info?.status)) {
-        setStatusMessage(NO_UPDATE_LABEL, scopeOpt);
+      const mode = params.installMode ?? defaultInstallMode(params.entry);
+      if (!stillCurrent()) return;
+      const restriction = client && isCurrentHostPlatform(scan, params.entry.platform) &&
+        installRestriction(scan, client, mode);
+      if (restriction) {
+        setStatusMessage(restriction, scopeOpt);
         return;
       }
-      const preview = catalogInstallActions(params.entry, info?.status);
-      const preferPortable =
-        params.installMode === "portable" ||
-        (!params.installMode && info?.status === "not-installed" && preview.portable);
-      const isCodexStoreUpgrade = !preferPortable && preview.store;
-
-      let result: CatalogDownloadResult | null = null;
-      try {
-        result = await downloadAndStageCatalogArtifact({
-          catalog: params.catalog,
-          manifestSha256: params.manifestSha256,
-          appId: params.entry.id,
-          version: params.entry.version,
-          platform: params.entry.platform,
-          selectedSourceUrl: params.selectedSourceUrl ?? null,
-          mirrorPrefix: params.mirrorPrefix ?? null,
-          exportToDownloads: true,
-        });
-        if (!stillCurrent()) return;
-        if (!matchesCatalogDownload(params.entry, result)) {
-          throw new Error("下载结果与所选清单条目不一致，请重新拉取清单。");
-        }
-        const key = catalogItemKey(result.appId, result.version, result.platform);
-        catalog.setDownloadedArtifacts((prev) => ({ ...prev, [key]: result! }));
-        void catalog.refreshCachedArtifacts();
-      } catch (downloadErr) {
-        // Hybrid fallback: for Windows Codex Store entries, if the mirror download fails
-        // (and wasn't cancelled by the user), continue seamlessly into winget / Microsoft Store.
-        if (!stillCurrent()) return;
-        if (
-          isCodexStoreUpgrade &&
-          ["timeout", "network"].includes(resolveFailure(downloadErr).code)
-        ) {
-          result = null;
-        } else {
-          throw downloadErr;
-        }
-      }
-
-      const actions = catalogInstallActions(params.entry, info?.status, result ?? undefined);
-      if (isCodexStoreUpgrade && actions.store) {
-        await runCodexStoreUpgrade(stillCurrent, params.entry, result);
+      const targetStatus = currentEntryStatus(params.entry, undefined, mode);
+      if (hasNoClientUpdate(targetStatus)) {
+        setStatusMessage(targetStatus === "ahead"
+          ? "本机已有较新版本。请使用「仅下载」保存所选安装包。"
+          : NO_UPDATE_LABEL, scopeOpt);
         return;
       }
-
-      if (!result) return;
+      const portable = mode === "portable";
+      const result = await tasks.track({
+        sourceId: catalog.activeDownloadSource.id, manualNode: params.manualNode,
+        ...(client && isCurrentHostPlatform(scan, params.entry.platform)
+          ? { mode, installation: installationKey(scan, client) } : {}),
+      }, params.entry, {
+        catalog: params.catalog,
+        manifestSha256: params.manifestSha256,
+        appId: params.entry.id,
+        version: params.entry.version,
+        platform: params.entry.platform,
+        selectedSourceUrl: params.selectedSourceUrl ?? null,
+        mirrorPrefix: params.mirrorPrefix ?? null,
+        exportToDownloads: true,
+      }, catalog.autoRoute && !params.manualNode, catalog.allDownloadSources, stillCurrent,
+        message => setStatusMessage(message, scopeOpt));
+      if (!result || !stillCurrent()) return;
+      if (!matchesCatalogDownload(params.entry, result)) {
+        throw new Error("下载结果与所选清单条目不一致，请重新拉取清单。");
+      }
+      const key = catalogItemKey(result.appId, result.version, result.platform);
+      catalog.setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
+      void catalog.refreshCachedArtifacts();
 
       if (!isCurrentHostPlatform(scan, result.platform)) {
         await refreshAuditLogs(() => true);
@@ -481,12 +517,36 @@ export function useArtifactInstall(deps: {
         return;
       }
 
-      if (actions.portable) {
-        const destination = catalogPortableDestination();
+      // Honor the selected delivery mode, even if inspection of the downloaded
+      // artifact allows fewer actions than the catalog originally advertised.
+      const verifiedStatus = currentEntryStatus(params.entry, result, mode);
+      if (hasNoClientUpdate(verifiedStatus)) {
+        setStatusMessage("安装包已下载。该版本不高于当前版本，已停止安装。", scopeOpt);
+        return;
+      }
+      const actions = catalogInstallActions(params.entry, verifiedStatus, result);
+      const installStillAllowed = () => {
+        if (!stillCurrent()) return false;
+        const status = currentEntryStatus(params.entry, result, mode);
+        return status === "not-installed" || status === "update-available";
+      };
+      if (!portable && actions.store) {
+        await installCodexOffline(installStillAllowed, params.entry, result);
+        return;
+      }
+      if (portable && actions.portable) {
+        const expectedInstallRoot = selectedRoot("codex", "portable");
+        const destination = expectedInstallRoot ?? (params.installMode === "portable" ? undefined : catalogPortableDestination());
         if (destination === null) return;
         const applyCodexArchive = async () => {
-          if (!stillCurrent()) return;
-          await applyPortableArchive(result!.verifiedPath, destination, result!.sha256);
+          if (!installStillAllowed()) return;
+          await applyPortableArchive({
+            archivePath: result.verifiedPath,
+            destRoot: destination,
+            expectedInstallRoot,
+            expectedSha256: result.sha256,
+            catalogVersion: params.entry.version,
+          });
         };
         try {
           await applyCodexArchive();
@@ -498,7 +558,7 @@ export function useArtifactInstall(deps: {
               actionLabel: scan?.codex.detected ? "更新" : "安装",
               failurePrefix: "下载并安装失败",
               busyKey: "step1:Install:codex",
-              isCurrent: stillCurrent,
+              isCurrent: installStillAllowed,
               retry: applyCodexArchive,
             })
           ) {
@@ -509,14 +569,16 @@ export function useArtifactInstall(deps: {
         return;
       }
 
-      if (client && actions.native && !preferPortable) {
+      if (client && actions.native && !portable) {
         const wasLocalized = isClientLocalized(client, scan);
         const runInstaller = async () => {
-          if (!stillCurrent()) return;
+          if (!installStillAllowed()) return;
+          const root = selectedRoot(client, "system");
           const launch = await launchVerifiedInstaller(
-            result!.appId,
-            result!.fileName,
-            result!.sha256,
+            result.appId,
+            result.fileName,
+            result.sha256,
+            ...(root ? [root] : []),
           );
           await reportNativeInstall(launch, wasLocalized, scopeOpt);
         };
@@ -527,9 +589,9 @@ export function useArtifactInstall(deps: {
             client &&
             maybePromptProcessClose(err, {
               client,
-              installRoot: scan?.[client]?.installRoot ?? null,
-              actionLabel: scan?.[client]?.detected ? "更新" : "安装",
-              isCurrent: stillCurrent,
+              installRoot: clientInstallations(client, scan).system?.root ?? null,
+              actionLabel: targetStatus === "update-available" ? "更新" : "安装",
+              isCurrent: installStillAllowed,
               failurePrefix: "下载并安装失败",
               busyKey: `step1:Install:${client}`,
               retry: runInstaller,
@@ -543,8 +605,10 @@ export function useArtifactInstall(deps: {
       }
 
       await refreshAuditLogs(() => true);
-      const manual =
-        isMacOs(scan?.os) && client && /\.zip$/i.test(result.fileName)
+      if (!stillCurrent()) return;
+      const manual = client === "codex" && result.platform.startsWith("windows-")
+        ? `该文件不支持所选的${portable ? "便携安装" : "官方离线安装"}，请重新选择安装包或下载源。`
+        : isMacOs(scan?.os) && client && /\.zip$/i.test(result.fileName)
           ? "请核对发布者，在访达中解压并将 .app 拖入「应用程序」手动安装，然后点击「重新扫描」。"
           : "当前平台、来源或版本条件不支持自动安装，请核对后再手动安装。";
       setStatusMessage(`已下载 ${result.fileName}。${manual}`, {
@@ -553,6 +617,7 @@ export function useArtifactInstall(deps: {
         ...scopeOpt,
       });
     } catch (err) {
+      if (!stillCurrent()) return;
       setStatusMessage(
         formatFailureBanner("下载并安装失败", err),
         client ? { scope: client } : undefined,
@@ -565,12 +630,31 @@ export function useArtifactInstall(deps: {
   /**
    * One-click serial flow for Step 1:
    * fetch_catalog_manifest -> match host platform entry -> download_and_stage_catalog_artifact
-   * -> Windows Codex hybrid Store upgrade (mirror MSIX -> winget -> Store) / portable archive /
+   * -> Windows Codex offline MSIX / portable archive /
    *    Claude & Antigravity launch_verified_installer -> rescan -> persistent notice.
    */
   async function handleOneClickInstallClient(client: ClientKey) {
+    const active = activeInstallation(scan, client);
+    if (client === "claude" && active && active.channel !== "system") {
+      const from = clientInstallations("claude", scan).store?.version;
+      if (active.channel === "portable" && from && compareVersions(active.appVersion, from) === -1) {
+        return handleClaudePortableUpdate(from);
+      }
+      setStatusMessage(active.channel === "store" ? "请在 Microsoft Store 检查 Claude 商店版更新。" :
+        "本机没有更高版本的 Claude 商店版可用于同步。", { scope: client });
+      return;
+    }
+    if (active?.ambiguousInstaller) {
+      setStatusMessage(installRestriction(scan, client, "system")!, { scope: client });
+      return;
+    }
     const source = catalog.activeDownloadSource;
     if (!source) return;
+    const target = catalog.targetsRef.current[client];
+    if (target === null) {
+      setStatusMessage("无法读取保存的目标版本，请重新选择。", { scope: client, level: "warning" });
+      return;
+    }
     const sourceGen = catalog.sourceGeneration.current;
     const saved = catalog.fetchedCatalogRef.current;
     const cachedManifest = catalog.catalogKey.current === catalogSourceKey(source) ? saved : null;
@@ -580,7 +664,8 @@ export function useArtifactInstall(deps: {
         source,
         client,
       );
-      if (terminalFailure || sourceGen !== catalog.sourceGeneration.current) return;
+      if (terminalFailure || sourceGen !== catalog.sourceGeneration.current ||
+          !unchanged(client) || JSON.stringify(catalog.targetsRef.current[client]) !== JSON.stringify(target)) return;
       const manifest = freshManifest ?? cachedManifest;
       if (!freshManifest && cachedManifest) {
         setStatusMessage("未能刷新所选线路，将使用上次校验过的清单。", {
@@ -588,37 +673,28 @@ export function useArtifactInstall(deps: {
           scope: client,
         });
       }
-      if (!manifest) {
-        if (client === "codex" && (scan?.os ?? "").toLowerCase() === "windows") {
-          await runCodexStoreUpgrade(catalog.currentDownloadAction());
-        }
+      if (!manifest) return;
+
+      const mode = target?.installMode ?? (active?.channel === "portable" ? "portable" : active ? "system" : undefined);
+      const entry = target
+        ? findCatalogEntry(manifest, target)
+        : selectClientCatalogEntry(client, manifest, catalog.hostPlatform, mode);
+      if (target && (!entry || entry.platform !== latest.current.catalog.hostPlatform ||
+          !currentEntryStatus(entry, undefined, target.installMode) || !supportsInstallMode(entry, target.installMode))) {
+        setStatusMessage(`所选版本 ${target.version} 已不可用或安装包发生变化，请重新选择。`, {
+          scope: client, level: "warning",
+        });
         return;
       }
-
-      const info = evaluateClientUpdate(client, scan, manifest, catalog.hostPlatform, {
-        managedInstalls,
-        confirmedUpToDateShas: catalog.confirmedUpToDateShas,
-        cachedArtifacts: catalog.cacheSnapshot.current,
-      });
-      const entry = info.remoteEntry;
       if (!entry) {
-        setStatusMessage(`当前线路暂无适配当前系统的 ${info.displayName} 安装包，可切换线路重试。`, {
+        setStatusMessage(`当前线路暂无适配当前系统的 ${CLIENT_DISPLAY_NAMES[client]} 安装包，可切换线路重试。`, {
           scope: client,
         });
         return;
       }
-      if (hasNoClientUpdate(info.status)) {
-        setStatusMessage(
-          isCodexStoreCatalogEntry(entry)
-            ? `当前微软商店原版 Codex 已是最新或更高版本（${info.localVersion ? `v${info.localVersion}` : NO_UPDATE_LABEL}${info.inAppVersion ? `，应用内 ${info.inAppVersion}` : ""}），无需关闭应用或重复升级。`
-            : NO_UPDATE_LABEL,
-          { scope: client },
-        );
-        return;
-      }
-      const chosenSourceUrl = selectPreferredSourceUrl(entry, source.mirrorPrefix);
-      if (!chosenSourceUrl) {
-        setStatusMessage(`当前线路缺少可用的 ${info.displayName} 下载地址，请切换线路重试。`, {
+      const delivery = catalogDelivery(entry, source.mirrorPrefix, catalog.preferDirectMsix);
+      if (!delivery.selectedSourceUrl) {
+        setStatusMessage(`当前线路缺少可用的 ${CLIENT_DISPLAY_NAMES[client]} 下载地址，请切换线路重试。`, {
           scope: client,
         });
         return;
@@ -627,12 +703,69 @@ export function useArtifactInstall(deps: {
         catalog: manifest.rawCatalog,
         manifestSha256: manifest.manifestSha256,
         entry,
-        selectedSourceUrl: chosenSourceUrl,
-        mirrorPrefix: source.mirrorPrefix ?? null,
+        installMode: mode,
+        ...delivery,
       });
     } finally {
       endBusy(client);
     }
+  }
+
+  function resumeRestriction(task: DownloadTask) {
+    const client = clientKeyForAppId(task.id);
+    if (!client || !scan || !task.mode) return;
+    const restriction = installRestriction(scan, client, task.mode);
+    if (restriction) return restriction;
+    const entry = findCatalogEntry(catalog.fetchedCatalog, task);
+    if (entry && hasNoClientUpdate(currentEntryStatus(entry, undefined, task.mode))) {
+      return "本机已安装相同或更高版本，只能下载。";
+    }
+  }
+
+  // The saved record identifies an artifact, never a trusted URL, path or authorization.
+  async function resumeDownload(task: DownloadTask, downloadOnly: boolean, confirmedKey?: string) {
+    const client = clientKeyForAppId(task.id);
+    const source = catalog.activeDownloadSource;
+    if (!client || !source || !scan) return;
+    const mode = downloadOnly ? undefined : task.mode;
+    const generation = catalog.sourceGeneration.current;
+    const current = () => generation === catalog.sourceGeneration.current &&
+      (!mode || (unchanged(client) && (confirmedKey ?? task.installation) === installationKey(scan, client)));
+    if (!current()) return;
+    beginBusy(client);
+    try {
+      const { manifest, terminalFailure } = await catalog.catalogForInstall(source, client);
+      if (terminalFailure || !current()) return;
+      const checked = manifest ?? (catalog.catalogKey.current === catalogSourceKey(source)
+        ? catalog.fetchedCatalogRef.current : null);
+      if (!checked) return;
+      const entry = findCatalogEntry(checked, task);
+      if (!entry || entry.sizeBytes !== task.sizeBytes) {
+        setStatusMessage("原版本已失效或安装包已变化，请重新选择版本。已保留下载进度。", { scope: client, level: "warning" });
+        return;
+      }
+      let node: string | undefined;
+      if (task.node) {
+        for (const candidate of entry.sources) {
+          if (await nodeKey(candidate.url) === task.node) { node = candidate.url; break; }
+        }
+        if (!node) {
+          setStatusMessage("原指定节点已不可用，请在版本选择中重新选择下载节点。", { scope: client, level: "warning" });
+          return;
+        }
+      }
+      if (!current()) return;
+      const delivery = catalogDelivery(entry, source.mirrorPrefix, catalog.preferDirectMsix, node);
+      const common = { catalog: checked.rawCatalog, manifestSha256: checked.manifestSha256,
+        ...delivery, manualNode: Boolean(node) };
+      if (mode && supportsInstallMode(entry, mode) && isCurrentHostPlatform(scan, entry.platform) &&
+          !installRestriction(scan, client, mode) && !hasNoClientUpdate(currentEntryStatus(entry, undefined, mode))) {
+        await handleInstallOrUpdateCatalogArtifact({ ...common, entry, installMode: mode });
+      } else {
+        if (mode) setStatusMessage("当前副本或版本不满足安装条件，本次仅继续下载。", { scope: client, level: "warning" });
+        await handleDownloadCatalogArtifact({ ...common, appId: entry.id, version: entry.version, platform: entry.platform });
+      }
+    } finally { endBusy(client); }
   }
 
   async function handleRevealDownloadedArtifact(fileName: string, expectedSha256: string) {
@@ -645,35 +778,47 @@ export function useArtifactInstall(deps: {
 
   async function handleLaunchVerifiedInstaller(params: {
     appId: string;
+    version: string;
     fileName: string;
     expectedSha256: string;
   }) {
     const client = clientKeyForAppId(params.appId);
-    const scope: BusyScope = client ?? "global";
-    const noticeOpts = client ? { scope: client } : undefined;
-    const current = catalog.currentDownloadAction();
+    const manifest = catalog.fetchedCatalogRef.current;
+    const entry = manifest?.apps.find((item) =>
+      item.id === params.appId && item.version === params.version &&
+      item.platform === catalog.hostPlatform && item.sha256.toLowerCase() === params.expectedSha256.toLowerCase(),
+    );
+    if (!client || !manifest || !entry) return;
+    const scope: BusyScope = client;
+    const noticeOpts = { scope: client };
+    const downloaded = catalog.downloadedArtifacts[catalogItemKey(entry.id, entry.version, entry.platform)];
+    const currentDownload = catalog.currentDownloadAction();
+    const root = selectedRoot(client, "system");
+    const current = () => currentDownload() && unchanged(client) && !installRestriction(scan, client, "system") &&
+      catalogInstallActions(entry, currentEntryStatus(entry, downloaded), downloaded).native;
+    if (!matchesCatalogDownload(entry, downloaded) || downloaded.fileName !== params.fileName ||
+        !current()) {
+      setStatusMessage("无法确认所选版本可直接安装，请重新选择安装包。", noticeOpts);
+      return;
+    }
     const execute = async () => {
       if (!current()) return;
       const result = await launchVerifiedInstaller(
         params.appId,
         params.fileName,
         params.expectedSha256,
+        ...(root ? [root] : []),
       );
-      await reportNativeInstall(
-        result,
-        Boolean(client && isClientLocalized(client, scan)),
-        noticeOpts ?? {},
-      );
+      await reportNativeInstall(result, isClientLocalized(client, scan), noticeOpts);
     };
     beginBusy(scope);
     try {
       await execute();
     } catch (err) {
       if (
-        client &&
         maybePromptProcessClose(err, {
           client,
-          installRoot: null,
+          installRoot: clientInstallations(client, scan).system?.root ?? null,
           actionLabel: "安装",
           failurePrefix: "运行安装程序失败",
           isCurrent: current,
@@ -735,11 +880,13 @@ export function useArtifactInstall(deps: {
     lastInstallResult,
     handleClaudeRuntime: runtime.handleClaudeRuntime,
     handleCodexPortableClone: (root: string | null) => preparePortable("codex", root),
+    handleClaudePortableUpdate,
     handleClaudePortableClone: (root: string | null) => preparePortable("claude", root),
     handleImportCodexArchive,
     handleDownloadCatalogArtifact,
     handleInstallOrUpdateCatalogArtifact,
     handleOneClickInstallClient,
+    downloadTasks: { paused: tasks.paused, discard: tasks.discard, refresh: tasks.refresh, resumeRestriction, resumeDownload },
     handleUpdateClient: handleOneClickInstallClient,
     handleRevealDownloadedArtifact,
     handleLaunchVerifiedInstaller,

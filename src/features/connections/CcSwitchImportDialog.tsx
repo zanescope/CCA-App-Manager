@@ -7,7 +7,7 @@ import {
 import { parseCcSwitchProvider } from "./ccSwitchProvider";
 import { ccSwitchImportDisabled, useCcSwitchAppName } from "./CcSwitchImportWarning";
 import { CC_SWITCH_IMPORT_PREFIX } from "./clientIdentity";
-import { ConnectionDialog } from "./ConnectionDialog";
+import { ModalDialog } from "../../ui/ModalDialog";
 import { parseProvidedProfiles, providedClient, providedClientName } from "./providedProfiles";
 import type { Client } from "./ProviderFields";
 import { useTransientSecretInput } from "./useTransientSecretInput";
@@ -142,7 +142,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
     return "可在下方粘贴 CC Switch 供应商链接。";
   }
   return (
-    <ConnectionDialog
+    <ModalDialog
       title="CC Switch 配置导入"
       descriptionId={hintId}
       trigger={trigger}
@@ -220,6 +220,6 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
         </section>
       )}
       {error && <p role="alert" className="inline-tip text-warn m-0">{error}</p>}
-    </ConnectionDialog>
+    </ModalDialog>
   );
 }

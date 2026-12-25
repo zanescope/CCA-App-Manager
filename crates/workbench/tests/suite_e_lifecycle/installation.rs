@@ -377,6 +377,7 @@ fn codex_msix_archive_installs_portably_and_auto_localizes() {
         "AppxManifest.xml".to_string(),
         br#"<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="OpenAI.Codex" Version="26.1201.5006.0" />
   <Applications>
     <Application Id="App" Executable="app\ChatGPT.exe" />
   </Applications>
@@ -407,15 +408,47 @@ fn codex_msix_archive_installs_portably_and_auto_localizes() {
 
     let probe = StaticProbe(vec![]);
     let dest = apps_dir.join("codex");
+    for wrong in ["26.1201.41127", "26.1201.5007.0"] {
+        let error = coord
+            .install_or_update_codex_portable_from_archive(
+                &msix_path,
+                &dest,
+                &CodexArchiveInstallOptions {
+                    app_version: Some(wrong.into()),
+                    expected_sha256: Some(msix_sha.clone()),
+                    ..Default::default()
+                },
+                &VerifiedOfficialSig,
+                &probe,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, workbench::ErrorCode::IntegrityMismatch);
+        assert!(!dest.exists());
+        assert!(coord.list_managed_installations().unwrap().is_empty());
+    }
+    let selected = CodexArchiveInstallOptions {
+        app_version: Some("26.1201.5006.0".into()),
+        expected_sha256: Some(msix_sha),
+        auto_relocalize: true,
+        ..CodexArchiveInstallOptions::default()
+    };
+    // A newer read-only system installation must not block a portable install.
+    let system = base.join("system");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(
+        system.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.Codex" Version="26.1201.5007.0" /></Package>"#,
+    )
+    .unwrap();
+    coord
+        .path_guard
+        .register_read_only_root("codex", &system)
+        .unwrap();
     let res = coord
         .install_or_update_codex_portable_from_archive(
             &msix_path,
             &dest,
-            &CodexArchiveInstallOptions {
-                expected_sha256: Some(msix_sha),
-                auto_relocalize: true,
-                ..CodexArchiveInstallOptions::default()
-            },
+            &selected,
             &VerifiedOfficialSig,
             &probe,
         )
@@ -423,6 +456,26 @@ fn codex_msix_archive_installs_portably_and_auto_localizes() {
 
     assert_eq!(res.detected_version, "26.1201.41126");
     assert_eq!(res.relocalize_status, RelocalizeHandoffStatus::Applied);
+
+    // The portable copy now exists. A fresh destination must not bypass its own floor.
+    let lower = downloads.join("codex-1.0.0.zip");
+    build_codex_portable_zip(&lower, "1.0.0", VALID_CODEX_MAIN_JS);
+    let lower_dest = apps_dir.join("older-portable");
+    let err = coord
+        .install_or_update_codex_portable_from_archive(
+            &lower,
+            &lower_dest,
+            &CodexArchiveInstallOptions {
+                app_version: Some("1.0.0".into()),
+                ..Default::default()
+            },
+            &VerifiedOfficialSig,
+            &probe,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, workbench::ErrorCode::PreconditionFailed);
+    assert!(err.message.contains("仅支持下载"), "{err}");
+    assert!(!lower_dest.exists());
     assert!(Path::new(&res.exe_path).ends_with("ChatGPT.exe"));
     assert!(Path::new(&res.asar_path).is_file());
 

@@ -261,44 +261,57 @@ fn select_macos_antigravity_app(directories: impl IntoIterator<Item = PathBuf>) 
     }
 }
 
-pub fn detect_antigravity_installation() -> AntigravityInstallation {
-    let cache_dirs_found = discover_cache_dirs(&default_antigravity_userdata_roots()).len();
+#[cfg(target_os = "windows")]
+fn windows_installations(cache_dirs_found: usize) -> Vec<AntigravityInstallation> {
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        candidates.push((local.join("Programs").join("Antigravity"), "windows-user"));
+        candidates.push((local.join("Antigravity"), "windows-user"));
+    }
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    candidates.push((program_files.join("Antigravity"), "windows-system"));
 
+    candidates.into_iter().filter_map(|(root,kind)| {
+        if !is_real_non_link_dir(&root) {
+            return None;
+        }
+        let asar = root.join("resources").join("app.asar");
+        (asar.is_file() || root.join("Antigravity.exe").is_file()).then(|| AntigravityInstallation {
+            detected: true,
+            install_kind: kind.into(),
+            install_root: Some(root.display().to_string()),
+            asar_path: asar.is_file().then(|| asar.display().to_string()),
+            app_version: None,
+            has_backup: false,
+            localized: false,
+            portal_installed: false,
+            cache_dirs_found,
+            notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
+        })
+    }).collect()
+}
+
+pub fn detect_antigravity_installation() -> AntigravityInstallation {
+    detect_antigravity_installations().0
+}
+
+/// Keep the historical default along with other installed Windows copies.
+pub fn detect_antigravity_installations() -> (AntigravityInstallation, Vec<AntigravityInstallation>)
+{
+    let count = discover_cache_dirs(&default_antigravity_userdata_roots()).len();
     #[cfg(target_os = "windows")]
     {
-        let mut candidates: Vec<(PathBuf, &str)> = Vec::new();
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let l = PathBuf::from(local);
-            candidates.push((l.join("Programs").join("Antigravity"), "windows-user"));
-            candidates.push((l.join("Antigravity"), "windows-user"));
-        }
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        candidates.push((program_files.join("Antigravity"), "windows-system"));
-
-        for (root, kind) in candidates {
-            if !is_real_non_link_dir(&root) {
-                continue;
-            }
-            let asar = root.join("resources").join("app.asar");
-            if asar.is_file() || root.join("Antigravity.exe").is_file() {
-                return AntigravityInstallation {
-                    detected: true,
-                    install_kind: kind.into(),
-                    install_root: Some(root.display().to_string()),
-                    asar_path: asar.is_file().then(|| asar.display().to_string()),
-                    app_version: None,
-                    has_backup: false,
-                    localized: false,
-                    portal_installed: false,
-                    cache_dirs_found,
-                    notes: vec!["检测到 Windows 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记，不修改主程序文件。".into()],
-                };
-            }
+        let mut copies = windows_installations(count).into_iter();
+        if let Some(first) = copies.next() {
+            return (first, copies.collect());
         }
     }
+    (detect_other_installation(count), Vec::new())
+}
 
+fn detect_other_installation(cache_dirs_found: usize) -> AntigravityInstallation {
     #[cfg(target_os = "linux")]
     {
         let mut candidates = vec![

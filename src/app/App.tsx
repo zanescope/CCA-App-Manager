@@ -378,6 +378,7 @@ function Workbench() {
       )}
 
       <ToastStack
+        downloads={lifecycle.downloadTasks}
         notifications={notifications}
         privacyMode={privacyMode}
         extraSecrets={extraSecrets}

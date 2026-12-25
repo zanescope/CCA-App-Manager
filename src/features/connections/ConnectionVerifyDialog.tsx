@@ -1,6 +1,6 @@
 import { useId, useRef } from "react";
 import type { AuthEvidence } from "../../shared/ipc";
-import { ConnectionDialog } from "./ConnectionDialog";
+import { ModalDialog } from "../../ui/ModalDialog";
 
 export interface ConnectionVerifyWarning {
   commitMode: "save" | "switch";
@@ -46,7 +46,7 @@ export function ConnectionVerifyDialog({
     : `建议先点击「返回修改」核对接口地址、协议和 API 密钥。确认配置无误后，可点击「仍然${action}」。`;
 
   return (
-    <ConnectionDialog
+    <ModalDialog
       title={`接口验证未通过，是否仍要${action}？`}
       descriptionId={descId}
       role="alertdialog"
@@ -100,6 +100,6 @@ export function ConnectionVerifyDialog({
       )}
 
       <p className="inline-tip m-0">{tip}</p>
-    </ConnectionDialog>
+    </ModalDialog>
   );
 }

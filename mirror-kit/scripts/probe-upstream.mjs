@@ -8,6 +8,7 @@
 //   3. "json-feed"           - reads official JSON release feed via dot-path selectors (e.g., Codex Windows)
 //   4. "electron-updater-yml"- parses official electron-updater YAML manifest (e.g., Antigravity Desktop)
 //   5. "direct-url"          - fetches an explicit pinned official HTTPS installer URL (e.g., MSIX drop)
+//   6. "codex-msix"          - OpenAI's signed offline package, independent of Store distribution services
 //
 // Usage:
 //   node mirror-kit/scripts/probe-upstream.mjs \
@@ -27,6 +28,7 @@ import { pathToFileURL } from "node:url";
 
 import { parseSparkleAppcast } from "./lib/sparkle.mjs";
 import { sanitizeObjectKey } from "./lib/catalog.mjs";
+import { checkCodexMsixDownload, resolveCodexMsix } from "./lib/codex-msix.mjs";
 import { isTrustedMsDeliveryHost, resolveMsStorePackageDownload } from "./lib/msstore.mjs";
 
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
@@ -189,6 +191,10 @@ async function fetchBoundedText(urlStr, { fetchImpl = globalThis.fetch, allowLoc
 
 export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.fetch, allowLocalTest = false } = {}) {
   const strategy = target.strategy;
+
+  if (strategy === "codex-msix") {
+    return resolveCodexMsix(target, fetchImpl, url => fetchBoundedText(url, { fetchImpl, allowLocalTest }));
+  }
 
   if (strategy === "http-redirect") {
     let current = validateUpstreamUrl(target.probeUrl, { allowLocalTest }).toString();
@@ -393,6 +399,8 @@ export async function downloadAndHashFile(
     allowLocalTest = false,
     allowTrustedDeliveryHttp = false,
     maxBytes = DEFAULT_MAX_INSTALLER_BYTES,
+    msix,
+    validate,
   } = {},
 ) {
   let current = validateUpstreamUrl(urlStr, { allowLocalTest, allowTrustedDeliveryHttp }).toString();
@@ -400,9 +408,17 @@ export async function downloadAndHashFile(
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
     const candidate = await fetchImpl(current, {
       method: "GET",
-      redirect: "manual",
-      headers: { "User-Agent": "cca-mirror-prober/1.0" },
+      redirect: msix ? "error" : "manual",
+      headers: { "User-Agent": "cca-mirror-prober/1.0", ...(msix ? { "If-Match": msix.etag } : {}) },
     });
+    if (msix) {
+      try {
+        checkCodexMsixDownload(candidate, msix);
+      } catch (error) {
+        await candidate.body?.cancel?.().catch(() => {});
+        throw error;
+      }
+    }
     if (candidate.status >= 300 && candidate.status < 400) {
       const location = candidate.headers.get("location");
       if (!location) throw new Error(`Download redirect ${candidate.status} missing Location header.`);
@@ -441,7 +457,16 @@ export async function downloadAndHashFile(
       hasher1.update(chunk);
     });
     await pipeline(nodeStream, out);
+    const downloaded = {
+      finalUrl: current,
+      sizeBytes,
+      sha256: hasher256.digest("hex"),
+      sha512Base64: hasher512.digest("base64"),
+      sha1Base64: hasher1.digest("base64"),
+    };
+    validate?.(downloaded);
     fs.renameSync(tempPath, destPath);
+    return downloaded;
   } catch (err) {
     try {
       fs.rmSync(tempPath, { force: true });
@@ -450,14 +475,24 @@ export async function downloadAndHashFile(
     }
     throw err;
   }
+}
 
-  return {
-    finalUrl: current,
-    sizeBytes,
-    sha256: hasher256.digest("hex"),
-    sha512Base64: hasher512.digest("base64"),
-    sha1Base64: hasher1.digest("base64"),
-  };
+function validateDownload(downloaded, candidate, slotKey, published) {
+  if (candidate.expectedSizeBytes && downloaded.sizeBytes !== candidate.expectedSizeBytes) {
+    throw new Error(`Size mismatch for ${slotKey}: expected ${candidate.expectedSizeBytes}, got ${downloaded.sizeBytes}`);
+  }
+  for (const [algorithm, actual, expected] of [
+    ["SHA-256", downloaded.sha256, candidate.expectedSha256],
+    ["SHA-512", downloaded.sha512Base64, candidate.expectedSha512],
+    ["SHA-1", downloaded.sha1Base64, candidate.expectedSha1Base64],
+  ]) {
+    if (expected && actual !== expected) {
+      throw new Error(`${algorithm} mismatch for ${slotKey}: expected ${expected}, got ${actual}`);
+    }
+  }
+  if (published && published.sha256.toLowerCase() !== downloaded.sha256) {
+    throw new Error(`Refusing to overwrite published desktop installer ${slotKey} ${candidate.version} with different bytes.`);
+  }
 }
 
 export function buildCanonicalArtifactNames(target, version, upstreamUrl) {
@@ -486,6 +521,9 @@ export async function runProbeCycle({
   allowLocalTest = false,
 }) {
   const nextEntries = { ...(previousState?.entries || {}) };
+  const history = { ...(previousState?.history || {}) };
+  const limit = config.desktopVersionLimit ?? 5;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("desktopVersionLimit must be a positive integer.");
   const changed = [];
   const unchanged = [];
   const skipped = [];
@@ -504,12 +542,19 @@ export async function runProbeCycle({
 
     const slotKey = `${target.id}:${target.platform}`;
     const prev = nextEntries[slotKey];
+    const snapshots = target.kind === "desktop" ? [prev, ...(history[slotKey] || [])].filter(Boolean) : [];
     const candidate = await resolveUpstreamCandidate(target, { fetchImpl, allowLocalTest });
+    // Keep an established release label when the optional feed is temporarily ahead or offline.
+    if (candidate.msix && candidate.version === candidate.msix.packageVersion &&
+        prev?.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag) {
+      candidate.version = prev.version;
+    }
 
     const alreadySynced =
       prev &&
       prev.version === candidate.version &&
       prev.upstreamUrl === candidate.url &&
+      (!candidate.msix || (prev.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag)) &&
       (!candidate.expectedSizeBytes || prev.sizeBytes === candidate.expectedSizeBytes) &&
       (!candidate.expectedSha256 || prev.sha256 === candidate.expectedSha256);
 
@@ -535,6 +580,7 @@ export async function runProbeCycle({
     }
 
     const localPath = path.join(outDir, ...objectKey.split("/"));
+    const published = snapshots.find(entry => entry.version === candidate.version || entry.objectKey === objectKey);
     const requireDigest = Boolean(candidate.allowTrustedDeliveryHttp);
     if (requireDigest && !candidate.expectedSha256 && !candidate.expectedSha1Base64) {
       throw new Error(`Refusing unverified HTTP delivery download without digest for ${slotKey}`);
@@ -544,26 +590,16 @@ export async function runProbeCycle({
       allowLocalTest,
       allowTrustedDeliveryHttp: Boolean(candidate.allowTrustedDeliveryHttp),
       maxBytes: config.maxInstallerBytes || DEFAULT_MAX_INSTALLER_BYTES,
+      msix: candidate.msix,
+      validate: result => validateDownload(result, candidate, slotKey, published),
     });
-    if (candidate.expectedSizeBytes && downloaded.sizeBytes !== candidate.expectedSizeBytes) {
-      throw new Error(
-        `Size mismatch for ${slotKey}: expected ${candidate.expectedSizeBytes}, got ${downloaded.sizeBytes}`,
-      );
-    }
-    if (candidate.expectedSha256 && downloaded.sha256 !== candidate.expectedSha256) {
-      throw new Error(
-        `SHA-256 mismatch for ${slotKey}: expected ${candidate.expectedSha256}, got ${downloaded.sha256}`,
-      );
-    }
-    if (candidate.expectedSha512 && downloaded.sha512Base64 !== candidate.expectedSha512) {
-      throw new Error(
-        `SHA-512 mismatch for ${slotKey}: expected ${candidate.expectedSha512}, got ${downloaded.sha512Base64}`,
-      );
-    }
-    if (candidate.expectedSha1Base64 && downloaded.sha1Base64 !== candidate.expectedSha1Base64) {
-      throw new Error(
-        `SHA-1 mismatch for ${slotKey}: expected ${candidate.expectedSha1Base64}, got ${downloaded.sha1Base64}`,
-      );
+    // A rolling URL may lag its feed or serve one bootstrapper for multiple releases.
+    // Keep the known version unless the MSIX metadata independently identifies the build.
+    if (!candidate.msix && snapshots.some(entry =>
+      entry.version !== candidate.version && entry.sha256.toLowerCase() === downloaded.sha256
+    )) {
+      skipped.push({ id: target.id, platform: target.platform, reason: "unchanged-package-different-version" });
+      continue;
     }
 
     const stateRecord = {
@@ -578,6 +614,7 @@ export async function runProbeCycle({
       objectKey,
       releaseTag,
       upstreamUrl: downloaded.finalUrl,
+      ...(candidate.msix ? { msixPackageVersion: candidate.msix.packageVersion, etag: candidate.msix.etag } : {}),
       ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
       ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
       ...(target.binaryName ? { binaryName: target.binaryName } : {}),
@@ -585,6 +622,13 @@ export async function runProbeCycle({
         ? { claudeCodeRelease: target.claudeCodeRelease } : {}),
       syncedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     };
+    if (snapshots.length > 0) {
+      // A rolling upstream URL can now serve a different package. Retain only immutable mirror locations.
+      history[slotKey] = snapshots
+        .filter(entry => entry.version !== stateRecord.version && entry.sha256.toLowerCase() !== stateRecord.sha256)
+        .slice(0, limit - 1)
+        .map(({ upstreamUrl, sources, ...archive }) => archive);
+    }
     nextEntries[slotKey] = stateRecord;
     changed.push({ slotKey, ...stateRecord, localPath });
   }
@@ -594,6 +638,7 @@ export async function runProbeCycle({
       schemaVersion: 1,
       updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
       entries: nextEntries,
+      history,
     },
     changed,
     unchanged,

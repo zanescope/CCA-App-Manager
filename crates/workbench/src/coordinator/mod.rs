@@ -214,7 +214,10 @@ impl GuardedTargetLocks {
     }
 }
 
+mod active_installation;
+
 pub struct OperationCoordinator {
+    selection_locks: [std::sync::RwLock<()>; 4],
     #[cfg(test)]
     pub(crate) test_compatibility_source: Option<crate::compatibility_feed::Source>,
     pub(crate) compatibility_history_error: std::sync::atomic::AtomicBool,
@@ -244,6 +247,7 @@ impl OperationCoordinator {
             #[cfg(test)]
             test_compatibility_source: None,
             compatibility_history_error: Default::default(),
+            selection_locks: Default::default(),
             shared_state,
             path_guard,
             audit_store,
@@ -801,7 +805,7 @@ impl OperationCoordinator {
     }
 
     /// Unified protocol & track sync command across Claude, Codex, and Antigravity.
-    /// Switches Claude channel (`"official"` vs `"store"`) when requested, synchronizes shortcuts
+    /// Switches the active installation when requested, synchronizes shortcuts
     /// and HKCU protocol entries automatically, and optionally opens Windows Default Apps when a
     /// competing Microsoft Store MSIX package requires one-time OS user confirmation.
     pub fn sync_client_protocol_handler(
@@ -815,13 +819,24 @@ impl OperationCoordinator {
             crate::claude_protocol::protocol_spec_for_app(&normalized_app).ok_or_else(|| {
                 WorkbenchError::precondition(format!("不支持协议回调同步的客户端：{app}"))
             })?;
+        let _selection = self.lock_selection_change(&normalized_app)?;
+        let requested = target_track
+            .map(|track| crate::claude_protocol::client_track(&normalized_app, track))
+            .transpose()?;
+        let saved = crate::claude_protocol::read_client_track(&self.shared_state, &normalized_app);
+        let remember = || -> Result<(), WorkbenchError> {
+            if let Some(track) = requested.filter(|v| saved.as_deref() != Some(*v)) {
+                crate::claude_protocol::write_client_track(
+                    &self.shared_state,
+                    &normalized_app,
+                    track,
+                )?;
+            }
+            Ok(())
+        };
         let mut claude_snapshot = None;
         let (active_track, install_kind, install_root_opt, exe_opt) = if normalized_app == "claude"
         {
-            let requested = target_track
-                .map(crate::claude_protocol::normalize_track)
-                .transpose()?;
-            let saved = crate::claude_protocol::read_preferred_claude_track(&self.shared_state);
             let snapshot = crate::scan::scan_claude_track(self, requested.or(saved.as_deref()))?;
             let install = &snapshot.claude;
             let active = snapshot
@@ -837,16 +852,12 @@ impl OperationCoordinator {
                     }
                 });
             if let Some(track) = requested {
-                if !install.detected || track != active {
+                let legacy_store =
+                    track == "store" && matches!(active.as_str(), "msix" | "portable");
+                if !install.detected || (track != active && !legacy_store) {
                     return Err(WorkbenchError::precondition(
                         "该 Claude 版本已不可用，请刷新后重新选择。",
                     ));
-                }
-                if saved.as_deref() != Some(track) {
-                    crate::claude_protocol::write_preferred_claude_track(
-                        &self.shared_state,
-                        track,
-                    )?;
                 }
             }
             let binding = (
@@ -858,31 +869,36 @@ impl OperationCoordinator {
             claude_snapshot = Some(snapshot);
             binding
         } else {
-            let report = crate::scan::scan_all_apps_discovery_only(self)?;
-            match normalized_app.as_str() {
-                "codex" => (
-                    "store".to_string(),
-                    report.codex.install_kind.clone(),
-                    report.codex.install_root.clone(),
-                    report.codex.exe_path.clone(),
-                ),
-                "antigravity" => {
-                    let exe = report
-                        .antigravity
-                        .install_root
-                        .as_deref()
-                        .map(|r| Path::new(r).join("Antigravity.exe"))
-                        .filter(|p| p.is_file())
-                        .map(|p| p.display().to_string());
-                    (
-                        "official".to_string(),
-                        report.antigravity.install_kind.clone(),
-                        report.antigravity.install_root.clone(),
-                        exe,
-                    )
-                }
+            let report = match requested {
+                Some(track) => crate::scan::scan_for_track(self, &normalized_app, track)?,
+                None => crate::scan::scan_all_apps_discovery_only(self)?,
+            };
+            let options = match normalized_app.as_str() {
+                "codex" => &report.codex_install_options,
+                "antigravity" => &report.antigravity_install_options,
                 _ => unreachable!(),
+            };
+            let active = options.iter().find(|option| option.active).ok_or_else(|| {
+                WorkbenchError::precondition("未检测到可用的客户端，请刷新后重试。")
+            })?;
+            if requested.is_some_and(|track| track != active.track)
+                || (requested.is_some()
+                    && active.install_kind != "msix-store"
+                    && active
+                        .exe_path
+                        .as_deref()
+                        .is_none_or(|p| !Path::new(p).is_file()))
+            {
+                return Err(WorkbenchError::precondition(
+                    "所选版本已不可用或正在恢复，请刷新后重新选择。",
+                ));
             }
+            (
+                active.track.clone(),
+                active.install_kind.clone(),
+                Some(active.install_root.clone()),
+                active.exe_path.clone(),
+            )
         };
 
         let display_name =
@@ -890,6 +906,7 @@ impl OperationCoordinator {
                 .to_string();
 
         if install_kind == "msix-store" {
+            remember()?;
             let _ = self.host_integration.clear_or_restore_protocol(
                 &self.shared_state,
                 &normalized_app,
@@ -933,8 +950,7 @@ impl OperationCoordinator {
                     )
                 }
             } else {
-                "已切换至微软商店版（保留所有版本与历史记录），点击「一键汉化」将自动创建便携副本。"
-                    .into()
+                "已切换至系统安装的原版。打开应用将使用原版，汉化需要独立的便携副本。".into()
             };
             let _ = self.audit_store.try_push(AuditRecord {
                 timestamp: chrono::Utc::now().to_rfc3339(),
@@ -987,6 +1003,7 @@ impl OperationCoordinator {
                     spec.scheme, normalized_app
                 ))
             })?;
+        remember()?;
         let bound_exe_str = bound_exe.display().to_string();
 
         let status_client = self
@@ -1055,7 +1072,7 @@ impl OperationCoordinator {
         })
     }
 
-    /// Switch preferred Claude Desktop channel (`"official"` vs `"store"`) and synchronize
+    /// Switch the preferred Claude Desktop installation and synchronize
     /// shortcuts & `claude://` OAuth callback routing without deleting any version or history.
     pub fn configure_claude_protocol_handler(
         &self,

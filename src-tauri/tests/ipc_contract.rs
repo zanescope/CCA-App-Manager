@@ -42,6 +42,10 @@ const LEGACY: &[(&str, &str)] = &[
     ("accept_unverified_version", "app asarPath"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
     ("prepare_claude_portable_copy", "sourceRoot destRoot?"),
+    (
+        "sync_claude_portable_from_store",
+        "expectedVersion expectedInstallRoot?",
+    ),
     ("prepare_claude_runtime", "request"),
     ("preview_codex_account_sidebar", "asarPath action"),
     (
@@ -81,7 +85,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("list_managed_installations", ""),
     (
         "import_local_codex_archive",
-        "archivePath destRoot? expectedSha256? autoRelocalize? acceptUnverifiedUpgrade? locale?",
+        "archivePath destRoot? expectedSha256? catalogVersion? expectedInstallRoot? autoRelocalize? acceptUnverifiedUpgrade? locale?",
     ),
     ("preview_uninstall_plan", "installId selection"),
     ("execute_uninstall_plan", "installId expectedPlan selection"),
@@ -89,6 +93,8 @@ const LEGACY: &[(&str, &str)] = &[
     ("execute_deep_clean", "app expectedPlanDigest cleanSelection"),
     ("get_operation_snapshot", ""),
     ("cancel_operation", "operationId"),
+    ("catalog_partial_bytes", "sha256 clearAt?"),
+    ("control_catalog_download", "operationId action revision"),
     (
         "download_catalog_artifact",
         "catalog manifestSha256 appId version platform",
@@ -99,17 +105,17 @@ const LEGACY: &[(&str, &str)] = &[
     ),
     (
         "download_and_stage_catalog_artifact",
-        "catalog manifestSha256 appId version platform selectedSourceUrl? mirrorPrefix? exportToDownloads?",
+        "catalog manifestSha256 appId version platform selectedSourceUrl? mirrorPrefix? exportToDownloads? automaticRoutes? resumeMirrors?",
     ),
     ("list_cached_catalog_artifacts", "codexStoreCandidateSha256?"),
     ("reveal_downloaded_artifact", "fileName expectedSha256"),
     (
         "launch_verified_installer",
-        "appId fileName expectedSha256",
+        "appId fileName expectedSha256 expectedInstallRoot?",
     ),
     (
         "upgrade_codex_msix_store",
-        "archivePath? expectedSha256? catalogVersion? storeProductId? syncPortableIfPresent? autoRelocalize? acceptUnverifiedUpgrade? openStoreOnFallback?",
+        "archivePath? expectedSha256? catalogVersion? storeProductId? syncPortableIfPresent? autoRelocalize? acceptUnverifiedUpgrade? openStoreOnFallback? expectedInstallRoot?",
     ),
     ("evaluate_quit_policy", "forceQuit? confirmClose?"),
     ("plan_codex_portable_launch", "installRoot"),
@@ -271,6 +277,7 @@ fn legacy_value(name: &str, path: &Path) -> Value {
             "totalRemoveBytes":0, "l4ConfirmationRequired":false,
             "planDigest":"missing"
         }),
+        "revision" => json!(0),
         _ => json!("missing"),
     }
 }
@@ -420,7 +427,13 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         }
         for (&key, &optional) in &expected {
             let mut body = required.clone();
-            body.insert(key.to_string(), json!(37));
+            // Numbers are valid for unsigned integer fields.
+            let invalid = if matches!(key, "revision" | "clearAt") {
+                json!("37")
+            } else {
+                json!(37)
+            };
+            body.insert(key.to_string(), invalid);
             assert_argument_error(invoke(&view, name, &body), name, key);
             if !optional {
                 body.remove(key);

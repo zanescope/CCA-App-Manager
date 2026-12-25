@@ -2,11 +2,12 @@ import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom";
 
 const FOCUSABLE_SELECTOR =
-  'button:enabled, input:enabled:not([hidden]), select:enabled, textarea:enabled, a[href], summary, [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), input:not([disabled]):not([hidden]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])';
 
-interface ConnectionDialogProps {
+interface ModalDialogProps {
   title: string;
-  descriptionId: string;
+  descriptionId?: string;
+  className?: string;
   trigger?: RefObject<HTMLButtonElement | null>;
   initialFocusRef?: RefObject<HTMLElement | null>;
   role?: "dialog" | "alertdialog";
@@ -16,9 +17,10 @@ interface ConnectionDialogProps {
   actions?: ReactNode;
 }
 
-export function ConnectionDialog({
+export function ModalDialog({
   title,
   descriptionId,
+  className,
   trigger,
   initialFocusRef,
   role = "dialog",
@@ -26,7 +28,7 @@ export function ConnectionDialog({
   onClose,
   children,
   actions,
-}: ConnectionDialogProps) {
+}: ModalDialogProps) {
   const titleId = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const closableRef = useRef(closable);
@@ -40,12 +42,25 @@ export function ConnectionDialog({
     const opener = trigger?.current ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     (initialFocusRef?.current ?? panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR))?.focus();
     const handleKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape" && !event.isComposing && closableRef.current) {
         event.preventDefault();
         onCloseRef.current();
       }
       if (event.key !== "Tab") return;
       const controls = panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (panel.classList.contains("installer-version-dialog")) {
+        const transferButtons = document.querySelectorAll<HTMLButtonElement>(".op-progress-toast button:not([disabled]), .op-tasks-toggle");
+        if (transferButtons.length > 0) {
+          const cycle = [...controls, ...transferButtons];
+          const current = cycle.findIndex(el => el === document.activeElement);
+          if (current >= 0) {
+            event.preventDefault();
+            cycle[(current + (event.shiftKey ? -1 : 1) + cycle.length) % cycle.length].focus();
+            return;
+          }
+        }
+      }
       const first = controls[0];
       const last = controls[controls.length - 1];
       if (!first || !last) return;
@@ -70,7 +85,7 @@ export function ConnectionDialog({
     >
       <div
         ref={dialog}
-        className="modal-dialog"
+        className={className ? "modal-dialog " + className : "modal-dialog"}
         role={role}
         aria-modal="true"
         aria-labelledby={titleId}

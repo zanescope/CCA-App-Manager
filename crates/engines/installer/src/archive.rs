@@ -117,6 +117,22 @@ pub fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
 /// Inspect a local `.msix` archive read-only (without unpacking its payload) and extract its
 /// `<Identity Name/Version/Publisher>` from `AppxManifest.xml` along with signature/blockmap presence.
 pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifestIdentity> {
+    inspect_msix(archive_path, None)
+}
+
+/// Read the manifest and stream only app/resources/app.asar to a caller-owned
+/// temporary file. The application release can differ from the MSIX version.
+pub fn inspect_msix_with_app_asar(
+    archive_path: &Path,
+    output: &mut dyn Write,
+) -> Result<MsixManifestIdentity> {
+    inspect_msix(archive_path, Some(output))
+}
+
+fn inspect_msix(
+    archive_path: &Path,
+    mut app_asar: Option<&mut dyn Write>,
+) -> Result<MsixManifestIdentity> {
     if fs_guard::is_symlink_or_reparse(archive_path)? {
         return Err(InstallerError::UnsafePath(format!(
             "拒绝读取符号链接 MSIX 归档: {}",
@@ -134,6 +150,7 @@ pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifes
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut has_blockmap = false;
     let mut has_signature = false;
+    let mut found_asar = false;
 
     while entries.next_offset() < directory_end {
         let Some(header) = entries.next_entry().map_err(invalid)? else {
@@ -146,43 +163,58 @@ pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifes
         let Ok(name) = std::str::from_utf8(header.file_path().as_bytes()) else {
             continue;
         };
-        if name.contains(['/', '\\']) {
-            continue;
-        }
+        let read_asar = app_asar.is_some()
+            && (name.eq_ignore_ascii_case("app/resources/app.asar")
+                || name.eq_ignore_ascii_case(r"app\resources\app.asar"));
         if name.eq_ignore_ascii_case("AppxBlockMap.xml") {
             has_blockmap = true;
         } else if name.eq_ignore_ascii_case("AppxSignature.p7x") {
             has_signature = true;
-        } else if name.eq_ignore_ascii_case("AppxManifest.xml") {
-            if manifest_bytes.is_some() {
-                return Err(invalid("MSIX 包含重复的 AppxManifest.xml"));
+        } else if read_asar || name.eq_ignore_ascii_case("AppxManifest.xml") {
+            let limit = if read_asar {
+                1024 * 1024 * 1024
+            } else {
+                MAX_MANIFEST_BYTES
+            };
+            if (read_asar && found_asar) || (!read_asar && manifest_bytes.is_some()) {
+                return Err(invalid(format!("MSIX 包含重复的 {name}")));
             }
-            if header.uncompressed_size_hint() > MAX_MANIFEST_BYTES {
-                return Err(invalid("AppxManifest.xml 体积超过安全上限"));
+            if header.uncompressed_size_hint() > limit || header.mode().is_symlink() {
+                return Err(invalid(format!("{name} 不是普通文件或体积超过安全上限")));
             }
             if header.flags().is_encrypted()
                 || header.flags().is_masked()
                 || header.flags().has_strong_encryption()
             {
-                return Err(invalid("AppxManifest.xml 已加密，无法校验"));
+                return Err(invalid(format!("{name} 已加密，无法校验")));
             }
             let entry = archive.get_entry(header.wayfinder()).map_err(invalid)?;
             if entry.compressed_data_range().1 > archive.directory_offset() {
-                return Err(invalid("AppxManifest.xml 条目超出归档边界"));
+                return Err(invalid(format!("{name} 条目超出归档边界")));
             }
             let local = entry.local_header(&mut local_buffer).map_err(invalid)?;
             if local.flags() != header.flags()
                 || local.compression_method() != header.compression_method()
                 || local.file_path().as_bytes() != header.file_path().as_bytes()
             {
-                return Err(invalid("AppxManifest.xml 本地头与中央目录不一致"));
+                return Err(invalid(format!("{name} 本地头与中央目录不一致")));
             }
-            let mut out = Vec::with_capacity(header.uncompressed_size_hint() as usize);
-            stream_entry(entry.reader(), &header, &mut out)?;
-            manifest_bytes = Some(out);
+            if read_asar {
+                stream_entry(entry.reader(), &header, app_asar.as_deref_mut().unwrap())?;
+                found_asar = true;
+            } else {
+                let mut out = Vec::with_capacity(header.uncompressed_size_hint() as usize);
+                stream_entry(entry.reader(), &header, &mut out)?;
+                manifest_bytes = Some(out);
+            }
         }
     }
 
+    if app_asar.is_some() && !found_asar {
+        return Err(invalid(
+            "MSIX 缺少 app/resources/app.asar，无法核对应用版本",
+        ));
+    }
     let raw_manifest = manifest_bytes
         .ok_or_else(|| invalid("安装包不是有效的 MSIX（缺少根目录 AppxManifest.xml）"))?;
     let xml = String::from_utf8(raw_manifest)

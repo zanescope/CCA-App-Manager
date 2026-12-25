@@ -36,7 +36,8 @@ export const CLIENT_DISPLAY_NAMES: Record<ClientKey, string> = {
 const INSTALL_KIND_LABELS: Record<string, string> = {
   "msix-store": "商店版",
   portable: "便携副本",
-  "windows-user": "标准版",
+  "windows-user": "用户版",
+  "windows-system": "系统版",
   "official-installer": "官方版",
   "macos-app": "macOS 应用",
   "linux-system": "Linux 系统包",
@@ -73,6 +74,7 @@ function isStoreBackedPortable(client: ClientKey, scan: AllAppsScanReport | null
 export function formatClientInstallKind(client: ClientKey, scan: AllAppsScanReport | null): string {
   const info = scan?.[client];
   if (!info?.detected) return "未检测到";
+  if (client === "codex" && info.installKind === "msix-store") return "官方 MSIX";
   return formatInstallKind(info.installKind);
 }
 
@@ -80,10 +82,13 @@ export function formatClientInstallKindTooltip(client: ClientKey, scan: AllAppsS
   const info = scan?.[client];
   if (!info?.detected) return undefined;
   if (isStoreBackedPortable(client, scan)) {
-    const storeVer = client === "codex" ? scan?.codexMsixPackageVersion : scan?.claudeMsixPackageVersion;
-    return `已关联微软商店原版（包版本 v${storeVer}）：汉化与运行使用便携副本，更新时优先原地升级商店原版并自动同步`;
+    if (client === "codex") {
+      return `本机另有官方 MSIX（包版本 v${scan?.codexMsixPackageVersion}）。离线安装只更新系统应用，保留当前便携副本。`;
+    }
+    const storeVer = scan?.claudeMsixPackageVersion;
+    return `已关联微软商店原版（包版本 v${storeVer}）：汉化与运行使用便携副本，商店原版独立更新。`;
   }
-  return info.installKind ? `安装类型：${info.installKind}` : undefined;
+  return info.installKind ? `安装类型：${formatClientInstallKind(client, scan)}` : undefined;
 }
 
 export function installedClientVersion(client: ClientKey, scan: AllAppsScanReport | null): string | null {
@@ -142,8 +147,17 @@ export function localizationAction(
   const target = localizationTarget(client, scan);
   const { installRoot, asarPath, autoPortable } = target;
   const name = CLIENT_DISPLAY_NAMES[client];
-  const busyKey = autoPortable ? `${client}:${name}PortableClone` : `${client}:Localize${name}`;
+  // MSIX is immutable. Never clone into an existing portable directory or
+  // silently patch a different version when the user selected the original.
+  const switchToPortable = Boolean(autoPortable && scan?.[`${client}InstallOptions`]?.some(
+    option => option.installKind === "portable" && !option.active,
+  ));
+  const busyKey = switchToPortable ? `${client}:TrackProtocol` : autoPortable ? `${client}:${name}PortableClone` : `${client}:Localize${name}`;
   const runLocalize = () => {
+    if (switchToPortable) {
+      return client === "claude" ? actions.handleConfigureClaudeProtocol("portable", false)
+        : actions.handleSyncClientProtocol(client, "portable", false);
+    }
     switch (client) {
       case "codex":
         return autoPortable ? actions.handleOneClickLocalizeMsixCodex(installRoot) : actions.handleLocalizeCodex(asarPath, installRoot);
@@ -155,11 +169,13 @@ export function localizationAction(
   };
   const blocked = compatibility?.localization === "blocked";
   const unsupported = !autoPortable && compatibility?.localization === "unsupported";
-  const canLocalize = target.canLocalize && !blocked && !unsupported;
-  const localizationHint = blocked
+  const canLocalize = switchToPortable || (target.canLocalize && !blocked && !unsupported);
+  const localizationHint = switchToPortable
+    ? "原版只读，请切换到已有的便携版进行汉化或还原"
+    : blocked
     ? "当前版本汉化受限，请查看「版本兼容性」"
     : unsupported ? "当前版本暂不支持汉化" : undefined;
-  return { ...target, canLocalize, localizationHint, busyKey, runLocalize };
+  return { ...target, switchToPortable, canLocalize, localizationHint, busyKey, runLocalize };
 }
 
 export function clientLaunchInfo(

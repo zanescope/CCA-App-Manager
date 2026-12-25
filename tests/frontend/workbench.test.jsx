@@ -205,6 +205,51 @@ test("a remounted workbench attaches to progress, rejects stale snapshots, and h
   expect(container.textContent).toBe("");
 });
 
+test.each(["claude", "codex", "antigravity"])("progress controls pause and resume only the selected %s transfer at the displayed offset", async client => {
+  ipc.listenOperationProgress.mockResolvedValue(() => {});
+  const op = { operationId: "download-" + client, operationKind: "catalog-download:" + client, phase: "downloading",
+    cancellable: true, completedBytes: 800, totalBytes: 1000, revision: 4, downloadState: "receiving" };
+  ipc.getOperationSnapshot.mockImplementation(async () => ({busy: true, phase: "downloading", progress: { ...op }}));
+  ipc.controlCatalogDownload.mockImplementation(async (id, action, revision) => {
+    expect(id).toBe(op.operationId);
+    expect(revision).toBe(op.revision);
+    op.revision++;
+    op.downloadState = action === "pause" ? "paused" : "continued";
+    return true;
+  });
+  await act(async () => root.render(<BusyProvider><OperationProgressBar /></BusyProvider>));
+  const button = text => [...container.querySelectorAll("button")].find(b => b.textContent === text);
+  expect(container.querySelector("progress").value).toBe(80);
+  await act(async () => button("暂停下载").click());
+  expect(container.textContent).toContain("已暂停 80%");
+  expect(button("暂停下载")).toBeUndefined();
+  await act(async () => button("继续下载").click());
+  expect(container.textContent).toContain("正在续传 80%");
+  expect(ipc.controlCatalogDownload.mock.calls).toEqual([[op.operationId, "pause", 4], [op.operationId, "resume", 5]]);
+  expect(ipc.cancelOperation).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["confirm-switch", "尝试其他线路", "try-others"],
+  ["confirm-restart", "保留进度并停止", "keep"],
+  ["confirm-restart", "从头重新下载", "restart"],
+  ["retry", "继续下载", "resume"],
+])("a transfer waiting on %s sends %s only after explicit input", async (downloadState, text, action) => {
+  ipc.listenOperationProgress.mockResolvedValue(() => {});
+  const op = { operationId: "protected", operationKind: "catalog-download:codex", phase: "downloading",
+    cancellable: true, completedBytes: 800, totalBytes: 1000, revision: 15, downloadState };
+  ipc.getOperationSnapshot.mockResolvedValue({busy: true, phase: "downloading", operations: [op]});
+  ipc.controlCatalogDownload.mockResolvedValue(true);
+  await act(async () => root.render(<BusyProvider><OperationProgressBar /></BusyProvider>));
+  expect(container.textContent).toContain("80%");
+  expect(container.textContent.includes("从头重新下载")).toBe(downloadState === "confirm-restart");
+  expect(container.textContent).not.toContain("取消并清除");
+  expect(ipc.controlCatalogDownload).not.toHaveBeenCalled();
+  await act(async () => [...container.querySelectorAll("button")].find(b => b.textContent === text).click());
+  expect(ipc.controlCatalogDownload).toHaveBeenCalledWith("protected", action, 15);
+  expect(ipc.cancelOperation).not.toHaveBeenCalled();
+});
+
 test("OperationProgressBar renders multiple concurrent operations and cancels them independently", async () => {
   ipc.listenOperationProgress.mockResolvedValue(vi.fn());
   const dualSnapshot = {
@@ -1250,8 +1295,16 @@ test("App switches to Sidebar layout as second style with full legacy IA, zero n
     await act(async () => heroMoreBtn.click());
     const heroMenu = container.querySelector('[role="menu"][aria-label="更多客户端操作"]');
     expect(heroMenu).toBeTruthy();
-    expect(heroMenu.textContent).toContain("重新安装");
-    await act(async () => heroMoreBtn.click());
+    const reinstall = [...heroMenu.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent.includes("重新安装"));
+    expect(reinstall?.getAttribute("aria-haspopup")).toBe("dialog");
+    await act(async () => reinstall.click());
+    const versionDialog = container.querySelector('[role="dialog"].installer-version-dialog');
+    expect(versionDialog).toBeTruthy();
+    expect(container.querySelector('[data-app-subtab="overview"]').getAttribute("aria-selected")).toBe("true");
+    await act(async () => versionDialog.querySelector('[aria-label="关闭对话框"]').click());
+    expect(container.querySelector('[role="dialog"].installer-version-dialog')).toBeNull();
+    expect(container.querySelector('[data-app-subtab="overview"]').getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[data-client-switch="codex"]').getAttribute("aria-selected")).toBe("true");
 
     const pathToggle = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("路径与 ASAR"));
     expect(pathToggle).toBeTruthy();
@@ -1481,7 +1534,7 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
         claude: { detected: false, notes: [] },
         antigravity: { detected: false, notes: [] },
       }),
-    ).toBe("商店版");
+    ).toBe("官方 MSIX");
 
     // Ctrl+5 jumps to Portal tab
     await act(async () => {

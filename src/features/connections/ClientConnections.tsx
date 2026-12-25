@@ -1,6 +1,7 @@
 import { useState, type ReactNode, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
-import { BusyButton } from "../../shared/BusyButton";
+import { activeInstallation } from "../lifecycle/activeInstallation";
+import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { resolveFailure } from "../../shared/errorCopy";
 import { installAntigravityAppPlugin, type AntigravityAppPluginInstallResult } from "../../shared/ipc";
@@ -35,16 +36,23 @@ export function ClientConnections({
   const target = pendingImport?.client;
   const matches = !target || pendingImport?.kind === "rejected" || target === client ||
     (client === "claude" && (target === "claude-code" || target === "claude-desktop"));
+  const switching = useBusyAction(`${client}:TrackProtocol`).pending;
+  const active = activeInstallation(scan, client);
   const compatibility = currentCompatibility(client, scan, lifecycle?.compatibility?.report);
 
   return (
     <ConnectionsPage
       os={scan?.os}
+      installation={active && { key: active.key, label: active.label, multiple: active.multiple, shared: active.shared }}
+      switching={switching}
       embedded
       privacyMode={privacyMode}
       headerPrefix={heading}
       headerActions={showAppPlugin && (
-        <AntigravityPluginAction prominent={prominent} onAuditUpdated={onAuditUpdated} />
+        <>
+          <span className="inline-tip">用户级插件，各版本共享</span>
+          <AntigravityPluginAction key={active?.key} prominent={prominent} onAuditUpdated={onAuditUpdated} />
+        </>
       )}
       resolvePlugin={id => {
         const plugin = resolveConfigPluginOption(id, scan, flavor, actions, codexPluginControl);

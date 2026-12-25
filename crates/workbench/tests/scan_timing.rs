@@ -34,6 +34,33 @@ fn scan_timing() {
             );
         })
         .unwrap();
+        for (app, root, options) in [
+            ("codex", &r.codex.install_root, &r.codex_install_options),
+            ("claude", &r.claude.install_root, &r.claude_install_options),
+            (
+                "antigravity",
+                &r.antigravity.install_root,
+                &r.antigravity_install_options,
+            ),
+        ] {
+            if options.is_empty() {
+                continue;
+            }
+            let active: Vec<_> = options.iter().filter(|option| option.active).collect();
+            assert_eq!(
+                active.len(),
+                1,
+                "{app} should resolve one current installation"
+            );
+            assert!(
+                root.as_ref() == Some(&active[0].install_root),
+                "{app} selected an inconsistent directory"
+            );
+            if round == 1 {
+                let tracks: Vec<_> = options.iter().map(|o| o.track.as_str()).collect();
+                eprintln!("{app} tracks={tracks:?} current={}", active[0].track);
+            }
+        }
         eprintln!(
             "total {:?} versions {:?} plugins {:?} backup {:?} localized {:?}",
             start.elapsed(),

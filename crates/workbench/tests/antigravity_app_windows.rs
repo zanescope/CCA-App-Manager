@@ -46,9 +46,45 @@ fn standalone_app_237_uses_guarded_install_reapply_and_restore() {
     assert_eq!(lab.canonicalize().unwrap(), lab);
     let app_root = lab.join("candidate");
     assert_eq!(app_root.canonicalize().unwrap(), app_root);
+    exercise_roundtrip(&lab, &app_root, STOCK_ASAR, &phase);
+}
+
+#[test]
+#[ignore = "Set CCA_TEST_ANTIGRAVITY_ROOT to stock Windows 2.43.0. Operates on a fresh copy."]
+fn standalone_app_243_renderer_localizes_and_restores() {
+    let source = std::path::PathBuf::from(std::env::var_os("CCA_TEST_ANTIGRAVITY_ROOT").unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let lab = temp.path().canonicalize().unwrap();
+    let app = lab.join("candidate");
+    std::fs::create_dir_all(app.join("resources")).unwrap();
+    for name in ["Antigravity.exe", "resources/app.asar"] {
+        std::fs::copy(source.join(name), app.join(name)).unwrap();
+    }
+    fn copy_unpacked(source: &Path, destination: &Path) {
+        assert!(!fs_guard::is_symlink_or_reparse(source).unwrap());
+        if source.is_dir() {
+            std::fs::create_dir(destination).unwrap();
+            for entry in std::fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                copy_unpacked(&entry.path(), &destination.join(entry.file_name()));
+            }
+        } else {
+            assert!(source.is_file());
+            std::fs::copy(source, destination).unwrap();
+        }
+    }
+    let unpacked = "resources/app.asar.unpacked";
+    copy_unpacked(&source.join(unpacked), &app.join(unpacked));
+    let stock = "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f";
+    for phase in ["install", "restore"] {
+        exercise_roundtrip(&lab, &app, stock, phase);
+    }
+}
+
+fn exercise_roundtrip(lab: &Path, app_root: &Path, stock: &str, phase: &str) {
     let target = InstallTargetFiles {
         app: "antigravity".into(),
-        install_root: app_root.clone(),
+        install_root: app_root.to_path_buf(),
         primary_asar: app_root.join("resources/app.asar"),
         secondary_asar: None,
         exe_path: None,
@@ -74,13 +110,13 @@ fn standalone_app_237_uses_guarded_install_reapply_and_restore() {
     let target = coordinator
         .resolve_install_target_from_asar("antigravity", &target.primary_asar)
         .unwrap();
-    let probe = FixtureProcessProbe(installer::records::normalize_path_key(&app_root) + "/");
+    let probe = FixtureProcessProbe(installer::records::normalize_path_key(app_root) + "/");
     let verifier = coordinator.signature_verifier_for("antigravity");
 
     let archive_hash = || asar_core::file_sha256_hex(&target.primary_asar).unwrap();
-    match phase.as_str() {
+    match phase {
         "install" => {
-            assert_eq!(archive_hash(), STOCK_ASAR);
+            assert_eq!(archive_hash(), stock);
             let options = AntigravityLocalizeOptions {
                 brand_title_mode: BrandTitleMode::Translated,
                 clear_caches: false,
@@ -103,13 +139,13 @@ fn standalone_app_237_uses_guarded_install_reapply_and_restore() {
             assert!(installed.patch.journal.audit_committed);
             assert!(installed.patch.journal.post_commit_synced);
             let patched = archive_hash();
-            assert_ne!(patched, STOCK_ASAR);
+            assert_ne!(patched, stock);
             assert_eq!(localize().preload_entry_path, "dist/preload.js");
             assert_eq!(archive_hash(), patched);
             println!("Guarded App patch and repeat operation passed, archive {patched}");
         }
         "restore" => {
-            assert_ne!(archive_hash(), STOCK_ASAR);
+            assert_ne!(archive_hash(), stock);
             let restored = coordinator
                 .execute_guarded_antigravity_restore(
                     &target,
@@ -121,7 +157,7 @@ fn standalone_app_237_uses_guarded_install_reapply_and_restore() {
                 )
                 .unwrap();
             assert!(restored.journal.audit_committed);
-            assert_eq!(archive_hash(), STOCK_ASAR);
+            assert_eq!(archive_hash(), stock);
             println!("Guarded App restore matched the original archive");
         }
         _ => unreachable!(),

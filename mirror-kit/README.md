@@ -29,7 +29,7 @@ flowchart LR
 
 | 文件 | 用途 |
 |---|---|
-| `upstream-sources.example.json` | 上游探测配置模板，支持 `http-redirect`、`sparkle-appcast`、`json-feed`、`direct-url` 四种官方探测方式 |
+| `upstream-sources.example.json` | 上游探测配置模板，支持 Windows Codex 离线 MSIX、HTTPS 重定向、Sparkle、JSON、Electron 更新清单及固定直链 |
 | `scripts/probe-upstream.mjs` | 官方上游探测 + 流式下载 + SHA-256 指纹去重（版本未变化不重复发布/上传） |
 | `scripts/build-catalog.mjs` | 从 `state/manifest-state.json` 生成严格符合 `CCA-App-Manager` Schema 的 `catalog.json`、`SHA256SUMS.txt` 与 `catalog.sha256`，自动写入 `allowedRedirectHosts` |
 | `scripts/sync-s3.mjs` | 零依赖 AWS SigV4 对象上传器，同时兼容 **Cloudflare R2**（`path` 模式）与 **阿里云 OSS / 腾讯云 COS**（`virtual-host` 模式），按 `x-amz-meta-sha256` 自动跳过已上传对象 |
@@ -40,13 +40,22 @@ flowchart LR
 
 ---
 
+## 桌面客户端的版本选择
+
+Windows Codex 的 `codex-msix` 目标从 [OpenAI 官方离线部署文档](https://learn.chatgpt.com/docs/enterprise/windows-deployment)列出的 x64 和 Arm64 地址获取原包。已有镜像仓升级时，请同步 `scripts/`（含 `lib/`）及镜像工作流模板，将配置中旧的 Windows Codex 目标替换为示例里的两条 `codex-msix` 记录，保留原有 `state/manifest-state.json`。
+
+- 每次探测都检查包标识、架构、包版本、大小与 ETag。只有版本源的构建号匹配时才采用应用版本，否则沿用已确定的同一包版本标签或使用四段 MSIX 包版本。下载期间文件发生变化时会停止本轮同步。
+- `entries` 继续记录当前版本，`history` 按客户端和平台保存之前的安装包。配置项 `desktopVersionLimit` 默认为 5，包含当前版本。旧状态可直接读取，历史记录随新版本的同步逐步积累。命令行工具和 Claude Code 运行组件沿用单版策略。
+- `catalog.json` 沿用原有格式，同一客户端和平台先列出当前版本，再按最近同步顺序列出历史版本。历史包仅使用按版本归档的镜像路径，启用 `--include-official-fallback` 也不会把滚动更新的官方直链写入历史项。
+- 请保留清单中引用的 Release 附件和存储对象。若删除旧文件或迁移镜像，请同步调整 `history` 后重建清单。已记录的同版本文件摘要变化时，探测器会停止，以免覆盖旧包。
+
 ## 快速部署步骤
 
 ### 轨道 1：\$0 搭建公开 GitHub 镜像搬运仓
 
 1. 在你的 GitHub 账号下新建一个**公开仓库**（例如 `your-org/cca-app-mirror`——公开仓享有免费不限分钟的标准 GitHub Actions 与单文件 ≤ 2 GiB 的 Releases 免费托管）。
 2. 将本目录（`mirror-kit/`）中的 `scripts/`、`worker/`、`upstream-sources.example.json`（改名为 `upstream-sources.json`）与 `workflows/sync-mirror.example.yml`（放到 `.github/workflows/sync-mirror.yml`）复制到新仓。
-3. 在 `upstream-sources.json` 中核对并启用你需要镜像的目标端（支持通过官方直链、Sparkle Appcast、JSON 元数据或微软商店离线包同步）。
+3. 在 `upstream-sources.json` 中核对并启用你需要镜像的目标端。
 4. 在新仓的 **Actions** 页手动触发一次 `Sync Official Installers Mirror`，仓库会自动：
    - 拉取官方包并计算精确体积与 SHA-256；
    - 发布原样安装包到 **GitHub Releases**；

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BusyButton } from "../../shared/BusyButton";
+import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport, ClientCompatibility } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
@@ -33,8 +33,9 @@ export function ClientLocalizationCard({
     setMenuOpen(false);
   }, [client]);
   const { handleRestore } = actions;
+  const switching = useBusyAction(`${client}:TrackProtocol`).pending;
   const {
-    detected, installRoot, asarPath, hasBackup, autoPortable, canLocalize, canRestore, localizationHint, busyKey, runLocalize,
+    detected, installRoot, asarPath, hasBackup, autoPortable, switchToPortable, canLocalize, canRestore, localizationHint, busyKey, runLocalize,
   } = localizationAction(client, scan, actions, compatibility);
   const backupPending = isBackupPending(client, scan);
   const locale = actions.packLocales?.[client];
@@ -59,7 +60,7 @@ export function ClientLocalizationCard({
             id: "relocalize",
             label: "重新汉化",
             description: localizationHint,
-            disabled: !canLocalize,
+            disabled: switching || !canLocalize,
             onSelect: runLocalize,
           },
           ...packMenuItem,
@@ -85,6 +86,7 @@ export function ClientLocalizationCard({
               <BusyButton
                 busyKey={`${client}:Restore`}
                 className="btn step-inline-btn"
+                disabled={switching}
                 onAction={() => handleRestore(client, asarPath, installRoot)}
               >
                 一键还原
@@ -93,7 +95,7 @@ export function ClientLocalizationCard({
               <BusyButton
                 busyKey={busyKey}
                 className="btn step-inline-btn"
-                disabled={!canLocalize}
+                disabled={switching || !canLocalize}
                 title={localizationHint}
                 onAction={runLocalize}
               >
@@ -144,11 +146,11 @@ export function ClientLocalizationCard({
             <BusyButton
               busyKey={busyKey}
               className="btn btn-primary step-cta-btn"
-              disabled={!canLocalize}
+              disabled={switching || !canLocalize}
               title={localizationHint}
               onAction={runLocalize}
             >
-              一键汉化
+              {switchToPortable ? "切换到便携版" : "一键汉化"}
             </BusyButton>
             {packMenuItem.length > 0 && (
               <StepMoreMenu

@@ -55,6 +55,24 @@ pub(crate) fn claude_desktop_homes() -> Vec<PathBuf> {
     }
 }
 
+// A packaged Claude process sees the redirected LocalCache directories.
+// The website and writable portable builds share the normal user profile.
+fn desktop_home_for_installation(
+    candidates: &[PathBuf],
+    packaged: Option<bool>,
+) -> Result<Option<PathBuf>, WorkbenchError> {
+    if let Some(packaged) = packaged.filter(|_| candidates.len() == 4) {
+        let scoped: Vec<_> = candidates
+            .iter()
+            .skip(usize::from(packaged))
+            .step_by(2)
+            .cloned()
+            .collect();
+        return select_desktop_home(&scoped);
+    }
+    select_desktop_home(candidates)
+}
+
 pub(super) fn select_desktop_home(
     candidates: &[PathBuf],
 ) -> Result<Option<PathBuf>, WorkbenchError> {
@@ -142,6 +160,20 @@ fn gate_error(error: WorkbenchError) -> ConnectionError {
 }
 
 impl OperationCoordinator {
+    pub fn connection_binding(&self, client: Client) -> Result<String, WorkbenchError> {
+        let app = match client {
+            Client::ClaudeDesktop => "claude",
+            Client::Codex => "codex",
+            Client::Antigravity => "antigravity",
+            Client::ClaudeCode => "claude-code",
+        };
+        let root = self.active_root(app).map(|r| r.path);
+        let home = self.connection_home(client)?;
+        Ok(crate::sha256_hex(
+            format!("{app}:{root:?}:{home:?}").as_bytes(),
+        ))
+    }
+
     fn connection_home(&self, client: Client) -> Result<PathBuf, WorkbenchError> {
         let home = match client {
             Client::Codex => self
@@ -154,7 +186,10 @@ impl OperationCoordinator {
                 })
                 .and_then(|path| path.parent().map(Path::to_owned)),
             Client::ClaudeCode => claude_code_home(),
-            Client::ClaudeDesktop => select_desktop_home(&claude_desktop_homes())?,
+            Client::ClaudeDesktop => desktop_home_for_installation(
+                &claude_desktop_homes(),
+                self.active_root("claude").map(|r| r.read_only),
+            )?,
             Client::Antigravity => antigravity_config_home(),
         }
         .ok_or_else(|| WorkbenchError::precondition("无法定位客户端配置目录。"))?;

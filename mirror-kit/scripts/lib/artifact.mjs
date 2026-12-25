@@ -15,3 +15,16 @@ export async function measureArtifact(filePath) {
   if (sizeBytes !== stat.size) throw new Error(`Artifact size changed while hashing: ${filePath}`);
   return { sizeBytes, sha256: digest.digest("hex") };
 }
+
+// Multiple architectures may share one release. Retries must never replace its existing assets.
+export function pendingReleaseFiles(items, assets) {
+  const files = [];
+  for (const item of items) {
+    const asset = assets.find(a => a.name === item.fileName);
+    if (!asset) files.push(item.localPath);
+    else if (asset.digest !== `sha256:${item.sha256}` || asset.size !== item.sizeBytes) {
+      throw new Error(`Refusing to overwrite archived release ${item.releaseTag}/${item.fileName}`);
+    }
+  }
+  return files;
+}

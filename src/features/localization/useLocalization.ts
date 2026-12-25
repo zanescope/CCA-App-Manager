@@ -7,6 +7,7 @@ import {
   applyClaudeCodeStatusline,
   applyClaudeInProcessPortal,
   type ClaudeInstallTrack,
+  type ClientInstallTrack,
   type ClaudeProtocolApplyResult,
   configureClaudeProtocolHandler,
   createAsarBackup,
@@ -405,11 +406,12 @@ export function useLocalization({
 
   async function handleSyncClientProtocol(
     app: "claude" | "codex" | "antigravity",
-    targetTrack?: ClaudeInstallTrack | null,
+    targetTrack?: ClientInstallTrack | null,
     openSystemSettings = false,
   ) {
     if (app === "claude") {
-      await handleConfigureClaudeProtocol(targetTrack, openSystemSettings);
+      if (targetTrack && !["official", "store", "msix", "portable"].includes(targetTrack)) return;
+      await handleConfigureClaudeProtocol(targetTrack as ClaudeInstallTrack | null, openSystemSettings);
       return;
     }
     try {
@@ -417,7 +419,8 @@ export function useLocalization({
       setStatusMessage(res.guidance);
       await refreshAll(false);
     } catch (err) {
-      setStatusMessage(formatFailureBanner("同步协议回调失败", err));
+      setStatusMessage(formatFailureBanner(targetTrack ? "切换安装版本失败" : "同步协议回调失败", err));
+      if (targetTrack) await refreshAll(false);
     }
   }
 

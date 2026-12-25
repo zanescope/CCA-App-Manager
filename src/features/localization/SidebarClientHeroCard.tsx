@@ -1,13 +1,16 @@
+import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
-import { BusyButton } from "../../shared/BusyButton";
+import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
 import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
+import { clientInstallView } from "../lifecycle/clientInstallView";
+import { useInstallerVersionDialog } from "../lifecycle/InstallerCatalogSection";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { AsarKpiGrid, ClientPathGrid } from "./ClientPathAndAsarView";
@@ -48,6 +51,7 @@ export function SidebarClientHeroCard({
   const portal = clientPortalForBuild(flavor);
   const [pathsOpen, setPathsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const { openFromMenu, menuTrigger, versionDialog } = useInstallerVersionDialog(lifecycle, privacyMode);
   const { copiedKey: copiedField, copy: copyField, clear: clearCopied } = useCopyFeedback<"root" | "asar">();
 
   useEffect(() => {
@@ -65,17 +69,18 @@ export function SidebarClientHeroCard({
     handleLaunchApp,
   } = actions;
 
+  const switching = useBusyAction(`${client}:TrackProtocol`).pending;
   const isCodex = client === "codex";
   const isClaude = client === "claude";
   const isAg = client === "antigravity";
 
   const {
-    detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable,
+    detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable, switchToPortable,
     canLocalize, canRestore, canBackup, localizationHint, busyKey: localizeBusyKey, runLocalize,
   } = localizationAction(client, scan, actions, currentCompatibility(client, scan, lifecycle?.compatibility?.report));
 
   const localVersion = installedClientVersion(client, scan);
-  const updateInfo = lifecycle?.clientUpdates?.byClient?.[client] ?? null;
+  const { active, target, targetLabel, updateInfo, cached, canInstall } = clientInstallView(lifecycle, client);
 
   const title = isCodex
     ? "Codex Desktop / CLI"
@@ -96,7 +101,7 @@ export function SidebarClientHeroCard({
   const portableHintText =
     isClaude && portal?.clients?.claude
       ? "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化，随后即可安装配置插件。"
-      : "微软商店（MSIX）目录受系统只读保护，直接点击「一键汉化」将自动创建便携副本并完成汉化（原商店版不受影响）。";
+      : "MSIX 目录受系统只读保护，点击「一键汉化」将自动创建便携副本并完成汉化，原安装保持不变。";
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
@@ -108,7 +113,7 @@ export function SidebarClientHeroCard({
     storeOriginalRootForMenu,
     canLaunchClient,
   } = clientLaunchInfo(client, scan, Boolean(handleLaunchApp));
-  const clientBusy = lifecycle?.busyByClient?.[client] ?? lifecycle?.busyAction ?? false;
+  const clientBusy = switching || (lifecycle?.busyByClient?.[client] ?? lifecycle?.busyAction ?? false);
 
   const moreItems: StepMoreMenuItem[] = [];
   if (isClaude && lifecycle && scan?.claude.appAsarPath) {
@@ -119,7 +124,7 @@ export function SidebarClientHeroCard({
       id: "relocalize",
       label: "重新汉化",
       description: localizationHint,
-      disabled: !canLocalize,
+      disabled: switching || !canLocalize,
       onSelect: runLocalize,
     });
   }
@@ -130,14 +135,14 @@ export function SidebarClientHeroCard({
       onSelect: () => handleBackup(client, asarPath, installRoot),
     });
   }
-  if (autoPortable && isCodex && installRoot) {
+  if (autoPortable && !switchToPortable && isCodex && installRoot) {
     moreItems.push({
       id: "clone-codex",
       label: "仅创建便携副本",
       onSelect: () => handleCodexPortableClone(installRoot),
     });
   }
-  if (autoPortable && isClaude && installRoot && handleClaudePortableClone) {
+  if (autoPortable && !switchToPortable && isClaude && installRoot && handleClaudePortableClone) {
     moreItems.push({
       id: "clone-claude",
       label: "仅创建便携副本",
@@ -147,7 +152,7 @@ export function SidebarClientHeroCard({
   if (storeOriginalRootForMenu && handleLaunchApp) {
     moreItems.push({
       id: "open-store-original",
-      label: "打开商店原版",
+      label: isCodex ? "打开官方 MSIX 版" : "打开商店原版",
       onSelect: () => handleLaunchApp(client, storeOriginalRootForMenu),
     });
   }
@@ -155,9 +160,20 @@ export function SidebarClientHeroCard({
     moreItems.push({
       id: "reinstall",
       label: detected ? "重新安装" : "一键下载并安装",
-      disabled: clientBusy,
-      onSelect: () => lifecycle.handleOneClickInstallClient(client),
+      disabled: clientBusy || (!detected && !canInstall),
+      description: !detected && targetLabel ? targetLabel : undefined,
+      opensDialog: detected,
+      onSelect: () => detected ? openFromMenu(client) : lifecycle.handleOneClickInstallClient(client),
     });
+    if (!detected) {
+      moreItems.push({
+        id: "choose-version",
+        label: "版本选择",
+        disabled: clientBusy,
+        opensDialog: true,
+        onSelect: () => openFromMenu(client),
+      });
+    }
   }
 
   return (
@@ -188,14 +204,19 @@ export function SidebarClientHeroCard({
                   className="status-badge status-missing mono"
                   title={
                     updateInfo?.inAppVersion && updateInfo.inAppVersion !== localVersion
-                      ? `微软商店原版包 v${localVersion}（应用内版本 ${updateInfo.inAppVersion}）`
+                      ? `MSIX 包 v${localVersion}（应用内版本 ${updateInfo.inAppVersion}）`
                       : updateInfo?.versionNote ?? `当前已安装版本：v${localVersion}`
                   }
                 >
                   v{localVersion}
                 </span>
               )}
-              {updateInfo?.status === "update-available" && (
+              {targetLabel && (
+                <span className={`status-badge ${canInstall || updateInfo?.status === "up-to-date" ? "status-ok" : "status-warn"}`}>
+                  {targetLabel}
+                </span>
+              )}
+              {!targetLabel && updateInfo?.status === "update-available" && (
                 <span
                   className="status-badge status-warn"
                   title={updateInfo.latestVersion ? `发现新版本 v${updateInfo.latestVersion}` : "MSIX 版本待校验"}
@@ -203,13 +224,15 @@ export function SidebarClientHeroCard({
                   {updateInfo.latestVersion ? `可更新 v${updateInfo.latestVersion}` : "待校验"}
                 </span>
               )}
-              {hasNoClientUpdate(updateInfo?.status) && (
+              {!targetLabel && hasNoClientUpdate(updateInfo?.status) && (
                 <span className="status-badge status-ok" title={updateInfo?.versionNote ?? undefined}>
                   {NO_UPDATE_LABEL}
                 </span>
               )}
             </div>
             <div className="client-hero-sub">
+              {!(client === "claude" && active && active.channel !== "system") &&
+                <LastChecked at={lifecycle?.lastCheckedAt} />}
               {localizationHint && <span className="text-warn">{localizationHint}</span>}
               {isCodex && (
                 <>
@@ -245,16 +268,17 @@ export function SidebarClientHeroCard({
             <BusyButton
               busyKey={localizeBusyKey}
               className="btn btn-primary btn-sm"
-              disabled={!canLocalize}
-              title={localizationHint ?? (autoPortable ? "自动从微软商店版创建可写便携副本并立即完成汉化" : undefined)}
+              disabled={switching || !canLocalize}
+              title={localizationHint ?? (autoPortable ? "自动从 MSIX 创建可写便携副本并立即完成汉化" : undefined)}
               onAction={runLocalize}
             >
-              一键汉化
+              {switchToPortable ? "切换到便携版" : "一键汉化"}
             </BusyButton>
           ) : canRestore ? (
             <BusyButton
               busyKey={`${client}:Restore`}
               className="btn btn-sm"
+              disabled={switching}
               onAction={() => handleRestore(client, asarPath, installRoot)}
             >
               一键还原
@@ -263,7 +287,7 @@ export function SidebarClientHeroCard({
             <BusyButton
               busyKey={localizeBusyKey}
               className="btn btn-sm"
-              disabled={!canLocalize}
+              disabled={switching || !canLocalize}
               title={localizationHint}
               onAction={runLocalize}
             >
@@ -275,6 +299,7 @@ export function SidebarClientHeroCard({
             <BusyButton
               busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : `${client}:LaunchApp`}
               className="btn btn-sm"
+              disabled={switching}
               onAction={() =>
                 canLaunchCodexPortable
                   ? handleLaunchCodexPortable(installRoot)
@@ -290,7 +315,7 @@ export function SidebarClientHeroCard({
               busyKey={`client-check-update:${client}`}
               className="btn btn-sm"
               disabled={clientBusy || !activeSource}
-              onAction={() => lifecycle.handleCheckClientUpdates()}
+              onAction={() => lifecycle.handleCheckClientUpdates(client)}
               title={`通过当前下载源检查 ${title} 更新`}
             >
               检查更新
@@ -309,6 +334,7 @@ export function SidebarClientHeroCard({
           {moreItems.length > 0 && (
             <StepMoreMenu
               ariaLabel="更多客户端操作"
+              triggerRef={menuTrigger}
               disabled={clientBusy}
               onOpenChange={setMenuOpen}
               items={moreItems}
@@ -317,38 +343,42 @@ export function SidebarClientHeroCard({
         </div>
       </div>
 
-      {lifecycle && updateInfo?.status === "update-available" && (
+      {lifecycle && canInstall && (updateInfo?.status === "update-available" ||
+        (target && updateInfo?.status === "not-installed")) && (
         <div className="banner sidebar-update-banner mt-sm" data-level="warning" role="status">
           <div className="row-wrap flex-1-min">
             <span>
               <strong>{updateInfo.displayName}</strong>{" "}
-              {updateInfo.latestVersion
-                ? <span className="mono">v{updateInfo.latestVersion}</span>
+              {target || updateInfo.latestVersion
+                ? <span className="mono">v{target?.version ?? updateInfo.latestVersion}</span>
                 : "安装包版本待校验"}
               {updateInfo.localVersion ? `（当前 v${updateInfo.localVersion}）` : ""}
-              {lifecycle.cachedUpdatesByClient?.[client]
+              {isClaude && active?.channel === "portable" ? " · 从本机微软商店版同步到当前便携目录。" : <>{cached
                 ? " · 本机已缓存安装包"
                 : activeSourceLabel
                   ? ` · 将从「${activeSourceLabel}」下载并校验`
                   : ""}
-              {isCodex
-                ? "，将优先原地升级微软商店原版（如已有便携副本将自动同步）。"
-                : "，随后运行官方安装程序。"}
+              {active?.channel === "portable" ? "，仅更新当前便携目录。"
+                : target?.installMode === "portable"
+                ? "，安装到独立便携目录。"
+                : isCodex && updateInfo.remoteEntry?.actions?.store
+                ? "，通过官方离线包更新当前用户的 MSIX 版，保留便携副本。"
+                : "，随后运行官方安装程序。"}</>}
             </span>
           </div>
           <BusyButton
             busyKey={`client-update:${client}`}
             className="btn btn-primary btn-sm"
-            title="刷新安装包清单并更新"
+            title={targetLabel ?? (isClaude && active?.channel === "portable" ? "从本机商店版同步" : "刷新安装包清单并更新")}
             disabled={clientBusy || !activeSource}
             onAction={() => lifecycle.handleUpdateClient(client)}
           >
-            一键更新
+            {updateInfo.status === "not-installed" ? "一键下载并安装" : "一键更新"}
           </BusyButton>
         </div>
       )}
 
-      {autoPortable && (
+      {autoPortable && !switchToPortable && (
         <div className="surface-muted sidebar-portable-note mt-sm" role="note">
           <span>{portableHintText}</span>
         </div>
@@ -382,6 +412,7 @@ export function SidebarClientHeroCard({
           {previewMatchesClient && asarPreview && <AsarKpiGrid preview={asarPreview} />}
         </div>
       )}
+      {versionDialog}
     </section>
   );
 }

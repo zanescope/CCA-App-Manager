@@ -56,6 +56,7 @@ export function computeCnS3RedirectHost({ cnS3Endpoint, cnS3Bucket, cnS3Addressi
  */
 export function buildCatalogArtifacts({
   entries,
+  history = {},
   workerBaseUrl = "",
   githubRepo = "",
   gitcodeRepo = "",
@@ -94,12 +95,31 @@ export function buildCatalogArtifacts({
   }
 
   const seenSlots = new Set();
+  const seenDesktopPackages = new Set();
   const apps = [];
   const checksumRows = [];
 
-  for (const raw of entries) {
+  const records = entries.flatMap(current => {
+    if (current.kind !== "desktop") return [current];
+    const archives = history[`${current.id}:${current.platform}`] ?? [];
+    const available = archives.filter(archive => {
+      if (archive.id !== current.id || archive.platform !== current.platform || archive.kind !== current.kind) {
+        throw new Error(`Unexpected history entry for ${current.id}:${current.platform}`);
+      }
+      return (cleanWorkerBase && archive.objectKey) || ((cleanGithubRepo || cleanGitcodeRepo) && archive.fileName);
+    });
+    // Never attach a rolling /latest or temporary upstream URL to a historical version.
+    return [current, ...available.map(({ sources, upstreamUrl, ...archive }) => archive)];
+  });
+  for (const raw of records) {
     const appEntry = catalogEntry({ ...raw, sizeBytes: Number(raw.sizeBytes) }, seenSlots);
     const { id, version, platform, sha256, sources } = appEntry;
+    if (appEntry.kind === "desktop") {
+      // An older record may name this very MSIX by package version instead of release version.
+      const key = `${id}:${platform}:${sha256}`;
+      if (seenDesktopPackages.has(key)) continue;
+      seenDesktopPackages.add(key);
+    }
     const fileName = String(raw.fileName || "").trim();
     const objectKey = raw.objectKey ? sanitizeObjectKey(raw.objectKey) : null;
     const releaseTag = String(raw.releaseTag || `${id}-${version}`).trim();
@@ -166,7 +186,9 @@ export function buildCatalogArtifacts({
     checksumRows.push(`${sha256}  ${objectKey || fileName || `${id}-${version}-${platform}`}`);
   }
 
-  apps.sort((a, b) => a.id.localeCompare(b.id) || a.platform.localeCompare(b.platform) || a.version.localeCompare(b.version));
+  // Keep the active release first, then the snapshots in reverse sync order. Codex package
+  // and app versions use different build numbering, so a lexical version sort is incorrect.
+  apps.sort((a, b) => a.id.localeCompare(b.id) || a.platform.localeCompare(b.platform));
   checksumRows.sort();
 
   const manifest = {

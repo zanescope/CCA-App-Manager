@@ -322,6 +322,13 @@ pub fn inspect_config_plugin(
     {
         use workbench::compatibility::ExpectedPlugin;
         let path = std::path::Path::new(&asar_path);
+        let app = match client {
+            PortalClient::Claude => "claude",
+            PortalClient::Antigravity => "antigravity",
+            PortalClient::Codex => "codex",
+        };
+        let _selection = state.coordinator.hold_selection(app)?;
+        state.coordinator.check_plugin_target(app, path)?;
         let inspect = |plugin| {
             state
                 .coordinator
@@ -438,6 +445,10 @@ pub fn preview_codex_account_sidebar(
     connections: State<'_, ConnectionIpcState>,
     reviews: State<'_, CodexSidebarReviews>,
 ) -> IpcResult<CodexAccountSidebarPreview> {
+    let _selection = state.coordinator.hold_selection("codex")?;
+    state
+        .coordinator
+        .check_plugin_target("codex", std::path::Path::new(&asar_path))?;
     let policy = installation_policy(&connections, action)?;
     let receipt = reviews.start(&asar_path, action)?;
     let mut preview = state.coordinator.preview_codex_account_sidebar(
@@ -459,6 +470,10 @@ pub fn apply_codex_account_sidebar(
     connections: State<'_, ConnectionIpcState>,
     reviews: State<'_, CodexSidebarReviews>,
 ) -> IpcResult<TxJournal> {
+    let _selection = state.coordinator.hold_selection("codex")?;
+    state
+        .coordinator
+        .check_plugin_target("codex", std::path::Path::new(&asar_path))?;
     let policy = installation_policy(&connections, action)?;
     let digest = reviews.take(&asar_path, action, &confirmation)?;
     if policy.is_some() {
@@ -822,15 +837,27 @@ pub fn list_managed_installations(
 }
 
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub fn import_local_codex_archive(
     archive_path: String,
     dest_root: Option<String>,
     expected_sha256: Option<String>,
+    catalog_version: Option<String>,
+    expected_install_root: Option<String>,
     auto_relocalize: Option<bool>,
     accept_unverified_upgrade: Option<bool>,
     locale: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<CodexArchiveInstallResult> {
+    let _selection = state.coordinator.hold_selection("codex")?;
+    state
+        .coordinator
+        .check_update_target("codex", expected_install_root.as_deref(), true)?;
+    if let Some(expected) = expected_install_root.as_deref() {
+        if dest_root.as_deref() != Some(expected) {
+            return Err(WorkbenchError::precondition("便携版更新目录与当前选择不一致。").into());
+        }
+    }
     if accept_unverified_upgrade == Some(true)
         && !expected_sha256
             .as_deref()
@@ -842,9 +869,25 @@ pub fn import_local_codex_archive(
         .into());
     }
     let parsed_locale = parse_pack_locale(locale.as_deref())?;
-    let dest = match dest_root.filter(|s| !s.trim().is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => default_managed_app_dir("codex")
+    if let Some(version) = catalog_version.as_deref() {
+        workbench::store_upgrade::validate_codex_catalog_version(version)?;
+        if !expected_sha256
+            .as_deref()
+            .is_some_and(workbench::is_sha256_hex)
+        {
+            return Err(WorkbenchError::precondition("所选版本缺少有效的安装包 SHA-256。").into());
+        }
+    }
+    let dest = match (
+        dest_root.filter(|s| !s.trim().is_empty()),
+        catalog_version.as_deref(),
+    ) {
+        (Some(path), _) => PathBuf::from(path),
+        // Use a sibling of the legacy "codex" root. Removing or upgrading
+        // that copy must not delete another selected version nested inside it.
+        (None, Some(version)) => default_managed_app_dir(&format!("codex-{version}"))
+            .ok_or_else(|| WorkbenchError::precondition("无法确定 Codex 版本安装目录。"))?,
+        (None, None) => default_managed_app_dir("codex")
             .or_else(default_codex_portable_dir)
             .ok_or_else(|| {
                 WorkbenchError::precondition(
@@ -854,7 +897,7 @@ pub fn import_local_codex_archive(
     };
     let options = CodexArchiveInstallOptions {
         install_id: None,
-        app_version: None,
+        app_version: catalog_version,
         expected_sha256: expected_sha256.filter(|s| !s.trim().is_empty()),
         auto_relocalize: auto_relocalize.unwrap_or(true),
         accept_unverified_upgrade: accept_unverified_upgrade.unwrap_or(false),
@@ -983,6 +1026,8 @@ pub async fn download_and_stage_catalog_artifact(
     selected_source_url: Option<String>,
     mirror_prefix: Option<String>,
     export_to_downloads: Option<bool>,
+    automatic_routes: Option<bool>,
+    resume_mirrors: Option<Vec<String>>,
     state: State<'_, AppState>,
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<CatalogDownloadResult> {
@@ -993,7 +1038,7 @@ pub async fn download_and_stage_catalog_artifact(
     };
     state
         .coordinator
-        .download_and_stage_catalog_artifact(
+        .download_and_stage_with_routes(
             &catalog,
             &manifest_sha256,
             &app_id,
@@ -1002,6 +1047,10 @@ pub async fn download_and_stage_catalog_artifact(
             selected_source_url.as_deref(),
             mirror_prefix.as_deref(),
             downloads_dir,
+            Some((
+                automatic_routes.unwrap_or(false),
+                resume_mirrors.as_deref().unwrap_or_default(),
+            )),
         )
         .await
         .map_err(Into::into)
@@ -1032,9 +1081,14 @@ pub fn launch_verified_installer(
     app_id: String,
     file_name: String,
     expected_sha256: String,
+    expected_install_root: Option<String>,
     state: State<'_, AppState>,
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<VerifiedInstallerLaunchResult> {
+    let _selection = state.coordinator.hold_selection(&app_id)?;
+    state
+        .coordinator
+        .check_update_target(&app_id, expected_install_root.as_deref(), false)?;
     let result =
         desktop.launch_verified_installer(&state, &app_id, &file_name, &expected_sha256)?;
     state
@@ -1054,8 +1108,21 @@ pub fn upgrade_codex_msix_store(
     auto_relocalize: Option<bool>,
     accept_unverified_upgrade: Option<bool>,
     open_store_on_fallback: Option<bool>,
+    expected_install_root: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<CodexStoreUpgradeResult> {
+    let _selection = state.coordinator.hold_selection("codex")?;
+    state
+        .coordinator
+        .check_update_target("codex", expected_install_root.as_deref(), false)?;
+    // Preserve the IPC envelope for existing callers, but a selected MSIX
+    // must never trigger a different installer or modify a portable copy.
+    let _ = (
+        sync_portable_if_present,
+        auto_relocalize,
+        accept_unverified_upgrade,
+        open_store_on_fallback,
+    );
     let options = CodexStoreUpgradeOptions {
         archive_path: archive_path
             .map(|s| s.trim().to_string())
@@ -1070,16 +1137,36 @@ pub fn upgrade_codex_msix_store(
         store_product_id: store_product_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
-        sync_portable_if_present: sync_portable_if_present.unwrap_or(true),
-        auto_relocalize: auto_relocalize.unwrap_or(true),
-        accept_unverified_upgrade: accept_unverified_upgrade.unwrap_or(false),
-        open_store_on_fallback: open_store_on_fallback.unwrap_or(true),
     };
-    let verifier = state.coordinator.signature_verifier_for("codex");
     state
         .coordinator
-        .upgrade_codex_msix_store(&options, verifier.as_ref(), state.process_probe.as_ref())
+        .upgrade_codex_msix_store(&options, state.process_probe.as_ref())
         .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn catalog_partial_bytes(
+    sha256: String,
+    clear_at: Option<u64>,
+    state: State<'_, AppState>,
+) -> IpcResult<u64> {
+    state
+        .coordinator
+        .catalog_partial_bytes(&sha256, clear_at)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn control_catalog_download(
+    operation_id: String,
+    action: String,
+    revision: u64,
+    state: State<'_, AppState>,
+) -> bool {
+    state
+        .coordinator
+        .operation_tracker
+        .control_download(&operation_id, &action, revision)
 }
 
 #[tauri::command]
@@ -1619,6 +1706,11 @@ pub fn stage_connection_provider(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<StagedProviderPreview> {
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
+    let binding = state
+        .coordinator
+        .connection_binding(client)
+        .map_err(public_error)?;
     selection
         .resolve_saved_key(
             client,
@@ -1633,7 +1725,7 @@ pub fn stage_connection_provider(
         .stage_connection_provider(selection.selection(), &connections.flavor.endpoint_policy())
         .map_err(public_error)
         .inspect_err(|_| connections.preview_failed(&receipt))?;
-    connections.finish(client, &receipt, selection, receipt.clone())?;
+    connections.finish(client, &receipt, selection, format!("{binding}:{receipt}"))?;
     Ok(StagedProviderPreview {
         confirmation: receipt,
         provider_host,
@@ -1647,7 +1739,15 @@ pub fn save_connection_provider(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionStatus> {
-    let (selection, _) = connections.take(client, &confirmation)?;
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
+    let (selection, bound) = connections.take(client, &confirmation)?;
+    let binding = state
+        .coordinator
+        .connection_binding(client)
+        .map_err(public_error)?;
+    if !bound.starts_with(&format!("{binding}:")) {
+        return Err(WorkbenchError::precondition("配置目录或当前版本已切换，请重新保存。").into());
+    }
     state
         .coordinator
         .save_connection_provider_with_services(
@@ -1832,6 +1932,15 @@ pub fn discard_connection_import(
     Ok(connections.discard_import(&import_id))
 }
 
+fn selection_client(client: ConnectionClient) -> &'static str {
+    match client {
+        ConnectionClient::ClaudeDesktop => "claude",
+        ConnectionClient::ClaudeCode => "claude-code",
+        ConnectionClient::Codex => "codex",
+        ConnectionClient::Antigravity => "antigravity",
+    }
+}
+
 fn finish_connection_preview(
     client: ConnectionClient,
     mut selection: ConnectionRequest,
@@ -1840,6 +1949,15 @@ fn finish_connection_preview(
     state: &AppState,
     connections: &ConnectionIpcState,
 ) -> IpcResult<SwitchPreview> {
+    let _selection = state
+        .coordinator
+        .hold_selection(selection_client(client))
+        .inspect_err(|_| connections.preview_failed(&receipt))?;
+    let binding = state
+        .coordinator
+        .connection_binding(client)
+        .map_err(public_error)
+        .inspect_err(|_| connections.preview_failed(&receipt))?;
     selection
         .resolve_saved_key(
             client,
@@ -1874,7 +1992,7 @@ fn finish_connection_preview(
         });
     let mut preview = result.inspect_err(|_| connections.preview_failed(&receipt))?;
     let digest = std::mem::replace(&mut preview.confirmation, receipt.clone());
-    connections.finish(client, &receipt, selection, digest)?;
+    connections.finish(client, &receipt, selection, format!("{binding}:{digest}"))?;
     Ok(preview)
 }
 
@@ -1906,14 +2024,22 @@ pub fn confirm_connection_switch(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
-    let (selection, digest) = connections.take(client, &confirmation)?;
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
+    let (selection, bound) = connections.take(client, &confirmation)?;
+    let binding = state
+        .coordinator
+        .connection_binding(client)
+        .map_err(public_error)?;
+    let digest = bound.strip_prefix(&format!("{binding}:")).ok_or_else(|| {
+        WorkbenchError::precondition("配置目录或当前版本已切换，请重新预览后再应用。")
+    })?;
     state
         .coordinator
         .confirm_connection_with_services(
             client,
             profile_choice(&selection),
             &connections.flavor.endpoint_policy(),
-            &digest,
+            digest,
             connections.vault.as_ref(),
             state.process_probe.as_ref(),
         )
@@ -1934,6 +2060,7 @@ pub fn recover_connection_switch(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
     state
         .coordinator
         .recover_connection_with_services(
@@ -1955,6 +2082,22 @@ pub async fn prepare_claude_runtime(
         .coordinator
         .prepare_claude_runtime(request, desktop.downloads_dir())
         .await
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn sync_claude_portable_from_store(
+    expected_version: String,
+    expected_install_root: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<String> {
+    let _selection = state.coordinator.hold_selection("claude")?;
+    state
+        .coordinator
+        .check_update_target("claude", expected_install_root.as_deref(), true)?;
+    state
+        .coordinator
+        .sync_claude_portable_from_store(&expected_version, state.process_probe.as_ref())
         .map_err(Into::into)
 }
 
@@ -2145,6 +2288,10 @@ pub fn apply_antigravity_in_process_portal(
     }
     #[cfg(any(cca_client_portal, test))]
     {
+        let _selection = state.coordinator.hold_selection("antigravity")?;
+        state
+            .coordinator
+            .check_plugin_target("antigravity", std::path::Path::new(&asar_path))?;
         let config = antigravity_portal_config(&state, &connections)?;
         install_portal_native(&connections)?;
         let result = state.coordinator.apply_antigravity_portal_config(
@@ -2165,6 +2312,10 @@ pub fn remove_antigravity_in_process_portal(
     asar_path: String,
     state: State<'_, AppState>,
 ) -> IpcResult<AntigravityPortalRemoveResult> {
+    let _selection = state.coordinator.hold_selection("antigravity")?;
+    state
+        .coordinator
+        .check_plugin_target("antigravity", std::path::Path::new(&asar_path))?;
     state
         .coordinator
         .remove_antigravity_in_process_portal(
@@ -2212,6 +2363,10 @@ pub fn apply_claude_in_process_portal(
     }
     #[cfg(any(cca_client_portal, test))]
     {
+        let _selection = state.coordinator.hold_selection("claude")?;
+        state
+            .coordinator
+            .check_plugin_target("claude", std::path::Path::new(&asar_path))?;
         let config = claude_portal_config(&connections)?;
         install_portal_native(&connections)?;
         let result = state.coordinator.apply_claude_portal_config(
@@ -2234,6 +2389,10 @@ pub fn remove_claude_in_process_portal(
     asar_path: String,
     state: State<'_, AppState>,
 ) -> IpcResult<ClaudePortalRemoveResult> {
+    let _selection = state.coordinator.hold_selection("claude")?;
+    state
+        .coordinator
+        .check_plugin_target("claude", std::path::Path::new(&asar_path))?;
     state
         .coordinator
         .remove_claude_in_process_portal(&PathBuf::from(&asar_path), state.process_probe.as_ref())

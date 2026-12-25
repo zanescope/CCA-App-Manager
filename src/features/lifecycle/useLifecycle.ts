@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { activeInstallation } from "./activeInstallation";
+import { evaluateAllClientUpdates } from "./clientUpdates";
+import type { ClientKey } from "../localization/clientMetadata";
 import type { StatusNoticeOptions } from "../../app/useWorkbench";
 import { useClientCompatibility } from "./useClientCompatibility";
 import {
@@ -131,6 +134,7 @@ export function useLifecycle({
   const catalog = useInstallerCatalog({
     scan,
     managedInstalls,
+    deferBackground: scanning || busyAction || Boolean(runningProcessPrompt) || compatibility.pending,
     catalogUrl: compatibility.report?.catalogUrl,
     catalogSha256: compatibility.report?.catalogSha256,
     onCatalogInvalidated,
@@ -179,6 +183,7 @@ export function useLifecycle({
         claude,
         claudeInstallOptions: snapshot.claudeInstallOptions,
         claudeMsixPackageVersion: snapshot.claudeMsixPackageVersion,
+        claudeMsixAppVersion: snapshot.claudeMsixAppVersion,
         claudeMsixInstallRoot: snapshot.claudeMsixInstallRoot,
         claudeProtocolStatus: result.status,
       },
@@ -285,9 +290,19 @@ export function useLifecycle({
     busyByClient,
     isClientBusy,
     ...installer,
+    downloadTasks: { ...installer.downloadTasks, scan, isClientBusy, scanning },
     acceptUnverifiedUpgrade,
     ...cleanup,
     fetchedCatalog: catalog.fetchedCatalog,
+    catalogFromDisk: catalog.catalogFromDisk,
+    lastCheckedAt: catalog.lastCheckedAt,
+    autoRoute: catalog.autoRoute,
+    preferDirectMsix: catalog.preferDirectMsix,
+    catalogChoices: catalog.catalogChoices,
+    chooseCatalogArtifact: catalog.chooseCatalogArtifact,
+    catalogTargets: catalog.catalogTargets,
+    confirmCatalogTarget: catalog.confirmCatalogTarget,
+    clearCatalogTarget: catalog.clearCatalogTarget,
     cachedArtifacts: catalog.cachedArtifacts,
     cachedUpdatesByClient: catalog.cachedUpdatesByClient,
     isCatalogArtifactCached: catalog.isCatalogArtifactCached,
@@ -299,7 +314,18 @@ export function useLifecycle({
     selectDownloadSource: catalog.selectDownloadSource,
     addCustomDownloadSource: catalog.addCustomDownloadSource,
     removeCustomDownloadSource: catalog.removeCustomDownloadSource,
-    handleCheckClientUpdates: catalog.handleCheckClientUpdates,
+    async handleCheckClientUpdates(client?: ClientKey) {
+      const active = client && activeInstallation(scan, client);
+      if (client !== "claude" || !active || active.channel === "system") {
+        return catalog.handleCheckClientUpdates(client);
+      }
+      const next = await refreshAndRead(false);
+      if (!next || activeInstallation(next, client)?.installRoot !== active.installRoot) return;
+      const info = evaluateAllClientUpdates(next, null, catalog.hostPlatform).byClient.claude;
+      const message = info.status === "update-available" ? "可从本机商店版同步至 v" + info.latestVersion
+        : info.latestVersion && info.status !== "unknown-local-version" ? "暂无更新" : info.versionNote;
+      setStatusMessage([active.label, message].join(" · "), { scope: client });
+    },
     refreshAll,
     applyClaudeSnapshot,
     runningProcessPrompt,

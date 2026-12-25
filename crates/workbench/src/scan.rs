@@ -2,6 +2,7 @@
 
 mod claude;
 pub(crate) mod macos;
+mod tracks;
 pub(crate) use claude::scan_claude_track;
 pub use claude::ClaudeTrackSnapshot;
 
@@ -9,7 +10,7 @@ use crate::claude_protocol::{
     read_preferred_claude_track, ClaudeInstallOption, ClaudeProtocolStatus, ClientProtocolStatus,
 };
 use crate::{ErrorCode, WorkbenchError};
-use adapter_antigravity::{detect_antigravity_installation, AntigravityInstallation};
+use adapter_antigravity::{detect_antigravity_installations, AntigravityInstallation};
 use adapter_claude::{
     detect_claude_installation, detect_claude_installation_with_registered_store_roots,
     ClaudeInstallation,
@@ -163,9 +164,17 @@ pub struct AllAppsScanReport {
     pub os: String,
     pub arch: String,
     pub codex: CodexInstallation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_install_options: Vec<ClaudeInstallOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub codex_msix_package_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_msix_app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub codex_portable_package_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub codex_msix_install_root: Option<String>,
@@ -178,6 +187,9 @@ pub struct AllAppsScanReport {
     pub claude_msix_package_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub claude_msix_app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub claude_msix_install_root: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claude_install_options: Vec<ClaudeInstallOption>,
@@ -185,6 +197,8 @@ pub struct AllAppsScanReport {
     #[ts(optional)]
     pub claude_protocol_status: Option<ClaudeProtocolStatus>,
     pub antigravity: AntigravityInstallation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antigravity_install_options: Vec<ClaudeInstallOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub antigravity_protocol_status: Option<ClientProtocolStatus>,
@@ -286,7 +300,7 @@ pub fn scan_all_apps(
 pub(crate) fn scan_all_apps_discovery_only(
     coordinator: &crate::coordinator::OperationCoordinator,
 ) -> Result<AllAppsScanReport, WorkbenchError> {
-    scan_all_apps_inner(coordinator, false, false, |_, _| {})
+    scan_all_apps_inner(coordinator, false, false, None, |_, _| {})
 }
 
 /// Report discovery immediately after the native inventory is registered.
@@ -311,19 +325,28 @@ pub fn scan_all_apps_with_progress(
     manual: bool,
     progress: impl FnMut(&AllAppsScanReport, &[&str]),
 ) -> Result<AllAppsScanReport, WorkbenchError> {
-    scan_all_apps_inner(coordinator, manual, true, progress)
+    scan_all_apps_inner(coordinator, manual, true, None, progress)
+}
+
+pub(crate) fn scan_for_track(
+    coordinator: &crate::coordinator::OperationCoordinator,
+    app: &str,
+    track: &str,
+) -> Result<AllAppsScanReport, WorkbenchError> {
+    scan_all_apps_inner(coordinator, false, false, Some((app, track)), |_, _| {})
 }
 
 fn scan_all_apps_inner(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
     inspect_backups: bool,
+    requested: Option<(&str, &str)>,
     preview: impl FnMut(&AllAppsScanReport, &[&str]),
 ) -> Result<AllAppsScanReport, WorkbenchError> {
     let ((codex, codex_store_roots), (claude, claude_store_roots), antigravity) =
         std::thread::scope(|scope| {
             let claude = scope.spawn(|| claude::discover(coordinator));
-            let antigravity = scope.spawn(detect_antigravity_installation);
+            let antigravity = scope.spawn(detect_antigravity_installations);
             let codex_home = coordinator
                 .codex_config_path
                 .as_deref()
@@ -356,7 +379,9 @@ fn scan_all_apps_inner(
         inspect_backups,
         codex,
         claude,
-        antigravity,
+        antigravity.0,
+        antigravity.1,
+        requested,
         Some(codex_store_roots),
         Some(claude_store_roots),
         preview,
@@ -380,6 +405,8 @@ fn scan_results(
         codex,
         claude,
         antigravity,
+        Vec::new(),
+        None,
         Some(Vec::new()),
         Some(Vec::new()),
         |report, _| {
@@ -485,6 +512,8 @@ fn scan_results_inner(
     mut codex: CodexInstallation,
     claude: ClaudeInstallation,
     mut antigravity: AntigravityInstallation,
+    other_antigravity: Vec<AntigravityInstallation>,
+    requested: Option<(&str, &str)>,
     pre_discovered_codex_store_roots: Option<Vec<PathBuf>>,
     pre_discovered_claude_store_roots: Option<Vec<PathBuf>>,
     mut preview: impl FnMut(&AllAppsScanReport, &[&str]),
@@ -657,6 +686,10 @@ fn scan_results_inner(
             .chain(&discovered_codex_store_roots),
     );
     let codex_msix_install_root = best_codex_msix_root.map(|p| p.display().to_string());
+    // A registered portable copy can take precedence below. Preserve the
+    // system app's own release separately from that copy and the package ID.
+    let codex_msix_app_version =
+        best_codex_msix_root.and_then(crate::store_upgrade::codex_msix_app_version);
 
     let selected_custom = persisted_codex_targets
         .iter()
@@ -709,6 +742,24 @@ fn scan_results_inner(
         }
     }
 
+    let codex_portable_package_version = codex
+        .install_root
+        .as_deref()
+        .filter(|_| codex.install_kind == "portable")
+        .and_then(|root| read_appx_manifest_version(Path::new(root)));
+    let codex_install_options = tracks::select_codex(
+        &mut codex,
+        best_codex_msix_root,
+        codex_msix_app_version.as_deref(),
+        tracks::preference(coordinator, "codex", requested).as_deref(),
+        !pending_recovery_keys.is_empty(),
+    );
+    let antigravity_install_options = tracks::select_antigravity(
+        &mut antigravity,
+        other_antigravity,
+        tracks::preference(coordinator, "antigravity", requested).as_deref(),
+    );
+
     let claude::Selection {
         snapshot:
             ClaudeTrackSnapshot {
@@ -716,6 +767,7 @@ fn scan_results_inner(
                 mut claude_install_options,
                 claude_msix_install_root,
                 claude_msix_package_version,
+                claude_msix_app_version,
             },
         official: originally_detected_claude_official,
         store_roots: claude_store_roots,
@@ -858,15 +910,20 @@ fn scan_results_inner(
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         codex,
+        codex_install_options,
         codex_msix_package_version,
+        codex_msix_app_version,
+        codex_portable_package_version,
         codex_msix_install_root,
         codex_protocol_status,
         claude,
         claude_msix_package_version,
+        claude_msix_app_version,
         claude_msix_install_root,
         claude_install_options,
         claude_protocol_status,
         antigravity,
+        antigravity_install_options,
         antigravity_protocol_status,
     };
     let names = ["codex", "claude", "antigravity"];

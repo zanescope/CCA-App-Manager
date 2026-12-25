@@ -106,15 +106,14 @@ fn make_codex_coordinator(
 struct MockDriver {
     installed: Mutex<Option<InstalledStorePackage>>,
     next_after_appx: Option<InstalledStorePackage>,
-    next_after_winget: Option<InstalledStorePackage>,
     appx_err: Option<String>,
-    winget_result: WingetOutcome,
     appx_calls: Mutex<usize>,
-    winget_calls: Mutex<usize>,
-    store_open_calls: Mutex<usize>,
 }
 
 impl StoreUpgradeDriver for MockDriver {
+    fn verify_msix_publisher(&self, _path: &Path) -> Result<(), WorkbenchError> {
+        Ok(())
+    }
     fn query_installed_store_codex(&self) -> Result<Option<InstalledStorePackage>, WorkbenchError> {
         Ok(self.installed.lock().unwrap().clone())
     }
@@ -126,23 +125,6 @@ impl StoreUpgradeDriver for MockDriver {
         if let Some(ref next) = self.next_after_appx {
             *self.installed.lock().unwrap() = Some(next.clone());
         }
-        Ok(())
-    }
-    fn upgrade_via_winget(
-        &self,
-        _product_id: &str,
-        _already_installed: bool,
-    ) -> Result<WingetOutcome, WorkbenchError> {
-        *self.winget_calls.lock().unwrap() += 1;
-        if matches!(self.winget_result, WingetOutcome::Upgraded) {
-            if let Some(ref next) = self.next_after_winget {
-                *self.installed.lock().unwrap() = Some(next.clone());
-            }
-        }
-        Ok(self.winget_result.clone())
-    }
-    fn open_microsoft_store_page(&self, _product_id: &str) -> Result<(), WorkbenchError> {
-        *self.store_open_calls.lock().unwrap() += 1;
         Ok(())
     }
 }
@@ -159,6 +141,14 @@ fn make_msix_fixture(dir: &Path, version: &str) -> (PathBuf, String) {
         );
     files.insert("AppxBlockMap.xml".into(), b"<BlockMap/>".to_vec());
     files.insert("AppxSignature.p7x".into(), b"sig".to_vec());
+    let (asar, _) = AsarFixtureBuilder::new()
+        .with_package_version(
+            "codex-desktop",
+            version.strip_suffix(".0").unwrap_or(version),
+        )
+        .build_bytes()
+        .unwrap();
+    files.insert("app/resources/app.asar".into(), asar);
     let bytes = build_zip_from_files(&files).unwrap();
     let path = dir.join(format!("codex-{version}.msix"));
     fs::write(&path, &bytes).unwrap();
@@ -174,20 +164,21 @@ fn make_coordinator(root: &Path) -> OperationCoordinator {
         workbench::default_flavor_id(),
     )
 }
-fn drv(
-    before: Option<InstalledStorePackage>,
-    next: Option<InstalledStorePackage>,
-    outcome: WingetOutcome,
-) -> MockDriver {
+fn drv(before: Option<InstalledStorePackage>, next: Option<InstalledStorePackage>) -> MockDriver {
     MockDriver {
         installed: Mutex::new(before),
-        next_after_appx: None,
-        next_after_winget: next,
+        next_after_appx: next,
         appx_err: None,
-        winget_result: outcome,
         appx_calls: Mutex::new(0),
-        winget_calls: Mutex::new(0),
-        store_open_calls: Mutex::new(0),
+    }
+}
+fn offline_package(dir: &Path, version: &str) -> CodexStoreUpgradeOptions {
+    let (archive, digest) = make_msix_fixture(dir, version);
+    CodexStoreUpgradeOptions {
+        archive_path: Some(archive),
+        expected_sha256: Some(digest),
+        catalog_version: Some(version.into()),
+        ..Default::default()
     }
 }
 fn pkg(root: &Path, v: &str) -> InstalledStorePackage {
@@ -285,53 +276,49 @@ fn interrupted_store_sync_can_read_own_journal() {
     assert!(!state.join("dir-publish.json").exists());
 }
 #[test]
-fn store_upgrade_does_not_downgrade_newer_portable() {
+fn offline_msix_checks_only_the_system_version_and_preserves_portable() {
     let dir = tempfile::tempdir().unwrap();
     let (c, src, dest) = fixture(dir.path());
-    build_synthetic_codex_install(&src.join("app"), "2.0.0", CODEX_SYNTHETIC_MAIN_JS);
-    let d = drv(
-        Some(pkg(&src, "1.0.0")),
-        Some(pkg(&src, "2.0.0")),
-        WingetOutcome::Upgraded,
-    );
-    let r = c
-        .upgrade_codex_msix_store_with_driver(
-            &CodexStoreUpgradeOptions {
-                sync_portable_if_present: true,
-                ..Default::default()
-            },
+    for target in ["0.9.0", "2.0.0", "4.0.0"] {
+        build_synthetic_codex_install(&src.join("app"), target, CODEX_SYNTHETIC_MAIN_JS);
+        let d = drv(Some(pkg(&src, "1.0.0")), Some(pkg(&src, target)));
+        let result = c.upgrade_codex_msix_store_with_driver(
+            &offline_package(dir.path(), &format!("{target}.0")),
             &d,
-            &ConservativeDefaultSignatureVerifier,
             &StaticProbe(vec![]),
-        )
-        .unwrap();
-    eprintln!("sync result: {}", r.summary);
-    let current = parse_asar_file(&dest.join("resources/app.asar"))
-        .unwrap()
-        .extract_package_version()
-        .unwrap();
-    assert_eq!(current, "3.0.0");
+        );
+        if target == "0.9.0" {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+            assert!(error.message.contains("仅支持下载"));
+            assert_eq!(*d.appx_calls.lock().unwrap(), 0);
+        } else {
+            let r = result.unwrap();
+            assert_eq!(r.method, CodexStoreUpgradeMethod::MirrorMsixAppx);
+            assert!(!r.portable_synced);
+            assert_eq!(*d.appx_calls.lock().unwrap(), 1);
+        }
+        let current = parse_asar_file(&dest.join("resources/app.asar"))
+            .unwrap()
+            .extract_package_version()
+            .unwrap();
+        assert_eq!(current, "3.0.0");
+    }
 }
 #[test]
 fn appx_success_needs_package_readback() {
     let dir = tempfile::tempdir().unwrap();
     let c = make_coordinator(dir.path());
-    let (a, s) = make_msix_fixture(dir.path(), "2.0.0.0");
-    let d = drv(None, None, WingetOutcome::Unavailable("n/a".into()));
-    let r = c.upgrade_codex_msix_store_with_driver(
-        &CodexStoreUpgradeOptions {
-            archive_path: Some(a),
-            expected_sha256: Some(s),
-            ..Default::default()
-        },
-        &d,
-        &ConservativeDefaultSignatureVerifier,
-        &StaticProbe(vec![]),
-    );
-    assert!(
-        !matches!(r.as_ref(),Ok(v) if v.method==CodexStoreUpgradeMethod::MirrorMsixAppx && v.after_package_version.is_none()),
-        "{r:?}"
-    );
+    let d = drv(None, None);
+    let r = c
+        .upgrade_codex_msix_store_with_driver(
+            &offline_package(dir.path(), "2.0.0.0"),
+            &d,
+            &StaticProbe(vec![]),
+        )
+        .unwrap_err();
+    assert_eq!(r.code, workbench::ErrorCode::PreconditionFailed);
+    assert_eq!(*d.appx_calls.lock().unwrap(), 1);
 }
 #[test]
 fn plugin_restore_retains_version_and_new_non_display_fields() {
@@ -501,26 +488,19 @@ fn store_checks_running_alternate_gui_before_appx() {
     }
     let dir = tempfile::tempdir().unwrap();
     let c = make_coordinator(dir.path());
-    let (a, s) = make_msix_fixture(dir.path(), "2.0.0.0");
     let src = dir.path().join("Store");
     let gui = src.join("app/ChatGPT.exe");
     fs::create_dir_all(gui.parent().unwrap()).unwrap();
     fs::write(&gui, b"fixture").unwrap();
-    let d = drv(
-        Some(pkg(&src, "1.0.0")),
-        None,
-        WingetOutcome::AlreadyUpToDate,
-    );
-    let _ = c.upgrade_codex_msix_store_with_driver(
-        &CodexStoreUpgradeOptions {
-            archive_path: Some(a),
-            expected_sha256: Some(s),
-            ..Default::default()
-        },
-        &d,
-        &ConservativeDefaultSignatureVerifier,
-        &Probe(gui),
-    );
+    let d = drv(Some(pkg(&src, "1.0.0")), None);
+    let err = c
+        .upgrade_codex_msix_store_with_driver(
+            &offline_package(dir.path(), "2.0.0.0"),
+            &d,
+            &Probe(gui),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, workbench::ErrorCode::ProcessRunning);
     assert_eq!(*d.appx_calls.lock().unwrap(), 0);
 }
 #[test]
@@ -548,48 +528,25 @@ fn detection_distinguishes_other_cli_from_desktop() {
     );
 }
 #[test]
-fn winget_checks_msix_catalog_against_package_version() {
+fn offline_msix_compares_package_versions_without_mixing_app_releases() {
     let dir = tempfile::tempdir().unwrap();
     let c = make_coordinator(dir.path());
     let mut current = pkg(dir.path(), "26.1201.41126");
     current.package_version = "26.1201.5006.0".into();
-    let d = drv(Some(current), None, WingetOutcome::AlreadyUpToDate);
-    let r = c
-        .upgrade_codex_msix_store_with_driver(
-            &CodexStoreUpgradeOptions {
-                catalog_version: Some("26.1201.5007.0".into()),
-                ..Default::default()
-            },
-            &d,
-            &ConservativeDefaultSignatureVerifier,
-            &StaticProbe(vec![]),
-        )
-        .unwrap();
-    assert_ne!(
-        r.method,
+    let mut next = current.clone();
+    next.package_version = "26.1201.5007.0".into();
+    let d = drv(Some(current), Some(next));
+    let opts = offline_package(dir.path(), "26.1201.5007.0");
+    for expected in [
+        CodexStoreUpgradeMethod::MirrorMsixAppx,
         CodexStoreUpgradeMethod::AlreadyUpToDate,
-        "{}",
-        r.summary
-    );
-}
-#[test]
-fn unchanged_store_package_control() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = make_coordinator(dir.path());
-    let current = pkg(dir.path(), "1.0.0");
-    let d = drv(Some(current), None, WingetOutcome::AlreadyUpToDate);
-    let r = c
-        .upgrade_codex_msix_store_with_driver(
-            &CodexStoreUpgradeOptions {
-                catalog_version: Some("1.0.0".into()),
-                ..Default::default()
-            },
-            &d,
-            &ConservativeDefaultSignatureVerifier,
-            &StaticProbe(vec![]),
-        )
-        .unwrap();
-    assert_eq!(r.method, CodexStoreUpgradeMethod::AlreadyUpToDate);
+    ] {
+        let r = c
+            .upgrade_codex_msix_store_with_driver(&opts, &d, &StaticProbe(vec![]))
+            .unwrap();
+        assert_eq!(r.method, expected);
+        assert_eq!(*d.appx_calls.lock().unwrap(), 1);
+    }
 }
 
 mod hot {
@@ -756,7 +713,7 @@ mod hot {
 }
 
 #[test]
-fn store_portable_fallback_honors_relocalization() {
+fn failed_offline_install_does_not_replace_a_localized_portable() {
     let dir = tempfile::tempdir().unwrap();
     let (c, _src, dest) = fixture(dir.path());
     let p = StaticProbe(vec![]);
@@ -774,41 +731,15 @@ fn store_portable_fallback_honors_relocalization() {
         &p,
     )
     .unwrap();
-    let (asar, header) = AsarFixtureBuilder::new()
-        .with_package_version("codex-desktop", "4.0.0")
-        .add_text("dist/main.js", CODEX_SYNTHETIC_MAIN_JS)
-        .build_bytes()
-        .unwrap();
-    let exe = build_synthetic_electron_exe(&[("app.asar", &header)]);
-    let mut files = BTreeMap::new();
-    files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
-    files.insert("AppxManifest.xml".into(),br#"<Package><Identity Name="OpenAI.Codex" Version="4.0.0.0" Publisher="CN=Test"/></Package>"#.to_vec());
-    files.insert("app/resources/app.asar".into(), asar);
-    files.insert("app/Codex.exe".into(), exe);
-    let zip = dir.path().join("package.msix");
-    fs::write(&zip, build_zip_from_files(&files).unwrap()).unwrap();
-    let sha = file_sha256_hex(&zip).unwrap();
-    let mut d = drv(None, None, WingetOutcome::Unavailable("isolated".into()));
+    let before = file_sha256_hex(&original.primary_asar).unwrap();
+    let mut d = drv(None, None);
     d.appx_err = Some("unavailable".into());
-    let report = c
-        .upgrade_codex_msix_store_with_driver(
-            &CodexStoreUpgradeOptions {
-                archive_path: Some(zip),
-                expected_sha256: Some(sha),
-                auto_relocalize: true,
-                ..Default::default()
-            },
-            &d,
-            &sig,
-            &p,
-        )
-        .unwrap();
-    assert_eq!(report.method, CodexStoreUpgradeMethod::PortableFallback);
-    assert_eq!(report.after_version.as_deref(), Some("4.0.0"));
-    assert_eq!(
-        report.relocalize_status,
-        Some(workbench::coordinator::RelocalizeHandoffStatus::Applied)
-    );
+    let err = c
+        .upgrade_codex_msix_store_with_driver(&offline_package(dir.path(), "4.0.0.0"), &d, &p)
+        .unwrap_err();
+    assert_eq!(err.message, "unavailable");
+    assert_eq!(*d.appx_calls.lock().unwrap(), 1);
+    assert_eq!(file_sha256_hex(&original.primary_asar).unwrap(), before);
 }
 #[test]
 fn fresh_traditional_menu_control() {

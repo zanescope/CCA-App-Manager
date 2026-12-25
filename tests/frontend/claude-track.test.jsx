@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { useWorkbench } from "../../src/app/useWorkbench";
 import { ClaudeTrackNotice } from "../../src/features/localization/ClaudeTrackNotice";
+import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
+import { clientInstallations } from "../../src/features/lifecycle/clientUpdates";
 import { localizationTarget } from "../../src/features/localization/clientMetadata";
 import { BusyProvider } from "../../src/shared/BusyButton";
 import * as ipc from "../../src/shared/ipc";
@@ -42,8 +44,10 @@ let workbench;
 let container;
 let root;
 
-function Harness() {
+function Harness({ client }) {
   workbench = useWorkbench();
+  if (client) return <LocalizationPage selectedClient={client} actions={workbench.localization}
+    scan={workbench.lifecycle.scan} lifecycle={workbench.lifecycle} privacyMode={true} renderDialogs={false} />;
   return <ClaudeTrackNotice scan={workbench.lifecycle.scan} actions={workbench.localization} />;
 }
 
@@ -65,6 +69,85 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+});
+
+const click = el => act(async () => { el.click(); });
+const action = label => [...container.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+function copies(client, first) {
+  const codex = client === "codex";
+  const options = [
+    { track: codex ? "system" : "windows-system", installKind: codex ? "msix-store" : "windows-system",
+      label: "系统版", installRoot: "C:/System", appVersion: "2.3.0", active: first },
+    { track: codex ? "portable" : "windows-user", installKind: codex ? "portable" : "windows-user",
+      label: codex ? "便携版" : "用户版", installRoot: "D:/User", appVersion: "2.1.0", active: !first },
+  ];
+  const active = options.find(o => o.active);
+  return { ...initial, [client + "InstallOptions"]: options,
+    [client]: { ...active, detected: true, asarPath: active.installRoot + "/app.asar",
+      portableRecommended: first && codex, hasBackup: false, localized: false, notes: [] },
+    ...(codex ? { codexMsixInstallRoot: "C:/System", codexMsixAppVersion: "2.3.0" } : {}) };
+}
+async function openClient(client) {
+  ipc.scanAllApps.mockResolvedValue(copies(client, false));
+  await act(async () => workbench.lifecycle.refreshAll());
+  await act(async () => root.render(<BusyProvider><Harness client={client} /></BusyProvider>));
+  const control = container.querySelector(".claude-track-pills");
+  expect(control.querySelectorAll("button")).toHaveLength(2);
+  expect(control.querySelector('button[aria-pressed="true"]').title).not.toContain("D:/User");
+  expect(container.querySelector(".step-stack").contains(control)).toBe(false);
+}
+
+test.each(["codex", "antigravity"])("%s switches launch, localization and restore paths and waits for fresh detection", async client => {
+  await openClient(client);
+  const codex = client === "codex";
+  const fresh = copies(client, true);
+  const apply = Promise.withResolvers();
+  ipc.syncClientProtocolHandler.mockReturnValueOnce(apply.promise);
+  ipc.scanAllApps.mockResolvedValue(fresh);
+  await click(action("系统版 v2.3.0"));
+  expect(ipc.syncClientProtocolHandler).toHaveBeenCalledWith(client, codex ? "system" : "windows-system", false);
+  expect(action("打开应用").disabled).toBe(true);
+  expect(action("一键汉化").disabled).toBe(true);
+  await act(async () => apply.resolve({ guidance: "已切换" }));
+  expect(action("系统版 v2.3.0").getAttribute("aria-pressed")).toBe("true");
+  await click(action("打开应用"));
+  expect(ipc.launchDesktopApp).toHaveBeenCalledWith(client, "C:/System");
+  if (codex) {
+    expect(clientInstallations(client, workbench.lifecycle.scan).portable).toMatchObject({ version: "2.1.0", root: "D:/User" });
+    expect(action("一键汉化")).toBeUndefined();
+  } else {
+    ipc.localizeAntigravity.mockResolvedValue({ entryCount: 3, clearedCacheDirs: [] });
+    await click(action("一键汉化"));
+    expect(ipc.localizeAntigravity).toHaveBeenCalledWith("C:/System/app.asar", expect.anything());
+  }
+  const next = copies(client, false);
+  next[client].hasBackup = true;
+  next[client].localized = true;
+  ipc.scanAllApps.mockResolvedValue(next);
+  ipc.syncClientProtocolHandler.mockResolvedValue({ guidance: "已切换" });
+  await click(action(codex ? "切换到便携版" : "用户版 v2.1.0"));
+  expect(ipc.syncClientProtocolHandler).toHaveBeenLastCalledWith(client, codex ? "portable" : "windows-user", false);
+  await click(action("打开应用"));
+  if (codex) expect(ipc.launchCodexPortable).toHaveBeenCalledWith("D:/User");
+  else expect(ipc.launchDesktopApp).toHaveBeenLastCalledWith(client,"D:/User");
+  await click(action("一键还原"));
+  if (codex) expect(ipc.restoreCodexLocalization).toHaveBeenCalledWith("D:/User/app.asar");
+  else expect(ipc.restoreAntigravityLocalization).toHaveBeenCalledWith("D:/User/app.asar", true);
+  expect(ipc.prepareCodexPortableCopy).not.toHaveBeenCalled();
+});
+
+test("switching Claude distinguishes the original MSIX from an existing portable copy", async () => {
+  const model = snapshot("official");
+  const msix = { track: "msix", label: "微软商店版", installKind: "msix-store",
+    installRoot: "C:/Store", active: false };
+  const portable = { ...model.claudeInstallOptions[1], track: "portable", label: "便携版" };
+  model.claudeInstallOptions = [model.claudeInstallOptions[0], msix, portable];
+  ipc.scanAllApps.mockResolvedValue({ ...initial, ...model });
+  ipc.configureClaudeProtocolHandler.mockResolvedValue(result);
+  await act(async () => workbench.lifecycle.refreshAll());
+  expect(container.querySelectorAll(".claude-track-pill")).toHaveLength(3);
+  await click(action("微软商店版"));
+  expect(ipc.configureClaudeProtocolHandler).toHaveBeenCalledWith("msix", false);
 });
 
 test("Claude switch commits the verified target without rescanning apps or awaiting audit", async () => {

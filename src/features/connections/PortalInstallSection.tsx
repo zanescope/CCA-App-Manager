@@ -149,7 +149,7 @@ export function PortalInstallSection({
           <>
             <div className="portal-install-cta-row">
               <p className="portal-install-desc">
-                安装到当前用户的插件目录。安装后在 App 的「自定义 → 已安装」查看或移除。
+                安装到当前用户的插件目录，各版本共享。安装后在 App 的「自定义 → 已安装」查看或移除。
               </p>
               <BusyButton
                 className="btn btn-primary btn-sm"
@@ -290,6 +290,7 @@ export function PortalInstallSection({
               >
                 本机免 Node 部署原生 MCP 侧栏
               </BusyButton>
+              <p className="inline-tip">原生 MCP 侧栏安装到当前用户目录，各版本共享。</p>
               {codexNativeMcp && (
                 <p role="status">
                   {codexNativeMcp.alreadyInstalled

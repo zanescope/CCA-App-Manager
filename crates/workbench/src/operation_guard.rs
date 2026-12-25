@@ -121,6 +121,9 @@ pub struct OperationProgress {
     pub cancellable: bool,
     pub completed_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub download_state: Option<String>,
 }
 
 #[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,8 +185,18 @@ struct TrackedOperation {
     handoff_thread: Option<std::thread::ThreadId>,
     progress: OperationProgress,
     token: CancellationToken,
+    download_commands: Option<tokio::sync::mpsc::UnboundedSender<DownloadAction>>,
     last_bytes_event: Option<std::time::Instant>,
     tx_id: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DownloadAction {
+    Pause,
+    Resume,
+    TryOthers,
+    Restart,
+    Keep,
 }
 
 impl TrackedOperation {
@@ -283,6 +296,52 @@ impl OperationStateTracker {
         CancelOutcome::Accepted
     }
 
+    /// Commands are bound to a single live download. A delayed confirmation must
+    /// never discard progress accumulated since its prompt was displayed.
+    pub fn control_download(&self, id: &str, action: &str, revision: u64) -> bool {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = active.iter_mut().find(|e| e.progress.operation_id == id) else {
+            return false;
+        };
+        let p = &mut entry.progress;
+        if p.phase != OperationPhase::Downloading || !p.cancellable || entry.token.is_cancelled() {
+            return false;
+        }
+        let command = match (p.download_state.as_deref(), action) {
+            (
+                Some(
+                    "connecting" | "receiving" | "resuming" | "continued" | "switching"
+                    | "restarting",
+                ),
+                "pause",
+            ) if p.completed_bytes != p.total_bytes => DownloadAction::Pause,
+            (Some("paused" | "retry"), "resume") => DownloadAction::Resume,
+            (Some("confirm-switch"), "try-others") if p.revision == revision => {
+                DownloadAction::TryOthers
+            }
+            (Some("confirm-restart"), "restart") if p.revision == revision => {
+                DownloadAction::Restart
+            }
+            (Some("confirm-switch" | "confirm-restart" | "retry" | "paused"), "keep") => {
+                DownloadAction::Keep
+            }
+            _ => return false,
+        };
+        if !entry
+            .download_commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
+        {
+            return false;
+        }
+        p.download_state = Some("changing".into());
+        p.revision += 1;
+        let event = p.clone();
+        drop(active);
+        self.emit(event);
+        true
+    }
+
     fn notify_observer(&self) {
         let cb = self
             .observer
@@ -364,6 +423,7 @@ impl OperationStateTracker {
             cancellable: phase.cancellable(),
             completed_bytes: None,
             total_bytes: None,
+            download_state: None,
         };
         let token = CancellationToken::new();
         active.push(TrackedOperation {
@@ -372,6 +432,7 @@ impl OperationStateTracker {
             handoff_thread: None,
             progress: progress.clone(),
             token: token.clone(),
+            download_commands: None,
             last_bytes_event: None,
             tx_id: tx_id.into(),
         });
@@ -442,6 +503,10 @@ impl OperationStateTracker {
             ));
         }
         entry.progress.phase = phase;
+        if phase != OperationPhase::Downloading {
+            entry.progress.download_state = None;
+            entry.download_commands = None;
+        }
         entry.progress.cancellable &= phase.cancellable();
         entry.progress.completed_bytes = None;
         entry.progress.total_bytes = None;
@@ -540,6 +605,43 @@ impl OperationPhaseGuard<'_> {
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn download_controls(&self) -> tokio::sync::mpsc::UnboundedReceiver<DownloadAction> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut active = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = active
+            .iter_mut()
+            .find(|op| op.guard_id == self.guard_id)
+            .expect("live guard");
+        entry.download_commands = Some(tx);
+        rx
+    }
+
+    pub(crate) fn download_status(&self, state: &str, completed: u64, total: u64) {
+        let mut active = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = active.iter_mut().find(|op| op.guard_id == self.guard_id) else {
+            return;
+        };
+        if entry.token.is_cancelled() || entry.progress.phase != OperationPhase::Downloading {
+            return;
+        }
+        let p = &mut entry.progress;
+        p.download_state = Some(state.into());
+        p.completed_bytes = Some(completed);
+        p.total_bytes = Some(total);
+        p.revision += 1;
+        let event = p.clone();
+        drop(active);
+        self.tracker.emit(event);
     }
 
     pub(crate) fn report_bytes(&self, completed: u64, total: u64) {

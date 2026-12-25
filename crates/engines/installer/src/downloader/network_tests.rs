@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use super::{download_with_policy, DownloadPolicy};
+use super::{download_with_policy, DownloadPolicy, ResumePolicy};
 use crate::{CatalogAppEntry, CatalogAppKind, CatalogSource, DownloadOptions, InstallerKind};
 use http_transport::{AddressPolicy, CancellationToken};
 use tx_engine::sha256_hex;
@@ -372,6 +372,7 @@ async fn suite_e1_failover_range_resume_tamper_rejection_and_redirect_blocking()
         allowed_redirect_hosts: Vec::new(),
         timeout_secs: 10,
         max_artifact_bytes: 1024 * 1024,
+        resume_policy: ResumePolicy::AllowRestart,
     };
     let artifact = download_verified_artifact(&entry, &staging, "failover-dl", &opts)
         .await
@@ -421,6 +422,137 @@ async fn suite_e1_failover_range_resume_tamper_rejection_and_redirect_blocking()
 }
 #[path = "../../../../../tests/fixtures/tls_origin.rs"]
 mod tls_fixture;
+
+#[tokio::test]
+async fn protected_partial_pausing_a_live_body_preserves_the_written_bytes() {
+    let dir = fresh_temp_dir("pause-live");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let entry = fixture_entry(
+        format!("http://{}/pkg", listener.local_addr().unwrap()),
+        b"abcdefghij",
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0u8; 4096];
+        let _ = stream.read(&mut header).unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefgh",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+    });
+    let opts = DownloadOptions {
+        resume_policy: ResumePolicy::RequireRange,
+        ..Default::default()
+    };
+    let fixture = DownloadPolicy {
+        pool: http_transport::PinnedClients::shared(),
+        address_policy: AddressPolicy::PublicHttpsOrLocalService,
+        redirect_hosts: &[],
+    };
+    let pause = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    let report = |written, _| {
+        if written == 8 {
+            pause.cancel();
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = pause.cancelled() => {},
+        result = download_with_policy(&entry, &dir, "test", &opts, &cancel, &report, &fixture) => panic!("transfer ended before pause: {result:?}"),
+    }
+    tx.send(()).unwrap();
+    server.join().unwrap();
+    assert!(!cancel.is_cancelled());
+    assert_eq!(fs::read(dir.join("test.part")).unwrap(), b"abcdefgh");
+    let (base, finish) = spawn_single_http_server(1, |req| {
+        assert!(req.to_ascii_lowercase().contains("range: bytes=8-"));
+        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-9/10\r\nContent-Length: 2\r\nConnection: close\r\n\r\nij".to_vec()
+    });
+    let backup = fixture_entry(base, b"abcdefghij");
+    let output = download_verified_artifact(&backup, &dir, "test", &opts)
+        .await
+        .unwrap();
+    finish.join().unwrap();
+    assert_eq!(output.resumed_from_bytes, 8);
+    assert_eq!(fs::read(output.path).unwrap(), b"abcdefghij");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn protected_partial_survives_full_or_wrong_range_then_resumes_at_eighty_percent() {
+    let dir = fresh_temp_dir("resume-eighty");
+    let path = dir.join("hold.part");
+    fs::write(&path, b"abcdefgh").unwrap();
+    let opts = DownloadOptions {
+        resume_policy: ResumePolicy::RequireRange,
+        ..Default::default()
+    };
+    for response in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij",
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 7-9/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\nhij",
+    ] {
+        let (origin, server) = spawn_single_http_server(1, move |req| {
+            assert!(req.to_ascii_lowercase().contains("range: bytes=8-"));
+            response.as_bytes().to_vec()
+        });
+        let entry = fixture_entry(origin, b"abcdefghij");
+        let result = download_verified_artifact(&entry, &dir, "hold", &opts).await;
+        assert!(matches!(result, Err(crate::InstallerError::ResumeUnsupported(8))));
+        server.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"abcdefgh");
+    }
+    let (origin, server) = spawn_single_http_server(1, |req| {
+        assert!(req.to_ascii_lowercase().contains("range: bytes=8-"));
+        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-9/10\r\nContent-Length: 2\r\nConnection: close\r\n\r\nij".to_vec()
+    });
+    let entry = fixture_entry(origin, b"abcdefghij");
+    let output = download_verified_artifact(&entry, &dir, "hold", &opts)
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(output.resumed_from_bytes, 8);
+    assert_eq!(fs::read(output.path).unwrap(), b"abcdefghij");
+    assert!(!path.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn protected_partial_restart_requires_current_offset_and_a_full_response() {
+    let dir = fresh_temp_dir("resume-confirm");
+    let path = dir.join("hold.part");
+    fs::write(&path, b"abcdefgh").unwrap();
+    let (origin, server) = spawn_single_http_server(2, |req| {
+        if req.to_ascii_lowercase().contains("range:") {
+            assert!(req.to_ascii_lowercase().contains("range: bytes=8-"));
+        }
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij".to_vec()
+    });
+    let entry = fixture_entry(origin, b"abcdefghij");
+    let mut opts = DownloadOptions {
+        resume_policy: ResumePolicy::RestartAt(6),
+        ..Default::default()
+    };
+    let stale = download_verified_artifact(&entry, &dir, "hold", &opts).await;
+    assert!(matches!(
+        stale,
+        Err(crate::InstallerError::ResumeUnsupported(8))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"abcdefgh");
+    opts.resume_policy = ResumePolicy::RestartAt(8);
+    let output = download_verified_artifact(&entry, &dir, "hold", &opts)
+        .await
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(output.resumed_from_bytes, 0);
+    assert_eq!(fs::read(output.path).unwrap(), b"abcdefghij");
+    fs::remove_dir_all(dir).unwrap();
+}
 
 #[tokio::test]
 async fn approved_cdn_redirect_revalidates_tls_and_forwards_only_anonymous_resume() {

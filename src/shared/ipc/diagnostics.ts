@@ -82,6 +82,12 @@ export async function collectDiagnostics(): Promise<string> {
   return invokeCommand("collect_diagnostics");
 }
 
+export type DownloadControl = "pause" | "resume" | "try-others" | "restart" | "keep";
+
+export function controlCatalogDownload(operationId: string, action: DownloadControl, revision: number): Promise<boolean> {
+  return invokeCommand("control_catalog_download", { operationId, action, revision });
+}
+
 export function cancelOperation(operationId: string): Promise<CancelOutcome> {
   return invokeCommand("cancel_operation", { operationId });
 }

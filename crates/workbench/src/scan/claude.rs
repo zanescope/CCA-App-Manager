@@ -13,6 +13,9 @@ pub struct ClaudeTrackSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub claude_msix_package_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub claude_msix_app_version: Option<String>,
 }
 
 pub(super) fn discover(coordinator: &OperationCoordinator) -> (ClaudeInstallation, Vec<PathBuf>) {
@@ -109,26 +112,30 @@ pub(super) fn select(
                 res.join("app.asar").is_file() || res.join("ion-dist.asar").is_file()
             }),
         ));
+    let claude_msix_app_version = best_claude_msix_root.and_then(|root| {
+        detect_local_app_version(root.join("app/resources/app.asar").to_str(), None)
+    });
     let claude_msix_install_root = best_claude_msix_root.map(|p| p.display().to_string());
     let claude_msix_package_version = package_version
         .as_deref()
         .and_then(normalize_appx_identity_version);
 
-    // Unified 2-channel model for Claude (identical to Codex on the Store channel):
-    // - "official": Official Squirrel installer (%LOCALAPPDATA%\AnthropicClaude)
-    // - "store":    Microsoft Store channel (transparently backed by the portable copy when
-    //               created, or raw MSIX when no portable copy exists yet).
-    let latest_claude_portable = persisted_claude_targets.last().cloned();
+    let latest_claude_portable = persisted_claude_targets.last();
     let has_official_track = originally_detected_claude_official.is_some();
-    let has_store_track = latest_claude_portable.is_some() || best_claude_msix_root.is_some();
     let use_store_track = match preferred_claude_track {
-        Some("store") if has_store_track => true,
-        Some("official") if has_official_track => false,
-        _ => !has_official_track && has_store_track,
+        Some("msix") if best_claude_msix_root.is_some() => true,
+        Some("portable") if latest_claude_portable.is_some() => true,
+        Some("store") if latest_claude_portable.is_some() || best_claude_msix_root.is_some() => {
+            true
+        }
+        _ => !has_official_track,
     };
+    let use_msix = use_store_track
+        && best_claude_msix_root.is_some()
+        && (preferred_claude_track == Some("msix") || latest_claude_portable.is_none());
 
     if use_store_track {
-        if let Some(ref latest_claude_portable) = latest_claude_portable {
+        if let Some(latest_claude_portable) = latest_claude_portable.filter(|_| !use_msix) {
             claude.detected = true;
             claude.install_kind = "portable".into();
             claude.install_root = Some(latest_claude_portable.install_root.display().to_string());
@@ -195,40 +202,32 @@ pub(super) fn select(
             active: !use_store_track,
         });
     }
-    if has_store_track {
-        if let Some(ref portable) = latest_claude_portable {
-            let root_str = portable.install_root.display().to_string();
-            let primary_str = portable.primary_asar.display().to_string();
-            claude_install_options.push(ClaudeInstallOption {
-                track: "store".into(),
-                install_kind: "portable".into(),
-                label: if best_claude_msix_root.is_some() {
-                    "微软商店版".into()
-                } else {
-                    "便携副本".into()
-                },
-                install_root: root_str.clone(),
-                exe_path: portable.exe_path.as_ref().map(|p| p.display().to_string()),
-                app_version: option_version(Some(&primary_str), &root_str)
-                    .or_else(|| claude_msix_package_version.clone()),
-                active: use_store_track,
-            });
-        } else if let Some(msix_root) = best_claude_msix_root {
-            let root_str = msix_root.display().to_string();
-            let app_asar = msix_root.join("app").join("resources").join("app.asar");
-            let exe = msix_root.join("app").join("Claude.exe");
-            let asar_str = app_asar.is_file().then(|| app_asar.display().to_string());
-            claude_install_options.push(ClaudeInstallOption {
-                track: "store".into(),
-                install_kind: "msix-store".into(),
-                label: "微软商店版".into(),
-                install_root: root_str.clone(),
-                exe_path: exe.is_file().then(|| exe.display().to_string()),
-                app_version: option_version(asar_str.as_deref(), &root_str)
-                    .or_else(|| claude_msix_package_version.clone()),
-                active: use_store_track,
-            });
-        }
+    if let Some(msix_root) = best_claude_msix_root {
+        let exe = msix_root.join("app").join("Claude.exe");
+        claude_install_options.push(ClaudeInstallOption {
+            track: "msix".into(),
+            install_kind: "msix-store".into(),
+            label: "微软商店版".into(),
+            install_root: msix_root.display().to_string(),
+            exe_path: exe.is_file().then(|| exe.display().to_string()),
+            app_version: claude_msix_app_version
+                .clone()
+                .or_else(|| claude_msix_package_version.clone()),
+            active: use_msix,
+        });
+    }
+    if let Some(portable) = latest_claude_portable {
+        let root_str = portable.install_root.display().to_string();
+        let primary_str = portable.primary_asar.display().to_string();
+        claude_install_options.push(ClaudeInstallOption {
+            track: "portable".into(),
+            install_kind: "portable".into(),
+            label: "便携版".into(),
+            install_root: root_str.clone(),
+            exe_path: portable.exe_path.as_ref().map(|p| p.display().to_string()),
+            app_version: option_version(Some(&primary_str), &root_str),
+            active: use_store_track && !use_msix,
+        });
     }
     let mut store_roots = discovered_claude_store_roots;
     store_roots.extend(originally_detected_claude_msix_root);
@@ -238,6 +237,7 @@ pub(super) fn select(
             claude_install_options,
             claude_msix_install_root,
             claude_msix_package_version,
+            claude_msix_app_version,
         },
         official: originally_detected_claude_official,
         store_roots,
@@ -403,6 +403,8 @@ mod tests {
             ("store", false, "msix-store", &msix),
             ("store", true, "portable", &portable),
             ("official", true, "official-installer", &official),
+            ("msix", true, "msix-store", &msix),
+            ("portable", true, "portable", &portable),
         ] {
             let selection = select(
                 &coord,
@@ -429,7 +431,18 @@ mod tests {
                 .filter(|i| i.active)
                 .collect();
             assert_eq!(active.len(), 1);
-            assert_eq!(active[0].track, track);
+            assert_eq!(
+                snapshot.claude_install_options.len(),
+                if has_copy { 3 } else { 2 }
+            );
+            assert_eq!(
+                active[0].track,
+                match kind {
+                    "portable" => "portable",
+                    "msix-store" => "msix",
+                    _ => "official",
+                }
+            );
             assert_eq!(active[0].install_root, root.display().to_string());
         }
     }
@@ -455,7 +468,7 @@ mod tests {
             .map(|o| o.track.as_str())
             .collect();
         assert!(
-            tracks.contains(&"official") && tracks.contains(&"store"),
+            tracks.contains(&"official") && tracks.contains(&"msix"),
             "requires both Claude channels"
         );
         let mut previous = std::collections::BTreeMap::new();
@@ -471,7 +484,7 @@ mod tests {
                 (both - discovery).as_millis(),
                 both.as_millis()
             );
-            for track in ["official", "store"] {
+            for track in ["official", "msix"] {
                 let start = Instant::now();
                 let snap = scan_claude_track(&coord, Some(track)).unwrap();
                 let elapsed = start.elapsed();

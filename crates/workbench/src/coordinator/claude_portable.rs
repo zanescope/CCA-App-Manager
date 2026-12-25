@@ -189,6 +189,39 @@ impl OperationCoordinator {
         self.clone_or_sync_claude_portable(source_root, Some(dest_root), true, probe)
     }
 
+    /// Only an explicit portable update may synchronize a Store installation.
+    /// Re-discover both endpoints here instead of trusting a path from the webview.
+    pub fn sync_claude_portable_from_store(
+        &self,
+        expected_version: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<String, WorkbenchError> {
+        let (version, root) = crate::scan::discover_store_claude_msix_installation(self)
+            .ok_or_else(|| {
+                WorkbenchError::precondition("未找到可核对的 Claude 商店版，请重新扫描。")
+            })?;
+        if version != expected_version {
+            return Err(WorkbenchError::precondition(
+                "Claude 商店版已变化，请重新选择。",
+            ));
+        }
+        let verifier = self.signature_verifier_for("claude");
+        let result = self.sync_existing_claude_portable_after_store_upgrade(
+            &root,
+            &version,
+            verifier.as_ref(),
+            probe,
+        )?;
+        if result.sync != InstallStepStatus::Completed {
+            return Err(WorkbenchError::precondition(result.note.unwrap_or_else(
+                || "未找到可更新的 Claude 便携副本，请重新扫描。".into(),
+            )));
+        }
+        Ok(result
+            .note
+            .unwrap_or_else(|| format!("Claude 便携副本已更新至 v{version}。")))
+    }
+
     /// If the user already has a registered Claude portable copy whose version is strictly older
     /// than the newly upgraded Windows Store original, atomically sync it and re-apply
     /// localization if it was previously localized.
@@ -208,6 +241,7 @@ impl OperationCoordinator {
             return Ok(PortableHandoff::default());
         };
         let portable_root = PathBuf::from(&existing_portable.install_root);
+        self.require_active_root("claude", &portable_root)?;
         let portable_ver = detect_claude_app_version_in_root(&portable_root);
         let needs_sync = match portable_ver.as_deref() {
             Some(pv) => matches!(
@@ -790,13 +824,22 @@ impl OperationCoordinator {
         )?;
         self.path_guard
             .register_writable_installation(portable_target.clone())?;
-        let _ = crate::claude_protocol::write_preferred_claude_track(&self.shared_state, "store");
-        let _ = self.sync_client_host_bindings_for_target(
-            "claude",
-            &canonical_dest,
-            portable_target.exe_path.as_deref(),
-            "portable",
-        );
+        // Updating an inactive copy must not steal the launch or callback preference.
+        let preferred = crate::claude_protocol::read_preferred_claude_track(&self.shared_state);
+        if !had_previous_install || !matches!(preferred.as_deref(), Some("official" | "msix")) {
+            if !had_previous_install {
+                let _ = crate::claude_protocol::write_preferred_claude_track(
+                    &self.shared_state,
+                    "store",
+                );
+            }
+            let _ = self.sync_client_host_bindings_for_target(
+                "claude",
+                &canonical_dest,
+                portable_target.exe_path.as_deref(),
+                "portable",
+            );
+        }
 
         let report = ClaudePortableCloneReport {
             source_root: canonical_source.display().to_string(),

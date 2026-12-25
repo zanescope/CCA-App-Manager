@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { buildCatalogArtifacts } from "../mirror-kit/scripts/lib/catalog.mjs";
+import { pendingReleaseFiles } from "../mirror-kit/scripts/lib/artifact.mjs";
 import { runtimeTargets } from "./claude-runtime-targets.mjs";
 import { buildS3TargetUrl, presignS3GetUrl, signS3Request } from "../mirror-kit/scripts/lib/sigv4.mjs";
 import { parseSparkleAppcast } from "../mirror-kit/scripts/lib/sparkle.mjs";
@@ -402,6 +403,7 @@ test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip
     }
     if (method === "PUT") {
       assert.match(init.headers?.authorization || "", /^AWS4-HMAC-SHA256 /);
+      assert.equal(init.headers["if-none-match"], "*");
       assert.equal(init.duplex, "half");
       assert.equal(typeof init.body?.pipe, "function");
       putCount += 1;
@@ -532,6 +534,18 @@ test("End-to-end probe -> dedupe -> catalog build -> S3 upload with SHA-256 skip
     });
     assert.equal(up2.uploaded, false);
     assert.equal(up2.skipped, true);
+    assert.equal(putCount, 1);
+    fs.writeFileSync(localClaude, "different bytes");
+    await assert.rejects(uploadFileToS3({
+      filePath: localClaude,
+      objectKey: first.state.entries["claude-desktop:windows-x64"].objectKey,
+      endpoint: "https://account123.r2.cloudflarestorage.com",
+      bucket: "cca-r2",
+      accessKeyId: "AKID",
+      secretAccessKey: "SECRET",
+      skipIfMatched: true,
+      fetchImpl: s3Fetch,
+    }), /Refusing to replace immutable/);
     assert.equal(putCount, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -811,4 +825,129 @@ test("json-feed staticUrl refuses to stamp newer feed version when x-ms-meta-pac
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Windows Codex probes OpenAI offline MSIX and only uses the exact build's application label", async t => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-offline-msix-"));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  const example = JSON.parse(fs.readFileSync(new URL("../mirror-kit/upstream-sources.example.json", import.meta.url)));
+  const targets = example.targets.filter(x => x.id === "codex-desktop" && x.platform.startsWith("windows-"));
+  assert.deepEqual(targets.map(x => x.platform), ["windows-x64", "windows-arm64"]);
+  assert.ok(targets.every(x => x.strategy === "codex-msix"));
+  const build = "26.1215.2850.0";
+  const release = "26.1215.22330";
+  let feedBuild = build;
+  let mutateGet = false;
+  let architecture;
+  let downloads = 0;
+  const fetchImpl = async (url, init) => {
+    if (url === "https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json") {
+      return Response.json({
+        packageIdentity: "OpenAI.Codex", storeProductId: "9PLM9XGG6VKS",
+        buildVersion: feedBuild, releaseVersion: release,
+      });
+    }
+    const matched = /^https:\/\/persistent\.oaistatic\.com\/codex-app-prod\/ChatGPT-(arm64|x64)\.msix$/.exec(url);
+    assert.ok(matched, "never contact Microsoft Store");
+    const bytes = Buffer.from("offline-msix-" + matched[1]);
+    const headers = {
+      "x-ms-meta-package_identity": "OpenAI.Codex",
+      "x-ms-meta-architecture": architecture ?? matched[1],
+      "x-ms-meta-package_version": build,
+      "content-length": String(bytes.length),
+      etag: '"signed-blob"',
+    };
+    if (init.method === "HEAD") return new Response(null, { headers });
+    assert.equal(init.headers["If-Match"], headers.etag);
+    assert.equal(init.redirect, "error");
+    downloads++;
+    if (mutateGet) headers.etag = '"different-blob"';
+    return new Response(bytes, { headers });
+  };
+  const probe = previousState => runProbeCycle({ config: { targets }, outDir, previousState, fetchImpl });
+  const first = await probe();
+  assert.equal(downloads, 2);
+  const [x64, arm] = first.changed;
+  const existing = { name: x64.fileName, digest: "sha256:" + x64.sha256, size: x64.sizeBytes };
+  assert.deepEqual(pendingReleaseFiles(first.changed, [existing]), [arm.localPath]);
+  assert.throws(() => pendingReleaseFiles(first.changed, [{ ...existing, digest: null }]), /Refusing to overwrite/);
+  for (const entry of first.changed) {
+    assert.equal(entry.version, release);
+    assert.equal(entry.msixPackageVersion, build);
+    assert.equal(entry.sha256, sha256(fs.readFileSync(entry.localPath)));
+  }
+  feedBuild = "26.1218.6710.0";
+  assert.equal((await probe(first.state)).unchanged.length, 2, "do not relabel a known package during feed drift");
+  assert.equal(downloads, 2);
+  const stale = await probe();
+  assert.ok(stale.changed.every(x => x.version === build), "unknown release must use the real MSIX package version");
+  feedBuild = build;
+  const relabeled = await probe(stale.state);
+  assert.deepEqual(relabeled.state.history["codex-desktop:windows-x64"], [], "one artifact must not appear under two labels");
+  mutateGet = true;
+  await assert.rejects(probe(), /changed during download/);
+  architecture = "arm64";
+  await assert.rejects(probe(), /Invalid Codex offline MSIX metadata/);
+});
+
+test("mirror CLI retains scoped desktop versions and never points old releases at a moving endpoint", async t => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "cca-catalog-history-"));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  const ids = ["claude-desktop", "codex-desktop", "antigravity-desktop", "codex-cli"];
+  let state;
+  function probe(version, body = version) {
+    const targets = ids.map(id => ({
+      id, kind: id.endsWith("-cli") ? "cli" : "desktop", platform: "windows-x64",
+      installerKind: id.endsWith("-cli") ? "cli-binary" : "native-installer",
+      strategy: "direct-url", url: `https://example.org/${id}/latest`, version, sha256: sha256(body),
+      fileNameTemplate: "{id}-{version}-{platform}.bin",
+    }));
+    return runProbeCycle({
+      previousState: state, outDir, config: { targets },
+      fetchImpl: async () => new Response(body),
+    });
+  }
+  for (const version of ["1.8", "1.9", "1.10", "1.11", "1.12", "1.13"]) {
+    state = (await probe(version)).state;
+    if (version === "1.8") delete state.history; // migration from prior single-version state
+  }
+  const slot = "codex-desktop:windows-x64";
+  assert.equal(state.entries[slot].version, "1.13");
+  assert.deepEqual(state.history[slot].map(x => x.version), ["1.12", "1.11", "1.10", "1.9"]);
+  assert.equal(state.history["codex-cli:windows-x64"], undefined);
+  assert.equal((await probe("1.13")).changed.length, 0);
+  const stale = await probe("1.14", "1.13");
+  assert.equal(stale.skipped.length, 3);
+  assert.equal(stale.state.entries[slot].version, "1.13");
+  assert.equal((await probe("1.10")).state.history[slot].some(x => x.version === "1.10"), false);
+  const archived = state.history["claude-desktop:windows-x64"][0];
+  await assert.rejects(probe("1.12", "repacked"), /Refusing to overwrite/);
+  assert.equal(fs.readFileSync(path.join(outDir, archived.objectKey), "utf8"), "1.12");
+  // Even a manually imported snapshot must not expose a temporary upstream URL.
+  archived.upstreamUrl = "https://example.org/other/latest";
+  state.history[slot].push({ ...state.entries[slot], version: "1.13.0.0", sha256: state.entries[slot].sha256.toUpperCase() });
+  const stateFile = path.join(outDir, "state.json");
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  const script = fileURLToPath(new URL("../mirror-kit/scripts/build-catalog.mjs", import.meta.url));
+  const summary = JSON.parse(execFileSync(process.execPath, [
+    script, "--state", stateFile, "--out-dir", outDir, "--github-repo", "test/installer", "--include-official-fallback",
+  ], { env: { ...process.env, MIRROR_WORKER_BASE_URL: "", MIRROR_GITCODE_REPO: "" } }));
+  const bytes = fs.readFileSync(path.join(outDir, "catalog.json"));
+  assert.equal(summary.catalogSha256, sha256(bytes));
+  const { apps } = JSON.parse(bytes);
+  assert.equal(apps.length, 16);
+  for (const id of ids.slice(0, 3)) {
+    const list = apps.filter(x => x.id === id);
+    assert.deepEqual(list.map(x => x.version), ["1.13", "1.12", "1.11", "1.10", "1.9"]);
+    assert.ok(list[0].sources.some(s => s.kind === "official"));
+    for (const entry of list.slice(1)) {
+      assert.equal(entry.sources.length, 1);
+      assert.ok(entry.sources[0].url.includes(`/download/${id}-${entry.version}/`));
+      assert.equal(entry.sha256, sha256(entry.version));
+    }
+  }
+  const upstreamOnly = buildCatalogArtifacts({
+    entries: Object.values(state.entries), history: state.history, includeOfficialFallback: true,
+  });
+  assert.equal(upstreamOnly.manifest.apps.length, 4, "history requires an immutable mirror");
 });

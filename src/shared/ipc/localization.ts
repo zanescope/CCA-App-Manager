@@ -25,7 +25,8 @@ export type AllAppsScanReport = WireScanReport & {
   pendingBackups?: string[];
 };
 
-export type ClaudeInstallTrack = "official" | "store";
+export type ClaudeInstallTrack = "official" | "store" | "msix" | "portable";
+export type ClientInstallTrack = ClaudeInstallTrack | "system" | "windows-user" | "windows-user-alt" | "windows-system";
 
 export async function scanAllApps(
   manual = false,
@@ -222,7 +223,7 @@ export async function configureClaudeProtocolHandler(
 
 export async function syncClientProtocolHandler(
   app: "claude" | "codex" | "antigravity",
-  targetTrack?: ClaudeInstallTrack | null,
+  targetTrack?: ClientInstallTrack | null,
   openSystemSettings = false,
 ): Promise<ClaudeProtocolApplyResult> {
   return invokeCommand("sync_client_protocol_handler", {

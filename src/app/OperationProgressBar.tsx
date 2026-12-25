@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { BusyButton } from "../shared/BusyButton";
 import { formatBytes } from "../shared/format";
-import { cancelOperation, type CancelOutcome, type OperationPhase } from "../shared/ipc";
+import { controlCatalogDownload, type DownloadControl, cancelOperation, type CancelOutcome, type OperationPhase } from "../shared/ipc";
+import { taskKey } from "../features/lifecycle/useDownloadTasks";
+import { RestoredDownload, type DownloadTaskActions } from "./RestoredDownload";
 import { useOperationReattach } from "./useOperationReattach";
 
 const FAST_METADATA_DELAY_MS = 1200;
@@ -20,7 +22,7 @@ const kinds: Record<string, string> = {
   "verify-models": "核验接口",
   "verify-evidence": "深度核验",
   "codex-archive-install": "安装 Codex",
-  "codex-store-upgrade": "升级微软商店版 Codex",
+  "codex-store-upgrade": "安装 Codex 官方离线包",
   "managed-uninstall": "卸载",
   "codex-portable-clone": "准备 Codex 运行目录",
   "claude-portable-clone": "准备 Claude 运行目录",
@@ -80,6 +82,8 @@ interface ActiveDisplayOperation {
   id?: string;
   kind?: string;
   phase: OperationPhase;
+  downloadState?: string;
+  revision?: number;
   cancellable: boolean;
   completedBytes: number | null;
   totalBytes: number | null;
@@ -97,7 +101,53 @@ function getRevealDelayMs(op: ActiveDisplayOperation): number {
   return op.kind === "catalog-fetch" ? FAST_METADATA_DELAY_MS : INDETERMINATE_DELAY_MS;
 }
 
-export const OperationProgressBar = memo(function OperationProgressBar() {
+const transferLabels: Record<string, string> = {
+  connecting: "连接中", receiving: "下载中", paused: "已暂停",
+  resuming: "正在尝试续传", continued: "正在续传", switching: "切换线路，尝试续传",
+  "confirm-switch": "进度已保留", "confirm-restart": "进度已保留",
+  retry: "连接中断", restarting: "重新下载中", changing: "处理中", verifying: "校验中",
+};
+
+function TransferControls({ op, refresh }: { op: ActiveDisplayOperation; refresh: () => Promise<void> }) {
+  const [error, setError] = useState(false);
+  const [pending, setPending] = useState(false);
+  const state = op.downloadState;
+  if (!op.id || !op.cancellable || !state || state === "changing" || state === "verifying") return null;
+  const control = (action: DownloadControl, title: string, primary = false) => (
+    <button type="button" className={`btn btn-sm${primary ? " btn-primary" : ""}`} disabled={pending}
+      onClick={async () => {
+        setPending(true);
+        setError(false);
+        try {
+          if (!await controlCatalogDownload(op.id!, action, op.revision ?? 0)) setError(true);
+          await refresh();
+        } catch { setError(true); }
+        finally { setPending(false); }
+      }}>{title}</button>
+  );
+  const restart = state === "confirm-restart";
+  const switching = state === "confirm-switch";
+  const waiting = state === "paused" || state === "retry";
+  const message = restart ? "所有可用线路均不支持续传。重新下载将清除已有进度，从 0% 开始。"
+    : switching ? "指定线路暂时无法续传。是否尝试同一安装包的其他线路？仅本次生效。"
+    : state === "retry" ? "部分线路暂时无法连接，已保留进度。请检查网络后重试。"
+    : state === "paused" ? "继续下载时将从已保存的位置尝试续传。" : null;
+  return (
+    <div className="op-download-controls" role={restart || switching ? "group" : undefined}
+      aria-label={restart ? "确认重新下载" : switching ? "确认切换线路" : undefined}>
+      {message && <div role="status" className={restart ? "inline-tip text-warn" : "inline-tip"}>{message}</div>}
+      <div className="card-actions mt-0">
+        {(restart || switching || waiting) && control("keep", "保留进度并停止")}
+        {restart ? control("restart", "从头重新下载") :
+          switching ? control("try-others", "尝试其他线路", true) :
+          waiting ? control("resume", "继续下载", true) : control("pause", "暂停下载")}
+      </div>
+      {error && <div className="inline-tip" role="alert">下载状态已变化，请核对进度后重试。</div>}
+    </div>
+  );
+}
+
+export const OperationProgressBar = memo(function OperationProgressBar({ downloads }: { downloads?: DownloadTaskActions }) {
   const { snapshot, refresh } = useOperationReattach();
   const [cancelResults, setCancelResults] = useState<Record<string, CancelOutcome | "failed">>({});
   const [revealedKeys, setRevealedKeys] = useState<Record<string, true>>({});
@@ -111,6 +161,8 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
         id: op.operationId,
         kind: op.operationKind,
         phase: op.phase,
+        revision: op.revision,
+        downloadState: op.downloadState,
         cancellable: op.cancellable,
         completedBytes: op.completedBytes,
         totalBytes: op.totalBytes,
@@ -124,6 +176,8 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
           id: p.operationId,
           kind: p.operationKind,
           phase: p.phase,
+          revision: p.revision,
+          downloadState: p.downloadState,
           cancellable: p.cancellable,
           completedBytes: p.completedBytes,
           totalBytes: p.totalBytes,
@@ -221,7 +275,13 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
   const visibleOperations = activeOperations.filter(
     (op) => getRevealDelayMs(op) === 0 || Boolean(revealedKeys[op.key]),
   );
-  if (visibleOperations.length === 0) return null;
+  const [collapsed, setCollapsed] = useState(false);
+  const count = (downloads?.paused.length ?? 0) + visibleOperations.filter(op => op.downloadState).length;
+  const needsChoice = visibleOperations.some(op => op.downloadState?.startsWith("confirm-") || op.downloadState === "retry");
+  useEffect(() => {
+    if (!count || needsChoice) setCollapsed(false);
+  }, [count, needsChoice]);
+  if (!count && !visibleOperations.length) return null;
 
   async function cancel(id: string) {
     try {
@@ -235,7 +295,17 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
 
   return (
     <>
+      {count > 0 && (
+        <button type="button" className="btn btn-sm op-tasks-toggle" aria-expanded={!collapsed}
+          onClick={() => setCollapsed(previous => !previous)}>
+          {collapsed ? "展开" : "收起"}下载任务（{count}）
+        </button>
+      )}
+      {!collapsed && downloads?.paused.map(task => (
+        <RestoredDownload key={taskKey(task)} downloads={downloads} task={task} />
+      ))}
       {visibleOperations.map((op) => {
+        if (collapsed && op.downloadState) return null;
         const label = (op.kind && kinds[op.kind]) || "当前操作";
         const queued = op.phase === "queued";
         const percent =
@@ -248,13 +318,13 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
           <section
             key={op.key}
             className="banner toast-item op-progress-toast"
-            data-level="info"
+            data-level={op.downloadState === "confirm-restart" ? "warning" : "info"}
             aria-label="操作进度"
           >
             <div className="op-progress-head">
               <div role="status" className="op-progress-status">
                 <span className="extension-title">
-                  {label} · {phases[op.phase]}
+                  {label} · {(op.downloadState && transferLabels[op.downloadState]) || phases[op.phase]}
                   {percent != null && ` ${percent}%`}
                 </span>
                 {percent != null && op.totalBytes != null && op.completedBytes != null && (
@@ -263,14 +333,14 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
                   </span>
                 )}
               </div>
-              {op.cancellable && op.id && (
+              {op.cancellable && op.id && !op.downloadState?.startsWith("confirm-") && op.downloadState !== "retry" && (
                 <BusyButton
                   busyKey={`cancel:${op.id}`}
                   className="btn btn-sm op-progress-cancel"
                   disabled={outcome !== undefined && outcome !== "failed"}
                   onAction={() => cancel(op.id!)}
                 >
-                  {outcome === "accepted" ? "已请求取消" : queued ? "取消排队" : "取消此操作"}
+                  {outcome === "accepted" ? "已请求取消" : queued ? "取消排队" : op.downloadState ? "取消并清除" : "取消此操作"}
                 </BusyButton>
               )}
             </div>
@@ -279,6 +349,7 @@ export const OperationProgressBar = memo(function OperationProgressBar() {
             ) : (
               <progress className="op-progress" aria-label={label} value={percent} max={100} />
             )}
+            {op.downloadState && (!outcome || outcome === "failed") && <TransferControls key={op.key} op={op} refresh={refresh} />}
             {outcome === "failed" && <div className="inline-tip">取消请求未能送达，请重试。</div>}
             {outcome === "past-boundary" && (
               <div className="inline-tip">当前操作已越过可取消阶段，请等待完成。</div>

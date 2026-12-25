@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { cleanDisplayPath } from "../../shared/format";
-import type { AllAppsScanReport, ClaudeInstallTrack } from "../../shared/ipc";
-import { maskUrlOrPathField } from "../../shared/privacy";
-import type { ClientKey } from "./clientMetadata";
+import type { AllAppsScanReport, ClientInstallTrack } from "../../shared/ipc";
+import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
 import type { LocalizationController } from "./useLocalization";
 
 interface ClaudeTrackNoticeProps {
   client?: ClientKey;
   inline?: boolean;
+  disabled?: boolean;
   privacyMode?: boolean;
   scan: AllAppsScanReport | null;
   actions: Pick<LocalizationController, "handleConfigureClaudeProtocol"> &
@@ -21,15 +21,20 @@ const PROGID_BY_CLIENT: Record<ClientKey, { scheme: string; progid: string }> = 
   antigravity: { scheme: "antigravity", progid: "CCA.AntigravityDesktop" },
 };
 
-function toChannelTrack(raw: string | undefined, installKind: string): ClaudeInstallTrack {
-  if (raw === "official") return "official";
-  if (raw === "store") return "store";
-  return installKind === "official-installer" ? "official" : "store";
+function toChannelTrack(track: string, kind: string): ClientInstallTrack | null {
+  switch (track) {
+    case "official": case "store": case "msix": case "portable":
+    case "system": case "windows-user": case "windows-user-alt": case "windows-system":
+      return track;
+    default:
+      return kind === "official-installer" ? "official" : null;
+  }
 }
 
 export function ClaudeTrackNotice({
   client = "claude",
   inline = false,
+  disabled = false,
   privacyMode = false,
   scan,
   actions,
@@ -45,12 +50,21 @@ export function ClaudeTrackNotice({
     return null;
   }
 
-  // Strictly 2-channel switcher (官网安装版 / 微软商店版) shown ONLY when Claude has both official & store.
-  const options = client === "claude" ? (scan.claudeInstallOptions ?? []) : [];
-  const hasMultipleChannels = client === "claude" && options.length > 1;
+  const name = CLIENT_DISPLAY_NAMES[client];
+  const options = scan[`${client}InstallOptions`] ?? [];
+  const hasMultipleChannels = options.length > 1;
+  const showVersions = new Set(options.map(item => item.appVersion)).size > 1;
 
-  const activeOption = options.find((item) => item.active);
-  const claudeActiveTrack = toChannelTrack(activeOption?.track, scan.claude.installKind);
+  async function switchTrack(track: ClientInstallTrack | null, settings = false) {
+    setDismissedByClient(prev => ({ ...prev, [client]: false }));
+    if (client === "claude") {
+      if (track === null || track === "official" || track === "store" || track === "portable" || track === "msix") {
+        await actions.handleConfigureClaudeProtocol(track, settings);
+      }
+    } else {
+      await actions.handleSyncClientProtocol?.(client, track, settings);
+    }
+  }
 
   const installKind = clientInfo.installKind;
 
@@ -78,19 +92,9 @@ export function ClaudeTrackNotice({
     return null;
   }
 
-  const distinctVersions = new Set(
-    options
-      .map((item) => item.appVersion?.trim())
-      .filter((v): v is string => Boolean(v)),
-  );
-  const showVersionOnPills = distinctVersions.size > 1;
-
   async function runProtocolConfirm() {
-    if (client === "claude") {
-      await actions.handleConfigureClaudeProtocol(claudeActiveTrack, true);
-    } else if (actions.handleSyncClientProtocol) {
-      await actions.handleSyncClientProtocol(client, null, true);
-    }
+    const active = options.find(item => item.active);
+    await switchTrack(client === "claude" && active ? toChannelTrack(active.track, active.installKind) : null, true);
   }
 
   const protocolTooltip = hasStoreRevertNotice
@@ -101,7 +105,7 @@ export function ClaudeTrackNotice({
     <aside
       className={inline ? "claude-track-inline" : "claude-track-floating"}
       aria-label={
-        client === "claude" ? "Claude 版本选择与登录回调设置" : `${protoMeta.scheme} 协议回调设置`
+        hasMultipleChannels ? `${name} 版本选择与登录回调设置` : `${protoMeta.scheme} 协议回调设置`
       }
       role="region"
     >
@@ -109,30 +113,26 @@ export function ClaudeTrackNotice({
         <div
           className="segmented-well claude-track-pills"
           role="group"
-          aria-label="选择 Claude 版本"
-          title="检测到多个 Claude 版本，不会删除任一版本或历史记录，切换时自动同步桌面快捷方式与登录回调"
+          aria-label={`选择 ${name} 版本`}
+          title="打开应用、汉化、检查更新和应用内插件跟随当前版本。共享配置会单独提示。"
         >
           {options.map((opt) => {
             const track = toChannelTrack(opt.track, opt.installKind);
             const versionText = opt.appVersion ? ` v${opt.appVersion}` : "";
-            const backingHint = opt.installKind === "portable" ? "（便携副本承载）" : "";
-            const safeRoot = maskUrlOrPathField(cleanDisplayPath(opt.installRoot), privacyMode);
-            const pillTitle = `${opt.label}${backingHint}${versionText} · ${safeRoot}`;
+            const safeRoot = privacyMode || !opt.installRoot ? "" : cleanDisplayPath(opt.installRoot);
+            const label = opt.label;
+            const pillTitle = `${label}${versionText}${safeRoot ? " · " + safeRoot : ""}`;
             return (
               <BusyButton
                 key={opt.track}
-                busyKey="claude:TrackProtocol"
+                busyKey={`${client}:TrackProtocol`}
                 className={`seg-tab claude-track-pill${opt.active ? " active" : ""}`}
                 aria-pressed={opt.active}
-                disabled={opt.active}
+                disabled={disabled || opt.active || !track || (client !== "claude" && !actions.handleSyncClientProtocol)}
                 title={pillTitle}
-                onAction={() => {
-                  setDismissedByClient((prev) => ({ ...prev, claude: false }));
-                  return actions.handleConfigureClaudeProtocol(track, false);
-                }}
+                onAction={() => switchTrack(track)}
               >
-                {opt.label}
-                {showVersionOnPills ? versionText : ""}
+                {label}{showVersions && versionText}
               </BusyButton>
             );
           })}
@@ -148,6 +148,7 @@ export function ClaudeTrackNotice({
           <BusyButton
             busyKey={`${client}:TrackProtocol`}
             className="claude-track-proto-btn"
+            disabled={disabled}
             title={protocolTooltip}
             onAction={runProtocolConfirm}
           >

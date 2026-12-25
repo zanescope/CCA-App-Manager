@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CcSwitchImportWarning } from "../features/connections/CcSwitchImportWarning";
+import type { DownloadTaskActions } from "./RestoredDownload";
 import { OperationProgressBar } from "./OperationProgressBar";
 import type { StatusNoticeOptions } from "./useWorkbench";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "../features/localization/clientMetadata";
@@ -113,12 +114,14 @@ function ToastNotification({
 }
 
 export function ToastStack({
+  downloads,
   notifications,
   privacyMode,
   extraSecrets,
   onDismiss,
   onRequestCloseClient,
 }: {
+  downloads?: DownloadTaskActions;
   notifications: WorkbenchNoticeItem[];
   privacyMode: boolean;
   extraSecrets: string[];
@@ -128,7 +131,7 @@ export function ToastStack({
   return (
     <div className="toast-stack" aria-label="系统通知" aria-live="polite">
       <CcSwitchImportWarning />
-      <OperationProgressBar />
+      <OperationProgressBar downloads={downloads} />
       {notifications.length > 2 && (
         <div className="toast-clear-row">
           <button

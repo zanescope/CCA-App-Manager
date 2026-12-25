@@ -57,6 +57,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const entries = Array.isArray(state.entries) ? state.entries : Object.values(state.entries || {});
   const artifacts = buildCatalogArtifacts({
     entries,
+    history: state.history,
     workerBaseUrl: args.workerBaseUrl,
     githubRepo: args.githubRepo,
     gitcodeRepo: args.gitcodeRepo,
