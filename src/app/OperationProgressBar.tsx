@@ -276,7 +276,10 @@ export const OperationProgressBar = memo(function OperationProgressBar({ downloa
     (op) => getRevealDelayMs(op) === 0 || Boolean(revealedKeys[op.key]),
   );
   const [collapsed, setCollapsed] = useState(false);
-  const count = (downloads?.paused.length ?? 0) + visibleOperations.filter(op => op.downloadState).length;
+  // Idle cards cover the version dialog's actions on the default Windows window.
+  // Keep running transfers and their cancel/retry prompts accessible.
+  const restored = downloads?.versionPickerOpen ? undefined : downloads;
+  const count = (restored?.paused.length ?? 0) + visibleOperations.filter(op => op.downloadState).length;
   const needsChoice = visibleOperations.some(op => op.downloadState?.startsWith("confirm-") || op.downloadState === "retry");
   useEffect(() => {
     if (!count || needsChoice) setCollapsed(false);
@@ -301,8 +304,8 @@ export const OperationProgressBar = memo(function OperationProgressBar({ downloa
           {collapsed ? "展开" : "收起"}下载任务（{count}）
         </button>
       )}
-      {!collapsed && downloads?.paused.map(task => (
-        <RestoredDownload key={taskKey(task)} downloads={downloads} task={task} />
+      {!collapsed && restored?.paused.map(task => (
+        <RestoredDownload key={taskKey(task)} downloads={restored} task={task} />
       ))}
       {visibleOperations.map((op) => {
         if (collapsed && op.downloadState) return null;

@@ -101,6 +101,9 @@ pub struct CatalogDownloadResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub msix_package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub msix_app_version: Option<String>,
     pub platform: String,
     pub installer_kind: InstallerKind,
     pub verified_path: String,
@@ -978,6 +981,9 @@ impl OperationCoordinator {
             ),
             app_id: single_source_entry.id,
             version: single_source_entry.version,
+            msix_app_version: msix_package_version
+                .as_ref()
+                .and_then(|_| crate::store_upgrade::archived_codex_app_version(&artifact.path)),
             msix_package_version,
             platform: single_source_entry.platform,
             installer_kind: single_source_entry.installer_kind,

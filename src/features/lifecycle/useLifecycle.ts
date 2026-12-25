@@ -105,6 +105,7 @@ export function useLifecycle({
   const [managedInstalls, setManagedInstalls] = useState<ManagedInstallRecord[]>([]);
   const [configHealth, setConfigHealth] = useState<ConfigHealthReport | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [versionPickerOpen, setVersionPickerOpen] = useState(false);
   const [acceptUnverifiedUpgrade, setAcceptUnverifiedUpgrade] = useState(false);
   const { beginBusy, endBusy, globalBusy, busyByClient, busyAction, isClientBusy } = useScopedBusy();
   const {
@@ -290,7 +291,8 @@ export function useLifecycle({
     busyByClient,
     isClientBusy,
     ...installer,
-    downloadTasks: { ...installer.downloadTasks, scan, isClientBusy, scanning },
+    setVersionPickerOpen,
+    downloadTasks: { ...installer.downloadTasks, scan, isClientBusy, scanning, versionPickerOpen },
     acceptUnverifiedUpgrade,
     ...cleanup,
     fetchedCatalog: catalog.fetchedCatalog,

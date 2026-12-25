@@ -54,7 +54,7 @@ export type CatalogAppKind = "desktop" | "cli";
 
 export type CatalogArtifactSummary = { actions: CatalogInstallActions, id: string, kind: CatalogAppKind, platform: string, version: string, installerKind: InstallerKind, sizeBytes: number, sha256: string, releaseNotesUrl: string | null, systemProductId?: string, binaryName: string | null, sources: Array<CatalogSourceInfo>, };
 
-export type CatalogDownloadResult = { actions: CatalogInstallActions, appId: string, version: string, msixPackageVersion?: string, platform: string, installerKind: InstallerKind, verifiedPath: string, exportedPath: string | null, fileName: string, sourceUrl: string, sizeBytes: number, sha256: string, resumedFromBytes: number, };
+export type CatalogDownloadResult = { actions: CatalogInstallActions, appId: string, version: string, msixPackageVersion?: string, msixAppVersion?: string, platform: string, installerKind: InstallerKind, verifiedPath: string, exportedPath: string | null, fileName: string, sourceUrl: string, sizeBytes: number, sha256: string, resumedFromBytes: number, };
 
 export type CatalogInstallActions = { portable: boolean, native: boolean, store: boolean, };
 
@@ -154,7 +154,7 @@ export type CodexPortableLaunchSpec = { installRoot: string, payloadRoot: string
 
 export type CodexRestoreResult = { journal: TxJournal, localeStatus: CodexLocaleRevertStatus, localeDetail: string, };
 
-export type CodexStorePackageVersions = { cachedPackageVersion: string, installedPackageVersion: string | null, installedAppVersion: string | null, };
+export type CodexStorePackageVersions = { cachedPackageVersion: string, cachedAppVersion?: string, installedPackageVersion: string | null, installedAppVersion: string | null, };
 
 export type CodexStoreUpgradeMethod = "mirror-msix-appx" | "already-up-to-date";
 

@@ -1,5 +1,5 @@
 import { LastChecked } from "./LastChecked";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { CatalogArtifactSummary } from "../../shared/ipc";
 import { ModalDialog } from "../../ui/ModalDialog";
@@ -66,6 +66,13 @@ export function useInstallerVersionDialog(lifecycle: LifecycleController | undef
   }
 
   const close = () => setTarget(null);
+  const setPickerOpen = lifecycle?.setVersionPickerOpen;
+  const visible = Boolean(target && lifecycle && !lifecycle.runningProcessPrompt);
+  useLayoutEffect(() => {
+    if (!visible || !setPickerOpen) return;
+    setPickerOpen(true);
+    return () => setPickerOpen(false);
+  }, [visible, setPickerOpen]);
   const versionDialog = target && lifecycle && !lifecycle.runningProcessPrompt && (
     <ModalDialog
       title={("client" in target ? CLIENT_DISPLAY_NAMES[target.client] : target.name) + " · 版本选择"}
@@ -130,7 +137,7 @@ function CatalogContent({
     () => (rawSources && rawSources.length > 0 ? rawSources : buildDefaultDownloadSources(null)),
     [rawSources],
   );
-  const activeSource = activeDownloadSource ?? allDownloadSources[0];
+  const activeSource = activeDownloadSource === undefined ? allDownloadSources[0] : activeDownloadSource;
 
   const detectedPlatform = detectCurrentPlatform(scan);
   const [platform, setPlatform] = useState<CatalogPlatform | null>(
@@ -143,8 +150,10 @@ function CatalogContent({
   const routeChanged = useRef(false);
   const routeFetch = useBusyAction("catalog:Fetch");
   const routeSelect = {
-    value: lifecycle.autoRoute ? "auto" : activeSource?.id ?? "",
-    options: routeOptions(allDownloadSources, privacyMode),
+    value: lifecycle.autoRoute ? "auto" : activeSource?.id ?? "signed-compatibility",
+    options: activeSource ? routeOptions(allDownloadSources, privacyMode) : [
+      { value: "signed-compatibility", label: "签名目录待就绪" }, ...routeOptions(allDownloadSources, privacyMode),
+    ],
     onChange(next: string) {
       routeChanged.current = Boolean(picker);
       selectDownloadSource(next === "auto" ? "" : next);
@@ -308,7 +317,9 @@ function CatalogContent({
           </div>
         )}
 
-        {picker && loading && (!fetchedCatalog || lifecycle.catalogFromDisk) ? (
+        {!activeSource ? (
+          <div className="surface-muted catalog-empty-strip" role="status">签名目录尚未就绪，请稍候或切换线路。</div>
+        ) : picker && loading && (!fetchedCatalog || lifecycle.catalogFromDisk) ? (
           <div className="surface-muted catalog-empty-strip" role="status">正在获取可用版本…</div>
         ) : !fetchedCatalog ? (
           <div className="surface-muted catalog-empty-strip">

@@ -9,9 +9,10 @@ import type {
   ManagedInstallRecord,
 } from "../../shared/ipc";
 import { type ClientKey } from "../localization/clientMetadata";
-import { isGitHubHostedUrl, type CatalogPlatform } from "./catalogSources";
+import { catalogItemKey, isGitHubHostedUrl, type CatalogPlatform } from "./catalogSources";
 
 export type ClientUpdateStatus =
+  | "version-mismatch"
   | "update-available"
   | "no-newer-mirror-package"
   | "up-to-date"
@@ -22,6 +23,15 @@ export type ClientUpdateStatus =
   | "not-in-catalog";
 
 export const NO_UPDATE_LABEL = "暂无更新";
+export const VERSION_MISMATCH_LABEL = "安装包与清单版本不符，请重新选择";
+
+// A four-part label identifies AppX, a three-part label identifies Electron.
+// Keep this exact comparison in sync with check_codex_version in the installer.
+export function mismatchedCodexVersion(entry: CatalogArtifactSummary, pkg?: string, app?: string) {
+  if (!isCodexStoreCatalogEntry(entry)) return;
+  const actual = isPackageVersion(entry.version) ? pkg : app;
+  return actual && actual !== entry.version ? actual : undefined;
+}
 
 export function hasNoClientUpdate(status?: ClientUpdateStatus | null): boolean {
   return status === "up-to-date" || status === "ahead" || status === "no-newer-mirror-package";
@@ -46,6 +56,7 @@ export interface ClientUpdateEvalOptions {
   managedInstalls?: ManagedInstallRecord[];
   confirmedUpToDateShas?: Partial<Record<ClientKey, string>>;
   cachedArtifacts?: CachedCatalogArtifact[];
+  downloadedArtifacts?: Record<string, CatalogDownloadResult>;
 }
 
 export interface AllClientUpdatesSummary {
@@ -468,6 +479,13 @@ export function evaluateClientUpdate(
     }
   }
 
+  const verified = cached?.codexStoreVersions;
+  const download = remoteEntry ? options?.downloadedArtifacts?.[catalogItemKey(remoteEntry.id, remoteEntry.version, remoteEntry.platform)] : undefined;
+  if (remoteEntry && ((verified && mismatchedCodexVersion(remoteEntry, verified.cachedPackageVersion, verified.cachedAppVersion)) ||
+      (matchesCatalogDownload(remoteEntry, download) && mismatchedCodexVersion(remoteEntry, download.msixPackageVersion, download.msixAppVersion)))) {
+    status = "version-mismatch";
+    versionNote = VERSION_MISMATCH_LABEL;
+  }
   const combinedVersionNote =
     versionNote ??
     (inAppVersion && installedPackageVersion
@@ -515,6 +533,10 @@ export function evaluateCatalogEntry(
     { ...options, installModes: { [client]: mode } });
   const cached = findCachedCatalogArtifact(entry, options?.cachedArtifacts);
   const status = catalogTargetStatus(entry, scan, info.status, mode, cached) ?? info.status;
+  if (status === "version-mismatch" || (matchesCatalogDownload(entry, downloaded) &&
+      mismatchedCodexVersion(entry, downloaded.msixPackageVersion, downloaded.msixAppVersion))) {
+    return { ...info, status: "version-mismatch", versionNote: VERSION_MISMATCH_LABEL };
+  }
   // The cache refresh is asynchronous. A package inspected during this action
   // may reveal that the release labelled as an update is already installed.
   if (mode === "system" && isCodexStoreCatalogEntry(entry) && matchesCatalogDownload(entry, downloaded) && downloaded.msixPackageVersion) {

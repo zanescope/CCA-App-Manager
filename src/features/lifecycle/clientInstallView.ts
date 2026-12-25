@@ -8,12 +8,13 @@ export function clientInstallView(lifecycle: LifecycleController | undefined, cl
   const target = lifecycle?.catalogTargets?.[client];
   const updateInfo = target === undefined ? lifecycle?.clientUpdates?.byClient?.[client] : target?.info;
   const active = activeInstallation(lifecycle?.scan ?? null, client);
-  const canInstall = !active?.ambiguousInstaller && active?.channel !== "store" && (target === undefined || (Boolean(target && !target.invalid && !target.pending) &&
+  const mismatch = updateInfo?.status === "version-mismatch";
+  const canInstall = !mismatch && !active?.ambiguousInstaller && active?.channel !== "store" && (target === undefined || (Boolean(target && !target.invalid && !target.pending) &&
     (updateInfo?.status === "not-installed" || updateInfo?.status === "update-available")));
   const cached = target
     ? lifecycle?.isCatalogArtifactCached?.(updateInfo?.remoteEntry)
     : lifecycle?.cachedUpdatesByClient?.[client];
-  const targetLabel = target === null ? "目标版本记录异常，请重新选择" : target
+  const targetLabel = mismatch ? updateInfo.versionNote : target === null ? "目标版本记录异常，请重新选择" : target
     ? `目标 v${target.version}` + (target.pending ? " 待核对，请刷新版本"
       : target.invalid ? " 已失效，请重新选择"
       : updateInfo?.status === "ahead" ? " 低于当前版本，请重新选择"

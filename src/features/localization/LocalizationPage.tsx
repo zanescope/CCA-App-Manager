@@ -294,7 +294,8 @@ export function LocalizationPage({
                   title={inAppVersion && inAppVersion !== localVersion
                     ? `MSIX 包 v${localVersion}（应用内版本 ${inAppVersion}）`
                     : updateInfo?.versionNote ?? undefined}>
-                  {channelLabel && channelLabel + " · "}已安装{localVersion ? ` v${localVersion}` : ""}
+                  {channelLabel && inAppVersion && inAppVersion !== localVersion
+                    ? channelLabel : (channelLabel ? channelLabel + " · " : "") + "已安装"}{localVersion ? ` v${localVersion}` : ""}
                   {hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
                   {inAppVersion && inAppVersion !== localVersion
                     ? `（应用内 ${inAppVersion}）`

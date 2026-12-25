@@ -22,7 +22,10 @@ function Harness({ step = false, sidebar, progress }) {
     onStatus: vi.fn(), getStatusGeneration: () => 0, clearOwnedStatus: () => {},
     refreshAuditLogs: async () => {},
   });
-  if (progress) return <OperationProgressBar downloads={lifecycle.downloadTasks} />;
+  if (progress) return <>
+    {step && <LocalizationPage actions={{}} lifecycle={lifecycle} privacyMode={false} scan={lifecycle.scan} renderDialogs={false} />}
+    <OperationProgressBar downloads={lifecycle.downloadTasks} />
+  </>;
   if (sidebar) {
     return <SidebarClientHeroCard client={sidebar} actions={{}} lifecycle={lifecycle} privacyMode={false}
       scan={lifecycle.scan} handleCodexPortableClone={vi.fn()} />;
@@ -153,6 +156,8 @@ test("Codex updates only the selected older portable root and recalls that copy'
   ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });
   await open();
   expect(lifecycle.clientUpdates.byClient.codex.status).toBe("update-available");
+  expect(card("codex").textContent).not.toContain("切换到系统版");
+  expect(button(card("codex"), "下载并更新")).toBeDefined();
   await act(async () => { expect(lifecycle.confirmCatalogTarget(entry("codex", "2.9.0", "a"), "portable")).toBe(true); });
   await act(async () => lifecycle.handleUpdateClient("codex"));
   expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(expect.objectContaining({
@@ -455,6 +460,38 @@ test.each(clients)("%s restores actual progress without a pinned version or auto
   expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
   expect(localStorage.getItem(TASKS_KEY)).toBeNull();
   expect(container.querySelector("progress")).toBeNull();
+});
+
+test("restored tasks leave picker actions accessible and return when the dialog closes", async () => {
+  ipc.catalogPartialBytes.mockResolvedValue(2500);
+  await open();
+  await pauseHistorical("claude");
+  await pauseHistorical("antigravity");
+  await remountTasks();
+  await act(async () => root.render(<Harness step progress />));
+  expect(container.querySelectorAll(".op-progress-toast")).toHaveLength(2);
+  await click(button(container, "版本选择"));
+  expect(dialog()).toBeTruthy();
+  expect(container.querySelectorAll(".op-progress-toast")).toHaveLength(0);
+  expect(container.querySelector(".op-tasks-toggle")).toBeNull();
+  await dismiss();
+  expect(container.querySelectorAll(".op-progress-toast")).toHaveLength(2);
+});
+
+test("a cold start waits for an explicitly selected signed catalog without falling back to mirror metadata", async () => {
+  const mirror = buildDefaultDownloadSources(null)[0];
+  saveCachedCatalogManifest(mirror.id, manifest(), mirror, Date.now());
+  localStorage.setItem("cca.ui.selectedCatalogSource.v1", "signed-compatibility");
+  await openPicker("codex", "2.8.0");
+  expect(lifecycle.activeDownloadSource).toBeNull();
+  expect(lifecycle.fetchedCatalog).toBeNull();
+  expect(dialog().textContent).toContain("签名目录尚未就绪");
+  await act(async () => lifecycle.handleOneClickInstallClient("codex"));
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+  expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
+  await act(async () => lifecycle.selectDownloadSource(mirror.id));
+  expect(lifecycle.fetchedCatalog?.manifestSha256).toBe(manifest().manifestSha256);
+  expect(card("codex")).toBeTruthy();
 });
 
 test("simultaneous saved tasks remain independent when one is removed", async () => {
@@ -855,6 +892,44 @@ test("one-click inspects the confirmed non-latest Codex cache entry before downl
   expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
   expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
   expect(ipc.launchVerifiedInstaller).not.toHaveBeenCalled();
+});
+
+test("a cached, mislabeled MSIX does not offer a portable update after startup", async () => {
+  ipc.scanAllApps.mockResolvedValue(codexCopies());
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([{
+    sha256: "b".repeat(64), sizeBytes: 5000,
+    codexStoreVersions: { cachedAppVersion: "2.7.0", cachedPackageVersion: "26.1215.2850.0" },
+  }]);
+  await open();
+  expect(lifecycle.clientUpdates.byClient.codex.status).toBe("version-mismatch");
+  expect(card("codex").textContent).toContain("安装包与清单版本不符");
+  expect(button(card("codex"), "下载并更新")).toBeUndefined();
+  await act(async () => lifecycle.handleOneClickInstallClient("codex"));
+  expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
+});
+
+test("a verified MSIX containing a different Electron release cannot be installed or pinned to either copy", async () => {
+  await openPicker("codex", "2.8.0");
+  const latest = lifecycle.fetchedCatalog.apps.find(app => app.id === "codex-desktop" && app.version === "2.10.0");
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValueOnce({
+    ...latest, appId: latest.id, fileName: "Codex.msix", msixPackageVersion: "26.1222.1000.0",
+    msixAppVersion: "2.8.1", verifiedPath: "staged", exportedPath: "downloaded",
+  });
+  await click(button(dialog(), "仅下载"));
+  expect(lifecycle.clientUpdates.byClient.codex.status).toBe("version-mismatch");
+  expect(dialog().textContent).toContain("版本不符，实际 v2.8.1");
+  expect(dialog().textContent).toContain("本机 MSIX v26.1221.1234.0");
+  for (const [channel, mode] of [["官方离线安装", "system"], ["便携安装", "portable"]]) {
+    await click(button(dialog(), channel));
+    expect(dialog().querySelector('input[value="2.10.0"]').disabled).toBe(true);
+    expect(lifecycle.confirmCatalogTarget(latest, mode)).toBe(false);
+  }
+  await dismiss();
+  expect(container.textContent).toContain("安装包与清单版本不符，请重新选择");
+  expect(button(container, "一键更新")).toBeUndefined();
+  expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
+  expect(ipc.importLocalCodexArchive).not.toHaveBeenCalled();
 });
 
 test("the verified MSIX version takes precedence over a higher advertised app version", async () => {

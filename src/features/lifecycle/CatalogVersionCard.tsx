@@ -13,7 +13,7 @@ import {
   catalogInstallActions, catalogVersionForDisplay, clientKeyForAppId, clientInstallations, compareVersions,
   defaultInstallMode, supportsInstallMode, type CatalogInstallMode, type InstallationChannel,
   evaluateCatalogEntry, findCachedCatalogArtifact, findCatalogEntry, isCodexStoreCatalogEntry, isCurrentHostPlatform,
-  matchesCatalogDownload, selectClientCatalogEntry, catalogDelivery,
+  matchesCatalogDownload, mismatchedCodexVersion, selectClientCatalogEntry, catalogDelivery,
 } from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
 
@@ -54,6 +54,13 @@ function updateFor(lifecycle: LifecycleController, entry: CatalogArtifactSummary
 
 function restriction(lifecycle: LifecycleController, entry: CatalogArtifactSummary, mode: CatalogInstallMode) {
   const status = updateFor(lifecycle, entry, mode)?.status;
+  if (status === "version-mismatch") {
+    const download = downloadFor(lifecycle, entry);
+    const versions = findCachedCatalogArtifact(entry, lifecycle.cachedArtifacts)?.codexStoreVersions;
+    const actual = mismatchedCodexVersion(entry, download?.msixPackageVersion ?? versions?.cachedPackageVersion,
+      download?.msixAppVersion ?? versions?.cachedAppVersion);
+    return actual ? "版本不符，实际 v" + actual : "版本不符";
+  }
   if (status === "ahead") return "低于当前版本";
   if (status === "up-to-date") return "当前版本";
   if (status === "no-newer-mirror-package") return "不高于当前版本";
@@ -149,7 +156,12 @@ export function CatalogVersionCard(props: Props) {
   const [draftChannel, setDraftChannel] = useState<InstallationChannel>();
   const windows = localDesktop && platform.startsWith("windows-");
   const preferred = desktop && selectClientCatalogEntry(desktop, { apps: entries }, platform as CatalogPlatform);
-  const active = desktop && localDesktop && !onChooseVersion ? activeInstallation(lifecycle.scan, desktop) : undefined;
+  // Compact rows use the selected copy too, unless the channel has no downloadable
+  // installer (e.g. Claude Store). In that case keep the guarded download fallback.
+  const current = desktop && localDesktop ? activeInstallation(lifecycle.scan, desktop) : undefined;
+  const active = !onChooseVersion || current?.channel === "system" ||
+    (current?.channel === "portable" && entries.some(entry => supportsInstallMode(entry, "portable")))
+    ? current : undefined;
   const defaultMode = active?.channel ?? target?.installMode ?? defaultInstallMode(preferred || entries[0]);
   const channel = windows && !onChooseVersion ? draftChannel ?? defaultMode : defaultMode;
   const mode = channel === "portable" ? "portable" : "system";
@@ -168,6 +180,7 @@ export function CatalogVersionCard(props: Props) {
   const downloadOnly = selected && !onChooseVersion && restriction(lifecycle, selected, mode);
   const showChannels = !onChooseVersion && windows && desktop;
   const allBlocked = !onChooseVersion && visible.length > 0 && visible.every(entry => restriction(lifecycle, entry, mode));
+  const mismatch = visible.some(entry => updateFor(lifecycle, entry, mode)?.status === "version-mismatch");
   return (
     <section className={onChooseVersion ? "catalog-item-card catalog-item-card--compact" : "catalog-item-card"} aria-label={name}>
       <div className="row-between">
@@ -205,7 +218,10 @@ export function CatalogVersionCard(props: Props) {
       )}
       {showChannels && visible.length > 0 && (
         <div className="catalog-context inline-tip" role="status">
-          {allBlocked ? "当前来源没有更高版本，仅可下载" : installationHint(showChannels, channel)}
+          {mismatch ? "清单与实际版本不符的包仅可下载，请切换线路或选择其他版本。" :
+            allBlocked ? "当前来源没有更高版本，仅可下载" : installationHint(showChannels, channel)}
+          {showChannels === "codex" && channel === "system" && local.system?.packageVersion &&
+            " · 本机 MSIX v" + local.system.packageVersion}
         </div>
       )}
       {!onChooseVersion && visible.length === 0 && (
@@ -270,7 +286,8 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                     : index === 0 && entries.length > 1 && <span className="status-badge status-missing">最新</span>}
                   {isTarget && <span className="status-badge status-ok">目标</span>}
                   {lifecycle.isCatalogArtifactCached?.(entry) && <span className="status-badge status-ok">已下载</span>}
-                  {!blocked && note && selected === entry && <span className="inline-tip">{note}</span>}
+                  {note && (selected === entry || (blocked && note.startsWith("MSIX v"))) &&
+                    <span className="inline-tip">{note}</span>}
                 </span>
                 <span className="inline-tip">{packageLabel(entry)} · {formatBytes(entry.sizeBytes)}</span>
               </label>
@@ -350,7 +367,7 @@ function PackageActions({
     <>
       {hostMatches && update && !installable && (
         <span className="inline-tip" role="status">
-          {restriction || (status === "ahead" ? "已安装更高版本，此版本仅可下载。" : status === "up-to-date" ? "当前版本已安装。" :
+          {status === "version-mismatch" ? update.versionNote : restriction || (status === "ahead" ? "已安装更高版本，此版本仅可下载。" : status === "up-to-date" ? "当前版本已安装。" :
             status === "no-newer-mirror-package" ? "该安装包未高于已安装版本。" : "此版本仅支持下载。")}
         </span>
       )}

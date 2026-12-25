@@ -66,6 +66,9 @@ pub struct InstalledStorePackage {
 #[serde(rename_all = "camelCase")]
 pub struct CodexStorePackageVersions {
     pub cached_package_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cached_app_version: Option<String>,
     pub installed_package_version: Option<String>,
     pub installed_app_version: Option<String>,
 }
@@ -88,6 +91,16 @@ pub(crate) fn codex_msix_package_version(path: &Path) -> Option<String> {
     Some(identity.version)
 }
 
+/// Use the same bounded ASAR reader as install preflight. A catalog release
+/// can point at a valid, signed MSIX containing a different Electron release.
+pub(crate) fn archived_codex_app_version(path: &Path) -> Option<String> {
+    let mut temp = tempfile::NamedTempFile::new().ok()?;
+    installer::archive::inspect_msix_with_app_asar(path, temp.as_file_mut()).ok()?;
+    let version = detect_local_app_version(temp.path().to_str(), None)?;
+    validate_codex_catalog_version(&version).ok()?;
+    Some(version)
+}
+
 pub(crate) fn cached_codex_store_versions(
     path: &Path,
     sha256: &str,
@@ -100,6 +113,7 @@ pub(crate) fn cached_codex_store_versions(
     let installed = driver.query_installed_store_codex().ok().flatten();
     Some(CodexStorePackageVersions {
         cached_package_version,
+        cached_app_version: archived_codex_app_version(path),
         installed_package_version: installed
             .as_ref()
             .map(|package| package.package_version.clone()),
@@ -775,6 +789,7 @@ mod tests {
             cached_codex_store_versions(&msix, &sha, &driver),
             Some(CodexStorePackageVersions {
                 cached_package_version: PACKAGE.into(),
+                cached_app_version: Some(RELEASE.into()),
                 installed_package_version: Some(PACKAGE.into()),
                 installed_app_version: Some(RELEASE.into()),
             })

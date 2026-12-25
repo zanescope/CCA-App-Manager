@@ -38,6 +38,8 @@ import {
   hasNoClientUpdate,
   isCurrentHostPlatform,
   matchesCatalogDownload,
+  mismatchedCodexVersion,
+  VERSION_MISMATCH_LABEL,
   NO_UPDATE_LABEL,
   normalizePathForCompare,
   catalogDelivery,
@@ -307,7 +309,7 @@ export function useArtifactInstall(deps: {
     const entry = catalog.fetchedCatalogRef.current?.apps.find(
       (item) => item.id === params.appId && item.version === params.version && item.platform === params.platform,
     );
-    if (!entry || !catalog.isCurrentCatalog(params, entry)) return;
+    if (!catalog.activeDownloadSource || !entry || !catalog.isCurrentCatalog(params, entry)) return;
     const sourceGen = catalog.sourceGeneration.current;
     const current = () =>
       sourceGen === catalog.sourceGeneration.current && catalog.isCurrentCatalog(params, entry);
@@ -329,7 +331,12 @@ export function useArtifactInstall(deps: {
       const key = catalogItemKey(result.appId, result.version, result.platform);
       catalog.setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
       void catalog.refreshCachedArtifacts();
-      setStatusMessage(`已下载 ${result.fileName}。`, noticeOpts);
+      const actual = mismatchedCodexVersion(entry, result.msixPackageVersion, result.msixAppVersion);
+      if (actual) {
+        setStatusMessage(`已下载，实际版本 v${actual}。${VERSION_MISMATCH_LABEL}。`, { ...noticeOpts, level: "warning" });
+      } else {
+        setStatusMessage(`已下载 ${result.fileName}。`, noticeOpts);
+      }
       await refreshAuditLogs(current);
     } catch (err) {
       if (current()) setStatusMessage(formatFailureBanner("下载安装包失败", err), noticeOpts);
@@ -453,7 +460,7 @@ export function useArtifactInstall(deps: {
     mirrorPrefix?: string | null;
     manualNode?: boolean;
   }) {
-    if (!catalog.isCurrentCatalog(params, params.entry)) return;
+    if (!catalog.activeDownloadSource || !catalog.isCurrentCatalog(params, params.entry)) return;
     const sourceGen = catalog.sourceGeneration.current;
     const client = clientKeyForAppId(params.entry.id);
     const target = client && catalog.targetsRef.current[client];
@@ -475,6 +482,10 @@ export function useArtifactInstall(deps: {
         return;
       }
       const targetStatus = currentEntryStatus(params.entry, undefined, mode);
+      if (targetStatus === "version-mismatch") {
+        setStatusMessage(VERSION_MISMATCH_LABEL, scopeOpt);
+        return;
+      }
       if (hasNoClientUpdate(targetStatus)) {
         setStatusMessage(targetStatus === "ahead"
           ? "本机已有较新版本。请使用「仅下载」保存所选安装包。"
@@ -520,6 +531,10 @@ export function useArtifactInstall(deps: {
       // Honor the selected delivery mode, even if inspection of the downloaded
       // artifact allows fewer actions than the catalog originally advertised.
       const verifiedStatus = currentEntryStatus(params.entry, result, mode);
+      if (verifiedStatus === "version-mismatch") {
+        setStatusMessage(VERSION_MISMATCH_LABEL, { ...scopeOpt, level: "warning" });
+        return;
+      }
       if (hasNoClientUpdate(verifiedStatus)) {
         setStatusMessage("安装包已下载。该版本不高于当前版本，已停止安装。", scopeOpt);
         return;
@@ -717,7 +732,9 @@ export function useArtifactInstall(deps: {
     const restriction = installRestriction(scan, client, task.mode);
     if (restriction) return restriction;
     const entry = findCatalogEntry(catalog.fetchedCatalog, task);
-    if (entry && hasNoClientUpdate(currentEntryStatus(entry, undefined, task.mode))) {
+    const status = entry && currentEntryStatus(entry, undefined, task.mode);
+    if (status === "version-mismatch") return VERSION_MISMATCH_LABEL;
+    if (hasNoClientUpdate(status)) {
       return "本机已安装相同或更高版本，只能下载。";
     }
   }
@@ -726,7 +743,11 @@ export function useArtifactInstall(deps: {
   async function resumeDownload(task: DownloadTask, downloadOnly: boolean, confirmedKey?: string) {
     const client = clientKeyForAppId(task.id);
     const source = catalog.activeDownloadSource;
-    if (!client || !source || !scan) return;
+    if (!client || !scan) return;
+    if (!source) {
+      setStatusMessage("签名目录尚未就绪，请稍后重试或在版本选择中切换线路。已保留下载进度。", { level: "warning" });
+      return;
+    }
     const mode = downloadOnly ? undefined : task.mode;
     const generation = catalog.sourceGeneration.current;
     const current = () => generation === catalog.sourceGeneration.current &&
@@ -758,8 +779,9 @@ export function useArtifactInstall(deps: {
       const delivery = catalogDelivery(entry, source.mirrorPrefix, catalog.preferDirectMsix, node);
       const common = { catalog: checked.rawCatalog, manifestSha256: checked.manifestSha256,
         ...delivery, manualNode: Boolean(node) };
+      const status = currentEntryStatus(entry, undefined, mode);
       if (mode && supportsInstallMode(entry, mode) && isCurrentHostPlatform(scan, entry.platform) &&
-          !installRestriction(scan, client, mode) && !hasNoClientUpdate(currentEntryStatus(entry, undefined, mode))) {
+          !installRestriction(scan, client, mode) && status !== "version-mismatch" && !hasNoClientUpdate(status)) {
         await handleInstallOrUpdateCatalogArtifact({ ...common, entry, installMode: mode });
       } else {
         if (mode) setStatusMessage("当前副本或版本不满足安装条件，本次仅继续下载。", { scope: client, level: "warning" });

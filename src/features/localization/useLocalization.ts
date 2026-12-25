@@ -297,8 +297,9 @@ export function useLocalization({
     if (!installRoot) return;
     const name = CLIENT_DISPLAY_NAMES[client];
     try {
-      await launchDesktopApp(client, installRoot);
-      setStatusMessage(`已打开 ${name}。`);
+      const report = await launchDesktopApp(client, installRoot);
+      setStatusMessage(report?.launchedPath?.startsWith("shell:AppsFolder")
+        ? `已请求 Windows 打开 ${name}。` : `已打开 ${name}。`);
       if (refreshAuditLogs) {
         await refreshAuditLogs();
       }

@@ -113,15 +113,17 @@ export function useInstallerCatalog(deps: {
     loadSelectedDownloadSourceId(),
   );
   const activeDownloadSource = useMemo(
-    () =>
-      (selectedSourceId
-        ? allDownloadSources.find((src) => src.id === selectedSourceId)
-        : undefined) ?? allDownloadSources[0],
+    () => {
+      // Compatibility metadata arrives after the first scan. An explicit
+      // signed selection must never briefly bind to a cached public mirror.
+      const selected = allDownloadSources.find(src => src.id === selectedSourceId);
+      return selected ?? (selectedSourceId === "signed-compatibility" ? null : allDownloadSources[0]);
+    },
     [allDownloadSources, selectedSourceId],
   );
 
   const initialCachedManifest = useMemo(
-    () => loadCachedCatalogManifest(activeDownloadSource?.id, activeDownloadSource),
+    () => activeDownloadSource && loadCachedCatalogManifest(activeDownloadSource.id, activeDownloadSource),
     [],
   );
   const fetchedCatalogRef = useRef(initialCachedManifest?.manifest ?? null);
@@ -240,8 +242,9 @@ export function useInstallerCatalog(deps: {
         managedInstalls,
         confirmedUpToDateShas,
         cachedArtifacts,
+        downloadedArtifacts,
       }),
-    [scan, fetchedCatalog, hostPlatform, targets, managedInstalls, confirmedUpToDateShas, cachedArtifacts],
+    [scan, fetchedCatalog, hostPlatform, targets, managedInstalls, confirmedUpToDateShas, cachedArtifacts, downloadedArtifacts],
   );
 
   const isCatalogArtifactCached = useCallback(
@@ -450,20 +453,21 @@ export function useInstallerCatalog(deps: {
   const backgroundFetch = useRef(fetchCatalogManifestInternal);
   backgroundFetch.current = fetchCatalogManifestInternal;
   useEffect(() => {
-    if (!scan || !activeDownloadSource || !checkedAt || deps.deferBackground || !fetchedCatalog) return;
+    const source = activeDownloadSource;
+    if (!scan || !source || !checkedAt || deps.deferBackground || !fetchedCatalog) return;
     let done = false;
     let scheduledAt = fetchSeq.current;
     let timer: number;
-    async function check() {
+    const check = async () => {
       if (done || deferBackground.current || catalogKey.current !== activeSourceKey) return;
       // If a manual operation started while this timer was pending, let it finish.
       if (scheduledAt === fetchSeq.current && !installFetch.current) {
-        const result = await backgroundFetch.current(activeDownloadSource, undefined, "background");
+        const result = await backgroundFetch.current(source, undefined, "background");
         if (result.manifest) return;
       }
       scheduledAt = fetchSeq.current;
       if (!done) timer = window.setTimeout(check, 15 * 60 * 1000);
-    }
+    };
     timer = window.setTimeout(check, Math.max(0, checkedAt + CATALOG_TTL_MS - Date.now()));
     return () => { done = true; window.clearTimeout(timer); };
   }, [checkedAt, activeSourceKey, fetchedCatalog, Boolean(scan), deps.deferBackground]);
@@ -478,6 +482,7 @@ export function useInstallerCatalog(deps: {
     }).byClient[client];
     const active = activeInstallation(scan, client);
     const result = info.status === "update-available" ? (info.latestVersion ? "可更新至 v" + info.latestVersion : "有更新，安装前将核对包版本")
+      : info.status === "version-mismatch" ? info.versionNote
       : hasNoClientUpdate(info.status) ? NO_UPDATE_LABEL : "暂无可用的更新包";
     setStatusMessage([info.displayName, active?.label, result].filter(Boolean).join(" · "), { scope: client });
   }

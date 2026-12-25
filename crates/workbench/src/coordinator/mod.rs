@@ -535,7 +535,7 @@ impl OperationCoordinator {
                     after_sha256: None,
                     backup_path: None,
                     files: vec![],
-                    note: format!("已通过微软商店入口打开 {app}（{aumid}）"),
+                    note: format!("已向 Windows 发送启动请求 {app}（{aumid}）"),
                 });
                 return Ok(LaunchDesktopAppReport {
                     app: app.to_string(),
