@@ -133,6 +133,128 @@ fn verify_binding_matches_existing(
     Ok(())
 }
 
+/// The publication marker is the authority on whether a reservation is live.
+/// The index is written *before* the marker while managed-installs.lock is held.
+/// A crash before marker publication, or a rollback removing it, frees the ID.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reservation {
+    install_id: String,
+    root_id: String,
+    tx_id: String,
+}
+
+fn reservation_path(shared: &SharedStateRoot, id: &str) -> Result<PathBuf> {
+    tx_engine::validate_id(id)?;
+    let hash = tx_engine::sha256_hex(id.as_bytes());
+    Ok(tx_engine::checked_path(
+        &shared.base_dir().join(format!("publish-{hash}.json")),
+    )?)
+}
+
+fn check_reservation(
+    shared: &SharedStateRoot,
+    id: &str,
+    requested: Option<(&str, &Path)>,
+) -> Result<()> {
+    let index = reservation_path(shared, id)?;
+    if !index.try_exists()? {
+        return Ok(());
+    }
+    let held: Reservation = serde_json::from_slice(&fs::read(index)?)?;
+    if held.install_id != id || !tx_engine::is_sha256_hex(&held.root_id) {
+        return Err(InstallerError::ManualReviewRequired(
+            "安装预约记录无效。".into(),
+        ));
+    }
+    let marker = tx_engine::checked_path(
+        &shared
+            .base_dir()
+            .join(&held.root_id)
+            .join("dir-publish.json"),
+    )?;
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    let journal = crate::portable_publish::DirPublishJournal::decode(&fs::read(marker)?)?;
+    if journal.install_id != id {
+        // A later publish under the same physical lock superseded this marker.
+        return Ok(());
+    }
+    if journal.tx_id != held.tx_id
+        || tx_engine::canonical_install_root_id(Path::new(&journal.dest_root))?.1 != held.root_id
+    {
+        return Err(InstallerError::ManualReviewRequired(
+            "安装预约与恢复日志不匹配。".into(),
+        ));
+    }
+    if let Some((app, root)) = requested {
+        if app == journal.app_id && tx_engine::canonical_install_root_id(root)?.1 == held.root_id {
+            return Ok(());
+        }
+    }
+    Err(InstallerError::InstallIdConflict(format!(
+        "安装标识 {id} 已由事务 {} 预约。",
+        held.tx_id
+    )))
+}
+
+pub(crate) fn reserve_publication(
+    lock: &tx_engine::TargetLockGuard,
+    journal: &crate::portable_publish::DirPublishJournal,
+) -> Result<()> {
+    let parent = lock
+        .install_state_dir()
+        .parent()
+        .ok_or_else(|| InstallerError::UnsafePath("无效的安装状态目录。".into()))?;
+    let shared = SharedStateRoot::with_base_dir(parent.to_owned());
+    let file = registry_lock(&shared)?;
+    check_reservation(&shared, &journal.install_id, None)?;
+    if let Some(existing) = get_managed_install(&shared, &journal.install_id)? {
+        verify_binding_matches_existing(
+            &existing,
+            &journal.app_id,
+            CatalogAppKind::Desktop,
+            InstallerKind::PortableZip,
+            lock.install_root(),
+            None,
+            None,
+        )?;
+    }
+    let binding = Reservation {
+        install_id: journal.install_id.clone(),
+        root_id: lock.root_id().into(),
+        tx_id: journal.tx_id.clone(),
+    };
+    write_atomic_json(
+        &reservation_path(&shared, &journal.install_id)?,
+        &binding,
+        &journal.tx_id,
+    )?;
+    write_atomic_json(
+        &lock.install_state_dir().join("dir-publish.json"),
+        journal,
+        &format!("pub-{}", journal.tx_id),
+    )?;
+    drop(file);
+    Ok(())
+}
+
+fn registry_lock(shared: &SharedStateRoot) -> Result<fs::File> {
+    let dir = tx_engine::checked_path(shared.base_dir())?;
+    create_synced_directories(&dir)?;
+    let path = tx_engine::checked_path(&registry_lock_path(shared))?;
+    tx_engine::checked_path(&registry_path(shared))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    tx_engine::lock_file(&file)?;
+    Ok(file)
+}
+
 /// Verify under the exclusive registry lock (`managed-installs.lock`) that `install_id`
 /// is NOT already bound to a different app, install kind/method, physical root, CLI binary,
 /// or native system product.
@@ -147,14 +269,8 @@ pub fn verify_managed_install_binding(
     binary_path: Option<&Path>,
     system_product_id: Option<&str>,
 ) -> Result<()> {
-    create_synced_directories(shared.base_dir())?;
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(registry_lock_path(shared))?;
-    lock_file.lock()?;
+    let lock_file = registry_lock(shared)?;
+    check_reservation(shared, install_id, Some((app_id, install_root)))?;
 
     let path = registry_path(shared);
     if path.is_file() {
@@ -185,14 +301,12 @@ pub fn upsert_managed_install(
     shared: &SharedStateRoot,
     mut record: ManagedInstallRecord,
 ) -> Result<()> {
-    create_synced_directories(shared.base_dir())?;
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(registry_lock_path(shared))?;
-    lock_file.lock()?;
+    let lock_file = registry_lock(shared)?;
+    check_reservation(
+        shared,
+        &record.install_id,
+        Some((&record.app_id, &record.install_root)),
+    )?;
 
     let path = registry_path(shared);
     let mut reg = if path.is_file() {
@@ -233,14 +347,8 @@ pub fn remove_managed_install(
     shared: &SharedStateRoot,
     install_id: &str,
 ) -> Result<Vec<ManagedInstallRecord>> {
-    create_synced_directories(shared.base_dir())?;
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(registry_lock_path(shared))?;
-    lock_file.lock()?;
+    let lock_file = registry_lock(shared)?;
+    check_reservation(shared, install_id, None)?;
 
     let path = registry_path(shared);
     let mut reg = if path.is_file() {
@@ -254,4 +362,72 @@ pub fn remove_managed_install(
     let remaining = reg.records;
     drop(lock_file);
     Ok(remaining)
+}
+
+#[test]
+fn interrupted_publication_reserves_install_id_until_the_journal_is_settled() {
+    use crate::portable_publish::{
+        begin_directory_staging, DirPublishJournal, DirPublishPhase, PublishKind,
+    };
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(tx_engine::next_tx_id("reservation-test"));
+    fs::create_dir(&base).unwrap();
+    let shared = SharedStateRoot::with_base_dir(base.join("state"));
+    let root = base.join("dest");
+    let lock = shared
+        .try_acquire_lock(&root, "first", "publish", "portable")
+        .unwrap();
+    let journal = DirPublishJournal {
+        schema_version: 2,
+        publish_kind: Some(PublishKind::PortableZipInstall),
+        tx_id: "publish".into(),
+        install_id: "first-copy".into(),
+        app_id: "codex".into(),
+        version: "1.2".into(),
+        artifact_sha256: "a".repeat(64),
+        provenance: ManifestProvenance::TrustedPinnedDigest {
+            source_label: "fixture".into(),
+            manifest_sha256: "b".repeat(64),
+        },
+        phase: DirPublishPhase::Staging,
+        dest_root: root.display().to_string(),
+        staging_dir: tx_engine::tx_scoped_sibling_path(&root, "publish", "new")
+            .display()
+            .to_string(),
+        old_backup_dir: tx_engine::tx_scoped_sibling_path(&root, "publish", "old")
+            .display()
+            .to_string(),
+        had_previous_install: false,
+        expected_new_fingerprint: None,
+        previous_old_fingerprint: None,
+        record_persisted: false,
+        audit_committed: false,
+        preserved_user_files_dir: None,
+        verified_store_credential: None,
+    };
+    begin_directory_staging(&lock, &journal).unwrap();
+    let marker = lock.install_state_dir().join("dir-publish.json");
+    drop(lock);
+    let verify = |dest: &Path| {
+        verify_managed_install_binding(
+            &shared,
+            "first-copy",
+            "codex",
+            CatalogAppKind::Desktop,
+            InstallerKind::PortableZip,
+            dest,
+            None,
+            None,
+        )
+    };
+    assert!(matches!(
+        verify(&base.join("other")),
+        Err(InstallerError::InstallIdConflict(_))
+    ));
+    verify(&root).unwrap();
+    fs::remove_file(marker).unwrap();
+    verify(&base.join("other")).unwrap();
+    fs::remove_dir_all(base).unwrap();
 }

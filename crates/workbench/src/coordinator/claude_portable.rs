@@ -423,20 +423,16 @@ impl OperationCoordinator {
         };
         let tx_id = tx_engine::next_tx_id(op_action);
         let phase = self.enter_install_operation("claude", &checked_dest, op_action, &tx_id)?;
-        let lock = self.shared_state.try_acquire_lock(
-            &checked_dest,
-            &self.flavor_id,
-            &tx_id,
-            op_action,
-        )?;
-
         let protected = super::connections::claude_desktop_homes()
             .into_iter()
             .chain(super::connections::claude_code_home())
             .collect::<Vec<_>>();
-        let _parents = installer::portable_publish::lock_publish_parents(
+        let (lock, _parents) = installer::portable_publish::lock_publish_parents(
             &self.shared_state,
-            &lock,
+            &checked_dest,
+            &self.flavor_id,
+            &tx_id,
+            op_action,
             protected.iter().map(PathBuf::as_path),
         )?;
         self.finalize_terminal_journals_under_lock(&lock, "claude-portable-wal-finalize")?;

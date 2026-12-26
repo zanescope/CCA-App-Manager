@@ -615,7 +615,7 @@ pub fn begin_directory_staging(lock: &TargetLockGuard, journal: &DirPublishJourn
     if let Some(parent) = stage.parent() {
         create_synced_directories(parent)?;
     }
-    write_atomic_json(&marker, journal, &format!("pub-{}", journal.tx_id))?;
+    crate::records::reserve_publication(lock, journal)?;
     if let Err(err) = fs::create_dir(&stage) {
         // Creation failed. This operation does not own anything at this path.
         remove_marker(&marker)?;
@@ -1197,19 +1197,19 @@ pub fn publish_portable_zip_install_with_cleanup(
     )
 }
 
-/// Acquire protected container locks in the same child-then-parent order for every directory source.
+/// Resolve the destination and every enclosing protected directory as a set.
+/// All publication paths use the same acquisition order as localization and cleanup.
 pub fn lock_publish_parents<'a>(
     shared: &SharedStateRoot,
-    lock: &TargetLockGuard,
+    dest: &Path,
+    flavor_id: &str,
+    tx_id: &str,
+    action: &str,
     protected_user_data: impl IntoIterator<Item = &'a Path>,
-) -> Result<Vec<TargetLockGuard>> {
-    let dest = lock.install_root();
-    // P1-A: Refuse installation or upgrade whenever ANY protected user-data directory (e.g. CODEX_HOME)
-    // equals or lies inside `dest`, so upgrading can NEVER wipe user config or chat history!
-    // Conversely, if `dest` lives STRICTLY INSIDE a protected parent directory (e.g. `<codex_home>/zh-cn-patched`),
-    // also lock that parent container AFTER `dest` (fixed child -> parent lock order) so a concurrent L4
-    // uninstall of `codex_home` can NEVER race with publishing into it!
-    let mut enclosing_parents: Vec<(String, PathBuf)> = Vec::new();
+) -> Result<(TargetLockGuard, Vec<TargetLockGuard>)> {
+    let (physical, id) = tx_engine::canonical_install_root_id(dest)?;
+    let mut resources = vec![physical.clone()];
+    let dest = physical.as_path();
     for protected in protected_user_data {
         if path_contains_or_equals(dest, protected) {
             return Err(InstallerError::PreconditionFailed(format!(
@@ -1219,22 +1219,15 @@ pub fn lock_publish_parents<'a>(
             )));
         }
         if path_contains_or_equals(protected, dest) {
-            enclosing_parents.push((normalize_path_key(protected), protected.to_path_buf()));
+            resources.push(protected.to_path_buf());
         }
     }
-    enclosing_parents.sort_by(|a, b| a.0.cmp(&b.0));
-    enclosing_parents.dedup_by(|a, b| a.0 == b.0);
-    let mut enclosing_parent_locks = Vec::with_capacity(enclosing_parents.len());
-    for (_, parent_dir) in enclosing_parents {
-        enclosing_parent_locks.push(shared.try_acquire_lock(
-            &parent_dir,
-            &lock.owner().flavor_id,
-            &lock.owner().tx_id,
-            "portable-publish-parent",
-        )?);
-    }
-
-    Ok(enclosing_parent_locks)
+    let mut locks = shared.acquire_ordered_locks(&resources, flavor_id, tx_id, action)?;
+    let index = locks
+        .iter()
+        .position(|l| l.root_id() == id)
+        .ok_or_else(|| InstallerError::UnsafePath("安装目标在获取锁期间发生变化。".into()))?;
+    Ok((locks.remove(index), locks))
 }
 
 /// Both clone and archive publication must respect an interrupted uninstall or WAL.
@@ -1333,14 +1326,15 @@ pub fn publish_portable_zip_controlled_with_hooks(
     }
 
     // Acquire TargetLock on `dest_root` BEFORE creating the directory (Suite E-#4)!
-    let lock = shared.try_acquire_lock(dest_root, flavor_id, tx_id, "portable-zip-publish")?;
-    let dest = checked_path(lock.install_root())?;
-
-    let _parent_locks = lock_publish_parents(
+    let (lock, _parent_locks) = lock_publish_parents(
         shared,
-        &lock,
+        dest_root,
+        flavor_id,
+        tx_id,
+        "portable-zip-publish",
         protected_user_data.iter().map(PathBuf::as_path),
     )?;
+    let dest = checked_path(lock.install_root())?;
     ensure_directory_publish_ready(&lock, begin_publication)?;
     if lock
         .install_state_dir()

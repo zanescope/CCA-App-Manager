@@ -695,7 +695,7 @@ fn finalize_uninstall_tx(
     marker: &Path,
     mut jrn: UninstallTxJournal,
     path_store: Option<&dyn PathEnvStore>,
-    flavor_id: &str,
+    path_lock: Option<&TargetLockGuard>,
     audit_sink: &dyn AuditSink,
     post_audit_hook: Option<&dyn Fn() -> Result<()>>,
     fault: UninstallFault,
@@ -740,12 +740,11 @@ fn finalize_uninstall_tx(
                 .filter(|r| r.install_id != jrn.install_id)
                 .collect();
             jrn.removed_path_entries = reconcile_path_entries_after_removal(
-                shared,
+                path_lock.ok_or_else(|| InstallerError::UnsafePath("共享 PATH 未加锁。".into()))?,
                 &jrn.owned_path_entries,
                 &remaining,
                 store,
                 &jrn.tx_id,
-                flavor_id,
             )?;
         }
         jrn.path_cleaned = true;
@@ -821,26 +820,28 @@ fn finalize_uninstall_tx(
 
 fn acquire_l4_deletion_locks(
     shared: &SharedStateRoot,
-    install_lock: &TargetLockGuard,
-    items: &[UninstallPlanItem],
+    plan: &UninstallPlan,
+    include_path: bool,
     tx_id: &str,
     flavor_id: &str,
-) -> Result<Vec<TargetLockGuard>> {
-    let install_key = normalize_path_key(install_lock.install_root());
-    let mut l4_dirs: Vec<(String, PathBuf)> = items
-        .iter()
-        .filter(|i| i.tier == UninstallTier::L4UserDataAndChats && i.will_remove)
-        .map(|i| (normalize_path_key(&i.path), i.path.clone()))
-        .filter(|(k, _)| k != &install_key)
-        .collect();
-    l4_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    l4_dirs.dedup_by(|a, b| a.0 == b.0);
-
-    let mut guards = Vec::with_capacity(l4_dirs.len());
-    for (_, dir) in l4_dirs {
-        guards.push(shared.try_acquire_lock(&dir, flavor_id, tx_id, "uninstall-l4")?);
+) -> Result<(TargetLockGuard, Vec<TargetLockGuard>)> {
+    let mut resources = vec![plan.install_root.clone()];
+    resources.extend(
+        plan.items
+            .iter()
+            .filter(|i| i.tier == UninstallTier::L4UserDataAndChats && i.will_remove)
+            .map(|i| i.path.clone()),
+    );
+    if include_path {
+        resources.push(crate::cli_manager::path_lock_resource(shared));
     }
-    Ok(guards)
+    let mut guards = shared.acquire_ordered_locks(&resources, flavor_id, tx_id, "uninstall")?;
+    let (_, target) = tx_engine::canonical_install_root_id(&plan.install_root)?;
+    let index = guards
+        .iter()
+        .position(|lock| lock.root_id() == target)
+        .ok_or_else(|| InstallerError::UnsafePath("卸载目录在加锁期间发生变化。".into()))?;
+    Ok((guards.remove(index), guards))
 }
 
 fn ensure_no_pending_mutation(lock: &TargetLockGuard) -> Result<()> {
@@ -940,8 +941,21 @@ pub fn execute_uninstall_plan_with_hooks(
         return Err(InstallerError::L4ConfirmationRequired);
     }
 
-    // P1-E: Acquire the target lock FIRST, then re-read `ManagedInstallRecord` strictly INSIDE the lock!
-    let lock = shared.try_acquire_lock(&plan.install_root, flavor_id, tx_id, "uninstall")?;
+    // Acquire the complete preview set, then recheck the plan digest and
+    // ownership under these guards for both replay and a fresh operation.
+    let (lock, resources) =
+        acquire_l4_deletion_locks(shared, plan, path_store.is_some(), tx_id, flavor_id)?;
+    let path_lock = if path_store.is_some() {
+        let (_, key) =
+            tx_engine::canonical_install_root_id(&crate::cli_manager::path_lock_resource(shared))?;
+        let guard = resources
+            .iter()
+            .find(|guard| guard.root_id() == key)
+            .ok_or_else(|| InstallerError::UnsafePath("卸载目录与共享 PATH 资源重合。".into()))?;
+        Some(guard)
+    } else {
+        None
+    };
     let marker = uninstall_tx_marker(&lock);
 
     // P1-B & P1-C: If a previous uninstall attempt crashed, verify exact plan/tier match before replaying!
@@ -973,31 +987,21 @@ pub fn execute_uninstall_plan_with_hooks(
                 "当前提交的卸载计划与尚未完成的历史卸载事务范围不一致（可能存在 L4 或清理层级差异），已拒绝继续；请按原中断计划重新预览并确认恢复。".into(),
             ));
         }
-        let _l4_locks = if !existing.files_deleted {
+        if !existing.files_deleted {
             ensure_no_pending_mutation(&lock)?;
-            let locks = acquire_l4_deletion_locks(
-                shared,
-                &lock,
-                &existing.original_plan.items,
-                tx_id,
-                flavor_id,
-            )?;
             if let Some(guard) = pre_delete_guard {
                 guard()?;
             }
             verify_app_body(&existing.original_plan)?;
             verify_cli_binary(&existing.original_plan)?;
-            locks
-        } else {
-            Vec::new()
-        };
+        }
         return finalize_uninstall_tx(
             shared,
             &lock,
             &marker,
             existing,
             path_store,
-            flavor_id,
+            path_lock,
             audit_sink,
             post_audit_hook,
             fault,
@@ -1047,10 +1051,7 @@ pub fn execute_uninstall_plan_with_hooks(
 
     assert_no_preserved_user_data_overlap(&fresh_plan.items, &fresh_plan.preserved_user_data)?;
 
-    // Acquire exclusive locks on any L4 user-data directories slated for deletion (in fixed order
-    // AFTER `install_root`) and re-run the caller's `pre_delete_guard` strictly inside the held
-    // locks so no concurrent instance can publish a coexisting app into an L4 directory!
-    let _l4_locks = acquire_l4_deletion_locks(shared, &lock, &fresh_plan.items, tx_id, flavor_id)?;
+    // Every L4 path is bound to the just-revalidated digest and already locked.
     if let Some(guard) = pre_delete_guard {
         guard()?;
         verify_app_body(&fresh_plan)?;
@@ -1113,7 +1114,7 @@ pub fn execute_uninstall_plan_with_hooks(
         &marker,
         jrn,
         path_store,
-        flavor_id,
+        path_lock,
         audit_sink,
         post_audit_hook,
         fault,

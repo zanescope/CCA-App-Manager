@@ -406,8 +406,7 @@ impl OperationCoordinator {
             .truncate(false)
             .open(&lock_path)
             .map_err(|e| WorkbenchError::from(e).context("无法打开受管安装清单锁"))?;
-        lock_file
-            .lock()
+        tx_engine::lock_file(&lock_file)
             .map_err(|e| WorkbenchError::from(e).context("无法获取受管安装清单锁"))?;
 
         let reg_path = registry_file_path(&self.shared_state);
@@ -472,8 +471,7 @@ impl OperationCoordinator {
             .truncate(false)
             .open(&lock_path)
             .map_err(|e| WorkbenchError::from(e).context("无法打开受管安装清单锁"))?;
-        lock_file
-            .lock()
+        tx_engine::lock_file(&lock_file)
             .map_err(|e| WorkbenchError::from(e).context("无法获取受管安装清单锁"))?;
 
         let raw = fs::read(&reg_path)?;
@@ -1097,11 +1095,11 @@ impl OperationCoordinator {
         phase_guard.checkpoint()?;
         // This atomic metadata repair has its own quit guard. The subsequent patch still
         // needs a cancellable Preparing phase through bundle signing and verification.
-        let _backfill = self.operation_tracker.enter(
+        let _backfill = self.operation_tracker.try_enter(
             "codex-provenance-backfill",
             &lock.owner().tx_id,
             OperationPhase::Committing,
-        );
+        )?;
         electron_state::write_store_provenance(lock, &record)?;
         Ok(true)
     }
@@ -1203,16 +1201,12 @@ impl OperationCoordinator {
         let tx_id = tx_engine::next_tx_id("portable");
         let phase_guard =
             self.enter_install_operation("codex", &validated_dest, "codex-portable-clone", &tx_id)?;
-        let lock = self.shared_state.try_acquire_lock(
+        let (lock, _parent_locks) = installer::portable_publish::lock_publish_parents(
+            &self.shared_state,
             &validated_dest,
             &self.flavor_id,
             &tx_id,
             "codex-portable-clone",
-        )?;
-
-        let _parent_locks = installer::portable_publish::lock_publish_parents(
-            &self.shared_state,
-            &lock,
             self.codex_config_path.as_deref().and_then(Path::parent),
         )?;
         self.finalize_terminal_journals_under_lock(&lock, "portable-install-wal-finalize")?;

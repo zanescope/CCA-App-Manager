@@ -92,7 +92,7 @@ impl PathEnvStore for FilePathEnvStore {
     }
 }
 
-fn path_lock_resource(shared: &SharedStateRoot) -> PathBuf {
+pub(crate) fn path_lock_resource(shared: &SharedStateRoot) -> PathBuf {
     shared.base_dir().join("shared-user-path-resource")
 }
 
@@ -151,6 +151,31 @@ pub struct CliInstallOutcome {
     pub version: String,
     pub sha256: String,
     pub added_path_entry: bool,
+}
+
+fn lock_cli_resources(
+    shared: &SharedStateRoot,
+    bin: &Path,
+    flavor: &str,
+    tx: &str,
+    action: &str,
+) -> Result<(tx_engine::TargetLockGuard, tx_engine::TargetLockGuard)> {
+    let mut locks = shared.acquire_ordered_locks(
+        &[bin.to_owned(), path_lock_resource(shared)],
+        flavor,
+        tx,
+        action,
+    )?;
+    let (_, bin_id) = tx_engine::canonical_install_root_id(bin)?;
+    let index = locks
+        .iter()
+        .position(|lock| lock.root_id() == bin_id)
+        .ok_or_else(|| InstallerError::UnsafePath("CLI 安装目录在加锁期间发生变化。".into()))?;
+    let bin = locks.remove(index);
+    let path = locks
+        .pop()
+        .ok_or_else(|| InstallerError::UnsafePath("CLI 安装目录与共享 PATH 状态重合。".into()))?;
+    Ok((bin, path))
 }
 
 /// Install or upgrade a verified standalone CLI binary into `managed_bin_dir` and register
@@ -236,8 +261,8 @@ pub fn install_or_upgrade_cli_binary_with_fault(
     validate_id(tx_id)?;
     validate_id(binary_name)?;
 
-    // Fixed lock order: managed bin dir lock FIRST, shared user PATH lock SECOND.
-    let bin_lock = shared.try_acquire_lock(managed_bin_dir, flavor_id, tx_id, "cli-install")?;
+    let (bin_lock, path_lock) =
+        lock_cli_resources(shared, managed_bin_dir, flavor_id, tx_id, "cli-install")?;
     // Accept one-shot inputs such as a pipe. Pin the bytes while streaming into
     // a private regular file that stays owned by this lock through WAL staging.
     let scratch = tx_engine::LockedScratch::new(&bin_lock, "cli-install")?;
@@ -248,13 +273,6 @@ pub fn install_or_upgrade_cli_binary_with_fault(
             "CLI 二进制 SHA-256 不一致：期望 {expected_sha256}，实际 {actual_sha}"
         )));
     }
-
-    let path_lock = shared.try_acquire_lock(
-        &path_lock_resource(shared),
-        flavor_id,
-        tx_id,
-        "user-path-update",
-    )?;
 
     // P1-6b: Reconcile ALL pending/uncommitted CLI WAL journals strictly BEFORE inspecting disk or
     // writing anything! If a previous CLI write crashed mid-`Committing`, this rolls the binary
@@ -473,23 +491,15 @@ pub fn install_or_upgrade_cli_binary_with_fault(
 /// Remove a managed PATH entry ONLY if it was added by CCA AND zero remaining managed
 /// installations still reference the same directory (Suite E-#5).
 pub(crate) fn reconcile_path_entries_after_removal(
-    shared: &SharedStateRoot,
+    path_lock: &tx_engine::TargetLockGuard,
     removed_entries: &[OwnedPathEntry],
     remaining_records: &[ManagedInstallRecord],
     path_store: &dyn PathEnvStore,
     tx_id: &str,
-    flavor_id: &str,
 ) -> Result<Vec<PathBuf>> {
     if removed_entries.is_empty() {
         return Ok(Vec::new());
     }
-    let path_lock = shared.try_acquire_lock(
-        &path_lock_resource(shared),
-        flavor_id,
-        tx_id,
-        "user-path-reconcile",
-    )?;
-
     let mut current = path_store.read_entries()?;
     let mut ledger = load_owned_path_ledger(path_lock.install_state_dir())?;
     let mut ledger_changed = false;
@@ -550,8 +560,18 @@ pub fn uninstall_managed_cli(
         InstallerError::PreconditionFailed(format!("安装记录 {install_id} 缺少 CLI 二进制路径"))
     })?;
 
-    let bin_lock =
-        shared.try_acquire_lock(&record.install_root, flavor_id, tx_id, "cli-uninstall")?;
+    let (bin_lock, path_lock) = lock_cli_resources(
+        shared,
+        &record.install_root,
+        flavor_id,
+        tx_id,
+        "cli-uninstall",
+    )?;
+    if get_managed_install(shared, install_id)?.as_ref() != Some(&record) {
+        return Err(InstallerError::PreconditionFailed(
+            "CLI 安装记录已变化，请重新预览。".into(),
+        ));
+    }
     reconcile_cli_wal_under_lock(&bin_lock, audit_sink)?;
 
     // P1-7: Verify on-disk binary still matches our installed SHA-256 before deleting!
@@ -581,12 +601,11 @@ pub fn uninstall_managed_cli(
         .filter(|r| r.install_id != install_id)
         .collect();
     let removed_entries = reconcile_path_entries_after_removal(
-        shared,
+        &path_lock,
         &record.owned_path_entries,
         &remaining,
         path_store,
         tx_id,
-        flavor_id,
     )?;
     let _ = remove_managed_install(shared, install_id)?;
     Ok(removed_entries)

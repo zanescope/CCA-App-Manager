@@ -750,6 +750,50 @@ fn registry_lock_upsert_and_publish_recovery_reject_cross_root_install_id_rebind
         .contains("AfterNewRenamedBeforeNewPublishedJournal"));
     assert!(list_managed_installs(&shared).unwrap().is_empty());
 
+    // New publications reserve the ID even when the process is gone.
+    let competing = || {
+        publish_portable_zip_install(
+            &shared,
+            "shared-engine-id",
+            "demo",
+            "1.0.0",
+            &zip_a,
+            &sha_a,
+            ManifestProvenance::UserSuppliedLocal {
+                source_path: zip_a.clone(),
+                manifest_sha256: sha_a.clone(),
+            },
+            &dest_a,
+            &[],
+            "pub-a-normal",
+            "unlocked",
+            &audit,
+            None,
+            DirPublishFault::None,
+        )
+    };
+    assert!(matches!(
+        competing(),
+        Err(InstallerError::InstallIdConflict(_))
+    ));
+    assert!(!dest_a.exists());
+    assert!(list_managed_installs(&shared).unwrap().is_empty());
+    assert!(audit.snapshot().is_empty());
+
+    // Continue the original recovery regression against a pre-reservation
+    // installation: its v2 journal exists, but there is no reservation index.
+    let legacy_base = dir.join("legacy-shared");
+    let (_, b_state) = shared.install_dir_for(&dest_b).unwrap();
+    let legacy = SharedStateRoot::with_base_dir(legacy_base);
+    let (_, legacy_state) = legacy.install_dir_for(&dest_b).unwrap();
+    fs::create_dir_all(&legacy_state).unwrap();
+    fs::copy(
+        b_state.join("dir-publish.json"),
+        legacy_state.join("dir-publish.json"),
+    )
+    .unwrap();
+    let shared = legacy;
+
     // 2. A installs normally at `dest_a` with the SAME `install_id`.
     publish_portable_zip_install(
         &shared,

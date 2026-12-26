@@ -149,9 +149,8 @@ impl OperationCoordinator {
         })?;
         Ok(Some((text, sha)))
     }
-    /// Acquire the installation target lock FIRST and, for Codex operations sharing a
-    /// `config.toml`, immediately acquire the shared config directory lock SECOND (even when
-    /// the config parent directory does not yet exist on disk).
+    /// Resolve the installation and shared home before acquiring either lock.
+    /// Identical physical directories share one guard, including on first install.
     pub(super) fn acquire_install_and_shared_locks(
         &self,
         app: &str,
@@ -159,23 +158,43 @@ impl OperationCoordinator {
         tx_id: &str,
         operation: &str,
     ) -> Result<GuardedTargetLocks, WorkbenchError> {
-        let mut install =
-            self.shared_state
-                .try_acquire_lock(install_root, &self.flavor_id, tx_id, operation)?;
-        let codex_external_files = self.authorize_codex_external_files(&mut install, app)?;
-        let codex_config = if let Some((ref cfg_path, ref patch_path)) = codex_external_files {
-            if let Some(mut cfg_lock) =
-                self.try_acquire_codex_config_lock(install_root, cfg_path, tx_id, operation)?
-            {
-                cfg_lock.allow_external_file(cfg_path)?;
-                cfg_lock.allow_external_file(patch_path)?;
-                Some(cfg_lock)
-            } else {
-                None
+        let (physical, install_id) = tx_engine::canonical_install_root_id(install_root)?;
+        let mut resources = vec![physical];
+        if app == "codex" {
+            if let Some(raw) = &self.codex_config_path {
+                let cfg = self.path_guard.validate_allowed(raw)?;
+                let parent = cfg
+                    .parent()
+                    .ok_or_else(|| WorkbenchError::precondition("无效的 Codex 配置目录。"))?;
+                resources.push(parent.to_path_buf());
             }
-        } else {
-            None
-        };
+        }
+        let mut locks = self.shared_state.acquire_ordered_locks(
+            &resources,
+            &self.flavor_id,
+            tx_id,
+            operation,
+        )?;
+        let pos = locks
+            .iter()
+            .position(|lock| lock.root_id() == install_id)
+            .ok_or_else(|| WorkbenchError::precondition("安装目录在加锁前发生变化。"))?;
+        let mut install = locks.remove(pos);
+        let codex_external_files = self.authorize_codex_external_files(&mut install, app)?;
+        let mut codex_config = locks.pop();
+        if let Some((cfg, patch)) = &codex_external_files {
+            let parent = cfg
+                .parent()
+                .ok_or_else(|| WorkbenchError::precondition("无效的 Codex 配置目录。"))?;
+            let expected = tx_engine::canonical_install_root_id(parent)?.1;
+            if codex_config.as_ref().unwrap_or(&install).root_id() != expected {
+                return Err(WorkbenchError::precondition("配置目录在加锁期间发生变化。"));
+            }
+            if let Some(lock) = &mut codex_config {
+                lock.allow_external_file(cfg)?;
+                lock.allow_external_file(patch)?;
+            }
+        }
         Ok(GuardedTargetLocks {
             install,
             codex_config,
@@ -320,11 +339,11 @@ impl OperationCoordinator {
                 }
                 // Enter point-of-no-return `Committing` quit protection BEFORE `recover_journal_under_lock`
                 // transitions the WAL to `RollingBack` and writes restored preimages to disk!
-                let _recovery_phase_guard = self.operation_tracker.enter(
+                let _recovery_phase_guard = self.operation_tracker.try_enter(
                     "codex-shared-wal-recovery",
                     jrn.tx_id.clone(),
                     OperationPhase::Committing,
-                );
+                )?;
                 let _ = tx_engine::fault_injection::with(CrashPoint::None, || {
                     recover_journal_under_lock(cfg_lock, &jrn.tx_id, &self.audit_store, &|p| {
                         self.validate_recovery_path("codex", &jrn.tx_id, p)
@@ -489,36 +508,6 @@ impl OperationCoordinator {
         if can_clear {
             let _ = tx_engine::retry_transient_fs(|| fs::remove_file(&claim_path));
         }
-    }
-    pub(super) fn try_acquire_codex_config_lock(
-        &self,
-        install_root: &Path,
-        cfg_path: &Path,
-        tx_id: &str,
-        operation: &str,
-    ) -> Result<Option<TargetLockGuard>, WorkbenchError> {
-        let Some(cfg_parent) = cfg_path.parent() else {
-            return Ok(None);
-        };
-        let (_, install_id) = tx_engine::canonical_install_root_id(install_root)?;
-        let (_, cfg_id) = tx_engine::canonical_install_root_id(cfg_parent)?;
-        if install_id == cfg_id {
-            return Ok(None);
-        }
-        // The post-install rescan can still be refreshing the connection
-        // library when localization starts. Only wait on the shared home,
-        // never the install lock. Owner metadata can lag the OS lock.
-        self.shared_state
-            .acquire_lock_waiting_for(cfg_parent, &self.flavor_id, tx_id, operation, |owner| {
-                owner.is_none_or(|owner| {
-                    matches!(
-                        owner.operation.as_str(),
-                        "connection-library" | "connection-read"
-                    )
-                })
-            })
-            .map(Some)
-            .map_err(WorkbenchError::from)
     }
     /// M2.1: Full guarded Codex Desktop localization transaction:
     /// `PathGuard` -> `TargetLock` -> lock-inner re-read -> `ProcessGuard` -> verified `i18n-pack`

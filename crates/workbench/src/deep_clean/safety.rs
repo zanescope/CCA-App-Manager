@@ -230,6 +230,18 @@ pub(super) fn lock_targets(
             DeepCleanCategory::L1AppBody if item.kind == DeepCleanItemKind::Directory => {
                 targets.push(path.to_owned())
             }
+            DeepCleanCategory::L1AppBody if item.kind == DeepCleanItemKind::NativeUninstaller => {
+                let root = path
+                    .parent()
+                    .ok_or_else(|| WorkbenchError::precondition("卸载程序目录无效。"))?;
+                targets.push(root.to_owned());
+                targets.extend(
+                    dirs.detected_install_roots
+                        .iter()
+                        .filter(|copy| path_contains_or_equals(root, copy))
+                        .cloned(),
+                );
+            }
             DeepCleanCategory::L2ToolState => {
                 let root = dirs
                     .managed_install_roots
@@ -252,16 +264,12 @@ pub(super) fn lock_targets(
             _ => {}
         }
     }
-    targets.sort_by_key(|p| normalized_key(&p.to_string_lossy()));
-    targets.dedup_by_key(|p| normalized_key(&p.to_string_lossy()));
-    let mut locks = Vec::new();
-    for target in targets {
-        let lock =
-            coord
-                .shared_state
-                .try_acquire_lock(&target, &coord.flavor_id, tx, "deep-clean")?;
+    let locks =
+        coord
+            .shared_state
+            .acquire_ordered_locks(&targets, &coord.flavor_id, tx, "deep-clean")?;
+    for lock in &locks {
         check_state(lock.install_state_dir())?;
-        locks.push(lock);
     }
     Ok(locks)
 }
