@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { AdvancedSectionKey } from "../features/advanced/AdvancedToolsPage";
 import { availablePortalClients } from "../features/connections/ClientPortalPage";
-import { toTargetApp } from "../features/connections/clientIdentity";
+import { toPortalClient, toTargetApp } from "../features/connections/clientIdentity";
 import type { ClientKey } from "../features/localization/clientMetadata";
 import type { SidebarClientSubTab } from "../features/localization/SidebarAppManagementPage";
 import type { clientPortalForBuild } from "../shared/buildFlavor";
@@ -50,12 +50,7 @@ export function useWorkbenchNavigation(deps: {
 
   const openPortal = useCallback(
     (request: PendingConnectionImport) => {
-      const client =
-        request.client === "codex"
-          ? "codex"
-          : request.client === "claude-desktop"
-            ? "claude"
-            : null;
+      const client = request.client && toPortalClient(request.client);
       if (client && portal?.statusEnabled && availablePortalClients(portal).includes(client)) {
         setPortalEntry({ id: request.id, client });
         setAdvancedMounted(true);

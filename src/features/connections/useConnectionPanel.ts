@@ -190,6 +190,7 @@ export function useConnectionPanel({
   const retrySavedSwitch = useRef(false);
   const importStage = useRef<"new" | "previewRequested" | "confirming">("new");
   const lastStatus = useRef<ConnectionStatus | null>(null);
+  const pendingStatus = useRef<number | null>(null);
   const [phase, setPhase] = useState<ConnectionPanelPhase>(null);
   const [verifyWarning, setVerifyWarning] = useState<ConnectionVerifyWarning | null>(null);
 
@@ -260,19 +261,23 @@ export function useConnectionPanel({
 
   const readStatus = useCallback(
     async (source?: Event | "poll") => {
-      if (writeInFlight.current) return;
+      if (writeInFlight.current || (source === "poll" && pendingStatus.current !== null)) return;
       const id = ++readId.current;
+      pendingStatus.current = id;
       try {
         const result = await getConnectionStatus(client);
         if (id !== readId.current) return;
         const prior = lastStatus.current;
+        const routeChanged = prior && (
+          result.slot !== prior.slot ||
+          result.hasSavedProvider !== prior.hasSavedProvider ||
+          (result.savedProfileId != null && result.savedProfileId !== prior.savedProfileId) ||
+          (result.savedKeyHint != null && result.savedKeyHint !== prior.savedKeyHint)
+        );
         const recoveryChanged =
           result.recoveryPending !== (prior?.recoveryPending ?? false) ||
           (result.recoveryPending && prior?.canReturnOfficial === true && !result.canReturnOfficial);
-        if (
-          recoveryChanged ||
-          (prior && (result.slot !== prior.slot || result.hasSavedProvider !== prior.hasSavedProvider))
-        ) {
+        if (recoveryChanged || routeChanged) {
           invalidate();
           clearKey();
           setLastSavedId(null);
@@ -291,9 +296,8 @@ export function useConnectionPanel({
           resumeNeedsProfiles.current ||
           !prior ||
           recoveryChanged ||
-          prior.slot !== result.slot ||
-          prior.activeModel !== result.activeModel ||
-          prior.hasSavedProvider !== result.hasSavedProvider;
+          routeChanged ||
+          prior.activeModel !== result.activeModel;
         if (refreshLibrary && !pendingImport && !result.recoveryPending) {
           resumeNeedsProfiles.current = false;
           void refreshProfiles();
@@ -308,6 +312,8 @@ export function useConnectionPanel({
             error: true,
           });
         }
+      } finally {
+        if (pendingStatus.current === id) pendingStatus.current = null;
       }
     },
     [client, clearKey, invalidate, pendingImport, savedPortal, refreshProfiles],
@@ -390,10 +396,11 @@ export function useConnectionPanel({
   // A desktop plugin can change the route while the workbench stays in
   // view. Focus/explicit refresh still work even when the timer is suspended.
   useEffect(() => {
-    if (client !== "claude-desktop" || pendingImport || phase || preview || verifyWarning || mutating)
+    if (client === "claude-code" || pendingImport || phase || preview || verifyWarning || mutating)
       return;
     const timer = window.setInterval(() => {
-      if (document.hidden || !toolbarRef.current || toolbarRef.current.closest("[hidden]")) return;
+      if (document.hidden || document.visibilityState === "hidden" ||
+        !toolbarRef.current?.isConnected || toolbarRef.current.closest("[hidden]")) return;
       void readStatus("poll");
     }, 5000);
     return () => window.clearInterval(timer);
