@@ -6,6 +6,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -218,6 +219,7 @@ struct TrackedOperation {
     target_ids: Vec<String>,
     handoff_thread: Option<std::thread::ThreadId>,
     progress: OperationProgress,
+    delivery: Arc<Mutex<ProgressQueue>>,
     token: CancellationToken,
     download_commands: Option<tokio::sync::mpsc::UnboundedSender<DownloadAction>>,
     last_bytes_event: Option<std::time::Instant>,
@@ -236,6 +238,54 @@ pub(crate) enum DownloadAction {
 impl TrackedOperation {
     fn conflicts_with(&self, targets: &[String]) -> bool {
         self.target_ids.iter().any(|id| targets.contains(id))
+    }
+
+    // Enqueue in the same critical section that assigned the revision. A
+    // cancellation can wake a worker that drops its guard immediately.
+    fn enqueue(&self) -> ProgressDrain {
+        let mut queue = self.delivery.lock().unwrap_or_else(|p| p.into_inner());
+        queue.pending.push_back(self.progress.clone());
+        if queue.draining {
+            return ProgressDrain(None);
+        }
+        queue.draining = true;
+        ProgressDrain(Some(Arc::clone(&self.delivery)))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProgressQueue {
+    pending: VecDeque<OperationProgress>,
+    draining: bool,
+}
+
+// Only the first producer drains this operation's queue. It owns the queue
+// through the terminal Idle, even after removal from the active set. Nested
+// notifications append without waiting for a callback to return.
+struct ProgressDrain(Option<Arc<Mutex<ProgressQueue>>>);
+
+impl Iterator for ProgressDrain {
+    type Item = OperationProgress;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut queue = self.0.as_ref()?.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(progress) = queue.pending.pop_front() {
+            return Some(progress);
+        }
+        // Hand ownership back atomically with observing the queue empty.
+        queue.draining = false;
+        drop(queue);
+        self.0 = None;
+        None
+    }
+}
+
+impl Drop for ProgressDrain {
+    fn drop(&mut self) {
+        // If an observer unwinds, a future producer can resume the queue.
+        if let Some(queue) = self.0.take() {
+            queue.lock().unwrap_or_else(|p| p.into_inner()).draining = false;
+        }
     }
 }
 
@@ -336,14 +386,16 @@ impl OperationStateTracker {
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(observer));
     }
 
-    fn emit(&self, progress: OperationProgress) {
-        let observer = self
-            .progress_observer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(notify) = observer {
-            notify(progress);
+    fn emit(&self, events: ProgressDrain) {
+        for progress in events {
+            let observer = self
+                .progress_observer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(notify) = observer {
+                notify(progress);
+            }
         }
     }
 
@@ -365,9 +417,10 @@ impl OperationStateTracker {
         entry.token.cancel();
         entry.progress.cancellable = false;
         entry.progress.revision += 1;
-        let event = entry.progress.clone();
+        let queued = entry.progress.phase == OperationPhase::Queued;
+        let event = entry.enqueue();
         drop(active);
-        if event.phase == OperationPhase::Queued {
+        if queued {
             self.queue_changed.notify_all();
         }
         self.emit(event);
@@ -414,7 +467,7 @@ impl OperationStateTracker {
         }
         p.download_state = Some("changing".into());
         p.revision += 1;
-        let event = p.clone();
+        let event = entry.enqueue();
         drop(active);
         self.emit(event);
         true
@@ -543,16 +596,19 @@ impl OperationStateTracker {
             download_state: None,
         };
         let token = CancellationToken::new();
-        active.push(TrackedOperation {
+        let entry = TrackedOperation {
             guard_id,
             target_ids,
             handoff_thread: None,
-            progress: progress.clone(),
+            progress,
+            delivery: Arc::default(),
             token: token.clone(),
             download_commands: None,
             last_bytes_event: None,
             tx_id: tx_id.into(),
-        });
+        };
+        let event = entry.enqueue();
+        active.push(entry);
         drop(active);
         let guard = OperationPhaseGuard {
             tracker: self,
@@ -560,7 +616,7 @@ impl OperationStateTracker {
             was_queued: queued,
             token,
         };
-        self.emit(progress);
+        self.emit(event);
         self.notify_observer();
         Ok(guard)
     }
@@ -637,7 +693,7 @@ impl OperationStateTracker {
         entry.progress.completed_bytes = None;
         entry.progress.total_bytes = None;
         entry.progress.revision += 1;
-        let event = entry.progress.clone();
+        let event = entry.enqueue();
         drop(active);
         self.emit(event);
         self.notify_observer();
@@ -652,11 +708,11 @@ impl OperationStateTracker {
         let Some(index) = active.iter().position(|op| op.guard_id == guard_id) else {
             return;
         };
-        let removed = active.remove(index);
-        let mut event = removed.progress;
-        event.phase = OperationPhase::Idle;
-        event.cancellable = false;
-        event.revision += 1;
+        let mut removed = active.remove(index);
+        removed.progress.phase = OperationPhase::Idle;
+        removed.progress.cancellable = false;
+        removed.progress.revision += 1;
+        let event = removed.enqueue();
         drop(active);
         if !removed.target_ids.is_empty() {
             self.queue_changed.notify_all();
@@ -766,7 +822,7 @@ impl OperationPhaseGuard<'_> {
         p.completed_bytes = Some(completed);
         p.total_bytes = Some(total);
         p.revision += 1;
-        let event = p.clone();
+        let event = entry.enqueue();
         drop(active);
         self.tracker.emit(event);
     }
@@ -795,7 +851,7 @@ impl OperationPhaseGuard<'_> {
         }
         entry.last_bytes_event = Some(std::time::Instant::now());
         entry.progress.revision += 1;
-        let event = entry.progress.clone();
+        let event = entry.enqueue();
         drop(active);
         self.tracker.emit(event);
     }
@@ -812,6 +868,73 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn progress_preserves_cancel_before_idle_without_blocking_other_operations() {
+        let tracker = Arc::new(OperationStateTracker::new());
+        let weak = Arc::downgrade(&tracker);
+        let (started, blocked) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (events, received) = mpsc::channel();
+        tracker.set_progress_observer(move |op| {
+            if op.operation_kind == "old" && op.revision == 2 {
+                let snapshot = weak.upgrade().unwrap().snapshot();
+                assert_eq!(snapshot.progress.as_ref(), Some(&op));
+                started.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            events
+                .send((op.operation_kind, op.phase, op.revision, op.cancellable))
+                .unwrap();
+        });
+        let old = tracker.enter("old", "", OperationPhase::Verifying);
+        let id = tracker.snapshot().progress.unwrap().operation_id;
+        std::thread::scope(|scope| {
+            let cancel = scope.spawn(|| tracker.cancel(&id));
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(old);
+            assert!(!tracker.snapshot().busy);
+            let next = tracker.enter("next", "", OperationPhase::Verifying);
+            drop(next);
+            resume.send(()).unwrap();
+            assert_eq!(cancel.join().unwrap(), CancelOutcome::Accepted);
+        });
+        let events = received.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                ("old".into(), OperationPhase::Verifying, 1, true),
+                ("next".into(), OperationPhase::Verifying, 1, true),
+                ("next".into(), OperationPhase::Idle, 2, false),
+                ("old".into(), OperationPhase::Verifying, 2, false),
+                ("old".into(), OperationPhase::Idle, 3, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_observer_can_cancel_its_own_operation_without_reversing_revisions() {
+        let tracker = Arc::new(OperationStateTracker::new());
+        let weak = Arc::downgrade(&tracker);
+        let (events, received) = mpsc::channel();
+        tracker.set_progress_observer(move |op| {
+            if op.revision == 1 {
+                assert_eq!(
+                    weak.upgrade().unwrap().cancel(&op.operation_id),
+                    CancelOutcome::Accepted
+                );
+            }
+            events.send(op.revision).unwrap();
+        });
+        let guard = tracker.enter("verify", "", OperationPhase::Verifying);
+        assert!(guard.checkpoint().is_err());
+        drop(guard);
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [1, 2, 3]);
+    }
 
     #[test]
     fn update_exit_reservation_and_new_operations_are_mutually_exclusive() {
