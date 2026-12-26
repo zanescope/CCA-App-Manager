@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ConnectionSlot, PortalAccountStatus, SwitchPreview } from "../shared/ipc/generated";
+import type { ConnectionSlot, PortalAccountStatus, PortalClient, SwitchPreview } from "../shared/ipc/generated";
 
 export type LocalPortalContext = {
-  client: "codex" | "claude";
+  client: PortalClient;
   action: "account_status" | "switch_official" | "switch_saved_provider";
   title: string;
   links: { id: string; label: string }[];

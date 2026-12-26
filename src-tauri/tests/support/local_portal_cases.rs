@@ -20,6 +20,79 @@ fn configured() -> BuildFlavor {
 }
 
 #[test]
+fn antigravity_app_status_is_bound_to_the_single_desktop_client() {
+    use super::connection_import_cases::{import_preview, receive};
+    let f = Fixture::new();
+    let mut flavor = configured();
+    flavor.client_portal.as_mut().unwrap().clients.codex = false;
+    let link = portal_link("account_status").replace("app=codex", "app=antigravity");
+    let manager = "cca://portal?flavor=test-distribution&portal=account&app=antigravity&action=account_status";
+    let target = LocalPortal::from_uri(&link, &flavor).unwrap();
+    assert!(LocalPortal::from_uri(&link.replace('?', "/?"), &flavor).is_some());
+    for wrong in [
+        link.replace("test-distribution", "other"),
+        link.replace("portal=account", "portal=other"),
+        link.replace("app=antigravity", "app=codex"),
+        link.replace("app=antigravity", "app=%61ntigravity"),
+        link.replace("account_status", "switch_official"),
+        link.replace("account_status", "switch_saved_provider"),
+        format!("{link}&confirm=true"),
+        format!("{link}#fragment"),
+    ] {
+        assert!(LocalPortal::from_uri(&wrong, &flavor).is_none());
+    }
+    let (_app, view) = f.surface(flavor.clone(), None, Some(target));
+    let ctx = invoke(&view, "local_portal_context", json!({})).unwrap();
+    assert_eq!(ctx["client"], "antigravity");
+    assert_eq!(ctx["action"], "account_status");
+    assert_eq!(ctx["links"], json!([{"id":"balance","label":"Account"}]));
+    let status = invoke(&view, "local_portal_status", json!({"refresh":false})).unwrap();
+    assert!(status["balanceCny"].is_null() && status["lowBalance"] == false);
+    for (cmd, args) in [
+        ("local_portal_preview", json!({})),
+        ("local_portal_confirm", json!({"confirmation":"invalid"})),
+        ("local_portal_discard", json!({"confirmation":"invalid"})),
+        ("local_portal_open", json!({"actionId":"switch_official"})),
+    ] {
+        assert!(invoke(&view, cmd, args).is_err(), "{cmd}");
+    }
+    let (app, view) = f.with_flavor(flavor);
+    let draft = receive(&app, &view, manager);
+    assert_eq!(draft["kind"], "portalStatus");
+    assert_eq!(draft["client"], "antigravity");
+    assert!(import_preview(&view, &draft, None).is_err());
+    for action in ["switch_official", "switch_saved_provider"] {
+        assert_eq!(
+            receive(&app, &view, &manager.replace("account_status", action))["kind"],
+            "rejected"
+        );
+    }
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    assert!(f.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn antigravity_ide_and_public_only_distributions_reject_the_local_account_uri() {
+    let mut flavor = configured();
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.clients.codex = false;
+    portal.presentations.antigravity =
+        Some(cca_app_manager_lib::flavor::PortalPresentation::IdeStatusBar);
+    let link = portal_link("account_status").replace("app=codex", "app=antigravity");
+    assert!(LocalPortal::from_uri(&link, &flavor).is_none());
+    let portal = flavor.client_portal.as_mut().unwrap();
+    portal.presentations.antigravity = None;
+    portal.status_enabled = false;
+    assert!(LocalPortal::from_uri(&link, &flavor).is_none());
+    flavor
+        .client_portal
+        .as_mut()
+        .unwrap()
+        .antigravity_app_mcp_url = Some("https://account.example.org/mcp".into());
+    assert!(LocalPortal::from_uri(&link, &flavor).is_none());
+}
+
+#[test]
 fn local_portal_binds_a_single_build_issued_target_and_narrow_surface() {
     let f = Fixture::new();
     let flavor = configured();

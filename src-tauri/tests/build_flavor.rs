@@ -25,6 +25,39 @@ fn installers_register_the_runtime_protocol_only_for_supported_portal_builds() {
     source["clientPortal"]["clients"]["codex"]["enabled"] = false.into();
     source["clientPortal"]["clients"]["claude"]["enabled"] = false.into();
     std::fs::write(&ide_only, serde_json::to_vec(&source).unwrap()).unwrap();
+    let write = |name: &str, source: &Value| {
+        let path = tmp.path().join(name);
+        let bytes = serde_json::to_vec(source).unwrap();
+        let portal = compile(Some(&bytes)).unwrap().client_portal.unwrap();
+        assert!(portal.clients.antigravity && !portal.clients.codex && !portal.clients.claude);
+        std::fs::write(&path, bytes).unwrap();
+        (path, portal)
+    };
+    let (_, ide) = write("ide-projection.json", &source);
+    assert!(ide.status_enabled);
+    assert_eq!(
+        ide.presentations.antigravity,
+        Some(flavor_schema::PortalPresentation::IdeStatusBar)
+    );
+    let mut app = source.clone();
+    app["clientPortal"]["clients"]["antigravity"] = serde_json::json!({"enabled":true});
+    app["clientPortal"]["liveBalance"]["enabled"] = false.into();
+    let (key_only, key) = write("key.json", &app);
+    assert!(key.status_enabled && key.presentations.antigravity.is_none());
+    app["clientPortal"]["keyValidation"]["enabled"] = false.into();
+    let (website_only, website) = write("website.json", &app);
+    assert!(!website.status_enabled);
+    app["clientPortal"]["liveBalance"]["enabled"] = true.into();
+    let (balance_only, balance) = write("balance.json", &app);
+    assert!(balance.status_enabled && balance.balance_enabled);
+    source["clientPortal"]["antigravityAppMcpUrl"] = "https://api.example.com/mcp".into();
+    source["clientPortal"]["actions"][0]["visibleWhen"] = "key_invalid".into();
+    let (app_with_remote, mixed) = write("app-and-mcp.json", &source);
+    assert!(mixed.status_enabled && mixed.presentations.antigravity.is_none());
+    source["clientPortal"]["liveBalance"]["enabled"] = false.into();
+    source["clientPortal"]["keyValidation"]["enabled"] = false.into();
+    let (remote_only, remote) = write("mcp-only.json", &source);
+    assert!(!remote.status_enabled && remote.antigravity_app_mcp_url.is_some());
 
     for (platform, mode, flavor, expected) in [
         ("windows", "default", None, true),
@@ -35,6 +68,18 @@ fn installers_register_the_runtime_protocol_only_for_supported_portal_builds() {
         ("darwin", "portal", Some(&fixture), false),
         ("windows", "portal", Some(&ide_only), false),
         ("windows", "default", Some(&ide_only), true),
+        ("linux", "portal", Some(&ide_only), false),
+        ("windows", "default", Some(&key_only), false),
+        ("windows", "portal", Some(&key_only), true),
+        ("linux", "portal", Some(&balance_only), true),
+        ("linux", "default", Some(&balance_only), false),
+        ("darwin", "default", Some(&key_only), true),
+        ("darwin", "portal", Some(&balance_only), false),
+        ("windows", "portal", Some(&website_only), false),
+        ("windows", "default", Some(&website_only), true),
+        ("windows", "portal", Some(&app_with_remote), true),
+        ("linux", "portal", Some(&remote_only), false),
+        ("linux", "default", Some(&remote_only), true),
     ] {
         let mut command = Command::new("node");
         command

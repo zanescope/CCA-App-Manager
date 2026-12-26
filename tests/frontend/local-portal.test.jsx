@@ -61,6 +61,24 @@ test("the native context fixes the client; official status has no provider key o
   expect(calls("preview")).toHaveLength(0);
 });
 
+test("Antigravity App opens the read-only account window with the configured identity", async () => {
+  handlers.context = () => entry("account_status", "antigravity");
+  handlers.status = () => live;
+  await render();
+  expect(element.textContent).toContain("Antigravity App");
+  expect(element.textContent).toContain("服务商密钥已验证");
+  expect(calls("preview")).toHaveLength(0);
+  expect(calls("confirm")).toHaveLength(0);
+});
+
+test("an unexpected Antigravity switch context cannot enter preview", async () => {
+  handlers.context = () => entry("switch_official", "antigravity");
+  await render();
+  expect(element.textContent).toContain("入口已失效");
+  expect(calls("preview")).toHaveLength(0);
+  expect(calls("confirm")).toHaveLength(0);
+});
+
 test("balance and independently verified key status are rendered separately; failures retain L1", async () => {
   handlers.status = () => live;
   await render();

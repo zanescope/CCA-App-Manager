@@ -143,6 +143,42 @@ fn codex_marketplace_resolves_optional_local_plugin_and_explicit_only_skill() {
 }
 
 #[test]
+fn antigravity_app_account_link_is_read_only_and_never_enters_an_ide_extension() {
+    let mut config = flavor_with_saved_provider();
+    let portal = config.client_portal.as_mut().unwrap();
+    portal.clients.codex = false;
+    portal.clients.claude = false;
+    portal.status_enabled = true;
+    let direct_ide = super::statusbar::export_statusbar(&config).unwrap();
+    let package = unpack(&config, PortalClient::Antigravity, "antigravity.zip");
+    let link = format!(
+        "{}://portal?flavor=North_1&portal=my-portal&app=antigravity&action=account_status",
+        exported_scheme()
+    );
+    for file in ["README.md", "skills/cca-portal/SKILL.md"] {
+        let text = fs::read_to_string(package.path().join(file)).unwrap();
+        assert!(text.contains(&link));
+        assert!(text.contains("Antigravity App"));
+        assert!(!text.contains("switch_official") && !text.contains("switch_saved_provider"));
+    }
+    config
+        .client_portal
+        .as_mut()
+        .unwrap()
+        .presentations
+        .antigravity = Some(crate::flavor::PortalPresentation::IdeStatusBar);
+    let package = unpack(&config, PortalClient::Antigravity, "antigravity.zip");
+    assert_no_manager_link(&fs::read_to_string(package.path().join("README.md")).unwrap());
+    let vsix = super::statusbar::export_statusbar(&config).unwrap();
+    assert_eq!(vsix.bytes, direct_ide.bytes);
+    let dir = tempdir().unwrap();
+    extract_zip_bytes_safely(&vsix.bytes, dir.path(), ExtractLimits::default()).unwrap();
+    let contents = fs::read_to_string(dir.path().join("extension/portal.json")).unwrap();
+    assert_no_manager_link(&contents);
+    assert!(contents.contains("https://service.example/"));
+}
+
+#[test]
 fn antigravity_plugin_exposes_desktop_starter_and_readme_without_connection_switch() {
     let dir = unpack(&flavor(), PortalClient::Antigravity, "antigravity.zip");
     let manifest = read_json(&dir.path().join("plugin.json"));

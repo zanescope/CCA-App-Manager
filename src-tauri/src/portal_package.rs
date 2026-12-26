@@ -120,6 +120,9 @@ fn static_files(
             let host = match client {
                 PortalClient::Codex => "Codex Desktop",
                 PortalClient::Claude => "Claude Desktop",
+                PortalClient::Antigravity if url.ends_with("&action=account_status") => {
+                    "Antigravity App"
+                }
                 PortalClient::Antigravity => return Err("此客户端不支持本机入口"),
             };
             let page = markdown_label(&portal.display_name);

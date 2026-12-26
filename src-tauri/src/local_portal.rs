@@ -45,6 +45,11 @@ impl LocalPortal {
         let client = match target {
             workbench::ConnectionClient::Codex => PortalClient::Codex,
             workbench::ConnectionClient::ClaudeDesktop => PortalClient::Claude,
+            workbench::ConnectionClient::Antigravity
+                if kind == ConnectionImportKind::PortalStatus =>
+            {
+                PortalClient::Antigravity
+            }
             _ => return None,
         };
         Some(Self {

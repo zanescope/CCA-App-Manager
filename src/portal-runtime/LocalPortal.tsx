@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
+import { PORTAL_CLIENT_NAMES as clientNames } from "../features/connections/clientIdentity";
 import { localPortal, readPrivacy, type LocalPortalContext } from "./ipc";
 import { AccountWindow } from "./AccountWindow";
 import { SwitchWindow } from "./SwitchWindow";
-
-const clientNames = { codex: "Codex Desktop", claude: "Claude Desktop" };
 
 // Each return to the window must pass a new privacy read before showing private data.
 // The preference may also change in a different process while this window is open.
@@ -44,7 +43,11 @@ export function LocalPortal() {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let active = true;
-    localPortal.context().then(result => { if (active) setContext(result); })
+    localPortal.context().then(result => {
+      if (!active) return;
+      if (result.client === "antigravity" && result.action !== "account_status") setFailed(true);
+      else setContext(result);
+    })
       .catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
   }, []);

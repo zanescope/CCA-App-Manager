@@ -21,10 +21,20 @@ if (flavorFile) {
   }
 }
 const portal = flavor?.clientPortal;
-const hasClient = ['codex', 'claude', 'antigravity'].some(client => portal?.clients?.[client]?.enabled === true);
+const switchClient = ['codex', 'claude'].some(client => portal?.clients?.[client]?.enabled === true);
+const ag = portal?.clients?.antigravity;
+// Match the public projection in flavor_presentation.rs. Without a visible
+// website the compiler drops the IDE presentation, even for an App connector.
+const website = Array.isArray(portal?.actions) && portal.actions.some(action =>
+  action?.kind === 'open_url' && action.id !== 'homepage' &&
+  (action.visibleWhen === undefined || action.visibleWhen === 'always'));
+const ide = ag?.presentation === 'ideStatusBar' && website;
+const appAccount = !switchClient && ag?.enabled === true && !ide &&
+  (portal?.liveBalance?.enabled === true || portal?.keyValidation?.enabled === true);
 const supported = ['windows', 'linux'].includes(process.env.TAURI_ENV_PLATFORM);
 const { flavorId: defaultId } = JSON.parse(readFileSync(new URL('../compatibility/policy.json', import.meta.url), 'utf8'));
-const needsProtocol = supported && Boolean(flavor && flavor.flavorId?.toLowerCase() !== defaultId && portal?.enabled === true && hasClient);
+const needsProtocol = supported && Boolean(flavor && flavor.flavorId?.toLowerCase() !== defaultId.toLowerCase() &&
+  portal?.enabled === true && (switchClient || appAccount));
 const mode = process.argv[2];
 if (mode !== (needsProtocol ? 'portal' : 'default')) {
   console.error(needsProtocol

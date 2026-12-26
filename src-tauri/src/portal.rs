@@ -133,8 +133,16 @@ fn portal_link(
 }
 
 pub(crate) fn account_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
-    client.connection()?;
     let portal = enabled_portal(flavor, client)?;
+    // A shared account policy for Codex/Claude does not opt the IDE or
+    // Antigravity App into a local link. Only an App-only policy does.
+    if client == PortalClient::Antigravity
+        && (portal.clients.codex
+            || portal.clients.claude
+            || portal.presentations.antigravity.is_some())
+    {
+        return None;
+    }
     portal
         .status_enabled
         .then(|| portal_link(flavor, portal, client, "account_status"))
@@ -151,6 +159,9 @@ pub(crate) fn query_target(
     flavor: &BuildFlavor,
 ) -> Option<(ConnectionClient, ConnectionImportKind)> {
     use ConnectionImportKind::{Official, PortalStatus, SavedProvider};
+    if matches_issued_query(account_link(flavor, PortalClient::Antigravity), query) {
+        return Some((ConnectionClient::Antigravity, PortalStatus));
+    }
     for (client, target) in [
         (PortalClient::Codex, ConnectionClient::Codex),
         (PortalClient::Claude, ConnectionClient::ClaudeDesktop),
