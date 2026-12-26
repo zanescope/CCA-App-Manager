@@ -386,6 +386,13 @@ fn windows_authenticode_script_runs_under_constrained_language_mode() {
 }
 
 #[test]
+fn signed_store_family_projection_is_bound_to_the_registered_package() {
+    let script = build_windows_store_package_ps_script("Claude", Path::new("C:/fixture/Claude"));
+    assert!(script.contains("$pkg.PackageFamilyName"));
+    assert!(script.contains("$pkg.Version"));
+}
+
+#[test]
 fn windows_store_package_provenance_requires_registered_store_root_and_marketplace_catalog() {
     let pin = OfficialPublisherPin::openai_codex();
     let pkg_root =

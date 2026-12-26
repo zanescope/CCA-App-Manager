@@ -82,30 +82,31 @@ fn collect_existing_or_default(
 fn collect_windows_scoped_runtime_homes(
     local: &Path,
     roaming: &Path,
-    packaged: bool,
+    family: Option<&str>,
 ) -> Result<Vec<PathBuf>, WorkbenchError> {
-    let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
-    let (third_candidates, third_default, first_candidates, first_default) = if packaged {
-        (
-            vec![
+    let (third_candidates, third_default, first_candidates, first_default) =
+        if let Some(family) = family {
+            let package = local.join("Packages").join(family).join("LocalCache");
+            (
+                vec![
+                    package.join("Local/Claude-3p"),
+                    package.join("Roaming/Claude-3p"),
+                ],
                 package.join("Local/Claude-3p"),
-                package.join("Roaming/Claude-3p"),
-            ],
-            package.join("Local/Claude-3p"),
-            vec![
-                package.join("Local/Claude-Data"),
+                vec![
+                    package.join("Local/Claude-Data"),
+                    package.join("Roaming/Claude"),
+                ],
                 package.join("Roaming/Claude"),
-            ],
-            package.join("Roaming/Claude"),
-        )
-    } else {
-        (
-            vec![local.join("Claude-3p"), roaming.join("Claude-3p")],
-            local.join("Claude-3p"),
-            vec![local.join("Claude-Data"), roaming.join("Claude")],
-            roaming.join("Claude"),
-        )
-    };
+            )
+        } else {
+            (
+                vec![local.join("Claude-3p"), roaming.join("Claude-3p")],
+                local.join("Claude-3p"),
+                vec![local.join("Claude-Data"), roaming.join("Claude")],
+                roaming.join("Claude"),
+            )
+        };
     let mut out = collect_existing_or_default(&third_candidates, third_default)?;
     for dir in collect_existing_or_default(&first_candidates, first_default.clone())? {
         if !out.contains(&dir) {
@@ -118,7 +119,7 @@ fn collect_windows_scoped_runtime_homes(
     Ok(out)
 }
 
-fn homes(packaged: bool) -> Result<Vec<PathBuf>, WorkbenchError> {
+fn homes(package: Option<&Path>) -> Result<Vec<PathBuf>, WorkbenchError> {
     if std::env::var_os("CLAUDE_USER_DATA_DIR").is_some_and(|s| !s.is_empty()) {
         return Err(WorkbenchError::precondition(
             "Claude 正在使用自定义数据目录，无法安全确定组件安装位置。",
@@ -127,12 +128,21 @@ fn homes(packaged: bool) -> Result<Vec<PathBuf>, WorkbenchError> {
     #[cfg(windows)]
     {
         let dirs = directories::BaseDirs::new().ok_or_else(invalid)?;
-        collect_windows_scoped_runtime_homes(dirs.data_local_dir(), dirs.data_dir(), packaged)
+        let family = if let Some(root) = package {
+            crate::store_family::claude_family(Some(root))?
+        } else {
+            None
+        };
+        collect_windows_scoped_runtime_homes(
+            dirs.data_local_dir(),
+            dirs.data_dir(),
+            family.as_deref(),
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = packaged;
-        let candidates = claude_desktop_homes();
+        let _ = package;
+        let candidates = claude_desktop_homes()?;
         let third = select_desktop_home(&candidates)?.ok_or_else(invalid)?;
         let first = third.with_file_name("Claude");
         Ok(vec![third, first])
@@ -301,8 +311,12 @@ impl OperationCoordinator {
             .path_guard
             .install_root(&target.install_root)?
             .read_only;
-        self.prepare_runtime_in(req, downloads, homes(packaged)?)
-            .await
+        self.prepare_runtime_in(
+            req,
+            downloads,
+            homes(packaged.then_some(&target.install_root))?,
+        )
+        .await
     }
 
     async fn prepare_runtime_in(

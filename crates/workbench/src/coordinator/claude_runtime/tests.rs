@@ -120,6 +120,30 @@ fn test_payload() -> (Pin, Vec<u8>) {
 }
 
 #[test]
+fn cached_runtime_is_verified_in_its_slot_before_publishing_a_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shared = tx_engine::SharedStateRoot::with_base_dir(root.join("state"));
+    let (pin, bytes) = test_payload();
+    let staging = shared.base_dir().join("downloads");
+    fs::create_dir_all(&staging).unwrap();
+    let archive = staging.join(format!("{}.verified",pin.checksum));
+    let receipt = staging.join(format!("{}.release.json",pin.checksum));
+    let release = Release { manifest:"fixture".into(), signature:"fixture".into() };
+    let publish = || snapshot_cached_runtime(&shared, "fixture", "fixture-cache", &pin, &release);
+    fs::write(&archive,vec![0; bytes.len()]).unwrap();
+    assert!(publish().is_err());
+    assert!(!receipt.exists());
+    fs::write(&archive,bytes).unwrap();
+    let held = shared.try_acquire_lock(&staging.join(&pin.checksum), "other", "held", "catalog-download").unwrap();
+    assert!(publish().is_err());
+    assert!(!receipt.exists());
+    drop(held);
+    assert!(publish().is_ok());
+    assert!(receipt.is_file());
+}
+
+#[test]
 fn runtime_checks_fat_slices_instead_of_assuming_the_managers_abi() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Claude");
@@ -148,7 +172,12 @@ fn store_first_launch_stays_in_local_cache_even_before_profile_creation() {
     let root = tempfile::tempdir().unwrap();
     let local = root.path().join("Local");
     let roaming = root.path().join("Roaming");
-    let homes = collect_windows_scoped_runtime_homes(&local, &roaming, true).unwrap();
+    let homes =
+        collect_windows_scoped_runtime_homes(&local, &roaming, Some("Claude_example123456"))
+            .unwrap();
+    assert!(homes
+        .iter()
+        .all(|home| home.starts_with(local.join("Packages/Claude_example123456/LocalCache"))));
     assert!(homes
         .iter()
         .all(|home| home.starts_with(local.join("Packages"))));
@@ -220,7 +249,8 @@ fn windows_runtime_homes_scope_store_and_unpackaged_profiles_without_collision()
     let tmp = tempfile::tempdir().unwrap();
     let local = tmp.path().join("Local");
     let roaming = tmp.path().join("Roaming");
-    let pkg = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
+    let family = "Claude_demo765432198";
+    let pkg = local.join("Packages").join(family).join("LocalCache");
     for dir in [
         local.join("Claude-3p"),
         roaming.join("Claude-3p"),
@@ -233,14 +263,14 @@ fn windows_runtime_homes_scope_store_and_unpackaged_profiles_without_collision()
         fs::create_dir_all(dir).unwrap();
     }
 
-    let unpackaged = collect_windows_scoped_runtime_homes(&local, &roaming, false).unwrap();
+    let unpackaged = collect_windows_scoped_runtime_homes(&local, &roaming, None).unwrap();
     assert!(unpackaged.contains(&local.join("Claude-3p")));
     assert!(unpackaged.contains(&roaming.join("Claude-3p")));
     assert!(unpackaged.contains(&local.join("Claude-Data")));
     assert!(unpackaged.contains(&roaming.join("Claude")));
     assert!(!unpackaged.iter().any(|p| p.starts_with(&pkg)));
 
-    let store = collect_windows_scoped_runtime_homes(&local, &roaming, true).unwrap();
+    let store = collect_windows_scoped_runtime_homes(&local, &roaming, Some(family)).unwrap();
     assert!(store.contains(&pkg.join("Local/Claude-3p")));
     assert!(store.contains(&pkg.join("Roaming/Claude-3p")));
     assert!(store.contains(&pkg.join("Roaming/Claude")));

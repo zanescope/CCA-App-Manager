@@ -46,6 +46,8 @@ pub mod redaction;
 pub mod scan;
 pub mod shortcut_manager;
 pub mod signature_registry;
+#[cfg(any(windows, test))]
+mod store_family;
 pub mod store_upgrade;
 pub mod verification;
 

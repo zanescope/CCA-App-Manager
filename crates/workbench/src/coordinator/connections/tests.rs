@@ -90,7 +90,12 @@ fn active_copy_binds_receipts_and_protects_the_selected_plugin_directory() {
 #[test]
 fn claude_packaged_and_normal_configuration_are_resolved_separately() {
     let f = Fixture::new();
-    let dirs = windows_desktop_homes(&f.dir.join("local"), &f.dir.join("roaming"));
+    let dirs = windows_desktop_homes(
+        &f.dir.join("local"),
+        &f.dir.join("roaming"),
+        Some("Claude_example123456"),
+    );
+    assert!(dirs[3].ends_with("Packages/Claude_example123456/LocalCache/Roaming/Claude-3p"));
     for i in [0, 3] {
         fs::create_dir_all(&dirs[i]).unwrap();
     }
@@ -253,7 +258,7 @@ fn windows_gateway_roots_reuse_the_only_live_location_without_shadowing_old_prof
     let fixture = Fixture::new();
     let local = fixture.dir.join("Local");
     let roaming = fixture.dir.join("Roaming");
-    let candidates = windows_desktop_homes(&local, &roaming);
+    let candidates = windows_desktop_homes(&local, &roaming, Some("Claude_example123456"));
     assert_eq!(
         select_desktop_home(&candidates).unwrap(),
         Some(local.join("Claude-3p"))

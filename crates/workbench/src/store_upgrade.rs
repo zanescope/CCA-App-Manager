@@ -589,7 +589,7 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
             install_location: String,
         }
 
-        let ps_cmd = "$ErrorActionPreference = 'Stop'; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }; $appxMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; if (Test-Path -LiteralPath $appxMod) { Import-Module $appxMod -ErrorAction Stop }; $p = Get-AppxPackage -Name 'OpenAI.Codex' | Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' } | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1; if ($p) { [pscustomobject]@{ name = $p.Name; packageFamilyName = $p.PackageFamilyName; version = [string]$p.Version; installLocation = $p.InstallLocation } | ConvertTo-Json -Compress }";
+        let ps_cmd = "$ErrorActionPreference = 'Stop'; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }; $appxMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; if (Test-Path -LiteralPath $appxMod) { Import-Module $appxMod -ErrorAction Stop }; $p = Get-AppxPackage -Name 'OpenAI.Codex' | Where-Object { $_.Name -ieq 'OpenAI.Codex' -and $_.PackageFamilyName -like 'OpenAI.Codex_*' -and $_.InstallLocation } | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1; if ($p) { [pscustomobject]@{ name = $p.Name; packageFamilyName = $p.PackageFamilyName; version = [string]$p.Version; installLocation = $p.InstallLocation } | ConvertTo-Json -Compress }";
         let output = Command::new(resolve_powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
             .env_remove("PSModulePath")
@@ -618,11 +618,23 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
                 "无法访问已安装的 Codex MSIX 目录。",
             ));
         }
+        let registered = crate::store_family::codex(&install_location)?;
+        if !parsed.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
+            || !parsed
+                .package_family_name
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&registered.family))
+            || parsed.version != registered.version
+        {
+            return Err(WorkbenchError::precondition(
+                "Codex 商店包登记信息已变化，请重新扫描。",
+            ));
+        }
         let app_version = codex_msix_app_version(&install_location);
         Ok(Some(InstalledStorePackage {
             name: parsed.name,
-            package_family_name: parsed.package_family_name,
-            package_version: parsed.version,
+            package_family_name: Some(registered.family),
+            package_version: registered.version,
             install_location,
             app_version,
         }))

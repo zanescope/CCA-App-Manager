@@ -4,6 +4,8 @@ use super::*;
 #[serde(rename_all = "PascalCase")]
 pub struct WindowsStorePackageProbe {
     pub package_name: Option<String>,
+    pub package_family_name: Option<String>,
+    pub package_version: Option<String>,
     pub package_publisher: Option<String>,
     pub install_location: Option<String>,
     pub signature_kind: Option<String>,
@@ -62,6 +64,8 @@ pub fn build_windows_store_package_ps_script(
          $catSig = if ($sigTarget) {{ Get-AuthenticodeSignature -LiteralPath $sigTarget }} else {{ $null }}; \
          $out = @{{ \
            PackageName = if ($pkg) {{ [string]$pkg.Name }} else {{ $null }}; \
+           PackageFamilyName = if ($pkg) {{ [string]$pkg.PackageFamilyName }} else {{ $null }}; \
+           PackageVersion = if ($pkg) {{ [string]$pkg.Version }} else {{ $null }}; \
            PackagePublisher = if ($pkg) {{ [string]$pkg.Publisher }} else {{ $null }}; \
            InstallLocation = if ($pkg) {{ [string]$pkg.InstallLocation }} else {{ $null }}; \
            SignatureKind = if ($pkg) {{ [string]$pkg.SignatureKind }} else {{ $null }}; \
@@ -571,6 +575,7 @@ pub(super) fn verify_windows_store_package_provenance(
     package_root: &Path,
     expected_package_name: &str,
     pin: &OfficialPublisherPin,
+    verified: &mut Option<WindowsStorePackageProbe>,
 ) -> CodeSignatureStatus {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -665,6 +670,9 @@ pub(super) fn verify_windows_store_package_provenance(
                 if let Err(reason) = verify_p7x_bytes_bind_blockmap_sha256(&p7x_bytes, &bm_sha) {
                     return CodeSignatureStatus::VerificationFailed { reason };
                 }
+            }
+            if matches!(status, CodeSignatureStatus::VerifiedOfficial { .. }) {
+                *verified = Some(probe);
             }
             status
         }

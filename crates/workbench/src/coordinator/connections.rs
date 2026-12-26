@@ -7,6 +7,8 @@ use connections::{
 };
 
 use super::OperationCoordinator;
+#[cfg(any(windows, test))]
+mod session_buckets;
 use crate::{
     operation_guard::OperationPhase,
     process_guard::{
@@ -27,8 +29,11 @@ pub(crate) fn antigravity_config_home() -> Option<PathBuf> {
 }
 
 #[cfg(any(windows, test))]
-fn windows_desktop_homes(local: &Path, roaming: &Path) -> Vec<PathBuf> {
-    let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
+fn windows_desktop_homes(local: &Path, roaming: &Path, family: Option<&str>) -> Vec<PathBuf> {
+    let Some(family) = family else {
+        return vec![local.join("Claude-3p"), roaming.join("Claude-3p")];
+    };
+    let package = local.join("Packages").join(family).join("LocalCache");
     vec![
         local.join("Claude-3p"),
         package.join("Local/Claude-3p"),
@@ -37,21 +42,26 @@ fn windows_desktop_homes(local: &Path, roaming: &Path) -> Vec<PathBuf> {
     ]
 }
 
-pub(crate) fn claude_desktop_homes() -> Vec<PathBuf> {
+pub(crate) fn claude_desktop_homes() -> Result<Vec<PathBuf>, WorkbenchError> {
     let Some(dirs) = directories::BaseDirs::new() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     #[cfg(windows)]
     {
-        windows_desktop_homes(dirs.data_local_dir(), dirs.data_dir())
+        let family = crate::store_family::claude_family(None)?;
+        Ok(windows_desktop_homes(
+            dirs.data_local_dir(),
+            dirs.data_dir(),
+            family.as_deref(),
+        ))
     }
     #[cfg(target_os = "macos")]
     {
-        vec![dirs.data_dir().join("Claude-3p")]
+        Ok(vec![dirs.data_dir().join("Claude-3p")])
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        vec![dirs.config_dir().join("Claude-3p")]
+        Ok(vec![dirs.config_dir().join("Claude-3p")])
     }
 }
 
@@ -186,10 +196,26 @@ impl OperationCoordinator {
                 })
                 .and_then(|path| path.parent().map(Path::to_owned)),
             Client::ClaudeCode => claude_code_home(),
-            Client::ClaudeDesktop => desktop_home_for_installation(
-                &claude_desktop_homes(),
-                self.active_root("claude").map(|r| r.read_only),
-            )?,
+            Client::ClaudeDesktop => {
+                let root = self.active_root("claude");
+                #[cfg(windows)]
+                let homes = if let Some(selected) = &root {
+                    let dirs = directories::BaseDirs::new().ok_or_else(|| {
+                        WorkbenchError::precondition("无法定位 Claude 用户目录。")
+                    })?;
+                    let family = if selected.read_only {
+                        crate::store_family::claude_family(Some(&selected.path))?
+                    } else {
+                        None
+                    };
+                    windows_desktop_homes(dirs.data_local_dir(), dirs.data_dir(), family.as_deref())
+                } else {
+                    claude_desktop_homes()?
+                };
+                #[cfg(not(windows))]
+                let homes = claude_desktop_homes()?;
+                desktop_home_for_installation(&homes, root.map(|r| r.read_only))?
+            }
             Client::Antigravity => antigravity_config_home(),
         }
         .ok_or_else(|| WorkbenchError::precondition("无法定位客户端配置目录。"))?;
@@ -453,18 +479,6 @@ impl OperationCoordinator {
     ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
         let home = self.connection_home(client)?;
         let engine = self.connection_engine(policy, vault);
-        if client == Client::ClaudeDesktop {
-            let _ = engine.sync_desktop_dormant_provider(&home, client);
-        } else if self.antigravity_route_mirror
-            && client == Client::Antigravity
-            && !self.antigravity_portal_route_state_path().exists()
-        {
-            let _ = self.sync_antigravity_portal_from_saved_with_services(
-                policy,
-                vault,
-                vault.is_system_vault(),
-            );
-        }
         Ok(engine.status(&home, client)?)
     }
 
@@ -510,9 +524,15 @@ impl OperationCoordinator {
             ::connections::require_local_desktop_configuration()?;
         }
         let home = self.connection_home(client)?;
-        Ok(self
+        let preview = self
             .connection_engine(policy, vault)
-            .preview(&home, client, selection)?)
+            .preview(&home, client, selection)?;
+        #[cfg(windows)]
+        if client == Client::ClaudeDesktop && vault.is_system_vault() && preview.from != preview.to
+        {
+            return session_buckets::attach(&home, preview);
+        }
+        Ok(preview)
     }
 
     pub fn list_connection_profiles(
@@ -627,9 +647,9 @@ impl OperationCoordinator {
         }
         let home = self.connection_home(client)?;
         let tx = tx_engine::next_tx_id("connection-save");
-        let _phase = self
-            .operation_tracker
-            .enter("connection-save", tx, OperationPhase::Applying);
+        let _phase =
+            self.operation_tracker
+                .try_enter("connection-save", tx, OperationPhase::Applying)?;
         let status = self
             .connection_engine(policy, vault)
             .save_provider_with_entry(&home, client, profile, api_key, entry)?;
@@ -671,9 +691,16 @@ impl OperationCoordinator {
     ) -> Result<Slot, WorkbenchError> {
         let home = self.connection_home(client)?;
         let tx = tx_engine::next_tx_id("connection-confirm");
+        #[cfg(windows)]
+        let (confirmation, sessions) = if client == Client::ClaudeDesktop && vault.is_system_vault()
+        {
+            session_buckets::confirmed(&home, confirmation)?
+        } else {
+            (confirmation, None)
+        };
         let phase =
             self.operation_tracker
-                .enter("connection-switch", tx, OperationPhase::Preparing);
+                .try_enter("connection-switch", tx, OperationPhase::Preparing)?;
         let closed = || {
             phase
                 .checkpoint()
@@ -681,6 +708,10 @@ impl OperationCoordinator {
                 .map_err(gate_error)
         };
         let commit = || {
+            #[cfg(windows)]
+            if let Some(plan) = &sessions {
+                plan.verify().map_err(gate_error)?;
+            }
             phase
                 .transition(OperationPhase::Committing)
                 .map_err(gate_error)
@@ -703,22 +734,13 @@ impl OperationCoordinator {
         // Only Windows has a verified mapping between the 1P and 3P desktop
         // session buckets. Keep the macOS account histories separate.
         #[cfg(windows)]
-        if client == Client::ClaudeDesktop && vault.is_system_vault() {
-            if let Ok(claude_code_home) = self.connection_home(Client::ClaudeCode) {
-                let first_party_root = std::env::var_os("APPDATA")
-                    .map(PathBuf::from)
-                    .map(|p| p.join("Claude"));
-                if let Some(root_1p) = first_party_root {
-                    let sync_tx = tx_engine::next_tx_id("claude-code-sync");
-                    let _ = ::connections::claude_history::sync_claude_desktop_code_sessions(
-                        &root_1p,
-                        &home,
-                        &claude_code_home,
-                        slot == Slot::Provider,
-                        &sync_tx,
-                    );
-                }
-            }
+        if let Some(plan) = sessions {
+            plan.execute(self, slot, probe, policy, vault)
+                .map_err(|_| {
+                    WorkbenchError::precondition(
+                        "线路已切换，但 Claude 会话同步未完成。请核对账号和组织后重新预览。",
+                    )
+                })?;
         }
         Ok(slot)
     }
@@ -740,9 +762,11 @@ impl OperationCoordinator {
     ) -> Result<Slot, WorkbenchError> {
         let home = self.connection_home(client)?;
         let tx = tx_engine::next_tx_id("connection-recover");
-        let _phase =
-            self.operation_tracker
-                .enter("connection-recovery", tx, OperationPhase::Committing);
+        let _phase = self.operation_tracker.try_enter(
+            "connection-recovery",
+            tx,
+            OperationPhase::Committing,
+        )?;
         let closed = || {
             self.connection_client_closed(client, probe)
                 .map_err(gate_error)

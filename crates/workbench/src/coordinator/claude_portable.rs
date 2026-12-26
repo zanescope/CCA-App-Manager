@@ -423,7 +423,7 @@ impl OperationCoordinator {
         };
         let tx_id = tx_engine::next_tx_id(op_action);
         let phase = self.enter_install_operation("claude", &checked_dest, op_action, &tx_id)?;
-        let protected = super::connections::claude_desktop_homes()
+        let protected = super::connections::claude_desktop_homes()?
             .into_iter()
             .chain(super::connections::claude_code_home())
             .collect::<Vec<_>>();

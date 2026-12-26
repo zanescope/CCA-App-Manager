@@ -237,6 +237,24 @@ pub struct PlatformSignatureVerifier {
 }
 
 impl PlatformSignatureVerifier {
+    /// The family and version come from the exact AppX registration whose
+    /// publisher, signature and physical root passed the provenance check.
+    #[cfg(windows)]
+    pub fn verified_store_registration(
+        &self,
+        package_root: &Path,
+        expected_package_name: &str,
+    ) -> Option<WindowsStorePackageProbe> {
+        let mut registration = None;
+        verify_windows_store_package_provenance(
+            package_root,
+            expected_package_name,
+            &self.pin,
+            &mut registration,
+        );
+        registration
+    }
+
     pub fn new(pin: OfficialPublisherPin) -> Self {
         Self { pin }
     }
@@ -300,7 +318,12 @@ impl SignatureVerifier for PlatformSignatureVerifier {
     ) -> CodeSignatureStatus {
         #[cfg(windows)]
         {
-            verify_windows_store_package_provenance(package_root, expected_package_name, &self.pin)
+            verify_windows_store_package_provenance(
+                package_root,
+                expected_package_name,
+                &self.pin,
+                &mut None,
+            )
         }
         #[cfg(not(windows))]
         {
