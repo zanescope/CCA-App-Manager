@@ -50,6 +50,43 @@ impl OperationCoordinator {
             ),
         ))
     }
+    /// Finalize completed transactions before clearing the user-visible audit.
+    /// A live or unresolved transaction retains its recovery evidence.
+    pub fn clear_settled_audit(&self) -> Result<usize, WorkbenchError> {
+        if self.operation_snapshot().busy {
+            return Err(WorkbenchError::new(
+                ErrorCode::OperationBusy,
+                "仍有操作正在执行，稍后再清空审计。",
+            ));
+        }
+        let tx = tx_engine::next_tx_id("audit-clear");
+        let _phase =
+            self.operation_tracker
+                .try_enter("audit-clear", &tx, OperationPhase::Finishing)?;
+        let mut resources = Vec::new();
+        for entry in self.path_guard.snapshot_roots() {
+            let (_, state) = self.shared_state.install_dir_for(&entry.path)?;
+            if !discover_pending_journals_readonly(&state)?.is_empty() {
+                resources.push(entry.path);
+            }
+        }
+        let guards = self.shared_state.acquire_ordered_locks(
+            &resources,
+            &self.flavor_id,
+            &tx,
+            "audit-clear",
+        )?;
+        for guard in &guards {
+            let report = self.finalize_terminal_journals_under_lock(guard, "audit-finalize")?;
+            if !report.unresolved_journals.is_empty() {
+                return Err(WorkbenchError::precondition(
+                    "请先恢复未结算的事务，再清空审计。",
+                ));
+            }
+        }
+        self.audit_store.clear()
+    }
+
     /// Phase A: strictly read-only discovery of any unresolved or unfinalized journals
     /// for `install_root`. Performs ZERO disk writes.
     pub fn discover_pending(&self, install_root: &Path) -> Result<Vec<TxJournal>, WorkbenchError> {

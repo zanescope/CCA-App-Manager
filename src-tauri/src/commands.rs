@@ -771,8 +771,7 @@ pub fn export_audit_logs(privacy_mode: bool, state: State<'_, AppState>) -> IpcR
 pub fn clear_audit_logs(state: State<'_, AppState>) -> IpcResult<u64> {
     state
         .coordinator
-        .audit_store
-        .clear()
+        .clear_settled_audit()
         .map(|count| count as u64)
         .map_err(Into::into)
 }

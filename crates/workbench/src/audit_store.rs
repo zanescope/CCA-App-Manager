@@ -88,6 +88,57 @@ fn same_event(record: &AuditRecord, older: &AuditRecord) -> bool {
     same_installation && (older.action == record.action || legacy_rollback)
 }
 
+// Clearing the visible ledger does not authorize a WAL callback to recreate
+// a deleted event. Only irreversible transaction fingerprints survive the clear.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ClearWatermark {
+    generation: u64,
+    keys: std::collections::BTreeSet<String>,
+}
+
+impl ClearWatermark {
+    fn event_key(event: &AuditRecord, action: &str, root: Option<&str>, path: &str) -> String {
+        let identity = match root {
+            Some(id) => ("root", id),
+            None => ("path", path),
+        };
+        let encoded = serde_json::to_vec(&(&event.tx_id, action, identity))
+            .expect("string tuple serialization is infallible");
+        tx_engine::sha256_hex(&encoded)
+    }
+
+    fn record(&mut self, row: &AuditRecord) {
+        if row.tx_id.is_none() {
+            return;
+        }
+        let mut insert = |action: &str| {
+            self.keys.insert(Self::event_key(
+                row,
+                action,
+                row.root_id.as_deref(),
+                &row.target_path,
+            ));
+        };
+        insert(&row.action);
+        if row.files.is_empty() && row.action.ends_with("-rollback") {
+            insert("crash-recovery-rollback");
+        }
+    }
+
+    fn contains(&self, row: &AuditRecord) -> bool {
+        if row.tx_id.is_none() || self.keys.is_empty() {
+            return false;
+        }
+        let matches = |root, path: &str| {
+            self.keys
+                .contains(&Self::event_key(row, &row.action, root, path))
+        };
+        matches(row.root_id.as_deref(), &row.target_path)
+            || matches(None, &row.target_path)
+            || row.files.iter().any(|f| matches(None, &f.target_path))
+    }
+}
+
 impl AuditStore {
     pub fn open(log_path: PathBuf) -> Self {
         Self {
@@ -171,7 +222,7 @@ impl AuditStore {
             }
             Err(e) => return Err(e),
         };
-        lock.lock_shared()?;
+        tx_engine::lock_file_shared(&lock)?;
         read()
     }
 
@@ -288,6 +339,26 @@ impl AuditStore {
         serde_json::to_string_pretty(&self.project(None, privacy_mode)?).map_err(Into::into)
     }
 
+    fn watermark_path(&self) -> PathBuf {
+        self.log_path.with_added_extension("clear.json")
+    }
+
+    fn watermark(&self) -> io::Result<ClearWatermark> {
+        let file = match segments::open_file(&self.watermark_path()) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ClearWatermark::default()),
+            Err(e) => return Err(e),
+        };
+        let mark: ClearWatermark = serde_json::from_reader(BufReader::new(file))?;
+        if mark.generation == 0 || !mark.keys.iter().all(|key| tx_engine::is_sha256_hex(key)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid audit clear marker",
+            ));
+        }
+        Ok(mark)
+    }
+
     pub fn clear(&self) -> Result<usize, crate::WorkbenchError> {
         self.clear_inner()
             .map_err(|e| crate::WorkbenchError::from(e).context("clear audit log failed"))
@@ -311,17 +382,30 @@ impl AuditStore {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        lock.lock()?;
+        tx_engine::lock_file(&lock)?;
 
+        if let Some(pending) = self.pending_upgrade()? {
+            self.finish_upgrade(&pending)?;
+        }
+        let mut watermark = self.watermark()?;
         let mut cleared = 0usize;
         for path in self.paths()? {
-            if let Ok(file) = segments::open_file(&path) {
-                let _ = scan(&file, path == self.log_path, |_| {
-                    cleared += 1;
-                    Ok(())
-                });
-            }
+            let file = segments::open_file(&path)?;
+            scan(&file, path == self.log_path, |row| {
+                watermark.record(&row);
+                cleared += 1;
+                Ok(())
+            })?;
         }
+        watermark.generation = watermark
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("audit clear generation exhausted"))?;
+        write_atomic_json(
+            &self.watermark_path(),
+            &watermark,
+            &tx_engine::next_tx_id("clear"),
+        )?;
         for (_, _, archive) in segments::archives(&self.log_path)? {
             if fs_guard::is_symlink_or_reparse(&archive).unwrap_or(false) {
                 return Err(io::Error::new(
@@ -423,11 +507,14 @@ impl AuditStore {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        lock.lock()?;
+        tx_engine::lock_file(&lock)?;
         if let Some(pending) = self.pending_upgrade()? {
             self.finish_upgrade(&pending)?;
         }
 
+        if record.tx_id.is_some() && self.watermark()?.contains(record) {
+            return Ok(());
+        }
         let mut found = false;
         let mut legacy = false;
         let mut inspect = |row: AuditRecord| {
@@ -699,6 +786,26 @@ mod tests {
         assert!(store.try_push(event()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"unreadable complete line\n");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn clear_settles_upgrade_and_suppresses_deleted_wal_replay_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let store = AuditStore::open(path.clone());
+        let mut legacy = event();
+        legacy.files.clear();
+        store.try_push(legacy).unwrap();
+        write_atomic_json(&store.upgrade_path(), &event(), "upgrade").unwrap();
+        assert_eq!(store.clear().unwrap(), 1);
+        assert!(!store.upgrade_path().exists());
+        let reopened = AuditStore::open(path);
+        reopened.try_push(event()).unwrap();
+        assert!(reopened.list().unwrap().is_empty());
+        let mut other = event();
+        other.root_id = Some("another-root".into());
+        reopened.try_push(other.clone()).unwrap();
+        assert_eq!(reopened.list().unwrap(), [other]);
     }
 
     #[test]

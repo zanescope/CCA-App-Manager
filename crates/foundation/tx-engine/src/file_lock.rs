@@ -2,26 +2,40 @@
 use std::{fs::File, io, time::Duration};
 
 pub fn lock_file(file: &File) -> io::Result<()> {
-    acquire(file, Duration::from_secs(2))
+    acquire(file, Duration::from_secs(2), false)
 }
 
-fn acquire(file: &File, budget: Duration) -> io::Result<()> {
+pub fn lock_file_shared(file: &File) -> io::Result<()> {
+    acquire(file, Duration::from_secs(2), true)
+}
+
+fn acquire(file: &File, budget: Duration, shared: bool) -> io::Result<()> {
     let start = std::time::Instant::now();
     let mut delay = Duration::from_millis(5);
     loop {
-        match file.try_lock() {
+        match if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        } {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
             Err(std::fs::TryLockError::WouldBlock) => {}
         }
         let remaining = budget.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "文件仍被其他操作占用"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "文件仍被其他操作占用",
+            ));
         }
         std::thread::sleep(remaining.min(delay));
         delay = (delay * 2).min(Duration::from_millis(100));
         if start.elapsed() >= budget {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "文件仍被其他操作占用"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "文件仍被其他操作占用",
+            ));
         }
     }
 }
@@ -38,10 +52,12 @@ fn owner_cannot_block_a_mutation_past_its_deadline() {
         let _ = rx.recv_timeout(Duration::from_millis(500));
         drop(owner);
     });
-    let result = acquire(&other, Duration::from_millis(20));
+    let shared = acquire(&other, Duration::from_millis(20), true);
+    let result = acquire(&other, Duration::from_millis(20), false);
     let _ = tx.send(());
     keeper.join().unwrap();
     drop(other);
     fs::remove_file(path).unwrap();
+    assert_eq!(shared.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
