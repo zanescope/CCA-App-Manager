@@ -51,6 +51,7 @@ fn invalid() -> WorkbenchError {
     )
 }
 
+#[cfg(any(windows, test))]
 fn collect_existing_or_default(
     candidates: &[PathBuf],
     default_fallback: PathBuf,
@@ -85,26 +86,17 @@ fn collect_windows_scoped_runtime_homes(
 ) -> Result<Vec<PathBuf>, WorkbenchError> {
     let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
     let (third_candidates, third_default, first_candidates, first_default) = if packaged {
-        let pkg_exists = package.is_dir();
         (
             vec![
                 package.join("Local/Claude-3p"),
                 package.join("Roaming/Claude-3p"),
             ],
-            if pkg_exists {
-                package.join("Local/Claude-3p")
-            } else {
-                local.join("Claude-3p")
-            },
+            package.join("Local/Claude-3p"),
             vec![
                 package.join("Local/Claude-Data"),
                 package.join("Roaming/Claude"),
             ],
-            if pkg_exists {
-                package.join("Roaming/Claude")
-            } else {
-                roaming.join("Claude")
-            },
+            package.join("Roaming/Claude"),
         )
     } else {
         (
@@ -272,7 +264,9 @@ impl OperationCoordinator {
                     for candidate in &entry.sources {
                         let url = resolve_with_mirror_prefix(
                             &candidate.url,
-                            req.mirror_prefix.as_deref(),
+                            req.mirror_prefix.as_deref().filter(|_| {
+                                crate::download::is_github_release_asset(&candidate.url)
+                            }),
                         )?;
                         let proxied = has_prefix && url != candidate.url;
                         let mut next = candidate.clone();
@@ -305,9 +299,8 @@ impl OperationCoordinator {
             .installation_by_asar("claude", Path::new(&req.asar_path))?;
         let packaged = self
             .path_guard
-            .install_root(&target.install_root)
-            .map(|r| r.read_only)
-            .unwrap_or(false);
+            .install_root(&target.install_root)?
+            .read_only;
         self.prepare_runtime_in(req, downloads, homes(packaged)?)
             .await
     }
@@ -318,9 +311,12 @@ impl OperationCoordinator {
         downloads: Option<&Path>,
         runtime_homes: Vec<PathBuf>,
     ) -> Result<ClaudeRuntimeStatus, WorkbenchError> {
-        let guard =
-            self.operation_tracker
-                .enter("catalog-download:claude", "", OperationPhase::Preparing);
+        let tx = tx_engine::next_tx_id("claude-runtime");
+        let guard = self.operation_tracker.try_enter(
+            "catalog-download:claude",
+            &tx,
+            OperationPhase::Preparing,
+        )?;
         // The renderer selects an already scanned application. It never chooses output paths,
         // a release version, arbitrary network URLs or an executable to run.
         let target = self
@@ -379,8 +375,32 @@ impl OperationCoordinator {
         };
         let mut archive = if import {
             let dir = offline.as_ref().ok_or_else(invalid)?;
-            Release::offline(dir)?.verify(&pin)?;
-            payload::snapshot(&dir.join(pin.archive), &pin)?
+            let release = Release::offline(dir)?;
+            release.verify(&pin)?;
+            let mut archive = payload::snapshot(&dir.join(pin.archive), &pin)?;
+            let cache_dir = checked_path(&self.shared_state.base_dir().join("downloads"))?;
+            tx_engine::create_synced_directories(&cache_dir)?;
+            let _slot = self.shared_state.try_acquire_lock(
+                &cache_dir.join(&pin.checksum),
+                &self.flavor_id,
+                &tx,
+                "runtime-cache",
+            )?;
+            let cache = checked_path(&cache_dir.join(format!("{}.verified", pin.checksum)))?;
+            let release_file =
+                checked_path(&cache_dir.join(format!("{}.release.json", pin.checksum)))?;
+            if !cache.is_file() || file_sha256_hex(&cache)? != pin.checksum {
+                let mut tmp = tempfile::NamedTempFile::new_in(&cache_dir)?;
+                if std::io::copy(&mut archive, &mut tmp)? != pin.size
+                    || file_sha256_hex(tmp.path())? != pin.checksum
+                {
+                    return Err(invalid());
+                }
+                tmp.as_file().sync_all()?;
+                tmp.persist(&cache).map_err(|e| e.error)?;
+            }
+            tx_engine::write_atomic_json(&release_file, &release, &tx)?;
+            archive
         } else {
             let downloads_cache_dir = self.shared_state.base_dir().join("downloads");
             let cache =
@@ -446,12 +466,24 @@ impl OperationCoordinator {
             }
         };
         guard.checkpoint()?;
-        let _lock = self.shared_state.try_acquire_lock(
-            &target.install_root,
+        let mut resources = missing.clone();
+        resources.push(target.install_root.clone());
+        let _locks = self.shared_state.acquire_ordered_locks(
+            &resources,
             &self.flavor_id,
-            &tx_engine::next_tx_id("claude-runtime"),
+            &tx,
             "claude-runtime",
         )?;
+        if let Some(error) = crate::process_guard::check_app_processes_for_target_with_probe(
+            "claude",
+            Some(&target.install_root),
+            Some(&exe),
+            &crate::process_guard::SystemProcessProbe,
+        )
+        .into_blocking_error()
+        {
+            return Err(error);
+        }
         if file_sha256_hex(&target.primary_asar)? != digest
             || payload::architecture(&exe)? != platform
         {
@@ -460,11 +492,25 @@ impl OperationCoordinator {
             ));
         }
         guard.transition(OperationPhase::Committing)?;
-        for dir in missing {
+        for (index, dir) in missing.into_iter().enumerate() {
             if !payload::ready(&dir, &pin)? {
                 payload::install(&mut archive, &dir, &pin)?;
+                self.audit_store.try_push(electron_state::AuditRecord {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    app: "claude".into(),
+                    action: "claude-runtime".into(),
+                    tx_id: Some(format!("{tx}-{index}")),
+                    root_id: Some(tx_engine::canonical_install_root_id(&target.install_root)?.1),
+                    target_path: dir.display().to_string(),
+                    before_sha256: None,
+                    after_sha256: Some(file_sha256_hex(&dir.join(pin.executable()))?),
+                    backup_path: None,
+                    files: Vec::new(),
+                    note: format!("Claude Code {} ({})", pin.version, pin.platform),
+                })?;
             }
         }
+        guard.transition(OperationPhase::Finishing)?;
         Ok(result)
     }
 }

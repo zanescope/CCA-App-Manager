@@ -42,14 +42,80 @@ pub(super) fn architecture(path: &Path) -> Result<&'static str, WorkbenchError> 
             b"\xb7\0" => Ok("linux-arm64"),
             _ => Err(invalid()),
         },
-        #[cfg(target_os = "macos")]
-        m if m.starts_with(b"\xca\xfe\xba\xbe") || m.starts_with(b"\xca\xfe\xba\xbf") => {
-            Ok(if cfg!(target_arch = "aarch64") {
-                "darwin-arm64"
-            } else {
-                "darwin-x64"
-            })
+        b if matches!(
+            &b[..4],
+            b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf" | b"\xbe\xba\xfe\xca" | b"\xbf\xba\xfe\xca"
+        ) =>
+        {
+            fat_arch(&mut file, &magic)
         }
+        _ => Err(invalid()),
+    }
+}
+
+fn fat_arch(file: &mut File, header: &[u8; 20]) -> Result<&'static str, WorkbenchError> {
+    let little = header[0] != 0xca;
+    let wide = header[if little { 0 } else { 3 }] == 0xbf;
+    let word = |mut b: [u8; 4]| {
+        if little {
+            b.reverse()
+        }
+        u32::from_be_bytes(b)
+    };
+    let address = |b: &[u8]| -> u64 {
+        if wide {
+            let mut value = [0; 8];
+            value.copy_from_slice(&b[..8]);
+            if little {
+                value.reverse()
+            }
+            u64::from_be_bytes(value)
+        } else {
+            u64::from(word([b[0], b[1], b[2], b[3]]))
+        }
+    };
+    let count = word([header[4], header[5], header[6], header[7]]);
+    if !(1..=32).contains(&count) {
+        return Err(invalid());
+    }
+    let stride = if wide { 32 } else { 20 };
+    let len = file.metadata()?.len();
+    let mut ranges = Vec::new();
+    let mut x64 = false;
+    let mut arm64 = false;
+    for i in 0..count {
+        let mut item = [0; 32];
+        file.seek(SeekFrom::Start(8 + u64::from(i) * stride))?;
+        file.read_exact(&mut item[..stride as usize])?;
+        let cpu = word([item[0], item[1], item[2], item[3]]);
+        let offset = address(&item[8..]);
+        let size = address(&item[if wide { 16 } else { 12 }..]);
+        let end = offset.checked_add(size).ok_or_else(invalid)?;
+        if offset < 8 + u64::from(count) * stride
+            || size < 32
+            || end > len
+            || ranges
+                .iter()
+                .any(|&(start, stop)| offset < stop && start < end)
+        {
+            return Err(invalid());
+        }
+        ranges.push((offset, end));
+        let mut slice = [0; 8];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut slice)?;
+        if &slice[..4] != b"\xcf\xfa\xed\xfe" || slice[4..] != cpu.to_le_bytes() {
+            return Err(invalid());
+        }
+        match cpu {
+            0x0100_0007 => x64 = true,
+            0x0100_000c => arm64 = true,
+            _ => return Err(invalid()),
+        }
+    }
+    match (x64, arm64) {
+        (_, true) if !x64 || cfg!(target_arch = "aarch64") => Ok("darwin-arm64"),
+        (true, _) => Ok("darwin-x64"),
         _ => Err(invalid()),
     }
 }
@@ -190,7 +256,7 @@ pub(super) fn install(archive: &mut File, dir: &Path, pin: &Pin) -> Result<(), W
         return Err(invalid());
     }
     // Never merge a partial extraction into an existing runtime or remove unknown data.
-    // Preserve the old directory for recovery, including files the client may have added.
+    // Keep the previous generation until publication and final verification succeed.
     let previous = stage.path().with_extension("previous");
     checked_path(dir)?;
     let replace = dir.try_exists()?;
@@ -207,6 +273,10 @@ pub(super) fn install(archive: &mut File, dir: &Path, pin: &Pin) -> Result<(), W
                 "该版本运行目录已有其他文件。请退出 Claude 并核对目录后重试。",
             ));
         }
+        tx_engine::ensure_tree_has_no_links(dir)?;
+        if previous.try_exists()? {
+            return Err(invalid());
+        }
         fs::rename(dir, &previous)?;
     }
     if let Err(err) = fs::rename(stage.path(), dir) {
@@ -214,6 +284,14 @@ pub(super) fn install(archive: &mut File, dir: &Path, pin: &Pin) -> Result<(), W
             fs::rename(&previous, dir)?;
         }
         return Err(err.into());
+    }
+    if replace {
+        if !ready(dir, pin)? {
+            fs::rename(dir, stage.path())?;
+            fs::rename(&previous, dir)?;
+            return Err(invalid());
+        }
+        tx_engine::remove_tree_no_links(&previous)?;
     }
     Ok(())
 }

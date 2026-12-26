@@ -120,6 +120,56 @@ fn test_payload() -> (Pin, Vec<u8>) {
 }
 
 #[test]
+fn runtime_checks_fat_slices_instead_of_assuming_the_managers_abi() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Claude");
+    for (cpu, expected) in [(0x01000007u32, "darwin-x64"), (0x0100000c, "darwin-arm64")] {
+        let mut binary = [0u8; 96];
+        binary[..4].copy_from_slice(&0xcafebabeu32.to_be_bytes());
+        binary[4..8].copy_from_slice(&1u32.to_be_bytes());
+        binary[8..12].copy_from_slice(&cpu.to_be_bytes());
+        binary[16..20].copy_from_slice(&64u32.to_be_bytes());
+        binary[20..24].copy_from_slice(&32u32.to_be_bytes());
+        binary[64..68].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        binary[68..72].copy_from_slice(&cpu.to_le_bytes());
+        fs::write(&path, binary).unwrap();
+        assert_eq!(payload::architecture(&path).unwrap(), expected);
+        binary[68] ^= 1;
+        fs::write(&path, binary).unwrap();
+        assert!(payload::architecture(&path).is_err());
+        binary[68] ^= 1;
+        fs::write(&path, &binary[..95]).unwrap();
+        assert!(payload::architecture(&path).is_err());
+    }
+}
+
+#[test]
+fn store_first_launch_stays_in_local_cache_even_before_profile_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let local = root.path().join("Local");
+    let roaming = root.path().join("Roaming");
+    let homes = collect_windows_scoped_runtime_homes(&local, &roaming, true).unwrap();
+    assert!(homes
+        .iter()
+        .all(|home| home.starts_with(local.join("Packages"))));
+}
+
+#[test]
+fn settled_repair_leaves_no_previous_runtime() {
+    let (pin, bytes) = test_payload();
+    let root = tempfile::tempdir().unwrap();
+    let dir = payload::destination(root.path(), &pin).unwrap();
+    let source = root.path().join(pin.archive);
+    fs::write(&source, bytes).unwrap();
+    let mut file = payload::snapshot(&source, &pin).unwrap();
+    payload::install(&mut file, &dir, &pin).unwrap();
+    fs::write(dir.join(pin.executable()), b"corrupted").unwrap();
+    payload::install(&mut file, &dir, &pin).unwrap();
+    assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
+    assert!(payload::ready(&dir, &pin).unwrap());
+}
+
+#[test]
 fn offline_install_rejects_corruption_and_repairs_only_matching_receipts() {
     let (pin, bytes) = test_payload();
     let root = tempfile::tempdir().unwrap();
@@ -219,13 +269,17 @@ fn runtime_source_prioritizes_mirror_prefixed_github_and_tracks_catalog_version(
     })
     .to_string();
     let sha = tx_engine::sha256_hex(raw.as_bytes());
-    coord
-        .catalog_evidence
-        .verify_and_record(
-            &raw,
-            crate::installer_trust::CatalogSourceTrust::PinnedSha256(&sha),
-        )
-        .unwrap();
+    let catalog = installer::verify_and_parse_manifest(
+        raw.as_bytes(),
+        "runtime-fixture",
+        None,
+        &installer::CatalogTrustPolicy {
+            expected_manifest_sha256: Some(sha.clone()),
+            require_pinned_digest: true,
+        },
+    )
+    .unwrap();
+    coord.catalog_evidence.remember_manifest(&catalog).unwrap();
 
     let req = ClaudeRuntimeRequest {
         asar_path: String::new(),

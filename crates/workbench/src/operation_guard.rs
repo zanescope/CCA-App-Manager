@@ -209,6 +209,33 @@ type PhaseObserver = Arc<dyn Fn(&ActiveOperationSnapshot, &QuitPolicy) + Send + 
 
 type ProgressObserver = Arc<dyn Fn(OperationProgress) + Send + Sync>;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum UpdateExit {
+    #[default]
+    Open,
+    Launching,
+    Exiting,
+}
+
+/// Dropping a failed launch reopens admission. Once the installer accepts
+/// handoff, no late IPC request may open a transaction before Tauri exits.
+pub(crate) struct UpdateExitReservation<'a>(&'a OperationStateTracker);
+
+impl UpdateExitReservation<'_> {
+    pub(crate) fn handoff(self) {
+        *self.0.update_exit.lock().unwrap_or_else(|p| p.into_inner()) = UpdateExit::Exiting;
+    }
+}
+
+impl Drop for UpdateExitReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.update_exit.lock().unwrap_or_else(|p| p.into_inner());
+        if *state == UpdateExit::Launching {
+            *state = UpdateExit::Open;
+        }
+    }
+}
+
 /// Thread-safe multi-entry tracker supporting nested and concurrent operations.
 /// Every live `OperationPhaseGuard` owns a distinct slot; `snapshot()` and `evaluate_quit_policy()`
 /// always evaluate ALL live operations and select the highest-severity phase.
@@ -216,6 +243,7 @@ type ProgressObserver = Arc<dyn Fn(OperationProgress) + Send + Sync>;
 pub struct OperationStateTracker {
     next_guard_id: AtomicU64,
     active: Mutex<Vec<TrackedOperation>>,
+    update_exit: Mutex<UpdateExit>,
     queue_changed: Condvar,
     observer: Mutex<Option<PhaseObserver>>,
     progress_observer: Mutex<Option<ProgressObserver>>,
@@ -232,6 +260,22 @@ impl std::fmt::Debug for OperationStateTracker {
 impl OperationStateTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn reserve_update_exit(
+        &self,
+    ) -> Result<UpdateExitReservation<'_>, crate::WorkbenchError> {
+        // Always take active before update_exit, exactly as in register and
+        // snapshot. No mutex is held while auditing or invoking the OS.
+        let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.update_exit.lock().unwrap_or_else(|p| p.into_inner());
+        if !active.is_empty() || *state != UpdateExit::Open {
+            return Err(crate::WorkbenchError::precondition(
+                "仍有操作正在进行，请等待完成后再启动管理器更新。",
+            ));
+        }
+        *state = UpdateExit::Launching;
+        Ok(UpdateExitReservation(self))
     }
 
     /// Attach a read-only synchronous observer invoked after every phase entry, transition, or
@@ -363,6 +407,27 @@ impl OperationStateTracker {
         tx_id: impl Into<String>,
         initial_phase: OperationPhase,
     ) -> OperationPhaseGuard<'a> {
+        // Preserve the public observer API for callers that do not mutate.
+        // A rejected observer never owns an active slot or crosses a boundary.
+        self.try_enter(operation_kind, tx_id, initial_phase)
+            .unwrap_or_else(|_| {
+                let token = CancellationToken::new();
+                token.cancel();
+                OperationPhaseGuard {
+                    tracker: self,
+                    guard_id: 0,
+                    was_queued: false,
+                    token,
+                }
+            })
+    }
+
+    pub(crate) fn try_enter<'a>(
+        &'a self,
+        operation_kind: impl Into<String>,
+        tx_id: impl Into<String>,
+        initial_phase: OperationPhase,
+    ) -> Result<OperationPhaseGuard<'a>, crate::WorkbenchError> {
         self.register(operation_kind, tx_id, initial_phase, Vec::new())
     }
 
@@ -375,7 +440,7 @@ impl OperationStateTracker {
         tx_id: &str,
         target_ids: Vec<String>,
     ) -> Result<OperationPhaseGuard<'_>, crate::WorkbenchError> {
-        let guard = self.register(operation_kind, tx_id, OperationPhase::Preparing, target_ids);
+        let guard = self.register(operation_kind, tx_id, OperationPhase::Preparing, target_ids)?;
         if guard.was_queued {
             // Synchronous desktop commands may run on the async worker pool.
             // Let the runtime replace a waiting worker so other commands can run.
@@ -398,12 +463,17 @@ impl OperationStateTracker {
         tx_id: impl Into<String>,
         initial_phase: OperationPhase,
         target_ids: Vec<String>,
-    ) -> OperationPhaseGuard<'_> {
+    ) -> Result<OperationPhaseGuard<'_>, crate::WorkbenchError> {
         let guard_id = self.next_guard_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if *self.update_exit.lock().unwrap_or_else(|p| p.into_inner()) != UpdateExit::Open {
+            return Err(crate::WorkbenchError::precondition(
+                "管理器正在启动更新，已暂停接收新操作。",
+            ));
+        }
         let queued = !target_ids.is_empty()
             && active.iter().any(|op| op.conflicts_with(&target_ids))
             && !active.iter().any(|op| {
@@ -445,7 +515,7 @@ impl OperationStateTracker {
         };
         self.emit(progress);
         self.notify_observer();
-        guard
+        Ok(guard)
     }
 
     pub fn snapshot(&self) -> ActiveOperationSnapshot {
@@ -453,6 +523,15 @@ impl OperationStateTracker {
             .active
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if *self.update_exit.lock().unwrap_or_else(|p| p.into_inner()) == UpdateExit::Launching {
+            return ActiveOperationSnapshot {
+                busy: true,
+                phase: OperationPhase::Finishing,
+                operation_kind: Some("manager-update-launch".into()),
+                active_count: 1,
+                ..Default::default()
+            };
+        }
         let Some(top) = active
             .iter()
             .max_by_key(|op| (op.progress.phase.severity_rank(), op.guard_id))
@@ -592,6 +671,7 @@ impl OperationPhaseGuard<'_> {
     }
 
     pub fn transition(&self, phase: OperationPhase) -> Result<(), crate::WorkbenchError> {
+        self.checkpoint()?;
         self.tracker.set_phase_by_guard_id(self.guard_id, phase)
     }
 
@@ -685,6 +765,50 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn update_exit_reservation_and_new_operations_are_mutually_exclusive() {
+        let tracker = OperationStateTracker::new();
+        for phase in [
+            OperationPhase::Preparing,
+            OperationPhase::Committing,
+            OperationPhase::Finishing,
+        ] {
+            let _writer = tracker.enter("writer", "", phase);
+            assert!(tracker.reserve_update_exit().is_err());
+        }
+        let reservation = tracker.reserve_update_exit().unwrap();
+        assert!(matches!(
+            tracker.evaluate_quit_policy(false, false),
+            QuitPolicy::Block { .. }
+        ));
+        assert!(tracker.reserve_update_exit().is_err());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(tracker
+                        .try_enter("another", "", OperationPhase::Applying)
+                        .is_err());
+                    assert!(tracker
+                        .enter_for_targets("another", "", vec!["home".into()])
+                        .is_err());
+                })
+                .join()
+                .unwrap();
+        });
+        drop(reservation);
+        assert!(tracker
+            .try_enter("retry", "", OperationPhase::Preparing)
+            .is_ok());
+        tracker.reserve_update_exit().unwrap().handoff();
+        assert_eq!(
+            tracker.evaluate_quit_policy(false, false),
+            QuitPolicy::Allow
+        );
+        assert!(tracker
+            .try_enter("late", "", OperationPhase::Committing)
+            .is_err());
+    }
 
     #[test]
     fn writers_queue_in_order_across_shared_targets_and_continue_after_failure() {
