@@ -159,11 +159,11 @@ impl OperationCoordinator {
         }
 
         let tx_id = tx_engine::next_tx_id("agy-plugin");
-        let phase = self.operation_tracker.enter(
+        let phase = self.operation_tracker.try_enter(
             "安装 Antigravity App 插件",
             &tx_id,
             OperationPhase::Preparing,
-        );
+        )?;
         phase.checkpoint()?;
         let _lock = self.shared_state.try_acquire_lock(
             &plugins,

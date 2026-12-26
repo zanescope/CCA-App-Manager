@@ -25,13 +25,15 @@ impl OperationCoordinator {
         let has_terminal_pending = discover_pending_journals_readonly(lock.install_state_dir())
             .map(|list| list.iter().any(|j| j.state.is_terminal()))
             .unwrap_or(false);
-        let _finalize_guard = has_terminal_pending.then(|| {
-            self.operation_tracker.enter(
-                operation_label,
-                lock.owner().tx_id.clone(),
-                OperationPhase::Finishing,
-            )
-        });
+        let _finalize_guard = has_terminal_pending
+            .then(|| {
+                self.operation_tracker.try_enter(
+                    operation_label,
+                    lock.owner().tx_id.clone(),
+                    OperationPhase::Finishing,
+                )
+            })
+            .transpose()?;
         reread_and_finalize_under_lock(lock, &self.audit_store).map_err(WorkbenchError::from)
     }
 

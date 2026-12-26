@@ -100,11 +100,11 @@ impl OperationCoordinator {
             WorkbenchError::new(ErrorCode::UnsafePath, "settings.json 缺少父目录。")
         })?;
         let tx_id = tx_engine::next_tx_id("claude-statusline-install");
-        let phase = self.operation_tracker.enter(
+        let phase = self.operation_tracker.try_enter(
             "claude-statusline-install",
             &tx_id,
             OperationPhase::Preparing,
-        );
+        )?;
         phase.checkpoint()?;
         let _lock = self.shared_state.try_acquire_lock(
             parent,
@@ -161,11 +161,11 @@ impl OperationCoordinator {
             WorkbenchError::new(ErrorCode::UnsafePath, "settings.json 缺少父目录。")
         })?;
         let tx_id = tx_engine::next_tx_id("claude-statusline-remove");
-        let phase = self.operation_tracker.enter(
+        let phase = self.operation_tracker.try_enter(
             "claude-statusline-remove",
             &tx_id,
             OperationPhase::Preparing,
-        );
+        )?;
         phase.checkpoint()?;
         let _lock = self.shared_state.try_acquire_lock(
             parent,

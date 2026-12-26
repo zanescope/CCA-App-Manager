@@ -76,10 +76,11 @@ pub async fn run_model_verification(
         target.expose_secret().trim(),
         baseline.expose_secret().trim(),
     ];
-    let guard =
-        coordinator
-            .operation_tracker
-            .enter("verify-evidence", "", OperationPhase::Verifying);
+    let guard = coordinator.operation_tracker.try_enter(
+        "verify-evidence",
+        "",
+        OperationPhase::Verifying,
+    )?;
     let report = verify_evidence_with_auth(
         &selection,
         secrets[0],
@@ -204,9 +205,10 @@ pub async fn verify_endpoint_models_with_redirects(
 ) -> Result<ModelsCheckReport, WorkbenchError> {
     let secret = privacy_redact::SecretString::new(api_key);
     let api_key = secret.expose_secret().as_str();
-    let guard = coordinator
-        .operation_tracker
-        .enter("verify-models", "", OperationPhase::Verifying);
+    let guard =
+        coordinator
+            .operation_tracker
+            .try_enter("verify-models", "", OperationPhase::Verifying)?;
     let mode = if allow_same_origin_redirects {
         RedirectMode::SameHttpsOrigin
     } else {

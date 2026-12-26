@@ -400,9 +400,11 @@ impl OperationCoordinator {
             .map_err(|msg| WorkbenchError::precondition(format!("词库清单地址不安全：{msg}")))?;
 
         let tx_id = next_tx_id("i18n-pack-sync");
-        let guard =
-            self.operation_tracker
-                .enter("i18n-pack-sync", &tx_id, OperationPhase::Preparing);
+        let guard = self.operation_tracker.try_enter(
+            "i18n-pack-sync",
+            &tx_id,
+            OperationPhase::Preparing,
+        )?;
         guard.transition(OperationPhase::Downloading)?;
 
         let active_mirror = mirror_prefix.map(str::trim).filter(|s| !s.is_empty());
@@ -634,9 +636,11 @@ impl OperationCoordinator {
     /// Clear manual overrides, revealing the signed channel or built-in packs.
     pub fn clear_override_i18n_packs(&self) -> Result<ClearOverridePacksReport, WorkbenchError> {
         let tx_id = next_tx_id("i18n-pack-clear");
-        let guard =
-            self.operation_tracker
-                .enter("i18n-pack-clear", &tx_id, OperationPhase::Committing);
+        let guard = self.operation_tracker.try_enter(
+            "i18n-pack-clear",
+            &tx_id,
+            OperationPhase::Committing,
+        )?;
         let packs_dir = self.managed_override_packs_dir();
         let mut removed_files = 0usize;
 

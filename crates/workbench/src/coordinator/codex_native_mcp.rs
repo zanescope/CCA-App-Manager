@@ -115,11 +115,11 @@ impl OperationCoordinator {
 
         let base_dir = self.shared_state.base_dir().join("codex-native-mcp");
         let tx_id = tx_engine::next_tx_id("codex-native-mcp");
-        let phase = self.operation_tracker.enter(
+        let phase = self.operation_tracker.try_enter(
             "codex-native-mcp-install",
             &tx_id,
             OperationPhase::Preparing,
-        );
+        )?;
         phase.checkpoint()?;
         let _lock = self.shared_state.try_acquire_lock(
             &base_dir,
