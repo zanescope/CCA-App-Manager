@@ -1,15 +1,15 @@
 //! Managed portable enrollment and versioned install/restore of the Codex account sidebar.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{mutation::InstallMutation, *};
+use super::{composition::ClientDriver, mutation::InstallMutation, *};
 use adapter_codex::account_portal::{
-    inspect_sidebar_layout, installed_sidebar_info, plan_account_sidebar,
-    plan_account_sidebar_strip, sidebar_webview_sha256, stock_sidebar_build,
-    strip_codex_portal_inline_sentinels, strip_codex_portal_preload_sentinels,
-    AccountSidebarAssets, AccountSidebarPolicy, SidebarError, CODEX_SIDEBAR_OWNED_ENTRIES,
-    CODEX_SIDEBAR_PRELOAD_ENTRY,
+    inspect_sidebar_layout, installed_sidebar_info, plan_on_view, sidebar_webview_sha256,
+    stock_sidebar_build, strip_codex_portal_inline_sentinels, strip_codex_portal_preload_sentinels,
+    verified_plan_version, AccountSidebarAssets, AccountSidebarPolicy, SidebarError,
+    CODEX_SIDEBAR_OWNED_ENTRIES, CODEX_SIDEBAR_PRELOAD_ENTRY,
 };
 use asar_core::{integrity::read_embedded_asar_hash_file, open_header};
+use electron_state::execute_versioned_archive_plan_with_precommit;
 use ts_rs::TS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
@@ -34,6 +34,7 @@ struct SidebarReview {
     preview: CodexAccountSidebarPreview,
     expected: BTreeMap<String, Option<String>>,
     webview: Option<String>,
+    legacy: bool,
 }
 
 impl From<SidebarError> for WorkbenchError {
@@ -89,13 +90,19 @@ impl OperationCoordinator {
                         .as_deref()
                         .is_some_and(|path| key(Path::new(path)) == launcher_key)
             });
+        let payload = resolve_codex_payload_root(&target.install_root)?;
+        let selected = adapter_codex::resolve_codex_main_exe(&target.install_root, &payload);
         if !registered
-            || !launcher
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("ChatGPT.exe"))
+            || !launcher.file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case("ChatGPT.exe") || name.eq_ignore_ascii_case("Codex.exe")
+            })
+            || selected
+                .as_deref()
+                .is_none_or(|path| key(path) != launcher_key)
             || launcher
                 .parent()
-                .is_none_or(|dir| key(&dir.join("resources/app.asar")) != archive_key)
+                .is_none_or(|dir| key(dir) != key(&payload))
+            || key(&payload.join("resources/app.asar")) != archive_key
         {
             return Err(WorkbenchError::precondition(
                 "请先通过管理器创建受管 Codex 便携副本。",
@@ -153,7 +160,9 @@ impl OperationCoordinator {
             if !(rel.ends_with(".js") || rel.ends_with(".json")) {
                 continue;
             }
-            if main_chunk.is_some_and(|chunk| chunk == rel) {
+            if main_chunk.is_some_and(|chunk| chunk == rel)
+                || rel == ".vite/build/app-server-host.js"
+            {
                 if let (Ok(orig_s), Ok(curr_s)) = (
                     orig_asar.read_entry_utf8(rel),
                     curr_asar.read_entry_utf8(rel),
@@ -210,31 +219,80 @@ impl OperationCoordinator {
         let archive = asar_core::file_sha256_hex(&target.primary_asar)?;
         let exe = asar_core::file_sha256_hex(launcher)?;
         let webview = sidebar_webview_sha256(&target.primary_asar)?;
-        let version = match action {
-            CodexAccountSidebarAction::Install => {
-                let parsed = open_header(&target.primary_asar).map_err(SidebarError::from)?;
-                if read_embedded_asar_hash_file(launcher, "app.asar").map_err(SidebarError::from)?
-                    != parsed.header_sha256()
-                {
-                    return Err(SidebarError::InvalidLayout.into());
-                }
-                let layout = inspect_sidebar_layout(&target.primary_asar)?;
-                stock_sidebar_build(&archive, &exe, webview.as_deref())
-                    .map(|build| build.version.to_owned())
-                    .unwrap_or(layout.version)
+        let parsed = open_header(&target.primary_asar)?;
+        if read_embedded_asar_hash_file(launcher, "app.asar")? != parsed.header_sha256() {
+            return Err(SidebarError::InvalidLayout.into());
+        }
+        let (root_id, state) = self.shared_state.install_dir_for(&target.install_root)?;
+        let installed = installed_sidebar_info(&target.primary_asar, webview.as_deref())?;
+        let legacy = installed
+            .as_ref()
+            .is_some_and(|info| info.schema_version < 3);
+        // Old markers have no reversible injection boundaries. Authenticate
+        // both backed-up roles before even offering an upgrade or removal.
+        let mut basis = None;
+        let version = if legacy {
+            let backups = self.shared_state.backups_dir_for(&state);
+            let manifest = load_active_backup(&backups)?
+                .ok_or_else(|| WorkbenchError::precondition("旧版侧栏缺少可核验的原版备份。"))?;
+            if manifest.archived
+                || manifest.app != "codex"
+                || manifest.root_id != root_id
+                || manifest.last_patched_files.get("primary_asar") != Some(&archive)
+                || manifest.last_patched_files.get("exe") != Some(&exe)
+            {
+                return Err(SidebarError::UnsupportedBuild.into());
             }
-            CodexAccountSidebarAction::Remove => {
-                installed_sidebar_info(&target.primary_asar, webview.as_deref())?
-                    .ok_or_else(|| {
-                        WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。")
-                    })?
-                    .version
+            electron_state::baseline::verify_backup_contents(&backups, &manifest)?;
+            let role = |name: &str| {
+                manifest
+                    .files
+                    .iter()
+                    .find(|file| file.role == name)
+                    .ok_or(SidebarError::UnsupportedBuild)
+            };
+            let stock = role("primary_asar")?;
+            let original_exe = role("exe")?;
+            let version = verified_plan_version(
+                &target.primary_asar,
+                &stock.original_sha256,
+                &original_exe.original_sha256,
+                webview.as_deref(),
+            )?
+            .ok_or(SidebarError::UnsupportedBuild)?;
+            basis = Some((
+                manifest.backup_id.clone(),
+                stock.original_sha256.clone(),
+                original_exe.original_sha256.clone(),
+            ));
+            version
+        } else {
+            match action {
+                CodexAccountSidebarAction::Install => {
+                    let layout = inspect_sidebar_layout(&target.primary_asar)?;
+                    stock_sidebar_build(&archive, &exe, webview.as_deref())
+                        .map(|build| build.version.to_owned())
+                        .unwrap_or(layout.version)
+                }
+                CodexAccountSidebarAction::Remove => {
+                    installed
+                        .ok_or_else(|| {
+                            WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。")
+                        })?
+                        .version
+                }
             }
         };
-        let root_id = tx_engine::canonical_install_root_id(&target.install_root)?.1;
         let policy_digest = policy.map(AccountSidebarPolicy::signature).transpose()?;
-        let review =
-            serde_json::to_vec(&(action, root_id, &archive, &exe, &webview, policy_digest))?;
+        let review = serde_json::to_vec(&(
+            action,
+            root_id,
+            &archive,
+            &exe,
+            &webview,
+            policy_digest,
+            basis,
+        ))?;
         let expected = BTreeMap::from([
             ("primary_asar".into(), Some(archive)),
             ("exe".into(), Some(exe)),
@@ -250,6 +308,7 @@ impl OperationCoordinator {
             },
             expected,
             webview,
+            legacy,
         })
     }
 
@@ -306,112 +365,259 @@ impl OperationCoordinator {
             }
             session.enter_wal_commit()
         };
-        let result = match action {
+        let driver = ClientDriver::open(self, &session, verifier.as_ref())?;
+        let launcher = self.check_sidebar_target(&session.target)?;
+        let source = TranslationInput::new(lock, "codex", "exe", launcher)?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
+        let sink = asar_core::spooled_replacements(scratch.path());
+        let original = verified_plan_version(
+            &session.target.primary_asar,
+            &driver.primary.original_sha,
+            &source.original_sha,
+            review.webview.as_deref(),
+        )?;
+        if review.legacy {
+            let manifest = electron_state::verify_backup_compatible_for_restore(
+                lock,
+                &session.target,
+                verifier.as_ref(),
+            )?;
+            let stock = open_header(&driver.primary.path)?;
+            if driver.primary.path == session.target.primary_asar
+                || source.path == launcher
+                || manifest.root_id != lock.root_id()
+                || original.as_ref() != Some(&review.preview.version)
+                || read_embedded_asar_hash_file(&source.path, "app.asar")? != stock.header_sha256()
+                || adapter_codex::account_portal::has_account_sidebar_in_parsed(&stock)?
+            {
+                return Err(SidebarError::UnsupportedBuild.into());
+            }
+            stock.verify_integrity()?;
+            // The archive pipeline copies the live launcher to retain its
+            // identity. Prove that restoring just its ASAR slot yields the
+            // exact original PE, so no legacy launcher edit can survive.
+            let normalized = scratch.path().join("verified-stock-launcher");
+            if tx_engine::copy_synced_with_hash(launcher, &normalized)? != source.live_sha {
+                return Err(SidebarError::InvalidLayout.into());
+            }
+            asar_core::integrity::sync_embedded_asar_hash_file(
+                &normalized,
+                "app.asar",
+                &stock.header_sha256(),
+            )?;
+            if tx_engine::file_sha256_hex(&normalized)? != source.original_sha {
+                return Err(SidebarError::UnsupportedBuild.into());
+            }
+        }
+        let language = driver.saved_language(self, &sink)?;
+        if language.is_none()
+            && !review.legacy
+            && driver.primary.path != session.target.primary_asar
+        {
+            let marker =
+                installed_sidebar_info(&session.target.primary_asar, review.webview.as_deref())?;
+            if self.has_coexisting_codex_localization(
+                lock.root_id(),
+                &lock.backups_dir(),
+                &session.target,
+                session.locks.codex_external_files.as_ref(),
+                marker.as_ref().and_then(|info| info.main_chunk.as_deref()),
+            ) {
+                return Err(crate::compatibility::missing_pack());
+            }
+        }
+        let localized = language.is_some();
+        let layers = language.map_or_else(|| driver.stock(), Ok)?;
+        let (archives, note) = match action {
             CodexAccountSidebarAction::Install => {
-                let launcher = self.check_sidebar_target(&session.target)?;
                 let (policy, assets) = installation.expect("install policy checked");
-                let spec =
-                    plan_account_sidebar(&session.target.primary_asar, launcher, policy, assets)?;
-                execute_versioned_asar_patch_with_precommit(
-                    lock,
-                    &session.target,
-                    &spec,
-                    None,
-                    &[],
-                    Some(&review.expected),
-                    session.adapter.bundle_sync,
-                    &tx_id,
-                    &self.flavor_id,
-                    "安装 Codex 原侧栏账户入口",
-                    verifier.as_ref(),
-                    &self.audit_store,
-                    self.bundle_signer.as_ref(),
-                    &mut enter_commit,
-                )
-                .map(|patch| patch.journal)
+                let spec = plan_on_view(layers.view(), policy, assets, original)?;
+                (driver.plugin(layers, spec)?, "安装 Codex 原侧栏账户入口")
             }
             CodexAccountSidebarAction::Remove => {
-                let installed = installed_sidebar_info(
-                    &session.target.primary_asar,
-                    review.webview.as_deref(),
-                )?
-                .ok_or_else(|| {
-                    WorkbenchError::precondition("未检测到管理器安装的 Codex 账户侧栏。")
-                })?;
-                let keep_localization = installed.schema_version >= 3
-                    && self.has_coexisting_codex_localization(
-                        lock.root_id(),
-                        &lock.backups_dir(),
-                        &session.target,
-                        session.locks.codex_external_files.as_ref(),
-                        installed.main_chunk.as_deref(),
-                    );
-                if keep_localization {
-                    let strip_spec = plan_account_sidebar_strip(&session.target.primary_asar)?;
-                    execute_versioned_asar_patch_with_precommit(
-                        lock,
-                        &session.target,
-                        &strip_spec,
-                        None,
-                        &[],
-                        Some(&review.expected),
-                        session.adapter.bundle_sync,
-                        &tx_id,
-                        &self.flavor_id,
-                        "移除 Codex 原侧栏账户入口（保留既有汉化并同步 PE 哈希）",
-                        verifier.as_ref(),
-                        &self.audit_store,
-                        self.bundle_signer.as_ref(),
-                        &mut enter_commit,
-                    )
-                    .map(|patch| patch.journal)
+                let note = if localized {
+                    "移除 Codex 原侧栏账户入口（保留既有汉化并同步 PE 哈希）"
                 } else {
-                    let manifest = electron_state::verify_backup_compatible_for_restore(
-                        lock,
-                        &session.target,
-                        verifier.as_ref(),
-                    )?;
-                    if installed.schema_version < 3 {
-                        let original = |role| {
-                            manifest
-                                .files
-                                .iter()
-                                .find(|file| file.role == role)
-                                .map(|file| file.original_sha256.as_str())
-                                .unwrap_or_default()
-                        };
-                        if !stock_sidebar_build(
-                            original("primary_asar"),
-                            original("exe"),
-                            review.webview.as_deref(),
-                        )
-                        .is_ok_and(|build| build.version == review.preview.version)
-                        {
-                            return Err(WorkbenchError::precondition(
-                                "账户侧栏的原版备份与固定构建不匹配。",
-                            ));
-                        }
-                    }
-                    execute_versioned_restore_with_precommit(
-                        lock,
-                        &session.target,
-                        &[],
-                        Some(&review.expected),
-                        &tx_id,
-                        &self.flavor_id,
-                        verifier.as_ref(),
-                        &self.audit_store,
-                        &mut enter_commit,
-                    )
-                }
+                    "移除 Codex 原侧栏账户入口并还原原版"
+                };
+                (driver.bind(layers)?, note)
             }
+        };
+        if archives.unchanged()
+            && action == CodexAccountSidebarAction::Install
+            && tx_engine::fault_injection::current() == CrashPoint::None
+        {
+            let current = self.review_account_sidebar(&session.target, action, policy)?;
+            if current.preview.confirmation != confirmation {
+                return Err(WorkbenchError::precondition("侧栏预览已变化，请重新核对。"));
+            }
+            if let Some(checked) =
+                self.verified_noop(&session, verifier.as_ref(), "localize", note, || {
+                    "Codex 原侧栏幂等复核通过（零字节重写）".into()
+                })?
+            {
+                self.remember_compatibility(
+                    &session.target,
+                    crate::compatibility::Change::Plugin(true),
+                );
+                return Ok(checked.journal);
+            }
+        }
+        // Full restore retains its original WAL action and all core role
+        // checks. Selective removal replays the language directly from stock.
+        let result = if action == CodexAccountSidebarAction::Remove && !localized {
+            execute_versioned_restore_with_precommit(
+                lock,
+                &session.target,
+                &[],
+                Some(&review.expected),
+                &tx_id,
+                &self.flavor_id,
+                verifier.as_ref(),
+                &self.audit_store,
+                &mut enter_commit,
+            )
+        } else {
+            execute_versioned_archive_plan_with_precommit(
+                lock,
+                &session.target,
+                &archives.primary,
+                archives.secondary.as_ref(),
+                &[],
+                Some(&review.expected),
+                session.adapter.bundle_sync,
+                &tx_id,
+                &self.flavor_id,
+                note,
+                verifier.as_ref(),
+                &self.audit_store,
+                self.bundle_signer.as_ref(),
+                &mut enter_commit,
+            )
+            .map(|patch| patch.journal)
         }
         .map_err(|error| self.baseline_error(&session.phase, lock, &session.target, error))?;
         session.enter_finishing()?;
+        if !result.files.is_empty() {
+            self.clear_client_code_cache(&session.target);
+        }
         self.remember_compatibility(
             &session.target,
             crate::compatibility::Change::Plugin(action == CodexAccountSidebarAction::Install),
         );
         Ok(result)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+
+    fn setup(
+        executable: &str,
+        legacy: bool,
+    ) -> (tempfile::TempDir, OperationCoordinator, InstallTargetFiles) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("portable");
+        let archive = root.join("resources/app.asar");
+        let launcher = root.join(executable);
+        let state = base.join("shared");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let mut fixture = AsarFixtureBuilder::new();
+        fixture
+            .add_text("package.json", r#"{"version":"26.1209.41427"}"#)
+            .add_text(
+                ".vite/build/main.js",
+                r#"this.appServerConnectionRegistry.addConnection("local",R);"#,
+            )
+            .add_text(".vite/build/preload.js", "module.exports={};");
+        if legacy {
+            fixture.add_text(
+                ".vite/build/cca-account-portal-install-v1.json",
+                r#"{"schemaVersion":1}"#,
+            );
+            fixture.add_text(".vite/build/cca-account-portal.cjs", "module.exports={};");
+        }
+        let (bytes, header) = fixture.build_bytes().unwrap();
+        fs::write(&archive, bytes).unwrap();
+        fs::write(
+            &launcher,
+            build_synthetic_electron_exe(&[("app.asar", &header)]),
+        )
+        .unwrap();
+        let guard = PathGuard::empty();
+        guard.allow_root(&base).unwrap();
+        let target = InstallTargetFiles {
+            app: "codex".into(),
+            install_root: root.clone(),
+            primary_asar: archive.clone(),
+            exe_path: Some(launcher.clone()),
+            secondary_asar: None,
+            explicit_app_version: None,
+        };
+        guard
+            .register_writable_installation(target.clone())
+            .unwrap();
+        let registration = serde_json::json!({"schemaVersion":1,"entries":[{
+            "app":"codex","installRoot":root,"primaryAsar":archive,"exePath":launcher,
+            "registeredAt":"2026-12-15T00:00:00Z"
+        }]});
+        fs::write(
+            state.join("registered-installations.json"),
+            serde_json::to_vec(&registration).unwrap(),
+        )
+        .unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(state),
+            guard,
+            AuditStore::open(base.join("audit.jsonl")),
+            "fixture",
+        )
+        .with_codex_config_path(base.join("config/config.toml"));
+        (temp, coord, target)
+    }
+
+    #[test]
+    fn accepts_registered_codex_gui_but_never_a_wrapped_or_sibling_launcher() {
+        let (_root, coord, mut target) = setup("Codex.exe", false);
+        assert_eq!(
+            coord.check_sidebar_target(&target).unwrap(),
+            target.exe_path.as_deref().unwrap()
+        );
+        let other = target.install_root.join("ChatGPT.exe");
+        fs::copy(target.exe_path.as_ref().unwrap(), &other).unwrap();
+        assert!(coord.check_sidebar_target(&target).is_err());
+        target.exe_path = Some(other);
+        assert!(coord.check_sidebar_target(&target).is_err());
+    }
+
+    #[test]
+    fn legacy_marker_cannot_authorize_repatch_on_live_or_on_an_unbound_backup() {
+        let (_root, coord, target) = setup("ChatGPT.exe", true);
+        assert_eq!(
+            installed_sidebar_info(&target.primary_asar, None)
+                .unwrap()
+                .unwrap()
+                .schema_version,
+            1
+        );
+        let before = asar_core::file_sha256_hex(&target.primary_asar).unwrap();
+        let policy = AccountSidebarPolicy::fixture(45231).unwrap();
+        for action in [
+            CodexAccountSidebarAction::Install,
+            CodexAccountSidebarAction::Remove,
+        ] {
+            assert!(coord
+                .preview_codex_account_sidebar(&target.primary_asar, action, Some(&policy))
+                .is_err());
+        }
+        assert_eq!(
+            asar_core::file_sha256_hex(&target.primary_asar).unwrap(),
+            before
+        );
+        assert!(!coord.audit_store.log_path().exists());
     }
 }

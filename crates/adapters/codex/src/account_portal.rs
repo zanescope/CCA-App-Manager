@@ -642,6 +642,27 @@ pub fn installed_sidebar_info(
     }
 }
 
+/// Resolve a pinned build from the authenticated original roles only. A
+/// legacy marker is evidence of an old installation, never a stock input.
+/// Modern and unmarked layouts keep the existing structural fallback.
+pub fn verified_plan_version(
+    live: &Path,
+    original_archive: &str,
+    original_launcher: &str,
+    webview: Option<&str>,
+) -> Result<Option<String>, SidebarError> {
+    let installed = installed_sidebar_info(live, webview)?;
+    let original = stock_sidebar_build(original_archive, original_launcher, webview);
+    if let Some(legacy) = installed.filter(|info| info.schema_version < 3) {
+        let build = original?;
+        if build.version != legacy.version {
+            return Err(SidebarError::UnsupportedBuild);
+        }
+        return Ok(Some(legacy.version));
+    }
+    Ok(original.ok().map(|build| build.version.to_owned()))
+}
+
 fn is_js_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
@@ -1210,6 +1231,9 @@ pub fn plan_on_view(
     pinned_version: Option<String>,
 ) -> Result<AsarPatchSpec, SidebarError> {
     policy.validate_balance_helper()?;
+    if parsed.entry(MARKER).is_some() && parsed.entry(MODULE).is_none() {
+        return Err(SidebarError::InvalidLayout);
+    }
     if policy.route_switch.is_some() != assets.route_switch.is_some() {
         return Err(SidebarError::InvalidLayout);
     }
@@ -1291,6 +1315,11 @@ pub fn reapply_on_view(
     live: &ParsedAsar,
     view: &ParsedAsar,
 ) -> Result<AsarPatchSpec, SidebarError> {
+    // Replaying a legacy binding would copy unversioned edits into the
+    // next archive. Only an explicit policy can replace it on verified stock.
+    if read_install_marker(live)?.is_some_and(|m| m.removed != Some(true) && m.schema_version < 3) {
+        return Err(SidebarError::LegacySidebarRequiresRemoval);
+    }
     if !probe_archive(live, None, None)?.installed {
         return Err(SidebarError::InvalidLayout);
     }
@@ -1508,6 +1537,75 @@ mod tests {
         assert!(model_host_patch(&source.replace("prepare(", "changed(")).is_none());
         assert!(model_host_patch(&format!("{source}{factory}")).is_none());
         assert!(model_host_patch(factory).is_none());
+    }
+
+    #[test]
+    fn legacy_plan_requires_the_exact_original_triplet_before_accepting_a_new_layer() {
+        use asar_core::fixture::AsarFixtureBuilder;
+        use std::io::Write;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for (index, build) in BUILDS.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "cca-sidebar-r5-{}-{unique}-{index}.asar",
+                std::process::id()
+            ));
+            let mut fixture = AsarFixtureBuilder::new();
+            let marker = if index == 0 {
+                serde_json::json!({"schemaVersion":1})
+            } else {
+                serde_json::json!({"schemaVersion":2,"version":build.version})
+            };
+            fixture
+                .add_text(MARKER, marker.to_string())
+                .add_text(MODULE, "legacy")
+                .add_text(PRELOAD, "legacy");
+            fs::File::create_new(&path)
+                .unwrap()
+                .write_all(&fixture.build_bytes().unwrap().0)
+                .unwrap();
+            let legacy = open_header(&path).unwrap();
+            assert!(matches!(
+                reapply_on_view(&legacy, &legacy),
+                Err(SidebarError::LegacySidebarRequiresRemoval)
+            ));
+            assert_eq!(
+                verified_plan_version(
+                    &path,
+                    build.archive_sha256,
+                    build.launcher_sha256,
+                    build.webview_sha256
+                )
+                .unwrap()
+                .as_deref(),
+                Some(build.version)
+            );
+            assert!(verified_plan_version(
+                &path,
+                "changed",
+                build.launcher_sha256,
+                build.webview_sha256
+            )
+            .is_err());
+            assert!(verified_plan_version(
+                &path,
+                build.archive_sha256,
+                "changed",
+                build.webview_sha256
+            )
+            .is_err());
+            assert!(verified_plan_version(
+                &path,
+                build.archive_sha256,
+                build.launcher_sha256,
+                Some("changed")
+            )
+            .is_err());
+            drop(legacy);
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
