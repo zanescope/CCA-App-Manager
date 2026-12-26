@@ -462,6 +462,10 @@ pub fn restore_asar_backup(
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
             state.process_probe.as_ref(),
+            Some((
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )),
         )
         .map_err(Into::into)
 }
