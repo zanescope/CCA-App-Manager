@@ -386,3 +386,144 @@ fn forked_codex_rollout_siblings_sharing_session_id_preview_apply_and_restore_cl
     assert_eq!(fs::read(&main_rollout).unwrap(), main_before);
     assert_eq!(fs::read(&forked_rollout).unwrap(), forked_before);
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_archive_is_rejected_before_creating_database_snapshots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let home = root.join("home");
+    let work = root.join("work");
+    let db = db_at(&home.join("state_5.sqlite"));
+    let external = file(&root, "external/old.jsonl", LONG_HEADER);
+    let before = fs::read(&external).unwrap();
+    std::os::unix::fs::symlink(root.join("external"), home.join("archived_sessions")).unwrap();
+
+    assert!(matches!(
+        preview(&home, OFFICIAL, API, None),
+        Err(HistoryError::UnsafePath)
+    ));
+    assert!(matches!(
+        prepare(&home, &work, OFFICIAL, API, None),
+        Err(HistoryError::UnsafePath)
+    ));
+    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
+    assert_eq!(fs::read(external).unwrap(), before);
+    assert!(!work.join("history/root.sqlite").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_archive_after_prepare_cannot_partially_switch_history() {
+    for has_archive in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let work = root.join("work");
+        let db = db_at(&home.join("state_5.sqlite"));
+        let live = file(&home, "sessions/live.jsonl", LONG_HEADER);
+        let before = fs::read(&live).unwrap();
+        let archive = home.join("archived_sessions");
+        let outside = root.join("other");
+        if has_archive {
+            file(&archive, "old.jsonl", &basic("omitted", None));
+        }
+        let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
+        if has_archive {
+            fs::rename(&archive, &outside).unwrap();
+        } else {
+            file(&outside, "old.jsonl", LONG_HEADER);
+        }
+        let archived = outside.join("old.jsonl");
+        let old = fs::read(&archived).unwrap();
+        std::os::unix::fs::symlink(&outside, &archive).unwrap();
+        let outcome = apply(&home, &work, &plan);
+        assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
+        assert_eq!(state(&db, "omitted"), None);
+        assert_eq!(fs::read(&live).unwrap(), before);
+        assert_eq!(fs::read(&archived).unwrap(), old);
+        assert!(matches!(outcome, Err(HistoryError::UnsafePath)));
+        fs::remove_file(&archive).unwrap();
+        if has_archive {
+            fs::rename(&outside, &archive).unwrap();
+        }
+        apply(&home, &work, &plan).unwrap();
+        assert_eq!(state(&db, "original").as_deref(), Some(API));
+        rollback(&home, &work, &plan).unwrap();
+        assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
+        assert_eq!(fs::read(live).unwrap(), before);
+        if has_archive {
+            assert_eq!(fs::read(archive.join("old.jsonl")).unwrap(), old);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_history_descendant_stops_writes_but_does_not_block_database_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let home = root.join("home");
+    let work = root.join("work");
+    let db = db_at(&home.join("state_5.sqlite"));
+    let earlier = file(
+        &home,
+        "archived_sessions/old.jsonl",
+        &basic("omitted", None),
+    );
+    let before = fs::read(&earlier).unwrap();
+    let dir = home.join("sessions/subdir");
+    let outside = root.join("external");
+    let active = file(&dir, "live.jsonl", LONG_HEADER);
+    let original = fs::read(&active).unwrap();
+    let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
+    fs::rename(&dir, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &dir).unwrap();
+    assert!(matches!(
+        apply(&home, &work, &plan),
+        Err(HistoryError::UnsafePath)
+    ));
+    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
+    assert_eq!(fs::read(&earlier).unwrap(), before);
+
+    // Stand in for a previous writer interrupted after updating only the database.
+    db.execute(
+        "UPDATE threads SET model_provider=?1 WHERE id='original'",
+        [API],
+    )
+    .unwrap();
+    assert!(matches!(
+        rollback(&home, &work, &plan),
+        Err(HistoryError::UnsafePath)
+    ));
+    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
+    assert_eq!(fs::read(outside.join("live.jsonl")).unwrap(), original);
+    fs::remove_file(dir.as_path()).unwrap();
+    fs::rename(outside, dir).unwrap();
+    rollback(&home, &work, &plan).unwrap();
+    assert_eq!(fs::read(active).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_second_database_sidecar_stops_db_only_plan_before_first_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let home = root.join("home");
+    let work = root.join("work");
+    let first = db_at(&home.join("sqlite/state_5.sqlite"));
+    let second = db_at(&home.join("state_5.sqlite"));
+    let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
+    let link = home.join("state_5.sqlite-journal");
+    let external = root.join("absent");
+    std::os::unix::fs::symlink(&external, &link).unwrap();
+    assert!(matches!(
+        apply(&home, &work, &plan),
+        Err(HistoryError::UnsafePath)
+    ));
+    assert_eq!(fs::read_link(&link).unwrap(), external);
+    assert!(!external.exists());
+    fs::remove_file(link).unwrap();
+    assert_eq!(state(&first, "original").as_deref(), Some(OFFICIAL));
+    assert_eq!(state(&second, "original").as_deref(), Some(OFFICIAL));
+}

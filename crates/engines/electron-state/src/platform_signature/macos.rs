@@ -144,6 +144,22 @@ fn try_raise_nofile_soft_limit(min_soft: u64) {
     }
 }
 
+/// Verify the sealed resources and nested code, independently of publisher trust.
+/// Callers must check the exit status as well as process execution.
+#[cfg(target_os = "macos")]
+pub fn check_macos_resource_seal(
+    bundle_root: &Path,
+) -> Result<tx_engine::ProcessCaptureOutput, tx_engine::ProcessCaptureError> {
+    let mut cmd = std::process::Command::new("/usr/bin/codesign");
+    cmd.args(["--verify", "--deep", "--strict"])
+        .arg(bundle_root)
+        .stdin(std::process::Stdio::null());
+    let cfg = tx_engine::ProcessCaptureConfig::default()
+        .with_total_timeout(std::time::Duration::from_secs(30))
+        .with_max_bytes(512 * 1024, 512 * 1024);
+    tx_engine::run_command_captured(&mut cmd, &cfg)
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn verify_macos_bundle(
     bundle_root: &Path,
@@ -157,12 +173,7 @@ pub(super) fn verify_macos_bundle(
         .with_total_timeout(Duration::from_secs(30))
         .with_max_bytes(512 * 1024, 512 * 1024);
 
-    let mut verify_cmd = Command::new("/usr/bin/codesign");
-    verify_cmd
-        .args(["--verify", "--deep", "--strict"])
-        .arg(bundle_root)
-        .stdin(Stdio::null());
-    let verify_out = match run_command_captured(&mut verify_cmd, &cfg) {
+    let verify_out = match check_macos_resource_seal(bundle_root) {
         Ok(out) => out,
         Err(err) => {
             return CodeSignatureStatus::VerificationFailed {

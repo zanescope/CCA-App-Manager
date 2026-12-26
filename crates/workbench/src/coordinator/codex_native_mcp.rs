@@ -40,8 +40,16 @@ fn validate_plugin_name(name: &str) -> Result<(), WorkbenchError> {
     Ok(())
 }
 
-fn format_marketplace_command(dest: &Path) -> String {
+fn format_marketplace_command(dest: &Path, plugin_name: &str) -> String {
     let raw = dest.to_string_lossy();
+    if cfg!(target_os = "macos") {
+        // Registering a local market alone leaves Codex's cached .mcp.json pointing
+        // at the previous app location. Re-add the validated plugin to refresh it.
+        let quoted = raw.replace('\'', "'\\''");
+        return format!(
+            "codex plugin marketplace add '{quoted}' && codex plugin add {plugin_name}@{plugin_name}"
+        );
+    }
     let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let escaped = clean.replace('"', "\\\"");
     format!("codex plugin marketplace add \"{escaped}\"")
@@ -102,6 +110,9 @@ impl OperationCoordinator {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        crate::path_guard::require_persistent_manager_path(cca_exe)?;
+
         let base_dir = self.shared_state.base_dir().join("codex-native-mcp");
         let tx_id = tx_engine::next_tx_id("codex-native-mcp");
         let phase = self.operation_tracker.enter(
@@ -135,10 +146,16 @@ impl OperationCoordinator {
             }
         });
 
+        let marketplace_command = format_marketplace_command(&dest, plugin_name);
         let mut digest_input = Vec::with_capacity(archive.len() + clean_exe.len() + 1);
         digest_input.extend_from_slice(archive);
         digest_input.push(0);
         digest_input.extend_from_slice(clean_exe.as_bytes());
+        if cfg!(target_os = "macos") {
+            // Refresh the bundled instructions once for existing deployments.
+            digest_input.push(0);
+            digest_input.extend_from_slice(marketplace_command.as_bytes());
+        }
         let expected_bundle_digest = tx_engine::sha256_hex(&digest_input);
 
         let rel_mcp = Path::new("plugins").join(plugin_name).join(".mcp.json");
@@ -163,7 +180,7 @@ impl OperationCoordinator {
                 return Ok(CodexNativeMcpInstallReport {
                     plugin_name: plugin_name.to_string(),
                     install_dir: dest.display().to_string(),
-                    marketplace_command: format_marketplace_command(&dest),
+                    marketplace_command,
                     already_installed: true,
                 });
             }
@@ -191,14 +208,17 @@ impl OperationCoordinator {
             format!("{expected_bundle_digest}\n").as_bytes(),
         )?;
 
-        let marketplace_command = format_marketplace_command(&dest);
+        let instruction = if cfg!(target_os = "macos") {
+            "运行下面的命令安装侧栏插件。移动管理器后，请重新部署并执行新命令，更新 Codex 缓存中的启动路径。".to_owned()
+        } else {
+            format!("运行下面的命令添加本地市场，再从 Codex 桌面版的插件目录安装 {plugin_name}。")
+        };
         let readme = format!(
             "# {plugin_name}（免 Node.js 原生 Rust stdio MCP）\n\n\
-            运行以下命令将本目录添加到 Codex 本地插件市场：\n\n\
+            {instruction}\n\n\
             ```sh\n\
             {marketplace_command}\n\
             ```\n\n\
-            然后在 Codex 桌面版的插件目录中安装 `{plugin_name}`。\n\
             该插件由本机 CCA 原生可执行文件直接提供 stdio MCP 服务，不依赖 Node.js，也不要求 CCA 管理器保持常驻。\n"
         );
         fs::write(staged.path().join("README.md"), readme.as_bytes())?;
@@ -248,4 +268,15 @@ impl OperationCoordinator {
             already_installed: false,
         })
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_registration_refreshes_the_installed_codex_copy() {
+    let plugin = "cca-portal-demo-sidebar";
+    let root = Path::new("/tmp/工作 目录/owner's $dir/cca-portal-demo-sidebar");
+    assert_eq!(
+        format_marketplace_command(root, plugin),
+        "codex plugin marketplace add '/tmp/工作 目录/owner'\\''s $dir/cca-portal-demo-sidebar' && codex plugin add cca-portal-demo-sidebar@cca-portal-demo-sidebar"
+    );
 }

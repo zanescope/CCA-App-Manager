@@ -47,7 +47,7 @@
     if (pending.delete(message.id) && (message.error || message.result?.isError)) explain();
   });
   for (const button of buttons) {
-    button.addEventListener('click', () => {
+    /*bind-local*/button.addEventListener('click', () => {
       if (!ready) { explain(); return; }
       const id = nextId++;
       if (pending.size >= MAX_PENDING_LINKS) pending.delete(pending.values().next().value);

@@ -321,6 +321,44 @@ fn macos_requires_pinned_publisher_and_matching_product_on_a_valid_signature() {
     }
 }
 
+#[test]
+fn macos_desktop_publishers_require_both_identity_fields_and_both_assessments() {
+    for (pin, product, team, other) in [
+        (
+            PlatformSignatureVerifier::for_anthropic_claude().pin,
+            "com.anthropic.claudefordesktop",
+            "Q6L2SF6YDW",
+            "com.anthropic.claudefordesktop.helper",
+        ),
+        (
+            PlatformSignatureVerifier::for_google_antigravity().pin,
+            "com.google.antigravity",
+            "EQHXZ8M8AV",
+            "com.google.antigravity-ide",
+        ),
+    ] {
+        let id = Some(product);
+        let signer = Some(team);
+        assert!(matches!(
+            evaluate_macos_codesign_gate(true, "", id, signer, true, "", &pin),
+            CodeSignatureStatus::VerifiedOfficial { .. }
+        ));
+        for (valid, app, signed_by, assessed) in [
+            (false, id, signer, true),
+            (true, id, signer, false),
+            (true, id, Some("OTHER_TEAM"), true),
+            (true, id, None, true),
+            (true, Some(other), signer, true),
+            (true, None, signer, true),
+        ] {
+            assert!(matches!(
+                evaluate_macos_codesign_gate(valid, "", app, signed_by, assessed, "", &pin),
+                CodeSignatureStatus::VerificationFailed { .. }
+            ));
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_authenticode_script_runs_under_constrained_language_mode() {

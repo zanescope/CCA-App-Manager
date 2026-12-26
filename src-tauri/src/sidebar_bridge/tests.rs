@@ -426,3 +426,113 @@ async fn production_node_reader_authenticates_local_socket_and_rejects_wrong_fla
     assert_eq!(values[1], serde_json::json!([null, null]));
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
+
+// Run the real publisher and the packaged Node reader under the same private HOME.
+// Never change the test runner's environment or use the user's credential store.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a status-enabled Codex sidebar build and Node"]
+fn macos_sidebar_publishes_on_first_launch_and_restart() {
+    use std::{fs, process::Command};
+    const PHASE: &str = "CCA_TEST_SIDEBAR_PROFILE_PHASE";
+    let Some(phase) = std::env::var_os(PHASE) else {
+        let home = tempfile::Builder::new()
+            .prefix("cca-sidebar-test-")
+            .tempdir()
+            .unwrap();
+        for phase in ["first", "restart"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "sidebar_bridge::tests::macos_sidebar_publishes_on_first_launch_and_restart",
+                ])
+                .env(PHASE, phase)
+                .env("HOME", home.path())
+                .env("CFFIXED_USER_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{phase}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(home.parent(), Some(std::env::temp_dir().as_path()));
+    assert!(home
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("cca-sidebar-test-"));
+    assert!(phase == "first" || phase == "restart");
+    let flavor = BuildFlavor::embedded().clone();
+    let portal = bridge_portal(&flavor).expect("Codex sidebar disabled");
+    assert!(portal.status_enabled);
+    let id = package_name(&flavor, &portal.portal_id);
+    let dir = home.join(".cca-app-manager/portal-bridge");
+    let file = dir.join(format!("{id}.json"));
+    assert_eq!(dir.exists(), phase == "restart");
+    assert!(!file.exists());
+
+    struct NoVault;
+    impl workbench::CredentialVault for NoVault {
+        fn get(
+            &self,
+            _: &str,
+        ) -> Result<Option<workbench::SecretBytes>, workbench::ConnectionError> {
+            panic!("unexpected vault read")
+        }
+        fn put(&self, _: &str, _: &[u8]) -> Result<(), workbench::ConnectionError> {
+            panic!("unexpected vault write")
+        }
+        fn remove(&self, _: &str) -> Result<(), workbench::ConnectionError> {
+            panic!("unexpected vault delete")
+        }
+    }
+    let app = tauri::test::mock_builder()
+        .manage(ConnectionIpcState::new(flavor, Box::new(NoVault)))
+        .manage(workbench::PrivacyMode::new(&home.join("shared")))
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let bridge = start(app.handle()).expect("sidebar did not publish");
+    let reader = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/portal_package/sidebar/account.cjs");
+    let check = |expected: bool| {
+        let script = r#"const {read} = require(process.argv[1]);
+          read(process.argv[2], "privacy").then(reply => {
+            if (reply?.value?.hidden !== (process.argv[3] === "true")) process.exitCode = 1;
+          }).catch(() => process.exitCode = 2);"#;
+        assert!(Command::new("node")
+            .args(["-e", script])
+            .arg(&reader)
+            .arg(&id)
+            .arg(expected.to_string())
+            .status()
+            .unwrap()
+            .success());
+    };
+    let privacy = app.state::<workbench::PrivacyMode>();
+    check(true);
+    assert_eq!(privacy.read().unwrap(), phase == "first");
+    if phase == "first" {
+        privacy.set(false).unwrap();
+    }
+    check(false);
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let tag = instance_tag(&id, record["instance"].as_str().unwrap());
+    let socket = std::path::Path::new("/tmp")
+        .join(format!("cca-acct-{}", rustix::process::geteuid().as_raw()))
+        .join(format!("{}.sock", &tag[..32]));
+    assert!(socket.exists());
+    drop(bridge);
+    assert!(!file.exists());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!socket.exists());
+}

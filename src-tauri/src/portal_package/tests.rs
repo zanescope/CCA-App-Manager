@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop_scheme;
 use crate::flavor::Branding;
 use installer::{extract_zip_bytes_safely, ExtractLimits};
 use std::{fs, path::Path, process::Command};
@@ -96,11 +97,20 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-fn exported_scheme() -> &'static str {
+fn exported_scheme() -> String {
+    let desktop = desktop_scheme::external_scheme();
     if cfg!(target_os = "macos") {
-        "cca"
+        desktop.to_owned()
     } else {
-        "cca-portal"
+        format!("{desktop}-portal")
+    }
+}
+
+fn assert_no_manager_link(text: &str) {
+    let desktop = desktop_scheme::external_scheme();
+    for scheme in ["cca", desktop] {
+        assert!(!text.contains(&format!("{scheme}://")));
+        assert!(!text.contains(&format!("{scheme}-portal://")));
     }
 }
 
@@ -149,7 +159,7 @@ fn antigravity_plugin_exposes_desktop_starter_and_readme_without_connection_swit
         fs::read_to_string(dir.path().join("README.md")).unwrap(),
     ] {
         assert!(text.contains("https://service.example/reports/(current)"));
-        assert!(!text.contains("cca://") && !text.contains("cca-portal://"));
+        assert_no_manager_link(&text);
         assert!(!text.contains("private-"));
     }
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
@@ -181,7 +191,7 @@ fn antigravity_app_account_panel_exports_only_the_approved_remote_server() {
     assert!(readme.contains("服务商启用右侧面板后"));
     assert!(readme.contains("右上角「⋯ → 插件」"));
     assert!(readme.contains("移除（Remove）"));
-    assert!(!readme.contains("cca://") && !readme.contains("cca-portal://"));
+    assert_no_manager_link(&readme);
     let connector = fs::read_to_string(dir.path().join("CONNECTOR.md")).unwrap();
     assert!(connector.contains("\"type\": \"global\""));
     assert!(connector.contains("\"type\": \"aux_pane\""));
@@ -266,7 +276,8 @@ fn antigravity_account_panel_only_exports_a_read_only_app_package() {
         assert!(before_restart.contains(first_install_recovery));
         assert!(after_restart.contains(recovery));
     }
-    assert!(!readme.contains("切回官方") && !readme.contains("cca-portal://"));
+    assert!(!readme.contains("切回官方"));
+    assert_no_manager_link(&readme);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     assert!(super::statusbar::export_statusbar(&flavor).is_err());
 }
@@ -311,7 +322,10 @@ fn claude_bundle_serves_only_a_user_selected_mcp_prompt_over_stdio() {
 
 #[test]
 fn saved_provider_directory_entries_bind_the_client_and_describe_the_matching_fallback() {
-    let fixture = flavor_with_saved_provider();
+    let mut fixture = flavor_with_saved_provider();
+    let portal = fixture.client_portal.as_mut().unwrap();
+    portal.status_enabled = true;
+    portal.display_name = "服务 [入口]".into();
     let codex = unpack(&fixture, PortalClient::Codex, "codex.zip");
     let market = read_json(&codex.path().join(".agents/plugins/marketplace.json"));
     let plugin = codex
@@ -331,19 +345,35 @@ fn saved_provider_directory_entries_bind_the_client_and_describe_the_matching_fa
         ("codex", skill.as_str()),
         ("claude", manifest["prompts"][0]["text"].as_str().unwrap()),
     ] {
-        let url = format!(
-            "{}://portal?flavor=North_1&portal=my-portal&app={app}&action=switch_saved_provider",
-            exported_scheme()
-        );
-        let (_, fallback) = text.split_once(&url).unwrap();
-        assert!(fallback
-            .lines()
-            .nth(1)
-            .unwrap()
-            .contains("「已保存的 API 线路」，点击「预览变更」"));
+        let client = if app == "codex" {
+            "Codex Desktop"
+        } else {
+            "Claude Desktop"
+        };
+        for (action, expected) in [
+            ("switch_saved_provider", "「切至已保存的 API 线路」"),
+            ("switch_official", "「切回官方」"),
+            ("account_status", "查看账户状态"),
+        ] {
+            let url = format!(
+                "{}://portal?flavor=North_1&portal=my-portal&app={app}&action={action}",
+                exported_scheme()
+            );
+            let (_, rest) = text.split_once(&url).unwrap();
+            let fallback = rest.lines().nth(1).unwrap();
+            assert!(fallback.contains(r"高级工具 → 服务 \[入口\]"), "{fallback}");
+            assert!(fallback.contains(&format!("「{client}」")));
+            assert!(fallback.contains(expected), "{fallback}");
+            assert!(!fallback.contains("「接口配置」"));
+            if action != "account_status" {
+                assert!(fallback.contains("预览") && fallback.contains("确认"));
+            }
+        }
     }
     assert_eq!(
-        export(&fixture, PortalClient::Antigravity).unwrap().bytes,
+        export(&flavor_with_saved_provider(), PortalClient::Antigravity)
+            .unwrap()
+            .bytes,
         export(&flavor(), PortalClient::Antigravity).unwrap().bytes
     );
 }

@@ -250,11 +250,19 @@ impl PlatformSignatureVerifier {
     }
 
     pub fn for_anthropic_claude() -> Self {
-        Self::new(OfficialPublisherPin::anthropic_claude_windows())
+        // Verified on Claude 19.9903.1 and 19.39161.4 universal. Keep the exact product ID.
+        Self::new(OfficialPublisherPin {
+            macos_team_id: Some("Q6L2SF6YDW".into()),
+            ..OfficialPublisherPin::anthropic_claude_windows()
+        })
     }
 
     pub fn for_google_antigravity() -> Self {
-        Self::new(OfficialPublisherPin::google_antigravity_windows())
+        // Verified on Antigravity App 2.38.0 and 2.42.0 on arm64 and x86_64. Keep the exact product ID.
+        Self::new(OfficialPublisherPin {
+            macos_team_id: Some("EQHXZ8M8AV".into()),
+            ..OfficialPublisherPin::google_antigravity_windows()
+        })
     }
 }
 

@@ -1,0 +1,447 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index e6f3b72708f11c15ad03a378e8c5314248d6399c..7313b933ea62fbcffc49894f22ab07f9a3e27abb 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -108,4 +108,7 @@ jobs:
+           fi
+           cargo test --workspace --locked --no-fail-fast
++      - name: Check macOS history retention with a live SQLite writer
++        if: runner.os == 'macOS'
++        run: cargo test --locked -p workbench --lib deep_clean::tests::macos_cleanup::macos_cache_cleanup_with_history_guard -- --ignored --exact
+       - name: Verify the signed feed, downloads and offline cache
+         if: github.event_name == 'push' && github.repository == 'zanescope/CCA-App-Manager'
+diff --git a/crates/workbench/src/deep_clean/tests/macos_cleanup.rs b/crates/workbench/src/deep_clean/tests/macos_cleanup.rs
+index c1b557c7f57ab30a775a474374eaa45709fe209b..ef1bfd45788da1da6e184006beacfe89b324e35f 100644
+--- a/crates/workbench/src/deep_clean/tests/macos_cleanup.rs
++++ b/crates/workbench/src/deep_clean/tests/macos_cleanup.rs
+@@ -1,4 +1,14 @@
+ use super::*;
+
++// Keep /var and /tmp aliases outside the test root. Symlinks inside the
++// fixture still reach the same checks as real application paths.
++fn cleanup_fixture() -> tempfile::TempDir {
++    #[cfg(target_os = "macos")]
++    let root = std::env::temp_dir().canonicalize().unwrap();
++    #[cfg(not(target_os = "macos"))]
++    let root = std::env::temp_dir();
++    tempfile::tempdir_in(root).unwrap()
++}
++
+ fn host(root: &Path) -> (HostDirs, OperationCoordinator) {
+     let mut dirs = make_host_dirs(root);
+@@ -51,5 +61,5 @@ fn selection() -> DeepCleanSelection {
+ #[test]
+ fn macos_requires_per_copy_approval_and_moves_only_the_selected_bundle_to_trash() {
+-    let temp = tempfile::tempdir().unwrap();
++    let temp = cleanup_fixture();
+     let (mut dirs, coord) = host(temp.path());
+     let sys = &dirs.applications_dirs[0];
+@@ -132,5 +142,5 @@ fn macos_requires_per_copy_approval_and_moves_only_the_selected_bundle_to_trash(
+ #[test]
+ fn macos_excludes_ide_windows_cli_and_keychain_and_keeps_cowork_disks() {
+-    let temp = tempfile::tempdir().unwrap();
++    let temp = cleanup_fixture();
+     let (dirs, coord) = host(temp.path());
+     let root = &dirs.applications_dirs[0];
+@@ -204,5 +214,5 @@ fn macos_excludes_ide_windows_cli_and_keychain_and_keeps_cowork_disks() {
+ #[test]
+ fn macos_cancel_or_same_size_replacement_stops_cleanup_without_recursive_fallback() {
+-    let temp = tempfile::tempdir().unwrap();
++    let temp = cleanup_fixture();
+     let (dirs, coord) = host(temp.path());
+     let root = &dirs.applications_dirs[0];
+@@ -266,5 +276,5 @@ fn macos_rechecks_identity_after_target_lock_before_trash() {
+         }
+     }
+-    let temp = tempfile::tempdir().unwrap();
++    let temp = cleanup_fixture();
+     let (dirs, coord) = host(temp.path());
+     let app = TargetApp::Claude;
+@@ -296,5 +306,5 @@ fn macos_rechecks_identity_after_target_lock_before_trash() {
+ fn macos_excludes_symlinked_install_and_linked_archive_even_with_a_real_secondary() {
+     use std::os::unix::fs::symlink;
+-    let temp = tempfile::tempdir().unwrap();
++    let temp = cleanup_fixture();
+     let (dirs, _) = host(temp.path());
+     let bundle = bundle(
+@@ -329,5 +339,5 @@ fn macos_preview_binds_each_level_to_the_reviewed_app_and_copy() {
+         ),
+     ] {
+-        let temp = tempfile::tempdir().unwrap();
++        let temp = cleanup_fixture();
+         let (mut dirs, coord) = host(temp.path());
+         let copies = [0, 1].map(|i| bundle(&dirs.applications_dirs[i], name, id));
+@@ -446,4 +456,77 @@ fn macos_preview_binds_each_level_to_the_reviewed_app_and_copy() {
+ #[test]
+ fn macos_cache_cleanup_preserves_all_client_histories_and_late_appends() {
++    exercise_cache_cleanup(false);
++}
++
++// Exercise the same cleanup with the standalone history guard alive across the
++// operation. The second DB is checkpointed, the first has a pending WAL writer.
++#[cfg(target_os = "macos")]
++#[test]
++#[ignore = "Requires Node 24 with node:sqlite"]
++fn macos_cache_cleanup_with_history_guard() {
++    exercise_cache_cleanup(true);
++}
++
++#[cfg(target_os = "macos")]
++fn start_history_guard(home: &Path) -> impl FnOnce() {
++    use std::{
++        io::{BufRead, BufReader, Write},
++        process::{Command, Stdio},
++    };
++    let codex = home.join(".codex");
++    let db = codex.join("sqlite/state_5.sqlite");
++    fs::create_dir_all(db.parent().unwrap()).unwrap();
++    let mut secondary = open_sample_database(&db);
++    verify_sample_database(&db, &mut secondary);
++
++    let mut child = Command::new("node")
++        .env_clear()
++        .env("PATH", std::env::var_os("PATH").unwrap())
++        .env("HOME", home)
++        .env("CODEX_HOME", &codex)
++        .env("TMPDIR", home)
++        .current_dir(env!("CARGO_MANIFEST_DIR"))
++        .args([
++            "../../scripts/check-uninstall-history.mjs",
++            "--codex-sqlite",
++        ])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .spawn()
++        .unwrap();
++    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
++    let mut next = move || lines.next().expect("incomplete history report").unwrap();
++    let report = |line: String| serde_json::from_str::<serde_json::Value>(&line).unwrap();
++    let before = report(next());
++    assert_eq!(before["app"], "codex-sqlite");
++    assert_eq!(before["databases"], 2);
++    assert_eq!(before["threads"], 3);
++    assert_eq!(before["archived"], 1);
++    for app in ["codex", "claude", "antigravity"] {
++        assert_eq!(report(next())["app"], app);
++    }
++    assert!(next().starts_with("Baseline ready."));
++    move || {
++        writeln!(child.stdin.take().unwrap()).unwrap();
++        let mut appended = 0;
++        for app in ["codex", "claude", "antigravity"] {
++            let files = report(next());
++            assert_eq!(files["app"], app);
++            appended += files["appended"].as_u64().unwrap();
++        }
++        assert_eq!(appended, 1);
++        let after = report(next());
++        assert!(child.wait().unwrap().success());
++        assert_eq!(
++            after,
++            serde_json::json!({
++                "app": "codex-sqlite", "databases": 2, "threads": 4, "archived": 2,
++                "errors": 0, "missing": 0, "changed": 0, "added": 1,
++            })
++        );
++    }
++}
++
++fn exercise_cache_cleanup(_with_guard: bool) {
+     use std::io::Write;
+     let clients = [
+@@ -465,5 +548,5 @@ fn macos_cache_cleanup_preserves_all_client_histories_and_late_appends() {
+     ];
+     for (app, cache_id, active) in clients {
+-        let temp = tempfile::tempdir().unwrap();
++        let temp = cleanup_fixture();
+         let (dirs, coord) = host(temp.path());
+         let home = dirs.home_dir.as_ref().unwrap();
+@@ -510,4 +593,6 @@ fn macos_cache_cleanup_preserves_all_client_histories_and_late_appends() {
+         #[cfg(target_os = "macos")]
+         let mut writer = open_sample_database(&db);
++        #[cfg(target_os = "macos")]
++        let finish_guard = _with_guard.then(|| start_history_guard(home));
+         let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+         let added = b"late append\n";
+@@ -538,4 +623,8 @@ fn macos_cache_cleanup_preserves_all_client_histories_and_late_appends() {
+         #[cfg(target_os = "macos")]
+         verify_sample_database(&db, &mut writer);
++        #[cfg(target_os = "macos")]
++        if let Some(finish) = finish_guard {
++            finish();
++        }
+     }
+ }
+@@ -561,8 +650,8 @@ fn open_sample_database(db: &Path) -> std::process::Child {
+         .write_all(
+             b"PRAGMA journal_mode=WAL;
+-CREATE TABLE threads(id INTEGER PRIMARY KEY, title TEXT);
+-INSERT INTO threads VALUES(1,'original');
++CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT, rollout_path TEXT, archived INTEGER);
++INSERT INTO threads VALUES('1','original','sessions/active.jsonl',0);
+ BEGIN IMMEDIATE;
+-INSERT INTO threads VALUES(2,'late');
++INSERT INTO threads VALUES('2','late','archived_sessions/archive.jsonl',1);
+ .print ready
+ ",
+@@ -618,5 +707,5 @@ fn macos_confirmed_l4_is_scoped_to_one_disposable_profile() {
+     ];
+     for (app, target) in profiles {
+-        let temp = tempfile::tempdir().unwrap();
++        let temp = cleanup_fixture();
+         let (dirs, coord) = host(temp.path());
+         let home = dirs.home_dir.as_ref().unwrap();
+@@ -669,5 +758,5 @@ fn macos_confirmed_l4_is_scoped_to_one_disposable_profile() {
+ fn macos_codex_cleanup_preserves_linked_archives_and_live_sessions() {
+     for l4 in [false, true] {
+-        let temp = tempfile::tempdir().unwrap();
++        let temp = cleanup_fixture();
+         let (dirs, coord) = host(temp.path());
+         let home = dirs.home_dir.as_ref().unwrap();
+diff --git a/scripts/check-uninstall-history.mjs b/scripts/check-uninstall-history.mjs
+index 87815c3a155ba340ab59273098745d8c64046ee3..ddf917885ac48f062e2ad827dd6854a6f0eda1ca 100644
+--- a/scripts/check-uninstall-history.mjs
++++ b/scripts/check-uninstall-history.mjs
+@@ -4,5 +4,5 @@ import { createHash } from "node:crypto";
+ import { closeSync, lstatSync, openSync, readSync, readdirSync } from "node:fs";
+ import { homedir } from "node:os";
+-import { dirname, join, posix, win32 } from "node:path";
++import { dirname, isAbsolute, join, posix, win32 } from "node:path";
+ import { createInterface } from "node:readline/promises";
+ import { pathToFileURL } from "node:url";
+@@ -110,5 +110,99 @@ export function examine(app, paths, before) {
+ }
+
++// Codex uses either state_5.sqlite or sqlite/state_5.sqlite. Compare the committed
++// thread index, not the database bytes, which also change on a WAL checkpoint.
++function readThreadIndex(DatabaseSync, file) {
++  function exists(path) {
++    const item = lstatSync(path, { throwIfNoEntry: false });
++    if (item && !item.isFile()) throw new Error("Expected a regular database file");
++    return !!item;
++  }
++  if (linkedAncestor(file)) throw new Error("Linked database root");
++  const present = exists(file);
++  const wal = exists(file + "-wal");
++  const shm = exists(file + "-shm");
++  if (exists(file + "-journal") || wal !== shm || (!present && wal)) {
++    throw new Error("Inconsistent sidecars");
++  }
++  if (!present) return null;
++
++  // Opening a clean WAL-mode DB with mode=ro alone can create -shm and -wal.
++  // A live WAL, in contrast, must be consulted for the latest committed rows.
++  const uri = pathToFileURL(file).href + (wal ? "?mode=ro" : "?mode=ro&immutable=1");
++  const db = new DatabaseSync(uri, { readOnly: true });
++  try {
++    db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
++    if (db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok") {
++      throw new Error("Invalid database");
++    }
++    const records = new Map();
++    let archived = 0;
++    const rows = db.prepare("SELECT id, rollout_path, archived FROM main.threads");
++    for (const row of rows.iterate()) {
++      if (typeof row.id !== "string" || !row.id || typeof row.rollout_path !== "string" ||
++          !row.rollout_path || ![0, 1].includes(row.archived)) throw new Error("Invalid thread");
++      const key = createHash("sha256").update(row.id).digest("hex");
++      if (records.has(key)) throw new Error("Duplicate thread");
++      const value = JSON.stringify([row.rollout_path, row.archived]);
++      records.set(key, createHash("sha256").update(value).digest("hex"));
++      archived += row.archived;
++    }
++    if (!records.size || wal !== exists(file + "-wal") || shm !== exists(file + "-shm")) {
++      throw new Error("Empty or unstable database");
++    }
++    return { records, archived };
++  } finally {
++    db.close();
++  }
++}
++
++export async function examineCodexDatabases(home, before) {
++  if (!home || !isAbsolute(home)) throw new Error("Expected an absolute CODEX_HOME");
++  const { DatabaseSync } = await import("node:sqlite");
++  const indexes = new Map();
++  const stats = { app: "codex-sqlite", databases: 0, threads: 0, archived: 0, errors: 0 };
++  if (before) Object.assign(stats, { missing: 0, changed: 0, added: 0 });
++  for (const name of ["state_5.sqlite", "sqlite/state_5.sqlite"]) {
++    const old = before?.get(name);
++    try {
++      const current = readThreadIndex(DatabaseSync, join(home, name));
++      if (!current) {
++        if (old) stats.missing += old.size;
++        continue;
++      }
++      const { records, archived } = current;
++      indexes.set(name, records);
++      stats.databases++;
++      stats.threads += records.size;
++      stats.archived += archived;
++      if (before) {
++        for (const [key, hash] of old ?? []) {
++          if (!records.has(key)) stats.missing++;
++          else if (records.get(key) !== hash) stats.changed++;
++        }
++        for (const key of records.keys()) if (!old?.has(key)) stats.added++;
++      }
++    } catch {
++      stats.errors++;
++    }
++  }
++  if (!stats.databases && !stats.errors && !stats.missing) stats.errors++;
++  return { stats, indexes };
++}
++
+ async function main() {
++  const flags = process.argv.slice(2);
++  if (flags.length > 1 || (flags.length && flags[0] !== "--codex-sqlite")) {
++    throw new Error("Unexpected argument");
++  }
++  const checkDatabases = flags.length === 1;
++  async function reportDatabases(before) {
++    const { stats, indexes } = await examineCodexDatabases(process.env.CODEX_HOME, before);
++    console.log(JSON.stringify(stats));
++    if (stats.errors || stats.missing || stats.changed) process.exitCode = 1;
++    return indexes;
++  }
++  const indexes = checkDatabases ? await reportDatabases() : undefined;
++  if (process.exitCode) return;
+   const packageNames = [];
+   if (process.platform === "win32") {
+@@ -131,4 +225,5 @@ async function main() {
+   }
+   const baseline = new Map(Object.entries(roots).map(([app, paths]) => [app, report(app, paths)]));
++  if (process.exitCode) return;
+   const input = createInterface({ input: process.stdin, output: process.stdout });
+   try {
+@@ -138,4 +233,5 @@ async function main() {
+   }
+   for (const [app, paths] of Object.entries(roots)) report(app, paths, baseline.get(app));
++  if (checkDatabases) await reportDatabases(indexes);
+ }
+
+diff --git a/scripts/test-uninstall-history.mjs b/scripts/test-uninstall-history.mjs
+index b8f4d399d085cac3933cdfcbbcee052663e7e06f..e8889c0fe090d5cf7ed199f0eac0b4767e741d9e 100644
+--- a/scripts/test-uninstall-history.mjs
++++ b/scripts/test-uninstall-history.mjs
+@@ -1,8 +1,9 @@
+ import assert from "node:assert/strict";
+-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
++import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
++import { DatabaseSync } from "node:sqlite";
+ import test from "node:test";
+-import { examine, historyRoots } from "./check-uninstall-history.mjs";
++import { examine, examineCodexDatabases, historyRoots } from "./check-uninstall-history.mjs";
+
+ test("Mac CLI overrides and both desktop profiles use separate history roots", () => {
+@@ -77,2 +78,107 @@ test("history verification skips both linked roots and linked ancestors", t => {
+   assert.equal(linked.stats.skippedLinks, 2);
+ });
++
++function databaseFixture(t) {
++  const home = realpathSync(mkdtempSync(join(tmpdir(), "cca-history-库 #%-")));
++  t.after(() => rmSync(home, { recursive: true, force: true }));
++  const root = join(home, "state_5.sqlite");
++  const nested = join(home, "sqlite", "state_5.sqlite");
++  mkdirSync(join(home, "sqlite"));
++  return { home, root, nested };
++}
++
++function seedThreads(file) {
++  const db = new DatabaseSync(file);
++  db.exec(`
++    PRAGMA journal_mode=WAL;
++    CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER);
++    INSERT INTO threads VALUES ('private-a','sessions/a.jsonl',0),('private-b','archive/b.jsonl',1);
++  `);
++  return db;
++}
++
++test("Codex checks both locations across a WAL checkpoint, commitment and independent reopen", async t => {
++  const { home, root, nested } = databaseFixture(t);
++  seedThreads(nested).close();
++  const writer = seedThreads(root);
++  let baseline;
++  try {
++    writer.exec("BEGIN IMMEDIATE; INSERT INTO threads VALUES ('private-c','sessions/c.jsonl',0)");
++    baseline = await examineCodexDatabases(home);
++    assert.deepEqual(baseline.stats, { app: "codex-sqlite", databases: 2, threads: 4, archived: 2, errors: 0 });
++    for (const index of baseline.indexes.values()) {
++      for (const entry of index) assert.doesNotMatch(JSON.stringify(entry), /private-|jsonl/);
++    }
++    writer.exec("COMMIT");
++    assert.equal((await examineCodexDatabases(home, baseline.indexes)).stats.added, 1);
++  } finally {
++    writer.close();
++  }
++  const after = await examineCodexDatabases(home, baseline.indexes);
++  assert.deepEqual(after.stats, { app: "codex-sqlite", databases: 2, threads: 5, archived: 2,
++    errors: 0, missing: 0, changed: 0, added: 1 });
++  for (const file of [root, nested]) {
++    for (const suffix of ["-shm", "-wal", "-journal"]) assert.equal(existsSync(file + suffix), false);
++  }
++});
++
++test("same row count cannot mask a lost thread, changed archive flag or remapped rollout", async t => {
++  const { home, root, nested } = databaseFixture(t);
++  seedThreads(root).close();
++  seedThreads(nested).close();
++  const { indexes } = await examineCodexDatabases(home);
++  const writer = new DatabaseSync(root);
++  writer.exec(`
++    DELETE FROM threads WHERE id='private-b';
++    INSERT INTO threads VALUES ('private-d','sessions/d.jsonl',0);
++    UPDATE threads SET archived=1 WHERE id='private-a';
++  `);
++  writer.close();
++  const second = new DatabaseSync(nested);
++  second.exec("UPDATE threads SET rollout_path='changed' WHERE id='private-a'");
++  second.close();
++  const { stats } = await examineCodexDatabases(home, indexes);
++  assert.deepEqual(stats, { app: "codex-sqlite", databases: 2, threads: 4, archived: 2,
++    errors: 0, missing: 1, changed: 2, added: 1 });
++  rmSync(nested);
++  assert.equal((await examineCodexDatabases(home, indexes)).stats.missing, 3);
++});
++
++test("an empty, unreadable or incomplete Codex database cannot count as evidence", async t => {
++  const { home, root, nested } = databaseFixture(t);
++  const errors = async () => assert.equal((await examineCodexDatabases(home)).stats.errors, 1);
++  await assert.rejects(examineCodexDatabases("relative"));
++  await errors();
++  const writer = seedThreads(root);
++  writer.exec("DELETE FROM threads");
++  writer.close();
++  await errors();
++  writeFileSync(root, "invalid");
++  await errors();
++  rmSync(root);
++  seedThreads(nested).close();
++  for (const suffix of ["-wal", "-shm", "-journal"]) {
++    writeFileSync(nested + suffix, "");
++    await errors();
++    rmSync(nested + suffix);
++  }
++  assert.equal((await examineCodexDatabases(home)).stats.errors, 0);
++});
++
++test("Codex refuses linked databases, sidecars and parent directories", async t => {
++  const { home, root, nested } = databaseFixture(t);
++  seedThreads(nested).close();
++  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
++    try {
++      symlinkSync(nested, root + suffix);
++    } catch (error) {
++      if (process.platform === "win32" && error.code === "EPERM") return t.skip("Cannot create links");
++      throw error;
++    }
++    assert.equal((await examineCodexDatabases(home)).stats.errors, 1);
++    rmSync(root + suffix);
++  }
++  const alias = join(home, "alias");
++  symlinkSync(join(home, "sqlite"), alias, process.platform === "win32" ? "junction" : "dir");
++  assert.equal((await examineCodexDatabases(alias)).stats.databases, 0);
++});

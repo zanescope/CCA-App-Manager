@@ -274,7 +274,8 @@ fn build_antigravity_fixture(root: &Path) -> (InstallTargetFiles, PathBuf) {
 fn version_pinned_preload_uses_verified_override_and_survives_relocalization() {
     use i18n_pack::{builtin_pack, PackLocale, PreloadAnchor, TargetApp};
 
-    let base = temp_case_dir("version_pinned_entry");
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
     let app = base.join("app");
     let (target, _) = build_antigravity_fixture(&app);
     let mut builder = AsarFixtureBuilder::new();
@@ -1228,21 +1229,18 @@ fn m23_macos_claude_legacy_e49ecb9_backup_upgrades_on_manual_backup_and_localize
     let _ = fs::remove_dir_all(&base);
 }
 
-#[test]
-fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework_slot_and_preserves_cache(
+fn mac_antigravity_fixture(
+    base: &Path,
+) -> (
+    InstallTargetFiles,
+    PathBuf,
+    std::collections::BTreeMap<String, (String, String)>,
 ) {
-    use asar_core::{compute_macos_integrity_dictionary_digest, ELECTRON_37_MACOS_SENTINEL};
-
-    let base = temp_case_dir("macos_ag_idemp_fw_reject");
     let ag_app = base.join("Antigravity.app");
     let ag_primary = ag_app.join("Contents/Resources/app.asar");
     let ag_plist = ag_app.join("Contents/Info.plist");
     let ag_fw = ag_app
         .join("Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework");
-    let user_data = base.join("user_data");
-    let cache_dir = user_data.join("Cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-
     let mut ab = AsarFixtureBuilder::new();
     ab.with_package_version("antigravity", "0.9.9")
         .add_text("dist/preload.js", "window.__ag = true;\n");
@@ -1270,6 +1268,142 @@ fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework
         exe_path: None,
         explicit_app_version: None,
     };
+    (ag_target, ag_fw, orig_map)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_antigravity_default_cache_roots_exclude_ide_and_preserve_user_content() {
+    use std::os::unix::fs::symlink;
+
+    // Exercise the same defaults as the IPC, without changing HOME in the test runner.
+    const CHILD: &str = "CCA_TEST_AG_CACHE_HOME";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let temp = tempfile::Builder::new()
+            .prefix("cca-ag-cache-")
+            .tempdir()
+            .unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("mac_antigravity_default_cache_roots_exclude_ide_and_preserve_user_content")
+            .current_dir(&home)
+            .env_remove("CODEX_HOME")
+            .env("HOME", &home)
+            .env(CHILD, &home)
+            .status()
+            .unwrap();
+        assert!(status.success() && home.join("verified").is_file());
+        return;
+    };
+    let home = PathBuf::from(root);
+    assert_eq!(home, std::env::current_dir().unwrap());
+    assert_eq!(
+        home.parent().unwrap(),
+        std::env::temp_dir().canonicalize().unwrap()
+    );
+    assert!(home
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("cca-ag-cache-"));
+    let support = home.join("Library/Application Support");
+    let app = support.join("Antigravity");
+    let ide = support.join("Antigravity IDE");
+    assert_eq!(
+        adapter_antigravity::default_antigravity_userdata_roots().as_slice(),
+        std::slice::from_ref(&app)
+    );
+    fs::create_dir(home.join("Library")).unwrap();
+    let seed = |file: &Path| {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"fixture").unwrap();
+    };
+    let protected = [
+        app.join("User/settings.json"),
+        app.join("Preferences"),
+        app.join("Partitions/other/Cache/entry"),
+        app.join("Partitions/hub-browser-a/Local Storage/history"),
+        ide.join("User/settings.json"),
+        ide.join("Cache/entry"),
+        ide.join("GPUCache/entry"),
+        ide.join("Code Cache/entry"),
+        ide.join("Partitions/hub-browser-a/Cache/entry"),
+    ];
+    for file in &protected {
+        seed(file);
+    }
+    let alias = app.join("Partitions/hub-browser-linked");
+    symlink(&ide, &alias).unwrap();
+    let (target, _, _) = mac_antigravity_fixture(&home);
+    let original = snapshot_dir_sha256(&target.install_root, false).unwrap();
+    let guard = PathGuard::new();
+    guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(home.join("shared")),
+        guard,
+        AuditStore::open(home.join("audit.jsonl")),
+        workbench::default_flavor_id(),
+    );
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+    let caches = ["", "Partitions/hub-browser-a"]
+        .map(|folder| ["Cache", "Code Cache", "GPUCache"].map(|leaf| app.join(folder).join(leaf)));
+    for phase in ["localize", "repeat", "restore"] {
+        for dir in caches.iter().flatten() {
+            seed(&dir.join("entry"));
+        }
+        let (cleared, skipped) = if phase == "restore" {
+            let res = coord
+                .execute_guarded_antigravity_restore(&target, phase, true, None, &sig, &stopped)
+                .unwrap();
+            (res.cleared_cache_dirs, res.skipped_cache_dirs)
+        } else {
+            let res = coord
+                .execute_guarded_antigravity_localize(
+                    &target,
+                    &AntigravityLocalizeOptions::default(),
+                    phase,
+                    &sig,
+                    &stopped,
+                )
+                .unwrap();
+            (res.cleared_cache_dirs, res.skipped_cache_dirs)
+        };
+        assert!(skipped.is_empty(), "{phase}: {skipped:?}");
+        assert_eq!(cleared.len(), 6, "{phase}");
+        for dir in caches.iter().flatten() {
+            assert!(
+                !dir.try_exists().unwrap() && cleared.contains(&dir.display().to_string()),
+                "{phase}: {dir:?}"
+            );
+        }
+        assert_eq!(fs::read_link(&alias).unwrap(), ide);
+        for file in &protected {
+            assert_eq!(fs::read(file).unwrap(), b"fixture", "{phase}: {file:?}");
+        }
+    }
+    assert_eq!(
+        snapshot_dir_sha256(&target.install_root, false).unwrap(),
+        original
+    );
+    fs::write(home.join("verified"), b"ok").unwrap();
+}
+
+#[test]
+fn m23_macos_antigravity_idempotent_relocalize_rejects_restored_active_framework_slot_and_preserves_cache(
+) {
+    use asar_core::{compute_macos_integrity_dictionary_digest, ELECTRON_37_MACOS_SENTINEL};
+
+    let base = temp_case_dir("macos_ag_idemp_fw_reject");
+    let (ag_target, ag_fw, orig_map) = mac_antigravity_fixture(&base);
+    let user_data = base.join("user_data");
+    let cache_dir = user_data.join("Cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
     let guard = PathGuard::empty();
     guard.allow_root(&base).unwrap();
     guard

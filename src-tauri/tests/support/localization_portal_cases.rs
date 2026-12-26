@@ -64,7 +64,10 @@ fn host_installation(root: &Path, app: &str) -> InstallTargetFiles {
 /// outside the installed hosts, including when all three portal clients are enabled.
 #[test]
 fn three_host_localizations_are_portal_independent_and_preserve_provider_credentials() {
-    let locked = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portal-locked.json");
+    // A standalone acceptance binary can outlive its build tree or run as a different user.
+    let inputs = tempfile::tempdir().unwrap();
+    let locked = inputs.path().join("portal-locked.json");
+    fs::write(&locked, include_bytes!("../fixtures/portal-locked.json")).unwrap();
     let mut baseline = Vec::new();
     for source in [None, Some(locked.as_path())] {
         let compiled = flavor_config::compile_from_paths(source, None, |_| {}).unwrap();

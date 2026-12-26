@@ -1,6 +1,9 @@
 import { expect, test } from "vitest";
+import desktopConfig from "../../src-tauri/tauri.conf.json";
 import { parseCcSwitchProvider } from "../../src/features/connections/ccSwitchProvider";
 
+const [scheme] = desktopConfig.plugins["deep-link"].desktop.schemes;
+const otherEdition = scheme === "cca" ? "other-edition" : "cca";
 const route = "ccswitch://v1/import?";
 const endpoint = "https://gateway.fixture.test:8443/v1";
 const provider = { app: "claude-desktop", endpoint, model: "provider/fixture:latest" };
@@ -30,7 +33,7 @@ test("resolves the Claude Code model from Sonnet and preserves role mappings", (
     haikuModel: "fixture-haiku",
     apiFormat: "anthropic",
   };
-  const input = "cca://v1/import?" + new URLSearchParams({ resource: "provider", ...fields });
+  const input = scheme + "://v1/import?" + new URLSearchParams({ resource: "provider", ...fields });
   expect(parseCcSwitchProvider(input)).toStrictEqual({ ...fields, model: fields.sonnetModel });
 });
 
@@ -45,7 +48,8 @@ test.each([
   "ccswitch://v1:123/import?",
   "ccswitch://v1/x/../import?",
   "ccswitch://v1/import/?",
-  "cca://import?",
+  scheme + "://import?",
+  otherEdition + "://v1/import?",
   " ccswitch://v1/import?",
 ])("rejects non-canonical routes (%s)", prefix => {
   expect(parseCcSwitchProvider(link({}, prefix))).toBeNull();

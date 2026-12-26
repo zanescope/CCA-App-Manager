@@ -1,6 +1,6 @@
 # macOS 待处理与实机验收清单 · 2026-12-18
 
-> 这是 Windows 侧修复前的盘点快照。第 2、3 节记录当时的代码，后续已处理多项问题。执行时以 [macOS 实机交接](macos-handoff-2026-12-18.md) 的支持范围、验收条件和顺序为准。下方 A1–E4 用例保留作详细对照。
+> 这是 Windows 侧修复前的盘点快照。第 2、3 节记录当时的代码，后续已处理多项问题。执行时以 [macOS 实机交接](macos-handoff-2026-12-18.md) 的支持范围、验收条件和顺序为准。下方 A1–E4 用例保留作详细对照。当前进度见[Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)、[Q29 公开构建与 Codex 48034](macos-acceptance-2026-12-20.md#q29-公开构建与-codex-48034)、[Q28 连接器回执与镜像核对](macos-acceptance-2026-12-20.md#q28-连接器回执与镜像核对)、[Q27 自动构建与修复版 12](macos-acceptance-2026-12-20.md#q27-自动构建与修复版-12)、[Q26 自动构建与公开主分支合并核验](macos-acceptance-2026-12-20.md#q26-自动构建与公开主分支合并核验)、[Q25 原厂语言控件与导出件交互](macos-acceptance-2026-12-20.md#q25-原厂语言控件与导出件交互)、[R5 修复版 11](macos-acceptance-2026-12-20.md#r5-修复版-11)、[Q24 Antigravity 内容保护与缓存隔离](macos-acceptance-2026-12-20.md#q24-antigravity-内容保护与缓存隔离)、[Q23 插件入口与菜单说明复验](macos-acceptance-2026-12-20.md#q23-插件入口与菜单说明复验)、[Q22 双架构候选与回退复验](macos-acceptance-2026-12-20.md#q22-双架构候选与回退复验)、[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测)、[Q20 本账户插件与菜单补验](macos-acceptance-2026-12-20.md#q20-本账户插件与菜单补验)、[Q19 归档路径与清理复验](macos-acceptance-2026-12-20.md#q19-归档路径与清理复验)及[14 项复验条件](macos-acceptance-2026-12-20.md#剩余-14-项的复验条件)。早期记录见[Q8 双账户验收结果](macos-acceptance-2026-12-20.md#q8-双账户验收结果)、[R5 修复版 8](macos-acceptance-2026-12-20.md#r5-修复版-8)及[当时余下的 19 项](macos-acceptance-2026-12-20.md#后续验收需要的环境)。此前回执摘要、安装包及回归数据见[修复版 6 标准账户结果](macos-acceptance-2026-12-20.md#修复版-6-标准账户结果)及[R5 修复版 6](macos-acceptance-2026-12-20.md#r5-修复版-6)。
 >
 > A1、E4 中 CCA 管理器的 Developer ID、公证和装订仅在 2.x.x 验收。1.x.x 记录实际签名与首启结果。两个阶段都要验证三端官方原件的发布者和签名。
 
@@ -77,10 +77,12 @@ exe="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$plist")"
 /usr/bin/codesign -dv --verbose=4 "$app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 /usr/sbin/spctl --assess --type execute --verbose=4 "$app"
-/usr/bin/codesign -d --entitlements :- "$app"
+/usr/bin/codesign -d --entitlements - --xml "$app"
 for item in "$plist" "$app/Contents/Resources/app.asar" "$app/Contents/Resources/ion-dist.asar" \
+  "$app/Contents/Resources/webview.asar" "$app/Contents/Resources/default_app.asar" \
   "$app/Contents/MacOS/$exe" "$app/Contents/_CodeSignature/CodeResources" \
-  "$app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework"
+  "$app/Contents/Frameworks/Electron Framework.framework/Versions/Current/Electron Framework" \
+  "$app/Contents/Frameworks/Codex Framework.framework/Versions/Current/Codex Framework"
 do
   if test -f "$item"
   then
@@ -92,6 +94,8 @@ done
 上述摘要用于定位差异。正式写入前还要保存整个包的相对路径、文件类型、内容摘要、执行位和链接目标，另记所有者、ACL、扩展属性及隔离属性变化。记录实际 Framework 版本目录、各架构切片和摘要槽数量。预检自身失败时记录失败，不据此判定没有受限权限。
 
 ## 5. 实机验收表
+
+2026-12-20 的 Mac 实测请查[逐项验收](macos-acceptance-2026-12-20.md#逐项验收)及[安装与升级复验](macos-acceptance-2026-12-20.md#安装与升级复验)。本表保留交接时的详细测试要求。
 
 每行按实际构建和宿主版本分别打勾。建议结果值为通过、失败、受阻、未测、按设计不支持。对于明确拒写的场景，通过标准是操作被拒且原件完整，不计入成功汉化的版本。
 
@@ -133,7 +137,7 @@ done
 - [ ] **D1 系统服务**。按[导出逻辑](../../src-tauri/src/portal_package/mac_services.rs)分别生成 Codex、Claude 的 `.workflow`，在隔离用户的 `~/Library/Services` 安装并启用。只在对应宿主显示，冷、热启动均只进入切回官方预览，取消无写入。移除后重开宿主确认菜单消失。
 - [ ] **D2 Codex**。分开验静态市场、Node 兼容侧栏和[原生 stdio MCP](../../crates/workbench/src/coordinator/codex_native_mcp.rs#L105)。运行市场添加命令并在宿主实际安装，验证管理器关闭后的可用范围、Unix socket 和配对文件权限、失焦清空、隐私心跳及不可用时的提示。移动或升级 CCA 后重验 `.mcp.json` 的绝对路径，验证重复部署、移除插件和本地市场。
 - [ ] **D3 Claude**。标准版验本地 `.mcpb`、公开链接、远程 MCP 和账户面板。3P 单列连接器预注册、OAuth 回调、重启和会话入口。Claude Code 验 [statusLine](../../crates/workbench/src/coordinator/claude_statusline.rs#L83) 安装、重复、升级、移除与保留用户自定义命令。含空格路径和离线启动都要覆盖。
-- [ ] **D4 Antigravity**。[App 一键安装](../../src-tauri/src/portal.rs#L641)仅支持 Win/Linux。Mac 验导出 ZIP、手动放入 `~/.gemini/config/plugins`、首装、启停、重启、已登录时的全页面与右侧面板。配置了真实测试连接器才验账户查询。IDE 用单独的 VSIX 验状态栏、重载和卸载，互不影响。
+- [ ] **D4 Antigravity**。[App 主动安装](../../src-tauri/src/portal.rs#L656)在修复版 8 已支持 Mac。验主动安装、重复保护、导出 ZIP、手动放入 `~/.gemini/config/plugins`、首装、启停、重启、已登录时的全页面与右侧面板。配置了真实测试连接器才验账户查询。IDE 用单独的 VSIX 验状态栏、重载和卸载，互不影响。
 - [ ] **D5 链接闭环**。逐个点击实际导出包里的余额、官网、切回官方、已保存线路等可见动作。P1-4 未处理前，依赖 `cca-portal://` 的动作记为受阻。处理后验无重复窗口、授权前不写、失效请求不执行，隐藏入口也不能通过 IPC 越权安装。
 
 ### E. 卸载、清理与证据

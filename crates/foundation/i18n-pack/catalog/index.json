@@ -88,6 +88,10 @@
         "[data-testid='terminal-tab-surface']",
         "[data-testid='csv-file-viewer']",
         "[data-testid='code-gutter-diff']",
+        "[data-testid='file-title-name']",
+        "[data-testid='doc-row-title']",
+        "[data-testid='inline-artifact-comment-quote']",
+        "[data-testid='inline-artifact-comment-body']",
         "[data-testid='vcs-commit-message']",
         "[data-testid='automation-instructions-markdown']"
       ],

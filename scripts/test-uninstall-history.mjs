@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { examine, historyRoots } from "./check-uninstall-history.mjs";
+import { examine, examineCodexDatabases, historyRoots } from "./check-uninstall-history.mjs";
 
 test("Mac CLI overrides and both desktop profiles use separate history roots", () => {
   const home = "/Users/临时 用户";
@@ -75,4 +76,109 @@ test("history verification skips both linked roots and linked ancestors", t => {
   const linked = examine("codex", [link, join(link, "replace")]);
   assert.equal(linked.stats.files, 0);
   assert.equal(linked.stats.skippedLinks, 2);
+});
+
+function databaseFixture(t) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "cca-history-库 #%-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const root = join(home, "state_5.sqlite");
+  const nested = join(home, "sqlite", "state_5.sqlite");
+  mkdirSync(join(home, "sqlite"));
+  return { home, root, nested };
+}
+
+function seedThreads(file) {
+  const db = new DatabaseSync(file);
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER);
+    INSERT INTO threads VALUES ('private-a','sessions/a.jsonl',0),('private-b','archive/b.jsonl',1);
+  `);
+  return db;
+}
+
+test("Codex checks both locations across a WAL checkpoint, commitment and independent reopen", async t => {
+  const { home, root, nested } = databaseFixture(t);
+  seedThreads(nested).close();
+  const writer = seedThreads(root);
+  let baseline;
+  try {
+    writer.exec("BEGIN IMMEDIATE; INSERT INTO threads VALUES ('private-c','sessions/c.jsonl',0)");
+    baseline = await examineCodexDatabases(home);
+    assert.deepEqual(baseline.stats, { app: "codex-sqlite", databases: 2, threads: 4, archived: 2, errors: 0 });
+    for (const index of baseline.indexes.values()) {
+      for (const entry of index) assert.doesNotMatch(JSON.stringify(entry), /private-|jsonl/);
+    }
+    writer.exec("COMMIT");
+    assert.equal((await examineCodexDatabases(home, baseline.indexes)).stats.added, 1);
+  } finally {
+    writer.close();
+  }
+  const after = await examineCodexDatabases(home, baseline.indexes);
+  assert.deepEqual(after.stats, { app: "codex-sqlite", databases: 2, threads: 5, archived: 2,
+    errors: 0, missing: 0, changed: 0, added: 1 });
+  for (const file of [root, nested]) {
+    for (const suffix of ["-shm", "-wal", "-journal"]) assert.equal(existsSync(file + suffix), false);
+  }
+});
+
+test("same row count cannot mask a lost thread, changed archive flag or remapped rollout", async t => {
+  const { home, root, nested } = databaseFixture(t);
+  seedThreads(root).close();
+  seedThreads(nested).close();
+  const { indexes } = await examineCodexDatabases(home);
+  const writer = new DatabaseSync(root);
+  writer.exec(`
+    DELETE FROM threads WHERE id='private-b';
+    INSERT INTO threads VALUES ('private-d','sessions/d.jsonl',0);
+    UPDATE threads SET archived=1 WHERE id='private-a';
+  `);
+  writer.close();
+  const second = new DatabaseSync(nested);
+  second.exec("UPDATE threads SET rollout_path='changed' WHERE id='private-a'");
+  second.close();
+  const { stats } = await examineCodexDatabases(home, indexes);
+  assert.deepEqual(stats, { app: "codex-sqlite", databases: 2, threads: 4, archived: 2,
+    errors: 0, missing: 1, changed: 2, added: 1 });
+  rmSync(nested);
+  assert.equal((await examineCodexDatabases(home, indexes)).stats.missing, 3);
+});
+
+test("an empty, unreadable or incomplete Codex database cannot count as evidence", async t => {
+  const { home, root, nested } = databaseFixture(t);
+  const errors = async () => assert.equal((await examineCodexDatabases(home)).stats.errors, 1);
+  await assert.rejects(examineCodexDatabases("relative"));
+  await errors();
+  const writer = seedThreads(root);
+  writer.exec("DELETE FROM threads");
+  writer.close();
+  await errors();
+  writeFileSync(root, "invalid");
+  await errors();
+  rmSync(root);
+  seedThreads(nested).close();
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    writeFileSync(nested + suffix, "");
+    await errors();
+    rmSync(nested + suffix);
+  }
+  assert.equal((await examineCodexDatabases(home)).stats.errors, 0);
+});
+
+test("Codex refuses linked databases, sidecars and parent directories", async t => {
+  const { home, root, nested } = databaseFixture(t);
+  seedThreads(nested).close();
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    try {
+      symlinkSync(nested, root + suffix);
+    } catch (error) {
+      if (process.platform === "win32" && error.code === "EPERM") return t.skip("Cannot create links");
+      throw error;
+    }
+    assert.equal((await examineCodexDatabases(home)).stats.errors, 1);
+    rmSync(root + suffix);
+  }
+  const alias = join(home, "alias");
+  symlinkSync(join(home, "sqlite"), alias, process.platform === "win32" ? "junction" : "dir");
+  assert.equal((await examineCodexDatabases(alias)).stats.databases, 0);
 });

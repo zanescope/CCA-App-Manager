@@ -27,7 +27,7 @@ fn sidecar(path: &Path, extension: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn check_sidecars(path: &Path) -> Result<()> {
+pub(super) fn check_sidecars(path: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         deny_link(&sidecar(path, suffix))?;
     }

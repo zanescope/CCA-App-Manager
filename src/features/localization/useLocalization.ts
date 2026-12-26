@@ -131,6 +131,7 @@ export function useLocalization({
   async function applyCodexLanguage(asarPath: string, portableVersion?: string) {
     const locale = packLocales.codex;
     const res = await localizeCodex(asarPath, { locale });
+    const manifestNotice = /\.app\/Contents\//i.test(asarPath) ? "macOS 保留应用包内置插件清单原文。" : "";
     const warning = codexLanguageWarning(res);
     if (warning) {
       const guidance = `请在 Codex 设置中选择 ${locale}，然后完全退出并重新打开。`;
@@ -139,7 +140,7 @@ export function useLocalization({
         disabled: `Codex 未写入语言设置。${guidance}`,
         unverified: `Codex 已设置 ${locale}，未检测到可调整的语言开关。请从管理器打开 Codex 核对界面语言。`,
       };
-      setStatusMessage(messages[warning], { level: "warning", persist: true });
+      setStatusMessage(messages[warning] + manifestNotice, { level: "warning", persist: true });
       return;
     }
     const count = res.menuStats.replacedCount;
@@ -148,7 +149,7 @@ export function useLocalization({
       : portableVersion
         ? `Codex 汉化完成（v${portableVersion}）。`
         : `Codex 汉化完成（替换 ${count} 处菜单文案）。`;
-    setStatusMessage(message + (/\.app\/Contents\//i.test(asarPath) ? "macOS 保留应用包内置插件清单原文。" : ""));
+    setStatusMessage(message + manifestNotice);
   }
 
   async function handleLocalizeCodex(asarPath: string | null, installRoot?: string | null) {

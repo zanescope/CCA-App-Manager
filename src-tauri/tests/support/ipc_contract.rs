@@ -220,6 +220,7 @@ pub fn generated() -> String {
         ProcessCheckReport,
         CloseAppProcessesReport,
         PackSummary,
+        LocalizationTerm,
         RemotePackSyncReport,
         ClearOverridePacksReport,
         ManagedInstallRecord,

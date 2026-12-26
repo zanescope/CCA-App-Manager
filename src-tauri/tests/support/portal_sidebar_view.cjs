@@ -1,4 +1,5 @@
 'use strict';
+const { exportedScheme } = require('./desktop_scheme.cjs');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { runInNewContext } = require('node:vm');
@@ -119,18 +120,53 @@ if (isCodex) {
 } else {
   assert.doesNotMatch(page, /open_codex_(official|saved_provider)_preview|id="(official|saved-provider)-preview"/);
   const official = buttons.find(button => button.dataset.url.includes('action=switch_official'));
-  official.click();
+  const click = button => button.click({ isTrusted: true, detail: 1 });
+  const saved = buttons.find(button => button.dataset.url.endsWith('action=switch_saved_provider'));
+  click(official);
+  const sent = calls.length;
+  click(official);
+  click(saved);
+  assert.equal(calls.length, sent, 'only one local request can await a host receipt');
   assert.equal(calls.at(-1).method, 'ui/open-link');
-  const scheme = process.platform === 'darwin' ? 'cca' : 'cca-portal';
+  const scheme = exportedScheme;
   assert.equal(calls.at(-1).params.url, scheme + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_official');
   deliver({ id: calls.at(-1).id, result: { isError: true } });
   assert.match(status.textContent, /检查扩展和本机入口组件/);
-  const saved = buttons.find(button => button.dataset.url.endsWith('action=switch_saved_provider'));
-  saved.click();
+  click(saved);
   assert.equal(calls.at(-1).method, 'ui/open-link');
   assert.equal(calls.at(-1).params.url, scheme + '://portal?flavor=North_1&portal=my-portal&app=claude&action=switch_saved_provider');
   deliver({ id: calls.at(-1).id, result: { isError: true } });
   assert.match(status.textContent, /在本机预览并确认/);
+  const afterFailure = calls.length;
+  saved.click({ isTrusted: false, detail: 1 });
+  official.click({ isTrusted: true, detail: 2 });
+  assert.equal(calls.length, afterFailure);
+  click(saved);
+  const stale = calls.at(-1).id;
+  assert.equal(timers.size, 1);
+  advance(15000);
+  deliver({ id: stale, result: {} });
+  assert.match(status.textContent, /尚未收到/);
+  click(official);
+  const live = calls.at(-1).id;
+  deliver({ id: stale, result: {} });
+  deliver({ id: live, result: {} }, {});
+  deliver({ id: live, method: 'ui/notifications/tool-result' });
+  click(saved);
+  assert.equal(calls.at(-1).id, live);
+  deliver({ id: live, result: {} });
+  assert.match(status.textContent, /已请求打开/);
+  assert.equal(timers.size, 0);
+  click(saved);
+  const late = calls.at(-1).id;
+  advance(15000);
+  timers.get(1)();
+  deliver({ id: late, result: {} });
+  assert.match(status.textContent, /尚未收到/);
+  click(official);
+  assert.notEqual(calls.at(-1).id, late);
+  deliver({ id: calls.at(-1).id, error: { code: -1 } });
+  assert.match(status.textContent, /宿主未能打开入口/);
 }
 
 // Verify both generations against the protocol module shipped next to each view.

@@ -2,6 +2,7 @@ import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
+import { ChineseReference } from "./ChineseReference";
 import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
@@ -76,7 +77,7 @@ export function SidebarClientHeroCard({
 
   const {
     detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable, switchToPortable,
-    canLocalize, canRestore, canBackup, localizationHint, busyKey: localizeBusyKey, runLocalize,
+    canLocalize, canRestore, canBackup, referenceClient, localizationHint, busyKey: localizeBusyKey, runLocalize,
   } = localizationAction(client, scan, actions, currentCompatibility(client, scan, lifecycle?.compatibility?.report));
 
   const localVersion = installedClientVersion(client, scan);
@@ -264,7 +265,9 @@ export function SidebarClientHeroCard({
         </div>
 
         <div className="client-hero-actions">
-          {!isLocalized ? (
+          {referenceClient ? (
+            <ChineseReference key={referenceClient} client={referenceClient} locale={actions.packLocales?.[client]} className="btn btn-primary btn-sm" />
+          ) : !isLocalized ? (
             <BusyButton
               busyKey={localizeBusyKey}
               className="btn btn-primary btn-sm"

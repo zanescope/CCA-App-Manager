@@ -270,6 +270,8 @@ fn collect(
     if from.is_empty() || to.is_empty() || from == to {
         return Err(HistoryError::Format);
     }
+    // Reject linked session trees before making any private database snapshots.
+    let rollout_paths = rollout::files(home)?;
     let mut plan = HistoryPlan::default();
     for name in database::NAMES {
         let path = scoped_path(home, Path::new(name))?;
@@ -297,7 +299,7 @@ fn collect(
     }
     let mut parsed_rollouts = Vec::new();
     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for relative in rollout::files(home)? {
+    for relative in rollout_paths {
         let path = scoped_path(home, &relative)?;
         let Some(header) = rollout::read_header(&path)? else {
             continue;
@@ -400,10 +402,7 @@ pub(crate) fn discard_stages(home: &Path, plan: &HistoryPlan) -> Result<()> {
     tx_engine::validate_id(&plan.transaction_tag).map_err(|_| HistoryError::Format)?;
     let mut locations = None;
     for (relative, change) in &plan.rollouts {
-        if !rollout::is_rollout_path(relative) {
-            return Err(HistoryError::UnsafePath);
-        }
-        let path = scoped_path(home, relative)?;
+        let path = checked_rollout_path(home, relative)?;
         rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
             &path,
             &plan.transaction_tag,
@@ -427,6 +426,13 @@ pub(crate) fn discard_stages(home: &Path, plan: &HistoryPlan) -> Result<()> {
     Ok(())
 }
 
+fn checked_rollout_path(home: &Path, relative: &Path) -> Result<PathBuf> {
+    if !rollout::is_rollout_path(relative) {
+        return Err(HistoryError::UnsafePath);
+    }
+    scoped_path(home, relative)
+}
+
 fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Result<()> {
     if !plan.rollouts.is_empty() && tx_engine::validate_id(&plan.transaction_tag).is_err() {
         return Err(HistoryError::Format);
@@ -435,6 +441,9 @@ fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Resul
         if !database::NAMES.contains(&db.as_str()) {
             return Err(HistoryError::UnsafePath);
         }
+        if forward {
+            database::check_sidecars(&scoped_path(home, Path::new(db))?)?;
+        }
         let backup = database::backup_path(work, db)?;
         if tx_engine::file_sha256_hex(&backup)?
             != *plan.backup_hashes.get(db).ok_or(HistoryError::Format)?
@@ -442,15 +451,23 @@ fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Resul
             return Err(HistoryError::Conflict);
         }
     }
+    // A directory can be replaced between prepare and replay. Check both roots
+    // (even one that was absent) and all planned paths before the first write.
+    // Keep the per-write checks. Rollback must still recover reachable databases.
+    if forward && (!plan.databases.is_empty() || !plan.rollouts.is_empty()) {
+        for name in rollout::ROOTS {
+            scoped_path(home, Path::new(name))?;
+        }
+        for relative in plan.rollouts.keys() {
+            checked_rollout_path(home, relative)?;
+        }
+    }
     for (name, changes) in &plan.databases {
         database::apply(&scoped_path(home, Path::new(name))?, changes, forward)?;
     }
     let mut relocated = None;
     for (relative, change) in &plan.rollouts {
-        if !rollout::is_rollout_path(relative) {
-            return Err(HistoryError::UnsafePath);
-        }
-        let mut path = scoped_path(home, relative)?;
+        let mut path = checked_rollout_path(home, relative)?;
         if !path.try_exists()? {
             if relocated.is_none() {
                 relocated = Some(rollout::locations(home)?);

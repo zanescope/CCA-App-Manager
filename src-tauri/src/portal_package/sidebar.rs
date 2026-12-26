@@ -106,7 +106,22 @@ pub(crate) fn export(
                         .into_bytes(),
                 );
             }
-            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。Windows 用户安装支持本机状态与预览的发行版后，可关闭管理器。点击入口将按需打开本机窗口；订阅或线路仅在核对变更并确认后切换。\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n");
+            let status = if account.is_some() {
+                "在 macOS 上，退出管理器后仍可查看服务目录。查看本机账户状态时请先打开管理器。"
+            } else {
+                ""
+            };
+            let windows = if has_local_navigation {
+                "在 Windows 上，安装支持本机入口的发行版后可以关闭管理器，点击入口会按需打开本机窗口。"
+            } else {
+                ""
+            };
+            let preview = if official.is_some() || saved.is_some() {
+                "在 macOS 上，首次切换前请打开一次对应发行版的管理器。切换线路时，在本机窗口预览并确认后才会生效。"
+            } else {
+                ""
+            };
+            let readme = format!("解压后在此目录运行 `codex plugin marketplace add .`。在 Codex 桌面版的插件目录中选择并安装 {name}。本地 MCP 服务需要 Node.js。打开侧栏的服务入口，在目录中选择链接。{status}{windows}{preview}\n\n在已安装插件中卸载，然后运行 `codex plugin marketplace remove {name}` 移除这个本地市场。\n");
             files.insert("README.md".into(), readme.into_bytes());
             (files, name, format!("{root}/server/"), "codex.zip", "codex")
         }
@@ -230,11 +245,22 @@ fn page(
         include_str!("sidebar/account-panel.html").replace("<!--manager-->", &html(link))
     });
     let script = account_link.map_or("null", |_| include_str!("sidebar/account-view.js"));
-    let navigation = if account_link.is_some() || official_link.is_some() || saved_link.is_some() {
-        include_str!("sidebar/portal-navigation.js")
-    } else {
-        "null"
-    };
+    // Codex delegates local actions to its tools. Claude uses host open-link
+    // requests for the local catalogue buttons, with a single pending receipt.
+    let (navigation, bind) =
+        if account_link.is_some() || official_link.is_some() || saved_link.is_some() {
+            (include_str!("sidebar/portal-navigation.js"), "")
+        } else if links.iter().any(|(_, url)| {
+            url.starts_with(crate::portal::host_portal_prefix(cfg!(target_os = "macos")))
+        }) {
+            (
+                include_str!("sidebar/claude-navigation.js"),
+                "if (portalNavigation.bindLocal(button)) continue;\n    ",
+            )
+        } else {
+            ("null", "")
+        };
+    let tail = tail.replace("/*bind-local*/", bind);
     format!(
         "{head}{}{body}{buttons}{before_account}{panel}{before_nav}{navigation}{before_script}{script}{tail}",
         html(title)

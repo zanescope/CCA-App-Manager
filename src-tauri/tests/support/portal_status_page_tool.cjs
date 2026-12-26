@@ -1,4 +1,5 @@
 'use strict';
+const { desktop, component } = require('./desktop_scheme.cjs');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
@@ -17,10 +18,13 @@ const targets = [status, official, saved];
 // Run both delivery policies on every CI host. Keep the signed pipe test on
 // the actual unmodified package, including its macOS manager URLs.
 function catalogFor(platform, input = exported) {
-  const scheme = platform === 'darwin' ? 'cca:' : 'cca-portal:';
+  const scheme = platform === 'darwin' ? desktop : component;
   const spec = { ...input };
   for (const { field } of targets) {
-    if (field in spec) spec[field] = spec[field].replace(/^cca(?:-portal)?:/, scheme);
+    if (!(field in spec)) continue;
+    const current = spec[field].split(':', 1)[0];
+    assert.ok(current === desktop || current === component);
+    spec[field] = scheme + spec[field].slice(current.length);
   }
   return spec;
 }
@@ -38,8 +42,9 @@ async function fixedRoute(target) {
   assert.ok(url.endsWith('&app=codex&action=' + target.action));
   for (const invalid of [
     url.replace('app=codex', 'app=claude'), ...others.map(other => url.replace(target.action, other.action)),
-    url + '&extra=1', url + '\n', url.replace('cca-portal://', 'https://'),
-    url.replace('cca-portal://', 'cca://'), url.replace('portal?', 'switch-mode?'),
+    url + '&extra=1', url + '\n', url.replace(component + '://', 'https://'),
+    url.replace(component + '://', desktop + '://'),
+    url.replace(component + '://', 'wrong-edition://'), url.replace('portal?', 'switch-mode?'),
     url.replace('portal=', 'portal=other'), url.replace('flavor=', 'flavor=x%26'),
     url.replace('flavor=', 'flavor=other'), null,
   ]) {
@@ -54,7 +59,7 @@ async function fixedRoute(target) {
   const reservedId = require('../../../compatibility/policy.json').flavorId.toUpperCase();
   const bridgeId = 'cca-portal-' + createHash('sha256').update(reservedId + '\0a').digest('hex').slice(0, 24);
   assert.equal(route({ ...catalog, bridgeId, name: bridgeId + '-sidebar',
-    [target.field]: 'cca-portal://portal?flavor=' + reservedId + '&portal=a&app=codex&action=' + target.action }, target), undefined);
+    [target.field]: component + '://portal?flavor=' + reservedId + '&portal=a&app=codex&action=' + target.action }, target), undefined);
   assert.equal(route(catalog, target, null, 'unknown'), undefined);
   for (const change of [{ name: 'other' }, { bridgeId: 'wrong' }, { client: 'claude' }]) {
     assert.equal(route({ ...catalogFor('darwin'), ...change }, target, null, 'darwin'), undefined);
@@ -199,7 +204,7 @@ async function systemShellDispatch() {
         assert.equal(program, join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
         assert.deepEqual(args.slice(0, -1), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
         const script = args.at(-1);
-        assert.match(script, /OpenSubKey\('cca-portal'\)/);
+        assert.ok(script.includes("OpenSubKey('" + component + "')"));
         assert.match(script, /GetValue\('URL Protocol'\)\) \{ exit 1 \}/);
         assert.match(script, /Start-Process -FilePath \$env:CCA_PORTAL_URI -ErrorAction Stop$/);
         assert.ok(!script.includes(catalog[target.field]));

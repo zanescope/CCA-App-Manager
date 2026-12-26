@@ -138,6 +138,14 @@ impl Server {
 
 fn local_endpoint(round: u8) -> (String, std::thread::JoinHandle<bool>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    serve_on(listener, round, false)
+}
+
+fn serve_on(
+    listener: std::net::TcpListener,
+    round: u8,
+    rotate: bool,
+) -> (String, std::thread::JoinHandle<bool>) {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
     let driver = std::thread::spawn(move || {
@@ -157,6 +165,7 @@ fn local_endpoint(round: u8) -> (String, std::thread::JoinHandle<bool>) {
             reader.read_line(&mut first).unwrap();
             let mut size = 0;
             let mut authenticated = false;
+            let mut rotated = false;
 
             loop {
                 let mut line = String::new();
@@ -164,6 +173,9 @@ fn local_endpoint(round: u8) -> (String, std::thread::JoinHandle<bool>) {
                     break;
                 }
 
+                rotated |= line
+                    .trim()
+                    .eq_ignore_ascii_case(&format!("Authorization: Bearer {ROTATED_KEY}"));
                 authenticated |= line
                     .trim()
                     .eq_ignore_ascii_case(&format!("Authorization: Bearer {KEY}"));
@@ -182,15 +194,37 @@ fn local_endpoint(round: u8) -> (String, std::thread::JoinHandle<bool>) {
             }
             let request: Value = serde_json::from_slice(&data).unwrap();
             let input = request["input"].to_string();
-            assert!(input.contains("ORIGINAL-3294"));
-            assert_eq!(authenticated, round == 2, "gateway auth in round {round}");
+            if !rotate {
+                assert!(input.contains("ORIGINAL-3294"));
+            }
+            assert_eq!(
+                authenticated,
+                round == 2 || (rotate && round == 5),
+                "gateway auth in round {round}"
+            );
+            assert_eq!(
+                rotated,
+                rotate && round == 3,
+                "rotated auth in round {round}"
+            );
 
-            if round == 2 {
+            if !rotate && round == 2 {
                 assert!(input.contains("SYNTHETIC-REPLY"));
                 assert!(input.contains("BRANCH-5831"));
                 assert_eq!(request["model"], profile().model);
             }
-            if round == 3 {
+            if rotate {
+                let model = if matches!(round, 1 | 4) {
+                    "gpt-5".to_string()
+                } else {
+                    profile().model
+                };
+                assert_eq!(request["model"], model);
+                for prior in 1..round {
+                    assert!(input.contains(&format!("ROTATE-REPLY-{prior}")));
+                }
+                assert!(input.contains(&format!("ROTATE-TURN-{round}")));
+            } else if round == 3 {
                 assert_eq!(request["model"], "gpt-5");
                 for marker in [
                     "SYNTHETIC-REPLY",
@@ -202,7 +236,10 @@ fn local_endpoint(round: u8) -> (String, std::thread::JoinHandle<bool>) {
                 }
             }
             eprintln!("Round {round}: gateway credential routing and history verified");
-            let reply = if round == 3 {
+            let rotation_reply = format!("ROTATE-REPLY-{round}");
+            let reply = if rotate {
+                &rotation_reply
+            } else if round == 3 {
                 "RETURN-REPLY"
             } else if round == 2 {
                 "BRANCH-REPLY"
@@ -464,4 +501,52 @@ fn native_codex_migrate_one_unloaded_thread_in_place() {
         server.turn(id, input);
         assert!(driver.join().unwrap());
     }
+}
+
+#[test]
+#[ignore = "requires CCA_TEST_CODEX_BIN with thread resume support"]
+fn native_codex_same_endpoint_saved_key_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let project = tmp.path().join("empty-project");
+    let home = &f.home;
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(home).unwrap();
+    fs::write(home.join("config.toml"),"model = 'gpt-5'\ncli_auth_credentials_store = 'file'\ncheck_for_update_on_startup = false\n").unwrap();
+    let client = Client::Codex;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut id = String::new();
+    run_saved_routes(&f, client, |round| {
+        let mut server = Server::start(home, &project);
+        let (url, driver) = serve_on(listener.try_clone().unwrap(), round, true);
+        let (provider, config) = if matches!(round, 1 | 4) {
+            ("openai", json!({"openai_base_url": url}))
+        } else {
+            (
+                CODEX_PROVIDER_ID,
+                json!({"model_providers": {(CODEX_PROVIDER_ID): {"base_url": url}}}),
+            )
+        };
+        let settings = server.request("config/read", json!({}));
+        let response = if round == 1 {
+            server.request(
+                "thread/start",
+                json!({"cwd": project, "sandbox": "read-only", "approvalPolicy": "never",
+                       "ephemeral": false, "config": config}),
+            )
+        } else {
+            server.request(
+                "thread/resume",
+                json!({"threadId": id, "cwd": project, "model": settings["config"]["model"],
+                       "config": config}),
+            )
+        };
+        if round == 1 {
+            id = response["thread"]["id"].as_str().unwrap().to_string();
+        }
+        assert_eq!(response["thread"]["id"], id);
+        assert_eq!(response["thread"]["modelProvider"], provider);
+        server.turn(&id, &format!("ROTATE-TURN-{round}"));
+        assert!(driver.join().unwrap());
+    });
 }

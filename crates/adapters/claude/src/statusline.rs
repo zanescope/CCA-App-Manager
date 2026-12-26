@@ -13,8 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::{ClaudeError, Result};
 
-/// Marker substring embedded in CCA-managed `statusLine.command` entries so CCA can
-/// distinguish its own command from a user-configured custom `statusLine` (e.g. `ccstatusline`).
+/// Sole argument of the CCA-managed Claude Code status line helper.
 pub const CCA_STATUSLINE_MARKER: &str = "--cca-claude-statusline";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,12 +33,45 @@ pub struct ClaudeStatusLineInput<'a> {
     pub amount_display: Option<&'a str>,
 }
 
+// Both the installer and the upgrade path emit one quoted absolute executable
+// followed by exactly one argument. A wrapper may mention the same flag.
+fn is_statusline_command(command: &str) -> bool {
+    let Some(executable) = command
+        .strip_suffix(CCA_STATUSLINE_MARKER)
+        .and_then(|s| s.strip_suffix(' '))
+    else {
+        return false;
+    };
+    let Some(path) = executable
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| {
+            executable
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+        })
+    else {
+        return false;
+    };
+    let absolute = path.starts_with('/')
+        || path.starts_with(r"\\")
+        || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    absolute
+        && !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\'' | '"' | '$' | '`'))
+}
+
 fn is_cca_managed_statusline(value: &Value) -> bool {
-    value
-        .as_object()
-        .and_then(|o| o.get("command"))
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| cmd.contains(CCA_STATUSLINE_MARKER))
+    // Extra fields (e.g. padding) are user edits, not ours to remove.
+    value.as_object().is_some_and(|entry| {
+        entry.len() == 2
+            && entry.get("type").and_then(Value::as_str) == Some("command")
+            && entry
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_statusline_command)
+    })
 }
 
 /// Plan a safe, conflict-checked installation of CCA's Claude Code `statusLine` entry.
@@ -52,7 +84,7 @@ pub fn plan_claude_code_statusline_patch(
     let trimmed = helper_command.trim();
     if helper_command.chars().any(char::is_control)
         || trimmed.is_empty()
-        || !trimmed.contains(CCA_STATUSLINE_MARKER)
+        || !is_statusline_command(trimmed)
     {
         return Err(ClaudeError::InvalidPack(
             "Claude Code statusLine 命令无效或缺少 CCA 托管标识。".into(),
@@ -233,12 +265,44 @@ mod tests {
                 "command": "npx -y ccstatusline"
             }
         });
-        let cmd = "cca-helper --cca-claude-statusline";
+        let cmd = "'/Applications/CCA.app/Contents/MacOS/cca' --cca-claude-statusline";
         assert!(plan_claude_code_statusline_patch(&custom, cmd).is_err());
 
         let (untouched, removed) = plan_claude_code_statusline_remove(&custom).unwrap();
         assert!(!removed);
         assert_eq!(untouched["statusLine"]["command"], "npx -y ccstatusline");
+    }
+
+    #[test]
+    fn statusline_only_updates_the_generated_command_and_preserves_user_edits() {
+        let first =
+            "'/Applications/早期 版本.app/Contents/MacOS/cca-app-manager' --cca-claude-statusline";
+        let moved =
+            "'/Applications/新 版本.app/Contents/MacOS/cca-app-manager' --cca-claude-statusline";
+        let settings = json!({"theme":"dark"});
+        let installed = plan_claude_code_statusline_patch(&settings, first).unwrap();
+        let updated = plan_claude_code_statusline_patch(&installed.settings_json, moved).unwrap();
+        assert_eq!(updated.settings_json["statusLine"]["command"], moved);
+        assert_eq!(
+            plan_claude_code_statusline_remove(&updated.settings_json).unwrap(),
+            (settings, true)
+        );
+
+        for user_entry in [
+            json!({"type":"command", "command":format!("{first} | my-formatter")}),
+            json!({"type":"command", "command":"echo --cca-claude-statusline"}),
+            json!({"type":"command", "command":format!("MY_TTY=1 {first}")}),
+            json!({"type":"command", "command":format!("{first}-preview")}),
+            json!({"type":"command", "command":first, "padding":1}),
+            json!({"type":"custom", "command":first}),
+        ] {
+            let custom = json!({"statusLine":user_entry});
+            assert!(plan_claude_code_statusline_patch(&custom, moved).is_err());
+            assert_eq!(
+                plan_claude_code_statusline_remove(&custom).unwrap(),
+                (custom, false)
+            );
+        }
     }
 
     #[test]

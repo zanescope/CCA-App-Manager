@@ -1,0 +1,37 @@
+--- a/crates/workbench/src/compatibility/reconcile_tests.rs
++++ b/crates/workbench/src/compatibility/reconcile_tests.rs
+@@ -442,11 +442,21 @@
+ 
+ #[test]
+ fn language_only_upgrade_respects_the_embedded_channel() {
+-    let mut f = Fixture::new();
+-    // A custom build re-reads its signed feed under the installation lock.
+-    // A fresh cache has no verified revision and must not be treated as opt-out.
++    let mut f = Fixture::fresh();
++    // Exercise the compiled channel, never the signed release seeded by Fixture::new().
++    f.coord.flavor_id = crate::default_flavor_id().to_owned();
+     f.feed = compatibility_feed::load(&f.coord);
+-    let configured = option_env!("CCA_COMPATIBILITY_URL").is_some_and(|url| !url.is_empty());
++    let configured = match (
++        option_env!("CCA_COMPATIBILITY_URL"),
++        option_env!("CCA_COMPATIBILITY_PUBLIC_KEY"),
++    ) {
++        // The default flavor ships a channel unless the build explicitly opts out.
++        (None, None) => true,
++        (url, key) => [url, key]
++            .into_iter()
++            .flatten()
++            .any(|v| !v.trim().is_empty()),
++    };
+     assert_eq!(f.feed.configured, configured);
+     assert_eq!(f.feed.revision, 0);
+     if configured {
+@@ -472,7 +482,7 @@
+ #[tokio::test]
+ #[ignore = "downloads the configured signed release and packs over HTTPS"]
+ async fn signed_channel_language_only_recovery() {
+-    let mut f = Fixture::new();
++    let mut f = Fixture::fresh();
+     f.coord.flavor_id = std::env::var("CCA_TEST_COMPATIBILITY_FLAVOR").unwrap();
+     f.feed = compatibility_feed::load(&f.coord);
+     assert!(f.feed.configured && f.feed.revision == 0);

@@ -1,4 +1,5 @@
 'use strict';
+const { exportedScheme } = require('./desktop_scheme.cjs');
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
 const { createHash, createHmac, randomBytes } = require('node:crypto');
@@ -16,10 +17,9 @@ const direct = { ...invalid, mode: 'direct', homepageAvailable: false };
 const key = 'cca/portalAccount';
 function view() {
   const page = fs.readFileSync(join(codex, 'view.html'), 'utf8');
-  assert.doesNotMatch(page, /<small>\s*(?:https?:|cca(?:-portal)?:)/);
+  assert.doesNotMatch(page, /<small>\s*[a-z][a-z0-9+.-]*:\/\//);
   const manager = page.match(/data-manager="([^"]+)"/)[1].replaceAll('&amp;', '&');
-  assert.equal(manager.split(':')[0], process.platform === 'darwin' ? 'cca' : 'cca-portal');
-  assert.match(manager, /^cca(?:-portal)?:\/\/portal\?.*&app=codex&action=account_status$/);
+  assert.equal(manager, exportedScheme + '://portal?flavor=North_1&portal=my-portal&app=codex&action=account_status');
   assert.match(page, /<button type="button" id="account-open">在本机查看余额与密钥状态<\/button>/);
   assert.doesNotMatch(page, /data-url="[^"]*action=account_status/);
   const calls = [], elements = new Map(), events = {}, intervals = new Map();

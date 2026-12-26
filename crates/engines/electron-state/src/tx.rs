@@ -445,6 +445,58 @@ pub fn execute_versioned_asar_patch_with_precommit(
         }
     }
 
+    // Gate-free Codex releases can use their own locale through config.toml.
+    // Repacking an empty plan would normalize the ASAR header and invalidate
+    // a perfectly good Developer ID signature. Keep the external writes in
+    // the same audited transaction, including the process and hash guards.
+    if requires_signing
+        && target.app == "codex"
+        && target.exe_path.is_none()
+        && target.secondary_asar.is_none()
+        && secondary_spec.is_none()
+        && primary_spec.is_empty()
+        && matches!(
+            classification.signature_status,
+            crate::CodeSignatureStatus::VerifiedOfficial { .. }
+        )
+        && matches!(
+            classification.state,
+            InstallBaselineState::VerifiedOfficialBaseline
+                | InstallBaselineState::VerifiedUpstreamUpgrade
+        )
+    {
+        let archive = open_header(&target.primary_asar)?;
+        primary_spec.verify_source(&archive)?;
+        archive.verify_integrity()?;
+        crate::verify_macos_bundle_sync_compatible(
+            target,
+            &classification.current_header_hashes,
+            bundle_sync,
+        )?;
+        let hashes: BTreeMap<_, _> = backup_manifest
+            .files
+            .iter()
+            .map(|entry| (entry.role.clone(), entry.original_sha256.clone()))
+            .collect();
+        let sources = extra_expected_before.cloned().unwrap_or_default();
+        let (journal, _) = TxRequest::new(tx_id, &target.app, "localize", flavor_id, extra_writes)
+            .note(note)
+            .expected_sources(&sources)
+            .before_commit(enter_committing)
+            .post_commit(serde_json::to_value(hashes)?, &ElectronBackupPostCommitSync)
+            .execute(lock, audit_sink)?;
+        return Ok(VersionedPatchResult {
+            tx_id: tx_id.to_string(),
+            baseline_state_before: classification.state,
+            backup_id: backup_manifest.backup_id,
+            baseline_provenance: backup_manifest.baseline_provenance,
+            new_primary_header_sha256: archive.header_sha256(),
+            replaced_count: 0,
+            inserted_count: 0,
+            journal,
+        });
+    }
+
     let scratch = crate::PatchScratch::repacking(lock)?;
     let output = scratch.path().join("primary.asar");
     let primary_outcome =
@@ -721,10 +773,10 @@ pub fn execute_versioned_restore_with_precommit(
     let mut writes = Vec::new();
     let scratch = crate::PatchScratch::repacking(lock)?;
     let mut restored_plist_bytes: Option<Vec<u8>> = None;
-    for f in &manifest.files {
+    for (index, f) in manifest.files.iter().enumerate() {
         let bak_path =
             backup_stored_file_path(&backups_dir, &manifest.backup_id, &f.stored_filename);
-        let staged = scratch.path().join(format!("restore-{}", writes.len()));
+        let staged = scratch.path().join(format!("restore-{index}"));
         let actual = tx_engine::copy_synced_with_hash(&bak_path, &staged)?;
         if actual != f.original_sha256 {
             return Err(InstallStateError::BackupIntegrityMismatch {
@@ -750,6 +802,21 @@ pub fn execute_versioned_restore_with_precommit(
             _ => target.install_root.join(&f.relative_path),
         };
         lock.validate_target(&target_path)?;
+        // verified_restore_basis checked the backup and the entire generation.
+        // Gatekeeper may be unavailable on restore. In that case do not grant
+        // write trust, but still leave byte-identical originals in place.
+        if cfg!(target_os = "macos")
+            && target.app == "codex"
+            && manifest.baseline_provenance == BaselineProvenance::VerifiedOfficialBaseline
+            && matches!(
+                classification.state,
+                InstallBaselineState::VerifiedOfficialBaseline
+                    | InstallBaselineState::RecordedLocalInitialBaseline
+            )
+            && classification.current_file_hashes.get(&f.role) == Some(&f.original_sha256)
+        {
+            continue;
+        }
         if f.role == "info_plist" {
             restored_plist_bytes = Some(fs::read(&staged)?);
         }

@@ -1,7 +1,13 @@
 use super::*;
 use cca_app_manager_lib::{flavor::PortalAction, local_portal::LocalPortal};
 
-const ROOT: &str = "cca-portal://portal?flavor=test-distribution&portal=account&app=codex&action=";
+fn portal_link(action: &str) -> String {
+    format!(
+        "{}-portal://portal?flavor=test-distribution&portal=account&app=codex&action={action}",
+        external_scheme()
+    )
+}
+
 fn configured() -> BuildFlavor {
     let mut f = super::portal_cases::locked_fixture();
     let portal = f.client_portal.as_mut().unwrap();
@@ -17,9 +23,9 @@ fn configured() -> BuildFlavor {
 fn local_portal_binds_a_single_build_issued_target_and_narrow_surface() {
     let f = Fixture::new();
     let flavor = configured();
-    let link = format!("{ROOT}account_status");
+    let link = portal_link("account_status");
     for wrong in [
-        link.replace("cca-portal:", "cca:"),
+        link.replacen("-portal:", ":", 1),
         link.replace("test-distribution", "other"),
         link.replace("portal=account", "portal=other"),
         link.replace("app=codex", "app=claude"),
@@ -93,7 +99,7 @@ fn local_portal_switches_only_after_its_current_receipt_is_confirmed() {
         f.surface(
             flavor.clone(),
             None,
-            Some(LocalPortal::from_uri(&format!("{ROOT}{action}"), &flavor).unwrap()),
+            Some(LocalPortal::from_uri(&portal_link(action), &flavor).unwrap()),
         )
     };
     let (_official_app, official) = open("switch_official");
@@ -143,7 +149,7 @@ fn local_portal_saved_preview_is_blocked_while_manager_recovers_an_interrupted_s
     confirm(&manager, &provider).unwrap();
     let official = preview(&manager, json!({"kind":"official"}));
     confirm(&manager, &official).unwrap();
-    let uri = format!("{ROOT}switch_saved_provider");
+    let uri = portal_link("switch_saved_provider");
     let target = LocalPortal::from_uri(&uri, &flavor).unwrap();
     let (_local_app, local) = f.surface(flavor, None, Some(target));
     let stale = invoke(&local, "local_portal_preview", json!({})).unwrap();

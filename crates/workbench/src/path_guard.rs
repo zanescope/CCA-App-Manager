@@ -7,6 +7,39 @@ use electron_state::InstallTargetFiles;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+/// Commands stored by other clients must still work after this process exits.
+/// Check the launch path itself. Never try to guess a different installed copy.
+#[cfg(target_os = "macos")]
+pub fn require_persistent_manager_path(exe: &Path) -> Result<(), WorkbenchError> {
+    let translocated = exe.ancestors().any(|dir| {
+        dir.ends_with("d")
+            && dir.parent().is_some_and(|id| {
+                id.parent()
+                    .is_some_and(|root| root.ends_with("AppTranslocation"))
+                    && id
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+            })
+    });
+    // Our Finder installer has an Applications drop target on a read-only volume.
+    // A normal installation on a writable external disk remains supported.
+    let installer = exe.ancestors().any(|dir| {
+        dir.parent() == Some(Path::new("/Volumes"))
+            && std::fs::read_link(dir.join("Applications"))
+                .is_ok_and(|link| link == Path::new("/Applications"))
+            && rustix::fs::statvfs(dir)
+                .map(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+                .unwrap_or(true)
+    });
+    if translocated || installer {
+        return Err(WorkbenchError::precondition(
+            "工作台正在临时位置运行，退出后此入口可能失效。请退出工作台，用访达将它移到「应用程序」文件夹，从那里打开后重试。",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct DetectedRoot {
     pub app: String,

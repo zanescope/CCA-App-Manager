@@ -520,8 +520,12 @@ pub fn detect_claude_installation_with_registered_store_roots(
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[path = "../../shared/macos_bundle.rs"]
+mod macos_bundle;
+
+#[cfg(any(target_os = "macos", test))]
 fn select_macos_claude_bundle(directories: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    let mut bundles = directories
+    let bundles = directories
         .into_iter()
         .map(|directory| directory.join("Claude.app"))
         .filter(|app| {
@@ -530,16 +534,7 @@ fn select_macos_claude_bundle(directories: impl IntoIterator<Item = PathBuf>) ->
                 "com.anthropic.claudefordesktop",
             )
         });
-    let first = bundles.next()?;
-    let has_asar = |app: &PathBuf| {
-        let resources = app.join("Contents/Resources");
-        resources.join("app.asar").is_file() || resources.join("ion-dist.asar").is_file()
-    };
-    if has_asar(&first) {
-        Some(first)
-    } else {
-        bundles.find(has_asar).or(Some(first))
-    }
+    macos_bundle::preferred(bundles, &["Claude"], true)
 }
 
 #[cfg(test)]
@@ -586,9 +581,17 @@ mod tests {
 
         fs::remove_file(&system_archive).unwrap();
         write_identity(&system_app, "com.anthropic.claudefordesktop");
-        assert_eq!(select(), Some(user_app));
+        assert_eq!(select(), Some(user_app.clone()));
         fs::write(&system_archive, b"fixture").unwrap();
-        assert_eq!(select(), Some(system_app));
+        assert_eq!(select(), Some(system_app.clone()));
+        // A partial system update must not shadow the complete user installation.
+        fs::write(user_app.join("Contents/Resources/app.asar"), b"fixture").unwrap();
+        assert_eq!(select(), Some(user_app.clone()));
+        let frontend = system_app.join("Contents/Resources/ion-dist.asar");
+        fs::write(&frontend, b"fixture").unwrap();
+        assert_eq!(select(), Some(system_app.clone()));
+        fs::remove_file(system_archive).unwrap();
+        assert_eq!(select(), Some(user_app));
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,0 +1,105 @@
+diff --git a/crates/workbench/tests/codex_localization.rs b/crates/workbench/tests/codex_localization.rs
+index cd49463424ed3737abe429a5511c9b7d4474b21d..7eb80f1df134e4f981bb5ac3e1e6bac66cb07a78 100644
+--- a/crates/workbench/tests/codex_localization.rs
++++ b/crates/workbench/tests/codex_localization.rs
+@@ -131,10 +131,11 @@ fn make_codex_coordinator(
+ #[test]
+ fn post_install_codex_localization_waits_for_library_refresh_but_never_bypasses_it() {
+-    let base = new_test_base("post_install_refresh");
++    let temp = tempfile::tempdir().unwrap();
++    let base = temp.path();
+     let home = base.join("codex_home");
+     fs::create_dir_all(&home).unwrap();
+     let root = base.join("CodexPortable");
+     let target = build_synthetic_codex_install(&root, "1.2.0", CODEX_SYNTHETIC_MAIN_JS);
+-    let coord = make_codex_coordinator(&base, &target, &home, "fixture");
++    let coord = make_codex_coordinator(base, &target, &home, "fixture");
+     let shared = SharedStateRoot::with_base_dir(base.join("shared_state"));
+     let refresh = shared
+diff --git a/crates/workbench/tests/release_localization.rs b/crates/workbench/tests/release_localization.rs
+index 05f00aed301d05391b90cce020c13f9e9072d31e..3e602b99ecbb214af83301817a9e627e81882dbf 100644
+--- a/crates/workbench/tests/release_localization.rs
++++ b/crates/workbench/tests/release_localization.rs
+@@ -127,8 +127,9 @@ fn check_codex() {
+     const MAC_ARM_46709: &str = "dad0d677fc16ed36a19b3a2ff694bc83db3964f05cff5bbd386fdc4435c03e97";
+     const MAC_ARM_47485: &str = "570cb30a72896ff474fc12611ad51dbea549ceeed23e26ccd1a69ce8877bd067";
++    const MAC_ARM_48034: &str = "1239f6424b6b10fccfea89d68932b626e4f9b8039e7bdb0f8f111d3e13a83c30";
+     let digest = asar_core::file_sha256_hex(&file).unwrap();
+     let native_entries = match digest.as_str() {
+         MAC_ARM_41890 | MAC_ARM_46709 => Some(275),
+-        MAC_ARM_47485 => Some(278),
++        MAC_ARM_47485 | MAC_ARM_48034 => Some(278),
+         _ => None,
+     };
+diff --git a/scripts/test-codex-account-portal.cjs b/scripts/test-codex-account-portal.cjs
+index 1767f14d0a140a81af69a4fbf54db8fc428b4f59..680128d7b6038cc70ccea5814fbfde0345001c77 100644
+--- a/scripts/test-codex-account-portal.cjs
++++ b/scripts/test-codex-account-portal.cjs
+@@ -15,4 +15,17 @@ test('Codex account portal masks native results before and after probes and rech
+   const original=process.env.LOCALAPPDATA;
+   const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'cca-codex-portal-fixture-'));
++  let server;
++  t.after(async ()=>{
++    try {
++      if(server?.listening){
++        server.closeAllConnections();
++        await new Promise(resolve=>server.close(resolve));
++      }
++    } finally {
++      if(original===undefined)delete process.env.LOCALAPPDATA;
++      else process.env.LOCALAPPDATA=original;
++      await fs.rm(tmp,{recursive:true,force:true});
++    }
++  });
+   const shared=path.join(tmp,'CCA-Shared-State');
+   await fs.mkdir(shared);
+@@ -22,5 +35,5 @@ test('Codex account portal masks native results before and after probes and rech
+   const key='cca-fixture-isolated-key';
+   let status='valid', calls=0;
+-  const server=http.createServer((req,res)=>{
++  server=http.createServer((req,res)=>{
+     assert.equal(req.headers.authorization,'Bearer '+key);
+     calls++;
+@@ -40,10 +53,4 @@ test('Codex account portal masks native results before and after probes and rech
+   });
+   await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject));
+-  t.after(async ()=>{
+-    server.closeAllConnections();
+-    await new Promise(resolve=>server.close(resolve));
+-    if(original===undefined)delete process.env.LOCALAPPDATA;
+-    else process.env.LOCALAPPDATA=original;
+-  });
+   let handler;
+   const load=Module._load;
+diff --git a/scripts/test-codex-renderer.mjs b/scripts/test-codex-renderer.mjs
+index a00d0a36e58fe11c8135691fe10dde41d7f2fc38..f3894e805ee60198d44c3c63831d9e1ddfeab913 100644
+--- a/scripts/test-codex-renderer.mjs
++++ b/scripts/test-codex-renderer.mjs
+@@ -192,4 +192,10 @@ function stockReader(file) {
+ // The Chinese value tables name a particular key table. Pin both to the
+ // signed archive, never run the older preload against these native builds.
++// Build 48034 ships multiple key tables.
++const mac1218Catalogs = {
++  dictionary: "keys.9a4479b386f00385", size: 49254, usage: 481, plugins: 825,
++  catalogs: { "zh-CN": "1d8f3847cbd1412d", "zh-TW": "28b42cf09ab1cb40", "zh-HK": "6edd896cbeb6d43a" },
++};
++
+ const nativeMacCatalogs = new Map([
+   ["51036c796595ce6506a0a378d2479fafadb730059add4150d8d5c17c250ed611", {
+@@ -197,8 +203,6 @@ const nativeMacCatalogs = new Map([
+     catalogs: { "zh-CN": "86a0c237ababe834", "zh-TW": "faf7b78619f6e173", "zh-HK": "1a36a5d54d9506b8" },
+   }],
+-  ["f04021257ee168f138eaf327a37da2ec86663c97db4a6248baafbbc2e2fd2134", {
+-    build: 47485, dictionary: "keys.9a4479b386f00385", size: 49254, usage: 481, plugins: 825,
+-    catalogs: { "zh-CN": "1d8f3847cbd1412d", "zh-TW": "28b42cf09ab1cb40", "zh-HK": "6edd896cbeb6d43a" },
+-  }],
++  ["f04021257ee168f138eaf327a37da2ec86663c97db4a6248baafbbc2e2fd2134", { build: 47485, ...mac1218Catalogs }],
++  ["a41488522e51d771d7a0352c05ffe0d45a593b0532eb2ae06e48bc573faa2edd", { build: 48034, ...mac1218Catalogs }],
+ ]);
+
+@@ -244,4 +248,5 @@ test("verify the three Chinese locales of a pinned stock Codex webview", {
+   const pinnedSource = (filename, digest) => {
+     const buf = read("assets/" + filename);
++    assert.ok(buf, "Unrecognized Codex webview " + sha256 + ", missing pinned asset " + filename);
+     assert.equal(createHash("sha256").update(buf).digest("hex"), digest);
+     return buf.toString();

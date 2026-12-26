@@ -7,12 +7,16 @@ const {execFile} = require("node:child_process");
 const {promisify} = require("node:util");
 const [, , binary, cfg, number] = process.argv;
 const round = Number(number);
+// On a key-only edit the same loopback backend still owns the last turn.
+// Check both sides of the boundary without changing unrelated user history.
+const retained = prior => rotate && round === 3 && prior === 2;
 const id = "20715f21-3072-4a2f-a568-d0b68beccfda";
 const prompt = "synthetic-round-" + round;
 const answer = "REPLY_" + round;
 const settings = JSON.parse(fs.readFileSync(path.join(cfg, "settings.json"), "utf8"));
 const token = settings.env.ANTHROPIC_AUTH_TOKEN;
-assert.equal(Boolean(token), round === 2);
+const rotate = process.argv[5] === "rotate";
+assert.equal(Boolean(token), rotate ? [2,3,5].includes(round) : round === 2);
 let observed = false;
 const server = http.createServer((req, res) => {
   let raw = "";
@@ -32,7 +36,7 @@ const server = http.createServer((req, res) => {
     else assert.ok(req.headers["x-api-key"] === "local-only");
     for (let prior = 1; prior < round; prior++) {
       assert.ok(history.includes("REPLY_" + prior));
-      assert.ok(!history.includes("signature_" + prior));
+      assert.equal(history.includes("signature_" + prior), retained(prior));
     }
     observed = true;
     res.writeHead(200, {"Content-Type": "text/event-stream"});
@@ -53,7 +57,10 @@ const server = http.createServer((req, res) => {
   });
 });
 async function run() {
-  await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
+  const portFile = path.join(cfg, "loopback-port");
+  const port = rotate && round > 1 ? Number(fs.readFileSync(portFile, "utf8")) : 0;
+  await new Promise(resolve => server.listen(port,"127.0.0.1",resolve));
+  if (rotate && round === 1) fs.writeFileSync(portFile, String(server.address().port), {flag:"wx"});
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(PATH|SystemRoot|ComSpec|PATHEXT|TEMP|TMP|WINDIR|ProgramFiles|ProgramFiles\(x86\))$/i.test(key)));
   const home = path.dirname(cfg);
@@ -61,8 +68,8 @@ async function run() {
     CLAUDE_CONFIG_DIR:cfg, ANTHROPIC_BASE_URL:"http://127.0.0.1:" + server.address().port,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1", DISABLE_TELEMETRY:"1", DISABLE_AUTOUPDATER:"1", CLAUDE_CODE_MAX_RETRIES:"0",
     NO_PROXY:"127.0.0.1", HTTP_PROXY:"http://127.0.0.1:1", HTTPS_PROXY:"http://127.0.0.1:1"});
-  if (token) env.ANTHROPIC_AUTH_TOKEN = token;
-  else env.ANTHROPIC_API_KEY = "local-only";
+  if (token && !rotate) env.ANTHROPIC_AUTH_TOKEN = token;
+  if (!token) env.ANTHROPIC_API_KEY = "local-only";
   // Claude gives settings.env precedence over inherited environment.
   // Override just the synthetic endpoint in the per-invocation settings.
   const settingsArg = JSON.stringify({env:{ANTHROPIC_BASE_URL:env.ANTHROPIC_BASE_URL}});
@@ -74,7 +81,7 @@ async function run() {
   assert.ok(file);
   const transcript = fs.readFileSync(path.join(cfg,file),"utf8");
   assert.ok(transcript.includes("signature_" + round));
-  for (let prior = 1; prior < round; prior++) assert.ok(!transcript.includes("signature_" + prior));
+  for (let prior = 1; prior < round; prior++) assert.equal(transcript.includes("signature_" + prior), retained(prior));
   console.log("CLI round " + round + " verified");
 }
 run().catch(e => {

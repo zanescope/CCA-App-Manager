@@ -1177,6 +1177,25 @@ test("late or failed automatic official previews cannot confirm, replace a succe
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
 });
 
+test("a Claude official request can be cancelled before preview without preparing or confirming a switch", async () => {
+  ipc.getBuildFlavor.mockResolvedValue(locked);
+  await render();
+  const draft = { ...official, client: "claude-desktop" };
+  await arrive(draft);
+  expect(external().textContent).toContain("Claude Desktop · 官方订阅");
+  expect(button("预览变更").disabled).toBe(false);
+  expect(button("确认切换")).toBeUndefined();
+  expect(button("取消预览")).toBeUndefined();
+  expect(external().contains(button("取消请求"))).toBe(true);
+  await click("取消请求");
+  expect(external()).toBeNull();
+  expect(ipc.discardConnectionImport.mock.calls).toEqual([[draft.id]]);
+  await arrive(draft);
+  expect(external()).toBeNull();
+  expect(ipc.previewConnectionImport).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
 test("a locked portal official action queues a Tab 3 draft; cancel never writes and only a second explicit click can confirm", async () => {
   ipc.getBuildFlavor.mockResolvedValue(locked);
   ipc.getConnectionStatus.mockResolvedValue({ slot: "Provider", recoveryPending: false, hasSavedProvider: true });
@@ -1199,7 +1218,10 @@ test("a locked portal official action queues a Tab 3 draft; cancel never writes 
     expect(external().textContent).toContain("Claude Desktop · 官方订阅");
     expect(ipc.previewConnectionImport).toHaveBeenCalledTimes(number - 1);
     expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    expect(button("取消请求").disabled).toBe(false);
     await click("预览变更");
+    expect(button("取消请求")).toBeUndefined();
+    expect(button("取消预览").disabled).toBe(false);
     expect(diff().textContent).toContain("第三方 API → 官方订阅");
     expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
     await click(action);
@@ -1545,6 +1567,7 @@ test("macOS Services coexists with a sidebar and stays scoped to its requested c
   expect((await readSelectOptions("#portal-presentation")).map(o => o.value)).toEqual(["", "sidebar", "macServicesMenu"]);
   await chooseSelect("#portal-presentation", "macServicesMenu");
   expect(element.textContent).toContain("~/Library/Services");
+  expect(element.textContent).toContain(`「${portal.displayName} · 预览切回官方」`);
   expect(ipc.exportClientPortalPackage).not.toHaveBeenCalled();
   await click("保存入口安装包");
   expect(ipc.exportClientPortalPackage.mock.calls).toEqual([["codex", "macServicesMenu"]]);
@@ -1889,4 +1912,99 @@ test("duplicate focus notifications do not requeue a status read, real blur inva
   expect(element.innerHTML).not.toContain("19.87");
   expect(element.innerHTML).not.toContain("余额较低");
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+});
+
+test("Mac plugin setup requires a click and distinguishes exported, installed and loaded states", async () => {
+  const model = useWorkbench.getMockImplementation()();
+  const scan = { os: "macos", codex: { detected: true, notes: [] }, claude: { detected: true, notes: [] }, antigravity: { detected: true, notes: [] } };
+  useWorkbench.mockReturnValue({ ...model, lifecycle: { ...model.lifecycle, scan } });
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    codexInProcessSidebar: true,
+    presentations: { codex: "sidebar", claude: "sidebar", antigravity: "ideStatusBar" },
+  } });
+  ipc.installAntigravityAppPlugin.mockResolvedValue("installed");
+  ipc.installCodexNativeMcpPlugin.mockResolvedValue({
+    marketplaceCommand: "codex plugin marketplace add '/Users/test-user/plugin' && codex plugin add demo@demo",
+    alreadyInstalled: true,
+  });
+  ipc.exportClientPortalPackage.mockResolvedValue("fixture.mcpb");
+  ipc.getPrivacyMode.mockResolvedValue(true);
+  await render();
+  await openPortal();
+  expect(element.querySelector(".portal-advanced-export").open).toBe(true);
+  expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("Codex 全局侧栏");
+  expect(ipc.installCodexNativeMcpPlugin).not.toHaveBeenCalled();
+  expect(ipc.installAntigravityAppPlugin).not.toHaveBeenCalled();
+  await click("生成免 Node 安装命令");
+  expect(element.textContent).toContain("仍需在终端执行");
+  expect(element.innerHTML).not.toContain("test-user");
+  await click("隐私模式：已开启");
+  expect(element.textContent).toContain("codex plugin add demo@demo");
+  await chooseSelect("#portal-presentation", "");
+  expect(button("生成免 Node 安装命令")).toBeUndefined();
+  await choosePortalClient("claude");
+  expect(element.textContent).toContain("未配置远程账户面板");
+  await click("保存入口安装包");
+  expect(ipc.exportClientPortalPackage.mock.calls).toEqual([["claude"]]);
+  expect(element.textContent).toContain("还需在客户端安装");
+  await choosePortalClient("antigravity");
+  expect(element.textContent).toContain("仅提供服务链接");
+  expect(ipc.installAntigravityAppPlugin).not.toHaveBeenCalled();
+  await click("安装到 Antigravity App");
+  expect(ipc.installAntigravityAppPlugin).toHaveBeenCalledTimes(1);
+  expect(element.textContent).toContain("请在 Antigravity App");
+  await choosePortalClient("codex");
+  expect(element.innerHTML).not.toContain("test-user");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+});
+
+test.each([
+  { reason: "config_drift" },
+  { message: "配置在预览后发生变化，请重新预览或核对未决切换。" },
+])("Claude official preview conflict is scoped to the request and expires on cancel (%o)", async (detail) => {
+  const publishNotice = vi.fn();
+  useWorkbench.mockReturnValue({ ...useWorkbench(), publishNotice });
+  ipc.getBuildFlavor.mockResolvedValue(locked);
+  ipc.previewConnectionImport.mockRejectedValueOnce({
+    code: "precondition_failed", ...detail, diagnostics: apiKey,
+  });
+  await render();
+  const draft = { ...official, client: "claude-desktop" };
+  await arrive(draft);
+  await click("预览变更");
+  expect(publishNotice).not.toHaveBeenCalled();
+  const guidance = "请核对 Claude Desktop 的线路配置";
+  expect(element.textContent).toContain(guidance);
+  expect(element.innerHTML).not.toContain(apiKey);
+  expect(button("确认切换")).toBeUndefined();
+  expect(button("取消请求").disabled).toBe(false);
+  await click("取消请求");
+  expect(element.textContent).not.toContain(guidance);
+  expect(external()).toBeNull();
+  expect(ipc.discardConnectionImport.mock.calls).toEqual([[draft.id]]);
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});
+
+test("retrying Claude official preview clears only that request's failure and still requires consent", async () => {
+  const publishNotice = vi.fn();
+  useWorkbench.mockReturnValue({ ...useWorkbench(), publishNotice });
+  ipc.getBuildFlavor.mockResolvedValue(locked);
+  ipc.previewConnectionImport
+    .mockRejectedValueOnce(JSON.stringify({
+      code: "precondition_failed", reason: "managed_desktop", message: apiKey,
+    }))
+    .mockResolvedValueOnce({ ...preview, from: "Provider", to: "Official", providerHost: null });
+  await render();
+  await arrive({ ...official, client: "claude-desktop" });
+  await click("预览变更");
+  expect(element.textContent).toContain("管理员配置");
+  expect(element.innerHTML).not.toContain(apiKey);
+  await click("预览变更");
+  expect(element.textContent).not.toContain("管理员配置");
+  expect(button("确认切换")).toBeTruthy();
+  expect(publishNotice).not.toHaveBeenCalled();
+  await click("取消预览");
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  expect(external()).toBeNull();
 });

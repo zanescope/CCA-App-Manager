@@ -9,6 +9,7 @@ use tempfile::tempdir;
 
 fn allowed() -> BuildFlavor {
     let mut flavor = flavor();
+    flavor.branding.app_name = "示例 [工作台]".into();
     let portal = flavor.client_portal.as_mut().unwrap();
     portal.display_name = "Portal & <service> \"A\"".into();
     portal.requested_host_placements = vec![
@@ -89,6 +90,12 @@ fn workflows_confine_the_native_menu_to_one_bundle_and_dispatch_only_the_preview
             service.children().filter(|n| n.has_tag_name("key")).count(),
             3
         );
+        let readme = fs::read_to_string(dir.path().join("README.md")).unwrap();
+        let label = field(field(service, "NSMenuItem"), "default")
+            .text()
+            .unwrap();
+        assert!(readme.contains(&super::super::markdown_label(label)));
+        assert!(readme.contains(r"「示例 \[工作台\]」"));
         let document = fs::read_to_string(contents.join("document.wflow")).unwrap();
         let plist = Document::parse(&document).unwrap();
         let root = plist.root_element().first_element_child().unwrap();

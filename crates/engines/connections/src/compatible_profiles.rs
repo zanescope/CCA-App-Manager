@@ -260,6 +260,38 @@ mod tests {
     }
 
     #[test]
+    fn active_wal_is_untouched_and_closed_database_can_be_imported() {
+        let (home, db) = fixture();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        insert(
+            &db,
+            "claude",
+            serde_json::json!({"env": {
+                "ANTHROPIC_BASE_URL": "https://gateway.example.test",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "sonnet"
+            }}),
+        );
+        let read_files = || {
+            ["", "-wal", "-shm"]
+                .map(|suffix| fs::read(home.path().join(format!("{DATABASE}{suffix}"))).unwrap())
+        };
+        let before = read_files();
+        assert!(!before[1].is_empty());
+        let scan = || compatible_profiles(home.path(), Client::ClaudeCode);
+        assert_eq!(scan().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(read_files(), before);
+        drop(db);
+        let path = home.path().join(DATABASE);
+        let bytes = fs::read(&path).unwrap();
+        let profiles = scan().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].model, "sonnet");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn selected_client_only_and_no_side_effects() {
         let (home, db) = fixture();
         let claude = serde_json::json!({"env":{

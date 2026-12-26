@@ -170,12 +170,16 @@ export function localizationAction(
   const blocked = compatibility?.localization === "blocked";
   const unsupported = !autoPortable && compatibility?.localization === "unsupported";
   const canLocalize = switchToPortable || (target.canLocalize && !blocked && !unsupported);
+  const referenceClient = target.detected && isMacOs(scan?.os) && client !== "codex" &&
+    !target.isLocalized && (blocked || unsupported) ? client : null;
   const localizationHint = switchToPortable
     ? "原版只读，请切换到已有的便携版进行汉化或还原"
-    : blocked
+    : referenceClient
+      ? client === "antigravity" ? "优先使用应用内语言设置" : "保留原版，可离线查词"
+      : blocked
     ? "当前版本汉化受限，请查看「版本兼容性」"
     : unsupported ? "当前版本暂不支持汉化" : undefined;
-  return { ...target, switchToPortable, canLocalize, localizationHint, busyKey, runLocalize };
+  return { ...target, switchToPortable, canLocalize, referenceClient, localizationHint, busyKey, runLocalize };
 }
 
 export function clientLaunchInfo(

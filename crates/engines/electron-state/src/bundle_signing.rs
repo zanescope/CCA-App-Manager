@@ -71,6 +71,8 @@ impl PreCommitBundleSigner for PlatformBundleSigner {
     fn sign_and_verify(&self, bundle: &Path, mode: MacosBundleSyncMode) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
+            // Last check on the exact candidate before signing any nested code.
+            policy::check_bundle(bundle).map_err(refused)?;
             fn codesign(bundle: &Path, args: &[&str]) -> Result<tx_engine::ProcessCaptureOutput> {
                 let mut cmd = std::process::Command::new("/usr/bin/codesign");
                 tx_engine::run_command_captured(cmd.args(args).arg(bundle), &Default::default())
@@ -91,12 +93,12 @@ impl PreCommitBundleSigner for PlatformBundleSigner {
                 }
                 Ok(())
             };
-            let framework = bundle.join("Contents/Frameworks/Electron Framework.framework");
-            if mode == MacosBundleSyncMode::PlistAndFramework
-                && framework.try_exists()?
-                && !codesign(&framework, &["--verify", "--strict"])?.success
-            {
-                sign(&framework)?;
+            if mode == MacosBundleSyncMode::PlistAndFramework {
+                if let Some(framework) = crate::baseline::macos_framework(bundle)? {
+                    if !codesign(&framework, &["--verify", "--strict"])?.success {
+                        sign(&framework)?;
+                    }
+                }
             }
             sign(bundle)?;
             let verification = codesign(bundle, &["--verify", "--deep", "--strict"])?;
@@ -184,7 +186,7 @@ fn inventory(root: &Path, copy_to: Option<&Path>) -> Result<BTreeMap<PathBuf, Me
     Ok(entries)
 }
 
-fn role_for(relative: &str) -> String {
+pub(crate) fn role_for(relative: &str) -> String {
     format!("sign-{}", sha256_hex(relative.as_bytes()))
 }
 pub(crate) fn matches_signing_role(role: &str, relative: &str) -> bool {
@@ -358,7 +360,7 @@ pub(crate) fn prepare_signed_bundle(
             }
             if mode == MacosBundleSyncMode::PlistOnly
                 && before != after
-                && relative.contains("/Electron Framework.framework/")
+                && relative.starts_with("Contents/Frameworks/")
             {
                 return Err(refused(
                     "plist-only operation cannot replace framework code or signatures",
@@ -405,6 +407,11 @@ fn signature_member(live: &Path, relative: &str) -> Result<bool> {
     if relative.ends_with("/_CodeSignature/CodeResources") {
         return Ok(true);
     }
+    Ok(has_macho_magic(live)?)
+}
+
+/// Recognize a Mach-O header prefix only. This does not verify a code signature.
+pub fn has_macho_magic(live: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     let mut magic = [0; 4];
     if fs::File::open(live)?.read(&mut magic)? != 4 {

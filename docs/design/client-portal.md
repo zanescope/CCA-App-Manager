@@ -10,9 +10,9 @@
 
 ### Antigravity App 的服务商面板
 
-独立 Antigravity App 是面向普通用户的首选入口。导出的 App 插件从左侧「插件」打开服务商面板。若发行版配置了公开服务链接，插件详情也会显示链接。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件（Plugins）」打开。安装时将解压后的插件文件夹放在 `~/.gemini/config/plugins/`，然后在「自定义 → 已安装」核对入口。Windows 实测中，若 MCP 持续显示「Starting…」且左侧入口未出现，在插件详情禁用再启用该插件可重新连接。卸载时使用该列表中的「移除（Remove）」。配置了公开服务链接的发行版可选导出 IDE 状态栏安装包。
+配置了账户连接器的发行版可从 Antigravity App 左侧「插件」打开服务商面板。仅配置公开链接时，打开插件详情查看链接。服务商启用右侧面板后，收起左栏时也可从右上角「⋯ → 插件（Plugins）」打开。安装时将解压后的插件文件夹放在 `~/.gemini/config/plugins/`，然后在「自定义 → 已安装」核对入口。Windows 实测中，若 MCP 持续显示「Starting…」且左侧入口未出现，在插件详情禁用再启用该插件可重新连接。卸载时使用该列表中的「移除（Remove）」。配置了公开服务链接的发行版可选导出 IDE 状态栏安装包。
 
-Windows 和 Linux 用户可从 CCA 的服务商入口点选「安装到 Antigravity App」。原生命令从系统取得当前用户目录，并按定制发行版生成与 ZIP 相同的插件。`OperationCoordinator` 持有目标锁，将完整包暂存在插件扫描目录之外，再以无覆盖方式原子发布到 `~/.gemini/config/plugins/`。Windows 拒绝重解析点，Linux 通过已打开的目录发布并拒绝符号链接。两端都能通过清单标识识别改过文件夹名的旧版手动安装。位置占用或已有插件时，使用者可在 App 内核对。首次授权和移除在 App 的「自定义 → 已安装」完成。ZIP 继续提供手动安装。[App 插件安装](https://antigravity.google/docs/plugins#manual-plugin-installation)
+Windows、Linux 和 macOS 用户可从 CCA 的服务商入口点选「安装到 Antigravity App」。原生命令从系统取得当前用户目录，并按定制发行版生成与 ZIP 相同的插件。`OperationCoordinator` 持有目标锁，将完整包暂存在插件扫描目录之外，再以无覆盖方式原子发布到 `~/.gemini/config/plugins/`。Windows 拒绝重解析点，Linux 和 macOS 通过已打开的目录发布并拒绝符号链接。macOS 暂存位置和插件目录跨卷时安装失败，仍可导出 ZIP。三端都能通过清单标识识别改过文件夹名的旧版手动安装。位置占用或已有插件时，使用者可在 App 内核对。首次授权和移除在 App 的「自定义 → 已安装」完成。ZIP 继续提供手动安装。[App 插件安装](https://antigravity.google/docs/plugins#manual-plugin-installation)
 
 Windows App `2.38.0` 的三份隔离资料在启动前已装好插件，宿主上线后自动建立会话。另四份在主窗口打开后发布完整插件，均能在「已安装」找到插件，但进入已安装页和新建会话后仍未建立账户连接。两个对照的 MCP 页没有可选的服务器重启项，完整退出重开后四份资料都能查询。另两份用插件的「停用 → 重新启用」在原窗口建立连接，首次余额保持遮罩，随后六次刷新零新增宿主进程。管理器和导出说明给出首装处理步骤。[Windows 首次安装实测](../acceptance/windows-m3a-closeout.json#antigravityAppFirstInstallDiscovery)
 

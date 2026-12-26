@@ -115,22 +115,26 @@ fn static_files(
         // must survive Markdown entity decoding (notably '&copy;' in paths).
         let label = markdown_label(label);
         if url.starts_with(crate::portal::host_portal_prefix(cfg!(target_os = "macos"))) {
-            // Some host chat renderers suppress custom schemes. Their users can
-            // reach the same preview through the manager's normal interface.
-            let fallback = if url.ends_with("&action=account_status") {
-                "请在管理器的服务商入口选择对应客户端，查看账户状态。"
-            } else if url.ends_with("&action=switch_saved_provider") {
-                "请在管理器的「接口配置」中选择对应客户端和「已保存的 API 线路」，点击「预览变更」。"
+            // Use the same client tabs and configured actions as ClientPortalPage.
+            // "预览切回官方" is a macOS Services item, not a connection form button.
+            let host = match client {
+                PortalClient::Codex => "Codex Desktop",
+                PortalClient::Claude => "Claude Desktop",
+                PortalClient::Antigravity => return Err("此客户端不支持本机入口"),
+            };
+            let page = markdown_label(&portal.display_name);
+            let step = if url.ends_with("&action=account_status") {
+                "查看账户状态。".to_owned()
             } else {
-                "请在管理器的「接口配置」中选择对应客户端，点击「预览切回官方」。"
+                format!("仅在看到「{label}」时点击并核对预览，确认后才会切换。")
             };
             let requirement = if cfg!(target_os = "macos") {
-                "请安装并打开对应发行版的管理器。链接会在管理器主窗口中打开。"
+                "链接会在对应发行版的管理器主窗口打开。"
             } else {
                 "需要安装支持本机状态与预览的发行版。"
             };
             links.push(format!(
-                "- [{label}](<{url}>)\n  {requirement}若宿主未打开链接，也可手动处理。{fallback}"
+                "- [{label}](<{url}>)\n  {requirement}若链接未打开，请在管理器进入「高级工具 → {page}」（侧栏布局直接选「{page}」），选择「{host}」，{step}"
             ));
         } else {
             let destination = url

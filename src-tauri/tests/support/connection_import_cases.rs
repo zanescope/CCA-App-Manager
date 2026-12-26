@@ -5,6 +5,15 @@ use tauri::Manager;
 const DIRECT: &str = "cca://import?app=codex&baseUrl=https%3A%2F%2Fgateway.fixture.test%2Fprivate-path&model=private-model";
 const COMPATIBLE: &str = "cca://v1/import?resource=provider&app=codex&endpoint=https%3A%2F%2Fgateway.fixture.test%2Fv1&model=fixture-model";
 
+// The fixture strings describe the stock routes. Preserve everything after the
+// scheme verbatim, including intentionally malformed paths and query strings.
+fn fixture_uri(raw: &str) -> String {
+    match raw.strip_prefix("cca://") {
+        Some(route) => format!("{}://{route}", external_scheme()),
+        None => raw.to_owned(),
+    }
+}
+
 fn pending(view: &tauri::WebviewWindow<MockRuntime>) -> Value {
     invoke(view, "get_pending_connection_import", json!({})).unwrap()
 }
@@ -157,7 +166,8 @@ fn cc_switch_compatibility_is_opt_in_per_edition_and_preserves_other_imports() {
     let existing = receive(&app, &view, DIRECT);
     let external = COMPATIBLE.replacen("cca:", "ccswitch:", 1);
     assert!(!state.receive_connection_link(&external));
-    assert!(!state.receive_connection_link(COMPATIBLE));
+    let compatible = fixture_uri(COMPATIBLE);
+    assert!(!state.receive_connection_link(&compatible));
     assert!(invoke(&view, "queue_cc_switch_import", args.clone()).is_err());
     assert_eq!(pending(&view), existing);
     set(true);
@@ -174,7 +184,7 @@ fn cc_switch_compatibility_is_opt_in_per_edition_and_preserves_other_imports() {
         "&config=x",
         "&app=claude",
     ] {
-        assert!(!state.receive_connection_link(&format!("{COMPATIBLE}{extra}")));
+        assert!(!state.receive_connection_link(&format!("{compatible}{extra}")));
     }
     assert_eq!(pending(&view), existing);
     set(false);
@@ -392,7 +402,7 @@ pub(super) fn receive(
 ) -> Value {
     assert!(app
         .state::<ConnectionIpcState>()
-        .receive_connection_link(raw));
+        .receive_connection_link(&fixture_uri(raw)));
     pending(view)
 }
 pub(super) fn import_preview(
@@ -560,6 +570,14 @@ fn invalid_or_disallowed_link_has_only_a_generic_description_and_no_effect() {
     assert!(!app
         .state::<ConnectionIpcState>()
         .receive_connection_link("https://example.test/"));
+    let foreign = if external_scheme() == "cca" {
+        "lampapi"
+    } else {
+        "cca"
+    };
+    assert!(!app
+        .state::<ConnectionIpcState>()
+        .receive_connection_link(&format!("{foreign}://switch-mode?app=codex&mode=official")));
     assert!(pending(&view).is_null());
     let official = receive(&app, &view, "cca://switch-mode?app=codex&mode=official");
     let receipt = import_preview(&view, &official, None).unwrap();

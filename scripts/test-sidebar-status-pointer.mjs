@@ -37,9 +37,20 @@ function mountHost(view, width) {
       const id = reads.get(intent);
       if (id === undefined) throw new Error("No pending " + intent);
       reads.delete(intent);
-      respond(id, { _meta: {
-        "cca/portalAccount": account, "cca/portalSession": "pointer-test", "cca/statusPageViaTool": true,
-      } });
+      // The view already registered its listener. Finish after it handles this
+      // specific reply, including when the view deliberately ignores a stale ID.
+      return new Promise((resolve) => {
+        const panel = frame.contentWindow;
+        function received(event) {
+          if (event.data?.id !== id) return;
+          panel.removeEventListener("message", received);
+          resolve();
+        }
+        panel.addEventListener("message", received);
+        respond(id, { _meta: {
+          "cca/portalAccount": account, "cca/portalSession": "pointer-test", "cca/statusPageViaTool": true,
+        } });
+      });
     },
     rect(id) {
       const box = qa.button(id).getBoundingClientRect();
@@ -126,6 +137,41 @@ export async function testSidebarStatusPointer({ view, ev, send, waitForConditio
       "saved-provider-preview": "open_codex_saved_provider_preview" }[id] ?? "open_codex_status_page";
     assert.deepEqual(await ev("qa.launched.slice(" + count + ")"), [["tools/call", { name: tool, arguments: {} }]]);
   }
+
+  // Check the actual text, not just the visibility of the focus control.
+  // Delay one account response across a blur, then start a new privacy lease.
+  await ev("(" + mountHost.toString() + ")(" + JSON.stringify(view) + ",320)");
+  await wait("qa.ready && !qa.button('account-focus').hidden");
+  const concealed = "qa.button('account-status').textContent === '可打开本机窗口查看账户状态。'" +
+    " && qa.button('account-home').hidden && qa.button('account-refresh').hidden";
+  const focusAndRead = async () => {
+    await ev("qa.focusPanel()");
+    await wait("qa.hasRead('privacy')");
+    await reply("privacy", privacy);
+    await wait("qa.hasRead('read')");
+  };
+  const balance = { mode: "live", hidden: false, balanceCny: 1234.56, lowBalance: true };
+  await focusAndRead();
+  await reply("read", balance);
+  await wait("qa.hasRead('privacy')");
+  assert.equal(await ev("qa.button('account-status').textContent.includes('1,234.56')"), false);
+  await reply("privacy", privacy);
+  await wait("qa.button('account-status').textContent.includes('1,234.56')");
+  await ev("qa.blurPanel()");
+  assert.equal(await ev(concealed), true);
+  await focusAndRead();
+  await ev("qa.blurPanel()");
+  await reply("read", balance);
+  assert.equal(await ev(concealed), true);
+  await focusAndRead();
+  await reply("read", balance);
+  await wait("qa.hasRead('privacy')");
+  await reply("privacy", { hidden: true });
+  await wait("qa.hasRead('read')");
+  await reply("read", balance);
+  await wait("qa.button('account-status').textContent.includes('已隐藏余额')");
+  assert.deepEqual(await ev("qa.launched"), []);
+  console.log("PASS Codex sidebar blur, delayed reply, refocus and privacy change");
 
   for (const { width, refocus, mode, target = "account-open" } of cases) {
     await ev("(" + mountHost.toString() + ")(" + JSON.stringify(view) + "," + width + ")");

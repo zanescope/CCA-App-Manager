@@ -1,0 +1,380 @@
+diff --git a/crates/engines/connections/src/history.rs b/crates/engines/connections/src/history.rs
+--- a/crates/engines/connections/src/history.rs
++++ b/crates/engines/connections/src/history.rs
+@@ -270,6 +270,8 @@
+     if from.is_empty() || to.is_empty() || from == to {
+         return Err(HistoryError::Format);
+     }
++    // Reject linked session trees before making any private database snapshots.
++    let rollout_paths = rollout::files(home)?;
+     let mut plan = HistoryPlan::default();
+     for name in database::NAMES {
+         let path = scoped_path(home, Path::new(name))?;
+@@ -297,7 +299,7 @@
+     }
+     let mut parsed_rollouts = Vec::new();
+     let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
+-    for relative in rollout::files(home)? {
++    for relative in rollout_paths {
+         let path = scoped_path(home, &relative)?;
+         let Some(header) = rollout::read_header(&path)? else {
+             continue;
+@@ -400,10 +402,7 @@
+     tx_engine::validate_id(&plan.transaction_tag).map_err(|_| HistoryError::Format)?;
+     let mut locations = None;
+     for (relative, change) in &plan.rollouts {
+-        if !rollout::is_rollout_path(relative) {
+-            return Err(HistoryError::UnsafePath);
+-        }
+-        let path = scoped_path(home, relative)?;
++        let path = checked_rollout_path(home, relative)?;
+         rollout::clear_stage(&tx_engine::tx_scoped_sibling_path(
+             &path,
+             &plan.transaction_tag,
+@@ -427,6 +426,13 @@
+     Ok(())
+ }
+ 
++fn checked_rollout_path(home: &Path, relative: &Path) -> Result<PathBuf> {
++    if !rollout::is_rollout_path(relative) {
++        return Err(HistoryError::UnsafePath);
++    }
++    scoped_path(home, relative)
++}
++
+ fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Result<()> {
+     if !plan.rollouts.is_empty() && tx_engine::validate_id(&plan.transaction_tag).is_err() {
+         return Err(HistoryError::Format);
+@@ -434,6 +440,9 @@
+     for db in plan.databases.keys() {
+         if !database::NAMES.contains(&db.as_str()) {
+             return Err(HistoryError::UnsafePath);
++        }
++        if forward {
++            database::check_sidecars(&scoped_path(home, Path::new(db))?)?;
+         }
+         let backup = database::backup_path(work, db)?;
+         if tx_engine::file_sha256_hex(&backup)?
+@@ -442,15 +451,23 @@
+             return Err(HistoryError::Conflict);
+         }
+     }
++    // A directory can be replaced between prepare and replay. Check both roots
++    // (even one that was absent) and all planned paths before the first write.
++    // Keep the per-write checks. Rollback must still recover reachable databases.
++    if forward && (!plan.databases.is_empty() || !plan.rollouts.is_empty()) {
++        for name in rollout::ROOTS {
++            scoped_path(home, Path::new(name))?;
++        }
++        for relative in plan.rollouts.keys() {
++            checked_rollout_path(home, relative)?;
++        }
++    }
+     for (name, changes) in &plan.databases {
+         database::apply(&scoped_path(home, Path::new(name))?, changes, forward)?;
+     }
+     let mut relocated = None;
+     for (relative, change) in &plan.rollouts {
+-        if !rollout::is_rollout_path(relative) {
+-            return Err(HistoryError::UnsafePath);
+-        }
+-        let mut path = scoped_path(home, relative)?;
++        let mut path = checked_rollout_path(home, relative)?;
+         if !path.try_exists()? {
+             if relocated.is_none() {
+                 relocated = Some(rollout::locations(home)?);
+diff --git a/crates/engines/connections/src/history/database.rs b/crates/engines/connections/src/history/database.rs
+--- a/crates/engines/connections/src/history/database.rs
++++ b/crates/engines/connections/src/history/database.rs
+@@ -27,7 +27,7 @@
+     PathBuf::from(name)
+ }
+ 
+-fn check_sidecars(path: &Path) -> Result<()> {
++pub(super) fn check_sidecars(path: &Path) -> Result<()> {
+     for suffix in ["-wal", "-shm", "-journal"] {
+         deny_link(&sidecar(path, suffix))?;
+     }
+diff --git a/crates/engines/connections/src/history/rollout.rs b/crates/engines/connections/src/history/rollout.rs
+--- a/crates/engines/connections/src/history/rollout.rs
++++ b/crates/engines/connections/src/history/rollout.rs
+@@ -12,8 +12,10 @@
+ 
+ use super::{deny_link, scoped_path, Change, HistoryError, JsonProvider, Result};
+ 
++pub(super) const ROOTS: [&str; 2] = ["sessions", "archived_sessions"];
++
+ pub(super) fn is_rollout_path(path: &Path) -> bool {
+-    (path.starts_with("sessions") || path.starts_with("archived_sessions"))
++    ROOTS.iter().any(|root| path.starts_with(root))
+         && path.extension().is_some_and(|ext| ext == "jsonl")
+ }
+ 
+@@ -24,7 +26,7 @@
+ fn collect_files(home: &Path, deadline: Option<Instant>) -> Result<Vec<PathBuf>> {
+     let mut result = Vec::new();
+     let mut dirs = Vec::new();
+-    for name in ["sessions", "archived_sessions"] {
++    for name in ROOTS {
+         let path = scoped_path(home, Path::new(name))?;
+         if path.try_exists()? {
+             dirs.push(PathBuf::from(name));
+diff --git a/crates/engines/connections/tests/history.rs b/crates/engines/connections/tests/history.rs
+--- a/crates/engines/connections/tests/history.rs
++++ b/crates/engines/connections/tests/history.rs
+@@ -386,3 +386,144 @@
+     assert_eq!(fs::read(&main_rollout).unwrap(), main_before);
+     assert_eq!(fs::read(&forked_rollout).unwrap(), forked_before);
+ }
++
++#[cfg(unix)]
++#[test]
++fn linked_archive_is_rejected_before_creating_database_snapshots() {
++    let temp = tempfile::tempdir().unwrap();
++    let root = fs::canonicalize(temp.path()).unwrap();
++    let home = root.join("home");
++    let work = root.join("work");
++    let db = db_at(&home.join("state_5.sqlite"));
++    let external = file(&root, "external/old.jsonl", LONG_HEADER);
++    let before = fs::read(&external).unwrap();
++    std::os::unix::fs::symlink(root.join("external"), home.join("archived_sessions")).unwrap();
++
++    assert!(matches!(
++        preview(&home, OFFICIAL, API, None),
++        Err(HistoryError::UnsafePath)
++    ));
++    assert!(matches!(
++        prepare(&home, &work, OFFICIAL, API, None),
++        Err(HistoryError::UnsafePath)
++    ));
++    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
++    assert_eq!(fs::read(external).unwrap(), before);
++    assert!(!work.join("history/root.sqlite").exists());
++}
++
++#[cfg(unix)]
++#[test]
++fn linked_archive_after_prepare_cannot_partially_switch_history() {
++    for has_archive in [true, false] {
++        let temp = tempfile::tempdir().unwrap();
++        let root = fs::canonicalize(temp.path()).unwrap();
++        let home = root.join("home");
++        let work = root.join("work");
++        let db = db_at(&home.join("state_5.sqlite"));
++        let live = file(&home, "sessions/live.jsonl", LONG_HEADER);
++        let before = fs::read(&live).unwrap();
++        let archive = home.join("archived_sessions");
++        let outside = root.join("other");
++        if has_archive {
++            file(&archive, "old.jsonl", &basic("omitted", None));
++        }
++        let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
++        if has_archive {
++            fs::rename(&archive, &outside).unwrap();
++        } else {
++            file(&outside, "old.jsonl", LONG_HEADER);
++        }
++        let archived = outside.join("old.jsonl");
++        let old = fs::read(&archived).unwrap();
++        std::os::unix::fs::symlink(&outside, &archive).unwrap();
++        let outcome = apply(&home, &work, &plan);
++        assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
++        assert_eq!(state(&db, "omitted"), None);
++        assert_eq!(fs::read(&live).unwrap(), before);
++        assert_eq!(fs::read(&archived).unwrap(), old);
++        assert!(matches!(outcome, Err(HistoryError::UnsafePath)));
++        fs::remove_file(&archive).unwrap();
++        if has_archive {
++            fs::rename(&outside, &archive).unwrap();
++        }
++        apply(&home, &work, &plan).unwrap();
++        assert_eq!(state(&db, "original").as_deref(), Some(API));
++        rollback(&home, &work, &plan).unwrap();
++        assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
++        assert_eq!(fs::read(live).unwrap(), before);
++        if has_archive {
++            assert_eq!(fs::read(archive.join("old.jsonl")).unwrap(), old);
++        }
++    }
++}
++
++#[cfg(unix)]
++#[test]
++fn linked_history_descendant_stops_writes_but_does_not_block_database_recovery() {
++    let temp = tempfile::tempdir().unwrap();
++    let root = fs::canonicalize(temp.path()).unwrap();
++    let home = root.join("home");
++    let work = root.join("work");
++    let db = db_at(&home.join("state_5.sqlite"));
++    let earlier = file(
++        &home,
++        "archived_sessions/old.jsonl",
++        &basic("omitted", None),
++    );
++    let before = fs::read(&earlier).unwrap();
++    let dir = home.join("sessions/subdir");
++    let outside = root.join("external");
++    let active = file(&dir, "live.jsonl", LONG_HEADER);
++    let original = fs::read(&active).unwrap();
++    let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
++    fs::rename(&dir, &outside).unwrap();
++    std::os::unix::fs::symlink(&outside, &dir).unwrap();
++    assert!(matches!(
++        apply(&home, &work, &plan),
++        Err(HistoryError::UnsafePath)
++    ));
++    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
++    assert_eq!(fs::read(&earlier).unwrap(), before);
++
++    // Stand in for a previous writer interrupted after updating only the database.
++    db.execute(
++        "UPDATE threads SET model_provider=?1 WHERE id='original'",
++        [API],
++    )
++    .unwrap();
++    assert!(matches!(
++        rollback(&home, &work, &plan),
++        Err(HistoryError::UnsafePath)
++    ));
++    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
++    assert_eq!(fs::read(outside.join("live.jsonl")).unwrap(), original);
++    fs::remove_file(dir.as_path()).unwrap();
++    fs::rename(outside, dir).unwrap();
++    rollback(&home, &work, &plan).unwrap();
++    assert_eq!(fs::read(active).unwrap(), original);
++}
++
++#[cfg(unix)]
++#[test]
++fn linked_second_database_sidecar_stops_db_only_plan_before_first_write() {
++    let temp = tempfile::tempdir().unwrap();
++    let root = fs::canonicalize(temp.path()).unwrap();
++    let home = root.join("home");
++    let work = root.join("work");
++    let first = db_at(&home.join("sqlite/state_5.sqlite"));
++    let second = db_at(&home.join("state_5.sqlite"));
++    let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
++    let link = home.join("state_5.sqlite-journal");
++    let external = root.join("absent");
++    std::os::unix::fs::symlink(&external, &link).unwrap();
++    assert!(matches!(
++        apply(&home, &work, &plan),
++        Err(HistoryError::UnsafePath)
++    ));
++    assert_eq!(fs::read_link(&link).unwrap(), external);
++    assert!(!external.exists());
++    fs::remove_file(link).unwrap();
++    assert_eq!(state(&first, "original").as_deref(), Some(OFFICIAL));
++    assert_eq!(state(&second, "original").as_deref(), Some(OFFICIAL));
++}
+diff --git a/crates/engines/connections/tests/switch.rs b/crates/engines/connections/tests/switch.rs
+--- a/crates/engines/connections/tests/switch.rs
++++ b/crates/engines/connections/tests/switch.rs
+@@ -3003,3 +3003,53 @@
+     select_saved_key(f, client, &a, KEY);
+     run(5);
+ }
++
++#[cfg(unix)]
++#[test]
++fn pending_switch_waits_for_linked_archive_without_touching_credentials_or_history() {
++    let temp = tempfile::tempdir().unwrap();
++    let f = Fixture::at(temp.path());
++    f.initialize();
++    let archive = f.home.join("archived_sessions");
++    let outside = f.home.with_file_name("other-archive");
++    let old = f.rollout("archived_sessions/old.jsonl", "old", "openai");
++    let original = fs::read(&old).unwrap();
++    let e = f.engine();
++    let candidate = profile();
++    let target = Selection::Provider(&candidate, KEY);
++    let p = e.preview(&f.home, Client::Codex, target).unwrap();
++    assert!(tx_engine::fault_injection::with(
++        tx_engine::CrashPoint::AfterTerminalBeforeAudit,
++        || e.confirm(&f.home, Client::Codex, target, &p.confirmation, CLOSED)
++    )
++    .is_err());
++    fs::rename(&archive, &outside).unwrap();
++    std::os::unix::fs::symlink(&outside, &archive).unwrap();
++    for _ in 0..2 {
++        assert!(e.recover(&f.home, Client::Codex, CLOSED).is_err());
++        assert!(e.status(&f.home, Client::Codex).unwrap().recovery_pending);
++        assert_file(&f.home.join("config.toml"), CONFIG);
++        assert_file(&f.home.join("auth.json"), AUTH);
++        f.check_thread("original", "openai", "original title");
++        assert_jsonl(
++            &f.home.join("sessions/original.jsonl"),
++            "original",
++            "openai",
++        );
++        assert_file(&outside.join("old.jsonl"), &original);
++    }
++    fs::remove_file(&archive).unwrap();
++    fs::rename(&outside, &archive).unwrap();
++    assert_eq!(
++        e.recover(&f.home, Client::Codex, CLOSED).unwrap(),
++        Slot::Provider
++    );
++    assert!(!e.status(&f.home, Client::Codex).unwrap().recovery_pending);
++    f.check_thread("original", CODEX_PROVIDER_ID, "original title");
++    assert_jsonl(&old, "old", CODEX_PROVIDER_ID);
++    assert_eq!(f.select(official()), Slot::Official);
++    f.check_thread("original", "openai", "original title");
++    assert_file(&old, &original);
++    assert_file(&f.home.join("config.toml"), CONFIG);
++    assert_file(&f.home.join("auth.json"), AUTH);
++}
+diff --git a/crates/workbench/src/deep_clean/tests/macos_cleanup.rs b/crates/workbench/src/deep_clean/tests/macos_cleanup.rs
+--- a/crates/workbench/src/deep_clean/tests/macos_cleanup.rs
++++ b/crates/workbench/src/deep_clean/tests/macos_cleanup.rs
+@@ -440,3 +440,50 @@
+             .all(|state| state.join("backups/original").is_file()));
+     }
+ }
++
++#[cfg(unix)]
++#[test]
++fn macos_codex_cleanup_preserves_linked_archives_and_live_sessions() {
++    for l4 in [false, true] {
++        let temp = tempfile::tempdir().unwrap();
++        let (dirs, coord) = host(temp.path());
++        let home = dirs.home_dir.as_ref().unwrap();
++        let target = home.join(if l4 {
++            "Library/Application Support/Codex/personal/data"
++        } else {
++            "Library/Caches/com.openai.codex/cache"
++        });
++        let active = home.join(".codex/sessions/active.jsonl");
++        let auth = home.join(".codex/auth.json");
++        let outside = temp.path().join("other/archive");
++        let old = outside.join("old.jsonl");
++        for path in [&target, &active, &auth, &old] {
++            seed(path);
++        }
++        let link = home.join(".codex/archived_sessions");
++        std::os::unix::fs::symlink(&outside, &link).unwrap();
++        let backend = FakeBackend::default();
++        let probe = StaticProbe(vec![]);
++        let sel = DeepCleanSelection {
++            mode: DeepCleanMode::CleanTracesOnly,
++            include_l1_app_body: false,
++            include_l3_caches_and_vm: !l4,
++            include_l4_user_data: l4,
++            confirm_l4_data_loss: l4,
++            ..selection()
++        };
++        let app = TargetApp::Codex;
++        let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
++        let late = outside.join("late.jsonl");
++        seed(&late);
++        let report = coord
++            .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
++            .unwrap();
++        assert!(report.failed_items.is_empty());
++        assert!(!target.exists());
++        assert_eq!(fs::read_link(link).unwrap(), outside);
++        for path in [&active, &auth, &old, &late] {
++            assert_eq!(fs::read(path).unwrap(), b"preserve me");
++        }
++    }
++}

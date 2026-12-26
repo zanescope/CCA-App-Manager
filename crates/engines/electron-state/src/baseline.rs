@@ -27,6 +27,10 @@ use asar_core::integrity::{
 use asar_core::parser::{compute_unpacked_tree_digest, file_sha256_hex, sha256_hex};
 use tx_engine::{write_atomic_json, TargetLockGuard};
 
+#[cfg(target_os = "macos")]
+mod macos_seal;
+const CODE_RESOURCES: &str = "Contents/_CodeSignature/CodeResources";
+
 const LOCALIZATION_MARKERS: &[&str] = &[
     "CCA_I18N_BEGIN",
     "CCA_APP_MANAGER_PATCH",
@@ -486,15 +490,34 @@ pub(crate) struct MacosBundleSyncTargets {
     pub electron_framework: Option<PathBuf>,
 }
 
+// The signed Codex desktop client ships the same integrity slot in a renamed framework.
+// Discovery and staged signing must resolve the same object. Never guess between both.
+pub(crate) fn macos_framework(bundle: &Path) -> Result<Option<PathBuf>> {
+    let mut selected = None;
+    for name in ["Electron Framework.framework", "Codex Framework.framework"] {
+        let path = bundle.join("Contents/Frameworks").join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        reject_linked_members(bundle, &path)?;
+        if !meta.is_dir() || selected.replace(path).is_some() {
+            return Err(InstallStateError::ValidationFailed(
+                "无法唯一确认应用框架，已停止修改。".into(),
+            ));
+        }
+    }
+    Ok(selected)
+}
+
 /// Select the physical Framework binary. A versioned framework normally contains
 /// a "Current" alias and a physical version directory, which need not be named A.
 /// Do not silently skip integrity checks on an unfamiliar or ambiguous layout.
 fn macos_framework_binary(bundle: &Path) -> Result<Option<PathBuf>> {
-    let framework = bundle.join("Contents/Frameworks/Electron Framework.framework");
-    if !framework.try_exists()? {
+    let Some(framework) = macos_framework(bundle)? else {
         return Ok(None);
-    }
-    reject_linked_members(bundle, &framework)?;
+    };
+    let name = framework.file_stem().expect("known .framework name");
     let versions = framework.join("Versions");
     let unsupported = || {
         InstallStateError::ValidationFailed(
@@ -522,9 +545,9 @@ fn macos_framework_binary(bundle: &Path) -> Result<Option<PathBuf>> {
         {
             return Err(unsupported());
         }
-        versions.join(version).join("Electron Framework")
+        versions.join(version).join(name)
     } else {
-        framework.join("Electron Framework")
+        framework.join(name)
     };
     reject_linked_members(bundle, &binary)?;
     if !binary.is_file() {
@@ -851,9 +874,19 @@ pub fn scan_backup_status(
     }
     // Recheck paths and stamps after the workers finish, including writes during prefetch.
     verify_backup_files(backups_dir, &active, inspection)?;
+    // A locale-only transaction leaves every signed file at its original hash.
+    // Restore clears last_patched_files, including after crash recovery.
+    let locale_only = target.app == "codex"
+        && active.baseline_provenance == BaselineProvenance::VerifiedOfficialBaseline
+        && active
+            .files
+            .iter()
+            .any(|f| f.relative_path == CODE_RESOURCES)
+        && !active.last_patched_files.is_empty()
+        && active.last_patched_files == result.current_file_hashes;
     Ok(ScanBackupStatus {
         has_backup: true,
-        is_patched: result.state == InstallBaselineState::PatchedByCca,
+        is_patched: result.state == InstallBaselineState::PatchedByCca || locale_only,
     })
 }
 
@@ -979,6 +1012,26 @@ fn classify_baseline(
             trusted_bm_ref,
             Some(verify_pe),
         );
+        // Never cache a successful exception without its authenticated seal.
+        #[cfg(target_os = "macos")]
+        if matches!(
+            sidecar,
+            Err(asar_core::AsarError::UnpackedSidecarMissing(_))
+        ) {
+            if let Some(seal) = macos_seal::Seal::load(
+                target,
+                &sig_status,
+                &primary_sha,
+                active_backup.as_ref(),
+                backups_dir,
+            ) {
+                parsed_primary
+                    .verify_unpacked_sidecar_with_macos_seal(&target.primary_asar, &|path| {
+                        seal.matches_native(path)
+                    })?;
+                return Ok((compute_unpacked_tree_digest(&target.primary_asar)?, false));
+            }
+        }
         if sidecar.is_err() && trusted_bm_ref.is_none() {
             if let Inspection::Scan {
                 legacy_blockmap, ..
@@ -1156,13 +1209,29 @@ fn classify_baseline(
                 "backup belongs to a different installation".into(),
             ));
         }
+        let version_strictly_changed = app_version != "unknown"
+            && bak.app_version != "unknown"
+            && app_version != bak.app_version;
+        // A signed upstream replacement can move the framework into a new
+        // Versions/<build> directory. Never retarget a same-version restore.
+        let signed_replacement = version_strictly_changed
+            && !has_patch_markers
+            && matches!(sig_status, CodeSignatureStatus::VerifiedOfficial { .. });
         let mut owned_bundle_paths = Vec::new();
         for bak_entry in &bak.files {
             let role_name = bak_entry.role.as_str();
             if matches!(role_name, "info_plist" | "electron_framework")
                 || crate::bundle_signing::matches_signing_role(role_name, &bak_entry.relative_path)
             {
-                let path = target.install_root.join(&bak_entry.relative_path);
+                let path = if signed_replacement && role_name == "electron_framework" {
+                    macos_framework_binary(&target.install_root)?.ok_or_else(|| {
+                        InstallStateError::ValidationFailed(
+                            "新版本缺少原有的应用框架，请等待更新完成。".into(),
+                        )
+                    })?
+                } else {
+                    target.install_root.join(&bak_entry.relative_path)
+                };
                 reject_linked_members(&target.install_root, &path)?;
                 let member_sha = match inspection.digest(&path) {
                     Ok(b) => b,
@@ -1303,9 +1372,6 @@ fn classify_baseline(
 
         // Version changed AND internally self-consistent AND no known patch markers:
         // ONLY enters VerifiedUpstreamUpgrade when OS official signature verification PASSED!
-        let version_strictly_changed = app_version != "unknown"
-            && bak.app_version != "unknown"
-            && app_version != bak.app_version;
         if version_strictly_changed && !has_patch_markers {
             return match &sig_status {
                 CodeSignatureStatus::VerifiedOfficial { publisher } => Ok(BaselineClassification {
@@ -1559,6 +1625,23 @@ pub fn create_versioned_backup_set_with_bundle_sync(
         store_one("info_plist", &bundle.info_plist, None, false)?;
         if let Some(fw) = &bundle.electron_framework {
             store_one("electron_framework", fw, None, false)?;
+        }
+        // Scans don't assess the live signature. Preserve the original seal
+        // even if a locale-only transaction never needs to invoke the signer.
+        if target.app == "codex"
+            && matches!(
+                classification.signature_status,
+                CodeSignatureStatus::VerifiedOfficial { .. }
+            )
+            && target.install_root.join(CODE_RESOURCES).try_exists()?
+        {
+            let role = crate::bundle_signing::role_for(CODE_RESOURCES);
+            store_one(
+                &role,
+                &target.install_root.join(CODE_RESOURCES),
+                None,
+                false,
+            )?;
         }
     }
 

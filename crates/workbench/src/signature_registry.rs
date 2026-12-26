@@ -163,11 +163,8 @@ mod tests {
         let prod = SignatureVerifierRegistry::production();
         assert_eq!(prod.policy(), SignatureVerifierPolicy::Production);
         assert!(prod.has_active_pin("codex"));
-        assert_eq!(prod.has_active_pin("claude"), !cfg!(target_os = "macos"));
-        assert_eq!(
-            prod.has_active_pin("antigravity"),
-            !cfg!(target_os = "macos")
-        );
+        assert!(prod.has_active_pin("claude"));
+        assert!(prod.has_active_pin("antigravity"));
         assert!(!prod.has_active_pin("unknown-app"));
 
         // Unpinned apps remain conservative (`UnsignedOrUnverified`).
