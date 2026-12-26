@@ -3,6 +3,9 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+mod archive;
+use archive::Input;
+pub use archive::{ArchiveAction, ArchivePlan};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -308,11 +311,90 @@ pub fn execute_versioned_asar_patch_with_precommit(
     signer: &dyn crate::PreCommitBundleSigner,
     enter_committing: &mut dyn FnMut() -> tx_engine::Result<()>,
 ) -> Result<VersionedPatchResult> {
+    execute_pinned_patch(
+        lock,
+        target,
+        Input::Current(primary_spec),
+        secondary_spec.map(Input::Current),
+        extra_writes,
+        extra_expected_before,
+        bundle_sync,
+        tx_id,
+        flavor_id,
+        note,
+        sig_verifier,
+        audit_sink,
+        signer,
+        enter_committing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_versioned_archive_plan_with_precommit(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    primary_spec: &ArchivePlan,
+    secondary_spec: Option<&ArchivePlan>,
+    extra_writes: &[StagedFileWrite],
+    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
+    bundle_sync: MacosBundleSyncMode,
+    tx_id: &str,
+    flavor_id: &str,
+    note: &str,
+    sig_verifier: &dyn SignatureVerifier,
+    audit_sink: &dyn AuditSink,
+    signer: &dyn crate::PreCommitBundleSigner,
+    enter_committing: &mut dyn FnMut() -> tx_engine::Result<()>,
+) -> Result<VersionedPatchResult> {
+    execute_pinned_patch(
+        lock,
+        target,
+        Input::Planned(primary_spec),
+        secondary_spec.map(Input::Planned),
+        extra_writes,
+        extra_expected_before,
+        bundle_sync,
+        tx_id,
+        flavor_id,
+        note,
+        sig_verifier,
+        audit_sink,
+        signer,
+        enter_committing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pinned_patch(
+    lock: &TargetLockGuard,
+    target: &InstallTargetFiles,
+    primary_spec: Input<'_>,
+    secondary_spec: Option<Input<'_>>,
+    extra_writes: &[StagedFileWrite],
+    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
+    bundle_sync: MacosBundleSyncMode,
+    tx_id: &str,
+    flavor_id: &str,
+    note: &str,
+    sig_verifier: &dyn SignatureVerifier,
+    audit_sink: &dyn AuditSink,
+    signer: &dyn crate::PreCommitBundleSigner,
+    enter_committing: &mut dyn FnMut() -> tx_engine::Result<()>,
+) -> Result<VersionedPatchResult> {
     validate_start(lock, target, tx_id, extra_writes, audit_sink)?;
     let backups_dir = lock.backups_dir();
     let classification: BaselineClassification =
         classify_install_baseline(target, &backups_dir, sig_verifier)?;
     verify_reviewed_core(&classification, extra_expected_before)?;
+    primary_spec.verify_live("primary_asar", &classification)?;
+    if let Some(second) = secondary_spec {
+        if target.secondary_asar.is_none() {
+            return Err(InstallStateError::UnsafePath(
+                "归档计划缺少副包目标。".into(),
+            ));
+        }
+        second.verify_live("secondary_asar", &classification)?;
+    }
 
     let requires_signing = crate::bundle_signing::signing_required(target, bundle_sync, signer)?;
     if requires_signing {
@@ -454,7 +536,7 @@ pub fn execute_versioned_asar_patch_with_precommit(
         && target.exe_path.is_none()
         && target.secondary_asar.is_none()
         && secondary_spec.is_none()
-        && primary_spec.is_empty()
+        && primary_spec.keep()
         && matches!(
             classification.signature_status,
             crate::CodeSignatureStatus::VerifiedOfficial { .. }
@@ -466,7 +548,9 @@ pub fn execute_versioned_asar_patch_with_precommit(
         )
     {
         let archive = open_header(&target.primary_asar)?;
-        primary_spec.verify_source(&archive)?;
+        if let Input::Current(spec) = primary_spec {
+            spec.verify_source(&archive)?;
+        }
         archive.verify_integrity()?;
         crate::verify_macos_bundle_sync_compatible(
             target,
@@ -498,35 +582,37 @@ pub fn execute_versioned_asar_patch_with_precommit(
     }
 
     let scratch = crate::PatchScratch::repacking(lock)?;
-    let output = scratch.path().join("primary.asar");
-    let primary_outcome =
-        patch_asar_to_staged_file(&open_header(&target.primary_asar)?, primary_spec, &output)?;
+    let mut writes = Vec::new();
+    let primary_outcome = primary_spec.stage(
+        "primary_asar",
+        &target.primary_asar,
+        scratch.path().join("primary.asar"),
+        &backups_dir,
+        &backup_manifest,
+        &mut writes,
+    )?;
     let mut replaced_count = primary_outcome.replaced_count;
     let mut inserted_count = primary_outcome.inserted_count;
     let mut expected_core_patched =
         BTreeMap::from([("primary_asar".to_owned(), primary_outcome.archive_sha256)]);
-    let mut writes = vec![StagedFileWrite {
-        role: "primary_asar".into(),
-        target_path: target.primary_asar.clone(),
-        payload: Some(StagedPayload::TempFile(output)),
-    }];
-
     let mut secondary_header_sha = None;
     if let (Some(sec_path), Some(spec)) = (&target.secondary_asar, secondary_spec) {
-        let output = scratch.path().join("secondary.asar");
-        let result = patch_asar_to_staged_file(&open_header(sec_path)?, spec, &output)?;
+        let result = spec.stage(
+            "secondary_asar",
+            sec_path,
+            scratch.path().join("secondary.asar"),
+            &backups_dir,
+            &backup_manifest,
+            &mut writes,
+        )?;
         replaced_count += result.replaced_count;
         inserted_count += result.inserted_count;
         secondary_header_sha = Some(result.header_sha256);
         expected_core_patched.insert("secondary_asar".into(), result.archive_sha256);
-        writes.push(StagedFileWrite {
-            role: "secondary_asar".into(),
-            target_path: sec_path.clone(),
-            payload: Some(StagedPayload::TempFile(output)),
-        });
     }
+    let changed = !writes.is_empty();
 
-    if let Some(exe_path) = &target.exe_path {
+    if let Some(exe_path) = target.exe_path.as_ref().filter(|_| changed) {
         let staged = scratch.path().join("launcher");
         checked_copy(
             exe_path,
@@ -565,7 +651,7 @@ pub fn execute_versioned_asar_patch_with_precommit(
         .map(|(k, v)| (k.clone(), Some(v.clone())))
         .collect();
 
-    if let Some(bundle) = &bundle_targets {
+    if let Some(bundle) = bundle_targets.as_ref().filter(|_| changed) {
         lock.validate_target(&bundle.info_plist)?;
         let orig_plist_bytes = fs::read(&bundle.info_plist)?;
         let orig_plist_sha = sha256_hex(&orig_plist_bytes);
@@ -630,7 +716,7 @@ pub fn execute_versioned_asar_patch_with_precommit(
         crate::baseline::verify_macos_bundle_headers(target, &candidate_headers)?;
     }
 
-    if requires_signing {
+    if requires_signing && changed {
         crate::bundle_signing::prepare_signed_bundle(
             lock,
             target,
@@ -686,11 +772,34 @@ pub fn execute_versioned_asar_patch_with_precommit(
     }
 
     let payload = serde_json::to_value(&expected_core_patched)?;
+    // Non-written core files still participate in the final precondition.
+    // No extra WAL entry or preimage is created for KeepLive.
+    let mut guarded_commit = || {
+        for (role, path) in [
+            ("primary_asar", Some(&target.primary_asar)),
+            ("secondary_asar", target.secondary_asar.as_ref()),
+            ("exe", target.exe_path.as_ref()),
+        ] {
+            if let Some(path) = path {
+                if !writes.iter().any(|w| w.role == role) {
+                    lock.validate_target(path)?;
+                    if classification.current_file_hashes.get(role)
+                        != Some(&tx_engine::file_sha256_hex(path)?)
+                    {
+                        return Err(TxError::RecoveryBlockedExternalChange(format!(
+                            "只读核对文件发生变化：{role}"
+                        )));
+                    }
+                }
+            }
+        }
+        enter_committing()
+    };
     let (journal, _) = TxRequest::new(tx_id, &target.app, "localize", flavor_id, &writes)
         .note(note)
         .expected_sources(&expected_sources)
         .expected_outputs(&expected_core_patched)
-        .before_commit(enter_committing)
+        .before_commit(&mut guarded_commit)
         .post_commit(payload, &ElectronBackupPostCommitSync)
         .execute(lock, audit_sink)?;
 

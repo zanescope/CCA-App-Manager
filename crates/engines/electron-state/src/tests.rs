@@ -931,3 +931,131 @@ fn cleanup_failure_keeps_temp_cleaned_false_and_retries_after_unlock() {
 }
 
 mod retention_signing;
+
+#[test]
+fn stock_actions_restore_secondary_while_preserving_the_live_portal_and_rollback_image() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(tx_engine::next_tx_id("dual-actions"));
+    let shared = SharedStateRoot::with_base_dir(base.join("state"));
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+    let mut target = setup_synthetic_app(&base.join("app"), "1.2.3", "start()", b"native");
+    let second = target.primary_asar.with_file_name("ion-dist.asar");
+    let hash = AsarFixtureBuilder::new()
+        .add_text("view.js", "open()")
+        .write_to_disk(&second)
+        .unwrap();
+    target.secondary_asar = Some(second.clone());
+    let primary_hash = asar_core::open_header(&target.primary_asar)
+        .unwrap()
+        .header_sha256();
+    let launcher = target.exe_path.as_ref().unwrap();
+    fs::write(
+        launcher,
+        build_synthetic_electron_exe(&[("app.asar", &primary_hash), ("ion-dist.asar", &hash)]),
+    )
+    .unwrap();
+    let stock_secondary = fs::read(&second).unwrap();
+    let stock_primary = fs::read(&target.primary_asar).unwrap();
+    let lock = shared
+        .try_acquire_lock(&target.install_root, "Mixed", "begin", "test")
+        .unwrap();
+    let mut portal = AsarPatchSpec::new();
+    portal.replace("dist/main.js", b"start();portal()".to_vec());
+    let mut language = AsarPatchSpec::new();
+    language.replace("view.js", b"translated()".to_vec());
+    execute_versioned_asar_patch(
+        &lock,
+        &target,
+        &portal,
+        Some(&language),
+        &[],
+        "both",
+        "Mixed",
+        "both",
+        &sig,
+        &audit,
+    )
+    .unwrap();
+    let combined = snapshot_dir_sha256(&target.install_root, false).unwrap();
+    let primary = ArchivePlan::new(
+        &target.primary_asar,
+        tx_engine::sha256_hex(&stock_primary),
+        asar_core::AsarOverlay::new(asar_core::parse_asar_bytes(stock_primary).unwrap())
+            .apply(portal)
+            .unwrap(),
+    )
+    .unwrap();
+    let secondary = ArchivePlan::new(
+        &second,
+        tx_engine::sha256_hex(&stock_secondary),
+        asar_core::AsarOverlay::new(asar_core::parse_asar_bytes(stock_secondary.clone()).unwrap()),
+    )
+    .unwrap();
+    assert!(primary.keeps_live());
+    assert!(matches!(
+        secondary.action(),
+        ArchiveAction::RestoreExactStock
+    ));
+    let apply = |id: &str| {
+        execute_versioned_archive_plan_with_precommit(
+            &lock,
+            &target,
+            &primary,
+            Some(&secondary),
+            &[],
+            None,
+            MacosBundleSyncMode::Disabled,
+            id,
+            "Mixed",
+            "portal only",
+            &sig,
+            &audit,
+            &PlatformBundleSigner,
+            &mut || Ok(()),
+        )
+    };
+    let failed =
+        tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || apply("interrupted"));
+    assert!(failed.is_err());
+    let preparing = snapshot_dir_sha256(&target.install_root, false).unwrap();
+    for (name, digest) in &combined {
+        assert_eq!(preparing.get(name), Some(digest));
+    }
+    assert_eq!(preparing.len(), combined.len() + 2);
+    assert_eq!(
+        preparing["resources/ion-dist.asar.cca.interrupted.tmp"],
+        tx_engine::sha256_hex(&stock_secondary)
+    );
+    assert!(preparing.contains_key("App.exe.cca.interrupted.tmp"));
+    recover_journal_under_lock(&lock, "interrupted", &audit, &|path| {
+        lock.validate_target(path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(
+        snapshot_dir_sha256(&target.install_root, false).unwrap(),
+        combined
+    );
+    let out = apply("portal-only").unwrap();
+    assert!(!out.journal.files.iter().any(|f| f.role == "primary_asar"));
+    assert_eq!(fs::read(&second).unwrap(), stock_secondary);
+    assert_eq!(
+        asar_core::read_embedded_asar_hash_bytes(&fs::read(launcher).unwrap(), "ion-dist.asar")
+            .unwrap(),
+        hash
+    );
+    assert_eq!(
+        asar_core::open_header(&target.primary_asar)
+            .unwrap()
+            .read_entry_utf8("dist/main.js")
+            .unwrap(),
+        "start();portal()"
+    );
+    assert!(apply("stale").is_err());
+    drop(lock);
+    fs::remove_dir_all(base).unwrap();
+}
