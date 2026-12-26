@@ -164,8 +164,40 @@ fn with_history(original: &CatalogManifest, releases: &[Release]) -> CatalogMani
     expanded
 }
 
+// Preserve signed runtime sidecars and other extensions that the desktop
+// version picker does not consume. Only replace desktop rows it changed.
+// with_history appends older rows after the originals, in their original order.
+fn encode_expanded(
+    raw: &str,
+    original: &CatalogManifest,
+    expanded: &CatalogManifest,
+) -> Option<String> {
+    let mut envelope: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let rows = envelope.get_mut("apps")?.as_array_mut()?;
+    if rows.len() != original.apps.len() || expanded.apps.len() < rows.len() {
+        return None;
+    }
+    for (index, row) in rows.iter_mut().enumerate() {
+        let prior = &original.apps[index];
+        let next = &expanded.apps[index];
+        if prior != next {
+            if !desktop(prior) || prior.id != next.id || prior.platform != next.platform {
+                return None;
+            }
+            *row = serde_json::to_value(next).ok()?;
+        }
+    }
+    for added in &expanded.apps[original.apps.len()..] {
+        rows.push(serde_json::to_value(added).ok()?);
+    }
+    serde_json::to_string(&envelope)
+        .ok()
+        .filter(|s| s.len() <= MAX_CATALOG_MANIFEST_BYTES)
+}
+
 pub(super) async fn expand(
     catalog: &CatalogManifest,
+    raw: &str,
     mirror_prefix: Option<&str>,
     guard: &OperationPhaseGuard<'_>,
 ) -> Result<Option<String>, WorkbenchError> {
@@ -192,15 +224,35 @@ pub(super) async fn expand(
     if expanded == *catalog {
         return Ok(None);
     }
-    Ok(serde_json::to_string(&expanded)
-        .ok()
-        .filter(|s| s.len() <= MAX_CATALOG_MANIFEST_BYTES))
+    Ok(encode_expanded(raw, catalog, &expanded))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use installer::{verify_and_parse_manifest, CatalogTrustPolicy, InstallerKind};
+
+    #[test]
+    fn history_augmentation_preserves_the_exact_runtime_release() {
+        let mut original = catalog();
+        let mut runtime = original.apps[0].clone();
+        runtime.id = "claude-code-runtime".into();
+        runtime.kind = CatalogAppKind::Cli;
+        original.apps.push(runtime);
+        let mut raw = serde_json::to_value(&original).unwrap();
+        let i = original.apps.len() - 1;
+        let release = serde_json::json!({"manifest": "exact bytes\n  ", "signature": "detached"});
+        raw["apps"][i]["claudeCodeRelease"] = release.clone();
+        let expanded = with_history(&original, &[self::release("claude", "2.9.0", "d")]);
+        assert!(expanded.apps.len() > original.apps.len());
+        let encoded = encode_expanded(&raw.to_string(), &original, &expanded).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(result["apps"][i]["claudeCodeRelease"], release);
+        assert_eq!(
+            serde_json::from_str::<CatalogManifest>(&encoded).unwrap(),
+            expanded
+        );
+    }
 
     fn release(app: &str, version: &str, hash: &str) -> Release {
         let tag_name = format!("{app}-desktop-{version}");
@@ -299,7 +351,14 @@ mod tests {
         .unwrap();
         let policy = CatalogTrustPolicy::default();
         let parsed = verify_and_parse_manifest(&bytes, PUBLIC_CATALOG, None, &policy).unwrap();
-        let raw = expand(&parsed.manifest, None, &guard).await.unwrap();
+        let raw = expand(
+            &parsed.manifest,
+            std::str::from_utf8(&bytes).unwrap(),
+            None,
+            &guard,
+        )
+        .await
+        .unwrap();
         let catalog = match raw {
             Some(raw) => {
                 verify_and_parse_manifest(raw.as_bytes(), PUBLIC_CATALOG, None, &policy).unwrap()

@@ -221,9 +221,8 @@ export type DeepCleanSelection = { mode: DeepCleanMode, includeL1AppBody: boolea
 confirmL4DataLoss: boolean,
 /**
  * Optional explicit allowlist of L1 app-body group IDs (e.g. `"official"`, `"store-msix"`,
- * `"portable:<norm-path>"`, `"cli"`). When omitted (`None`), all discovered L1 bodies are
- * selected when `mode == UninstallAndClean && include_l1_app_body`, except on
- * macOS which always requires explicit per-installation identities.
+ * `"native:<path>"`, `"portable:<norm-path>"`, `"cli"`). Legacy clients may omit it for
+ * a single desktop installation. CLI and macOS always require explicit identities.
  */
 selectedL1Targets?: Array<string>, };
 
@@ -445,7 +444,7 @@ export interface IpcCommands {
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
-  fetch_catalog_manifest: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null }; result: FetchedCatalogManifest };
+  fetch_catalog_manifest: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null; runtimeOnly?: boolean | null }; result: FetchedCatalogManifest };
   get_active_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };

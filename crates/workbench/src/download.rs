@@ -666,6 +666,19 @@ impl OperationCoordinator {
         expected_manifest_sha256: Option<&str>,
         mirror_prefix: Option<&str>,
     ) -> Result<FetchedCatalogManifest, WorkbenchError> {
+        self.fetch_catalog_for_request(manifest_url, expected_manifest_sha256, mirror_prefix, true)
+            .await
+    }
+
+    /// A runtime refresh only needs the signed pinned component. Desktop
+    /// release history would make an unrelated network request to the API.
+    pub async fn fetch_catalog_for_request(
+        &self,
+        manifest_url: &str,
+        expected_manifest_sha256: Option<&str>,
+        mirror_prefix: Option<&str>,
+        include_desktop_history: bool,
+    ) -> Result<FetchedCatalogManifest, WorkbenchError> {
         let guard =
             self.operation_tracker
                 .try_enter("catalog-fetch", "", OperationPhase::Preparing)?;
@@ -719,9 +732,13 @@ impl OperationCoordinator {
         )?;
         // Only the built-in, unpinned public mirror can be augmented. Preserve
         // signed, pinned and custom manifests byte-for-byte.
-        if cleaned_pin.is_none() && manifest_url == release_history::PUBLIC_CATALOG {
+        if include_desktop_history
+            && cleaned_pin.is_none()
+            && manifest_url == release_history::PUBLIC_CATALOG
+        {
             if let Some(expanded) =
-                release_history::expand(&verified.manifest, mirror_prefix, &guard).await?
+                release_history::expand(&verified.manifest, &raw_catalog, mirror_prefix, &guard)
+                    .await?
             {
                 verified = verify_and_parse_manifest(
                     expanded.as_bytes(),

@@ -8,7 +8,10 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { resolve, join } from "node:path";
 
-const dir = resolve(process.argv[2] || ".");
+// node --test does not forward a positional fixture path. Keep the existing
+// CLI form and require a real, extracted desktop archive in either mode.
+const dir = resolve(process.argv[2] || process.env.CCA_CLAUDE_RUNTIME_FIXTURES ||
+  (existsSync("app.asar") ? "." : "target/fixtures/claude-runtime"));
 if (!existsSync(join(dir, "app.asar"))) throw new Error("Pass a fixture directory containing a stock Claude app.asar");
 const allowed = new Set(["raw.githubusercontent.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]);
 const seen = new Set(), blocked = [];

@@ -1060,14 +1060,16 @@ pub async fn fetch_catalog_manifest(
     manifest_url: String,
     expected_manifest_sha256: Option<String>,
     mirror_prefix: Option<String>,
+    runtime_only: Option<bool>,
     state: State<'_, AppState>,
 ) -> IpcResult<FetchedCatalogManifest> {
     state
         .coordinator
-        .fetch_catalog_manifest(
+        .fetch_catalog_for_request(
             &manifest_url,
             expected_manifest_sha256.as_deref(),
             mirror_prefix.as_deref(),
+            !runtime_only.unwrap_or(false),
         )
         .await
         .map_err(Into::into)

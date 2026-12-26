@@ -387,6 +387,7 @@ export function useInstallerCatalog(deps: {
     try {
       const url = reason === "runtime" ? runtimeCatalogUrl(source) : source.manifestUrl;
       const fetch = () => fetchCatalogManifest(url, {
+        ...(reason === "runtime" ? { runtimeOnly: true } : {}),
         expectedManifestSha256: source.expectedManifestSha256 ?? null,
         mirrorPrefix: source.mirrorPrefix ?? null,
       });
