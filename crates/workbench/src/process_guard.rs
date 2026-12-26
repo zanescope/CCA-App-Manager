@@ -248,25 +248,30 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn normalize_path_cmp(path: &Path) -> String {
+// Windows package names are also parsed from imported inventory on Unix.
+// Never apply Windows separator rules to a native Unix process image.
+fn windows_image_cmp(path: &Path) -> String {
     let resolved = canonicalize_existing_ancestor(path);
     let raw = resolved.to_string_lossy().replace('\\', "/");
-    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    raw.strip_prefix("//?/")
+        .unwrap_or(&raw)
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn normalize_path_cmp(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        stripped.trim_end_matches('/').to_ascii_lowercase()
+        PathBuf::from(windows_image_cmp(path))
     }
     #[cfg(not(windows))]
     {
-        stripped.trim_end_matches('/').to_string()
+        canonicalize_existing_ancestor(path)
     }
 }
 
-fn path_is_inside_or_equal(candidate: &str, root: &str) -> bool {
-    candidate == root
-        || candidate
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/'))
+fn path_is_inside_or_equal(candidate: &Path, root: &Path) -> bool {
+    !root.as_os_str().is_empty() && candidate.starts_with(root)
 }
 
 fn target_uses_alternate_gui(
@@ -368,7 +373,7 @@ pub fn evaluate_running_processes_for_target(
                 if root
                     .as_deref()
                     .is_some_and(|root| path_is_inside_or_equal(&exe, root))
-                    || target_exe.as_deref() == Some(exe.as_str())
+                    || target_exe.as_deref() == Some(exe.as_path())
                 {
                     push_unique(&mut running, process.name.clone());
                 }
@@ -392,10 +397,11 @@ pub fn evaluate_running_processes_for_target(
     // The renamed macOS bundle and ChatGPT Classic use the same executable name.
     #[cfg(any(target_os = "macos", test))]
     if app == "codex" {
-        for process in active
-            .iter()
-            .filter(|process| macos_codex_chatgpt_process(process, install_root))
-        {
+        for process in active.iter().filter(|process| {
+            (process.executable_path.is_none()
+                || (install_root.is_none() && target_exe_path.is_none()))
+                && macos_codex_chatgpt_process(process, install_root)
+        }) {
             push_unique(&mut running, process.name.clone());
         }
     }
@@ -477,7 +483,7 @@ fn is_codex_packaged_service_name(name: &str) -> bool {
 }
 
 fn windowsapps_package_dir_name(exe: &Path) -> Option<String> {
-    let norm = normalize_path_cmp(exe).to_ascii_lowercase();
+    let norm = windows_image_cmp(exe);
     let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     for pair in segments.windows(2) {
         if pair[0] == "windowsapps" && segments.last() != Some(&pair[1]) {
@@ -516,7 +522,7 @@ pub fn is_windowsapps_packaged_service_process(app: &str, process: &ActiveProces
         return false;
     }
     process.executable_path.as_deref().is_some_and(|exe| {
-        let norm = normalize_path_cmp(exe).to_ascii_lowercase();
+        let norm = windows_image_cmp(exe);
         norm.contains("/windowsapps/")
     })
 }
@@ -629,11 +635,11 @@ fn matching_target_process_entries(
         return Vec::new();
     }
 
-    let roots: Vec<String> = install_roots
+    let roots: Vec<PathBuf> = install_roots
         .iter()
         .map(|p| normalize_path_cmp(p))
         .collect();
-    let target_exes: Vec<String> = target_exe_paths
+    let target_exes: Vec<PathBuf> = target_exe_paths
         .iter()
         .map(|p| normalize_path_cmp(p))
         .collect();
@@ -924,7 +930,7 @@ mod win32_close {
     }
 
     struct EnumContext<'a> {
-        pids: &'a HashSet<u32>,
+        tickets: &'a [super::ProcessCloseTicket],
         posted: usize,
     }
 
@@ -932,13 +938,25 @@ mod win32_close {
         let ctx = &mut *(l_param as *mut EnumContext<'_>);
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != 0
-            && ctx.pids.contains(&pid)
+        let Some(ticket) = ctx.tickets.iter().find(|t| t.process.pid == pid) else {
+            return 1;
+        };
+        // Revalidate at delivery, after any elevated-process enumeration.
+        // Hold the handle until the post so the PID cannot be recycled.
+        let handle = OpenProcess(0x1000, 0, pid);
+        if handle == 0 {
+            return 1;
+        }
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if owner == pid
+            && super::ticket::handle_time(handle) == Some(ticket.started)
             && IsWindowVisible(hwnd) != 0
             && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
         {
             ctx.posted += 1;
         }
+        CloseHandle(handle);
         1
     }
 
@@ -973,11 +991,11 @@ mod win32_close {
         ctx.found
     }
 
-    pub(super) fn post_wm_close_to_pids(pids: &HashSet<u32>) -> usize {
-        if pids.is_empty() {
+    pub(super) fn post_wm_close_to_pids(tickets: &[super::ProcessCloseTicket]) -> usize {
+        if tickets.is_empty() {
             return 0;
         }
-        let mut ctx = EnumContext { pids, posted: 0 };
+        let mut ctx = EnumContext { tickets, posted: 0 };
         // SAFETY: `ctx` lives for the entire synchronous `EnumWindows` traversal on this thread.
         unsafe {
             EnumWindows(enum_window_cb, (&mut ctx as *mut EnumContext<'_>) as isize);
@@ -1177,13 +1195,10 @@ fn close_system_processes_for_targets(
     }
 
     let mut closed_names = collect_unique_names(&initial_matched);
-    let tickets = issue_close_tickets(install_roots, &initial_matched);
+    let mut tickets = issue_close_tickets(install_roots, &initial_matched);
     let fresh = list_entries()?;
-    let initial_pids: HashSet<u32> = fresh
-        .iter()
-        .filter(|entry| tickets.iter().any(|t| t.valid(entry)))
-        .map(|entry| entry.pid)
-        .collect();
+    tickets.retain(|ticket| fresh.iter().any(|entry| ticket.valid(entry)));
+    let initial_pids: HashSet<u32> = tickets.iter().map(|t| t.process.pid).collect();
     // Unknown images do not enter either non-elevated close stage. Only
     // consider names for which this particular installation supplies a real image.
     let mut protected = Vec::new();
@@ -1226,7 +1241,7 @@ fn close_system_processes_for_targets(
     }
 
     // Stage 1: Request graceful close on any visible top-level windows belonging to matched PIDs.
-    if !initial_pids.is_empty() && win32_close::post_wm_close_to_pids(&initial_pids) > 0 {
+    if !initial_pids.is_empty() && win32_close::post_wm_close_to_pids(&tickets) > 0 {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(150));
             let now = list_entries()?;
@@ -2117,6 +2132,17 @@ mod tests {
         };
         let (codex, codex_process) = bundle("current", "com.openai.codex");
         let (classic, classic_process) = bundle("classic", "com.openai.chat");
+        let (_, user_copy) = bundle("home", "com.openai.codex");
+        assert!(
+            !evaluate_running_processes_for_target(
+                "codex",
+                Some(&codex),
+                None,
+                std::slice::from_ref(&user_copy)
+            )
+            .blocking
+        );
+        assert!(evaluate_running_processes_for_target("codex", None, None, &[user_copy]).blocking);
         assert!(
             evaluate_running_processes_for_target("codex", None, None, &[codex_process]).blocking
         );
@@ -2377,6 +2403,26 @@ mod tests {
             current_pid,
         )
         .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_process_comparison_preserves_native_bytes_and_backslashes() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("/tmp/client");
+        let unix_backslash = Path::new(r"/tmp/client\sidecar/helper");
+        let invalid_a = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/client\xfe"));
+        let invalid_b = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/client\xff/helper"));
+        for (dir, image) in [(root, unix_backslash), (invalid_a, invalid_b)] {
+            let process = ActiveProcessInfo {
+                name: "helper".into(),
+                executable_path: Some(image.to_owned()),
+            };
+            assert!(
+                !evaluate_running_processes_for_target("claude", Some(dir), None, &[process])
+                    .blocking
+            );
+        }
     }
 
     #[test]
