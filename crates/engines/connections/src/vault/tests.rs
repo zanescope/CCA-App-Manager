@@ -250,3 +250,54 @@ fn native_credential_store_roundtrips_binary_overwrites_and_deletes_disposable_e
     SystemVault.remove(&id.0).unwrap();
     assert!(SystemVault.get(&id.0).unwrap().is_none());
 }
+
+#[test]
+fn route_credentials_are_bound_to_the_published_url_wire_generation_and_flavor() {
+    use super::GatewayCredential;
+    let route: GatewayCredential = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/disk-v1/gateway.json"
+    ))
+    .unwrap();
+    let store = Entries::default();
+    route.store_in(&store, "Fixture-Aa", "new-secret").unwrap();
+    assert_eq!(
+        route.read_from(&store, "Fixture-Aa").unwrap().as_slice(),
+        b"new-secret"
+    );
+    assert!(route.read_from(&store, "fixture-aa").is_err());
+    for which in 0..3 {
+        let mut stale = route.clone();
+        match which {
+            0 => stale.gateway_url = "https://other.example.org/v1".into(),
+            1 => stale.wire_protocol = "genai".into(),
+            _ => stale.generation.push('2'),
+        }
+        assert!(stale.read_from(&store, "Fixture-Aa").is_err());
+    }
+    let mut rotated = route.clone();
+    rotated.generation.push('2');
+    rotated.secret_ref = GatewayCredential::next_target("Fixture-Aa", &route.secret_ref);
+    rotated
+        .store_in(&store, "Fixture-Aa", "next-secret")
+        .unwrap();
+    assert_eq!(
+        route.read_from(&store, "Fixture-Aa").unwrap().as_slice(),
+        b"new-secret"
+    );
+    assert_eq!(
+        rotated.read_from(&store, "Fixture-Aa").unwrap().as_slice(),
+        b"next-secret"
+    );
+}
+
+#[test]
+fn a_vault_read_never_creates_its_coordination_directory() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(tx_engine::next_tx_id("vault-read"));
+    let store = Entries::default();
+    let value = super::with_store_lock(&base, false, &store, "sample", |slot| slot.get()).unwrap();
+    assert!(value.is_none());
+    assert!(!base.exists());
+}

@@ -35,37 +35,65 @@ impl SystemVault {
     fn with_slot<T>(
         &self,
         id: &str,
+        writing: bool,
         action: impl FnOnce(&bank::Slot<'_>) -> Result<T, ConnectionError>,
     ) -> Result<T, ConnectionError> {
-        use std::fs::{self, OpenOptions};
-
         let state = tx_engine::SharedStateRoot::default_persistent().map_err(|_| {
             ConnectionError::Vault("cannot locate the credential store lock".into())
         })?;
-        let directory = state.base_dir();
-        let lock_path = directory.join("connections-credential-store.lock");
-        tx_engine::checked_path(directory)
-            .and_then(|_| tx_engine::checked_path(&lock_path))
-            .map_err(|_| ConnectionError::Vault("invalid credential store lock path".into()))?;
-        fs::create_dir_all(directory).map_err(lock_error)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(lock_error)?;
-        lock.lock().map_err(lock_error)?;
+        let with_lock = |native: &dyn bank::NativeEntries| {
+            with_store_lock(state.base_dir(), writing, native, id, action)
+        };
         #[cfg(windows)]
-        let native = windows::NativeStore;
+        let result = with_lock(&windows::NativeStore);
         #[cfg(target_os = "macos")]
-        let native = macos::NativeStore;
-        #[cfg(any(windows, target_os = "macos"))]
-        let result = action(&bank::Slot::new(&native, id));
+        let result = with_lock(&macos::NativeStore);
         #[cfg(target_os = "linux")]
-        let result = linux::with_store(|native| action(&bank::Slot::new(native, id)));
+        let result = linux::with_store(with_lock);
         result
     }
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn with_store_lock<T>(
+    directory: &std::path::Path,
+    writing: bool,
+    native: &dyn bank::NativeEntries,
+    id: &str,
+    action: impl FnOnce(&bank::Slot<'_>) -> Result<T, ConnectionError>,
+) -> Result<T, ConnectionError> {
+    use std::fs::{self, OpenOptions};
+    let path = tx_engine::checked_path(&directory.join("connections-credential-store.lock"))
+        .map_err(|_| ConnectionError::Vault("invalid credential store lock path".into()))?;
+    if writing {
+        fs::create_dir_all(directory).map_err(lock_error)?;
+    }
+    let lock = match OpenOptions::new()
+        .read(true)
+        .write(writing)
+        .create(writing)
+        .truncate(false)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if !writing && error.kind() == std::io::ErrorKind::NotFound => {
+            // Legacy stores may predate our lock. A concurrent first writer
+            // invalidates the unlocked observation, never create a lock on read.
+            let snapshot = action(&bank::Slot::new(native, id));
+            if path.try_exists().map_err(lock_error)? {
+                return Err(ConnectionError::Busy);
+            }
+            return snapshot;
+        }
+        Err(error) => return Err(lock_error(error)),
+    };
+    if writing {
+        tx_engine::lock_file(&lock)
+    } else {
+        tx_engine::lock_file_shared(&lock)
+    }
+    .map_err(lock_error)?;
+    action(&bank::Slot::new(native, id))
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -79,15 +107,15 @@ fn lock_error(err: std::io::Error) -> ConnectionError {
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl CredentialVault for SystemVault {
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
-        self.with_slot(id, |slot| slot.get())
+        self.with_slot(id, false, |slot| slot.get())
     }
 
     fn put(&self, id: &str, bytes: &[u8]) -> Result<(), ConnectionError> {
-        self.with_slot(id, |slot| slot.put(bytes))
+        self.with_slot(id, true, |slot| slot.put(bytes))
     }
 
     fn remove(&self, id: &str) -> Result<(), ConnectionError> {
-        self.with_slot(id, |slot| slot.remove())
+        self.with_slot(id, true, |slot| slot.remove())
     }
 
     fn is_system_vault(&self) -> bool {
@@ -113,6 +141,105 @@ impl CredentialVault for SystemVault {
         Err(ConnectionError::Vault(
             "system credential store unsupported on this platform".into(),
         ))
+    }
+}
+
+/// The route pointer only selects one of two flavor-local slots. The blob
+/// commits to all routing inputs, so a stale pointer can never release a new key.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GatewayCredential {
+    pub secret_ref: String,
+    pub generation: String,
+    pub gateway_url: String,
+    pub wire_protocol: String,
+}
+
+impl GatewayCredential {
+    pub fn next_target(flavor: &str, current: &str) -> String {
+        let scope = tx_engine::sha256_hex(flavor.as_bytes());
+        let first = format!("{ANTIGRAVITY_PORTAL_SECRET_TARGET}:{scope}:0");
+        if current == first {
+            format!("{ANTIGRAVITY_PORTAL_SECRET_TARGET}:{scope}:1")
+        } else {
+            first
+        }
+    }
+
+    pub fn valid_target(flavor: &str, target: &str) -> bool {
+        let first = Self::next_target(flavor, "");
+        target == first || target == Self::next_target(flavor, &first)
+    }
+
+    #[cfg(any(windows, test))]
+    fn binding(&self, flavor: &str) -> Result<String, ConnectionError> {
+        if !Self::valid_target(flavor, &self.secret_ref)
+            || tx_engine::validate_id(&self.generation).is_err()
+            || self.gateway_url.is_empty()
+            || !matches!(self.wire_protocol.as_str(), "openai" | "genai")
+        {
+            return Err(ConnectionError::Invalid);
+        }
+        let metadata = serde_json::to_vec(self).map_err(|_| ConnectionError::Invalid)?;
+        Ok(tx_engine::sha256_hex(&metadata))
+    }
+
+    #[cfg(any(windows, test))]
+    fn read_from(
+        &self,
+        store: &dyn bank::NativeEntries,
+        flavor: &str,
+    ) -> Result<SecretBytes, ConnectionError> {
+        let expected = self.binding(flavor)?;
+        let data = store
+            .read(&self.secret_ref)?
+            .ok_or(ConnectionError::Invalid)?;
+        let value = data
+            .as_slice()
+            .strip_prefix(expected.as_bytes())
+            .ok_or(ConnectionError::Conflict)?;
+        let key = std::str::from_utf8(value).map_err(|_| ConnectionError::Invalid)?;
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return Err(ConnectionError::Invalid);
+        }
+        Ok(SecretBytes::new(value.to_vec()))
+    }
+
+    #[cfg(any(windows, test))]
+    fn store_in(
+        &self,
+        store: &dyn bank::NativeEntries,
+        flavor: &str,
+        key: &str,
+    ) -> Result<(), ConnectionError> {
+        let key = key.trim();
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return Err(ConnectionError::Invalid);
+        }
+        let mut bytes = zeroize::Zeroizing::new(self.binding(flavor)?.into_bytes());
+        bytes.extend_from_slice(key.as_bytes());
+        store.write(&self.secret_ref, &bytes)?;
+        if self.read_from(store, flavor)?.as_slice() != key.as_bytes() {
+            return Err(ConnectionError::Conflict);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn read(&self, flavor: &str) -> Result<SecretBytes, ConnectionError> {
+        self.read_from(&windows::NativeStore, flavor)
+    }
+
+    pub fn publish(&self, flavor: &str, key: &str) -> Result<(), ConnectionError> {
+        #[cfg(windows)]
+        {
+            self.store_in(&windows::NativeStore, flavor, key)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (flavor, key);
+            Err(ConnectionError::Invalid)
+        }
     }
 }
 

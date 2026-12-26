@@ -1,0 +1,6 @@
+{
+  "secretRef": "cca-ag-portal:gateway-api-key:537b959381edf178b35361dc7968e79f6004ac8a092f886fd9c3c847a5ad096d:0",
+  "generation": "ag-route-sync-001",
+  "gatewayUrl": "https://gateway.example.org/v1",
+  "wireProtocol": "openai"
+}

@@ -19,6 +19,10 @@ extern "C" {
     static SERVICE: CFStringRef;
     #[link_name = "kSecAttrAccount"]
     static ACCOUNT: CFStringRef;
+    #[link_name = "kSecUseAuthenticationUI"]
+    static AUTH_UI: CFStringRef;
+    #[link_name = "kSecUseAuthenticationUIFail"]
+    static AUTH_FAIL: CFStringRef;
     #[link_name = "kSecReturnData"]
     static RETURN_DATA: CFStringRef;
     #[link_name = "kSecValueData"]
@@ -50,6 +54,8 @@ fn query(key: &str) -> Vec<(CFString, CFType)> {
     unsafe {
         vec![
             (symbol(CLASS), symbol(GENERIC_PASSWORD).as_CFType()),
+            // Keychain queries under the bank lock must never wait for a prompt.
+            (symbol(AUTH_UI), symbol(AUTH_FAIL).as_CFType()),
             (
                 symbol(SERVICE),
                 CFString::new("org.cca-app-manager.connections").as_CFType(),
