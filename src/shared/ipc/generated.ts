@@ -6,7 +6,7 @@ export type AcceptUnverifiedVersionReport = { app: string, appVersion: string, b
 
 export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, operationKind?: string, txId?: string, activeCount: number, progress?: OperationProgress, operations?: Array<OperationProgress>, };
 
-export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, macosPendingHandoffs?: Array<string>, codex: CodexInstallation, codexInstallOptions?: Array<ClaudeInstallOption>, codexMsixPackageVersion?: string, codexMsixAppVersion?: string, codexPortablePackageVersion?: string, codexMsixInstallRoot?: string, codexProtocolStatus?: ClientProtocolStatus, claude: ClaudeInstallation, claudeMsixPackageVersion?: string, claudeMsixAppVersion?: string, claudeMsixInstallRoot?: string, claudeInstallOptions?: Array<ClaudeInstallOption>, claudeProtocolStatus?: ClaudeProtocolStatus, antigravity: AntigravityInstallation, antigravityInstallOptions?: Array<ClaudeInstallOption>, antigravityProtocolStatus?: ClientProtocolStatus, };
+export type AllAppsScanReport = { capabilities: Array<ClientCapabilityDescriptor>, scannedAt: string, os: string, arch: string, macosPendingHandoffs?: Array<string>, codex: CodexInstallation, codexInstallOptions?: Array<ClaudeInstallOption>, codexMsixPackageVersion?: string, codexMsixAppVersion?: string, codexPortablePackageVersion?: string, codexMsixInstallRoot?: string, codexProtocolStatus?: ClientProtocolStatus, claude: ClaudeInstallation, claudeMsixPackageVersion?: string, claudeMsixAppVersion?: string, claudeMsixInstallRoot?: string, claudeInstallOptions?: Array<ClaudeInstallOption>, claudeProtocolStatus?: ClaudeProtocolStatus, antigravity: AntigravityInstallation, antigravityInstallOptions?: Array<ClaudeInstallOption>, antigravityProtocolStatus?: ClientProtocolStatus, };
 
 export type AntigravityAppOAuth = { clientId: string, };
 
@@ -124,9 +124,11 @@ export type ClaudeStatusLineApplyResult = { settingsPath: string, command: strin
 
 export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
 
-export type ClaudeTrackSnapshot = { claude: ClaudeInstallation, claudeInstallOptions: Array<ClaudeInstallOption>, claudeMsixInstallRoot?: string, claudeMsixPackageVersion?: string, claudeMsixAppVersion?: string, };
+export type ClaudeTrackSnapshot = { capability?: ClientCapabilityDescriptor, claude: ClaudeInstallation, claudeInstallOptions: Array<ClaudeInstallOption>, claudeMsixInstallRoot?: string, claudeMsixPackageVersion?: string, claudeMsixAppVersion?: string, };
 
 export type ClearOverridePacksReport = { removedFiles: number, activePacks: Array<PackSummary>, };
+
+export type ClientCapabilityDescriptor = { app: TargetApp, installRoot: string | null, installKind: string, version: string | null, localizationRoute: LocalizationRoute, localizationReason: string | null, launchRoute: LaunchRoute, canBackup: boolean, canRestore: boolean, canDisableLanguage: boolean, canPrepareRuntime: boolean, supportsInProcessPlugin: boolean, pluginReason: string | null, ambiguousInstaller: boolean, };
 
 export type ClientCompatibility = { app: string, version?: string,
 /**
@@ -253,6 +255,10 @@ export type JsLiteralPatchStats = { replacedCount: number, alreadyLocalizedCount
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 export type LaunchDesktopAppReport = { app: string, installRoot: string, launchedPath: string, };
+
+export type LaunchRoute = "unavailable" | "desktop" | "store" | "codexPortable";
+
+export type LocalizationRoute = "unavailable" | "inPlace" | "createPortable" | "selectPortable";
 
 export type LocalizationTerm = { source: string, target: string, };
 
