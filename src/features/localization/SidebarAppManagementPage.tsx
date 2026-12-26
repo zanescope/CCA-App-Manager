@@ -1,3 +1,4 @@
+import { ClientDialogs } from "./ClientDialogs";
 import { useEffect, useId, useRef, useState } from "react";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { BusyButton } from "../../shared/BusyButton";
@@ -5,13 +6,12 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { routeOptions } from "../lifecycle/catalogSources";
-import { hasNoClientUpdate, isCurrentHostPlatform, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
+import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
 import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
 import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
-import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import {
@@ -26,10 +26,7 @@ import {
   type ClientKey,
 } from "./clientMetadata";
 import { PackUpdaterCard } from "./PackUpdaterCard";
-import { PackUpdaterDialog } from "./PackUpdaterDialog";
-import { RunningProcessDialog } from "./RunningProcessDialog";
 import { SidebarClientHeroCard } from "./SidebarClientHeroCard";
-import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
 const SUBTAB_ORDER = ["overview", "install", "compatibility", "clean"] as const;
@@ -558,54 +555,9 @@ export function SidebarAppManagementPage({
         )}
       </div>
 
-      {renderDialogs && (
-        <RunningProcessDialog
-          prompt={actions.runningProcessPrompt}
-          onConfirm={actions.confirmCloseAndContinue}
-          onCancel={actions.dismissRunningProcessPrompt}
-        />
-      )}
-
-      <PackUpdaterDialog
-        open={packDialogOpen}
-        client={focusedClient}
-        isLocalized={isClientLocalized(focusedClient, scan)}
-        privacyMode={privacyMode}
-        activeSource={lifecycle?.activeDownloadSource}
-        autoRoute={lifecycle?.autoRoute}
-        allSources={lifecycle?.allDownloadSources}
-        actions={actions}
-        onClose={() => setPackDialogOpen(false)}
-      />
-      {lifecycle && (
-        <ClaudeRuntimeDialog
-          open={Boolean(lifecycle.claudeRuntimeDialogOpen)}
-          busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
-          activeCopyLabel={formatClientInstallKind("claude", scan)}
-          activeVersion={scan?.claude.appVersion ?? scan?.claudeMsixPackageVersion}
-          catalogDesktopVersion={
-            lifecycle.fetchedCatalog?.apps.find(
-              (item) => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
-            )?.version ?? null
-          }
-          lastNotice={lifecycle.claudeRuntimeNotice}
-          onRun={(mode) => lifecycle.handleClaudeRuntime(mode)}
-          onClose={() => lifecycle.closeClaudeRuntimeDialog?.()}
-        />
-      )}
-
-      {renderDialogs && (
-        <UnverifiedVersionDialog
-          prompt={actions.unverifiedVersionPrompt}
-          detectedVersion={
-            actions.unverifiedVersionPrompt
-              ? (scan?.[actions.unverifiedVersionPrompt.client]?.appVersion ?? null)
-              : null
-          }
-          onConfirm={actions.confirmAcceptUnverifiedVersion}
-          onCancel={actions.dismissUnverifiedVersionPrompt}
-        />
-      )}
+      <ClientDialogs client={focusedClient} scan={scan} privacyMode={privacyMode} actions={actions}
+        lifecycle={lifecycle} showRecovery={renderDialogs} packOpen={packDialogOpen}
+        closePack={() => setPackDialogOpen(false)} />
     </div>
   );
 }

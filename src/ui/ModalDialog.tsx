@@ -6,6 +6,10 @@ const FOCUSABLE_SELECTOR =
 
 interface ModalDialogProps {
   title: string;
+  emblem?: ReactNode;
+  badge?: ReactNode;
+  bodyId?: string;
+  splitActions?: boolean;
   descriptionId?: string;
   className?: string;
   trigger?: RefObject<HTMLButtonElement | null>;
@@ -19,6 +23,10 @@ interface ModalDialogProps {
 
 export function ModalDialog({
   title,
+  emblem,
+  badge,
+  bodyId,
+  splitActions,
   descriptionId,
   className,
   trigger,
@@ -40,9 +48,11 @@ export function ModalDialog({
     const panel = dialog.current;
     if (!panel) return;
     const opener = trigger?.current ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    (initialFocusRef?.current ?? panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR))?.focus();
+    const stack = openDialogs;
+    stack.push(panel);
+    (initialFocusRef?.current ?? panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? panel).focus();
     const handleKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || stack.at(-1) !== panel) return;
       if (event.key === "Escape" && !event.isComposing && closableRef.current) {
         event.preventDefault();
         onCloseRef.current();
@@ -63,7 +73,11 @@ export function ModalDialog({
       }
       const first = controls[0];
       const last = controls[controls.length - 1];
-      if (!first || !last) return;
+      if (!first || !last) {
+        event.preventDefault();
+        panel.focus();
+        return;
+      }
       if (!panel.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
         event.preventDefault();
         (event.shiftKey ? last : first)?.focus();
@@ -72,7 +86,10 @@ export function ModalDialog({
     window.addEventListener("keydown", handleKey);
     return () => {
       window.removeEventListener("keydown", handleKey);
-      if (opener?.isConnected) opener.focus();
+      const index = stack.lastIndexOf(panel);
+      const wasTop = index === stack.length - 1;
+      if (index !== -1) stack.splice(index, 1);
+      if (wasTop && opener?.isConnected) opener.focus();
     };
   }, [initialFocusRef, trigger]);
 
@@ -85,6 +102,7 @@ export function ModalDialog({
     >
       <div
         ref={dialog}
+        tabIndex={-1}
         className={className ? "modal-dialog " + className : "modal-dialog"}
         role={role}
         aria-modal="true"
@@ -93,7 +111,9 @@ export function ModalDialog({
       >
         <div className="modal-header">
           <div className="modal-title-group">
+            {emblem && <span className="modal-emblem" aria-hidden="true">{emblem}</span>}
             <h2 className="modal-title" id={titleId}>{title}</h2>
+            {badge}
           </div>
           <button
             type="button"
@@ -105,12 +125,14 @@ export function ModalDialog({
             ×
           </button>
         </div>
-        <div className="modal-body">{children}</div>
-        {actions && <div className="modal-actions">{actions}</div>}
+        <div className="modal-body" id={bodyId}>{children}</div>
+        {actions && <div className={splitActions ? "modal-actions modal-actions--split" : "modal-actions"}>{actions}</div>}
       </div>
     </div>
   );
   // Escape the scrolled workspace while inheriting the edition's theme.
-  const shell = trigger?.current?.closest(".app-shell") ?? document.querySelector(".app-shell");
+  const shell = trigger?.current?.closest(".app-shell") ?? (typeof document !== "undefined" && document.querySelector(".app-shell"));
   return shell ? createPortal(content, shell) : content;
 }
+
+const openDialogs: HTMLDivElement[] = [];

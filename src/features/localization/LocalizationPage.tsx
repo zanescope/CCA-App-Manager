@@ -1,3 +1,4 @@
+import { ClientDialogs } from "./ClientDialogs";
 import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useId, useRef, useState } from "react";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
@@ -5,15 +6,14 @@ import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport, PendingConnectionImport } from "../../shared/ipc";
 import { CheckIcon, ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu } from "../../ui/StepMoreMenu";
-import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
+import { ClientLaunchButton, clientMenuItems } from "./ClientActions";
 import { ClientConnections } from "../connections/ClientConnections";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { clientInstallView } from "../lifecycle/clientInstallView";
-import { hasNoClientUpdate, isCurrentHostPlatform, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
+import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
 import { useInstallerVersionDialog } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
-import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import { ClientLocalizationCard } from "./ClientLocalizationCard";
@@ -29,9 +29,6 @@ import {
   type ClientKey,
 } from "./clientMetadata";
 import { PackUpdaterCard } from "./PackUpdaterCard";
-import { PackUpdaterDialog } from "./PackUpdaterDialog";
-import { RunningProcessDialog } from "./RunningProcessDialog";
-import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
 export { PackUpdaterCard };
@@ -154,12 +151,12 @@ export function LocalizationPage({
   const step3Active =
     Boolean(pendingImport && pendingImport.kind !== "portalStatus") || (step1Done && isLocalized);
 
-  const {
-    installRoot: focusedInstallRoot,
-    canLaunchCodexPortable,
-    storeOriginalRootForMenu,
-    canLaunchClient,
-  } = clientLaunchInfo(focusedClient, scan, Boolean(actions.handleLaunchApp));
+  const launch = clientLaunchInfo(focusedClient, scan, Boolean(actions.handleLaunchApp));
+  const { canLaunchClient } = launch;
+  const installationMenu = clientMenuItems({
+    client: focusedClient, scan, actions, lifecycle, openFromMenu,
+    storeRoot: launch.storeOriginalRootForMenu, checkUpdates: !step1Done,
+  });
 
   const activeSource = lifecycle?.activeDownloadSource;
   const activeSourceLabel = activeSource
@@ -227,19 +224,8 @@ export function LocalizationPage({
         </div>
 
         <div className="client-action-group" role="group" aria-label="客户端快捷操作">
-          <BusyButton
-            busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : `${focusedClient}:LaunchApp`}
-            className="btn client-launch-btn"
-            disabled={switching || !canLaunchClient}
-            title={launchTitle}
-            onAction={() =>
-              canLaunchCodexPortable
-                ? actions.handleLaunchCodexPortable(focusedInstallRoot)
-                : actions.handleLaunchApp(focusedClient, focusedInstallRoot)
-            }
-          >
-            打开应用
-          </BusyButton>
+          <ClientLaunchButton client={focusedClient} actions={actions} switching={switching}
+            launch={launch} title={launchTitle} />
 
           {lifecycle && (lifecycle.allDownloadSources?.length ?? 0) > 1 && (
             <SourceRouteMenu
@@ -338,28 +324,7 @@ export function LocalizationPage({
                   triggerRef={menuTrigger}
                   disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                   onOpenChange={setStep1MenuOpen}
-                  items={[
-                    ...(focusedClient === "claude" && scan?.claude.appAsarPath
-                      ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime, lifecycle.openClaudeRuntimeDialog)
-                      : []),
-                    ...(storeOriginalRootForMenu && actions.handleLaunchApp
-                      ? [
-                          {
-                            id: "open-store-original",
-                            label: focusedClient === "codex" ? "打开官方 MSIX 版" : "打开商店原版",
-                            onSelect: () =>
-                              actions.handleLaunchApp(focusedClient, storeOriginalRootForMenu),
-                          },
-                        ]
-                      : []),
-                    {
-                      id: "reinstall",
-                      label: "重新安装",
-                      disabled: !canInstallOneClick,
-                      opensDialog: true,
-                      onSelect: () => openFromMenu(focusedClient),
-                    },
-                  ]}
+                  items={installationMenu}
                 />
               </div>
             )}
@@ -393,34 +358,7 @@ export function LocalizationPage({
                     triggerRef={menuTrigger}
                     disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                     onOpenChange={setStep1MenuOpen}
-                    items={[
-                      ...(focusedClient === "claude" && scan?.claude.appAsarPath
-                      ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime, lifecycle.openClaudeRuntimeDialog)
-                      : []),
-                      {
-                        id: "check-updates",
-                        label: "检查更新",
-                        disabled: !activeSource,
-                        onSelect: () => lifecycle.handleCheckClientUpdates(focusedClient),
-                      },
-                      ...(storeOriginalRootForMenu && actions.handleLaunchApp
-                        ? [
-                            {
-                              id: "open-store-original",
-                              label: focusedClient === "codex" ? "打开官方 MSIX 版" : "打开商店原版",
-                              onSelect: () =>
-                                actions.handleLaunchApp(focusedClient, storeOriginalRootForMenu),
-                            },
-                          ]
-                        : []),
-                      {
-                        id: "reinstall",
-                        label: "重新安装",
-                        disabled: !canInstallOneClick,
-                        opensDialog: true,
-                        onSelect: () => openFromMenu(focusedClient),
-                      },
-                    ]}
+                    items={installationMenu}
                   />
                 )}
               </div>
@@ -475,55 +413,10 @@ export function LocalizationPage({
         />
       </div>
 
-      {renderDialogs && (
-        <RunningProcessDialog
-          prompt={actions.runningProcessPrompt}
-          onConfirm={actions.confirmCloseAndContinue}
-          onCancel={actions.dismissRunningProcessPrompt}
-        />
-      )}
-
       {versionDialog}
-      <PackUpdaterDialog
-        open={packDialogOpen}
-        client={focusedClient}
-        isLocalized={isLocalized}
-        privacyMode={privacyMode}
-        activeSource={activeSource}
-        autoRoute={lifecycle?.autoRoute}
-        allSources={lifecycle?.allDownloadSources}
-        actions={actions}
-        onClose={() => setPackDialogOpen(false)}
-      />
-      {lifecycle && (
-        <ClaudeRuntimeDialog
-          open={Boolean(lifecycle.claudeRuntimeDialogOpen)}
-          busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
-          activeCopyLabel={formatClientInstallKind("claude", scan)}
-          activeVersion={scan?.claude.appVersion ?? scan?.claudeMsixPackageVersion}
-          catalogDesktopVersion={
-            lifecycle.fetchedCatalog?.apps.find(
-              (item) => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
-            )?.version ?? null
-          }
-          lastNotice={lifecycle.claudeRuntimeNotice}
-          onRun={(mode) => lifecycle.handleClaudeRuntime(mode)}
-          onClose={() => lifecycle.closeClaudeRuntimeDialog?.()}
-        />
-      )}
-
-      {renderDialogs && (
-        <UnverifiedVersionDialog
-          prompt={actions.unverifiedVersionPrompt}
-          detectedVersion={
-            actions.unverifiedVersionPrompt
-              ? (scan?.[actions.unverifiedVersionPrompt.client]?.appVersion ?? null)
-              : null
-          }
-          onConfirm={actions.confirmAcceptUnverifiedVersion}
-          onCancel={actions.dismissUnverifiedVersionPrompt}
-        />
-      )}
+      <ClientDialogs client={focusedClient} scan={scan} privacyMode={privacyMode} actions={actions}
+        lifecycle={lifecycle} showRecovery={renderDialogs} packOpen={packDialogOpen}
+        closePack={() => setPackDialogOpen(false)} />
 
       <ClaudeTrackNotice disabled={installBusy} client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />
     </div>

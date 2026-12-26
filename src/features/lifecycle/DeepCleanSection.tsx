@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
-import { closeAppProcesses, type TargetApp } from "../../shared/ipc";
+import type { TargetApp } from "../../shared/ipc";
+import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
 import { cleanDisplayPath } from "../../shared/format";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER } from "../localization/clientMetadata";
 import { ClientBrandLogo } from "../../ui/Icons";
-import {
-  RunningProcessDialog,
-  type RunningProcessPrompt,
-} from "../localization/RunningProcessDialog";
+import type { RunningProcessPrompt } from "../localization/RunningProcessDialog";
+import { ProcessCloseSource } from "../../app/ProcessCloseController";
 import { clientKeyForAppId } from "./clientUpdates";
 import { DeepCleanPlanView } from "./DeepCleanPlanView";
 import {
@@ -120,7 +119,7 @@ export function DeepCleanSection({
     setCloseErrorByApp((prev) => ({ ...prev, [targetApp]: null }));
     setClosingByApp((prev) => ({ ...prev, [targetApp]: true }));
     try {
-      await closeAppProcesses(targetApp, current.installRoot);
+      await closeConfirmedProcesses(current);
     } catch (err) {
       if (previewRef.current !== planSnapshot) return;
       const surface = resolveFailure(err, `关闭 ${current.clientName} 失败`);
@@ -531,7 +530,7 @@ export function DeepCleanSection({
         )}
       </div>
 
-      <RunningProcessDialog
+      <ProcessCloseSource
         prompt={closePrompt}
         onConfirm={handleConfirmCloseAndRescan}
         onCancel={handleCancelClose}

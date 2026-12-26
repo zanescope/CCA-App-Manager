@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { ChineseReference } from "./ChineseReference";
-import { BusyButton, useBusyAction } from "../../shared/BusyButton";
+import { ClientLanguageAction, languageMenu } from "./ClientActions";
+import { useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport, ClientCompatibility } from "../../shared/ipc";
 import { CheckIcon } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
@@ -33,11 +33,11 @@ export function ClientLocalizationCard({
   useEffect(() => {
     setMenuOpen(false);
   }, [client]);
-  const { handleRestore } = actions;
   const switching = useBusyAction(`${client}:TrackProtocol`).pending;
-  const {
-    detected, installRoot, asarPath, hasBackup, autoPortable, switchToPortable, canLocalize, canRestore, referenceClient, localizationHint, busyKey, runLocalize,
-  } = localizationAction(client, scan, actions, compatibility);
+  const language = localizationAction(client, scan, actions, compatibility);
+  const { detected, hasBackup, autoPortable, localizationHint } = language;
+  const primary = <ClientLanguageAction client={client} actions={actions} switching={switching}
+    language={language} done={stepState === "done"} />;
   const backupPending = isBackupPending(client, scan);
   const locale = actions.packLocales?.[client];
   const targetLocale = locale && locale !== "zh-CN"
@@ -55,18 +55,7 @@ export function ClientLocalizationCard({
     : [];
 
   if (stepState === "done") {
-    const doneMoreItems: StepMoreMenuItem[] = canRestore
-      ? [
-          {
-            id: "relocalize",
-            label: "重新汉化",
-            description: localizationHint,
-            disabled: switching || !canLocalize,
-            onSelect: runLocalize,
-          },
-          ...packMenuItem,
-        ]
-      : packMenuItem;
+    const doneMoreItems = [...languageMenu(language, switching), ...packMenuItem];
 
     return (
       <section
@@ -83,26 +72,7 @@ export function ClientLocalizationCard({
             {localizationHint ? <span className="inline-tip text-warn">{localizationHint}</span> : targetLocale}
           </div>
           <div className="step-inline-actions">
-            {canRestore ? (
-              <BusyButton
-                busyKey={`${client}:Restore`}
-                className="btn step-inline-btn"
-                disabled={switching}
-                onAction={() => handleRestore(client, asarPath, installRoot)}
-              >
-                一键还原
-              </BusyButton>
-            ) : (
-              <BusyButton
-                busyKey={busyKey}
-                className="btn step-inline-btn"
-                disabled={switching || !canLocalize}
-                title={localizationHint}
-                onAction={runLocalize}
-              >
-                重新汉化
-              </BusyButton>
-            )}
+            {primary}
             {doneMoreItems.length > 0 && (
               <StepMoreMenu
                 ariaLabel="更多汉化操作"
@@ -144,19 +114,7 @@ export function ClientLocalizationCard({
 
         {detected && (
           <div className="step-inline-actions">
-            {referenceClient ? (
-              <ChineseReference key={referenceClient} client={referenceClient} locale={locale} className="btn btn-primary step-cta-btn" />
-            ) : (
-              <BusyButton
-                busyKey={busyKey}
-                className="btn btn-primary step-cta-btn"
-                disabled={switching || !canLocalize}
-                title={localizationHint}
-                onAction={runLocalize}
-              >
-                {switchToPortable ? "切换到便携版" : "一键汉化"}
-              </BusyButton>
-            )}
+            {primary}
             {packMenuItem.length > 0 && (
               <StepMoreMenu
                 ariaLabel="更多汉化操作"

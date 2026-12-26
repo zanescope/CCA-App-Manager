@@ -5,6 +5,9 @@ use crate::coordinator::{OperationCoordinator, RegisteredPortableEntry};
 #[derive(ts_rs::TS, Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeTrackSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capability: Option<ClientCapabilityDescriptor>,
     pub claude: ClaudeInstallation,
     pub claude_install_options: Vec<ClaudeInstallOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +236,7 @@ pub(super) fn select(
     store_roots.extend(originally_detected_claude_msix_root);
     Selection {
         snapshot: ClaudeTrackSnapshot {
+            capability: None,
             claude,
             claude_install_options,
             claude_msix_install_root,
@@ -353,6 +357,11 @@ pub(crate) fn scan_claude_track(
             });
         }
     }
+    snapshot.capability = Some(capabilities::claude(
+        std::env::consts::OS,
+        &snapshot.claude,
+        &snapshot.claude_install_options,
+    ));
     Ok(snapshot)
 }
 

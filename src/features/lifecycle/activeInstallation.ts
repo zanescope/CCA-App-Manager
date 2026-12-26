@@ -1,4 +1,5 @@
 import type { AllAppsScanReport } from "../../shared/ipc";
+import { clientCapabilities } from "../../shared/clientCapabilities";
 import type { ClientKey } from "../localization/clientMetadata";
 
 // The native scanner resolves the installation. A webview must never invent a
@@ -19,7 +20,8 @@ export function activeInstallation(scan: AllAppsScanReport | null, client: Clien
     label: active.installKind === "portable" ? "便携版" : active.label,
     multiple: (options?.length ?? 0) > 1,
     // Scope-less vendor installers cannot choose between two installations.
-    ambiguousInstaller: scan.os === "windows" && client === "antigravity" && (options?.length ?? 0) > 1,
+    ambiguousInstaller: clientCapabilities(scan, client)?.ambiguousInstaller ??
+      (scan.os === "windows" && client === "antigravity" && (options?.length ?? 0) > 1),
   } as const;
 }
 

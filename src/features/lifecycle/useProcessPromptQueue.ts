@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import type { StatusNoticeOptions } from "../../app/useWorkbench";
 import { useOptionalBusyStore } from "../../shared/BusyButton";
-import { closeAppProcesses } from "../../shared/ipc";
+import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
 import {
   extractRunningProcessNames,
   formatFailureBanner,
@@ -109,7 +109,7 @@ export function useProcessPromptQueue(deps: {
       beginBusy(retryScope);
       try {
         try {
-          await closeAppProcesses(current.client, current.installRoot);
+          await closeConfirmedProcesses(current);
           void refreshAuditLogs(() => true);
         } catch (closeErr) {
           setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr), {

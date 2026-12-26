@@ -13,7 +13,8 @@ import {
   isBackgroundOnlyProcessError,
   parseStatusBanner,
 } from "../shared/errorCopy";
-import { closeAppProcesses, type AllAppsScanReport } from "../shared/ipc";
+import type { AllAppsScanReport } from "../shared/ipc";
+import { closeConfirmedProcesses } from "../shared/closeConfirmedProcesses";
 import { maskSensitive } from "../shared/privacy";
 
 export interface ToastCloseRequest {
@@ -215,7 +216,7 @@ export function useToastProcessClose(deps: {
     dismissNotice(current.source, current.message);
     const runClose = async () => {
       try {
-        await closeAppProcesses(current.prompt.client, current.prompt.installRoot);
+        await closeConfirmedProcesses(current.prompt);
         publishNotice(
           "process-close",
           `已关闭 ${current.prompt.clientName}，现在可以重试刚才的操作。`,

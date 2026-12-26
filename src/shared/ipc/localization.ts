@@ -39,6 +39,7 @@ export async function scanAllApps(
 ): Promise<AllAppsScanReport> {
   if (!isTauriRuntime()) {
     return {
+      capabilities: [],
       scannedAt: new Date().toISOString(),
       os: "browser-preview",
       arch: "x86_64",

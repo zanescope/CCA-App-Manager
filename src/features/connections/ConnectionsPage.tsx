@@ -27,7 +27,7 @@ import { privacyShortcut } from "../../app/useDesktopShortcuts";
 import { EyeIcon, RefreshIcon } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
-import { RunningProcessDialog } from "../localization/RunningProcessDialog";
+import { ProcessCloseSource } from "../../app/ProcessCloseController";
 import "./connections.css";
 
 function isSwitchImport(request: PageProps["pendingImport"]): request is SwitchImport {
@@ -736,7 +736,7 @@ function ConnectionPanel({
           onImported={(ids) => void vm.syncProfiles([], ids, false)}
         />
       )}
-      <RunningProcessDialog
+      <ProcessCloseSource
         prompt={vm.exitPrompt}
         onCancel={vm.dismissExitPrompt}
         onConfirm={vm.closeAndContinue}

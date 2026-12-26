@@ -196,6 +196,10 @@ export function useLifecycle({
       generation,
       scan: {
         ...scan,
+        capabilities: [
+          ...(scan.capabilities ?? []).filter(entry => entry.app !== "claude"),
+          ...(snapshot.capability ? [snapshot.capability] : []),
+        ],
         claude,
         claudeInstallOptions: snapshot.claudeInstallOptions,
         claudeMsixPackageVersion: snapshot.claudeMsixPackageVersion,

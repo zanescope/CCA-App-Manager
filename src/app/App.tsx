@@ -11,7 +11,7 @@ import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { isMacOs } from "../features/localization/clientMetadata";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
-import { RunningProcessDialog } from "../features/localization/RunningProcessDialog";
+import { ProcessCloseController, ProcessCloseSource } from "./ProcessCloseController";
 import { UnverifiedVersionDialog } from "../features/localization/UnverifiedVersionDialog";
 import { SidebarAppManagementPage } from "../features/localization/SidebarAppManagementPage";
 import { VersionManagementPage } from "../features/updates/VersionManagementPage";
@@ -32,7 +32,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <FlavorProvider>
-        <Workbench />
+        <ProcessCloseController><Workbench /></ProcessCloseController>
       </FlavorProvider>
     </ErrorBoundary>
   );
@@ -421,7 +421,7 @@ function Workbench() {
         onRequestCloseClient={handleRequestToastClose}
       />
 
-      <RunningProcessDialog
+      <ProcessCloseSource
         prompt={
           lifecycle.runningProcessPrompt ??
           localization.runningProcessPrompt ??

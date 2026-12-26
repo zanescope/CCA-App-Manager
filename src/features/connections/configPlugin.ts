@@ -1,5 +1,6 @@
 import { useSyncExternalStore, type RefObject } from "react";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
+import { clientCapabilities } from "../../shared/clientCapabilities";
 import { invokeCommand, type AllAppsScanReport, type BuildFlavor } from "../../shared/ipc";
 import type { ConfigPluginAction, PortalClient } from "../../shared/ipc/generated";
 import type { LocalizationController } from "../localization/useLocalization";
@@ -106,16 +107,17 @@ export function resolveConfigPluginOption(
   if (client === "claude-desktop") {
     if (!portal.clients?.claude || !scan.claude.detected) return null;
     const asarPath = scan.claude.appAsarPath;
-    const supported = Boolean(scan.claude.installKind !== "msix-store" && asarPath);
+    const capability = clientCapabilities(scan, "claude");
+    const supported = capability?.supportsInProcessPlugin ?? Boolean(scan.claude.installKind !== "msix-store" && asarPath);
     return {
       available: true,
       supported,
-      unsupportedReason: supported
+      unsupportedReason: capability?.pluginReason ?? (supported
         ? undefined
         : scan.claude.installKind === "msix-store"
           ? scan.claudeInstallOptions?.some(o => o.installKind === "portable")
             ? "请切换到便携版安装插件" : "商店版请先创建便携副本"
-          : "未找到 Claude 应用文件，请重新检测",
+          : "未找到 Claude 应用文件，请重新检测"),
       installed: Boolean(scan.claude.portalInstalled),
       busyKey: "claude:InProcessPortal",
       onInspect: pluginInspector("claude", asarPath),
@@ -134,14 +136,15 @@ export function resolveConfigPluginOption(
     if (!portal.codexInProcessSidebar || !portal.clients?.codex ||
         portal.presentations?.codex !== "sidebar" || !scan.codex.detected) return null;
     const asarPath = scan.codex.asarPath;
-    const supported = Boolean(scan.codex.installKind === "portable" && asarPath);
+    const capability = clientCapabilities(scan, "codex");
+    const supported = capability?.supportsInProcessPlugin ?? Boolean(scan.codex.installKind === "portable" && asarPath);
     return {
       available: true,
       supported,
-      unsupportedReason: supported ? undefined : scan.codex.installKind !== "portable"
+      unsupportedReason: capability?.pluginReason ?? (supported ? undefined : scan.codex.installKind !== "portable"
         ? scan.codexInstallOptions?.some(o => o.installKind === "portable")
           ? "请切换到便携版安装插件" : "请先创建 Codex 便携副本"
-        : "未找到 Codex 应用文件，请重新检测",
+        : "未找到 Codex 应用文件，请重新检测"),
       installed: Boolean(scan.codex.portalInstalled),
       busyKey: "codex:AccountSidebar",
       onInspect: pluginInspector("codex", asarPath),
@@ -160,11 +163,12 @@ export function resolveConfigPluginOption(
   if (client === "antigravity") {
     if (!portal.clients?.antigravity || !scan.antigravity.detected) return null;
     const asarPath = scan.antigravity.asarPath;
-    const supported = Boolean(asarPath);
+    const capability = clientCapabilities(scan, "antigravity");
+    const supported = capability?.supportsInProcessPlugin ?? Boolean(asarPath);
     return {
       available: true,
       supported,
-      unsupportedReason: supported ? undefined : "未找到 Antigravity 应用文件，请重新检测",
+      unsupportedReason: capability?.pluginReason ?? (supported ? undefined : "未找到 Antigravity 应用文件，请重新检测"),
       installed: Boolean(scan.antigravity.portalInstalled),
       busyKey: "antigravity:InProcessPortal",
       onInspect: pluginInspector("antigravity", asarPath),

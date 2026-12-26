@@ -1,5 +1,4 @@
-import { useEffect, useId, useRef } from "react";
-import { ClientBrandLogo } from "../../ui/Icons";
+import { ClientConfirmation } from "./ClientConfirmation";
 import type { ClientKey } from "./clientMetadata";
 
 export interface UnverifiedVersionPrompt {
@@ -42,23 +41,6 @@ export function UnverifiedVersionDialog({
   onConfirm,
   onCancel,
 }: UnverifiedVersionDialogProps) {
-  const titleId = useId();
-  const descId = useId();
-  const confirmBtnRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!prompt) return;
-    confirmBtnRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !prompt.accepting) {
-        event.preventDefault();
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [prompt, onCancel]);
-
   if (!prompt) return null;
 
   const version = prompt.detectedVersion ?? detectedVersion ?? null;
@@ -66,78 +48,18 @@ export function UnverifiedVersionDialog({
   const { title, lead, confirmLabel, tip } = buildCopy(prompt, version);
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !accepting) {
-          onCancel();
-        }
-      }}
-    >
-      <div
-        className="modal-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={descId}
-      >
-        <div className="modal-header">
-          <div className="modal-title-group">
-            <span className="modal-emblem" aria-hidden="true">
-              <ClientBrandLogo client={client} size={18} />
-            </span>
-            <h2 id={titleId} className="modal-title">
-              {title}
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="notice-dismiss"
-            disabled={accepting}
-            onClick={onCancel}
-            aria-label="关闭对话框"
-          >
-            ×
-          </button>
-        </div>
+    <ClientConfirmation client={client} title={title} lead={lead} tip={tip}
+      busy={accepting} confirmLabel={confirmLabel} pendingLabel={`正在建立 ${clientName} 新基线…`}
+      onConfirm={onConfirm} onCancel={onCancel}>
 
-        <div id={descId} className="modal-body">
-          <p className="modal-lead">{lead}</p>
-
-          <div className="modal-process-box">
-            <span className="modal-process-label">基线变更说明</span>
-            <span>
-              {version
-                ? `当前检测版本：v${version} · 旧版本备份将完整归档保留`
-                : `${clientName} 当前版本与旧基线不同 · 旧版本备份将完整归档保留`}
-            </span>
-          </div>
-
-          <p className="inline-tip m-0">{tip}</p>
-        </div>
-
-        <div className="modal-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={accepting}
-            onClick={onCancel}
-          >
-            取消
-          </button>
-          <button
-            ref={confirmBtnRef}
-            type="button"
-            className="btn btn-primary"
-            disabled={accepting}
-            aria-busy={accepting}
-            onClick={() => void onConfirm()}
-          >
-            {accepting && <span className="btn-spinner" aria-hidden="true" />}
-            {accepting ? `正在建立 ${clientName} 新基线…` : confirmLabel}
-          </button>
-        </div>
+      <div className="modal-process-box">
+        <span className="modal-process-label">基线变更说明</span>
+        <span>
+          {version
+            ? `当前检测版本：v${version} · 旧版本备份将完整归档保留`
+            : `${clientName} 当前版本与旧基线不同 · 旧版本备份将完整归档保留`}
+        </span>
       </div>
-    </div>
+    </ClientConfirmation>
   );
 }

@@ -2,13 +2,12 @@ import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
-import { ChineseReference } from "./ChineseReference";
+import { ClientLaunchButton, ClientLanguageAction, clientMenuItems, languageMenu } from "./ClientActions";
 import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { StepMoreMenu, type StepMoreMenuItem } from "../../ui/StepMoreMenu";
-import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { clientInstallView } from "../lifecycle/clientInstallView";
 import { useInstallerVersionDialog } from "../lifecycle/InstallerCatalogSection";
@@ -61,24 +60,15 @@ export function SidebarClientHeroCard({
     clearCopied();
   }, [client, clearCopied]);
 
-  const {
-    asarPreview,
-    handleInspectAsar,
-    handleBackup,
-    handleRestore,
-    handleLaunchCodexPortable,
-    handleLaunchApp,
-  } = actions;
+  const { asarPreview, handleInspectAsar, handleBackup } = actions;
 
   const switching = useBusyAction(`${client}:TrackProtocol`).pending;
   const isCodex = client === "codex";
   const isClaude = client === "claude";
   const isAg = client === "antigravity";
 
-  const {
-    detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable, switchToPortable,
-    canLocalize, canRestore, canBackup, referenceClient, localizationHint, busyKey: localizeBusyKey, runLocalize,
-  } = localizationAction(client, scan, actions, currentCompatibility(client, scan, lifecycle?.compatibility?.report));
+  const language = localizationAction(client, scan, actions, currentCompatibility(client, scan, lifecycle?.compatibility?.report));
+  const { detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable, switchToPortable, canBackup, localizationHint } = language;
 
   const localVersion = installedClientVersion(client, scan);
   const { active, target, targetLabel, updateInfo, cached, canInstall } = clientInstallView(lifecycle, client);
@@ -109,73 +99,34 @@ export function SidebarClientHeroCard({
     ? downloadSourceLabel(activeSource, privacyMode)
     : null;
 
-  const {
-    canLaunchCodexPortable,
-    storeOriginalRootForMenu,
-    canLaunchClient,
-  } = clientLaunchInfo(client, scan, Boolean(handleLaunchApp));
+  const launch = clientLaunchInfo(client, scan, Boolean(actions.handleLaunchApp));
   const clientBusy = switching || (lifecycle?.busyByClient?.[client] ?? lifecycle?.busyAction ?? false);
-
-  const moreItems: StepMoreMenuItem[] = [];
-  if (isClaude && lifecycle && scan?.claude.appAsarPath) {
-    moreItems.push(...claudeRuntimeMenu(lifecycle.handleClaudeRuntime, lifecycle.openClaudeRuntimeDialog));
-  }
-  if (isLocalized && canRestore) {
-    moreItems.push({
-      id: "relocalize",
-      label: "重新汉化",
-      description: localizationHint,
-      disabled: switching || !canLocalize,
-      onSelect: runLocalize,
-    });
-  }
+  const extraItems: StepMoreMenuItem[] = languageMenu(language, switching);
   if (canBackup) {
-    moreItems.push({
+    extraItems.push({
       id: "backup",
       label: "备份当前版本",
       onSelect: () => handleBackup(client, asarPath, installRoot),
     });
   }
   if (autoPortable && !switchToPortable && isCodex && installRoot) {
-    moreItems.push({
+    extraItems.push({
       id: "clone-codex",
       label: "仅创建便携副本",
       onSelect: () => handleCodexPortableClone(installRoot),
     });
   }
   if (autoPortable && !switchToPortable && isClaude && installRoot && handleClaudePortableClone) {
-    moreItems.push({
+    extraItems.push({
       id: "clone-claude",
       label: "仅创建便携副本",
       onSelect: () => handleClaudePortableClone(installRoot),
     });
   }
-  if (storeOriginalRootForMenu && handleLaunchApp) {
-    moreItems.push({
-      id: "open-store-original",
-      label: isCodex ? "打开官方 MSIX 版" : "打开商店原版",
-      onSelect: () => handleLaunchApp(client, storeOriginalRootForMenu),
-    });
-  }
-  if (lifecycle?.handleOneClickInstallClient && activeSource) {
-    moreItems.push({
-      id: "reinstall",
-      label: detected ? "重新安装" : "一键下载并安装",
-      disabled: clientBusy || (!detected && !canInstall),
-      description: !detected && targetLabel ? targetLabel : undefined,
-      opensDialog: detected,
-      onSelect: () => detected ? openFromMenu(client) : lifecycle.handleOneClickInstallClient(client),
-    });
-    if (!detected) {
-      moreItems.push({
-        id: "choose-version",
-        label: "版本选择",
-        disabled: clientBusy,
-        opensDialog: true,
-        onSelect: () => openFromMenu(client),
-      });
-    }
-  }
+  const moreItems = clientMenuItems({
+    client, scan, actions, lifecycle, openFromMenu, storeRoot: launch.storeOriginalRootForMenu,
+    sidebar: { busy: clientBusy, detected, canInstall, targetLabel, extraItems },
+  });
 
   return (
     <section className={`card card-compact ${menuOpen ? "step-card--menu-open" : ""}`}>
@@ -265,53 +216,9 @@ export function SidebarClientHeroCard({
         </div>
 
         <div className="client-hero-actions">
-          {referenceClient ? (
-            <ChineseReference key={referenceClient} client={referenceClient} locale={actions.packLocales?.[client]} className="btn btn-primary btn-sm" />
-          ) : !isLocalized ? (
-            <BusyButton
-              busyKey={localizeBusyKey}
-              className="btn btn-primary btn-sm"
-              disabled={switching || !canLocalize}
-              title={localizationHint ?? (autoPortable ? "自动从 MSIX 创建可写便携副本并立即完成汉化" : undefined)}
-              onAction={runLocalize}
-            >
-              {switchToPortable ? "切换到便携版" : "一键汉化"}
-            </BusyButton>
-          ) : canRestore ? (
-            <BusyButton
-              busyKey={`${client}:Restore`}
-              className="btn btn-sm"
-              disabled={switching}
-              onAction={() => handleRestore(client, asarPath, installRoot)}
-            >
-              一键还原
-            </BusyButton>
-          ) : (
-            <BusyButton
-              busyKey={localizeBusyKey}
-              className="btn btn-sm"
-              disabled={switching || !canLocalize}
-              title={localizationHint}
-              onAction={runLocalize}
-            >
-              重新汉化
-            </BusyButton>
-          )}
-
-          {canLaunchClient && (
-            <BusyButton
-              busyKey={canLaunchCodexPortable ? "codex:LaunchCodexPortable" : `${client}:LaunchApp`}
-              className="btn btn-sm"
-              disabled={switching}
-              onAction={() =>
-                canLaunchCodexPortable
-                  ? handleLaunchCodexPortable(installRoot)
-                  : handleLaunchApp(client, installRoot)
-              }
-            >
-              打开应用
-            </BusyButton>
-          )}
+          <ClientLanguageAction client={client} actions={actions} switching={switching}
+            language={language} done={isLocalized} sidebar />
+          <ClientLaunchButton client={client} actions={actions} switching={switching} launch={launch} sidebar />
 
           {lifecycle && (
             <BusyButton

@@ -1,0 +1,42 @@
+import { ProcessCloseSource } from "../../app/ProcessCloseController";
+import type { AllAppsScanReport } from "../../shared/ipc";
+import { isCurrentHostPlatform } from "../lifecycle/clientUpdates";
+import type { LifecycleController } from "../lifecycle/useLifecycle";
+import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
+import { formatClientInstallKind, isClientLocalized, type ClientKey } from "./clientMetadata";
+import { PackUpdaterDialog } from "./PackUpdaterDialog";
+import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
+import type { LocalizationController } from "./useLocalization";
+
+export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, showRecovery, packOpen, closePack }: {
+  client: ClientKey;
+  scan: AllAppsScanReport | null;
+  privacyMode: boolean;
+  actions: LocalizationController;
+  lifecycle?: LifecycleController;
+  showRecovery: boolean;
+  packOpen: boolean;
+  closePack: () => void;
+}) {
+  return <>
+    {showRecovery && <ProcessCloseSource prompt={actions.runningProcessPrompt}
+      onConfirm={actions.confirmCloseAndContinue} onCancel={actions.dismissRunningProcessPrompt} />}
+    <PackUpdaterDialog open={packOpen} client={client} isLocalized={isClientLocalized(client, scan)}
+      privacyMode={privacyMode} activeSource={lifecycle?.activeDownloadSource} autoRoute={lifecycle?.autoRoute}
+      allSources={lifecycle?.allDownloadSources} actions={actions} onClose={closePack} />
+    {lifecycle && <ClaudeRuntimeDialog open={Boolean(lifecycle.claudeRuntimeDialogOpen)}
+      busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
+      activeCopyLabel={formatClientInstallKind("claude", scan)}
+      activeVersion={scan?.claude.appVersion ?? scan?.claudeMsixPackageVersion}
+      catalogDesktopVersion={lifecycle.fetchedCatalog?.apps.find(
+        item => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
+      )?.version ?? null}
+      lastNotice={lifecycle.claudeRuntimeNotice}
+      onRun={mode => lifecycle.handleClaudeRuntime(mode)}
+      onClose={() => lifecycle.closeClaudeRuntimeDialog?.()} />}
+    {showRecovery && <UnverifiedVersionDialog
+      prompt={actions.unverifiedVersionPrompt}
+      detectedVersion={actions.unverifiedVersionPrompt ? scan?.[actions.unverifiedVersionPrompt.client]?.appVersion : null}
+      onConfirm={actions.confirmAcceptUnverifiedVersion} onCancel={actions.dismissUnverifiedVersionPrompt} />}
+  </>;
+}

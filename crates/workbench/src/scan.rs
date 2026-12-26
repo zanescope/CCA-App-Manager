@@ -1,5 +1,7 @@
 //! Read-only installation discovery and explicit scan audit.
 
+mod capabilities;
+pub use capabilities::{ClientCapabilityDescriptor, LaunchRoute, LocalizationRoute};
 mod claude;
 pub(crate) mod macos;
 mod tracks;
@@ -160,6 +162,7 @@ fn detect_codex_relative_layout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 #[derive(ts_rs::TS, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllAppsScanReport {
+    pub capabilities: Vec<ClientCapabilityDescriptor>,
     pub scanned_at: String,
     pub os: String,
     pub arch: String,
@@ -766,6 +769,7 @@ fn scan_results_inner(
         snapshot:
             ClaudeTrackSnapshot {
                 mut claude,
+                capability: _,
                 mut claude_install_options,
                 claude_msix_install_root,
                 claude_msix_package_version,
@@ -963,6 +967,7 @@ fn scan_results_inner(
         None
     };
     let mut report = AllAppsScanReport {
+        capabilities: Vec::new(),
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -1005,6 +1010,7 @@ fn scan_results_inner(
         .zip(&targets)
         .filter_map(|(name, t)| t.as_ref().map(|_| name))
         .collect();
+    report.capabilities = capabilities::for_scan(&report);
     preview(&report, &pending);
     if !inspect_backups {
         return Ok(report);
@@ -1063,6 +1069,7 @@ fn scan_results_inner(
             }
 
             pending.retain(|name| *name != names[i]);
+            report.capabilities = capabilities::for_scan(&report);
             if !pending.is_empty() {
                 preview(&report, &pending);
             }

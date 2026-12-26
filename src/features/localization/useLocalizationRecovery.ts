@@ -8,7 +8,8 @@ import {
   isUnverifiedVersionChangeError,
   resolveFailure,
 } from "../../shared/errorCopy";
-import { acceptUnverifiedVersion, closeAppProcesses } from "../../shared/ipc";
+import { acceptUnverifiedVersion } from "../../shared/ipc";
+import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
 import type { RunningProcessPrompt } from "./RunningProcessDialog";
 import type { UnverifiedVersionPrompt } from "./UnverifiedVersionDialog";
@@ -138,7 +139,7 @@ export function useLocalizationRecovery({
       const { client } = action;
       if (request.kind === "process") {
         try {
-          await closeAppProcesses(client, action.installRoot);
+          await closeConfirmedProcesses(request.prompt);
           void refreshAuditLogs?.();
         } catch (err) {
           const message = formatFailureBanner(`关闭 ${CLIENT_DISPLAY_NAMES[client]} 失败`, err);

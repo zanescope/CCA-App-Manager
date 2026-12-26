@@ -1,4 +1,5 @@
 import type { LocalizationController } from "./useLocalization";
+import { clientCapabilities } from "../../shared/clientCapabilities";
 import type { AllAppsScanReport, ClientCompatibility, CodexLocalizeResult, CompatibilityReport, TargetApp } from "../../shared/ipc";
 
 export type ClientKey = TargetApp;
@@ -107,6 +108,8 @@ export function firstDetectedClient(scan: AllAppsScanReport | null): ClientKey {
 
 export function needsPortableCopy(client: ClientKey, scan: AllAppsScanReport | null): boolean {
   if (!scan) return false;
+  const route = clientCapabilities(scan, client)?.localizationRoute;
+  if (route) return route === "createPortable" || route === "selectPortable";
   if (client === "codex") return Boolean(scan.codex.portableRecommended);
   if (client === "claude") return scan.os === "windows" && scan.claude.installKind === "msix-store";
   return false;
@@ -125,6 +128,7 @@ export function isClientLocalized(client: ClientKey, scan: AllAppsScanReport | n
 
 export function localizationTarget(client: ClientKey, scan: AllAppsScanReport | null) {
   const info = scan?.[client];
+  const capability = clientCapabilities(scan, client);
   const detected = Boolean(info?.detected);
   const installRoot = info?.installRoot ?? null;
   const asarPath = client === "claude"
@@ -133,11 +137,12 @@ export function localizationTarget(client: ClientKey, scan: AllAppsScanReport | 
   const autoPortable = needsPortableCopy(client, scan);
   const hasBackup = Boolean(info?.hasBackup);
   const isLocalized = isClientLocalized(client, scan);
-  const canBackup = detected && Boolean(asarPath) && !autoPortable && info?.installKind !== "msix-store";
+  const canBackup = capability?.canBackup ?? (detected && Boolean(asarPath) && !autoPortable && info?.installKind !== "msix-store");
   return {
     detected, installRoot, asarPath, autoPortable, hasBackup, isLocalized, canBackup,
-    canLocalize: detected && Boolean(autoPortable ? installRoot : asarPath),
-    canRestore: canBackup && hasBackup && isLocalized,
+    capability,
+    canLocalize: capability ? capability.localizationRoute !== "unavailable" : detected && Boolean(autoPortable ? installRoot : asarPath),
+    canRestore: capability?.canRestore ?? (canBackup && hasBackup && isLocalized),
   };
 }
 
@@ -149,7 +154,8 @@ export function localizationAction(
   const name = CLIENT_DISPLAY_NAMES[client];
   // MSIX is immutable. Never clone into an existing portable directory or
   // silently patch a different version when the user selected the original.
-  const switchToPortable = Boolean(autoPortable && scan?.[`${client}InstallOptions`]?.some(
+  const switchToPortable = target.capability ? target.capability.localizationRoute === "selectPortable" :
+    Boolean(autoPortable && scan?.[`${client}InstallOptions`]?.some(
     option => option.installKind === "portable" && !option.active,
   ));
   const busyKey = switchToPortable ? `${client}:TrackProtocol` : autoPortable ? `${client}:${name}PortableClone` : `${client}:Localize${name}`;
@@ -178,7 +184,7 @@ export function localizationAction(
       ? client === "antigravity" ? "优先使用应用内语言设置" : "保留原版，可离线查词"
       : blocked
     ? "当前版本汉化受限，请查看「版本兼容性」"
-    : unsupported ? "当前版本暂不支持汉化" : undefined;
+    : unsupported ? "当前版本暂不支持汉化" : target.detected ? target.capability?.localizationReason ?? undefined : undefined;
   return { ...target, switchToPortable, canLocalize, referenceClient, localizationHint, busyKey, runLocalize };
 }
 
@@ -191,10 +197,11 @@ export function clientLaunchInfo(
   const detected = Boolean(info?.detected);
   const installRoot = info?.installRoot ?? null;
   const isWin = scan?.os === "windows";
-  const canLaunchCodexPortable = Boolean(
+  const route = clientCapabilities(scan, client)?.launchRoute;
+  const canLaunchCodexPortable = route ? route === "codexPortable" : Boolean(
     client === "codex" && isWin && info?.installKind === "portable" && detected && installRoot,
   );
-  const canLaunchStoreOriginal = Boolean(
+  const canLaunchStoreOriginal = route ? route === "store" && hasLaunchApp : Boolean(
     (client === "claude" || client === "codex") &&
       isWin &&
       info?.installKind === "msix-store" &&
@@ -208,7 +215,7 @@ export function clientLaunchInfo(
       : client === "codex" && info?.installKind === "portable"
         ? (scan?.codexMsixInstallRoot ?? null)
         : null;
-  const canLaunchClient = Boolean(
+  const canLaunchClient = route ? canLaunchCodexPortable || (route !== "unavailable" && hasLaunchApp) : Boolean(
     detected &&
       installRoot &&
       (canLaunchCodexPortable ||

@@ -2,27 +2,16 @@ import { memo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { Select } from "../../ui/Select";
 import {
-  DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
   buildVersionDownloadSources,
   downloadSourceLabel,
   isGitHubHostedUrl,
-  resolveI18nPackRoute,
-  type DownloadSourceProfile,
 } from "../lifecycle/catalogSources";
 import { CLIENT_DISPLAY_NAMES } from "./clientMetadata";
-import { describePackSources, groupPackVersions, packSourceLabel } from "./packVersions";
-import type { LocalizationController } from "./useLocalization";
+import { groupPackVersions, packSourceLabel } from "./packVersions";
+import { usePackUpdateForm, type PackUpdateProps } from "./PackUpdateForm";
 
-export interface PackUpdaterCardProps {
-  privacyMode: boolean;
-  activeSource?: DownloadSourceProfile | null;
-  autoRoute?: boolean;
-  allSources?: DownloadSourceProfile[];
+export interface PackUpdaterCardProps extends PackUpdateProps {
   onSelectSource?: (id: string) => void;
-  actions: Pick<
-    LocalizationController,
-    "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
-  >;
   defaultExpanded?: boolean;
   embedded?: boolean;
 }
@@ -38,15 +27,9 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
   embedded = false,
 }: PackUpdaterCardProps) {
   const [showPackUpdater, setShowPackUpdater] = useState(defaultExpanded);
-  const [manifestUrlInput, setManifestUrlInput] = useState(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL);
-  const [manifestShaInput, setManifestShaInput] = useState("");
-  const { activePacks, handleRefreshActivePacks, handleSyncRemotePacks, handleClearOverridePacks } = actions;
-  const sources = describePackSources(activePacks);
-  const trimmedUrl = manifestUrlInput.trim();
-  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode, {
-    autoRoute,
-    allSources,
-  });
+  const { activePacks, handleRefreshActivePacks } = actions;
+  const form = usePackUpdateForm({ privacyMode, activeSource, autoRoute, allSources, actions }, "card");
+  const { routeLabel, mirrorPrefix, trimmedUrl } = form;
   const selectableRoutes = allSources ? buildVersionDownloadSources(allSources) : [];
   const selectedRouteId =
     activeSource && selectableRoutes.some((src) => src.id === activeSource.id)
@@ -62,9 +45,7 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
       <div className={`card-header ${showPackUpdater ? "" : "card-header-tight"}`}>
         <div className="row-wrap">
           <h3 className={embedded ? "extension-title m-0" : "card-title"}>中文词库更新</h3>
-          <span className={`status-badge ${sources.remoteCount > 0 ? "status-accent" : "status-missing"}`}>
-            {sources.label}
-          </span>
+          {form.badge}
           {routeLabel && <span className="inline-tip">线路：{routeLabel}</span>}
         </div>
         <div className="card-actions mt-0">
@@ -119,67 +100,8 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
             </div>
           )}
 
-          {privacyMode && (
-            <p className="inline-tip m-0">关闭隐私遮罩后可填写远程词库地址并同步。</p>
-          )}
-
-          <div className="pack-form-grid">
-            <label className="field">
-              <span className="pack-field-head">
-                <span>词库清单地址（HTTPS）</span>
-                {trimmedUrl !== DEFAULT_REPO_I18N_PACKS_MANIFEST_URL && !privacyMode && (
-                  <button
-                    type="button"
-                    className="btn-link-inline"
-                    onClick={() => setManifestUrlInput(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL)}
-                  >
-                    恢复本仓默认地址
-                  </button>
-                )}
-              </span>
-              <input
-                type="url"
-                className="input verify-input-sm"
-                value={privacyMode ? "https://***" : manifestUrlInput}
-                disabled={privacyMode}
-                placeholder={DEFAULT_REPO_I18N_PACKS_MANIFEST_URL}
-                onChange={(e) => setManifestUrlInput(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              预期清单 SHA-256（可选）
-              <input
-                type="text"
-                className="input mono verify-input-sm"
-                value={privacyMode ? "" : manifestShaInput}
-                disabled={privacyMode}
-                placeholder="留空则逐一校验各词库 SHA-256"
-                onChange={(e) => setManifestShaInput(e.target.value)}
-              />
-            </label>
-          </div>
-
-          <div className="card-actions mt-0">
-            <BusyButton
-              busyKey="packs:SyncRemote"
-              className="btn btn-primary btn-sm"
-              disabled={privacyMode || !trimmedUrl}
-              onAction={() =>
-                handleSyncRemotePacks(trimmedUrl, manifestShaInput.trim() || null, mirrorPrefix)
-              }
-            >
-              下载并核验词库
-            </BusyButton>
-            <BusyButton
-              busyKey="packs:ClearOverride"
-              className="btn btn-sm"
-              disabled={!sources.canClear}
-              title={sources.clearHint}
-              onAction={() => handleClearOverridePacks()}
-            >
-              清除手动覆盖
-            </BusyButton>
-          </div>
+          {form.fields}
+          <div className="card-actions mt-0">{form.sync}{form.clear}</div>
         </div>
       )}
     </section>

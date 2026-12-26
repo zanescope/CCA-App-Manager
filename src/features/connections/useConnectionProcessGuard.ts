@@ -4,7 +4,7 @@ import type { ConnectionNotice } from "./PendingImportBanner";
 import { operationError } from "./operationError";
 import { runningClient } from "./connectionFormHelpers";
 import { resolveFailure } from "../../shared/errorCopy";
-import { closeAppProcesses } from "../../shared/ipc";
+import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
 import type { Client } from "./ProviderFields";
 import type { RunningProcessPrompt } from "../localization/RunningProcessDialog";
 
@@ -53,7 +53,7 @@ export function useConnectionProcessGuard(params: {
     setExitPrompt({ ...current, closing: true });
     let stage: "close" | "check" | "retry" = "close";
     try {
-      await closeAppProcesses(current.client, current.installRoot);
+      await closeConfirmedProcesses(current);
       if (current.generation !== generation.current) return;
       stage = "check";
       const remaining = await runningClient(client);
