@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "txId": "portable-1",
+  "phase": "staging",
+  "stagingDir": "client.cca.portable-1.new",
+  "destRoot": "client",
+  "sourceRoot": "app-package",
+  "payloadRoot": "app-package/app",
+  "appVersion": "26.1120.6357.0",
+  "copiedFileCount": 0
+}

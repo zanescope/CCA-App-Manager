@@ -810,3 +810,97 @@ fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn disk_contracts_preserve_flavor_bytes_raw_actions_and_generation_one_recovery() {
+    let flavor: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/disk-v1/flavor.json"
+    ))
+    .unwrap();
+    let id = flavor["flavorId"].as_str().unwrap();
+    let hash = crate::flavor_state_id(id);
+    assert_eq!(hash, flavor["sha256"]);
+    assert_ne!(hash, crate::flavor_state_id(&id.to_ascii_lowercase()));
+    let journal: TxJournal = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/disk-v1/tx-journal.json"
+    ))
+    .unwrap();
+    let audit: AuditRecord = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/disk-v1/audit.json"
+    ))
+    .unwrap();
+    assert_eq!(journal.root_id, hash);
+    assert_eq!(journal.flavor_id, id);
+    assert_eq!(journal.state, TxState::Committing);
+    assert_eq!(audit.action, journal.action);
+    assert_eq!(
+        serde_json::to_value(audit).unwrap()["action"],
+        "claude-claude-portal-install"
+    );
+    assert_eq!(
+        serde_json::to_value(journal).unwrap()["action"],
+        "claude-claude-portal-install"
+    );
+    let legacy: super::portable::PortableStagingRecord = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/disk-v1/portable-staging.json"
+    ))
+    .unwrap();
+    legacy.validate_for_recovery().unwrap();
+    assert!(!legacy.registered && !legacy.audit_committed);
+    let backup: BackupSetManifest = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/disk-v1/backup.json"
+    ))
+    .unwrap();
+    assert_eq!(backup.schema_version, 1);
+    assert_eq!(
+        backup.files[0].original_sha256,
+        tx_engine::sha256_hex(b"stock fixture")
+    );
+    assert_eq!(serde_json::to_value(backup).unwrap()["schemaVersion"], 1);
+}
+
+#[test]
+fn historical_sidebar_marker_readers_preserve_all_three_generations() {
+    use adapter_codex::account_portal::installed_sidebar_info;
+    use asar_core::fixture::AsarFixtureBuilder;
+    let dir = tempfile::tempdir().unwrap();
+    let webview = "5609ffc31be92c3fea3193bec625386595bdb74b84c48916c096d6ebe191c578";
+    for (schema, marker, version, renderer) in [
+        (
+            1,
+            include_str!("../../../../tests/fixtures/disk-v1/marker1.json"),
+            "26.1120.6357.0",
+            None,
+        ),
+        (
+            2,
+            include_str!("../../../../tests/fixtures/disk-v1/marker2.json"),
+            "26.1123.13983.0",
+            Some(webview),
+        ),
+        (
+            3,
+            include_str!("../../../../tests/fixtures/disk-v1/marker3.json"),
+            "26.1218.42203",
+            None,
+        ),
+    ] {
+        let path = dir.path().join(format!("stock-{schema}.asar"));
+        AsarFixtureBuilder::new()
+            .add_text(".vite/build/cca-account-portal.cjs", "module.exports = {};")
+            .add_text(".vite/build/cca-account-portal-install-v1.json", marker)
+            .add_text(
+                ".vite/build/main-3.js",
+                "require('./cca-account-portal.cjs');",
+            )
+            .write_to_disk(&path)
+            .unwrap();
+        let info = installed_sidebar_info(&path, renderer).unwrap().unwrap();
+        assert_eq!(info.schema_version, schema);
+        assert_eq!(info.version, version);
+        assert!(info.main_chunk.is_some());
+        if schema == 2 {
+            assert!(installed_sidebar_info(&path, None).is_err());
+        }
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "txId": "claude-portal-install-1",
+  "rootId": "537b959381edf178b35361dc7968e79f6004ac8a092f886fd9c3c847a5ad096d",
+  "app": "claude",
+  "action": "claude-claude-portal-install",
+  "note": "fixture",
+  "schemaVersion": 1,
+  "flavorId": "Fixture-Aa",
+  "state": "COMMITTING",
+  "auditCommitted": false,
+  "tempCleaned": false,
+  "backupStateSynced": false,
+  "createdAt": "2026-10-09T10:04:12Z",
+  "updatedAt": "2026-10-09T10:04:12Z",
+  "files": []
+}

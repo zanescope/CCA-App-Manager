@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "backupId": "backup-1",
+  "rootId": "537b959381edf178b35361dc7968e79f6004ac8a092f886fd9c3c847a5ad096d",
+  "app": "codex",
+  "appVersion": "26.1120.6357.0",
+  "baselineProvenance": "recorded-local-initial-baseline",
+  "signatureStatus": "unsignedOrUnverified",
+  "createdAt": "2026-10-09T10:04:12Z",
+  "archived": false,
+  "unpackedTreeDigest": null,
+  "files": [
+    {
+      "role": "primary_asar",
+      "relativePath": "resources/app.asar",
+      "originalSha256": "3f4ed14e319cae1fe32c2f4bdf46f0bb7302e62942268cfe254d3caa7cbbaf57",
+      "storedFilename": "app.asar"
+    }
+  ],
+  "lastPatchedFiles": {}
+}
