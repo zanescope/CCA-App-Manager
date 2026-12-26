@@ -470,16 +470,50 @@ mod win_lnk {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows_core::{Interface, HSTRING, PCWSTR};
 
-    struct ComGuard(bool);
+    // ShellLink's in-process handlers must not race apartment teardown on
+    // another worker. Serialize from before CoInitializeEx until *after*
+    // the interfaces are released and CoUninitialize has returned.
+    static SHELL_LINK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ComGuard {
+        initialized: bool,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
     impl ComGuard {
         fn init() -> Result<Self, WorkbenchError> {
+            use std::sync::TryLockError;
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut delay = Duration::from_millis(1);
+            let serial = loop {
+                match SHELL_LINK.try_lock() {
+                    Ok(lock) => break lock,
+                    Err(TryLockError::Poisoned(err)) => break err.into_inner(),
+                    Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(Duration::from_millis(25));
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        return Err(WorkbenchError::new(
+                            crate::ErrorCode::OperationBusy,
+                            "Windows 正在处理快捷方式，请稍后重试。",
+                        ));
+                    }
+                }
+            };
             // SAFETY: Standard per-thread STA COM initialization for IShellLinkW.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_ok() {
-                Ok(Self(true))
+                Ok(Self {
+                    initialized: true,
+                    _serial: serial,
+                })
             } else if hr == RPC_E_CHANGED_MODE {
                 // Thread already initialized COM in MTA; IShellLinkW still works, do not uninit.
-                Ok(Self(false))
+                Ok(Self {
+                    initialized: false,
+                    _serial: serial,
+                })
             } else {
                 Err(WorkbenchError::unknown(format!(
                     "初始化 Windows COM 快捷方式接口失败：{hr:?}"
@@ -489,7 +523,7 @@ mod win_lnk {
     }
     impl Drop for ComGuard {
         fn drop(&mut self) {
-            if self.0 {
+            if self.initialized {
                 // SAFETY: Matches successful CoInitializeEx on this thread.
                 unsafe { CoUninitialize() };
             }
@@ -560,6 +594,33 @@ mod win_lnk {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_shell_link_roundtrips_keep_separate_targets() {
+        let base = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let dir = base.path().join(format!("shortcut-{index}"));
+                fs::create_dir(&dir).unwrap();
+                let exe = dir.join("Client.exe");
+                fs::write(&exe, b"fixture").unwrap();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let shortcut = dir.join("Client.lnk");
+                    barrier.wait();
+                    for _ in 0..6 {
+                        win_lnk::write_lnk(&shortcut, &exe, "", &dir, &exe, "Fixture").unwrap();
+                        let target = win_lnk::read_lnk_target(&shortcut).unwrap();
+                        assert_eq!(
+                            fs::canonicalize(target).unwrap(),
+                            exe.canonicalize().unwrap()
+                        );
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn shortcuts_backup_preexisting_retarget_and_restore_byte_for_byte() {
