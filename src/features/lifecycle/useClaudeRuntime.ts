@@ -28,6 +28,7 @@ export function useClaudeRuntime({
   endBusy: (scope: "claude") => void;
   setStatusMessage: (message: string, options?: StatusNoticeOptions) => void;
 }) {
+  const attempted = useRef<string | null>(null);
   const [tracked, setTracked] = useState(storedInstall);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [lastNotice, setLastNotice] = useState<string | null>(null);
@@ -42,7 +43,8 @@ export function useClaudeRuntime({
 
   function afterInstall(expected: string, waitForScan = false) {
     waitingForScan.current = waitForScan ? scan : null;
-    remember({ expected });
+    attempted.current = null;
+    setTracked({ expected });
   }
 
   async function handleClaudeRuntime(mode: Mode = "prepare") {
@@ -99,8 +101,12 @@ export function useClaudeRuntime({
     if (!scan || scan === waitingForScan.current || !asarPath || !version || busy.current) return;
     if (tracked.expected) {
       if (![version, scan.claudeMsixPackageVersion].some(v => (compareVersions(v, tracked.expected) ?? -1) >= 0)) return;
-    } else if (!tracked.prepared || tracked.prepared === version) return;
-    remember({}); // Do not loop on a failed or cancelled download.
+    } else if (!tracked.prepared || (compareVersions(version, tracked.prepared) ?? 0) <= 0) return;
+    // Failed transfers are not receipts. Keep the last successful version on disk
+    // and suppress repeated automatic attempts on the same physical copy in memory.
+    const attempt = JSON.stringify([asarPath, version]);
+    if (attempted.current === attempt) return;
+    attempted.current = attempt;
     void handleClaudeRuntime();
   }, [scan, asarPath, version, tracked]);
 

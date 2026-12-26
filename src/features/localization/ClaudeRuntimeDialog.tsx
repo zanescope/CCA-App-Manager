@@ -1,3 +1,4 @@
+import { compareVersions } from "../lifecycle/clientUpdates";
 import { useId } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { parseStatusBanner } from "../../shared/errorCopy";
@@ -51,7 +52,7 @@ export function ClaudeRuntimeDialog({
           <span className="inline-tip">（与终端独立使用的 Claude Code CLI 互不影响）</span>
         </p>
 
-        {activeVersion && catalogDesktopVersion && activeVersion !== catalogDesktopVersion && (
+        {activeVersion && catalogDesktopVersion && (compareVersions(catalogDesktopVersion, activeVersion) ?? 0) > 0 && (
           <div className="inline-tip text-warn" role="status">
             当前副本为 v{activeVersion}，下载源最新清单为 v{catalogDesktopVersion}；若旧版组件直连官方源较慢，可先将当前副本更新或切换到新版。
           </div>

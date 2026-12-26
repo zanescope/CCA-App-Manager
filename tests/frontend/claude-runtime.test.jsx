@@ -156,3 +156,20 @@ test("single menu entry opens self-explanatory ClaudeRuntimeDialog with primary 
     export: false,
   }));
 });
+
+test("a failed upgrade preserves the last successfully prepared runtime", async () => {
+  const key = "cca.claudeDesktop.runtime.v1";
+  localStorage.setItem(key, JSON.stringify({ prepared: "1.0.0" }));
+  prepareClaudeRuntime.mockRejectedValueOnce(new Error("offline"));
+  await render(detected("2.0.0"));
+  expect(prepareClaudeRuntime).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(localStorage.getItem(key))).toEqual({ prepared: "1.0.0" });
+  await render(detected("2.0.0"));
+  expect(prepareClaudeRuntime).toHaveBeenCalledTimes(1);
+});
+
+test.each(["19.2", "19.3.0.0"])("runtime prompt only suggests an actual upgrade from 19.3 to %s", async catalogDesktopVersion => {
+  await render(detected("19.3"), { dialog: true, catalogDesktopVersion });
+  await act(async () => runtime.openClaudeRuntimeDialog());
+  expect(document.querySelector('[role="dialog"]').textContent).not.toContain("下载源最新清单");
+});
