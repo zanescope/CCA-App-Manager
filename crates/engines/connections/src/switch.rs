@@ -174,6 +174,11 @@ fn mask_saved_key_hint(raw: &str) -> Option<String> {
 }
 
 impl ConnectionEngine<'_> {
+    /// Match portal state to a physical client home, including after a switch.
+    pub fn portal_home_id(&self, home: &Path, client: Client) -> Result<String> {
+        Ok(Scope::new(self.shared, home, client)?.id)
+    }
+
     // Observe an existing lock without creating a state directory, a lock
     // file or owner metadata. Every publication creates this lock first.
     fn acquire_read_lock(&self, scope: &Scope) -> Result<Option<fs::File>> {
@@ -209,11 +214,17 @@ impl ConnectionEngine<'_> {
                 return Ok(Some(Slot::Official));
             }
             let Some(saved) = saved else { return Ok(None) };
-            let route = if scope.client == Client::Codex {
-                profiles::codex_probe_route(live.get("config.toml").and_then(Option::as_deref))
-            } else {
-                profiles::antigravity_probe_route(&live)
-            };
+            if scope.client == Client::Antigravity {
+                return Ok(saved.gateway_edit(&live).ok().map(|edit| {
+                    if edit.enabled {
+                        Slot::Provider
+                    } else {
+                        Slot::Official
+                    }
+                }));
+            }
+            let route =
+                profiles::codex_probe_route(live.get("config.toml").and_then(Option::as_deref));
             return Ok(route
                 .ok()
                 .flatten()

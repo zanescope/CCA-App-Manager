@@ -1,5 +1,54 @@
 use super::*;
 
+pub(in crate::switch) struct GatewayEdit {
+    protected: bool,
+    pub(in crate::switch) enabled: bool,
+    has_key_field: bool,
+}
+
+impl Saved {
+    /// A host-side switch to OAuth may disable or remove the live projection
+    /// without changing the saved receipt. Never infer protection from user bytes.
+    pub(in crate::switch) fn gateway_edit(&self, files: &ProfileFiles) -> Result<GatewayEdit> {
+        let route = profiles::antigravity_probe_route(&self.applied)?.ok_or(Error::Conflict)?;
+        if !route.matches_profile(Client::Antigravity, &self.profile)
+            || route
+                .token
+                .as_ref()
+                .is_some_and(|key| key.as_str() != self.key)
+        {
+            return Err(Error::Conflict);
+        }
+        let current = profiles::antigravity_portal_identity(files)?;
+        let mut edit = GatewayEdit {
+            protected: route.token.is_none(),
+            enabled: false,
+            has_key_field: false,
+        };
+        let Some(gateway) = current.get("gateway").filter(|value| !value.is_null()) else {
+            return Ok(edit);
+        };
+        let expected = profiles::antigravity_portal_identity(&self.applied)?;
+        let applied = &expected["gateway"];
+        edit.enabled = gateway["enabled"].as_bool().ok_or(Error::Conflict)?;
+        for field in ["url", "wireProtocol", "customHeaders"] {
+            if (edit.enabled || gateway.get(field).is_some())
+                && gateway.get(field) != applied.get(field)
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if let Some(value) = gateway.get("apiKey") {
+            let key = value.as_str().ok_or(Error::Conflict)?;
+            if !key.trim().is_empty() && key != self.key {
+                return Err(Error::Conflict);
+            }
+            edit.has_key_field = true;
+        }
+        Ok(edit)
+    }
+}
+
 // Bind edits to the selected credential and routing fields, while using the
 // newest file bytes as the actual transaction preimage.
 impl ConnectionEngine<'_> {
@@ -170,7 +219,9 @@ impl ConnectionEngine<'_> {
             library.portal_row(&saved).ok_or(Error::Conflict)?
         };
         self.endpoints.check(&row.profile)?;
-        if live {
+        if live && scope.client == Client::Antigravity {
+            saved.gateway_edit(&files)?;
+        } else if live {
             let mut preview = files;
             profiles::replace_portal_key(scope.client, &mut preview, &saved.profile, &saved.key)?;
         } else {
@@ -264,22 +315,27 @@ impl ConnectionEngine<'_> {
         if self.portal_binding(scope, &active, &current)? != target.binding {
             return Err(Error::Conflict);
         }
-        let projected = scope.client == Client::Antigravity
-            && profiles::antigravity_probe_route(&current)?
-                .is_some_and(|route| route.token.is_none())
-            && profiles::antigravity_probe_route(&saved.applied)?
-                .is_some_and(|route| route.token.is_none());
         let mut desired = current.clone();
-        profiles::replace_portal_key(scope.client, &mut desired, &saved.profile, key)?;
+        let gateway = if scope.client == Client::Antigravity {
+            let edit = saved.gateway_edit(&current)?;
+            if edit.enabled || edit.has_key_field {
+                project_gateway_key(&mut desired, key, edit.protected)?;
+            }
+            Some(edit)
+        } else {
+            profiles::replace_portal_key(scope.client, &mut desired, &saved.profile, key)?;
+            None
+        };
         // The WAL needs the newest bytes; the saved receipt must not learn
         // unrelated user edits made since the original switch.
         profiles::replace_portal_key(scope.client, &mut saved.applied, &saved.profile, key)?;
-        if projected {
-            project_gateway_key(&mut desired, key, true)?;
+        if gateway.as_ref().is_some_and(|edit| edit.protected) {
             project_gateway_key(&mut saved.applied, key, true)?;
         }
         if &saved.profile != profile {
-            profiles::replace_portal_models(scope.client, &mut desired, profile)?;
+            if gateway.is_none_or(|edit| edit.enabled) {
+                profiles::replace_portal_models(scope.client, &mut desired, profile)?;
+            }
             profiles::replace_portal_models(scope.client, &mut saved.applied, profile)?;
             saved.profile = profile.clone();
         }

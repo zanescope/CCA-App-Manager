@@ -783,13 +783,7 @@ impl<'a> ConnectionEngine<'a> {
         }
         self.endpoints.check(&saved.profile)?;
         let current = scope.read_profiles()?;
-        let route = profiles::antigravity_probe_route(&current)?.ok_or(Error::Conflict)?;
-        if !route.matches_profile(Client::Antigravity, &saved.profile)
-            || route
-                .token
-                .as_ref()
-                .is_some_and(|k| k.as_str() != saved.key)
-        {
+        if !saved.gateway_edit(&current)?.enabled {
             return Err(Error::Conflict);
         }
         let mut desired = current.clone();

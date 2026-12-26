@@ -59,9 +59,16 @@ fn client_dir(client: Client) -> &'static str {
         Client::Antigravity => "connection-antigravity",
     }
 }
+fn has_thread_sync(dir: &Path, client: Client) -> Result<bool> {
+    Ok(client == Client::Codex && safe(&dir.join("thread-sync.json"))?.try_exists()?)
+}
+
 /// Called under the same profile lock by writers of shared client configuration.
 pub fn require_no_pending_switch(home_state_dir: &Path, client: Client) -> Result<()> {
     let dir = home_state_dir.join(client_dir(client));
+    if has_thread_sync(&dir, client)? {
+        return Err(Error::Pending);
+    }
     for name in ["pending.json", "library-publish.json"] {
         if safe(&dir.join(name))?.try_exists()? {
             return Err(Error::Pending);
@@ -99,8 +106,7 @@ impl Scope {
         Ok(safe(&self.dir.join("pending.json"))?.try_exists()?)
     }
     pub fn has_thread_sync(&self) -> Result<bool> {
-        Ok(self.client == Client::Codex
-            && safe(&self.dir.join("thread-sync.json"))?.try_exists()?)
+        has_thread_sync(&self.dir, self.client)
     }
     pub fn active(&self) -> Result<Active> {
         let Some(bytes) = read(&self.dir.join("current.json"))? else {
@@ -403,10 +409,12 @@ impl Intent {
         let now = profiles::antigravity_portal_identity(live)?;
         let mut merged = live.clone();
         if now == profiles::antigravity_portal_identity(&self.before)? {
-            let expected =
-                profiles::antigravity_probe_route(&self.after)?.ok_or(Error::Conflict)?;
-            if !expected.matches_profile(Client::Antigravity, &saved.profile) {
-                return Err(Error::Conflict);
+            saved.gateway_edit(&self.after)?;
+            if now == profiles::antigravity_portal_identity(&self.after)? {
+                // Protected key-only rotations need no write to the host's config.
+                self.before = live.clone();
+                self.after = live.clone();
+                return Ok(());
             }
             let mut current: serde_json::Value =
                 decode(live["config.json"].as_deref().ok_or(Error::Conflict)?)?;
@@ -415,7 +423,9 @@ impl Intent {
                     .as_deref()
                     .ok_or(Error::Conflict)?,
             )?;
-            current["gateway"] = desired["gateway"].clone();
+            if let Some(gateway) = desired.get("gateway") {
+                current["gateway"] = gateway.clone();
+            }
             if let Some(models) = desired.get("models") {
                 current["models"] = models.clone();
             }

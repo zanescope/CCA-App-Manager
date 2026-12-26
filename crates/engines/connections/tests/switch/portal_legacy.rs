@@ -99,6 +99,102 @@ fn projected_gateway_never_persists_a_second_plaintext_key_and_is_reversible() {
 }
 
 #[test]
+fn portal_key_rotation_keeps_host_selected_official_and_protected_gateway() {
+    for removed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let client = Client::Antigravity;
+        switch_with_entry(&engine, &f.home, client, &profile());
+        engine
+            .project_protected_gateway(&f.home, Slot::Provider)
+            .unwrap();
+        let path = f.home.join("config.json");
+        let mut live = json_file(&path);
+        if removed {
+            live.as_object_mut().unwrap().remove("gateway");
+        } else {
+            live["gateway"]["enabled"] = false.into();
+        }
+        fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        let target = engine.portal_key_target(&f.home, client).unwrap();
+        assert_eq!(
+            engine.portal_home_id(&f.home, client).unwrap(),
+            target.home_id()
+        );
+        live["plugins"] = serde_json::json!({"discovered":true});
+        fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        engine
+            .apply_portal_key(&f.home, client, &target, &profile(), ROTATED_KEY)
+            .unwrap();
+        assert_eq!(json_file(&path), live);
+        assert_eq!(
+            engine.status(&f.home, client).unwrap().slot,
+            Some(Slot::Official)
+        );
+        assert_eq!(
+            engine
+                .saved_provider_credentials(&f.home, client)
+                .unwrap()
+                .unwrap()
+                .2
+                .as_str(),
+            ROTATED_KEY
+        );
+        assert_eq!(
+            select_on(&engine, &f.home, client, official()),
+            Slot::Official
+        );
+        assert_eq!(json_file(&path)["plugins"], live["plugins"]);
+    }
+}
+
+#[test]
+fn portal_rotation_refuses_foreign_gateway_credentials_and_protocol_changes() {
+    for protected in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let client = Client::Antigravity;
+        switch_with_entry(&engine, &f.home, client, &profile());
+        if protected {
+            engine
+                .project_protected_gateway(&f.home, Slot::Provider)
+                .unwrap();
+        }
+        let path = f.home.join("config.json");
+        let original = json_file(&path);
+        for (field, replacement) in [
+            ("apiKey", "fixture-foreign-key"),
+            ("wireProtocol", "genai"),
+            ("url", "https://foreign.example"),
+        ] {
+            for enabled in [true, false] {
+                let mut live = original.clone();
+                live["gateway"][field] = replacement.into();
+                live["gateway"]["enabled"] = enabled.into();
+                fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+                assert!(matches!(
+                    engine.portal_key_target(&f.home, client),
+                    Err(ConnectionError::Conflict)
+                ));
+                if enabled {
+                    assert_eq!(engine.status(&f.home, client).unwrap().slot, None);
+                    assert!(!engine.list_provider_profiles(&f.home, client).unwrap()[0].is_active);
+                    assert!(matches!(
+                        engine.project_native_gateway(&f.home, Slot::Provider),
+                        Err(ConnectionError::Conflict)
+                    ));
+                }
+                assert_eq!(json_file(&path), live);
+            }
+        }
+    }
+}
+
+#[test]
 fn interrupted_single_thread_reconciles_the_header_without_losing_later_turns() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
@@ -124,6 +220,10 @@ fn interrupted_single_thread_reconciles_the_header_without_losing_later_turns() 
         "version":1,"phase":"header","database":"state_5.sqlite","relative":"sessions/one.jsonl","tag":"history-test",
         "change":{"id":id,"before":"\"openai\"","after":"\"cca_managed\""}
     })).unwrap()).unwrap();
+    assert!(matches!(
+        connections::require_no_pending_switch(&root, Client::Codex),
+        Err(ConnectionError::Pending)
+    ));
     let late = b"{\"type\":\"message\",\"text\":\"new turn\"}\n";
     fs::OpenOptions::new()
         .append(true)
@@ -136,6 +236,7 @@ fn interrupted_single_thread_reconciles_the_header_without_losing_later_turns() 
         Slot::Official
     );
     assert!(!marker.exists());
+    connections::require_no_pending_switch(&root, Client::Codex).unwrap();
     let bytes = fs::read(&path).unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("\"model_provider\":\"openai\""));
     assert!(bytes.ends_with(late));
