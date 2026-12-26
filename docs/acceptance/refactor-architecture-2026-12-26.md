@@ -198,11 +198,14 @@ Windows 九道门禁均已通过。该轮公开镜像首试网络失败，原命
 - `de49753d4b9d9868b5acfc6beea367669dd353d2` test(ipc): exercise compatibility link rejection and both new optional parameters
 - `25eddd32478cbedd7466f3faec610f34fdeebbb7` fix(windows): guard ShellLink COM lifetimes across concurrent shortcut operations
 
+## Phase 1 验收记录
+
+[组合事务、门户一致性、条款核对、分支去向与本地提交链](refactor-phase1-2026-12-27.md)
+
 ## 其余阶段的验收范围
 
 | 阶段 | 条款 | 尚需独立验收的内容 |
 | --- | --- | --- |
-| 1 | 3.1、3.4、4.2、4.3、5.1 | 三端组合归档、独立还原、插件与历史一致性、共享库、实例描述与双布局 |
 | 2 | 3.2.1、3.3、4.2、4.4、5.2 | 版本目录、否决下界、过期锁存、有限缓存、快照与回退 |
 | 3 | 3.2.2、4.2、5.2 | 语义探测、ICU 校验、受改目标安全检查、五版实包与未知构建矩阵 |
 | 4 | 2.2、4.4、5.2–5.4 | 双架构、Linux 桌面、缓存与审计性能、消费者迁移与分支清退 |
