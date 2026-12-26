@@ -51,6 +51,9 @@ pub struct AsarSummary {
     pub sample_entries: Vec<String>,
 }
 
+#[path = "overlay.rs"]
+pub mod overlay;
+
 #[derive(Debug, Clone)]
 pub struct ParsedAsar {
     source: ArchiveSource,
@@ -65,6 +68,10 @@ pub struct ParsedAsar {
 
 #[derive(Debug, Clone)]
 enum ArchiveSource {
+    Overlay {
+        stock: Arc<ParsedAsar>,
+        spec: Arc<crate::AsarPatchSpec>,
+    },
     Bytes(Arc<Vec<u8>>),
     File(Arc<Mutex<File>>),
 }
@@ -713,11 +720,16 @@ impl ParsedAsar {
         sha256_hex(self.header_json_raw.as_bytes())
     }
     pub(crate) fn file_header_identity(&self) -> Option<String> {
-        matches!(self.source, ArchiveSource::File(_)).then(|| self.header_sha256())
+        (!matches!(self.source, ArchiveSource::Bytes(_))).then(|| self.header_sha256())
     }
 
     pub fn archive_sha256(&self) -> Result<String> {
         match &self.source {
+            ArchiveSource::Overlay { stock, spec } => {
+                // Only explicit digest queries stream the virtual body. Planning
+                // a second layer never needs to materialize an intermediate ASAR.
+                Ok(crate::patcher::repack(stock, spec, &mut io::sink())?.archive_sha256)
+            }
             ArchiveSource::Bytes(bytes) => Ok(sha256_hex(bytes)),
             ArchiveSource::File(holder) => {
                 let mut file = holder
@@ -750,6 +762,20 @@ impl ParsedAsar {
                 ))
             })?;
         match &self.source {
+            ArchiveSource::Overlay { stock, spec } => {
+                let path = &entry.relative_path;
+                if let Some(payload) = spec
+                    .replacements
+                    .get(path)
+                    .or_else(|| spec.insertions.get(path))
+                {
+                    return payload.copy_to(out);
+                }
+                let original = stock
+                    .entry(path)
+                    .ok_or_else(|| AsarError::EntryNotFound(path.clone()))?;
+                stock.copy_entry(original, out)
+            }
             ArchiveSource::Bytes(bytes) => {
                 copy_verified(entry, &mut &bytes[offset..offset + entry.size], out)
             }
@@ -788,6 +814,9 @@ impl ParsedAsar {
     }
 
     pub(crate) fn verify_header_snapshot(&self) -> Result<()> {
+        if let ArchiveSource::Overlay { stock, spec } = &self.source {
+            return spec.verify_source(stock);
+        }
         if let ArchiveSource::File(holder) = &self.source {
             let mut file = holder
                 .lock()
@@ -838,6 +867,11 @@ impl ParsedAsar {
         let holder = match &self.source {
             // Immutable input was verified by parse_asar_bytes.
             ArchiveSource::Bytes(bytes) => return Ok(bytes[start..start + entry.size].to_vec()),
+            ArchiveSource::Overlay { .. } => {
+                let mut bytes = Vec::new();
+                self.copy_entry(entry, &mut bytes)?;
+                return Ok(bytes);
+            }
             ArchiveSource::File(holder) => holder,
         };
         let mut out = Vec::new();

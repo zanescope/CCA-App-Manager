@@ -29,7 +29,7 @@ pub struct AsarPayload(PayloadSource);
 pub type ReplacementSink<'a> = dyn Fn(Vec<u8>) -> Result<AsarPayload> + 'a;
 
 pub fn memory_replacement(bytes: Vec<u8>) -> Result<AsarPayload> {
-    Ok(AsarPayload(PayloadSource::Bytes(bytes)))
+    Ok(AsarPayload(PayloadSource::Bytes(Arc::new(bytes))))
 }
 
 pub fn spooled_replacements(dir: &Path) -> impl Fn(Vec<u8>) -> Result<AsarPayload> + '_ {
@@ -38,7 +38,7 @@ pub fn spooled_replacements(dir: &Path) -> impl Fn(Vec<u8>) -> Result<AsarPayloa
 
 #[derive(Debug, Clone)]
 enum PayloadSource {
-    Bytes(Vec<u8>),
+    Bytes(Arc<Vec<u8>>),
     File {
         path: PathBuf,
         size: usize,
@@ -109,7 +109,7 @@ impl AsarPayload {
         }
     }
 
-    fn copy_to(&self, out: &mut dyn Write) -> Result<()> {
+    pub(crate) fn copy_to(&self, out: &mut dyn Write) -> Result<()> {
         match &self.0 {
             PayloadSource::Bytes(bytes) => out.write_all(bytes)?,
             PayloadSource::File {
@@ -168,13 +168,17 @@ impl AsarPatchSpec {
         }
     }
     pub fn replace(&mut self, path: impl Into<String>, bytes: Vec<u8>) -> &mut Self {
-        self.replacements
-            .insert(path.into(), AsarPayload(PayloadSource::Bytes(bytes)));
+        self.replacements.insert(
+            path.into(),
+            AsarPayload(PayloadSource::Bytes(Arc::new(bytes))),
+        );
         self
     }
     pub fn insert(&mut self, path: impl Into<String>, bytes: Vec<u8>) -> &mut Self {
-        self.insertions
-            .insert(path.into(), AsarPayload(PayloadSource::Bytes(bytes)));
+        self.insertions.insert(
+            path.into(),
+            AsarPayload(PayloadSource::Bytes(Arc::new(bytes))),
+        );
         self
     }
     pub fn replace_file(&mut self, path: impl Into<String>, file: PathBuf) -> Result<&mut Self> {
@@ -349,11 +353,16 @@ enum BodyPart<'a> {
     Inserted(&'a AsarPayload),
 }
 
-fn repack(
-    source: &ParsedAsar,
-    spec: &AsarPatchSpec,
-    writer: &mut dyn Write,
-) -> Result<StagedAsarOutcome> {
+struct Layout<'a> {
+    tree: Value,
+    json: String,
+    body_len: usize,
+    parts: Vec<BodyPart<'a>>,
+    replaced_count: usize,
+    inserted_count: usize,
+}
+
+fn layout<'a>(source: &'a ParsedAsar, spec: &'a AsarPatchSpec) -> Result<Layout<'a>> {
     spec.verify_source(source)?;
     let mut header = source.header.clone();
     for path in spec.replacements.keys() {
@@ -435,6 +444,36 @@ fn repack(
             "header exceeds pickle size".into(),
         ));
     }
+    Ok(Layout {
+        tree: header,
+        json,
+        body_len: offset,
+        parts,
+        replaced_count,
+        inserted_count,
+    })
+}
+
+pub(crate) fn planned_header(
+    source: &ParsedAsar,
+    spec: &AsarPatchSpec,
+) -> Result<(usize, String, Value)> {
+    let plan = layout(source, spec)?;
+    Ok((plan.body_len, plan.json, plan.tree))
+}
+
+pub(crate) fn repack(
+    source: &ParsedAsar,
+    spec: &AsarPatchSpec,
+    writer: &mut dyn Write,
+) -> Result<StagedAsarOutcome> {
+    let Layout {
+        json,
+        parts,
+        replaced_count,
+        inserted_count,
+        ..
+    } = layout(source, spec)?;
     let header_sha256 = sha256_hex(json.as_bytes());
     let mut output = HashWriter::new(writer);
     output.write_all(&encode_asar_header(&json))?;

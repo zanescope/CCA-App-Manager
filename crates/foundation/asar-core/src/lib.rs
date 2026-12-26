@@ -18,6 +18,7 @@ pub use integrity::{
     sync_macos_plist_bytes_asar_integrity, ELECTRON_37_MACOS_SENTINEL,
     ELECTRON_MACOS_DIGEST_SLOT_LEN,
 };
+pub use parser::overlay::AsarOverlay;
 pub use parser::{
     compute_file_integrity, compute_unpacked_tree_digest, encode_asar_header, file_sha256_hex,
     open_header, parse_asar_bytes, parse_asar_file, sha256_hex, unpacked_sidecar_dir,
