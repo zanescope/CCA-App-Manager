@@ -17,7 +17,7 @@ export async function downloadWithRoutes(
   // Once any bytes exist, the native transfer retains its lock and checks all
   // authorized routes before offering a restart. This loop only retries failures
   // that reached the caller without a usable partial file.
-  const resumeMirrors = profiles.flatMap(p => p.kind === "builtin" && p.mirrorPrefix ? [p.mirrorPrefix] : []);
+  const resumeMirrors = [...new Set(profiles.flatMap(p => p.mirrorPrefix?.trim() ? [p.mirrorPrefix.trim()] : []))];
   const initial = { ...request, automaticRoutes: automatic, resumeMirrors };
   const attempts = [initial, initial];
   function add(url: string, prefix: string | null) {
@@ -33,9 +33,7 @@ export async function downloadWithRoutes(
     for (const { url } of sources) {
       if (!isGitHubHostedUrl(url)) continue;
       add(url, null);
-      for (const profile of profiles) {
-        if (profile.kind === "builtin" && profile.mirrorPrefix) add(url, profile.mirrorPrefix);
-      }
+      for (const mirror of resumeMirrors) add(url, mirror);
     }
   }
   for (const [index, attempt] of attempts.entries()) {

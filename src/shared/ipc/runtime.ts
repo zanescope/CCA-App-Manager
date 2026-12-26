@@ -37,10 +37,11 @@ export function reconcileClientCompatibility(
 export async function getManagerVersion() {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: "1.0.0",
-      platform: "windows-x64",
+      currentVersion: "",
+      platform: "preview",
+      flavorId: "default",
       defaultReleasePageUrl: MANAGER_RELEASES_URL,
-      defaultUpdateUrl: MANAGER_RELEASES_URL,
+      defaultUpdateUrl: "https://api.github.com/repos/zanescope/CCA-App-Manager/releases/latest",
     };
   }
   return invokeCommand("get_manager_version");

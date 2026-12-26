@@ -356,35 +356,21 @@ impl PortalDesktop {
     }
 
     pub(crate) fn launch_manager_installer(
-        &self,
-        file_name: &str,
-        expected_sha256: &str,
-    ) -> Result<String, IpcError> {
-        let dir = self
-            .downloads
-            .as_deref()
-            .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
-        let verified =
-            workbench::validate_verified_installer_for_execution(dir, file_name, expected_sha256)?;
+        file: &std::path::Path,
+        extension: &str,
+        dir: &std::path::Path,
+    ) -> std::io::Result<String> {
         #[cfg(windows)]
         {
-            system_shell_open_path(&verified.path, dir).map_err(|_| {
-                WorkbenchError::precondition(
-                    "未能启动管理器安装程序，请点击「打开所在目录」手动运行。",
-                )
-            })?;
+            if !matches!(extension, ".exe" | ".msi") {
+                return Err(std::io::ErrorKind::Unsupported.into());
+            }
+            system_shell_open_path(file, dir)?;
             Ok("shell-open".into())
         }
         #[cfg(not(windows))]
         {
-            let (mode, _, _) =
-                system_launch_verified_installer(&verified.path, verified.extension, dir).map_err(
-                    |_| {
-                        WorkbenchError::precondition(
-                            "未能打开管理器安装程序，请点击「打开所在目录」手动运行。",
-                        )
-                    },
-                )?;
+            let (mode, _, _) = system_launch_verified_installer(file, extension, dir)?;
             Ok(mode)
         }
     }

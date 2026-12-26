@@ -105,7 +105,8 @@ export function VersionManagementPage({
       })()
     : null;
 
-  const isCustomManagerUrlVisible = !privacyMode || !managerUpdate.isCustomUrl;
+  const canCheck = Boolean(managerUpdate.versionInfo && managerUpdate.effectiveUpdateUrl);
+  const revealOnly = managerUpdate.downloaded?.fileName.toLowerCase().endsWith(".appimage");
 
   return (
     <div className="version-mgmt-page" aria-label="版本管理">
@@ -115,7 +116,7 @@ export function VersionManagementPage({
           <div className="version-source-copy">
             <h2 className="card-title">切换下载源</h2>
             <p className="inline-tip m-0">
-              检测和下载仅使用所选来源；失败或超时不会自动切换，请手动选择其他来源重试。镜像代理由第三方提供。
+              GitHub 版本信息通过官方 API 直连查询。安装包与校验清单可使用所选第三方镜像。自定义更新清单直连。
             </p>
           </div>
           <div className="version-source-controls">
@@ -171,19 +172,19 @@ export function VersionManagementPage({
               <span className="inline-tip">
                 管理器更新地址：
                 <span className="mono">
-                  {isCustomManagerUrlVisible ? managerUpdate.effectiveUpdateUrl : "https://***"}
+                  {!canCheck ? "未配置" : privacyMode ? "https://***" : managerUpdate.effectiveUpdateUrl}
                 </span>
               </span>
               {managerUpdate.route.routeLabel && (
                 <span className="status-badge status-missing">
-                  线路：{managerUpdate.route.routeLabel}
+                  安装包线路：{managerUpdate.route.routeLabel}
                 </span>
               )}
             </div>
             <button
               type="button"
               className="btn-link-inline"
-              disabled={privacyMode}
+              disabled={privacyMode || !managerUpdate.versionInfo}
               onClick={() => setShowCustomManagerUrl((prev) => !prev)}
             >
               {showCustomManagerUrl ? "收起地址设置" : "自定义更新地址"}
@@ -208,7 +209,7 @@ export function VersionManagementPage({
                 <input
                   type="url"
                   className="input verify-input-sm"
-                  value={managerUpdate.customUpdateUrl || managerUpdate.defaultUpdateUrl}
+                  value={managerUpdate.customUpdateUrl}
                   placeholder={managerUpdate.defaultUpdateUrl}
                   spellCheck={false}
                   autoComplete="off"
@@ -224,7 +225,7 @@ export function VersionManagementPage({
             <div className="version-manager-meta">
               <span className="version-version-pill">
                 <span className="version-version-label">当前版本</span>
-                <strong className="mono">v{managerUpdate.currentVersion}</strong>
+                <strong className="mono">{managerUpdate.currentVersion ? `v${managerUpdate.currentVersion}` : "未读取"}</strong>
               </span>
               <span className="version-version-pill">
                 <span className="version-version-label">最新版本</span>
@@ -248,6 +249,7 @@ export function VersionManagementPage({
                   type="checkbox"
                   role="switch"
                   aria-label="启动时自动检查更新"
+                  disabled={!canCheck}
                   checked={managerUpdate.autoCheck}
                   onChange={(e) => managerUpdate.setAutoCheck(e.currentTarget.checked)}
                 />
@@ -262,7 +264,7 @@ export function VersionManagementPage({
             <BusyButton
               busyKey="manager:CheckUpdate"
               className="btn btn-primary btn-sm"
-              disabled={managerUpdate.checking || managerUpdate.downloading}
+              disabled={!canCheck || managerUpdate.checking || managerUpdate.downloading}
               onAction={() => managerUpdate.checkForUpdate()}
             >
               <RefreshIcon size={13} />
@@ -271,17 +273,18 @@ export function VersionManagementPage({
             <button
               type="button"
               className="btn btn-sm"
+              disabled={!managerUpdate.canOpenPage}
               onClick={() => void managerUpdate.openReleasePage()}
             >
               <ExternalLinkIcon />
-              <span>打开 GitHub 页面</span>
+              <span>打开发行页</span>
             </button>
           </div>
         </div>
 
         {managerUpdate.error && (
           <p className="inline-tip version-error-text mt-xs mb-0" role="alert">
-            {managerUpdate.error}
+            {privacyMode ? "检查管理器更新失败。" : managerUpdate.error}
           </p>
         )}
 
@@ -296,16 +299,16 @@ export function VersionManagementPage({
                   <span className="status-badge status-ok">SHA-256 通过</span>
                 </div>
                 <div className="row-wrap">
-                  <BusyButton
+                  {!revealOnly && <BusyButton
                     busyKey="manager:LaunchInstaller"
                     className="btn btn-primary btn-sm"
                     onAction={() => managerUpdate.launchDownloadedInstaller()}
                   >
-                    启动安装程序
-                  </BusyButton>
+                    启动安装程序并退出
+                  </BusyButton>}
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className={revealOnly ? "btn btn-primary btn-sm" : "btn btn-sm"}
                     onClick={() => void managerUpdate.revealDownloadedInstaller()}
                   >
                     打开所在目录
@@ -331,7 +334,7 @@ export function VersionManagementPage({
               </div>
             ) : (
               <p className="inline-tip m-0">
-                当前版本未匹配到带 SHA-256 摘要的本机安装包，请点击「打开 GitHub 页面」手动下载。
+                当前版本未匹配到带 SHA-256 摘要的本机安装包，请点击「打开发行页」手动下载。
               </p>
             )}
           </div>
@@ -391,6 +394,7 @@ export function VersionManagementPage({
               <button
                 type="button"
                 className="btn-link-inline version-external-link"
+                disabled={!managerUpdate.canOpenPage}
                 onClick={() => void managerUpdate.openReleasePage()}
               >
                 <span>查看完整发布说明</span>

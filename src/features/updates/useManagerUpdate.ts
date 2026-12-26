@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { StatusNoticeOptions } from "../../app/useWorkbench";
-import { formatFailureBanner } from "../../shared/errorCopy";
+import { formatFailureBanner, resolveFailure } from "../../shared/errorCopy";
 import {
   checkManagerUpdate,
   downloadManagerUpdate,
@@ -14,7 +14,6 @@ import {
   type ManagerVersionInfo,
 } from "../../shared/ipc";
 import {
-  DEFAULT_MANAGER_UPDATE_URL,
   resolveGitHubRoute,
   type DownloadSourceProfile,
 } from "../lifecycle/catalogSources";
@@ -22,42 +21,46 @@ import {
 const MANAGER_UPDATE_URL_STORAGE_KEY = "cca.ui.managerUpdateUrl.v1";
 const MANAGER_AUTO_CHECK_STORAGE_KEY = "cca.ui.managerAutoCheck.v1";
 
-function loadStoredUpdateUrl(): string {
+function storageKey(base: string, flavorId?: string): string {
+  return !flavorId || flavorId.toLowerCase() === "default" ? base : `${base}.${flavorId}`;
+}
+
+function loadStoredUpdateUrl(flavorId?: string): string | null {
   try {
-    if (typeof window === "undefined" || !window.localStorage) return "";
-    return window.localStorage.getItem(MANAGER_UPDATE_URL_STORAGE_KEY)?.trim() ?? "";
+    return window.localStorage.getItem(storageKey(MANAGER_UPDATE_URL_STORAGE_KEY, flavorId))?.trim() || null;
   } catch {
-    return "";
+    return null;
   }
 }
 
-function saveStoredUpdateUrl(url: string): void {
+function saveStoredUpdateUrl(url: string, flavorId?: string): void {
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
     const trimmed = url.trim();
-    if (!trimmed || trimmed === DEFAULT_MANAGER_UPDATE_URL) {
-      window.localStorage.removeItem(MANAGER_UPDATE_URL_STORAGE_KEY);
+    const key = storageKey(MANAGER_UPDATE_URL_STORAGE_KEY, flavorId);
+    if (!trimmed) {
+      window.localStorage.removeItem(key);
     } else {
-      window.localStorage.setItem(MANAGER_UPDATE_URL_STORAGE_KEY, trimmed);
+      window.localStorage.setItem(key, trimmed);
     }
   } catch {
     // Ignore restricted storage environments.
   }
 }
 
-function loadAutoCheckEnabled(): boolean {
+function loadAutoCheckEnabled(flavorId?: string): boolean {
   try {
     if (typeof window === "undefined" || !window.localStorage) return false;
-    return window.localStorage.getItem(MANAGER_AUTO_CHECK_STORAGE_KEY) === "true";
+    return window.localStorage.getItem(storageKey(MANAGER_AUTO_CHECK_STORAGE_KEY, flavorId)) === "true";
   } catch {
     return false;
   }
 }
 
-function saveAutoCheckEnabled(enabled: boolean): void {
+function saveAutoCheckEnabled(enabled: boolean, flavorId?: string): void {
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(MANAGER_AUTO_CHECK_STORAGE_KEY, String(enabled));
+    window.localStorage.setItem(storageKey(MANAGER_AUTO_CHECK_STORAGE_KEY, flavorId), String(enabled));
   } catch {
     // Ignore restricted storage environments.
   }
@@ -83,8 +86,8 @@ export function useManagerUpdate({
   refreshAuditLogs,
 }: ManagerUpdateDependencies) {
   const [versionInfo, setVersionInfo] = useState<ManagerVersionInfo | null>(null);
-  const [customUpdateUrl, setCustomUpdateUrlState] = useState<string>(() => loadStoredUpdateUrl());
-  const [autoCheck, setAutoCheckState] = useState<boolean>(() => loadAutoCheckEnabled());
+  const [urlDraft, setCustomUpdateUrlState] = useState<string | null>(null);
+  const [autoCheck, setAutoCheckState] = useState(false);
   const [checking, setChecking] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [report, setReport] = useState<ManagerUpdateCheckReport | null>(null);
@@ -93,24 +96,38 @@ export function useManagerUpdate({
   const checkSeq = useRef(0);
   const startupChecked = useRef(false);
 
-  const defaultUpdateUrl =
-    compatibilityManagerUrl?.trim() ||
-    versionInfo?.defaultReleasePageUrl ||
-    DEFAULT_MANAGER_UPDATE_URL;
-  const effectiveUpdateUrl = customUpdateUrl.trim() || defaultUpdateUrl;
-  const isCustomUrl = Boolean(
-    customUpdateUrl.trim() && customUpdateUrl.trim() !== defaultUpdateUrl,
-  );
+  const channelUrl = compatibilityManagerUrl?.trim();
+  const defaultUpdateUrl = channelUrl && channelUrl !== versionInfo?.defaultReleasePageUrl
+    ? channelUrl : versionInfo?.defaultUpdateUrl || "";
+  const customUpdateUrl = urlDraft ?? defaultUpdateUrl;
+  const effectiveUpdateUrl = customUpdateUrl.trim();
+  const isCustomUrl = effectiveUpdateUrl !== defaultUpdateUrl;
+  const flavorId = versionInfo?.flavorId;
   const route = resolveGitHubRoute(effectiveUpdateUrl, activeSource, privacyMode, {
     autoRoute,
     allSources,
   });
 
+  // Discard both the visible result and any response still in flight.
+  useLayoutEffect(() => {
+    checkSeq.current++;
+    setReport(null);
+    setDownloaded(null);
+    setError(null);
+    setChecking(false);
+    setDownloading(false);
+    return () => { checkSeq.current++; };
+  }, [activeSource?.id, route.mirrorPrefix, effectiveUpdateUrl, flavorId]);
+
   useEffect(() => {
     let active = true;
     void Promise.resolve(getManagerVersion?.())
       .then((info) => {
-        if (active && info) setVersionInfo(info);
+        if (active && info) {
+          setCustomUpdateUrlState(loadStoredUpdateUrl(info.flavorId));
+          setAutoCheckState(loadAutoCheckEnabled(info.flavorId));
+          setVersionInfo(info);
+        }
       })
       .catch(() => {
         // Non-fatal in browser preview or older test mocks.
@@ -122,27 +139,35 @@ export function useManagerUpdate({
 
   const setCustomUpdateUrl = useCallback(
     (next: string) => {
+      startupChecked.current = true;
       const trimmed = next.trim();
-      setCustomUpdateUrlState(trimmed === defaultUpdateUrl ? "" : next);
-      saveStoredUpdateUrl(trimmed === defaultUpdateUrl ? "" : next);
+      setCustomUpdateUrlState(next);
+      saveStoredUpdateUrl(trimmed === defaultUpdateUrl ? "" : next, flavorId);
     },
-    [defaultUpdateUrl],
+    [defaultUpdateUrl, flavorId],
   );
 
   const resetUpdateUrl = useCallback(() => {
-    setCustomUpdateUrlState("");
-    saveStoredUpdateUrl("");
-  }, []);
+    setCustomUpdateUrlState(null);
+    saveStoredUpdateUrl("", flavorId);
+  }, [flavorId]);
 
   const setAutoCheck = useCallback((next: boolean) => {
     setAutoCheckState(next);
-    saveAutoCheckEnabled(next);
-  }, []);
+    saveAutoCheckEnabled(next, flavorId);
+  }, [flavorId]);
 
   const checkForUpdate = useCallback(
     async (options?: { silent?: boolean; overrideUrl?: string }) => {
       const seq = ++checkSeq.current;
-      const targetUrl = (options?.overrideUrl ?? effectiveUpdateUrl).trim() || defaultUpdateUrl;
+      const targetUrl = (options?.overrideUrl ?? effectiveUpdateUrl).trim();
+      setReport(null);
+      setDownloaded(null);
+      setDownloading(false);
+      if (!targetUrl || !versionInfo) {
+        setChecking(false);
+        return null;
+      }
       const resolved = resolveGitHubRoute(targetUrl, activeSource, privacyMode, {
         autoRoute,
         allSources,
@@ -154,13 +179,6 @@ export function useManagerUpdate({
         if (seq !== checkSeq.current) return null;
         setReport(result);
         setError(null);
-        if (
-          downloaded &&
-          result.asset?.sha256 &&
-          downloaded.sha256.toLowerCase() !== result.asset.sha256.toLowerCase()
-        ) {
-          setDownloaded(null);
-        }
         if (!options?.silent) {
           if (result.hasUpdate) {
             onStatus(
@@ -180,7 +198,8 @@ export function useManagerUpdate({
         return result;
       } catch (err) {
         if (seq !== checkSeq.current) return null;
-        const message = formatFailureBanner("检查管理器更新失败", err);
+        if (resolveFailure(err).code === "operation_cancelled") return null;
+        const message = privacyMode ? "检查管理器更新失败。" : formatFailureBanner("检查管理器更新失败", err);
         setError(message);
         if (!options?.silent) {
           onStatus(message, { scope: "manager-update", level: "error" });
@@ -194,8 +213,7 @@ export function useManagerUpdate({
       activeSource,
       allSources,
       autoRoute,
-      defaultUpdateUrl,
-      downloaded,
+      versionInfo,
       effectiveUpdateUrl,
       onStatus,
       privacyMode,
@@ -204,11 +222,21 @@ export function useManagerUpdate({
 
   // Optional opt-in check on desktop startup. Runs at most once per session.
   useEffect(() => {
-    if (!autoCheck || startupChecked.current || !isTauriRuntime()) return;
-    if (!versionInfo) return;
+    if (startupChecked.current || !isTauriRuntime() || !versionInfo) return;
+    // A dedicated update channel may arrive with the signed compatibility
+    // report after the desktop version query. Never probe an empty URL.
+    if (autoCheck && !effectiveUpdateUrl) return;
     startupChecked.current = true;
-    void checkForUpdate({ silent: true });
-  }, [autoCheck, versionInfo, checkForUpdate]);
+    if (autoCheck && effectiveUpdateUrl) void checkForUpdate({ silent: true });
+  }, [autoCheck, versionInfo, effectiveUpdateUrl, checkForUpdate]);
+
+  const refreshAfterUpdate = useCallback(async () => {
+    try {
+      await refreshAuditLogs?.();
+    } catch {
+      onStatus("审计记录刷新失败，请稍后重试。", { scope: "manager-update", level: "warning" });
+    }
+  }, [refreshAuditLogs, onStatus]);
 
   const downloadUpdate = useCallback(async () => {
     const asset = report?.asset;
@@ -223,6 +251,7 @@ export function useManagerUpdate({
       autoRoute,
       allSources,
     });
+    const seq = ++checkSeq.current;
     setDownloading(true);
     try {
       const result = await downloadManagerUpdate({
@@ -232,82 +261,90 @@ export function useManagerUpdate({
         expectedSha256: asset.sha256,
         mirrorPrefix: assetRoute.mirrorPrefix,
       });
+      if (seq !== checkSeq.current) return null;
       setDownloaded(result);
       onStatus(`管理器安装包 ${result.fileName} 已下载并完成 SHA-256 校验。`, {
         scope: "manager-update",
         persist: true,
       });
-      await refreshAuditLogs?.();
+      await refreshAfterUpdate();
       return result;
     } catch (err) {
-      onStatus(formatFailureBanner("下载管理器安装包失败", err), {
+      if (seq !== checkSeq.current || resolveFailure(err).code === "operation_cancelled") return null;
+      onStatus(privacyMode ? "下载管理器安装包失败。" : formatFailureBanner("下载管理器安装包失败", err), {
         scope: "manager-update",
         level: "error",
       });
       return null;
     } finally {
-      setDownloading(false);
+      if (seq === checkSeq.current) setDownloading(false);
     }
-  }, [activeSource, allSources, autoRoute, onStatus, privacyMode, refreshAuditLogs, report]);
+  }, [activeSource, allSources, autoRoute, onStatus, privacyMode, refreshAfterUpdate, report]);
 
   const launchDownloadedInstaller = useCallback(async () => {
     if (!downloaded) return;
+    const seq = checkSeq.current;
     try {
       await launchManagerInstaller(downloaded.fileName, downloaded.sha256);
+      if (seq !== checkSeq.current) return;
       onStatus(`已启动管理器安装程序 ${downloaded.fileName}，请按系统向导完成更新。`, {
         scope: "manager-update",
         persist: true,
       });
-      await refreshAuditLogs?.();
+      await refreshAfterUpdate();
     } catch (err) {
-      onStatus(formatFailureBanner("启动管理器安装程序失败", err), {
+      if (seq !== checkSeq.current) return;
+      // The native ticket is single-use. Require fresh evidence after failure.
+      setDownloaded(null);
+      setReport(null);
+      onStatus(privacyMode ? "启动管理器安装程序失败。" : formatFailureBanner("启动管理器安装程序失败", err), {
         scope: "manager-update",
         level: "error",
       });
     }
-  }, [downloaded, onStatus, refreshAuditLogs]);
+  }, [downloaded, onStatus, privacyMode, refreshAfterUpdate]);
 
   const revealDownloadedInstaller = useCallback(async () => {
     if (!downloaded) return;
     try {
       await revealDownloadedArtifact(downloaded.fileName, downloaded.sha256);
     } catch (err) {
-      onStatus(formatFailureBanner("打开下载目录失败", err), {
+      onStatus(privacyMode ? "打开下载目录失败。" : formatFailureBanner("打开下载目录失败", err), {
         scope: "manager-update",
         level: "error",
       });
     }
-  }, [downloaded, onStatus]);
+  }, [downloaded, onStatus, privacyMode]);
 
   const openReleasePage = useCallback(
     async (url?: string | null) => {
       const target =
         url?.trim() ||
         report?.releaseUrl ||
-        compatibilityManagerUrl?.trim() ||
-        versionInfo?.defaultReleasePageUrl ||
-        DEFAULT_MANAGER_UPDATE_URL;
+        (isCustomUrl ? "" : compatibilityManagerUrl?.trim() || versionInfo?.defaultReleasePageUrl);
+      if (!target) return;
       try {
         await openManagerReleaseUrl(target);
       } catch (err) {
-        onStatus(formatFailureBanner("打开发布页失败", err), {
+        onStatus(privacyMode ? "打开发布页失败。" : formatFailureBanner("打开发布页失败", err), {
           scope: "manager-update",
           level: "error",
         });
       }
     },
-    [compatibilityManagerUrl, onStatus, report?.releaseUrl, versionInfo?.defaultReleasePageUrl],
+    [compatibilityManagerUrl, isCustomUrl, privacyMode, onStatus, report?.releaseUrl, versionInfo?.defaultReleasePageUrl],
   );
 
   return {
     versionInfo,
-    currentVersion: report?.currentVersion ?? versionInfo?.currentVersion ?? "1.0.0",
+    currentVersion: report?.currentVersion ?? versionInfo?.currentVersion ?? "",
     defaultUpdateUrl,
     customUpdateUrl,
     effectiveUpdateUrl,
     isCustomUrl,
     route,
-    autoCheck,
+    autoCheck: Boolean(autoCheck && effectiveUpdateUrl),
+    canOpenPage: Boolean(report?.releaseUrl || (!isCustomUrl && (compatibilityManagerUrl || versionInfo?.defaultReleasePageUrl))),
     checking,
     downloading,
     report,

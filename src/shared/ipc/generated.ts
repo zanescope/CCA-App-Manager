@@ -257,7 +257,7 @@ export type ManagerUpdateCheckReport = { currentVersion: string, latestVersion: 
 
 export type ManagerUpdateDownloadResult = { fileName: string, verifiedPath: string, exportedPath: string, sourceUrl: string, sizeBytes: number, sha256: string, };
 
-export type ManagerVersionInfo = { currentVersion: string, platform: string, defaultReleasePageUrl: string, defaultUpdateUrl: string, };
+export type ManagerVersionInfo = { flavorId: string, currentVersion: string, platform: string, defaultReleasePageUrl: string, defaultUpdateUrl: string, };
 
 export type ManifestProvenance = { "trustedPinnedDigest": { source_label: string, manifest_sha256: string, } } | { "userSuppliedLocal": { source_path: string, manifest_sha256: string, } } | { "unverifiedRemote": { source_label: string, manifest_sha256: string, } };
 

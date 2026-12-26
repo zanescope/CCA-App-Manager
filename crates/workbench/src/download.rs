@@ -340,6 +340,11 @@ pub(crate) fn resolve_with_mirror_prefix_with_policy(
         .validate(&parsed_target)
         .map_err(|msg| WorkbenchError::precondition(format!("目标地址不受允许：{msg}")))?;
 
+    // The GitHub API only serves metadata here. Release mirrors accept the
+    // asset URL, not the API URL. Keep this invariant for every caller.
+    if parsed_target.host_str() == Some("api.github.com") {
+        return Ok(trimmed_target.to_string());
+    }
     let Some(raw_prefix) = mirror_prefix.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(trimmed_target.to_string());
     };
@@ -363,12 +368,24 @@ pub(crate) fn is_github_hosted_url(raw: &str) -> bool {
                 u.host_str().map(str::to_ascii_lowercase).as_deref(),
                 Some(
                     "github.com"
-                        | "api.github.com"
                         | "raw.githubusercontent.com"
                         | "objects.githubusercontent.com"
                         | "release-assets.githubusercontent.com"
                         | "github-releases.githubusercontent.com"
                 )
+            )
+    })
+}
+
+pub(crate) fn is_github_release_asset(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && url.port().is_none()
+            && matches!(
+                url.path_segments().into_iter().flatten().collect::<Vec<_>>().as_slice(),
+                [owner, repo, "releases", "download", tag, name]
+                    if [owner, repo, tag, name].iter().all(|part| !part.is_empty())
             )
     })
 }
@@ -642,9 +659,9 @@ impl OperationCoordinator {
         expected_manifest_sha256: Option<&str>,
         mirror_prefix: Option<&str>,
     ) -> Result<FetchedCatalogManifest, WorkbenchError> {
-        let guard = self
-            .operation_tracker
-            .enter("catalog-fetch", "", OperationPhase::Preparing);
+        let guard =
+            self.operation_tracker
+                .try_enter("catalog-fetch", "", OperationPhase::Preparing)?;
         let cleaned_pin = expected_manifest_sha256
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -785,11 +802,11 @@ impl OperationCoordinator {
         version: &str,
         platform: &str,
     ) -> Result<PathBuf, WorkbenchError> {
-        let guard = self.operation_tracker.enter(
+        let guard = self.operation_tracker.try_enter(
             catalog_download_operation_kind(app_id),
             "",
             OperationPhase::Preparing,
-        );
+        )?;
         let catalog = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
         let entry = select_catalog_entry(catalog.manifest.apps, app_id, version, platform)?;
         let (artifact, _lock) = self
@@ -910,11 +927,11 @@ impl OperationCoordinator {
         downloads_dir: Option<&Path>,
         resume: Option<(bool, &[String])>,
     ) -> Result<CatalogDownloadResult, WorkbenchError> {
-        let guard = self.operation_tracker.enter(
+        let guard = self.operation_tracker.try_enter(
             catalog_download_operation_kind(app_id),
             "",
             OperationPhase::Preparing,
-        );
+        )?;
         let parsed = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
         let mut single_source_entry =
             select_catalog_entry(parsed.manifest.apps, app_id, version, platform)?;

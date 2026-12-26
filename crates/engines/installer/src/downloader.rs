@@ -807,6 +807,34 @@ fn import_with_limit(
     })
 }
 
+/// Inspect one Location header without following it, downloading the HTML,
+/// or allowing the response to change the caller's trust policy.
+pub async fn probe_https_redirect(
+    raw: &str,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
+    let policy = AddressPolicy::PublicHttps;
+    policy
+        .validate(&url)
+        .map_err(|msg| InstallerError::InvalidUrl(msg.into()))?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
+        res = PinnedClients::shared().get(
+            policy, &url, HeaderMap::new(), Duration::from_secs(timeout_secs.max(1)),
+        ) => res.map_err(|error| match error {
+            http_transport::TransportError::Http(e) => InstallerError::Http(e.without_url()),
+            http_transport::TransportError::Policy(msg) => InstallerError::InvalidUrl(msg.into()),
+            http_transport::TransportError::Dns => InstallerError::Dns,
+        })?,
+    };
+    http_transport::redirect_target(&response)
+        .filter(|target| response.status() == StatusCode::FOUND && policy.validate(target).is_ok())
+        .ok_or_else(|| InstallerError::BadResponse("发布页未返回有效的 HTTPS 跳转。".into()))
+}
+
 /// Fetch a bounded response body over strict public HTTPS with zero redirects and cancellation.
 /// Used by manifest-pinned hot-update flows (such as remote i18n localization packs).
 pub async fn fetch_bounded_bytes_controlled(

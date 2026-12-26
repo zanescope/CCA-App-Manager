@@ -1388,8 +1388,10 @@ pub fn open_repository_url(desktop: State<'_, PortalDesktop>) -> IpcResult<()> {
 }
 
 #[tauri::command(async)]
-pub fn get_manager_version() -> IpcResult<workbench::ManagerVersionInfo> {
-    Ok(workbench::manager_version_info(env!("CARGO_PKG_VERSION")))
+pub fn get_manager_version(state: State<'_, AppState>) -> IpcResult<workbench::ManagerVersionInfo> {
+    Ok(state
+        .coordinator
+        .manager_version_info(env!("CARGO_PKG_VERSION")))
 }
 
 #[tauri::command]
@@ -1437,16 +1439,19 @@ pub async fn download_manager_update(
 }
 
 #[tauri::command(async)]
-pub fn launch_manager_installer(
+pub fn launch_manager_installer<R: tauri::Runtime>(
     file_name: String,
     expected_sha256: String,
     state: State<'_, AppState>,
-    desktop: State<'_, PortalDesktop>,
+    webview: tauri::Webview<R>,
 ) -> IpcResult<String> {
-    let mode = desktop.launch_manager_installer(&file_name, &expected_sha256)?;
-    let _ = state
-        .coordinator
-        .record_manager_installer_launch(&file_name, &expected_sha256, &mode);
+    use tauri::Manager;
+    let mode = state.coordinator.launch_manager_installer(
+        &file_name,
+        &expected_sha256,
+        PortalDesktop::launch_manager_installer,
+    )?;
+    webview.app_handle().exit(0);
     Ok(mode)
 }
 

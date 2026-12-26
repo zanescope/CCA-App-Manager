@@ -1,7 +1,7 @@
 //! Check, download, and SHA-256 verify CCA-App-Manager releases over the user-selected route.
 //!
 //! Security & reliability guarantees:
-//! - Default GitHub URLs follow the user's selected mirror proxy (e.g. `https://gh-proxy.com/`);
+//! - GitHub release metadata is direct. Only release assets use the selected mirror;
 //!   custom non-GitHub URLs are fetched directly without ever being sent through a third-party proxy.
 //! - Uses strict `AddressPolicy::PublicHttps` in production with bounded response sizes and
 //!   allowlisted HTTPS-only redirects.
@@ -24,11 +24,14 @@ use url::Url;
 
 use crate::coordinator::OperationCoordinator;
 use crate::download::{
-    allowed_installer_extension_for_platform, export_verified_to_downloads, is_github_hosted_url,
-    mirror_allowed_redirect_hosts, resolve_with_mirror_prefix_with_policy,
+    allowed_installer_extension_for_platform, export_verified_to_downloads,
+    is_github_release_asset, mirror_allowed_redirect_hosts, resolve_with_mirror_prefix_with_policy,
 };
 use crate::operation_guard::OperationPhase;
 use crate::WorkbenchError;
+
+mod tickets;
+pub(crate) use tickets::UpdateTickets;
 
 pub const DEFAULT_MANAGER_RELEASE_PAGE_URL: &str =
     "https://github.com/zanescope/CCA-App-Manager/releases";
@@ -44,6 +47,7 @@ const GITHUB_API_ACCEPT: &str = "application/vnd.github+json";
 #[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerVersionInfo {
+    pub flavor_id: String,
     pub current_version: String,
     pub platform: String,
     pub default_release_page_url: String,
@@ -157,6 +161,7 @@ struct CustomManagerAsset {
 
 pub fn manager_version_info(current_version: &str) -> ManagerVersionInfo {
     ManagerVersionInfo {
+        flavor_id: crate::default_flavor_id().into(),
         current_version: clean_version(current_version),
         platform: crate::installer_trust::host_platform(),
         default_release_page_url: DEFAULT_MANAGER_RELEASE_PAGE_URL.to_string(),
@@ -225,24 +230,39 @@ pub fn normalize_manager_update_url(
                 && segments[3].eq_ignore_ascii_case("latest")))
     {
         let owner = segments[0];
-        let repo = segments[1].trim_end_matches(".git");
+        let repo = segments[1].strip_suffix(".git").unwrap_or(segments[1]);
+        if !is_valid_github_segment(repo) {
+            return Err(WorkbenchError::precondition("GitHub 仓库名称无效。"));
+        }
         return Ok((
             format!("https://api.github.com/repos/{owner}/{repo}/releases/latest"),
             format!("https://github.com/{owner}/{repo}/releases"),
         ));
     }
 
+    if host == "github.com" {
+        return Err(WorkbenchError::precondition(
+            "请填写 GitHub 仓库或 Releases 页面地址。",
+        ));
+    }
     if host == "api.github.com"
         && segments.len() >= 4
         && segments[0].eq_ignore_ascii_case("repos")
         && is_valid_github_segment(segments[1])
         && is_valid_github_segment(segments[2])
     {
-        let fallback_page = format!(
-            "https://github.com/{}/{}/releases",
-            segments[1], segments[2]
-        );
-        return Ok((parsed.to_string(), fallback_page));
+        let repo = segments[2].strip_suffix(".git").unwrap_or(segments[2]);
+        if !is_valid_github_segment(repo) {
+            return Err(WorkbenchError::precondition("GitHub 仓库名称无效。"));
+        }
+        let fallback_page = format!("https://github.com/{}/{repo}/releases", segments[1]);
+        let mut api = parsed.clone();
+        if repo != segments[2] {
+            let mut parts = segments.clone();
+            parts[2] = repo;
+            api.set_path(&parts.join("/"));
+        }
+        return Ok((api.to_string(), fallback_page));
     }
 
     Ok((parsed.to_string(), parsed.to_string()))
@@ -318,6 +338,17 @@ fn asset_rank_for_platform(file_name: &str, platform: &str) -> Option<u8> {
     let lower = file_name.to_ascii_lowercase();
     let is_arm = lower.contains("arm64") || lower.contains("aarch64");
     let is_x64 = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
+    let tokens = lower.replace("x86_64", "x64");
+    if (is_arm && is_x64)
+        || tokens
+            .split(['.', '_', '-'])
+            .any(|token| matches!(token, "x86" | "i386" | "i686" | "ia32" | "armv7" | "armhf"))
+    {
+        return None;
+    }
+    if platform.starts_with("macos-") && lower.ends_with("_universal.dmg") {
+        return Some(1);
+    }
     match platform {
         "windows-x64" => {
             if is_arm {
@@ -432,6 +463,40 @@ fn allowed_manager_download_extension(file_name: &str, target_os: &str) -> Optio
     None
 }
 
+fn fallback_release(
+    current: &str,
+    platform: &str,
+    page: &str,
+    mirror: &str,
+    location: &str,
+) -> Result<ManagerUpdateCheckReport, WorkbenchError> {
+    let invalid = || WorkbenchError::precondition("无法从发布页跳转核对目标版本。");
+    let release_url = location.strip_prefix(mirror).unwrap_or(location);
+    let tag = release_url
+        .strip_prefix(&format!("{page}/tag/"))
+        .ok_or_else(invalid)?;
+    let version = clean_version(tag);
+    if !is_valid_github_segment(tag) || compare_dotted_versions(&version, &version).is_none() {
+        return Err(invalid());
+    }
+    // A mirror may report a release tag, but never authorize a download or
+    // executable without a checked asset from the direct metadata response.
+    Ok(ManagerUpdateCheckReport {
+        current_version: clean_version(current),
+        has_update: is_newer_version(current, &version),
+        latest_version: version,
+        platform: platform.into(),
+        release_url: release_url.into(),
+        release_name: None,
+        published_at: None,
+        release_notes: Some(
+            "版本来自发布页跳转。直连版本信息超时，请重新检查后再下载安装包。".into(),
+        ),
+        checked_source_url: format!("{mirror}{page}/latest"),
+        asset: None,
+    })
+}
+
 pub fn validate_manager_release_page_url(raw: Option<&str>) -> Result<Url, WorkbenchError> {
     let target = raw
         .map(str::trim)
@@ -446,12 +511,69 @@ pub fn validate_manager_release_page_url(raw: Option<&str>) -> Result<Url, Workb
 }
 
 impl OperationCoordinator {
-    pub fn record_manager_installer_launch(
+    pub fn manager_version_info(&self, current_version: &str) -> ManagerVersionInfo {
+        let mut info = manager_version_info(current_version);
+        info.flavor_id.clone_from(&self.flavor_id);
+        if !self
+            .flavor_id
+            .eq_ignore_ascii_case(crate::default_flavor_id())
+        {
+            info.default_update_url.clear();
+            info.default_release_page_url.clear();
+        }
+        info
+    }
+
+    pub fn launch_manager_installer(
         &self,
         file_name: &str,
         expected_sha256: &str,
-        mode: &str,
-    ) -> Result<(), WorkbenchError> {
+        launch: impl FnOnce(&Path, &str, &Path) -> std::io::Result<String>,
+    ) -> Result<String, WorkbenchError> {
+        let exit = self.operation_tracker.reserve_update_exit()?;
+        let ticket =
+            self.manager_updates
+                .take_for_launch(&self.flavor_id, file_name, expected_sha256)?;
+        let extension =
+            allowed_installer_extension_for_platform(&ticket.asset.file_name, std::env::consts::OS)
+                .ok_or_else(|| WorkbenchError::precondition("请打开所在目录手动处理此安装包。"))?;
+
+        // The export in the user's Downloads is only for manual use. Launch
+        // from the manager's checked directory with a backend-selected name.
+        let dir = self.shared_state.base_dir().join("downloads");
+        let verified = dir.join(format!("{expected_sha256}.verified"));
+        tx_engine::checked_path(&verified)?;
+        let launch_name = format!("manager-{expected_sha256}{extension}");
+        let path = dir.join(&launch_name);
+        tx_engine::checked_path(&path)?;
+        let source = crate::installer_trust::lock_installer(&verified)?;
+        if source.metadata()?.len() != ticket.asset.size_bytes
+            || tx_engine::file_sha256_hex(&verified)? != expected_sha256
+        {
+            return Err(WorkbenchError::new(
+                crate::ErrorCode::IntegrityMismatch,
+                "管理器安装包已变更。",
+            ));
+        }
+        if !path.try_exists()? && std::fs::hard_link(&verified, &path).is_err() {
+            // FAT and some sandboxed filesystems cannot create hard links.
+            // create_new in the export helper prevents a concurrent replacement.
+            export_verified_to_downloads(&verified, &dir, &launch_name, expected_sha256)?;
+        }
+        drop(source);
+        tx_engine::checked_path(&path)?;
+        let locked = crate::installer_trust::lock_installer(&path)?;
+        if !locked.metadata()?.is_file()
+            || locked.metadata()?.len() != ticket.asset.size_bytes
+            || tx_engine::file_sha256_hex(&path)? != expected_sha256
+        {
+            return Err(WorkbenchError::new(
+                crate::ErrorCode::IntegrityMismatch,
+                "管理器安装包校验失败。",
+            ));
+        }
+        // try_push synchronously flushes the append. Failure must abort the
+        // handoff before an external process can be created.
         self.audit_store.try_push(AuditRecord {
             timestamp: Utc::now().to_rfc3339(),
             app: "manager".into(),
@@ -463,9 +585,18 @@ impl OperationCoordinator {
             after_sha256: Some(expected_sha256.trim().to_ascii_lowercase()),
             backup_path: None,
             files: Vec::new(),
-            note: format!("已启动已校验的管理器安装程序（模式：{mode}）"),
+            note: format!(
+                "管理器安装包已校验，准备交接系统安装程序（{}）。",
+                ticket.version
+            ),
         })?;
-        Ok(())
+        let mode = launch(&path, extension, &dir).map_err(|_| {
+            WorkbenchError::precondition(
+                "无法启动管理器安装程序，请重新校验或点击「打开所在目录」手动运行。",
+            )
+        })?;
+        exit.handoff();
+        Ok(mode)
     }
 
     pub async fn check_manager_update(
@@ -492,40 +623,73 @@ impl OperationCoordinator {
         platform: &str,
         address_policy: AddressPolicy,
     ) -> Result<ManagerUpdateCheckReport, WorkbenchError> {
+        let guard = self.operation_tracker.try_enter(
+            "manager-update-check",
+            "",
+            OperationPhase::Preparing,
+        )?;
+        let generation = self.manager_updates.begin_check()?;
         let (fetch_url, fallback_page) = normalize_manager_update_url(update_url, address_policy)?;
-        let active_mirror = mirror_prefix
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|_| is_github_hosted_url(&fetch_url));
-        let effective_url =
-            resolve_with_mirror_prefix_with_policy(&fetch_url, active_mirror, address_policy)?;
-        let mut redirect_hosts = active_mirror
-            .map(mirror_allowed_redirect_hosts)
-            .unwrap_or_default();
-        if is_github_hosted_url(&fetch_url) {
-            redirect_hosts.extend([
-                "api.github.com".to_string(),
-                "github.com".to_string(),
-                "raw.githubusercontent.com".to_string(),
-            ]);
+        if !self
+            .flavor_id
+            .eq_ignore_ascii_case(crate::default_flavor_id())
+            && fallback_page.eq_ignore_ascii_case(DEFAULT_MANAGER_RELEASE_PAGE_URL)
+        {
+            return Err(WorkbenchError::precondition(
+                "当前构建未配置专属更新源，不能使用默认仓库。",
+            ));
         }
 
-        let guard =
-            self.operation_tracker
-                .enter("manager-update-check", "", OperationPhase::Preparing);
         guard.transition(OperationPhase::Downloading)?;
 
-        let accept = is_github_hosted_url(&fetch_url).then_some(GITHUB_API_ACCEPT);
-        let (bytes, provenance_url) = fetch_bounded_bytes_with_redirects(
-            &effective_url,
+        let accept = fetch_url
+            .starts_with("https://api.github.com/")
+            .then_some(GITHUB_API_ACCEPT);
+        let metadata = fetch_bounded_bytes_with_redirects(
+            &fetch_url,
             MAX_RELEASE_METADATA_BYTES,
             RELEASE_CHECK_TIMEOUT_SECS,
             address_policy,
-            &redirect_hosts,
+            &[],
             accept,
             guard.token(),
         )
-        .await?;
+        .await;
+        let (bytes, provenance_url) = match metadata {
+            Ok(response) => response,
+            Err(installer::InstallerError::Http(error))
+                if error.is_timeout()
+                    && accept.is_some()
+                    && fetch_url.ends_with("/releases/latest")
+                    && fallback_page.starts_with("https://github.com/")
+                    && mirror_prefix.is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                let latest = format!("{fallback_page}/latest");
+                let mirrored =
+                    resolve_with_mirror_prefix_with_policy(&latest, mirror_prefix, address_policy)?;
+                let prefix = mirrored
+                    .strip_suffix(&latest)
+                    .ok_or_else(|| WorkbenchError::precondition("更新镜像前缀无效。"))?;
+                let location = installer::downloader::probe_https_redirect(
+                    &mirrored,
+                    RELEASE_CHECK_TIMEOUT_SECS,
+                    guard.token(),
+                )
+                .await?;
+                let report = fallback_release(
+                    current_version,
+                    platform,
+                    &fallback_page,
+                    prefix,
+                    location.as_str(),
+                )?;
+                guard.transition(OperationPhase::Finishing)?;
+                self.manager_updates
+                    .checked(generation, &self.flavor_id, &report)?;
+                return Ok(report);
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         guard.transition(OperationPhase::Verifying)?;
         let report = if let Ok(gh) = serde_json::from_slice::<GitHubRelease>(&bytes) {
@@ -564,7 +728,8 @@ impl OperationCoordinator {
                 .min_by_key(|(rank, _)| *rank)
                 .map(|(_, asset)| asset);
 
-            // If GitHub did not include asset.digest, fetch SHA256SUMS.txt over the exact same route.
+            // When the API has no per-installer digest, bind the checksums
+            // file to the direct response before trusting a mirror's bytes.
             if let Some(asset) = selected.as_mut() {
                 if asset.sha256.is_none() {
                     if let Some(sums_asset) = gh.assets.iter().find(|a| {
@@ -576,10 +741,11 @@ impl OperationCoordinator {
                             &sums_asset.browser_download_url,
                             address_policy,
                         ) {
+                            let sums_digest = extract_sha256_digest(sums_asset.digest.as_deref());
                             let sums_mirror = mirror_prefix
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .filter(|_| is_github_hosted_url(&sums_url));
+                                .filter(|_| is_github_release_asset(&sums_url));
                             if let Ok(resolved_sums) = resolve_with_mirror_prefix_with_policy(
                                 &sums_url,
                                 sums_mirror,
@@ -588,7 +754,7 @@ impl OperationCoordinator {
                                 let mut sums_redirects = sums_mirror
                                     .map(mirror_allowed_redirect_hosts)
                                     .unwrap_or_default();
-                                if is_github_hosted_url(&sums_url) {
+                                if is_github_release_asset(&sums_url) {
                                     sums_redirects.extend([
                                         "github.com".to_string(),
                                         "objects.githubusercontent.com".to_string(),
@@ -607,6 +773,38 @@ impl OperationCoordinator {
                                 )
                                 .await
                                 {
+                                    // Older releases may lack digests for both
+                                    // files. Never trust the same proxy as the
+                                    // sole source of the executable and hash.
+                                    if sums_mirror.is_some() && sums_digest.is_none() {
+                                        let direct_hosts = mirror_allowed_redirect_hosts("");
+                                        let (direct, _) = fetch_bounded_bytes_with_redirects(
+                                            &sums_url,
+                                            MAX_SHA256SUMS_BYTES,
+                                            RELEASE_CHECK_TIMEOUT_SECS,
+                                            address_policy,
+                                            &direct_hosts,
+                                            None,
+                                            guard.token(),
+                                        )
+                                        .await?;
+                                        if direct != sums_bytes {
+                                            return Err(WorkbenchError::new(
+                                                crate::ErrorCode::IntegrityMismatch,
+                                                "镜像校验清单与发布源不一致。",
+                                            ));
+                                        }
+                                    }
+                                    if sums_bytes.len() as u64 != sums_asset.size
+                                        || sums_digest.is_some_and(|hash| {
+                                            hash != tx_engine::sha256_hex(&sums_bytes)
+                                        })
+                                    {
+                                        return Err(WorkbenchError::new(
+                                            crate::ErrorCode::IntegrityMismatch,
+                                            "安装包校验清单与版本信息不一致。",
+                                        ));
+                                    }
                                     if let Ok(text) = std::str::from_utf8(&sums_bytes) {
                                         asset.sha256 =
                                             parse_sha256sums_for_file(text, &asset.file_name);
@@ -645,14 +843,27 @@ impl OperationCoordinator {
                 .iter()
                 .filter(|a| a.size_bytes > 0 && validate_asset_filename(&a.file_name))
                 .filter_map(|a| {
-                    let rank = if let Some(plat) = a.platform.as_deref() {
-                        if plat.eq_ignore_ascii_case(platform) {
-                            0u8
-                        } else {
-                            return None;
+                    let rank = match a.platform.as_deref() {
+                        Some(plat) if !plat.eq_ignore_ascii_case(platform) => return None,
+                        Some(_) => {
+                            // A manifest can label a neutral file explicitly,
+                            // but cannot override a contradictory ABI or extension.
+                            let name = a.file_name.to_ascii_lowercase();
+                            let arch_hint = [
+                                "arm64", "aarch64", "x64", "x86", "amd64", "i386", "i686", "ia32",
+                                "armv7", "armhf",
+                            ]
+                            .iter()
+                            .any(|cpu| name.contains(*cpu));
+                            if arch_hint {
+                                asset_rank_for_platform(&name, platform)?
+                            } else {
+                                let os = platform.split_once('-')?.0;
+                                allowed_manager_download_extension(&name, os)?;
+                                0
+                            }
                         }
-                    } else {
-                        asset_rank_for_platform(&a.file_name, platform)?
+                        None => asset_rank_for_platform(&a.file_name, platform)?,
                     };
                     let url = validate_safe_https_url(&a.download_url, address_policy)?;
                     Some((
@@ -687,6 +898,10 @@ impl OperationCoordinator {
         };
 
         guard.transition(OperationPhase::Finishing)?;
+        if address_policy == AddressPolicy::PublicHttps {
+            self.manager_updates
+                .checked(generation, &self.flavor_id, &report)?;
+        }
         Ok(report)
     }
 
@@ -717,10 +932,24 @@ impl OperationCoordinator {
             ));
         }
 
+        let guard = self.operation_tracker.try_enter(
+            "manager-update-download",
+            "",
+            OperationPhase::Preparing,
+        )?;
+        let ticket = self.manager_updates.download(
+            &self.flavor_id,
+            &ManagerUpdateAsset {
+                file_name: clean_name.into(),
+                download_url: download_url.into(),
+                size_bytes: expected_size_bytes,
+                sha256: Some(sha.clone()),
+            },
+        )?;
         let active_mirror = mirror_prefix
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .filter(|_| is_github_hosted_url(download_url));
+            .filter(|_| is_github_release_asset(download_url));
         let effective_url = resolve_with_mirror_prefix_with_policy(
             download_url,
             active_mirror,
@@ -730,7 +959,7 @@ impl OperationCoordinator {
         let mut allowed_redirect_hosts = active_mirror
             .map(mirror_allowed_redirect_hosts)
             .unwrap_or_default();
-        if is_github_hosted_url(download_url) {
+        if is_github_release_asset(download_url) {
             for host in [
                 "github.com",
                 "objects.githubusercontent.com",
@@ -743,9 +972,6 @@ impl OperationCoordinator {
             }
         }
 
-        let guard =
-            self.operation_tracker
-                .enter("manager-update-download", "", OperationPhase::Preparing);
         let staging = self.shared_state.base_dir().join("downloads");
         let _lock = self.shared_state.try_acquire_lock(
             &staging.join(&sha),
@@ -757,7 +983,7 @@ impl OperationCoordinator {
         let entry = CatalogAppEntry {
             id: "cca-app-manager".into(),
             kind: CatalogAppKind::Desktop,
-            version: "update".into(),
+            version: ticket.version,
             platform: crate::installer_trust::host_platform(),
             installer_kind: InstallerKind::NativeInstaller,
             system_product_id: None,
@@ -821,6 +1047,8 @@ impl OperationCoordinator {
         })?;
 
         guard.transition(OperationPhase::Finishing)?;
+        self.manager_updates
+            .verified(ticket.generation, &exported_name)?;
         Ok(ManagerUpdateDownloadResult {
             file_name: exported_name,
             verified_path: artifact.path.to_string_lossy().to_string(),
@@ -835,6 +1063,205 @@ impl OperationCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coordinator(root: &Path, flavor: &str) -> OperationCoordinator {
+        let root = root.canonicalize().unwrap();
+        OperationCoordinator::new(
+            crate::SharedStateRoot::with_base_dir(root.join("state")),
+            crate::path_guard::PathGuard::empty(),
+            crate::audit_store::AuditStore::open(root.join("audit.jsonl")),
+            flavor,
+        )
+    }
+
+    #[test]
+    fn caller_supplied_name_and_hash_do_not_authorize_launch_during_a_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = coordinator(tmp.path(), crate::default_flavor_id());
+        let _commit = coord
+            .operation_tracker
+            .enter("commit", "test", OperationPhase::Committing);
+        assert!(coord
+            .launch_manager_installer("untrusted.exe", &"b".repeat(64), |_, _, _| panic!(
+                "cannot launch during a commit"
+            ))
+            .is_err());
+        drop(_commit);
+        assert!(coord
+            .launch_manager_installer("untrusted.exe", &"b".repeat(64), |_, _, _| panic!(
+                "cannot launch without ticket"
+            ))
+            .is_err());
+        assert!(!tmp.path().join("audit.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn custom_channels_never_fall_back_to_the_default_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = coordinator(tmp.path(), "custom");
+        let info = coord.manager_version_info("1.0");
+        assert_eq!(info.flavor_id, "custom");
+        assert!(info.default_update_url.is_empty());
+        assert!(info.default_release_page_url.is_empty());
+        for url in [
+            None,
+            Some(DEFAULT_MANAGER_RELEASE_PAGE_URL),
+            Some(DEFAULT_MANAGER_UPDATE_URL),
+            Some("https://github.com/zanescope/CCA-App-Manager.git"),
+        ] {
+            let error = coord
+                .check_manager_update("1.0", url, None)
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("专属更新源"));
+        }
+    }
+
+    #[test]
+    fn installation_is_audited_before_handoff_and_failure_reopens_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = coordinator(tmp.path(), crate::default_flavor_id());
+        let name = match std::env::consts::OS {
+            "windows" => "fixture.exe",
+            "macos" => "fixture.dmg",
+            "linux" => "fixture.deb",
+            _ => return,
+        };
+        let bytes = b"test installer payload";
+        let sha = tx_engine::sha256_hex(bytes);
+        let staging = coord.shared_state.base_dir().join("downloads");
+        std::fs::create_dir_all(&staging).unwrap();
+        let source = staging.join(format!("{sha}.verified"));
+        let bind = || {
+            let generation = coord.manager_updates.begin_check().unwrap();
+            let report = ManagerUpdateCheckReport {
+                current_version: "1.0".into(),
+                latest_version: "2.0".into(),
+                has_update: true,
+                platform: crate::installer_trust::host_platform(),
+                release_url: "https://updates.example.org/".into(),
+                release_name: None,
+                published_at: None,
+                release_notes: None,
+                checked_source_url: "https://updates.example.org/latest".into(),
+                asset: Some(ManagerUpdateAsset {
+                    file_name: name.into(),
+                    download_url: format!("https://updates.example.org/{name}"),
+                    size_bytes: bytes.len() as u64,
+                    sha256: Some(sha.clone()),
+                }),
+            };
+            coord
+                .manager_updates
+                .checked(generation, &coord.flavor_id, &report)
+                .unwrap();
+            coord.manager_updates.verified(generation, name).unwrap();
+        };
+        bind();
+        std::fs::write(&source, b"tampered").unwrap();
+        assert!(coord
+            .launch_manager_installer(name, &sha, |_, _, _| panic!("tampered"))
+            .is_err());
+        assert!(!coord.audit_store.log_path().exists());
+        std::fs::write(&source, bytes).unwrap();
+        bind();
+        assert!(coord
+            .launch_manager_installer(name, &sha, |file, _, dir| {
+                assert_eq!(dir, staging);
+                assert_eq!(std::fs::read(file).unwrap(), bytes);
+                let records = coord.audit_store.list_with_privacy(false).unwrap();
+                assert_eq!(records[0].action, "launch_manager_installer");
+                assert_eq!(records[0].after_sha256.as_deref(), Some(sha.as_str()));
+                assert!(coord
+                    .operation_tracker
+                    .try_enter("late", "", OperationPhase::Applying)
+                    .is_err());
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            })
+            .is_err());
+        assert!(coord
+            .operation_tracker
+            .try_enter("retry", "", OperationPhase::Applying)
+            .is_ok());
+        bind();
+        assert_eq!(
+            coord
+                .launch_manager_installer(name, &sha, |_, _, _| Ok("test".into()))
+                .unwrap(),
+            "test"
+        );
+        assert!(coord
+            .operation_tracker
+            .try_enter("late", "", OperationPhase::Applying)
+            .is_err());
+    }
+
+    #[test]
+    fn fallback_location_cannot_change_repository_or_authorize_an_installer() {
+        let prefix = "https://mirror.example.org/";
+        let page = DEFAULT_MANAGER_RELEASE_PAGE_URL;
+        for html in [
+            format!("{page}/tag/v2.0.1"),
+            format!("{prefix}{page}/tag/v2.0.1"),
+        ] {
+            let report = fallback_release("1.0", "windows-x64", page, prefix, &html).unwrap();
+            assert_eq!(report.latest_version, "2.0.1");
+            assert!(report.has_update && report.asset.is_none());
+            assert_eq!(report.release_url, format!("{page}/tag/v2.0.1"));
+        }
+        for html in [
+            "https://github.com/other/repo/releases/tag/v2",
+            "https://mirror.example.org/https://github.com/other/repo/releases/tag/v2",
+            "https://github.com/zanescope/CCA-App-Manager/releases/tag/v2/extra",
+            "https://github.com/zanescope/CCA-App-Manager/releases/tag/v2?x",
+        ] {
+            assert!(fallback_release("1.0", "windows-x64", page, prefix, html).is_err());
+        }
+    }
+
+    #[test]
+    fn github_api_is_direct_and_only_release_assets_use_the_selected_proxy() {
+        let proxy = "https://mirror.example.org/";
+        let resolve = |url: &str| {
+            resolve_with_mirror_prefix_with_policy(url, Some(proxy), AddressPolicy::PublicHttps)
+                .unwrap()
+        };
+        assert_eq!(
+            resolve(DEFAULT_MANAGER_UPDATE_URL),
+            DEFAULT_MANAGER_UPDATE_URL
+        );
+        for name in ["installer.exe", "SHA256SUMS.txt"] {
+            let asset = format!("https://github.com/org/repo/releases/download/v2/{name}");
+            assert_eq!(resolve(&asset), format!("{proxy}{asset}"));
+        }
+    }
+
+    #[test]
+    fn empty_repository_names_and_wrong_cpu_are_rejected_and_universal_is_portable() {
+        assert!(normalize_manager_update_url(
+            Some("https://github.com/example/.git"),
+            AddressPolicy::PublicHttps
+        )
+        .is_err());
+        for arch in ["arm64", "x64"] {
+            let platform = format!("macos-{arch}");
+            let universal = asset_rank_for_platform("CCA-App-Manager_universal.dmg", &platform)
+                .expect("universal supports both architectures");
+            assert!(
+                universal
+                    > asset_rank_for_platform(&format!("CCA-App-Manager_{arch}.dmg"), &platform)
+                        .unwrap()
+            );
+        }
+        assert_eq!(
+            asset_rank_for_platform("app_x86-setup.exe", "windows-x64"),
+            None
+        );
+        assert_eq!(
+            asset_rank_for_platform("app_arm64_x64.dmg", "macos-x64"),
+            None
+        );
+    }
 
     #[test]
     fn normalizes_github_repo_and_releases_urls_and_preserves_custom_json_urls() {

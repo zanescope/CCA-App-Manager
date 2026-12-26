@@ -13,6 +13,7 @@ import {
 } from "../../src/features/lifecycle/catalogSources";
 import { useManagerUpdate } from "../../src/features/updates/useManagerUpdate";
 import { VersionManagementPage } from "../../src/features/updates/VersionManagementPage";
+import { downloadWithRoutes } from "../../src/features/lifecycle/downloadWithRoutes";
 import * as ipc from "../../src/shared/ipc";
 
 vi.mock("../../src/shared/ipc");
@@ -71,6 +72,127 @@ afterEach(async () => {
   await act(async () => root.unmount());
 });
 
+async function renderUpdates(options = {}) {
+  const onStatus = vi.fn();
+  function Harness() {
+    latestManagerUpdate = useManagerUpdate({
+      activeSource: signedSource, autoRoute: true, allSources, privacyMode: false, onStatus, ...options,
+    });
+    return <FlavorProvider><VersionManagementPage privacyMode={false}
+      lifecycle={{ allDownloadSources: allSources, activeDownloadSource: signedSource }}
+      managerUpdate={latestManagerUpdate} /></FlavorProvider>;
+  }
+  await act(async () => root.render(<Harness />));
+  return onStatus;
+}
+
+const release = {
+  currentVersion: "1.0.0", latestVersion: "1.2.0", hasUpdate: true, platform: "linux-x64",
+  asset: { fileName: "CCA-App-Manager_x64.AppImage", downloadUrl: "https://example.org/app.AppImage",
+    sizeBytes: 64, sha256: "a".repeat(64) },
+};
+
+test("unconfigured custom flavor cannot silently check or open the upstream channel", async () => {
+  localStorage.setItem("cca.ui.managerAutoCheck.v1", "true");
+  localStorage.setItem("cca.ui.managerUpdateUrl.v1", "https://example.org/another-channel.json");
+  ipc.getManagerVersion.mockResolvedValue({
+    currentVersion: "2.2.0", platform: "windows-x64", flavorId: "custom",
+    defaultReleasePageUrl: "", defaultUpdateUrl: "",
+  });
+  await renderUpdates();
+  expect(ipc.checkManagerUpdate).not.toHaveBeenCalled();
+  expect(latestManagerUpdate.effectiveUpdateUrl).toBe("");
+  await act(async () => latestManagerUpdate.openReleasePage());
+  expect(ipc.openManagerReleaseUrl).not.toHaveBeenCalled();
+});
+
+test("a delayed dedicated channel honors the stored opt-in exactly once", async () => {
+  localStorage.setItem("cca.ui.managerAutoCheck.v1.custom", "true");
+  ipc.getManagerVersion.mockResolvedValue({
+    currentVersion: "2.2.0", platform: "windows-x64", flavorId: "custom",
+    defaultReleasePageUrl: "", defaultUpdateUrl: "",
+  });
+  ipc.checkManagerUpdate.mockResolvedValue(release);
+  const onStatus = vi.fn();
+  function Harness({ channel }) {
+    latestManagerUpdate = useManagerUpdate({ compatibilityManagerUrl: channel, privacyMode: false, onStatus });
+    return null;
+  }
+  await act(async () => root.render(<Harness />));
+  expect(ipc.checkManagerUpdate).not.toHaveBeenCalled();
+  const channel = "https://updates.example.org/dedicated.json";
+  await act(async () => root.render(<Harness channel={channel} />));
+  await act(async () => root.render(<Harness channel={channel} />));
+  expect(ipc.checkManagerUpdate).toHaveBeenCalledExactlyOnceWith(channel, null);
+});
+
+test("an expired execution ticket removes the stale launch action", async () => {
+  const result = { ...release, platform: "windows-x64", asset: { ...release.asset, fileName: "setup.exe" } };
+  ipc.checkManagerUpdate.mockResolvedValue(result);
+  ipc.downloadManagerUpdate.mockResolvedValue(result.asset);
+  ipc.launchManagerInstaller.mockRejectedValue({ code: "precondition_failed", message: "管理器更新信息已变更或过期，请重新检查并校验安装包。" });
+  await renderUpdates();
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  await act(async () => latestManagerUpdate.downloadUpdate());
+  expect(container.textContent).toContain("启动安装程序");
+  await act(async () => latestManagerUpdate.launchDownloadedInstaller());
+  expect(latestManagerUpdate.downloaded).toBeNull();
+  expect(latestManagerUpdate.report).toBeNull();
+  expect(container.textContent).not.toContain("启动安装程序");
+});
+
+test("version checks use the metadata URL, support deleting the entire input, and invalidate stale assets", async () => {
+  ipc.checkManagerUpdate.mockResolvedValue(release);
+  ipc.downloadManagerUpdate.mockResolvedValue(release.asset);
+  await renderUpdates();
+  expect(latestManagerUpdate.defaultUpdateUrl).toBe("https://api.github.com/repos/zanescope/CCA-App-Manager/releases/latest");
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  await act(async () => latestManagerUpdate.downloadUpdate());
+  expect(latestManagerUpdate.downloaded).toBeTruthy();
+  expect(container.textContent).not.toContain("启动安装程序");
+  expect(container.textContent).toContain("打开所在目录");
+  ipc.checkManagerUpdate.mockResolvedValue({ ...release, asset: undefined });
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  expect(latestManagerUpdate.downloaded).toBeNull();
+  await act(async () => [...container.querySelectorAll("button")].find(b => b.textContent.includes("自定义更新地址")).click());
+  await act(async () => latestManagerUpdate.setCustomUpdateUrl("https://example.org/sample"));
+  expect(latestManagerUpdate.report).toBeNull();
+  await act(async () => latestManagerUpdate.setCustomUpdateUrl(""));
+  expect(container.querySelector('input[type="url"]').value).toBe("");
+});
+
+test("a late download cannot restore a previous channel, cancellation and audit refresh have separate outcomes", async () => {
+  const deferred = Promise.withResolvers();
+  ipc.checkManagerUpdate.mockResolvedValue(release);
+  ipc.downloadManagerUpdate.mockReturnValueOnce(deferred.promise);
+  const onStatus = await renderUpdates({ refreshAuditLogs: vi.fn().mockRejectedValue(new Error("audit failed")) });
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  let pending;
+  await act(async () => { pending = latestManagerUpdate.downloadUpdate(); });
+  await act(async () => latestManagerUpdate.setCustomUpdateUrl("https://example.org/other"));
+  await act(async () => { deferred.resolve(release.asset); await pending; });
+  expect(latestManagerUpdate.downloaded).toBeNull();
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  ipc.downloadManagerUpdate.mockRejectedValueOnce({ code: "operation_cancelled", message: "操作已取消。" });
+  await act(async () => latestManagerUpdate.downloadUpdate());
+  expect(onStatus.mock.calls.some(([, options]) => options.level === "error")).toBe(false);
+  ipc.downloadManagerUpdate.mockResolvedValue(release.asset);
+  await act(async () => { expect(await latestManagerUpdate.downloadUpdate()).toEqual(release.asset); });
+  expect(onStatus.mock.calls.some(([message]) => message.includes("下载管理器安装包失败"))).toBe(false);
+  expect(onStatus.mock.calls.some(([message]) => message.includes("审计"))).toBe(true);
+});
+
+test("resume mirrors include custom and configured routes without duplicates", async () => {
+  ipc.downloadAndStageCatalogArtifact.mockResolvedValue({});
+  await downloadWithRoutes({ sources: [] }, {}, false, [
+    { kind: "custom", mirrorPrefix: "https://mirror.example.org/custom/" },
+    { kind: "flavor", mirrorPrefix: "https://mirror.example.org/custom/" },
+    { kind: "builtin", mirrorPrefix: "https://other.example.org/" },
+  ], () => true, vi.fn());
+  expect(ipc.downloadAndStageCatalogArtifact.mock.calls[0][0].resumeMirrors)
+    .toEqual(["https://mirror.example.org/custom/", "https://other.example.org/"]);
+});
+
 test("resolveI18nPackRoute, resolveGitHubRoute, and signedCatalogSource use gh-proxy under autoRoute or signed-compatibility", () => {
   expect(signedSource?.mirrorPrefix).toBe("https://gh-proxy.com/");
   expect(
@@ -125,7 +247,7 @@ test("VersionManagementPage unifies source/update controls in the top card, chec
     releaseName: "v1.2.0",
     publishedAt: "2026-12-25T10:00:00Z",
     releaseNotes: "- 新增独立版本管理页面\n- 词库与管理器支持 gh-proxy 线路",
-    checkedSourceUrl: "https://gh-proxy.com/https://api.github.com/repos/zanescope/CCA-App-Manager/releases/latest",
+    checkedSourceUrl: "https://api.github.com/repos/zanescope/CCA-App-Manager/releases/latest",
     asset: {
       fileName: "CCA-App-Manager_1.2.0_x64-setup.exe",
       downloadUrl: "https://github.com/zanescope/CCA-App-Manager/releases/download/v1.2.0/CCA-App-Manager_1.2.0_x64-setup.exe",
@@ -199,7 +321,7 @@ test("VersionManagementPage unifies source/update controls in the top card, chec
   expect(container.textContent).toContain("国内镜像 · gh-proxy.com");
   expect(container.textContent).not.toContain("检查并更新词库");
 
-  // 1. Check manager update -> uses gh-proxy mirror prefix
+  // The IPC sends the direct metadata URL and a separate asset mirror.
   const checkBtn = [...container.querySelectorAll("button")].find((b) => b.textContent.includes("检查更新"));
   await act(async () => checkBtn.click());
   expect(ipc.checkManagerUpdate).toHaveBeenCalledWith(

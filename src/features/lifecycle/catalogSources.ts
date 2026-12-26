@@ -21,7 +21,8 @@ export const DEFAULT_REPO_I18N_PACKS_MANIFEST_URL =
 export const DEFAULT_MANAGER_RELEASE_PAGE_URL =
   "https://github.com/zanescope/CCA-App-Manager/releases";
 
-export const DEFAULT_MANAGER_UPDATE_URL = DEFAULT_MANAGER_RELEASE_PAGE_URL;
+export const DEFAULT_MANAGER_UPDATE_URL =
+  "https://api.github.com/repos/zanescope/CCA-App-Manager/releases/latest";
 
 export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
   id: string;

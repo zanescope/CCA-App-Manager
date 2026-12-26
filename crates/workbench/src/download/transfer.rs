@@ -22,17 +22,7 @@ impl Routes {
         let mut sources = vec![selected];
         candidates.sort_by_key(|s| s.priority);
         for candidate in candidates {
-            let github = Url::parse(&candidate.url).is_ok_and(|u| {
-                matches!(
-                    u.host_str(),
-                    Some(
-                        "github.com"
-                            | "raw.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                            | "release-assets.githubusercontent.com"
-                    )
-                )
-            });
+            let github = is_github_hosted_url(&candidate.url);
             let mut add = |prefix| {
                 if let Ok(url) = resolve_with_mirror_prefix(&candidate.url, prefix) {
                     if !sources.iter().any(|s| s.url == url) {
@@ -46,10 +36,7 @@ impl Routes {
             add(None);
             // Never send a private source or a non-GitHub link to a proxy.
             if github {
-                for mirror in mirrors
-                    .iter()
-                    .filter(|m| m.as_str() == "https://gh-proxy.com/")
-                {
+                for mirror in mirrors {
                     add(Some(mirror.as_str()));
                 }
             }
@@ -272,6 +259,33 @@ mod tests {
     }
 
     #[test]
+    fn fallback_preserves_every_configured_https_mirror_and_rejects_bad_prefixes() {
+        let github = source("https://github.com/org/repo/releases/download/test/archive");
+        let routes = Routes::new(
+            github.clone(),
+            vec![github.clone()],
+            true,
+            &[
+                "https://one.example.org".into(),
+                "https://one.example.org/".into(),
+                "https://127.0.0.1/".into(),
+                "http://two.example.org/".into(),
+                "https://two.example.org/custom/".into(),
+                "https://two.example.org/?q=".into(),
+            ],
+        );
+        assert_eq!(routes.sources.len(), 3);
+        assert_eq!(
+            routes.sources[1].url,
+            format!("https://one.example.org/{}", github.url)
+        );
+        assert_eq!(
+            routes.sources[2].url,
+            format!("https://two.example.org/custom/{}", github.url)
+        );
+    }
+
+    #[test]
     fn resume_routes_share_one_catalog_and_never_proxy_a_non_github_url() {
         let direct = source("https://example.com/package.zip");
         let github = source("https://github.com/org/repo/releases/download/test/abc");
@@ -282,11 +296,16 @@ mod tests {
             &[
                 "https://gh-proxy.com/".into(),
                 "https://unlisted.invalid/".into(),
+                "http://unlisted.invalid/".into(),
             ],
         );
         assert!(!routes.automatic);
-        assert_eq!(routes.sources.len(), 3);
+        assert_eq!(routes.sources.len(), 4);
         assert_eq!(routes.sources[0], direct);
+        assert_eq!(
+            routes.sources[3].url,
+            format!("https://unlisted.invalid/{}", routes.sources[1].url)
+        );
         assert_eq!(
             routes.sources[2].url,
             format!("https://gh-proxy.com/{}", routes.sources[1].url)
