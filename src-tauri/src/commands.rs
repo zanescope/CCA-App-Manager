@@ -183,6 +183,66 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
         installation_assets()
     }
 
+    fn recovery_plugin(
+        &self,
+        app: TargetApp,
+    ) -> Result<Option<workbench::compatibility::RecoveryPlugin>, WorkbenchError> {
+        if !self.enabled(app) {
+            return Ok(None);
+        }
+        #[cfg(not(any(cca_client_portal, test)))]
+        {
+            Ok(None)
+        }
+        #[cfg(any(cca_client_portal, test))]
+        {
+            use workbench::compatibility::RecoveryPlugin;
+            match app {
+                TargetApp::Codex => Ok(installation_assets()
+                    .zip(installation_policy(
+                        &self.connections,
+                        CodexAccountSidebarAction::Install,
+                    )?)
+                    .map(|(assets, policy)| RecoveryPlugin::Codex(assets, Box::new(policy)))),
+                TargetApp::Claude => claude_portal_config(&self.connections)
+                    .map(|config| Some(RecoveryPlugin::Claude(Box::new(config))))
+                    .map_err(|error| WorkbenchError::new(error.code, error.message)),
+                TargetApp::Antigravity => antigravity_portal_config(&self.state, &self.connections)
+                    .map(|config| Some(RecoveryPlugin::Antigravity(Box::new(config))))
+                    .map_err(|error| WorkbenchError::new(error.code, error.message)),
+            }
+        }
+    }
+
+    fn prepare_recovery(
+        &self,
+        app: TargetApp,
+        path: &std::path::Path,
+    ) -> Result<(), WorkbenchError> {
+        self.state
+            .coordinator
+            .check_plugin_target(app.as_str(), path)?;
+        install_portal_native(&self.state, &self.connections, app.as_str(), path)
+    }
+
+    fn finish_recovery(&self, app: TargetApp) {
+        let policy = self.connections.flavor.endpoint_policy();
+        let vault = self.connections.vault.as_ref();
+        match app {
+            TargetApp::Codex => {}
+            TargetApp::Antigravity => self
+                .state
+                .coordinator
+                .sync_installed_antigravity_portal(&policy, vault),
+            TargetApp::Claude => {
+                let _ = self
+                    .state
+                    .coordinator
+                    .sync_claude_desktop_dormant_provider_with_services(&policy, vault);
+            }
+        }
+    }
+
     fn install(&self, app: TargetApp, path: &std::path::Path) -> Result<(), WorkbenchError> {
         let asar = path
             .to_str()
@@ -583,6 +643,22 @@ pub fn localize_codex(
 }
 
 #[tauri::command(async)]
+pub fn disable_client_language(
+    app: TargetApp,
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> IpcResult<TxJournal> {
+    state
+        .coordinator
+        .disable_client_language(
+            app,
+            std::path::Path::new(&asar_path),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
 pub fn restore_codex_localization(
     asar_path: String,
     state: State<'_, AppState>,
@@ -639,22 +715,6 @@ pub fn recover_pending_transaction(
             &app,
             &PathBuf::from(&install_root),
             &tx_id,
-            state.process_probe.as_ref(),
-        )
-        .map_err(Into::into)
-}
-
-#[tauri::command(async)]
-pub fn disable_client_language(
-    app: TargetApp,
-    asar_path: String,
-    state: State<'_, AppState>,
-) -> IpcResult<TxJournal> {
-    state
-        .coordinator
-        .disable_client_language(
-            app,
-            std::path::Path::new(&asar_path),
             state.process_probe.as_ref(),
         )
         .map_err(Into::into)

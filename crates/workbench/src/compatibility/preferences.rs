@@ -38,9 +38,20 @@ pub(super) struct Plugin {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Intent {
     pub language: Option<Language>,
-    // For display only. No custom file paths are retained or replayed.
+    // Older installations record the version alone. Never infer a pack or
+    // persist the original user-controlled import path.
     pub custom_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_snapshot: Option<CustomSnapshot>,
     pub plugin: Option<Plugin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CustomSnapshot {
+    pub(super) sha256: String,
+    pub(super) locale: PackLocale,
+    pub(super) brand: BrandTitleMode,
+    pub(super) patch_config: bool,
 }
 
 fn folder(coordinator: &OperationCoordinator) -> PathBuf {

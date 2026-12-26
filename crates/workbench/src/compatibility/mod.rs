@@ -2,6 +2,7 @@
 //! never supplies installation paths or claims that a signature is trusted.
 mod config_plugin;
 pub use config_plugin::{ConfigPluginAction, ExpectedPlugin};
+mod language;
 mod policy;
 mod preferences;
 mod reconcile;
@@ -26,7 +27,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use language::unavailable as missing_pack;
 pub(crate) use policy::enforce;
+pub(crate) use recovery::{defer_recovery_plugin, recovery_plugin};
 
 fn automatic_allowed(
     coord: &OperationCoordinator,
@@ -91,6 +94,18 @@ pub struct Snapshot {
     feed: CompatibilityFeed,
 }
 
+/// Owned configuration kept only within the synchronous recovery scope. No
+/// caller-supplied JS, executable path or secret is persisted in Intent.
+#[derive(Clone)]
+pub enum RecoveryPlugin {
+    Claude(Box<crate::ClaudePortalConfig>),
+    Antigravity(Box<crate::AntigravityPortalConfig>),
+    Codex(
+        crate::AccountSidebarAssets<'static>,
+        Box<crate::AccountSidebarPolicy>,
+    ),
+}
+
 /// The host owns the compiled flavor, endpoint allowlists and plugin assets.
 pub trait PluginHost {
     fn enabled(&self, app: TargetApp) -> bool;
@@ -98,6 +113,9 @@ pub trait PluginHost {
         None
     }
     fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError>;
+    fn recovery_plugin(&self, app: TargetApp) -> Result<Option<RecoveryPlugin>, WorkbenchError>;
+    fn prepare_recovery(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError>;
+    fn finish_recovery(&self, app: TargetApp);
 }
 
 pub async fn refresh(
@@ -206,7 +224,7 @@ impl CompatibilityRuntime {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Change {
     Language {
         locale: PackLocale,
@@ -215,28 +233,52 @@ pub(crate) enum Change {
         signed: bool,
     },
     ForgetLanguage,
-    CustomLanguage,
+    CustomLanguage(preferences::CustomSnapshot),
     Plugin(bool),
+    Combined(Box<Change>, bool),
     Reset,
 }
 
 impl Change {
-    pub(crate) fn language(
-        locale: PackLocale,
-        brand: BrandTitleMode,
-        patch_config: bool,
-        custom: Option<&Path>,
-        source: &str,
-    ) -> Self {
-        if custom.is_some() {
-            // Do not silently replace a one-off local pack on another version.
-            return Self::CustomLanguage;
-        }
-        Self::Language {
-            locale,
-            brand,
-            patch_config,
-            signed: source == crate::pack_updates::SIGNED_CHANNEL,
+    fn apply(self, intent: &mut Intent, version: &str, manifest: Option<&str>, revision: u32) {
+        match self {
+            Self::Language {
+                locale,
+                brand,
+                patch_config,
+                signed,
+            } => {
+                intent.custom_language = None;
+                intent.custom_snapshot = None;
+                intent.language = Some(Language {
+                    version: version.into(),
+                    locale,
+                    brand,
+                    patch_config,
+                    manifest: manifest.filter(|_| signed).map(str::to_owned),
+                });
+            }
+            Self::CustomLanguage(snapshot) => {
+                intent.language = None;
+                intent.custom_language = Some(version.into());
+                intent.custom_snapshot = Some(snapshot);
+            }
+            Self::ForgetLanguage => {
+                intent.language = None;
+                intent.custom_language = None;
+                intent.custom_snapshot = None;
+            }
+            Self::Plugin(enabled) => {
+                intent.plugin = enabled.then(|| Plugin {
+                    version: version.into(),
+                    revision,
+                });
+            }
+            Self::Combined(language, enabled) => {
+                language.apply(intent, version, manifest, revision);
+                Self::Plugin(enabled).apply(intent, version, manifest, revision);
+            }
+            Self::Reset => *intent = Intent::default(),
         }
     }
 }
@@ -254,11 +296,10 @@ impl OperationCoordinator {
         let mut options = requested.clone();
         if options.override_pack_dir.is_none() {
             if intent.custom_language.is_some() {
-                return Err(WorkbenchError::precondition(
-                    "请重新选择之前的自定义词库目录，或明确切换为内置词库。",
-                ));
-            }
-            if let Some(language) = intent.language {
+                let snapshot = intent.custom_snapshot.as_ref().ok_or_else(missing_pack)?;
+                options.locale = snapshot.locale;
+                options.patch_config_toml = snapshot.patch_config;
+            } else if let Some(language) = intent.language {
                 options.locale = language.locale;
                 options.patch_config_toml = language.patch_config;
             }
@@ -269,6 +310,38 @@ impl OperationCoordinator {
             }
         }
         Ok(options)
+    }
+
+    /// A user-confirmed archive handoff can follow an explicitly accepted
+    /// local baseline. Bind a cached custom choice to this destination, then
+    /// repeat the preference and build checks under its mutation lock.
+    pub(crate) fn with_archive_language<T>(
+        &self,
+        target: &InstallTargetFiles,
+        requested: &crate::coordinator::CodexLocalizeOptions,
+        operation: impl FnOnce(&crate::coordinator::CodexLocalizeOptions) -> Result<T, WorkbenchError>,
+    ) -> Result<T, WorkbenchError> {
+        let key = preferences::key(self, target)?;
+        let before = preferences::read::<Intent>(&key)?;
+        let options = self.archive_locale_options(target, requested)?;
+        if before != preferences::read::<Intent>(&key)? {
+            return Err(WorkbenchError::precondition("词库选择已变化，请重新确认。"));
+        }
+        if before.custom_language.is_none() || options.override_pack_dir.is_some() {
+            return operation(&options);
+        }
+        let version = crate::scan::detect_local_app_version(
+            target.primary_asar.to_str(),
+            target.install_root.to_str(),
+        )
+        .ok_or_else(|| WorkbenchError::precondition("无法确认离线安装版本。"))?;
+        recovery::apply(
+            &key,
+            &version,
+            compatibility_feed::load(self).revision,
+            recovery::Feature::Archive(Box::new(before)),
+            || operation(&options),
+        )
     }
 
     /// A committed plugin patch sets is_patched by itself. Only label it as
@@ -351,6 +424,13 @@ impl OperationCoordinator {
     // Called after successful commits, while the installation lock is still held.
     // This history is auxiliary. A disk error here cannot undo a committed WAL.
     pub(crate) fn remember_compatibility(&self, target: &InstallTargetFiles, change: Change) {
+        let change = if matches!(change, Change::Language { .. } | Change::CustomLanguage(_))
+            && recovery::included_plugin()
+        {
+            Change::Combined(Box::new(change), true)
+        } else {
+            change
+        };
         if self.persist_choice(target, change).is_err() {
             self.compatibility_history_error
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -369,40 +449,19 @@ impl OperationCoordinator {
         )
         .unwrap_or_default();
         let feed = compatibility_feed::load(self);
-        let policy = if matches!(change, Change::Plugin(true)) {
+        let policy = if matches!(change, Change::Plugin(true) | Change::Combined(_, true)) {
             Some(Policy::resolve(self, &feed, target, Some(&version))?)
         } else {
             None
         };
-        preferences::update(&path, |intent: &mut Intent| match change {
-            Change::Language {
-                locale,
-                brand,
-                patch_config,
-                signed,
-            } => {
-                intent.custom_language = None;
-                intent.language = Some(Language {
-                    version,
-                    locale,
-                    brand,
-                    patch_config,
-                    manifest: feed.manifest_sha256.filter(|_| signed),
-                });
-            }
-            Change::ForgetLanguage | Change::CustomLanguage => {
-                intent.language = None;
-                intent.custom_language =
-                    matches!(change, Change::CustomLanguage).then_some(version);
-            }
-            Change::Plugin(enabled) => {
-                intent.plugin = enabled.then(|| Plugin {
-                    version,
-                    revision: policy.map_or(1, |p| p.revision),
-                });
-            }
-            Change::Reset => *intent = Intent::default(),
+        let intent = preferences::update(&path, |intent: &mut Intent| {
+            change.apply(
+                intent,
+                &version,
+                feed.manifest_sha256.as_deref(),
+                policy.map_or(1, |p| p.revision),
+            );
         })?;
-        Ok(())
+        language::record(self, target, &version, &intent)
     }
 }

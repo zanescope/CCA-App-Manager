@@ -68,9 +68,68 @@ struct Probe {
     outdated: bool,
 }
 
-fn probe_plugin(app: TargetApp, path: &Path, host: &dyn PluginHost) -> Option<Probe> {
+impl RecoveryPlugin {
+    fn fingerprint(&self) -> Result<String, WorkbenchError> {
+        let data = match self {
+            Self::Claude(config) => serde_json::to_vec(config),
+            Self::Antigravity(config) => serde_json::to_vec(config),
+            Self::Codex(assets, policy) => serde_json::to_vec(&(
+                policy,
+                tx_engine::sha256_hex(assets.main),
+                tx_engine::sha256_hex(assets.preload),
+                assets.route_switch.map(|(script, addon)| {
+                    (tx_engine::sha256_hex(script), tx_engine::sha256_hex(addon))
+                }),
+            )),
+        }
+        .map_err(|_| WorkbenchError::precondition("插件配置无法验证。"))?;
+        Ok(tx_engine::sha256_hex(&data))
+    }
+
+    fn matches_app(&self, app: TargetApp) -> bool {
+        matches!(
+            (self, app),
+            (Self::Codex(..), TargetApp::Codex)
+                | (Self::Claude(_), TargetApp::Claude)
+                | (Self::Antigravity(_), TargetApp::Antigravity)
+        )
+    }
+}
+
+fn probe_plugin(
+    app: TargetApp,
+    path: &Path,
+    host: &dyn PluginHost,
+    expected: Option<&RecoveryPlugin>,
+) -> Option<Probe> {
     // Probe results are hints for the UI only. The transactional planners run
     // again under lock, including the launcher's embedded ASAR hash check.
+    if let Some(config) = expected {
+        if !config.matches_app(app) {
+            return None;
+        }
+        let (installed, outdated) = match config {
+            RecoveryPlugin::Codex(assets, policy) => {
+                let p =
+                    adapter_codex::account_portal::probe_plugin_for_policy(path, *assets, policy)
+                        .ok()?;
+                (p.installed, p.outdated)
+            }
+            RecoveryPlugin::Claude(config) => {
+                let p = adapter_claude::portal_patch::probe_plugin_for_config(path, config).ok()?;
+                (p.installed, p.outdated)
+            }
+            RecoveryPlugin::Antigravity(config) => {
+                let p = adapter_antigravity::portal_patch::probe_plugin_for_config(path, config)
+                    .ok()?;
+                (p.installed, p.outdated)
+            }
+        };
+        return Some(Probe {
+            installed,
+            outdated,
+        });
+    }
     match app {
         TargetApp::Codex => {
             adapter_codex::account_portal::probe_plugin_with_assets(path, host.codex_assets())
@@ -173,21 +232,40 @@ impl RunState {
             status.message = Some("暂时无法核对内部版本，已暂停自动恢复。".into());
             return Ok(false);
         };
-        let stamp = format!(
-            "{}:{}:{}",
-            run.feed.revision,
-            version,
-            parsed.header_sha256()
-        );
         let policy = Policy::resolve(coord, run.feed, &target, Some(version))?;
         let enabled = cfg!(windows)
             && run.plugins.enabled(app)
             && (app != TargetApp::Codex || client.kind == "portable");
-        let probe = if enabled && policy.plugin {
+        // Deriving expected configuration never deploys the native module.
+        let requested = if enabled && policy.plugin {
+            run.plugins.recovery_plugin(app)
+        } else {
+            Ok(None)
+        };
+        let expected = requested.as_ref().ok().and_then(Option::as_ref);
+        let (_, root_id) = tx_engine::canonical_install_root_id(&target.install_root)?;
+        let secondary = target
+            .secondary_asar
+            .as_ref()
+            .map(|path| asar_core::open_header(path).map(|archive| archive.header_sha256()))
+            .transpose()?;
+        let stamp = format!(
+            "{}:{}:{}:{}:{}:{}",
+            run.feed.revision,
+            version,
+            root_id,
+            parsed.header_sha256(),
+            secondary.as_deref().unwrap_or_default(),
+            expected
+                .map(RecoveryPlugin::fingerprint)
+                .transpose()?
+                .unwrap_or_default()
+        );
+        let probe = if enabled && policy.plugin && requested.is_ok() {
             if let Some((_, result)) = self.probes.get(&app).filter(|(key, _)| key == &stamp) {
                 *result
             } else {
-                let result = probe_plugin(app, &target.primary_asar, run.plugins);
+                let result = probe_plugin(app, &target.primary_asar, run.plugins, expected);
                 self.probes.insert(app, (stamp.clone(), result));
                 result
             }
@@ -203,6 +281,7 @@ impl RunState {
             .language
             .as_ref()
             .map(|l| l.locale)
+            .or_else(|| intent.custom_snapshot.as_ref().map(|s| s.locale))
             .filter(|locale| locale.is_bundled());
 
         let translated = client.localized && client.backed;
@@ -246,10 +325,33 @@ impl RunState {
             status.message = Some("无法唯一识别插件入口，请保留原文件并等待适配。".into());
         }
         let newer = |old: &str| compare_dotted_versions(version, old) == Some(Ordering::Greater);
-        let language = intent.language.as_ref().filter(|l| {
+        let custom = intent.custom_language.as_ref().filter(|old| newer(old));
+        let custom_choice =
+            custom
+                .zip(intent.custom_snapshot.as_ref())
+                .map(|(version, snapshot)| Language {
+                    version: version.clone(),
+                    locale: snapshot.locale,
+                    brand: snapshot.brand,
+                    patch_config: snapshot.patch_config,
+                    manifest: None,
+                });
+        // A historical version alone cannot authorize switching to a built-in
+        // pack. Leave that wish intact while allowing independent plugin work.
+        if policy.localization && custom.is_some() && custom_choice.is_none() {
+            status.localization = "deferred".into();
+            status.message = Some(language::UNAVAILABLE.into());
+        }
+        let desired = if intent.custom_language.is_some() {
+            custom_choice.as_ref()
+        } else {
+            intent.language.as_ref()
+        };
+        let language = desired.filter(|l| {
             policy.localization
                 && (newer(&l.version)
-                    || (translated
+                    || (intent.custom_language.is_none()
+                        && translated
                         && run.feed.manifest_sha256.is_some()
                         && l.manifest != run.feed.manifest_sha256
                         && coord
@@ -322,33 +424,83 @@ impl RunState {
         // Reuse the same on-disk validation, locks, process checks, backups and WAL
         // as manual operations. Never close a client or accept a new local baseline.
         let mut changed = false;
+        let mut standalone = plugin;
+        let mut retry = false;
         if let Some(language) = language {
-            match recovery::apply(
-                &history,
-                version,
-                run.feed.revision,
-                recovery::Feature::Language(language.clone()),
-                || run.localize(&target, app, language),
-            ) {
-                Ok(Some(notice)) => {
-                    status.localization = "deferred".into();
-                    status.message = Some(notice.into());
+            let prepared = if plugin {
+                expected
+                    .filter(|_| run.plugins.prepare_recovery(app, path).is_ok())
+                    .cloned()
+            } else {
+                None
+            };
+            let feature = if intent.custom_language.is_some() || plugin {
+                recovery::Feature::Composition {
+                    intent: Box::new(intent.clone()),
+                    plugin: prepared,
                 }
-                Ok(None) => status.localization = "restored".into(),
-                Err(error) => {
-                    status.localization = failed_state(&error).into();
-                    if plugin {
-                        status.plugin = "deferred".into();
+            } else {
+                recovery::Feature::Language(language.clone())
+            };
+            match recovery::apply(&history, version, run.feed.revision, feature, || {
+                run.localize(&target, app, language)
+                    .map(|notice| (notice, recovery::included_plugin()))
+            }) {
+                Ok((notice, included)) => {
+                    changed = true;
+                    standalone = false;
+                    if let Some(notice) = notice {
+                        status.localization = "deferred".into();
+                        status.message = Some(notice.into());
+                    } else {
+                        status.localization = "restored".into();
                     }
-                    status.message =
-                        Some("自动汉化未完成，已暂停后续操作，请检查客户端和备份。".into());
-                    self.retry.insert(app, (stamp, Instant::now()));
-                    return Ok(false);
+                    if included {
+                        run.plugins.finish_recovery(app);
+                        status.plugin = "restored".into();
+                        status.plugin_revision = policy.revision;
+                    } else if plugin {
+                        retry = true;
+                        status.plugin = "deferred".into();
+                        status.message = Some("汉化已保留，插件未能安全叠加，稍后将重试。".into());
+                    }
+                }
+                Err(error) => {
+                    retry = true;
+                    if error.message == language::UNAVAILABLE {
+                        status.localization = "deferred".into();
+                        status.message = Some(language::UNAVAILABLE.into());
+                    } else {
+                        status.localization = failed_state(&error).into();
+                        status.message =
+                            Some("自动汉化未完成，已保留原有语言选择，请检查客户端和备份。".into());
+                    }
+                    // Retry only a planning error. A changed installation,
+                    // pending WAL, recovery failure or cancellation must not
+                    // trigger another mutation after an uncertain commit.
+                    if !plugin
+                        || error.code != ErrorCode::PreconditionFailed
+                        || preferences::read::<Intent>(&history)? != intent
+                        || !coord.discover_pending(&target.install_root)?.is_empty()
+                        || !coord
+                            .inspect_baseline(&target, verifier.as_ref())
+                            .is_ok_and(|now| {
+                                trusted_for_recovery(&now)
+                                    && now.app_version == baseline.app_version
+                                    && now.current_file_hashes == baseline.current_file_hashes
+                                    && now.active_backup == baseline.active_backup
+                            })
+                    {
+                        if plugin {
+                            status.plugin = "deferred".into();
+                        }
+                        self.retry.insert(app, (stamp, Instant::now()));
+                        return Ok(false);
+                    }
                 }
             }
-            changed = true;
         }
-        if let Some(choice) = intent.plugin.filter(|_| plugin) {
+        if let Some(choice) = intent.plugin.filter(|_| standalone) {
             match recovery::apply(
                 &history,
                 version,
@@ -369,7 +521,11 @@ impl RunState {
                 }
             }
         }
-        self.retry.remove(&app);
+        if retry {
+            self.retry.insert(app, (stamp, Instant::now()));
+        } else {
+            self.retry.remove(&app);
+        }
         if changed {
             self.probes.remove(&app);
         }

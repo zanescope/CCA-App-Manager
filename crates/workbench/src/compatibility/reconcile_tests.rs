@@ -31,6 +31,38 @@ impl SignatureVerifier for Signed {
 
 struct Host<'a>(&'a OperationCoordinator);
 impl PluginHost for Host<'_> {
+    fn recovery_plugin(&self, app: TargetApp) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+        if !self.enabled(app) {
+            return Ok(None);
+        }
+        Ok(Some(RecoveryPlugin::Antigravity(Box::new(
+            crate::AntigravityPortalConfig {
+                brand_name: "Demo Portal".into(),
+                model_endpoint: None,
+                allow_custom_endpoints: false,
+                route_state_path: self
+                    .0
+                    .antigravity_portal_route_state_path()
+                    .display()
+                    .to_string(),
+                balance_endpoint_url: None,
+                balance_helper: None,
+                website_url: None,
+                allow_route_switch: true,
+                badge_icon_data_url: None,
+                theme_accent: None,
+                actions: vec![],
+            },
+        ))))
+    }
+    fn prepare_recovery(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError> {
+        assert!(self.enabled(app));
+        adapter_antigravity::portal_patch::probe_plugin(path)?;
+        Ok(())
+    }
+    fn finish_recovery(&self, app: TargetApp) {
+        assert!(self.enabled(app));
+    }
     fn enabled(&self, app: TargetApp) -> bool {
         app == TargetApp::Antigravity
             && !self
@@ -209,6 +241,86 @@ async fn inspecting_a_legacy_translation_never_invents_an_intent_or_rewrites_his
 }
 
 #[test]
+fn offline_handoff_reuses_cached_custom_language_instead_of_losing_the_pack() {
+    let f = Fixture::fresh();
+    let mut target = f.target.clone();
+    target.app = "codex".into();
+    let mut pack = i18n_pack::builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
+    pack.description = "installation-specific translation".into();
+    let choice = f
+        .coord
+        .language_choice(
+            &pack,
+            BrandTitleMode::English,
+            true,
+            Some(Path::new("retired")),
+            "verified-override",
+        )
+        .unwrap();
+    f.coord.persist_choice(&target, choice).unwrap();
+    let key = preferences::key(&f.coord, &target).unwrap();
+    let original = fs::read(&key).unwrap();
+    f.upgrade("2.41.1");
+    let request = CodexLocalizeOptions {
+        patch_config_toml: false,
+        ..Default::default()
+    };
+    let selected = f.coord.archive_locale_options(&target, &request).unwrap();
+    assert!(selected.patch_config_toml);
+    assert_eq!(selected.locale, pack.locale);
+    assert!(selected.override_pack_dir.is_none());
+    let replayed = f
+        .coord
+        .with_archive_language(&target, &request, |options| {
+            recovery::verify_locked(
+                &f.coord,
+                &target,
+                false,
+                &compatibility_feed::load(&f.coord),
+            )?;
+            let (resolved, kind) =
+                f.coord
+                    .requested_language_pack(None, TargetApp::Codex, options.locale)?;
+            let next = f.coord.language_choice(
+                &resolved,
+                BrandTitleMode::English,
+                options.patch_config_toml,
+                None,
+                &kind,
+            )?;
+            assert!(matches!(next, Change::CustomLanguage(_)));
+            Ok(resolved)
+        })
+        .unwrap();
+    assert_eq!(replayed, pack);
+    assert_ne!(
+        f.coord
+            .requested_language_pack(None, TargetApp::Codex, selected.locale)
+            .unwrap()
+            .0
+            .description,
+        pack.description
+    );
+    let file = f
+        .coord
+        .shared_state
+        .base_dir()
+        .join("custom-packs")
+        .join(format!("codex-{}.json", pack.fingerprint_sha256().unwrap()));
+    fs::write(&file, b"corrupt").unwrap();
+    let err = f
+        .coord
+        .with_archive_language(&target, &request, |options| {
+            f.coord
+                .requested_language_pack(None, TargetApp::Codex, options.locale)
+        })
+        .unwrap_err();
+    assert_eq!(err.message, language::UNAVAILABLE);
+    assert_eq!(fs::read(file).unwrap(), b"corrupt");
+    assert_eq!(fs::read(&key).unwrap(), original);
+}
+
+#[test]
 fn portable_archive_handoff_uses_the_destination_choice_without_rewriting_it() {
     let f = Fixture::fresh();
     let mut target = f.target.clone();
@@ -367,6 +479,181 @@ async fn windows_first_install_live_channel_recovery() {
     println!(
         "Verified first install and upgrade on {} r{revision}",
         f.coord.flavor_id
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn signed_upgrade_recomposes_the_cached_custom_pack_and_portal_in_one_transaction() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    let mut pack = i18n_pack::builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+    pack.description = "custom fixture".into();
+    let choice = f
+        .coord
+        .language_choice(
+            &pack,
+            BrandTitleMode::Hidden,
+            false,
+            Some(Path::new("unmounted")),
+            "verified-override",
+        )
+        .unwrap();
+    f.coord.remember_compatibility(&f.target, choice);
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let before = preferences::read::<Intent>(&key).unwrap();
+    let count = |fixture: &Fixture| {
+        fixture
+            .coord
+            .audit_store
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row.files
+                    .iter()
+                    .any(|item| item.target_path.ends_with("app.asar"))
+            })
+            .count()
+    };
+    let prior = count(&f);
+    f.upgrade("2.41.1");
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(changed, "{status:?}");
+    assert_eq!(status.localization, "restored");
+    assert_eq!(status.plugin, "restored");
+    assert_eq!(count(&f), prior + 1);
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true)
+    );
+    let after = preferences::read::<Intent>(&key).unwrap();
+    assert_eq!(after.custom_snapshot, before.custom_snapshot);
+    assert_eq!(after.custom_language.as_deref(), Some("2.41.1"));
+    assert_eq!(after.plugin.unwrap().version, "2.41.1");
+    assert!(after.language.is_none());
+    assert_eq!(
+        f.coord.active_language(&f.target, "2.41.1").unwrap(),
+        Some((pack, BrandTitleMode::Hidden))
+    );
+    let active = f
+        .coord
+        .inspect_baseline(&f.target, &Signed)
+        .unwrap()
+        .active_backup
+        .unwrap();
+    let receipt = key
+        .parent()
+        .unwrap()
+        .join("receipts")
+        .join(format!("antigravity-{}.json", active.root_id));
+    let applied: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(applied["version"], "2.41.1");
+    assert_eq!(applied["backupId"], active.backup_id);
+    assert_eq!(
+        applied["fileHashes"],
+        serde_json::to_value(active.last_patched_files).unwrap()
+    );
+    assert!(!f.inspect("2.41.1", false).0);
+    assert_eq!(count(&f), prior + 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_preparation_failure_commits_language_only_and_preserves_plugin_intent() {
+    struct Offline<'a>(Host<'a>);
+    impl PluginHost for Offline<'_> {
+        fn enabled(&self, app: TargetApp) -> bool {
+            self.0.enabled(app)
+        }
+        fn recovery_plugin(
+            &self,
+            app: TargetApp,
+        ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+            self.0.recovery_plugin(app)
+        }
+        fn prepare_recovery(&self, _app: TargetApp, _path: &Path) -> Result<(), WorkbenchError> {
+            Err(WorkbenchError::precondition("native module unavailable"))
+        }
+        fn finish_recovery(&self, _app: TargetApp) {
+            panic!("an omitted plugin cannot be finalized")
+        }
+        fn install(&self, _app: TargetApp, _path: &Path) -> Result<(), WorkbenchError> {
+            panic!("a completed language transaction must not start a second publication")
+        }
+    }
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let before = preferences::read::<Intent>(&key).unwrap();
+    f.upgrade("2.41.1");
+    let client = Client {
+        app: TargetApp::Antigravity,
+        version: Some("2.41.1"),
+        kind: "native",
+        path: f.target.primary_asar.to_str(),
+        localized: false,
+        backed: false,
+        marked: false,
+    };
+    let mut status = ClientCompatibility {
+        app: "antigravity".into(),
+        version: Some("2.41.1".into()),
+        preferred_locale: None,
+        match_kind: "unknown".into(),
+        localization: "unknown".into(),
+        plugin: "unknown".into(),
+        plugin_revision: 0,
+        message: None,
+    };
+    let run = Run {
+        coordinator: &f.coord,
+        process: &Processes(false),
+        plugins: &Offline(Host(&f.coord)),
+        feed: &f.feed,
+        settings: preferences::settings(&f.coord, None, None).unwrap(),
+    };
+    assert!(f
+        .state
+        .check_client(&run, &client, &f.target.primary_asar, &mut status)
+        .unwrap());
+    assert_eq!(status.localization, "restored");
+    assert_eq!(status.plugin, "deferred");
+    let after = preferences::read::<Intent>(&key).unwrap();
+    assert_eq!(after.plugin, before.plugin);
+    assert_eq!(after.language.unwrap().version, "2.41.1");
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (false, true)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn missing_custom_snapshot_preserves_the_choice_and_allows_plugin_only_recovery() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    preferences::update(&key, |intent: &mut Intent| {
+        intent.language = None;
+        intent.custom_language = Some("2.38.0".into());
+    })
+    .unwrap();
+    f.upgrade("2.41.1");
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(changed, "{status:?}");
+    assert_eq!(status.plugin, "restored");
+    assert_eq!(status.localization, "deferred");
+    assert!(status.message.unwrap().contains("自定义词库快照不可用"));
+    let after = preferences::read::<Intent>(&key).unwrap();
+    assert_eq!(after.custom_language.as_deref(), Some("2.38.0"));
+    assert!(after.language.is_none());
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, false)
     );
 }
 

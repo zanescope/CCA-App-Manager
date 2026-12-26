@@ -8,11 +8,17 @@ struct Expected {
     version: String,
     revision: u32,
     feature: Feature,
+    requested_plugin: bool,
 }
 
 pub(super) enum Feature {
     Language(Language),
     Plugin(Plugin),
+    Archive(Box<Intent>),
+    Composition {
+        intent: Box<Intent>,
+        plugin: Option<RecoveryPlugin>,
+    },
 }
 
 // The synchronous host calls existing handlers which may perform previews
@@ -43,9 +49,51 @@ pub(super) fn apply<T>(
         version: version.into(),
         revision,
         feature,
+        requested_plugin: false,
     }));
     let _clear = Clear;
     operation()
+}
+
+/// Called by ClientDriver only after the lock-held recovery checks and the
+/// language plan have both succeeded. Never substitute a stored JS source.
+pub(crate) fn recovery_plugin() -> Option<RecoveryPlugin> {
+    RECOVERY.with_borrow_mut(|scope| {
+        let current = scope.as_mut()?;
+        let Feature::Composition {
+            plugin: Some(plugin),
+            ..
+        } = &current.feature
+        else {
+            return None;
+        };
+        current.requested_plugin = true;
+        Some(plugin.clone())
+    })
+}
+
+pub(crate) fn defer_recovery_plugin() {
+    RECOVERY.with_borrow_mut(|scope| {
+        if let Some(current) = scope {
+            current.requested_plugin = false;
+        }
+    })
+}
+
+pub(super) fn included_plugin() -> bool {
+    RECOVERY.with_borrow(|scope| scope.as_ref().is_some_and(|e| e.requested_plugin))
+}
+
+pub(super) fn custom_snapshot() -> Option<preferences::CustomSnapshot> {
+    RECOVERY.with_borrow(|scope| {
+        let (Feature::Composition { intent, .. } | Feature::Archive(intent)) =
+            &scope.as_ref()?.feature
+        else {
+            return None;
+        };
+        intent.custom_language.as_ref()?;
+        intent.custom_snapshot.clone()
+    })
 }
 
 pub(super) fn verify_locked(
@@ -60,18 +108,40 @@ pub(super) fn verify_locked(
         };
         let invalid =
             || WorkbenchError::precondition("安装、兼容规则或用户设置已改变，自动恢复已取消。");
-        if preferences::key(coord, target)? != expected.key
-            || feed.revision != expected.revision
-            || !automatic_allowed(coord, feed, preferences::settings(coord, None, None)?)
-        {
+        if preferences::key(coord, target)? != expected.key || feed.revision != expected.revision {
             return Err(invalid());
         }
         let current = preferences::read::<Intent>(&expected.key)?;
         let same = match &expected.feature {
+            Feature::Archive(intent) => {
+                let version = crate::scan::detect_local_app_version(
+                    target.primary_asar.to_str(),
+                    target.install_root.to_str(),
+                );
+                return if !plugin
+                    && target.app == "codex"
+                    && **intent == current
+                    && version.as_deref() == Some(expected.version.as_str())
+                {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                };
+            }
             Feature::Language(l) => !plugin && current.language.as_ref() == Some(l),
             Feature::Plugin(p) => plugin && current.plugin.as_ref() == Some(p),
+            Feature::Composition {
+                intent,
+                plugin: requested,
+            } => {
+                let policy = Policy::resolve(coord, feed, target, Some(&expected.version))?;
+                !plugin
+                    && **intent == current
+                    && policy.localization
+                    && (requested.is_none() || (policy.plugin && current.plugin.is_some()))
+            }
         };
-        if !same {
+        if !same || !automatic_allowed(coord, feed, preferences::settings(coord, None, None)?) {
             return Err(invalid());
         }
         let verifier = coord.signature_verifier_for(&target.app);
