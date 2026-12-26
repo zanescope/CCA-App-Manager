@@ -14,7 +14,7 @@ import {
   parseStatusBanner,
 } from "../shared/errorCopy";
 import type { AllAppsScanReport } from "../shared/ipc";
-import { closeConfirmedProcesses } from "../shared/closeConfirmedProcesses";
+import { closeConfirmedProcesses } from "./closeConfirmedProcesses";
 import { maskSensitive } from "../shared/privacy";
 
 export interface ToastCloseRequest {

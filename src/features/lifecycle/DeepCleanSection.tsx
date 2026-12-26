@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
 import type { TargetApp } from "../../shared/ipc";
-import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
+import { closeConfirmedProcesses } from "../../app/closeConfirmedProcesses";
 import { cleanDisplayPath } from "../../shared/format";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER } from "../localization/clientMetadata";

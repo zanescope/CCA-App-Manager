@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import type { StatusNoticeOptions } from "../../app/useWorkbench";
 import { useOptionalBusyStore } from "../../shared/BusyButton";
-import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
+import { closeConfirmedProcesses } from "../../app/closeConfirmedProcesses";
 import {
   extractRunningProcessNames,
   formatFailureBanner,

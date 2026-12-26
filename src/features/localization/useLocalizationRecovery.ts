@@ -9,7 +9,7 @@ import {
   resolveFailure,
 } from "../../shared/errorCopy";
 import { acceptUnverifiedVersion, type PackLocale } from "../../shared/ipc";
-import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
+import { closeConfirmedProcesses } from "../../app/closeConfirmedProcesses";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
 import type { RunningProcessPrompt } from "./RunningProcessDialog";
 import type { UnverifiedVersionPrompt } from "./UnverifiedVersionDialog";

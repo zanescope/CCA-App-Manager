@@ -1,4 +1,4 @@
-import { closeAppProcesses } from "./ipc";
+import { closeAppProcesses } from "../shared/ipc";
 import type { RunningProcessPrompt } from "../features/localization/RunningProcessDialog";
 
 // The backend signs a one-use ticket for the physical target. The caller must

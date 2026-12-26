@@ -4,7 +4,7 @@ import type { ConnectionNotice } from "./PendingImportBanner";
 import { operationError } from "./operationError";
 import { runningClient } from "./connectionFormHelpers";
 import { resolveFailure } from "../../shared/errorCopy";
-import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
+import { closeConfirmedProcesses } from "../../app/closeConfirmedProcesses";
 import type { Client } from "./ProviderFields";
 import type { RunningProcessPrompt } from "../localization/RunningProcessDialog";
 
