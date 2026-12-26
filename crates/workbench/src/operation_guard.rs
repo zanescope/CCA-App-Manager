@@ -109,6 +109,40 @@ pub struct ActiveOperationSnapshot {
     pub operations: Vec<OperationProgress>,
 }
 
+// Legacy identities remain observable to internal listeners and recovery.
+// Normalize only the copies sent across the display boundary.
+fn display_kind(kind: &mut String) {
+    for prefix in ["claude-", "antigravity-"] {
+        if kind
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_prefix(prefix))
+            .is_some_and(|s| s.starts_with("portal-"))
+        {
+            kind.drain(..prefix.len());
+            return;
+        }
+    }
+}
+
+impl ActiveOperationSnapshot {
+    pub fn for_display(mut self) -> Self {
+        if let Some(kind) = &mut self.operation_kind {
+            display_kind(kind);
+        }
+        for event in self.progress.iter_mut().chain(self.operations.iter_mut()) {
+            display_kind(&mut event.operation_kind);
+        }
+        self
+    }
+}
+
+impl OperationProgress {
+    pub fn for_display(mut self) -> Self {
+        display_kind(&mut self.operation_kind);
+        self
+    }
+}
+
 /// Per-operation event. A final Idle closes only this ID. Revisions order
 /// events observed from different worker threads.
 #[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1104,5 +1138,44 @@ mod tests {
         assert!(!idle.busy);
         assert_eq!(idle.active_count, 0);
         assert!(idle.operations.is_empty());
+    }
+}
+
+#[test]
+fn display_labels_preserve_internal_operation_identity() {
+    for (input, expected) in [
+        ("claude-claude-portal-install", "claude-portal-install"),
+        (
+            "antigravity-antigravity-portal-remove",
+            "antigravity-portal-remove",
+        ),
+        ("claude-localize", "claude-localize"),
+        ("claude-claude-other", "claude-claude-other"),
+    ] {
+        let progress = OperationProgress {
+            operation_id: "opaque-identity".into(),
+            operation_kind: input.into(),
+            phase: OperationPhase::Committing,
+            revision: 4,
+            cancellable: false,
+            completed_bytes: None,
+            total_bytes: None,
+            download_state: None,
+        };
+        let snapshot = ActiveOperationSnapshot {
+            busy: true,
+            phase: progress.phase,
+            operation_kind: Some(input.into()),
+            tx_id: Some("test".into()),
+            active_count: 1,
+            progress: Some(progress.clone()),
+            operations: vec![progress.clone()],
+        };
+        let display = snapshot.clone().for_display();
+        assert_eq!(display.operation_kind.as_deref(), Some(expected));
+        assert_eq!(display.progress.as_ref().unwrap().operation_kind, expected);
+        assert_eq!(display.operations[0].operation_kind, expected);
+        assert_eq!(display.operations[0].operation_id, progress.operation_id);
+        assert_eq!(snapshot.progress.as_ref().unwrap().operation_kind, input);
     }
 }

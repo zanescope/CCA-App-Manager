@@ -1239,7 +1239,7 @@ pub fn cancel_operation(
 
 #[tauri::command]
 pub fn get_operation_snapshot(state: State<'_, AppState>) -> ActiveOperationSnapshot {
-    state.coordinator.operation_snapshot()
+    state.coordinator.operation_snapshot().for_display()
 }
 
 #[tauri::command]

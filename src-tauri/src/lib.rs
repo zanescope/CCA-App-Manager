@@ -185,7 +185,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
                 .coordinator
                 .operation_tracker
                 .set_progress_observer(move |progress| {
-                    let _ = handle.emit("cca://operation-progress", progress);
+                    let _ = handle.emit("cca://operation-progress", progress.for_display());
                 });
             Ok(())
         })
