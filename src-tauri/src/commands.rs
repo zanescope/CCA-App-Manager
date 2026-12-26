@@ -645,6 +645,22 @@ pub fn recover_pending_transaction(
 }
 
 #[tauri::command(async)]
+pub fn disable_client_language(
+    app: TargetApp,
+    asar_path: String,
+    state: State<'_, AppState>,
+) -> IpcResult<TxJournal> {
+    state
+        .coordinator
+        .disable_client_language(
+            app,
+            std::path::Path::new(&asar_path),
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
 pub fn resolve_blocked_transaction(
     install_root: String,
     tx_id: String,
@@ -2316,7 +2332,9 @@ fn install_portal_native(
     };
     #[cfg(all(windows, cca_codex_route_switch))]
     {
-        state.coordinator.validate_portal_native(app, asar, PORTAL_NATIVE)?;
+        state
+            .coordinator
+            .validate_portal_native(app, asar, PORTAL_NATIVE)?;
         publish_portal_native(std::path::Path::new(&file), PORTAL_NATIVE)?;
     }
     #[cfg(not(all(windows, cca_codex_route_switch)))]
@@ -2456,7 +2474,12 @@ pub fn apply_antigravity_in_process_portal(
             .coordinator
             .check_plugin_target("antigravity", std::path::Path::new(&asar_path))?;
         let config = antigravity_portal_config(&state, &connections)?;
-        install_portal_native(&state, &connections, "antigravity", std::path::Path::new(&asar_path))?;
+        install_portal_native(
+            &state,
+            &connections,
+            "antigravity",
+            std::path::Path::new(&asar_path),
+        )?;
         let result = state.coordinator.apply_antigravity_portal_config(
             &PathBuf::from(&asar_path),
             config,
@@ -2538,7 +2561,12 @@ pub fn apply_claude_in_process_portal(
             .coordinator
             .check_plugin_target("claude", std::path::Path::new(&asar_path))?;
         let config = claude_portal_config(&connections)?;
-        install_portal_native(&state, &connections, "claude", std::path::Path::new(&asar_path))?;
+        install_portal_native(
+            &state,
+            &connections,
+            "claude",
+            std::path::Path::new(&asar_path),
+        )?;
         let result = state.coordinator.apply_claude_portal_config(
             &PathBuf::from(&asar_path),
             config,

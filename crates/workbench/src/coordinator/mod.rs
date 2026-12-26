@@ -92,34 +92,6 @@ impl TranslationInput {
             live_sha,
         })
     }
-
-    fn bind(&self, live: &Path, spec: &mut AsarPatchSpec) -> Result<(), WorkbenchError> {
-        if self.path != live {
-            if tx_engine::file_sha256_hex(&self.path)? != self.original_sha {
-                return Err(WorkbenchError::new(
-                    ErrorCode::IntegrityMismatch,
-                    "规划期间原始备份已变化。",
-                ));
-            }
-            let archive = asar_core::open_header(live)?;
-            spec.source_header_sha256 = AsarPatchSpec::for_archive(&archive).source_header_sha256;
-            let mut replacements = std::mem::take(&mut spec.replacements);
-            for (name, data) in std::mem::take(&mut spec.insertions) {
-                if archive.entry(&name).is_some() {
-                    replacements.insert(name, data);
-                } else {
-                    spec.insertions.insert(name, data);
-                }
-            }
-            for (name, data) in replacements {
-                if archive.read_entry_bytes(&name)? != data.read_bytes()? {
-                    spec.replacements.insert(name, data);
-                }
-            }
-        }
-        spec.source_archive_sha256 = Some(self.live_sha.clone());
-        Ok(())
-    }
 }
 
 use crate::audit_store::AuditStore;
@@ -141,6 +113,9 @@ mod claude_runtime;
 pub(crate) use claude_portal::has_coexisting_claude_localization;
 pub use claude_runtime::{ClaudeRuntimeRequest, ClaudeRuntimeStatus};
 mod claude_statusline;
+mod code_cache;
+mod composition;
+use composition::ClientDriver;
 mod codex;
 mod codex_account_sidebar;
 mod codex_native_mcp;
@@ -228,6 +203,7 @@ pub struct OperationCoordinator {
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
     pub(crate) manager_updates: crate::manager_update::UpdateTickets,
+    code_cache: code_cache::CodeCache,
     antigravity_route_mirror: bool,
     antigravity_portal_warning: std::sync::OnceLock<Box<dyn Fn(&'static str) + Send + Sync>>,
     pub signature_verifiers: SignatureVerifierRegistry,
@@ -257,6 +233,7 @@ impl OperationCoordinator {
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
             manager_updates: Default::default(),
+            code_cache: Default::default(),
             antigravity_route_mirror: false,
             antigravity_portal_warning: Default::default(),
             signature_verifiers: SignatureVerifierRegistry::conservative(),

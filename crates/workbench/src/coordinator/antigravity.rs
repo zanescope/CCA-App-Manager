@@ -146,7 +146,10 @@ fn discover_antigravity_read_only_exe(target: &InstallTargetFiles) -> Option<Pat
 }
 
 impl OperationCoordinator {
-    fn clean_antigravity_caches_guarded(&self, roots: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+    pub(super) fn clean_antigravity_caches_guarded(
+        &self,
+        roots: &[PathBuf],
+    ) -> (Vec<String>, Vec<String>) {
         let mut cleared = Vec::new();
         let mut skipped = Vec::new();
 
@@ -205,14 +208,7 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityLocalizeResult, WorkbenchError> {
         // Enforce pure-ASAR invariant: never mutate Antigravity's main binary.
-        let pure_target = InstallTargetFiles {
-            app: target.app.clone(),
-            install_root: target.install_root.clone(),
-            primary_asar: target.primary_asar.clone(),
-            secondary_asar: None,
-            exe_path: None,
-            explicit_app_version: target.explicit_app_version.clone(),
-        };
+        let pure_target = Self::archive_target(target);
         let session = self.begin_mutation(
             &pure_target,
             InstallMutation::Localize(TargetApp::Antigravity),
@@ -222,44 +218,36 @@ impl OperationCoordinator {
             probe,
         )?;
         let lock = &session.locks.install;
-        let pure_target = &session.target;
 
-        let (pack, pack_source_kind) = self.resolve_localization_pack(
+        let (pack, pack_source_kind) = self.requested_language_pack(
             options.override_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
-        let choice = crate::compatibility::Change::language(
-            options.locale,
+        let choice = self.language_choice(
+            &pack,
             options.brand_title_mode,
             false,
             options.override_pack_dir.as_deref(),
             &pack_source_kind,
-        );
+        )?;
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        let input = TranslationInput::new(
-            lock,
-            "antigravity",
-            "primary_asar",
-            &pure_target.primary_asar,
-        )?;
+        let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
+        let sig_verifier: &dyn SignatureVerifier = &sig_verifier_owned;
+        let driver = ClientDriver::open(self, &session, sig_verifier)?;
+        let sink = asar_core::spooled_replacements(scratch.path());
+        let input = &driver.primary;
         let mut plan = plan_antigravity_asar_file(
             &input.path,
             &pack,
             options.brand_title_mode,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
-        if input.path != pure_target.primary_asar {
-            plan.preserve_active_portal(
-                &pure_target.primary_asar,
-                &asar_core::spooled_replacements(scratch.path()),
-            )?;
-        }
-        input.bind(&pure_target.primary_asar, &mut plan.spec)?;
-        plan.already_up_to_date = plan.spec.is_empty();
-
+        let layers = driver.layers(std::mem::take(&mut plan.spec), None)?;
+        let (archives, _) = driver.keep_plugin(layers, &sink)?;
+        plan.already_up_to_date = archives.unchanged();
         let cache_roots = options
             .cache_data_roots
             .clone()
@@ -274,133 +262,34 @@ impl OperationCoordinator {
             plan.skip_selector_count,
             plan.brand_title_mode,
         );
-
-        let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        let sig_verifier: &dyn SignatureVerifier = &sig_verifier_owned;
-
-        // True zero-rewrite idempotent fast path when preload sentinel block already matches!
-        if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
-            let backups_dir = lock.backups_dir();
-            let classification = classify_install_baseline(pure_target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-            if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
-                    WorkbenchError::new(
-                        ErrorCode::ManualReviewRequired,
-                        "已汉化状态缺少活动 BackupSet",
-                    )
-                })?;
-                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-                // Re-verify macOS `.app` Info.plist and pure-ASAR Electron Framework constraints
-                // even on the idempotent path (e.g. if an app repair swapped back an Electron
-                // Framework binary with an active 66-byte digest slot) BEFORE reporting success
-                // or deleting caches!
-                electron_state::verify_macos_bundle_sync_compatible(
-                    pure_target,
-                    &classification.current_header_hashes,
-                    session.adapter.bundle_sync,
-                )
-                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-                let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
-                    self.clean_antigravity_caches_guarded(&cache_roots)
-                } else {
-                    (vec![], vec![])
-                };
-                let primary_sha = classification
-                    .current_file_hashes
-                    .get("primary_asar")
-                    .cloned();
-                let header_sha = classification
-                    .current_header_hashes
-                    .get("primary_asar")
-                    .cloned()
-                    .unwrap_or_default();
-                let now = chrono::Utc::now().to_rfc3339();
-                session.enter_finishing()?;
-                self.audit_store.try_push(AuditRecord {
-                    timestamp: now.clone(),
-                    app: "antigravity".into(),
-                    action: "localize".into(),
-                    root_id: Some(lock.root_id().to_string()),
-                    tx_id: Some(tx_id.to_string()),
-                    target_path: pure_target.primary_asar.display().to_string(),
-                    before_sha256: primary_sha.clone(),
-                    after_sha256: primary_sha,
-                    backup_path: None,
-                    files: vec![],
-                    note: format!(
-                        "幂等复核通过（零字节重写，清理缓存 {} 处）；{note}",
-                        cleared_cache_dirs.len()
-                    ),
-                })?;
-                let noop_journal = TxJournal {
-                    schema_version: tx_engine::TX_JOURNAL_VERSION,
-                    tx_id: tx_id.to_string(),
-                    root_id: lock.root_id().to_string(),
-                    app: "antigravity".into(),
-                    action: "localize".into(),
-                    flavor_id: self.flavor_id.clone(),
-                    state: TxState::Committed,
-                    audit_committed: true,
-                    temp_cleaned: true,
-                    post_commit_synced: true,
-                    post_commit_payload: None,
-                    created_at: now.clone(),
-                    updated_at: now,
-                    note,
-                    block_reason: None,
-                    files: vec![],
-                };
-                self.remember_compatibility(&session.target, choice);
-                return Ok(AntigravityLocalizeResult {
-                    patch: VersionedPatchResult {
-                        tx_id: tx_id.to_string(),
-                        baseline_state_before: classification.state,
-                        backup_id: active_backup.backup_id.clone(),
-                        baseline_provenance: active_backup.baseline_provenance,
-                        new_primary_header_sha256: header_sha,
-                        replaced_count: 0,
-                        inserted_count: 0,
-                        journal: noop_journal,
-                    },
-                    preload_entry_path: plan.preload_entry_path,
-                    brand_title_mode: plan.brand_title_mode,
-                    entry_count: plan.entry_count,
-                    skip_selector_count: plan.skip_selector_count,
-                    cleared_cache_dirs,
-                    skipped_cache_dirs,
-                    pack_version: plan.pack_version,
-                    pack_source_kind,
-                });
+        let mut cache_result = None;
+        let clear = || {
+            if options.clear_caches {
+                self.clean_antigravity_caches_guarded(&cache_roots)
+            } else {
+                (vec![], vec![])
             }
-        }
-
-        let patch = execute_versioned_asar_patch_with_precommit(
-            lock,
-            pure_target,
-            &plan.spec,
-            None,
-            &[],
-            None,
-            session.adapter.bundle_sync,
-            tx_id,
-            &self.flavor_id,
-            &note,
-            sig_verifier,
-            &self.audit_store,
-            self.bundle_signer.as_ref(),
-            &mut || session.enter_wal_commit(),
-        )
-        .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-
-        session.enter_finishing()?;
-        let (cleared_cache_dirs, skipped_cache_dirs) = if options.clear_caches {
-            self.clean_antigravity_caches_guarded(&cache_roots)
-        } else {
-            (vec![], vec![])
         };
-
+        let existing =
+            if archives.unchanged() && tx_engine::fault_injection::current() == CrashPoint::None {
+                self.verified_noop(&session, sig_verifier, "localize", &note, || {
+                    let result = clear();
+                    let count = result.0.len();
+                    cache_result = Some(result);
+                    format!("幂等复核通过（零字节重写，清理缓存 {count} 处）；{note}")
+                })?
+            } else {
+                None
+            };
+        let patch = if let Some(patch) = existing {
+            patch
+        } else {
+            let patch =
+                self.commit_archives(&session, &archives, &[], None, sig_verifier, &note)?;
+            session.enter_finishing()?;
+            patch
+        };
+        let (cleared_cache_dirs, skipped_cache_dirs) = cache_result.unwrap_or_else(clear);
         self.remember_compatibility(&session.target, choice);
         Ok(AntigravityLocalizeResult {
             patch,
@@ -433,14 +322,7 @@ impl OperationCoordinator {
                 "execute_guarded_antigravity_restore 仅适用于 Antigravity 安装目标。",
             ));
         }
-        let pure_target = InstallTargetFiles {
-            app: target.app.clone(),
-            install_root: target.install_root.clone(),
-            primary_asar: target.primary_asar.clone(),
-            secondary_asar: None,
-            exe_path: None,
-            explicit_app_version: target.explicit_app_version.clone(),
-        };
+        let pure_target = Self::archive_target(target);
         let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
         let session = self.begin_mutation(
             &pure_target,

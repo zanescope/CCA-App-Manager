@@ -86,22 +86,9 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<BackupSetManifest, WorkbenchError> {
-        let pure_target;
-        let effective_target = if target.app == "antigravity" {
-            pure_target = InstallTargetFiles {
-                app: target.app.clone(),
-                install_root: target.install_root.clone(),
-                primary_asar: target.primary_asar.clone(),
-                secondary_asar: None,
-                exe_path: None,
-                explicit_app_version: target.explicit_app_version.clone(),
-            };
-            &pure_target
-        } else {
-            target
-        };
+        let effective_target = Self::archive_target(target);
         let session = self.begin_mutation(
-            effective_target,
+            &effective_target,
             InstallMutation::AcceptBaseline,
             backup_id,
             [],
@@ -273,6 +260,9 @@ impl OperationCoordinator {
         )
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
         session.enter_finishing()?;
+        if target.app != "antigravity" {
+            self.clear_client_code_cache(target);
+        }
         self.remember_compatibility(target, crate::compatibility::Change::Reset);
         Ok(res)
     }

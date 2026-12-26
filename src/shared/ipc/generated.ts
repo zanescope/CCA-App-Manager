@@ -437,6 +437,7 @@ export interface IpcCommands {
   control_catalog_download: { args: { operationId: string; action: string; revision: number }; result: boolean };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   delete_connection_profile: { args: { client: ConnectionClient; profileId: string }; result: null };
+  disable_client_language: { args: { app: TargetApp; asarPath: string }; result: TxJournal };
   discard_connection_import: { args: { importId: string }; result: boolean };
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_connection_profiles: { args: { client: ConnectionClient; source: string }; result: Array<ProviderProfile> };

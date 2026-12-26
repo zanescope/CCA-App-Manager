@@ -535,22 +535,24 @@ impl OperationCoordinator {
         let external_codex_files = session.locks.codex_external_files.clone();
 
         // Load verified i18n pack (explicit override, managed hot-update override, or builtin).
-        let (pack, pack_source_kind) = self.resolve_localization_pack(
+        let (pack, pack_source_kind) = self.requested_language_pack(
             options.override_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
-        let choice = crate::compatibility::Change::language(
-            options.locale,
+        let choice = self.language_choice(
+            &pack,
             crate::BrandTitleMode::English,
             options.patch_config_toml,
             options.override_pack_dir.as_deref(),
             &pack_source_kind,
-        );
+        )?;
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        let input = TranslationInput::new(lock, "codex", "primary_asar", &target.primary_asar)?;
+        let driver = ClientDriver::open(self, &session, sig_verifier)?;
+        let sink = asar_core::spooled_replacements(scratch.path());
+        let input = &driver.primary;
         let mut plan = plan_codex_asar_file(
             &input.path,
             &pack,
@@ -573,15 +575,9 @@ impl OperationCoordinator {
             )?;
         }
 
-        if input.path != target.primary_asar {
-            adapter_codex::account_portal::preserve_active_codex_sidebar_in_plan(
-                &target.primary_asar,
-                &mut plan.spec,
-                &asar_core::spooled_replacements(scratch.path()),
-            )?;
-        }
-        input.bind(&target.primary_asar, &mut plan.spec)?;
-        if plan.spec.is_empty() && input.path != target.primary_asar {
+        let layers = driver.layers(std::mem::take(&mut plan.spec), None)?;
+        let (archives, _) = driver.keep_plugin(layers, &sink)?;
+        if archives.unchanged() && input.path != target.primary_asar {
             if plan.i18n_gate.status == adapter_codex::I18nGateStatus::Patched {
                 plan.i18n_gate.status = adapter_codex::I18nGateStatus::AlreadyEnabled;
                 plan.i18n_gate.changed_count = 0;
@@ -781,112 +777,32 @@ impl OperationCoordinator {
             )
         };
 
-        // True idempotent zero-rewrite fast path: when ASAR already matches target patch AND
-        // config.toml needs zero writes AND baseline is already verified `PatchedByCca` with intact
-        // `BackupSet`, avoid rewriting large binaries while still persisting an audited no-op record.
-        if plan.spec.is_empty()
+        let existing = if archives.unchanged()
             && extra_writes.is_empty()
             && tx_engine::fault_injection::current() == CrashPoint::None
         {
-            let backups_dir = lock.backups_dir();
-            let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
-            if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
-                    WorkbenchError::new(
-                        ErrorCode::ManualReviewRequired,
-                        "已汉化状态缺少活动 BackupSet",
-                    )
-                })?;
-                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
-                let primary_sha = classification
-                    .current_file_hashes
-                    .get("primary_asar")
-                    .cloned();
-                let header_sha = classification
-                    .current_header_hashes
-                    .get("primary_asar")
-                    .cloned()
-                    .unwrap_or_default();
-                session.enter_finishing()?;
-                let now = chrono::Utc::now().to_rfc3339();
-                self.audit_store.try_push(AuditRecord {
-                    timestamp: now.clone(),
-                    app: "codex".into(),
-                    action: "localize".into(),
-                    root_id: Some(lock.root_id().to_string()),
-                    tx_id: Some(tx_id.to_string()),
-                    target_path: target.primary_asar.display().to_string(),
-                    before_sha256: primary_sha.clone(),
-                    after_sha256: primary_sha,
-                    backup_path: None,
-                    files: vec![],
-                    note: format!("幂等复核通过（零字节重写）；{note}"),
-                })?;
-                let noop_journal = TxJournal {
-                    schema_version: tx_engine::TX_JOURNAL_VERSION,
-                    tx_id: tx_id.to_string(),
-                    root_id: lock.root_id().to_string(),
-                    app: "codex".into(),
-                    action: "localize".into(),
-                    flavor_id: self.flavor_id.clone(),
-                    state: TxState::Committed,
-                    audit_committed: true,
-                    temp_cleaned: true,
-                    post_commit_synced: true,
-                    post_commit_payload: None,
-                    created_at: now.clone(),
-                    updated_at: now,
-                    note,
-                    block_reason: None,
-                    files: vec![],
-                };
-                self.remember_compatibility(&session.target, choice);
-                return Ok(CodexLocalizeResult {
-                    patch: VersionedPatchResult {
-                        tx_id: tx_id.to_string(),
-                        baseline_state_before: classification.state,
-                        backup_id: active_backup.backup_id.clone(),
-                        baseline_provenance: active_backup.baseline_provenance,
-                        new_primary_header_sha256: header_sha,
-                        replaced_count: 0,
-                        inserted_count: 0,
-                        journal: noop_journal,
-                    },
-                    i18n_gate: plan.i18n_gate,
-                    menu_stats: plan.menu_stats,
-                    pack_version: plan.pack_version,
-                    pack_source_kind,
-                    locale_status,
-                    locale_detail,
-                });
-            }
-        }
-
-        let _shared_claim = self.claim_for_writes(&session, &extra_writes)?;
-
-        let patch_result = execute_versioned_asar_patch_with_precommit(
-            lock,
-            target,
-            &plan.spec,
-            None,
-            &extra_writes,
-            Some(&extra_expected_before),
-            session.adapter.bundle_sync,
-            tx_id,
-            &self.flavor_id,
-            &note,
-            sig_verifier,
-            &self.audit_store,
-            self.bundle_signer.as_ref(),
-            &mut || session.enter_wal_commit(),
-        )
-        .map_err(|e| self.baseline_error(&session.phase, lock, target, e));
-
-        let patch = patch_result?;
-        session.enter_finishing()?;
-
+            self.verified_noop(&session, sig_verifier, "localize", &note, || {
+                format!("幂等复核通过（零字节重写）；{note}")
+            })?
+        } else {
+            None
+        };
+        let patch = if let Some(patch) = existing {
+            patch
+        } else {
+            let _shared_claim = self.claim_for_writes(&session, &extra_writes)?;
+            let patch = self.commit_archives(
+                &session,
+                &archives,
+                &extra_writes,
+                Some(&extra_expected_before),
+                sig_verifier,
+                &note,
+            )?;
+            session.enter_finishing()?;
+            self.clear_client_code_cache(&session.target);
+            patch
+        };
         self.remember_compatibility(&session.target, choice);
         Ok(CodexLocalizeResult {
             patch,
@@ -909,6 +825,17 @@ impl OperationCoordinator {
         tx_id: &str,
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
+    ) -> Result<CodexRestoreResult, WorkbenchError> {
+        self.restore_codex_components(target, tx_id, sig_verifier, probe, false)
+    }
+
+    pub(super) fn restore_codex_components(
+        &self,
+        target: &InstallTargetFiles,
+        tx_id: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        keep_plugin: bool,
     ) -> Result<CodexRestoreResult, WorkbenchError> {
         let session = self.begin_mutation(
             target,
@@ -1081,21 +1008,30 @@ impl OperationCoordinator {
 
         let _shared_claim = self.claim_for_writes(&session, &extra_writes)?;
 
-        let restore_result = execute_versioned_restore_with_precommit(
-            lock,
-            target,
-            &extra_writes,
-            Some(&extra_expected_before),
-            tx_id,
-            &self.flavor_id,
-            sig_verifier,
-            &self.audit_store,
-            &mut || session.enter_wal_commit(),
-        )
-        .map_err(|e| self.baseline_error(&session.phase, lock, target, e));
-
+        let restore_result = if keep_plugin {
+            self.disable_language_in_session(
+                &session,
+                &extra_writes,
+                Some(&extra_expected_before),
+                sig_verifier,
+            )
+        } else {
+            execute_versioned_restore_with_precommit(
+                lock,
+                target,
+                &extra_writes,
+                Some(&extra_expected_before),
+                tx_id,
+                &self.flavor_id,
+                sig_verifier,
+                &self.audit_store,
+                &mut || session.enter_wal_commit(),
+            )
+            .map_err(|e| self.baseline_error(&session.phase, lock, target, e))
+        };
         let journal = restore_result?;
         session.enter_finishing()?;
+        self.clear_client_code_cache(&session.target);
 
         if locale_status == CodexLocaleRevertStatus::ConflictPreserved {
             if let Some(cfg_path) = preserved_conflict_cfg {
@@ -1115,7 +1051,14 @@ impl OperationCoordinator {
             }
         }
 
-        self.remember_compatibility(target, crate::compatibility::Change::Reset);
+        self.remember_compatibility(
+            target,
+            if keep_plugin {
+                crate::compatibility::Change::ForgetLanguage
+            } else {
+                crate::compatibility::Change::Reset
+            },
+        );
         Ok(CodexRestoreResult {
             journal,
             locale_status,

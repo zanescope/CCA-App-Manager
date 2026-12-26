@@ -65,7 +65,7 @@ impl AppState {
                 if let Some(path) = workbench::default_codex_config_path() {
                     coordinator = coordinator.with_codex_config_path(path);
                 }
-                coordinator
+                coordinator.with_client_code_caches()
             },
             process_probe: Box::new(process_guard::SystemProcessProbe),
         })
@@ -205,6 +205,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::preview_codex_account_sidebar,
             commands::apply_codex_account_sidebar,
             commands::localize_codex,
+            commands::disable_client_language,
             commands::restore_codex_localization,
             commands::resolve_codex_locale_conflict,
             commands::discover_pending_transactions,

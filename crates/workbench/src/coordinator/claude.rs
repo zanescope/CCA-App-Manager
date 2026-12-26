@@ -61,30 +61,27 @@ impl OperationCoordinator {
             probe,
         )?;
         let lock = &session.locks.install;
-        let target = &session.target;
 
         // Load verified i18n pack (explicit override, managed hot-update override, or builtin).
-        let (pack, pack_source_kind) = self.resolve_localization_pack(
+        let (pack, pack_source_kind) = self.requested_language_pack(
             options.override_pack_dir.as_deref(),
             session.adapter.kind,
             options.locale,
         )?;
-        let choice = crate::compatibility::Change::language(
-            options.locale,
+        let choice = self.language_choice(
+            &pack,
             crate::BrandTitleMode::English,
             false,
             options.override_pack_dir.as_deref(),
             &pack_source_kind,
-        );
+        )?;
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        let primary = TranslationInput::new(lock, "claude", "primary_asar", &target.primary_asar)?;
-        let secondary = target
-            .secondary_asar
-            .as_deref()
-            .map(|path| TranslationInput::new(lock, "claude", "secondary_asar", path))
-            .transpose()?;
+        let driver = ClientDriver::open(self, &session, sig_verifier)?;
+        let sink = asar_core::spooled_replacements(scratch.path());
+        let primary = &driver.primary;
+        let secondary = &driver.secondary;
         let mut plan = plan_claude_asar_files(
             &primary.path,
             secondary.as_ref().map(|s| s.path.as_path()),
@@ -92,32 +89,12 @@ impl OperationCoordinator {
             &asar_core::spooled_replacements(scratch.path()),
         )?;
 
-        let preload = adapter_claude::CLAUDE_MAIN_VIEW_PRELOAD;
-        if primary.path != target.primary_asar {
-            if let Some(data) = plan.primary_spec.replacements.get(preload) {
-                let planned = String::from_utf8(data.read_bytes()?)
-                    .map_err(|_| WorkbenchError::precondition("Claude 界面脚本编码异常。"))?;
-                let live =
-                    asar_core::open_header(&target.primary_asar)?.read_entry_utf8(preload)?;
-                let merged =
-                    adapter_claude::portal_patch::preserve_live_preload_portal(&planned, &live)?;
-                if merged != planned {
-                    plan.primary_spec.replace_output(
-                        preload,
-                        merged.into_bytes(),
-                        &asar_core::spooled_replacements(scratch.path()),
-                    )?;
-                }
-            }
-        }
-        primary.bind(&target.primary_asar, &mut plan.primary_spec)?;
-        if let (Some(input), Some(path), Some(spec)) =
-            (&secondary, &target.secondary_asar, &mut plan.secondary_spec)
-        {
-            input.bind(path, spec)?;
-        }
-        if plan.primary_spec.is_empty() && plan.secondary_spec.as_ref().is_none_or(|s| s.is_empty())
-        {
+        let layers = driver.layers(
+            std::mem::take(&mut plan.primary_spec),
+            plan.secondary_spec.take(),
+        )?;
+        let (archives, _) = driver.keep_plugin(layers, &sink)?;
+        if archives.unchanged() {
             plan.total_stats.already_localized_count += plan.total_stats.replaced_count;
             plan.total_stats.replaced_count = 0;
             plan.patched_primary_entries.clear();
@@ -153,116 +130,23 @@ impl OperationCoordinator {
                 ids.join("、")
             ));
         }
-        let secondary_spec_for_tx = plan.secondary_spec.as_ref().filter(|s| !s.is_empty());
-
-        // True zero-rewrite idempotent fast path when both packages already match target patch
-        // and baseline is verified `PatchedByCca` with intact `BackupSet`.
-        if plan.primary_spec.is_empty()
-            && secondary_spec_for_tx.is_none()
-            && tx_engine::fault_injection::current() == CrashPoint::None
-        {
-            let backups_dir = lock.backups_dir();
-            let classification = classify_install_baseline(target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
-            if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
-                    WorkbenchError::new(
-                        ErrorCode::ManualReviewRequired,
-                        "已汉化状态缺少活动 BackupSet",
-                    )
-                })?;
-                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
-                electron_state::verify_macos_bundle_sync_compatible(
-                    target,
-                    &classification.current_header_hashes,
-                    session.adapter.bundle_sync,
-                )
-                .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
-                let primary_sha = classification
-                    .current_file_hashes
-                    .get("primary_asar")
-                    .cloned();
-                let header_sha = classification
-                    .current_header_hashes
-                    .get("primary_asar")
-                    .cloned()
-                    .unwrap_or_default();
-                let now = chrono::Utc::now().to_rfc3339();
-                session.enter_finishing()?;
-                self.audit_store.try_push(AuditRecord {
-                    timestamp: now.clone(),
-                    app: "claude".into(),
-                    action: "localize".into(),
-                    root_id: Some(lock.root_id().to_string()),
-                    tx_id: Some(tx_id.to_string()),
-                    target_path: target.primary_asar.display().to_string(),
-                    before_sha256: primary_sha.clone(),
-                    after_sha256: primary_sha,
-                    backup_path: None,
-                    files: vec![],
-                    note: format!("幂等复核通过（零字节重写）；{note}"),
-                })?;
-                let noop_journal = TxJournal {
-                    schema_version: tx_engine::TX_JOURNAL_VERSION,
-                    tx_id: tx_id.to_string(),
-                    root_id: lock.root_id().to_string(),
-                    app: "claude".into(),
-                    action: "localize".into(),
-                    flavor_id: self.flavor_id.clone(),
-                    state: TxState::Committed,
-                    audit_committed: true,
-                    temp_cleaned: true,
-                    post_commit_synced: true,
-                    post_commit_payload: None,
-                    created_at: now.clone(),
-                    updated_at: now,
-                    note,
-                    block_reason: None,
-                    files: vec![],
-                };
-                self.remember_compatibility(&session.target, choice);
-                return Ok(ClaudeLocalizeResult {
-                    patch: VersionedPatchResult {
-                        tx_id: tx_id.to_string(),
-                        baseline_state_before: classification.state,
-                        backup_id: active_backup.backup_id.clone(),
-                        baseline_provenance: active_backup.baseline_provenance,
-                        new_primary_header_sha256: header_sha,
-                        replaced_count: 0,
-                        inserted_count: 0,
-                        journal: noop_journal,
-                    },
-                    primary_stats: plan.primary_stats,
-                    secondary_stats: plan.secondary_stats,
-                    total_stats: plan.total_stats,
-                    patched_primary_entries: plan.patched_primary_entries,
-                    patched_secondary_entries: plan.patched_secondary_entries,
-                    pack_version: plan.pack_version,
-                    pack_source_kind,
-                });
-            }
-        }
-
-        let patch = execute_versioned_asar_patch_with_precommit(
-            lock,
-            target,
-            &plan.primary_spec,
-            secondary_spec_for_tx,
-            &[],
-            None,
-            session.adapter.bundle_sync,
-            tx_id,
-            &self.flavor_id,
-            &note,
-            sig_verifier,
-            &self.audit_store,
-            self.bundle_signer.as_ref(),
-            &mut || session.enter_wal_commit(),
-        )
-        .map_err(|e| self.baseline_error(&session.phase, lock, target, e))?;
-        session.enter_finishing()?;
-
+        let existing =
+            if archives.unchanged() && tx_engine::fault_injection::current() == CrashPoint::None {
+                self.verified_noop(&session, sig_verifier, "localize", &note, || {
+                    format!("幂等复核通过（零字节重写）；{note}")
+                })?
+            } else {
+                None
+            };
+        let patch = if let Some(patch) = existing {
+            patch
+        } else {
+            let patch =
+                self.commit_archives(&session, &archives, &[], None, sig_verifier, &note)?;
+            session.enter_finishing()?;
+            self.clear_client_code_cache(&session.target);
+            patch
+        };
         self.remember_compatibility(&session.target, choice);
         Ok(ClaudeLocalizeResult {
             patch,

@@ -56,6 +56,7 @@ const LEGACY: &[(&str, &str)] = &[
         "localize_codex",
         "asarPath locale? forceLocaleOverride? patchConfigToml? overridePackDir?",
     ),
+    ("disable_client_language", "app asarPath"),
     ("restore_codex_localization", "asarPath"),
     (
         "resolve_codex_locale_conflict",

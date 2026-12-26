@@ -15,8 +15,7 @@
 use ::connections::vault::GatewayCredential;
 pub use adapter_antigravity::portal_patch::AntigravityPortalWebAction;
 use adapter_antigravity::portal_patch::{
-    inspect_antigravity_portal_state, plan_antigravity_portal_file,
-    plan_antigravity_portal_strip_file, AntigravityPortalConfig,
+    inspect_antigravity_portal_state, AntigravityPortalConfig,
 };
 use adapter_antigravity::{
     gateway::normalize_gateway_url, AntigravityGatewayRoute, AntigravityGatewayWireProtocol,
@@ -417,14 +416,7 @@ impl OperationCoordinator {
             ));
         }
         let target = self.resolve_install_target_from_asar("antigravity", asar_path)?;
-        let pure_target = InstallTargetFiles {
-            app: "antigravity".into(),
-            install_root: target.install_root.clone(),
-            primary_asar: target.primary_asar.clone(),
-            secondary_asar: None,
-            exe_path: None,
-            explicit_app_version: target.explicit_app_version.clone(),
-        };
+        let pure_target = Self::archive_target(&target);
         let tx_id = tx_engine::next_tx_id("ag-portal-install");
         let base_verifier = self.signature_verifier_for("antigravity");
         let sig_verifier_owned =
@@ -444,90 +436,47 @@ impl OperationCoordinator {
 
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
-        let plan = plan_antigravity_portal_file(
-            &pure_target.primary_asar,
-            &config,
-            &asar_core::spooled_replacements(scratch.path()),
-        )?;
-
-        if plan.already_up_to_date && tx_engine::fault_injection::current() == CrashPoint::None {
-            let backups_dir = lock.backups_dir();
-            let classification = classify_install_baseline(pure_target, &backups_dir, sig_verifier)
-                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-            if classification.state == InstallBaselineState::PatchedByCca {
-                let active_backup = classification.active_backup.as_ref().ok_or_else(|| {
-                    WorkbenchError::new(
-                        ErrorCode::ManualReviewRequired,
-                        "已修改状态缺少活动 BackupSet",
-                    )
-                })?;
-                electron_state::baseline::verify_backup_contents(&backups_dir, active_backup)
-                    .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-                session.enter_finishing()?;
-                self.audit_store.try_push(AuditRecord {
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    app: "antigravity".into(),
-                    action: "antigravity-portal-install".into(),
-                    root_id: Some(lock.root_id().to_string()),
-                    tx_id: Some(tx_id.clone()),
-                    target_path: pure_target.primary_asar.display().to_string(),
-                    before_sha256: classification
-                        .current_file_hashes
-                        .get("primary_asar")
-                        .cloned(),
-                    after_sha256: classification
-                        .current_file_hashes
-                        .get("primary_asar")
-                        .cloned(),
-                    backup_path: None,
-                    files: vec![],
-                    note: "Antigravity 进程内固定底栏幂等复核通过（零字节重写）".into(),
-                })?;
-                self.remember_compatibility(
-                    &session.target,
-                    crate::compatibility::Change::Plugin(true),
-                );
-                return Ok(AntigravityPortalApplyResult {
-                    tx_id,
-                    already_up_to_date: true,
-                    touched_entries: plan.touched_entries,
-                    route_state_path: config.route_state_path,
-                });
-            }
-            return Err(WorkbenchError::new(
-                ErrorCode::ManualReviewRequired,
-                "检测到进程内底栏但基线状态或活动备份不一致，请先检查并还原。",
-            ));
+        let driver = ClientDriver::open(self, &session, sig_verifier)?;
+        let sink = asar_core::spooled_replacements(scratch.path());
+        let languages = driver.saved_language(self, &sink)?;
+        if languages.is_none() && inspect_antigravity_portal_state(&pure_target.primary_asar)?.1 {
+            return Err(crate::compatibility::missing_pack());
         }
-
-        let note = format!(
-            "安装 Antigravity 进程内固定底栏与原生网关切线（{}，修改 {} 项）",
-            config.brand_name,
-            plan.touched_entries.len()
-        );
-        let _patch = execute_versioned_asar_patch_with_precommit(
-            lock,
-            pure_target,
-            &plan.spec,
-            None,
-            &[],
-            None,
-            session.adapter.bundle_sync,
-            &tx_id,
-            &self.flavor_id,
-            &note,
-            sig_verifier,
-            &self.audit_store,
-            self.bundle_signer.as_ref(),
-            &mut || session.enter_wal_commit(),
-        )
-        .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-
-        session.enter_finishing()?;
+        let layers = languages.map_or_else(|| driver.stock(), Ok)?;
+        let mut plan =
+            adapter_antigravity::portal_patch::plan_on_view(layers.view(), &config, &sink)?;
+        let archives = driver.plugin(layers, plan.spec)?;
+        let unchanged =
+            archives.unchanged() && tx_engine::fault_injection::current() == CrashPoint::None;
+        if unchanged {
+            self.verified_noop(
+                &session,
+                sig_verifier,
+                "antigravity-portal-install",
+                "Antigravity 进程内固定底栏幂等复核通过（零字节重写）",
+                || "Antigravity 进程内固定底栏幂等复核通过（零字节重写）".to_owned(),
+            )?
+            .ok_or_else(|| {
+                WorkbenchError::new(
+                    ErrorCode::ManualReviewRequired,
+                    "检测到进程内入口但基线状态或活动备份不一致，请先检查并还原。",
+                )
+            })?;
+            plan.touched_entries.clear();
+        } else {
+            let note = format!(
+                "安装 Antigravity 进程内固定底栏与原生网关切线（{}，修改 {} 项）",
+                config.brand_name,
+                plan.touched_entries.len()
+            );
+            self.commit_archives(&session, &archives, &[], None, sig_verifier, &note)?;
+            session.enter_finishing()?;
+            self.clear_client_code_cache(&session.target);
+        }
         self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(true));
         Ok(AntigravityPortalApplyResult {
             tx_id,
-            already_up_to_date: false,
+            already_up_to_date: unchanged,
             touched_entries: plan.touched_entries,
             route_state_path: config.route_state_path,
         })
@@ -557,14 +506,7 @@ impl OperationCoordinator {
             ));
         }
         let target = self.resolve_install_target_from_asar("antigravity", asar_path)?;
-        let pure_target = InstallTargetFiles {
-            app: "antigravity".into(),
-            install_root: target.install_root.clone(),
-            primary_asar: target.primary_asar.clone(),
-            secondary_asar: None,
-            exe_path: None,
-            explicit_app_version: target.explicit_app_version.clone(),
-        };
+        let pure_target = Self::archive_target(&target);
         let tx_id = tx_engine::next_tx_id("ag-portal-remove");
         let base_verifier = self.signature_verifier_for("antigravity");
         let sig_verifier_owned =
@@ -596,32 +538,25 @@ impl OperationCoordinator {
             });
         }
 
-        if has_i18n {
-            let scratch = electron_state::PatchScratch::planning(lock)?;
-            let plan = plan_antigravity_portal_strip_file(
-                &pure_target.primary_asar,
-                &asar_core::spooled_replacements(scratch.path()),
+        let driver = ClientDriver::open(self, &session, sig_verifier)?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
+        let sink = asar_core::spooled_replacements(scratch.path());
+        let language = driver.saved_language(self, &sink)?;
+        if language.is_none() && has_i18n {
+            return Err(crate::compatibility::missing_pack());
+        }
+        if let Some(language) = language {
+            let archives = driver.bind(language)?;
+            self.commit_archives(
+                &session,
+                &archives,
+                &[],
+                None,
+                sig_verifier,
+                "移除 Antigravity 进程内固定底栏（保留既有汉化）",
             )?;
-            if !plan.already_up_to_date {
-                let _patch = execute_versioned_asar_patch_with_precommit(
-                    lock,
-                    pure_target,
-                    &plan.spec,
-                    None,
-                    &[],
-                    None,
-                    session.adapter.bundle_sync,
-                    &tx_id,
-                    &self.flavor_id,
-                    "移除 Antigravity 进程内固定底栏（保留既有汉化）",
-                    sig_verifier,
-                    &self.audit_store,
-                    self.bundle_signer.as_ref(),
-                    &mut || session.enter_wal_commit(),
-                )
-                .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
-            }
             session.enter_finishing()?;
+            self.clear_client_code_cache(&session.target);
             self.remember_compatibility(
                 &session.target,
                 crate::compatibility::Change::Plugin(false),
@@ -648,6 +583,7 @@ impl OperationCoordinator {
         .map_err(|e| self.baseline_error(&session.phase, lock, pure_target, e))?;
 
         session.enter_finishing()?;
+        self.clear_client_code_cache(&session.target);
         self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(false));
         project()?;
         Ok(AntigravityPortalRemoveResult {
