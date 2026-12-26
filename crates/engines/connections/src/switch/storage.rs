@@ -330,6 +330,31 @@ impl PostCommitSync for Materialize<'_> {
     }
 }
 
+impl Saved {
+    pub(super) fn portal_write_digest(&self, desired: &ProfileFiles) -> Result<String> {
+        #[derive(Serialize)]
+        struct Binding<'a> {
+            #[serde(with = "profile_text")]
+            applied: &'a ProfileFiles,
+            #[serde(with = "profile_text")]
+            desired: &'a ProfileFiles,
+        }
+        digest(&Binding {
+            applied: &self.applied,
+            desired,
+        })
+    }
+
+    pub(super) fn matches_write(&self, after: &ProfileFiles) -> bool {
+        match &self.portal_write_hash {
+            Some(hash) => self
+                .portal_write_digest(after)
+                .is_ok_and(|value| &value == hash),
+            None => after == &self.applied,
+        }
+    }
+}
+
 // Recognize a key-only edit by replaying the exact transformation. This also
 // covers committed transactions from builds which did not tag key changes.
 impl Intent {
@@ -341,7 +366,7 @@ impl Intent {
             || self.dormant_gateway.is_some()
             || self.displaced_gateway.is_some()
             || self.before == self.after
-            || self.after != saved.applied
+            || !saved.matches_write(&self.after)
         {
             return false;
         }

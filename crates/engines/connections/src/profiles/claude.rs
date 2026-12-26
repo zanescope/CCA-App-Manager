@@ -688,7 +688,9 @@ fn desktop_official(
         let old = object(prior, path)?;
         let prior_stale_3p =
             path == DESKTOP && old.get(selector).and_then(Value::as_str) == Some("3p");
-        if path == DESKTOP && !prior_stale_3p && (current == expected || current == prior) {
+        // A legacy receipt may also contain user-added MCP entries. Let
+        // store_restored decide byte equivalence after merging the selector.
+        if path == DESKTOP && !prior_stale_3p && current == prior {
             out.insert(path.into(), prior.map(<[u8]>::to_vec));
             continue;
         }

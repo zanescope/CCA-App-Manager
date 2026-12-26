@@ -356,7 +356,7 @@ fn restore_config(
     saved: Option<&[u8]>,
     applied: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, ProfileError> {
-    if current == applied || current == saved {
+    if current == saved {
         return Ok(saved.map(<[u8]>::to_vec));
     }
     let mut doc = document(current)?;
@@ -414,6 +414,12 @@ fn restore_config(
             doc.remove(PROVIDERS);
         }
     }
+    // Legacy portal edits sometimes recorded the entire live file as
+    // "applied", including newer MCP entries. Equality with that snapshot
+    // alone is not sufficient proof that the original bytes can replace it.
+    if current == applied && doc.to_string() == old.to_string() {
+        return Ok(saved.map(<[u8]>::to_vec));
+    }
     let result = encode(&doc, current);
     Ok((saved.is_some() || !result.iter().all(u8::is_ascii_whitespace)).then_some(result))
 }
@@ -432,8 +438,9 @@ pub(super) fn official(
     result.insert(CONFIG.into(), cfg);
     let now = file(current, AUTH)?;
     let prior = file(saved, AUTH)?;
-    let expected = file(applied, AUTH)?;
-    let restored = if now == expected || now.is_none() {
+    // The managed gateway does not own refreshed OAuth tokens, including ones
+    // a legacy key edit copied into its applied snapshot.
+    let restored = if now == prior || now.is_none() {
         prior
     } else {
         if let Some(data) = now {

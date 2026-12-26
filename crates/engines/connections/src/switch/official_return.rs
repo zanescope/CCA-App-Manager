@@ -126,7 +126,7 @@ impl ConnectionEngine<'_> {
         intent: &Intent,
         applied_entry: Option<&[u8]>,
     ) -> Result<ProfileFiles> {
-        if !intent.before.keys().eq(live.keys()) || !intent.after.eq(&saved.applied) {
+        if !intent.before.keys().eq(live.keys()) || !saved.matches_write(&intent.after) {
             return Err(Error::Invalid);
         }
         if scope.client == Client::ClaudeDesktop {

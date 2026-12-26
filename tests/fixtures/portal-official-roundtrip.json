@@ -1,0 +1,17 @@
+{
+  "current": {
+    "format": "V1",
+    "slot": "Provider",
+    "provider": "connection-fixture"
+  },
+  "codexToml": "\r\n[mcp_servers.post_switch]\r\ncommand = 'fixture-post-switch-mcp'\r\n\r\n[projects.user]\r\ntrust_level = 'trusted'\r\n",
+  "auth": "{\"tokens\":{\"refresh_token\":\"fixture-post-switch-oauth\"},\"future\":true}\r\n",
+  "mcp": {
+    "post_switch": {
+      "command": "fixture-post-switch-mcp"
+    }
+  },
+  "plugins": {
+    "post_switch": "fixture-post-switch-plugin"
+  }
+}

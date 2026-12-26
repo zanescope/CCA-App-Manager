@@ -31,10 +31,21 @@ impl ConnectionEngine<'_> {
 /// Bind the panel to one configuration revision without exposing a credential.
 pub struct PortalKeyTarget {
     binding: String,
+    home: String,
+    generation: String,
     row: Option<StoredProvider>,
     live: bool,
 }
 impl PortalKeyTarget {
+    /// Physical home + client identity, without a user-visible filesystem path.
+    pub fn home_id(&self) -> &str {
+        &self.home
+    }
+
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+
     pub fn revision(&self) -> &str {
         &self.binding
     }
@@ -53,17 +64,13 @@ impl PortalKeyTarget {
 impl ConnectionEngine<'_> {
     pub fn portal_key_target(&self, home: &Path, client: Client) -> Result<PortalKeyTarget> {
         let scope = Scope::new(self.shared, home, client)?;
-        let _lock = self.acquire_read_lock(
-            &scope,
-            &tx_engine::next_tx_id("portal-key"),
-            "connection-read",
-        )?;
+        let _lock = self.acquire_read_lock(&scope)?;
         self.key_target(&scope)
     }
 
     fn key_target(&self, scope: &Scope) -> Result<PortalKeyTarget> {
         scope.require_other_idle()?;
-        self.require_settled_library(scope)?;
+        self.require_readable_library(scope)?;
         let active = scope.active()?;
         if scope.client == Client::ClaudeCode || scope.has_pending()? {
             return Err(Error::Conflict);
@@ -86,6 +93,8 @@ impl ConnectionEngine<'_> {
             }
             return Ok(PortalKeyTarget {
                 binding,
+                home: scope.id.clone(),
+                generation: String::new(),
                 row: None,
                 live: false,
             });
@@ -136,6 +145,12 @@ impl ConnectionEngine<'_> {
         let id = row.id.clone();
         Ok(PortalKeyTarget {
             binding,
+            home: scope.id.clone(),
+            generation: active
+                .staged_provider
+                .as_deref()
+                .unwrap_or(revision)
+                .to_owned(),
             row: library.entries.into_iter().find(|entry| entry.id == id),
             live,
         })
@@ -208,8 +223,12 @@ impl ConnectionEngine<'_> {
         }
         let mut desired = current.clone();
         profiles::replace_portal_key(scope.client, &mut desired, &saved.profile, key)?;
+        // The WAL needs the newest bytes; the saved receipt must not learn
+        // unrelated user edits made since the original switch.
+        profiles::replace_portal_key(scope.client, &mut saved.applied, &saved.profile, key)?;
         if &saved.profile != profile {
             profiles::replace_portal_models(scope.client, &mut desired, profile)?;
+            profiles::replace_portal_models(scope.client, &mut saved.applied, profile)?;
             saved.profile = profile.clone();
         }
         let origin = if scope.client == Client::Codex && !saved.origin_hash.is_empty() {
@@ -218,7 +237,7 @@ impl ConnectionEngine<'_> {
             HistoryOrigin::default()
         };
         saved.key = key.to_owned();
-        saved.applied = desired.clone();
+        saved.portal_write_hash = Some(saved.portal_write_digest(&desired)?);
         Ok(Planned {
             preview: SwitchPreview {
                 from: Slot::Provider,
@@ -227,6 +246,7 @@ impl ConnectionEngine<'_> {
                 fields: vec![],
                 provider_host: None,
                 synchronize_history: false,
+                claude_sessions: None,
                 confirmation: String::new(),
             },
             active,
