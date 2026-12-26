@@ -185,7 +185,12 @@ export function localizationAction(
       : blocked
     ? "当前版本汉化受限，请查看「版本兼容性」"
     : unsupported ? "当前版本暂不支持汉化" : target.detected ? target.capability?.localizationReason ?? undefined : undefined;
-  return { ...target, switchToPortable, canLocalize, referenceClient, localizationHint, busyKey, runLocalize };
+  const canKeepPlugin = target.canRestore && target.capability?.canDisableLanguage === true &&
+    Boolean(scan?.[client].portalInstalled);
+  const restoreAll = () => actions.handleRestore(client, asarPath, installRoot);
+  const disableLanguage = () => actions.handleDisableLanguage(client, asarPath, installRoot);
+  return { ...target, switchToPortable, canLocalize, referenceClient, localizationHint, busyKey, runLocalize,
+    canKeepPlugin, restoreAll, disableLanguage };
 }
 
 export function clientLaunchInfo(

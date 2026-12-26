@@ -16,7 +16,7 @@ export function ClientLanguageAction({ client, actions, switching, language, don
   done: boolean;
   sidebar?: boolean;
 }) {
-  const { asarPath, installRoot, autoPortable, switchToPortable, canRestore, referenceClient, localizationHint } = language;
+  const { autoPortable, switchToPortable, canRestore, referenceClient, localizationHint, canKeepPlugin } = language;
   const className = sidebar
     ? done ? "btn btn-sm" : "btn btn-primary btn-sm"
     : done ? "btn step-inline-btn" : "btn btn-primary step-cta-btn";
@@ -26,7 +26,10 @@ export function ClientLanguageAction({ client, actions, switching, language, don
   }
   if (done && canRestore) {
     return <BusyButton busyKey={`${client}:Restore`} className={className} disabled={switching}
-      onAction={() => actions.handleRestore(client, asarPath, installRoot)}>一键还原</BusyButton>;
+      title={canKeepPlugin ? "关闭汉化并保留配置插件" : undefined}
+      onAction={canKeepPlugin ? language.disableLanguage : language.restoreAll}>
+      {canKeepPlugin ? "关闭汉化" : "一键还原"}
+    </BusyButton>;
   }
   return (
     <BusyButton busyKey={language.busyKey} className={className} disabled={switching || !language.canLocalize}
@@ -56,10 +59,16 @@ export function ClientLaunchButton({ client, actions, switching, launch, title, 
 }
 
 export function languageMenu(language: LanguageAction, switching: boolean): StepMoreMenuItem[] {
-  return language.canRestore ? [{
+  if (!language.canRestore) return [];
+  const items: StepMoreMenuItem[] = [{
     id: "relocalize", label: "重新汉化", description: language.localizationHint,
     disabled: switching || !language.canLocalize, onSelect: language.runLocalize,
-  }] : [];
+  }];
+  if (language.canKeepPlugin) items.push({
+    id: "restore-stock", label: "完整还原（同时移除配置插件）",
+    disabled: switching, onSelect: language.restoreAll,
+  });
+  return items;
 }
 
 type MenuOptions = {

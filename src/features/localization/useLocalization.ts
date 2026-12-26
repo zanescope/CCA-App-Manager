@@ -129,6 +129,39 @@ export function useLocalization({
     );
   }
 
+  async function handleDisableLanguage(app: ClientKey, asarPath: string | null, installRoot: string | null) {
+    if (!asarPath) return;
+    await runRecoverableAction({
+      client: app, installRoot, asarPath, busyKey: `${app}:Restore`,
+      failurePrefix: "关闭汉化失败", actionLabel: "关闭汉化", allowUnverifiedPrompt: false,
+    }, async () => {
+      await invokeCommand("disable_client_language", { app, asarPath });
+      setStatusMessage(`${CLIENT_DISPLAY_NAMES[app]} 已关闭汉化，配置插件已保留。`);
+      await refreshAll();
+    });
+  }
+
+  async function chooseReplacementPack(directory: string | null) {
+    if (directory !== null && !directory.trim()) return;
+    const prompt = recovery.takeMissingPackPrompt();
+    if (!prompt) return;
+    const { client, asarPath } = prompt;
+    const options = {
+      locale: packLocales[client],
+      ...(directory ? { overridePackDir: directory.trim() } : {}),
+    };
+    await runRecoverableAction({
+      ...prompt, busyKey: `${client}:Localize${CLIENT_DISPLAY_NAMES[client]}`,
+      actionLabel: "重新汉化", failurePrefix: "应用词库失败",
+    }, async () => {
+      if (client === "codex") await localizeCodex(asarPath, options);
+      else if (client === "claude") await localizeClaude(asarPath, options);
+      else await localizeAntigravity(asarPath, { ...options, brandTitleMode: "english", clearCaches: true });
+      setStatusMessage(`${CLIENT_DISPLAY_NAMES[client]} 已应用所选词库，请再次执行原操作。`);
+      await refreshAll(true);
+    });
+  }
+
   async function applyCodexLanguage(asarPath: string, portableVersion?: string) {
     const locale = packLocales.codex;
     const res = await localizeCodex(asarPath, { locale });
@@ -350,6 +383,7 @@ export function useLocalization({
     return runRecoverableAction(
       {
         client: "codex",
+        asarPath,
         installRoot: installRoot ?? null,
         busyKey: "codex:AccountSidebar",
         failurePrefix: "移除 Codex 配置插件失败",
@@ -473,6 +507,7 @@ export function useLocalization({
     return runRecoverableAction(
       {
         client: "claude",
+        asarPath,
         installRoot: installRoot ?? null,
         busyKey: "claude:InProcessPortal",
         failurePrefix: "移除 Claude Desktop 配置插件失败",
@@ -529,6 +564,7 @@ export function useLocalization({
     return runRecoverableAction(
       {
         client: "antigravity",
+        asarPath,
         installRoot: installRoot ?? null,
         busyKey: "antigravity:InProcessPortal",
         failurePrefix: "移除 Antigravity 配置插件失败",
@@ -582,6 +618,10 @@ export function useLocalization({
     dismissUnverifiedVersionPrompt: recovery.dismissUnverifiedVersionPrompt,
     handleInspectAsar,
     handleBackup,
+    handleDisableLanguage,
+    missingPackPrompt: recovery.missingPackPrompt,
+    dismissMissingPackPrompt: recovery.dismissMissingPackPrompt,
+    chooseReplacementPack,
     handleRestore,
     handleLocalizeCodex,
     handleOneClickLocalizeMsixCodex,

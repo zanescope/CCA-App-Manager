@@ -30,6 +30,7 @@ type Action = RecoveryActionOptions & { execute: () => Promise<void> };
 type PendingPrompt = { action: Action } & (
   | { kind: "process"; prompt: RunningProcessPrompt; acceptPath?: string }
   | { kind: "version"; prompt: UnverifiedVersionPrompt; acceptPath: string }
+  | { kind: "pack"; prompt: { client: ClientKey; asarPath: string; installRoot: string | null } }
 );
 
 interface RecoveryDependencies {
@@ -96,6 +97,13 @@ export function useLocalizationRecovery({
       return true;
     } catch (err) {
       if (promptForProcess(err, action)) return false;
+      const failure = resolveFailure(err);
+      if (action.asarPath && failure.code === "precondition_failed" &&
+          (failure.detail ?? failure.message).includes("自定义词库快照不可用")) {
+        const { client, asarPath, installRoot } = action;
+        enqueue({ kind: "pack", action, prompt: { client, asarPath, installRoot } });
+        return false;
+      }
       if (action.allowUnverifiedPrompt !== false && action.asarPath && isUnverifiedVersionChangeError(err)) {
         enqueue({
           kind: "version",
@@ -130,11 +138,11 @@ export function useLocalizationRecovery({
     void takeCurrent("version")?.action.onAbort?.();
   }, [takeCurrent]);
 
-  async function confirm(kind: PendingPrompt["kind"]) {
+  async function confirm(kind: "process" | "version") {
     if (!current || current.kind !== kind) return;
     const resume = async () => {
       const request = takeCurrent(kind);
-      if (!request) return;
+      if (!request || request.kind === "pack") return;
       const { action, acceptPath } = request;
       const { client } = action;
       if (request.kind === "process") {
@@ -168,6 +176,12 @@ export function useLocalizationRecovery({
   }
 
   return {
+    missingPackPrompt: current?.kind === "pack" ? current.prompt : null,
+    takeMissingPackPrompt() {
+      const request = takeCurrent("pack");
+      return request?.kind === "pack" ? request.prompt : null;
+    },
+    dismissMissingPackPrompt: () => { void takeCurrent("pack")?.action.onAbort?.(); },
     runningProcessPrompt: current?.kind === "process" ? current.prompt : null,
     unverifiedVersionPrompt: current?.kind === "version" ? current.prompt : null,
     confirmCloseAndContinue: () => confirm("process"),

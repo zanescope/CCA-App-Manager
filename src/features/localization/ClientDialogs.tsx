@@ -5,6 +5,7 @@ import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { formatClientInstallKind, isClientLocalized, type ClientKey } from "./clientMetadata";
 import { PackUpdaterDialog } from "./PackUpdaterDialog";
+import { MissingPackDialog } from "./MissingPackDialog";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
 import type { LocalizationController } from "./useLocalization";
 
@@ -38,5 +39,6 @@ export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, s
       prompt={actions.unverifiedVersionPrompt}
       detectedVersion={actions.unverifiedVersionPrompt ? scan?.[actions.unverifiedVersionPrompt.client]?.appVersion : null}
       onConfirm={actions.confirmAcceptUnverifiedVersion} onCancel={actions.dismissUnverifiedVersionPrompt} />}
+    {showRecovery && <MissingPackDialog actions={actions} privacyMode={privacyMode} />}
   </>;
 }

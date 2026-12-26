@@ -11,6 +11,7 @@ import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { isMacOs } from "../features/localization/clientMetadata";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
+import { MissingPackDialog } from "../features/localization/MissingPackDialog";
 import { ProcessCloseController, ProcessCloseSource } from "./ProcessCloseController";
 import { UnverifiedVersionDialog } from "../features/localization/UnverifiedVersionDialog";
 import { SidebarAppManagementPage } from "../features/localization/SidebarAppManagementPage";
@@ -425,7 +426,7 @@ function Workbench() {
         prompt={
           lifecycle.runningProcessPrompt ??
           localization.runningProcessPrompt ??
-          (localization.unverifiedVersionPrompt ? null : toastClosePrompt)
+          (localization.unverifiedVersionPrompt || localization.missingPackPrompt ? null : toastClosePrompt)
         }
         onConfirm={
           lifecycle.runningProcessPrompt
@@ -453,6 +454,7 @@ function Workbench() {
         onConfirm={localization.confirmAcceptUnverifiedVersion}
         onCancel={localization.dismissUnverifiedVersionPrompt}
       />
+      {!lifecycle.runningProcessPrompt && <MissingPackDialog actions={localization} privacyMode={privacyMode} />}
     </div>
   );
 }

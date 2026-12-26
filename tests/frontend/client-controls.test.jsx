@@ -1,0 +1,110 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import * as ipc from "../../src/shared/ipc";
+import { ProcessCloseController, ProcessCloseSource } from "../../src/app/ProcessCloseController";
+import { ClientLanguageAction, languageMenu } from "../../src/features/localization/ClientActions";
+import { localizationAction } from "../../src/features/localization/clientMetadata";
+import { useLocalization } from "../../src/features/localization/useLocalization";
+
+vi.mock("../../src/shared/ipc");
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+let node, root, controller;
+const path = "C:/client/resources/app.asar";
+const scanned = {
+  detected: true, installKind: "portable", installRoot: "C:/client",
+  hasBackup: true, localized: true, portalInstalled: true, asarPath: path, appVersion: "2.0",
+};
+const capability = {
+  app: "codex", installKind: scanned.installKind, installRoot: scanned.installRoot, version: scanned.appVersion,
+  localizationRoute: "inPlace", canRestore: true, canBackup: true, canDisableLanguage: true,
+};
+const scan = { os: "windows", codex: scanned, capabilities: [capability] };
+const refresh = vi.fn();
+const onStatus = vi.fn();
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  node = document.createElement("div");
+  document.body.append(node);
+  root = createRoot(node);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  node.remove();
+});
+
+function Harness({ sidebar }) {
+  controller = useLocalization({ onStatus, refreshAll: refresh });
+  const language = localizationAction("codex", scan, controller);
+  return <>
+    <ClientLanguageAction client="codex" actions={controller} switching={false} language={language} done sidebar={sidebar} />
+    {languageMenu(language, false).map(item => <button key={item.id} onClick={item.onSelect}>{item.label}</button>)}
+  </>;
+}
+
+test("only the descriptor matching this installation and version can govern its controls", () => {
+  const restricted = { ...capability, localizationRoute: "unavailable", localizationReason: "只读", canBackup: false };
+  const current = localizationAction("codex", { ...scan, capabilities: [restricted] }, {});
+  expect(current.canBackup).toBe(false);
+  expect(current.canLocalize).toBe(false);
+  expect(current.localizationHint).toBe("只读");
+  const other = { ...restricted, installRoot: "C:/other" };
+  expect(localizationAction("codex", { ...scan, capabilities: [other] }, {}).canBackup).toBe(true);
+});
+
+test.each([true, false])("disable language preserves the installed plugin and full restore remains reachable, sidebar=%s", async sidebar => {
+  ipc.invokeCommand.mockResolvedValue({});
+  ipc.restoreCodexLocalization.mockResolvedValue({ localeDetail: "restored" });
+  await act(async () => root.render(<Harness sidebar={sidebar} />));
+  const button = label => [...node.querySelectorAll("button")].find(b => b.textContent.includes(label));
+  expect(button("关闭汉化")).toBeTruthy();
+  await act(async () => button("关闭汉化").click());
+  expect(ipc.invokeCommand).toHaveBeenCalledExactlyOnceWith("disable_client_language", { app: "codex", asarPath: path });
+  expect(ipc.restoreCodexLocalization).not.toHaveBeenCalled();
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await act(async () => button("完整还原").click());
+  expect(ipc.restoreCodexLocalization).toHaveBeenCalledExactlyOnceWith(path);
+});
+
+test("missing custom packs require an explicit choice and never silently substitute a built-in pack", async () => {
+  ipc.invokeCommand.mockRejectedValue({
+    code: "precondition_failed", message: "自定义词库快照不可用，请重新选择词库目录或切换为内置词库。",
+  });
+  ipc.localizeCodex.mockResolvedValue({ menuStats: { replacedCount: 1 } });
+  await act(async () => root.render(<Harness />));
+  await act(async () => controller.handleRemoveCodexAccountSidebar(path, scanned.installRoot));
+  expect(ipc.localizeCodex).not.toHaveBeenCalled();
+  expect(controller.missingPackPrompt).toMatchObject({ client: "codex", asarPath: path });
+  await act(async () => controller.dismissMissingPackPrompt());
+  expect(ipc.localizeCodex).not.toHaveBeenCalled();
+  for (const directory of ["C:/terms", null]) {
+    await act(async () => controller.handleRemoveCodexAccountSidebar(path, scanned.installRoot));
+    await act(async () => controller.chooseReplacementPack(directory));
+    expect(ipc.localizeCodex).toHaveBeenLastCalledWith(path, {
+      locale: "zh-CN", ...(directory ? { overridePackDir: directory } : {}),
+    });
+    expect(controller.missingPackPrompt).toBeNull();
+  }
+});
+
+test("only one process dialog owns Escape and a stale button cannot confirm its successor", async () => {
+  const confirm = vi.fn().mockResolvedValue(undefined);
+  const cancel = vi.fn();
+  const prompts = ["codex", "claude"].map(client => ({ client, clientName: client,
+    installRoot: "C:/" + client, processes: [], closing: false }));
+  const show = items => act(async () => root.render(<ProcessCloseController>
+    {items.map(prompt => <ProcessCloseSource key={prompt.client} prompt={prompt}
+      onConfirm={() => confirm(prompt.client)} onCancel={() => cancel(prompt.client)} />)}
+  </ProcessCloseController>));
+  await show(prompts);
+  expect(node.querySelectorAll('[role="alertdialog"]')).toHaveLength(1);
+  const stale = node.querySelector(".btn-primary");
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true })));
+  expect(cancel).toHaveBeenCalledExactlyOnceWith("codex");
+  await act(async () => stale.click());
+  expect(confirm).not.toHaveBeenCalled();
+  await show(prompts.slice(1));
+  await act(async () => node.querySelector(".btn-primary").click());
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("claude");
+});
