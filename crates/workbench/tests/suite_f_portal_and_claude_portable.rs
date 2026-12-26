@@ -1757,3 +1757,7 @@ fn codex_dynamic_sidebar_coexists_with_localization_in_both_orders() {
     assert_eq!(fs::read(&asar_path).unwrap(), stock_asar_bytes);
     assert_eq!(fs::read(&exe_path).unwrap(), stock_exe_bytes);
 }
+
+#[cfg(windows)]
+#[path = "support/composition.rs"]
+mod composition;
