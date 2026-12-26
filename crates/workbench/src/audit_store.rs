@@ -18,6 +18,9 @@ pub use crate::redaction::{mask_sensitive, redact_audit_record, sanitize_endpoin
 
 const MAX_DISPLAY_RECORDS: usize = 500;
 const ROTATE_BYTES: u64 = 10_000_000;
+// A burst at the 10 MB rollover boundary can serialize multiple full
+// legacy scans. Bound the queue without dropping a competing WAL writer.
+const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub struct AuditStore {
     log_path: PathBuf,
@@ -387,7 +390,7 @@ impl AuditStore {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        tx_engine::lock_file(&lock)?;
+        tx_engine::lock_file_for(&lock, WRITER_WAIT)?;
 
         if let Some(pending) = self.pending_upgrade()? {
             self.finish_upgrade(&pending)?;
@@ -514,7 +517,7 @@ impl AuditStore {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        tx_engine::lock_file(&lock)?;
+        tx_engine::lock_file_for(&lock, WRITER_WAIT)?;
         if let Some(pending) = self.pending_upgrade()? {
             self.finish_upgrade(&pending)?;
         }

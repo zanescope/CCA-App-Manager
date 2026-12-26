@@ -9,6 +9,12 @@ pub fn lock_file_shared(file: &File) -> io::Result<()> {
     acquire(file, Duration::from_secs(2), true)
 }
 
+/// Use an operation-specific deadline for writers that must serialize
+/// recovery or large file rotation under the same OS lock.
+pub fn lock_file_for(file: &File, budget: Duration) -> io::Result<()> {
+    acquire(file, budget, false)
+}
+
 fn acquire(file: &File, budget: Duration, shared: bool) -> io::Result<()> {
     let start = std::time::Instant::now();
     let mut delay = Duration::from_millis(5);
