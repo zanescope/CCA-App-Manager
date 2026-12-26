@@ -12,6 +12,7 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use ::connections::vault::GatewayCredential;
 pub use adapter_antigravity::portal_patch::AntigravityPortalWebAction;
 use adapter_antigravity::portal_patch::{
     inspect_antigravity_portal_state, plan_antigravity_portal_file,
@@ -62,6 +63,8 @@ pub struct AntigravityPortalRouteState {
     pub wire_protocol: String,
     pub provider_label: String,
     pub secret_ref: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generation: String,
     pub models: Vec<String>,
     pub tier_pro: String,
     pub tier_flash: String,
@@ -73,6 +76,8 @@ impl OperationCoordinator {
     pub fn antigravity_portal_route_state_path(&self) -> PathBuf {
         self.shared_state
             .base_dir()
+            .join("flavors")
+            .join(crate::flavor_state_id(&self.flavor_id))
             .join("antigravity-portal-route.json")
     }
 
@@ -85,11 +90,11 @@ impl OperationCoordinator {
         secret_ref: &str,
     ) -> Result<PathBuf, WorkbenchError> {
         let tx_id = tx_engine::next_tx_id("ag-route");
-        let guard = self.operation_tracker.enter(
+        let guard = self.operation_tracker.try_enter(
             "antigravity-route-save",
             &tx_id,
             OperationPhase::Committing,
-        );
+        )?;
         let state = match route {
             None => AntigravityPortalRouteState {
                 slot: "official".into(),
@@ -97,6 +102,7 @@ impl OperationCoordinator {
                 wire_protocol: "openai".into(),
                 provider_label: String::new(),
                 secret_ref: String::new(),
+                generation: String::new(),
                 models: Vec::new(),
                 tier_pro: String::new(),
                 tier_flash: String::new(),
@@ -115,6 +121,7 @@ impl OperationCoordinator {
                     wire_protocol: r.wire_protocol.as_str().into(),
                     provider_label: provider_label.trim().to_string(),
                     secret_ref: secret_ref.trim().to_string(),
+                    generation: String::new(),
                     models: r.models.clone(),
                     tier_pro: r.tier_pro.clone().unwrap_or_default(),
                     tier_flash: r.tier_flash.clone().unwrap_or_default(),
@@ -160,6 +167,7 @@ impl OperationCoordinator {
             wire_protocol: wire_protocol.as_str().into(),
             provider_label: host_label,
             secret_ref: ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET.into(),
+            generation: String::new(),
             models: if profile.model.trim().is_empty() {
                 Vec::new()
             } else {
@@ -187,12 +195,17 @@ impl OperationCoordinator {
             return Err(conflict());
         }
         let tx = tx_engine::next_tx_id("ag-portal-key");
-        let _lock = self.shared_state.try_acquire_lock(
-            parent,
-            &self.flavor_id,
-            &tx,
-            "antigravity-route-save",
-        )?;
+        tx_engine::checked_path(&path)?;
+        let _lock = if key.is_some() || previous_model.is_some() {
+            Some(self.shared_state.try_acquire_lock(
+                parent,
+                &self.flavor_id,
+                &tx,
+                "antigravity-route-save",
+            )?)
+        } else {
+            None
+        };
         let metadata = fs::symlink_metadata(&path).map_err(|_| conflict())?;
         if !metadata.is_file()
             || metadata.len() > 64 * 1024
@@ -210,7 +223,9 @@ impl OperationCoordinator {
         };
         let reference = ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET;
         if !matches!(route.slot.as_str(), "official" | "provider")
-            || (!route.secret_ref.is_empty() && route.secret_ref != reference)
+            || (!route.secret_ref.is_empty()
+                && route.secret_ref != reference
+                && !GatewayCredential::valid_target(&self.flavor_id, &route.secret_ref))
             || route.wire_protocol != wire.as_str()
             || route.gateway_url != normalize_gateway_url(&profile.base_url, wire)?
         {
@@ -229,15 +244,33 @@ impl OperationCoordinator {
             changed = true;
         }
         if let Some(key) = key {
-            ::connections::vault::write_antigravity_portal_secret(key)?;
-            if route.secret_ref.is_empty() {
-                route.secret_ref = reference.into();
-                changed = true;
-            }
+            let previous = route.secret_ref.clone();
+            self.stage_gateway_credential(&mut route, &previous, &tx, key)?;
+            changed = true;
         }
         if changed {
             tx_engine::write_atomic_json(&path, &route, &tx)?;
         }
+        Ok(())
+    }
+
+    fn stage_gateway_credential(
+        &self,
+        route: &mut AntigravityPortalRouteState,
+        previous: &str,
+        tx: &str,
+        key: &str,
+    ) -> Result<(), WorkbenchError> {
+        let target = GatewayCredential::next_target(&self.flavor_id, previous);
+        GatewayCredential {
+            secret_ref: target.clone(),
+            generation: tx.to_owned(),
+            gateway_url: route.gateway_url.clone(),
+            wire_protocol: route.wire_protocol.clone(),
+        }
+        .publish(&self.flavor_id, key)?;
+        route.generation = tx.to_owned();
+        route.secret_ref = target;
         Ok(())
     }
 
@@ -253,6 +286,7 @@ impl OperationCoordinator {
             ));
         }
         let state_path = self.antigravity_portal_route_state_path();
+        tx_engine::checked_path(&state_path)?;
         if let Some(parent) = state_path.parent() {
             if fs::symlink_metadata(parent).is_ok() && is_symlink_or_reparse(parent).unwrap_or(true)
             {
@@ -280,11 +314,22 @@ impl OperationCoordinator {
                 "Antigravity 路由状态文件为符号链接或重解析点，已拒绝写入。",
             ));
         }
-        // Never update a shared credential before path checks and the route lock.
+        let mut next = state.clone();
         if let Some(key) = secret {
-            ::connections::vault::write_antigravity_portal_secret(key)?;
+            let previous = if state_path.try_exists()? {
+                let metadata = fs::symlink_metadata(&state_path)?;
+                if !metadata.is_file() || metadata.len() > 64 * 1024 {
+                    return Err(WorkbenchError::precondition("Antigravity 路由状态异常。"));
+                }
+                let route: AntigravityPortalRouteState =
+                    serde_json::from_slice(&fs::read(&state_path)?)?;
+                route.secret_ref
+            } else {
+                String::new()
+            };
+            self.stage_gateway_credential(&mut next, &previous, tx_id, key)?;
         }
-        tx_engine::write_atomic_json(&state_path, state, tx_id)?;
+        tx_engine::write_atomic_json(&state_path, &next, tx_id)?;
         Ok(state_path)
     }
 
@@ -326,6 +371,8 @@ impl OperationCoordinator {
         let route_state_path = self.antigravity_portal_route_state_path();
         let config = AntigravityPortalConfig {
             brand_name: brand_name.trim().to_string(),
+            model_endpoint: None,
+            allow_custom_endpoints: false,
             route_state_path: route_state_path.display().to_string(),
             balance_endpoint_url,
             balance_helper: extras.balance_helper,

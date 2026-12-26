@@ -1,18 +1,33 @@
 "use strict";
 
-// Windows managed LampAPI profiles only. This bridge lives in the main process.
+// Windows managed profiles only. This bridge lives in the main process.
 // The native picker owns the selected model, transcript, compaction and retries.
-const __ccaCreateClaudeModels = ({root, profile, matchesPrimary, storage, request = fetch}) => {
-  const origin = "https://lampapi.com";
-  const pinned = url => url === origin || url === origin + "/";
+const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,modelEndpoint,brandName,schema}) => {
+  const {createModelRouter,validModelKey:valid,modelOrigin,isManagedBase} = __CCA_PORTAL_MAIN_HELPERS__;
+  const origin = modelOrigin(modelEndpoint);
+  const pinned = url => isManagedBase(url,origin);
   const family = id => typeof id === "string" && id.length <= 120 &&
     /^(gpt|gemini|claude)-(?:[a-z0-9]+[.-])*[a-z0-9]+$/i.exec(id)?.[1].toLowerCase();
   const bare = id => typeof id === "string" ? id.replace(/\[1m\]$/i, "") : "";
   const label = id => id.split("-").map(s => s === "gpt" ? "GPT" : s[0].toUpperCase()+s.slice(1)).join(" ");
-  const {createModelRouter,validModelKey:valid} = __CCA_PORTAL_MAIN_HELPERS__;
-  const router = createModelRouter(require,"claude",{app:{getPath:root},safeStorage:storage},request);
+  const router = createModelRouter(require,"claude",{app:{getPath:root},safeStorage:storage},request,modelEndpoint,brandName);
   const scope = token => ({token,baseUrl:origin,protocol:"messages"});
-  let active, loading;
+  let active, loading, generation=0;
+  function schemaBase() {
+    // Only consider explicit choices declared for behavesAs in the native
+    // schema. A model advertised by a gateway may not be accepted by Desktop.
+    if (typeof schema !== "string") return;
+    const names=[];
+    for (const [,list] of schema.matchAll(/\bbehavesAs["']?\s*:\s*(?:[\w$.]+\.enum\(\s*|\{\s*["']?enum["']?\s*:\s*)\[([^\]]{1,4096})\]/g)) {
+      for (const [,name] of list.matchAll(/["'](claude-(?:sonnet|opus|haiku|fable)-\d+(?:[.-]\d+)?)["']/g)) names.push(name);
+    }
+    const version = id => id.match(/\d+/g).map(Number);
+    return names.sort((a,b)=>{
+      const [major,minor=0]=version(a), [other,patch=0]=version(b);
+      return other-major || patch-minor || Number(b.includes("-sonnet-"))-Number(a.includes("-sonnet-"));
+    })[0];
+  }
+  const base = schemaBase();
   function capabilities(row) {
     const name = row.id, kind = family(name);
     // Keep Desktop-specific defaults out of the shared catalog. A declared
@@ -22,7 +37,7 @@ const __ccaCreateClaudeModels = ({root, profile, matchesPrimary, storage, reques
     const model = {name};
     if (kind !== "claude") {
       model.labelOverride = label(name);
-      model.behavesAs = "claude-sonnet-5-6";
+      if (base) model.behavesAs = base;
       const max = ["max","xhigh","high","medium","low"].find(x => row.efforts.includes(x));
       if (max) model.maxEffort = max;
       else if (!row.efforts.length && row.thinking!==false) model.maxEffort = kind === "gemini" ? "high" : "max";
@@ -44,23 +59,36 @@ const __ccaCreateClaudeModels = ({root, profile, matchesPrimary, storage, reques
     for (const [id,row] of routes) routes.set(id,capabilities(row));
     if (!await matchesPrimary(primary)) return;
     const preferred = creds.models || [];
-    const models = [];
+    const models = [], added = new Set();
     for (const entry of preferred) {
       const match = routes.get(entry.name);
-      if (match) models.push({...match.model,...entry});
+      if (match) { models.push({...match.model,...entry}); added.add(entry.name); }
       else if (!routes.size) models.push(entry);
     }
-    for (const {model} of routes.values()) if (!models.some(m=>m.name===model.name)) models.push(model);
+    for (const {model} of routes.values()) if (!added.has(model.name)) models.push(model);
     return {primary,routes,models,complete,original:creds.models};
   }
   async function discover(creds) {
-    if (creds?.provider !== "gateway" || !pinned(creds.baseUrl) || !valid(creds.apiKey) || !profile()) return;
+    if (creds?.provider !== "gateway" || !pinned(creds.baseUrl) || !valid(creds.apiKey) || !profile()) {
+      generation++;
+      loading = active = undefined;
+      return;
+    }
     try {
-      // One immutable routing snapshot per launch. Editing groups never changes
-      // the credentials of an in-flight turn or its native retries.
-      if (!active) {
-        loading ??= load(creds).finally(()=>{loading=undefined;});
-        active = await loading;
+      if (!await matchesPrimary(creds.apiKey)) return;
+      if (active?.primary !== creds.apiKey) active = undefined;
+      if (!active?.complete) {
+        if (loading?.primary !== creds.apiKey) {
+          const id=++generation;
+          const snapshot = {...creds, models:active?.original ?? creds.models};
+          loading={id,primary:creds.apiKey,promise:load(snapshot).finally(()=>{
+            if (id===generation) loading=undefined;
+          })};
+        }
+        const {id,promise}=loading;
+        const result=await promise;
+        if (id!==generation || result?.primary!==creds.apiKey) return;
+        active=result;
       }
       if (active?.primary === creds.apiKey && active.models.length) creds.models = active.models;
     } catch { /* preserve native discovery on failure */ }
@@ -96,7 +124,9 @@ const __ccaCreateClaudeModels = ({root, profile, matchesPrimary, storage, reques
     // can leave the GPT parent waiting after the child has already finished.
     if (family(route.model.name) === "gpt") env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK ??= "1";
     if (typeof env.ANTHROPIC_CUSTOM_HEADERS === "string") {
-      env.ANTHROPIC_CUSTOM_HEADERS = env.ANTHROPIC_CUSTOM_HEADERS.replaceAll(active.primary,()=>route.key);
+      env.ANTHROPIC_CUSTOM_HEADERS = env.ANTHROPIC_CUSTOM_HEADERS.replace(
+        /^([ \t]*(?:authorization:[ \t]*bearer[ \t]+|x-api-key:[ \t]*))([^\s]+)([ \t]*)$/gim,
+        (line,prefix,value,spaces)=>value===active.primary ? prefix+route.key+spaces : line);
     }
     if (route.limit) {
       const userLimit = Number(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);

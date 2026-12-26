@@ -3,7 +3,7 @@
 use super::{ClaudePortalConfig, ParsedAsar, Result};
 
 pub(super) fn enabled(config: &ClaudePortalConfig) -> bool {
-    config.allow_mode_relaunch && config.brand_name.eq_ignore_ascii_case("LampAPI")
+    config.allow_mode_relaunch && config.model_endpoint.is_some()
 }
 
 const BRIDGE: &str = "globalThis.__ccaClaudeModels";
@@ -93,6 +93,19 @@ pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String,
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_the_build_selected_model_endpoint_activates_the_bridge() {
+        let mut raw = serde_json::json!({
+            "brandName":"Fixture", "allowModeRelaunch":true, "websiteUrl":null,
+        });
+        let read = |value| serde_json::from_value::<ClaudePortalConfig>(value).unwrap();
+        assert!(!enabled(&read(raw.clone())));
+        raw["modelEndpoint"] = "https://api.example.test/v1/models".into();
+        assert!(enabled(&read(raw.clone())));
+        raw["allowModeRelaunch"] = false.into();
+        assert!(!enabled(&read(raw)));
+    }
 
     #[test]
     fn all_or_nothing_and_reversible() {

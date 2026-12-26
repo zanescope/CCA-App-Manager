@@ -140,6 +140,8 @@ pub(super) struct PortalSource {
     key_validation: Option<KeySource>,
     #[serde(default)]
     model_picker: bool,
+    #[serde(default)]
+    managed_model_discovery: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -321,6 +323,20 @@ pub(super) fn portal(
                 cooldown_secs: key.cooldown_sec.unwrap_or(60),
             });
         }
+    }
+    if p.managed_model_discovery {
+        let endpoint = account
+            .validation
+            .as_ref()
+            .ok_or("managedModelDiscovery requires keyValidation")?;
+        let url = url::Url::parse(&endpoint.url).map_err(|_| "invalid model endpoint")?;
+        if !matches!(url.path(), "/v1/models" | "/v1/models/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("managedModelDiscovery requires a /v1/models endpoint");
+        }
+        account.managed_model_discovery = true;
     }
     if let Some(probe) = p.live_balance {
         if (probe.enabled && probe.endpoint_url.is_none())

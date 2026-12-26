@@ -203,15 +203,14 @@
         range.collapse(false);
         sel.removeAllRanges();
         sel.addRange(range);
-        if (document.execCommand("insertText", false, el.textContent ? "\n\n" + text : text)) {
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          return true;
-        }
+        const before = el.textContent;
+        if (!document.execCommand("insertText", false, before ? "\n\n" + text : text)) return false;
+        // Chromium dispatches the editor's own input event. A handled command
+        // can still have been cancelled or ignored by the host.
+        const flat = value => value.replace(/\s+/g, "");
+        return el.textContent !== before && flat(el.textContent).endsWith(flat(text));
       }
-      if (el.textContent || el.querySelector("img, [contenteditable='false']")) return false;
-      el.textContent = text;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      return true;
+      return false;
     } catch {
       return false;
     }
@@ -355,7 +354,7 @@
       ...route,
       canEditKey: Boolean(st.balanceEnabled && st.allowModeRelaunch),
       routeLabel: switchTarget ? "目标线路" : "当前线路",
-      routeText: switchTarget || route.routeText,
+      routeText: switchTarget || (st.localGateway ? "本机网关（余额不可用）" : route.routeText),
       switchHint: switchTarget ? "Claude 将重启，请勿关闭" : "",
       showBalance: Boolean(remaining),
       savedBalance: Boolean(remaining),
@@ -419,7 +418,7 @@
     if (modeChanged) conceal();
     lastState = st;
     if (st.balanceEnabled && !turnWatcher) turnWatcher = watchClaudeTurns();
-    if (!st.balanceEnabled || !focused || document.hidden) {
+    if (!st.balanceEnabled || st.localGateway || !focused || document.hidden) {
       conceal();
       return true;
     }
@@ -432,7 +431,7 @@
   }
 
   async function readBalance(reason) {
-    if (!lastState?.balanceEnabled || !focused || document.hidden) return null;
+    if (!lastState?.balanceEnabled || lastState.localGateway || !focused || document.hidden) return null;
     if (querying) return null;
     if (hasDetails() && balanceSchedule.remaining(reason)) {
       scheduleBalance();
@@ -468,7 +467,7 @@
 
   function scheduleBalance() {
     clearTimeout(retry);
-    if (!widgetApi?.isOpen?.() || !focused || document.hidden || !lastState?.balanceEnabled) return;
+    if (!widgetApi?.isOpen?.() || !focused || document.hidden || !lastState?.balanceEnabled || lastState.localGateway) return;
     retry = setTimeout(() => void readBalance("timer"), balanceSchedule.retryDelay());
   }
 
@@ -762,15 +761,18 @@
         const composer = findChatComposer();
         const inserted = insertTextIntoComposer(composer, fullText);
         const copied = await copyToClipboard(fullText);
-        if (!inserted && !copied) {
-          errorText = "无法填入或复制，接力内容已保留。请打开目标对话后重试";
+        if (!inserted) {
+          if (copied) noteText = "已复制到剪贴板，接力内容已保留。请打开目标对话后粘贴或重试";
+          else errorText = "无法填入或复制，接力内容已保留。请打开目标对话后重试";
           return;
         }
-        await ipc.invoke("cca-claude-portal:clear-handoff").catch(() => {});
+        const cleared = await ipc.invoke("cca-claude-portal:clear-handoff", taken.revision).catch(() => null);
+        if (!cleared || cleared.ok === false) {
+          noteText = "已填入接力上下文，暂存内容已变化，请核对后发送";
+          return;
+        }
         lastState = { ...lastState, hasPendingHandoff: false, pendingHandoffFrom: null };
-        noteText = inserted
-          ? (copied ? "已填入接力上下文并备份至剪贴板，请核对后发送" : "已填入接力上下文，未能备份到剪贴板，请核对后发送")
-          : "已复制到剪贴板，打开目标对话后按 Ctrl+V 粘贴，核对后发送";
+        noteText = copied ? "已填入接力上下文并备份至剪贴板，请核对后发送" : "已填入接力上下文，未能备份到剪贴板，请核对后发送";
       } catch (err) {
         noteText = "";
         errorText = err instanceof Error ? err.message : "接力操作失败，请重试";

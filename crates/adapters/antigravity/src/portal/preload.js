@@ -241,7 +241,8 @@
     const target = switchProgress?.targetSlot === 'provider' ? `${brand} 网关` : '官方订阅';
     const phase = switchProgress?.phase === 'credential' ? '正在读取网关密钥'
       : switchProgress?.phase === 'retry' ? '语言服务启动超时，正在重试' : '正在重启语言服务';
-    const visibleError = switchProgress ? '' : errorText || snapshotError;
+    const visibleError = switchProgress ? '' : errorText || snapshotError ||
+      (snap.gatewayBlocked ? '网关与密钥不同步，已阻止联网。请重新填写密钥或切回官方订阅。' : '');
     const warning = !switchProgress && !pendingSwitch && saveWarning;
     widgetApi.render({
       brandName: brand,
@@ -250,7 +251,7 @@
       ...route,
       canEditKey: Boolean(snap.hasBalanceHelper && snap.allowRouteSwitch),
       routeLabel: switchProgress ? '目标线路' : '当前线路',
-      routeText: switchProgress ? target : route.routeText,
+      routeText: switchProgress ? target : snap.localGateway ? '本机网关（余额不可用）' : route.routeText,
       switchHint: switchProgress ? `${phase}，请勿关闭 Antigravity。` : '',
       showBalance: !snapshotUnavailable && (managerAmount || (isProvider && !keyInvalid && Boolean(snap.hasBalanceEndpoint))),
       savedBalance: managerAmount,
@@ -344,7 +345,8 @@
 
   function scheduleManagerRefresh() {
     window.clearTimeout(refreshTimer);
-    if (!panelOpen || !focused || document.hidden || !lastSnap?.hasBalanceHelper) return;
+    if (!panelOpen || !focused || document.hidden || !lastSnap?.hasBalanceHelper ||
+        lastSnap.localGateway || lastSnap.gatewayBlocked) return;
     refreshTimer = window.setTimeout(() => {
       if (!panelOpen || !focused || document.hidden) return;
       if (busy || pendingSwitch || managerRequest) return scheduleManagerRefresh();

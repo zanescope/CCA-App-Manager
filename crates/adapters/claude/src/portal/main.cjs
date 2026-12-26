@@ -53,6 +53,8 @@ function loadBundledConfig(configPath) {
             : "CCA Claude",
         websiteUrl: typeof parsed.websiteUrl === "string" ? validateHttpsUrl(parsed.websiteUrl) : null,
         allowModeRelaunch: parsed.allowModeRelaunch !== false,
+        modelEndpoint: parsed.modelEndpoint,
+        allowCustomEndpoints: parsed.allowCustomEndpoints === true,
         badgeIconDataUrl: sanitizeBadgeIcon(parsed.badgeIconDataUrl),
         themeAccent: sanitizeThemeAccent(parsed.themeAccent),
         actions: sanitizeActions(parsed.actions),
@@ -72,6 +74,19 @@ function loadBundledConfig(configPath) {
   };
 }
 
+// Electron supplies the current host's data root. Never enumerate other
+// app families or send a portable installation to an installed Store profile.
+function hostLocalCache(app,local) {
+  if (!local || typeof app?.getPath!=="function") return null;
+  const root = app.getPath("userData");
+  if (!root || !path.isAbsolute(root)) return null;
+  const parts = path.relative(path.join(local,"Packages"),root).split(path.sep);
+  if (parts.length !== 4 || !/^Claude_[a-z0-9]{13}$/i.test(parts[0]) ||
+      parts[1]!=="LocalCache" || !["Local","Roaming"].includes(parts[2]) ||
+      !["Claude","Claude-3p","Claude-Data"].includes(parts[3])) return null;
+  return path.join(local,"Packages",parts[0],"LocalCache");
+}
+
 function resolve3pConfigRoot(app, env = process.env, platform = process.platform) {
   if (env.CLAUDE_USER_DATA_DIR && String(env.CLAUDE_USER_DATA_DIR).trim()) {
     return String(env.CLAUDE_USER_DATA_DIR).trim();
@@ -80,17 +95,12 @@ function resolve3pConfigRoot(app, env = process.env, platform = process.platform
   if (platform === "win32") {
     const local = env.LOCALAPPDATA && String(env.LOCALAPPDATA).trim();
     const roaming = env.APPDATA && String(env.APPDATA).trim();
-    if (local) {
-      candidates.push(path.join(local, "Claude-3p"));
-      candidates.push(
-        path.join(local, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Local", "Claude-3p"),
-      );
-      candidates.push(
-        path.join(local, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude-3p"),
-      );
-    }
-    if (roaming) {
-      candidates.push(path.join(roaming, "Claude-3p"));
+    const cache = hostLocalCache(app,local);
+    if (cache) {
+      candidates.push(path.join(cache,"Local","Claude-3p"),path.join(cache,"Roaming","Claude-3p"));
+    } else {
+      if (local) candidates.push(path.join(local, "Claude-3p"));
+      if (roaming) candidates.push(path.join(roaming, "Claude-3p"));
     }
   }
   const userData = app && typeof app.getPath === "function" ? app.getPath("userData") : "";
@@ -117,14 +127,9 @@ function resolve1pConfigRoot(app, env = process.env, platform = process.platform
   if (platform === "win32") {
     const roaming = env.APPDATA && String(env.APPDATA).trim();
     const local = env.LOCALAPPDATA && String(env.LOCALAPPDATA).trim();
-    if (roaming) {
-      candidates.push(path.join(roaming, "Claude"));
-    }
-    if (local) {
-      candidates.push(
-        path.join(local, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude"),
-      );
-    }
+    const cache = hostLocalCache(app,local);
+    if (cache) return path.join(cache,"Roaming","Claude");
+    if (roaming) candidates.push(path.join(roaming, "Claude"));
   }
   const userData = app && typeof app.getPath === "function" ? app.getPath("userData") : "";
   if (userData && !userData.endsWith("-3p")) {
@@ -384,12 +389,7 @@ function readPendingHandoff(rootDir) {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
     if (!parsed || typeof parsed !== "object" || typeof parsed.content !== "string") return null;
     const createdAt = Number(parsed.createdAt) || 0;
-    if (!createdAt || Date.now() - createdAt > HANDOFF_TTL_MS) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch {}
-      return null;
-    }
+    if (!createdAt || Date.now() - createdAt > HANDOFF_TTL_MS) return null;
     const fromMode = parsed.fromMode === "3p" ? "3p" : "1p";
     return {
       fromMode,
@@ -598,7 +598,7 @@ async function verifyManagedGateway(verification, gateway, key) {
 
 // An active 3p profile must stand on its own. Another saved profile cannot
 // supply evidence about its key. Never send the profile itself through IPC.
-async function portalGatewayState(rootDir, mode, verification) {
+async function portalGatewayState(rootDir, mode, verification, allowCustomEndpoints) {
   if (!rootDir) return { hasSaved3pProfile: null };
   try {
     const dir = path.join(rootDir, "configLibrary");
@@ -610,6 +610,9 @@ async function portalGatewayState(rootDir, mode, verification) {
       const missing = key == null || (typeof key === "string" && !key.trim());
       const configured = isConfigured3pProfileJson(profile);
       const managed = !meta.appliedId || meta.appliedId === CCA_MANAGED_PROFILE_ID;
+      if (allowCustomEndpoints && managed && __ccaShared.localGatewayUrl(profile.inferenceGatewayBaseUrl)) {
+        return {hasSaved3pProfile:true,keyStatus:missing ? "missing" : "unverified",localGateway:true};
+      }
       const keyStatus = missing ? "missing" : configured && managed
         ? await verifyManagedGateway(verification, profile.inferenceGatewayBaseUrl, key) : "unverified";
       return { hasSaved3pProfile: configured, keyStatus };
@@ -792,6 +795,8 @@ async function balanceRoute(event, rootDir, env) {
     }
     const dir = path.join(rootDir, "configLibrary");
     if (readJsonObjectSafe(path.join(dir, "_meta.json")).appliedId !== CCA_MANAGED_PROFILE_ID) return null;
+    const gateway=read3pProfileById(dir,CCA_MANAGED_PROFILE_ID)?.inferenceGatewayBaseUrl;
+    if (__ccaShared.localGatewayUrl(gateway)) return null;
     const file = await fs.promises.stat(path.join(dir, CCA_MANAGED_PROFILE_ID + ".json"));
     return [rootDir, file.ino, file.size, file.mtimeMs, settings.mtimeMs, guard.mtimeMs].join("|");
   } catch { return null; }
@@ -810,7 +815,8 @@ function installClaudePortalMain(electron, options = {}) {
 
   const getRootDir = () => options.rootDir || resolve3pConfigRoot(app, env, platform);
   let models;
-  if (platform === "win32" && config.allowModeRelaunch && config.brandName?.toLowerCase() === "lampapi" &&
+  const modelOrigin = __ccaShared.modelOrigin(config.modelEndpoint);
+  if (platform === "win32" && config.allowModeRelaunch && modelOrigin &&
       typeof __ccaCreateClaudeModels === "function") {
     const profile = () => {
       try {
@@ -819,7 +825,7 @@ function installClaudePortalMain(electron, options = {}) {
         const dir = path.join(root,"configLibrary");
         if (readJsonSnapshot(path.join(dir,"_meta.json")).value.appliedId !== CCA_MANAGED_PROFILE_ID) return;
         const p = read3pProfileById(dir,CCA_MANAGED_PROFILE_ID);
-        if (p?.inferenceProvider === "gateway" && /^https:\/\/lampapi\.com\/?$/.test(p.inferenceGatewayBaseUrl) &&
+        if (p?.inferenceProvider === "gateway" && __ccaShared.isManagedBase(p.inferenceGatewayBaseUrl, modelOrigin) &&
             p.inferenceCredentialKind === "static" && p.deploymentMode !== "1p") return p;
       } catch {}
     };
@@ -830,7 +836,14 @@ function installClaudePortalMain(electron, options = {}) {
         check: (_,v,sealed) => v === (sealed ? require("node:crypto").createHash("sha256").update(key).digest("hex") : key)
       },p.inferenceGatewayBaseUrl,p.inferenceGatewayApiKey);
     };
-    models = __ccaCreateClaudeModels({root:getRootDir,profile,matchesPrimary,storage:electron.safeStorage});
+    let schema;
+    try {
+      const file=path.join(__dirname,"managedConfigSchemas.js");
+      const stat=fs.lstatSync(file);
+      if (stat.isFile() && stat.size<=8388608) schema=fs.readFileSync(file,"utf8");
+    } catch { /* No schema-specific capabilities on this host. */ }
+    models = __ccaCreateClaudeModels({root:getRootDir,profile,matchesPrimary,storage:electron.safeStorage,
+      schema,modelEndpoint:config.modelEndpoint,brandName:config.brandName});
     globalThis.__ccaClaudeModels = models;
   }
   const get1pRootDir = () => options.firstPartyRootDir || resolve1pConfigRoot(app, env, platform);
@@ -935,7 +948,7 @@ function installClaudePortalMain(electron, options = {}) {
     let rejected = false;
     const verification = __ccaShared.createRouteVerifier("claude", config.balanceHelper, require, process.platform);
     const editKey = __ccaShared.createKeyEditor("claude", config.balanceHelper, require, process.platform, verification,
-      () => config.brandName?.toLowerCase() === "lampapi" && "messages");
+      () => modelOrigin && "messages");
     if (models) safeRegister("cca-claude-portal:groups", (event,input) =>
       models.groups(input, () => isTrustedPortalIpcEvent(event) &&
         event.senderFrame.url.startsWith("app://localhost/") && detectModeFromEvent(event,getRootDir()) === "3p"));
@@ -1051,7 +1064,7 @@ function installClaudePortalMain(electron, options = {}) {
         themeAccent: sanitizeThemeAccent(config.themeAccent),
         mode,
         routeWatched,
-        ...await portalGatewayState(rootDir, mode, verification),
+        ...await portalGatewayState(rootDir, mode, verification, config.allowCustomEndpoints),
         hasCodeSessions: Boolean(config.allowModeRelaunch) && (mode === "3p"
           ? hasCodeSessions(rootDir, firstPartyRoot)
           : hasCodeSessions(firstPartyRoot, rootDir)),
@@ -1108,20 +1121,24 @@ function installClaudePortalMain(electron, options = {}) {
       }
     });
 
+    const handoffRevision = handoff => handoff &&
+      require("node:crypto").createHash("sha256").update(JSON.stringify(handoff)).digest("hex");
     safeRegister("cca-claude-portal:take-handoff", async (event) => {
       if (!isTrustedPortalIpcEvent(event)) {
         return { ok: false, reason: "untrusted-sender" };
       }
       const handoff = readPendingHandoff(getRootDir());
-      return { ok: true, handoff };
+      return { ok: true, handoff, revision: handoffRevision(handoff) };
     });
 
-    safeRegister("cca-claude-portal:clear-handoff", async (event) => {
+    safeRegister("cca-claude-portal:clear-handoff", async (event, revision) => {
       if (!isTrustedPortalIpcEvent(event)) {
         return { ok: false, reason: "untrusted-sender" };
       }
-      clearPendingHandoff(getRootDir());
-      return { ok: true };
+      const root = getRootDir();
+      if (!revision || revision !== handoffRevision(readPendingHandoff(root))) return { ok: false };
+      clearPendingHandoff(root);
+      return { ok: !readPendingHandoff(root) };
     });
   }
 

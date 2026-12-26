@@ -3,11 +3,10 @@
 // CCA-App-Manager in-process Antigravity App portal runtime (main process).
 // - Balance queries and key changes use the plugin's native worker.
 // - Never exposes raw API keys to renderer; balance follows the manager's privacy setting.
-// - Zero test-only environment backdoors or cleartext HTTP in production.
+// - Public requests use HTTPS. Local HTTP requires an enabled custom endpoint policy.
 // - Supports in-window Official OAuth <-> Provider Gateway (`AGY_LLM_GATEWAY_*`) switching
 //   by restarting `language_server` via Antigravity's built-in `onPortChanged` reload flow.
 
-const { execFileSync } = require('child_process');
 const dns = require('dns');
 const fs = require('fs');
 const https = require('https');
@@ -56,8 +55,8 @@ const DEFAULT_CONFIG = Object.freeze({
   actions: [],
 });
 
-function hasConfiguredRoute(route) {
-  return isSafeHttpsUrl(route?.gatewayUrl);
+function hasConfiguredRoute(route, allowLocal) {
+  return isSafeHttpsUrl(route?.gatewayUrl) || !!(allowLocal && __ccaShared.localGatewayUrl(route?.gatewayUrl));
 }
 
 function sameOrigin(urlA, urlB) {
@@ -322,10 +321,10 @@ async function contextLimitHint(hub,id) {
 function createRuntime(deps) {
   const electron = deps.electron;
   const config = Object.assign({}, DEFAULT_CONFIG, deps.config || {});
-  const secretCache = new Map();
-  const readSecret = typeof deps.readSecret === 'function'
-    ? deps.readSecret
-    : (ref) => defaultReadSecret(ref, secretCache);
+  const allowLocal = config.allowCustomEndpoints === true;
+  const readSecret = route => typeof deps.readSecret === 'function'
+    ? deps.readSecret(route.secretRef)
+    : defaultReadSecret(route, config.balanceHelper, deps.readCredential);
   const fetchJson = typeof deps.fetchJson === 'function' ? deps.fetchJson : defaultFetchJson;
   const isPrivacyHidden = typeof deps.isPrivacyHidden === 'function'
     ? deps.isPrivacyHidden
@@ -340,9 +339,9 @@ function createRuntime(deps) {
   const hasBalanceHelper = config.balanceHelper != null;
   const verification = __ccaShared.createRouteVerifier("antigravity", config.balanceHelper, require, process.platform);
   const liveChecks = new WeakMap();
-  const lamp = config.brandName?.toLowerCase() === 'lampapi';
+  const modelOrigin = __ccaShared.modelOrigin(config.modelEndpoint);
   const editKey = __ccaShared.createKeyEditor("antigravity", config.balanceHelper, require, process.platform, verification,
-    () => lamp && loadRouteStateWithMeta(config.routeStatePath).state.wireProtocol);
+    () => modelOrigin && loadRouteStateWithMeta(config.routeStatePath).state.wireProtocol);
   let rejected = false;
   const readBalance = deps.readBalance || readPluginBalance;
   let balanceRequest = null;
@@ -358,6 +357,7 @@ function createRuntime(deps) {
   let activeRoute = routeStateResult.state;
   // Only keep the outcome of the credential read the language server already needs.
   const missingCredential = new WeakSet();
+  const blockedCredential = new WeakSet();
   let snapshotSeq = 0;
   let routeRestartCount = 0;
   let routeSummary = null;
@@ -444,7 +444,8 @@ function createRuntime(deps) {
     });
   }
 
-  const router = __ccaShared.createModelRouter(require, 'antigravity', electron, deps.fetchModels);
+  const router = __ccaShared.createModelRouter(require, 'antigravity', electron, deps.fetchModels,
+    config.modelEndpoint, config.brandName);
   const catalogs = new WeakMap();
   const unavailable = new WeakSet();
   let requestedModel, installedModel, modelNotice;
@@ -455,7 +456,7 @@ function createRuntime(deps) {
   const hash = value => require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
   let originalProfile;
   function withNativeModels(catalog) {
-    if (!lamp || !electron?.app?.getPath || (!config.userConfigPath && !hasBalanceHelper)) return;
+    if (!modelOrigin || !electron?.app?.getPath || (!config.userConfigPath && !hasBalanceHelper)) return;
     const journal = path.join(electron.app.getPath('userData'),'cca-ag-startup-models.json');
     if (!catalog && !fs.existsSync(journal)) return;
     const st = fs.lstatSync(configPath);
@@ -509,10 +510,10 @@ function createRuntime(deps) {
     finally { originalProfile = undefined; }
   }
   function managedRoute(route) {
-    if (!lamp || route.slot !== 'provider' || route.secretRef !== GATEWAY_CREDENTIAL ||
+    if (!modelOrigin || route.slot !== 'provider' || !route.secretRef ||
         route.models.length > 1 || route.tierPro || route.tierFlash || route.tierFlashLite ||
-        !/^https:\/\/lampapi\.com(?:\/v1)?\/?$/.test(route.gatewayUrl) || isPrivacyHidden()) return;
-    const token = validSecret(readSecret(route.secretRef));
+        !__ccaShared.isManagedBase(route.gatewayUrl,modelOrigin) || isPrivacyHidden()) return;
+    const token = validSecret(readSecret(route));
     if (token) return {token,protocol:route.wireProtocol,baseUrl:route.gatewayUrl};
   }
   async function prepareModels() {
@@ -551,13 +552,23 @@ function createRuntime(deps) {
     for (const key of GATEWAY_ENV_KEYS) {
       delete envObj[key];
     }
-    if (activeRoute.slot !== 'provider') {
-      return;
-    }
-    if (!isSafeHttpsUrl(activeRoute.gatewayUrl)) {
-      return;
-    }
-    const primary = activeRoute.secretRef && validSecret(readSecret(activeRoute.secretRef));
+    if (activeRoute.slot !== 'provider' && !routeStateResult.unreadable) return;
+    const block = () => {
+      // Keep the language server and the recovery UI alive in gateway mode.
+      // Destination port zero cannot be a listening TCP service. Never pass
+      // through a stale credential, select Google OAuth or contact the old URL.
+      envObj.AGY_LLM_GATEWAY_URL = 'http://127.0.0.1:0';
+      envObj.AGY_LLM_GATEWAY_API_KEY = 'blocked';
+      envObj.AGY_LLM_GATEWAY_WIRE_PROTOCOL = activeRoute.wireProtocol;
+      blockedCredential.add(activeRoute);
+      missingCredential.add(activeRoute);
+      installedModel = routeSummary = null;
+      revokeManagerBalance();
+    };
+    if (!hasConfiguredRoute(activeRoute,allowLocal) || routeStateResult.unreadable) return block();
+    const primary = activeRoute.secretRef && validSecret(readSecret(activeRoute));
+    if (!primary && !deps.readSecret) return block();
+    blockedCredential.delete(activeRoute);
     const prepared = catalogs.get(activeRoute);
     let catalog = prepared && prepared.primary===primary && !isPrivacyHidden() ? prepared : null;
     if (catalog) {
@@ -582,13 +593,13 @@ function createRuntime(deps) {
     liveChecks.delete(activeRoute);
     if (apiKey) {
       missingCredential.delete(activeRoute);
-      if (hasBalanceHelper) verifyRouteKey(activeRoute, apiKey);
+      if (hasBalanceHelper && !__ccaShared.localGatewayUrl(activeRoute.gatewayUrl)) verifyRouteKey(activeRoute, apiKey);
       envObj.AGY_LLM_GATEWAY_API_KEY = apiKey;
     } else if (!blocked) {
       missingCredential.add(activeRoute);
     }
     const wire = activeRoute.wireProtocol === 'genai' ? 'genai' : 'openai';
-    envObj.AGY_LLM_GATEWAY_URL = activeRoute.gatewayUrl;
+    envObj.AGY_LLM_GATEWAY_URL = __ccaShared.localGatewayUrl(activeRoute.gatewayUrl) || activeRoute.gatewayUrl;
     envObj.AGY_LLM_GATEWAY_WIRE_PROTOCOL = wire;
     const models = blocked ? [] : catalog?.ids ?? activeRoute.models;
     if (Array.isArray(models) && models.length > 0) {
@@ -609,8 +620,19 @@ function createRuntime(deps) {
       const uncertain = disk.unreadable || (routeStateResult.unreadable &&
         (!disk.fromDisk || disk.state.slot !== activeRoute.slot));
       const activeSlot = uncertain ? 'unknown' : fallback?.slot || activeRoute.slot;
+      // The Hub can request its first snapshot before the LS environment
+      // callback. Check the bound slot before any automatic account request.
+      if (activeRoute.slot==='provider' && !deps.readSecret &&
+          (activeRoute.generation || activeRoute.secretRef.startsWith('cca-ag-portal:')) &&
+          !blockedCredential.has(activeRoute) &&
+          (!hasConfiguredRoute(activeRoute,allowLocal) || !validSecret(readSecret(activeRoute)))) {
+        blockedCredential.add(activeRoute);
+        missingCredential.add(activeRoute);
+      }
       routeSummary = {
-        hasProviderConfig: hasConfiguredRoute(disk.state) || fallback?.slot === 'provider',
+        hasProviderConfig: hasConfiguredRoute(disk.state,allowLocal) || fallback?.slot === 'provider',
+        ...(activeSlot==='provider' && allowLocal && __ccaShared.localGatewayUrl(activeRoute.gatewayUrl) && {localGateway:true}),
+        ...(blockedCredential.has(activeRoute) && {gatewayBlocked:true}),
         activeSlot,
         wireProtocol: fallback?.wireProtocol || activeRoute.wireProtocol || null,
         providerLabel: fallback ? fallback.providerLabel || config.brandName : activeRoute.providerLabel || null,
@@ -650,6 +672,11 @@ function createRuntime(deps) {
     // A Hub reload may replace the renderer waiting for the switch. It must
     // not show an uncommitted route or initiate a balance probe.
     if (switching) return { stale: true, seq, switchProgress: { ...switching }, brandName: config.brandName };
+    if (base.gatewayBlocked || base.localGateway) {
+      revokeManagerBalance();
+      lastState = {...base, amountMasked:true, amountDisplay:null, balanceUpdatedAt:null, lastError:null};
+      return lastState;
+    }
     if (hasBalanceHelper) {
       // A failed saved-profile check must never fall back to the live gateway or its credential.
       let visible = null;
@@ -702,7 +729,7 @@ function createRuntime(deps) {
     }
 
     try {
-      const token = String(readSecret(activeRoute.secretRef || '') || '').trim();
+      const token = String(readSecret(activeRoute) || '').trim();
       if (!token || /[\r\n\0]/.test(token)) throw new Error('no_key');
       const data = await fetchJson(config.balanceEndpointUrl, token, reason);
       if (seq !== snapshotSeq) {
@@ -769,29 +796,25 @@ function createRuntime(deps) {
       // Re-read full route state from disk so cleared/deleted provider metadata is respected.
       const diskRoute = loadRouteStateWithMeta(config.routeStatePath).state;
       if (targetSlot === 'provider') {
-        if (!hasConfiguredRoute(diskRoute)) return { ok: false, error: 'provider_not_configured' };
+        if (!hasConfiguredRoute(diskRoute,allowLocal)) return { ok: false, error: 'provider_not_configured' };
         const ref = diskRoute.secretRef;
         if (ref && typeof deps.readSecret === 'function') {
-          const secret = readSecret(ref);
+          const secret = readSecret(diskRoute);
           if (secret && !validSecret(secret)) return { ok: false, error: 'secret_unavailable' };
         } else if (ref) {
-          // Do not reuse a previous switch's credential after a profile edit.
-          // Waiting for Windows must not block Electron's main thread.
-          const checked = await checkGatewayCredential(ref);
-          if (checked.error && checked.error !== 'secret_missing') return { ok: false, error: checked.error };
+          // Recheck after yielding. A profile edit can race the native read.
+          const checked = await checkGatewayCredential(diskRoute,config.balanceHelper,deps.readCredential);
+          if (checked.error) return { ok: false, error: checked.error };
           const current = loadRouteStateWithMeta(config.routeStatePath);
           if (!current.fromDisk || JSON.stringify(current.state) !== JSON.stringify(diskRoute)) {
             return { ok: false, error: 'route_changed' };
           }
-          // Cache an explicit absence too, so restart cannot reuse a stale credential.
-          secretCache.set(ref, checked.value ?? '');
         }
       }
       if (typeof languageServer?.ccaRestartForRoute !== 'function') {
         return { ok: false, error: 'language_server_not_initialized' };
       }
       if (targetSlot === 'official') {
-        secretCache.clear();
         undoGatewayChange = disableUserConfigGatewayIfEnabled(config.userConfigPath);
       }
       ++snapshotSeq; // Drop any in-flight balance reply for the previous route.
@@ -814,7 +837,9 @@ function createRuntime(deps) {
         }
       }
       routeRestartCount += 1;
-      const persisted = persistRouteState(config.routeStatePath, activeRoute);
+      const current = loadRouteStateWithMeta(config.routeStatePath);
+      const persisted = JSON.stringify(current.state) === JSON.stringify(diskRoute)
+        && persistRouteState(config.routeStatePath, activeRoute);
       lastState = Object.assign({}, lastState, {
         activeSlot: targetSlot,
         wireProtocol: activeRoute.wireProtocol || null,
@@ -961,7 +986,7 @@ function createRuntime(deps) {
     globalThis.__ccaAgPortalPrepareModels = prepareModels;
     globalThis.__ccaAgPortalApplyLsEnv = applyLsEnv;
     if (electron && electron.ipcMain && typeof electron.ipcMain.handle === 'function') {
-      if (lamp && config.allowRouteSwitch) electron.ipcMain.handle('cca:ag-portal:groups', async (evt,input) => {
+      if (modelOrigin && config.allowRouteSwitch) electron.ipcMain.handle('cca:ag-portal:groups', async (evt,input) => {
         if (input?.op==='switch') return changeModel(evt,input);
         const route = activeRoute;
         const result=await router.groups(input, () => {
@@ -997,7 +1022,6 @@ function createRuntime(deps) {
         const slot = activeRoute.slot;
         return editKey(mode, () => isTrustedPortalEvent(evt) && !switching && activeRoute.slot === slot, async result => {
           revokeManagerBalance();
-          secretCache.clear();
           verification.reset();
           lastAttempt = -Infinity;
           routeSummary = null;
@@ -1035,95 +1059,42 @@ function createRuntime(deps) {
   };
 }
 
-const WIN_CRED_READ_PS = [
-  "$t = $env:CCA_CRED_TARGET",
-  "if ([string]::IsNullOrWhiteSpace($t)) { exit 1 }",
-  "Add-Type -TypeDefinition @'",
-  "using System;",
-  "using System.Runtime.InteropServices;",
-  "using System.Text;",
-  "public static class CcaCredReader {",
-  "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
-  "  private struct CREDENTIAL {",
-  "    public uint Flags; public uint Type; public string TargetName; public string Comment;",
-  "    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;",
-  "    public uint CredentialBlobSize; public IntPtr CredentialBlob; public uint Persist;",
-  "    public uint AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName;",
-  "  }",
-  "  [DllImport(\"advapi32.dll\", SetLastError = true, CharSet = CharSet.Unicode)]",
-  "  private static extern bool CredReadW(string target, uint type, uint flags, out IntPtr cred);",
-  "  [DllImport(\"advapi32.dll\", SetLastError = true)]",
-  "  private static extern void CredFree(IntPtr cred);",
-  "  public static string Read(string target) {",
-  "    IntPtr ptr;",
-  "    if (!CredReadW(target, 1, 0, out ptr)) {",
-  "      if (Marshal.GetLastWin32Error() == 1168) return \"\";",
-  "      throw new InvalidOperationException();",
-  "    }",
-  "    if (ptr == IntPtr.Zero) throw new InvalidOperationException();",
-  "    try {",
-  "      var c = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));",
-  "      if (c.CredentialBlobSize == 0 || c.CredentialBlobSize > 4096 || c.CredentialBlob == IntPtr.Zero) return \"\";",
-  "      var buf = new byte[c.CredentialBlobSize];",
-  "      Marshal.Copy(c.CredentialBlob, buf, 0, buf.Length);",
-  "      return Encoding.UTF8.GetString(buf);",
-  "    } finally { CredFree(ptr); }",
-  "  }",
-  "}",
-  "'@ -ErrorAction Stop",
-  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-  "try { [Console]::Write([CcaCredReader]::Read($t)) } catch { exit 2 }",
-].join("\n");
-
-const GATEWAY_CREDENTIAL = 'cca-ag-portal:gateway-api-key';
 function validSecret(value) {
   return typeof value === 'string' && value.trim() && !/[\r\n\0]/.test(value) ? value.trim() : '';
 }
 
-function credentialCommand() {
-  return [
-    path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', WIN_CRED_READ_PS],
-    {
-      env: { ...process.env, CCA_CRED_TARGET: GATEWAY_CREDENTIAL },
-      windowsHide: true, timeout: 15000, maxBuffer: 16384, encoding: 'utf8',
-    },
-  ];
+// Only the pinned native plugin can authorize the exact generation, target
+// and protocol. Never accept a reference from renderer IPC or cache a key.
+const readers = new Map();
+function credentialReader(helper) {
+  if (process.platform !== 'win32' || !validBalanceHelper(helper)) throw Error('helper');
+  const [file,digest] = helper;
+  if (readers.has(file)) return readers.get(file);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex')!==digest)
+    throw Error('helper');
+  const read = require(file).readCredential;
+  if (typeof read !== 'function') throw Error('helper');
+  readers.set(file,read);
+  return read;
 }
 
-function checkGatewayCredential(ref) {
-  if (process.platform !== 'win32' || ref !== GATEWAY_CREDENTIAL) return { error: 'provider_not_configured' };
-  return new Promise(resolve => {
-    try {
-      require('node:child_process').execFile(...credentialCommand(), (error, stdout) => {
-        if (error) {
-          resolve({ error: error.killed || error.code === 'ETIMEDOUT' ? 'secret_timeout' : 'secret_read_failed' });
-          return;
-        }
-        const value = validSecret(stdout);
-        resolve(value ? { value } : { error: stdout ? 'secret_read_failed' : 'secret_missing' });
-      });
-    } catch {
-      resolve({ error: 'secret_read_failed' });
-    }
-  });
-}
-
-function defaultReadSecret(ref, cache) {
-  if (ref !== GATEWAY_CREDENTIAL || process.platform !== 'win32') return '';
-  if (cache && cache.has(ref)) {
-    return cache.get(ref);
-  }
-  // Startup environment construction is synchronous. An interactive switch
-  // has already populated the cache through the asynchronous preflight.
+function checkGatewayCredential(route,helper,reader) {
+  const {secretRef,generation,gatewayUrl,wireProtocol} = route;
+  if (!generation || !secretRef) return {error:'secret_missing'};
   try {
-    const [exe, args, opts] = credentialCommand();
-    const value = validSecret(execFileSync(exe, args, { ...opts, stdio: ['ignore', 'pipe', 'ignore'] }));
-    if (value && cache) cache.set(ref, value);
-    return value;
-  } catch {
-    return '';
+    const value = (reader || credentialReader(helper))(JSON.stringify({secretRef,generation,gatewayUrl,wireProtocol}));
+    if (!value) return {error:'secret_missing'};
+    const key = validSecret(value);
+    return key ? {value:key} : {error:'secret_read_failed'};
+  } catch (err) {
+    if (err.code === 'ETIMEDOUT') return {error:'secret_timeout'};
+    return {error:err.code === 'INVALID_TARGET' ? 'provider_not_configured' : 'secret_read_failed'};
   }
+}
+
+function defaultReadSecret(route, helper, reader) {
+  return checkGatewayCredential(route,helper,reader).value || '';
 }
 
 function readPrivacyModeHidden(routeStatePath, explicitPrivacyPath) {
@@ -1155,13 +1126,14 @@ function loadRouteStateWithMeta(filePath, startup) {
   if (!filePath) return { state: fallback, fromDisk: false };
   try {
     const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return { state: fallback, fromDisk: false, unreadable: true };
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 65536) return { state: fallback, fromDisk: false, unreadable: true };
     // The language server loads its configuration before the first window
     // subscribes. Reuse that read only if the file is still the same.
     const revision = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join('|');
     if (startup?.revision === revision) return startup;
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!raw || !['official', 'provider'].includes(raw.slot)) {
+    if (!raw || !['official', 'provider'].includes(raw.slot) ||
+        (raw.generation && !['openai','genai'].includes(raw.wireProtocol))) {
       return { state: fallback, fromDisk: false, unreadable: true };
     }
     return {
@@ -1173,6 +1145,7 @@ function loadRouteStateWithMeta(filePath, startup) {
         wireProtocol: raw.wireProtocol === 'genai' ? 'genai' : 'openai',
         providerLabel: typeof raw.providerLabel === 'string' ? raw.providerLabel : '',
         secretRef: typeof raw.secretRef === 'string' ? raw.secretRef : '',
+        ...(typeof raw.generation === 'string' && {generation:raw.generation}),
         models: Array.isArray(raw.models) ? raw.models.filter((m) => typeof m === 'string') : [],
         tierPro: typeof raw.tierPro === 'string' ? raw.tierPro : '',
         tierFlash: typeof raw.tierFlash === 'string' ? raw.tierFlash : '',

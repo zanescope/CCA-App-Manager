@@ -266,6 +266,99 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return validateHttpsUrl(raw, isIPFn) !== null;
   }
 
+  // Match endpoint-policy *before* WHATWG canonicalizes short, numeric and
+  // mapped IP forms. An omitted port and an explicit :80 are equivalent.
+  function localGatewayUrl(raw) {
+    if (typeof raw !== "string") return null;
+    const value = raw.trim();
+    const match = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]+))?(?:\/[^?#\\\x00-\x20\x7f]*)?$/i.exec(value);
+    if (!match || (match[2] && !(+match[2] >= 1 && +match[2] <= 65535))) return null;
+    try { return new URL(value).href; } catch { return null; }
+  }
+
+  function modelOrigin(endpoint) {
+    const value = validateHttpsUrl(endpoint);
+    if (!value) return null;
+    const url = new URL(value);
+    if (!url.hostname.includes(".") || url.hostname.endsWith(".local") ||
+        url.href.includes("?") || url.href.includes("#") ||
+        !/^\/v1\/models\/?$/.test(url.pathname)) return null;
+    return url.origin;
+  }
+
+  function isManagedBase(raw, origin) {
+    if (!origin || !validateHttpsUrl(raw)) return false;
+    const base = new URL(raw);
+    return base.origin === origin && !base.href.includes("?") && !base.href.includes("#") &&
+      /^\/(?:v1\/?)?$/.test(base.pathname);
+  }
+
+  function pinnedLookup(load, local, host, opts, done) {
+    const {isIP} = load("node:net");
+    load("node:dns").lookup(host,{all:true},(error, answers)=>{
+      const valid = row => isIP(row.address) === row.family && (local
+        ? row.address === "127.0.0.1" || row.address === "::1"
+        : isPublicIp(row.address, isIP));
+      if (local && Array.isArray(answers)) {
+        answers = answers.filter(row => !/^fe80::1(?:%[a-z0-9]+)?$/i.test(row.address));
+      }
+      if (error || !answers?.length || !answers.every(valid)) return done(Error("address"));
+      const selected = opts?.family ? answers.filter(row=>row.family===opts.family) : answers;
+      if (!selected.length) return done(Error("address"));
+      if (opts?.all) done(null, selected);
+      else done(null, selected[0].address, selected[0].family);
+    });
+  }
+
+  async function decodedJson(stream, limit) {
+    const chunks = [];
+    let size = 0;
+    for await (const bytes of stream) {
+      size += bytes.byteLength;
+      if (size > limit) throw Error("discovery");
+      chunks.push(bytes);
+    }
+    return JSON.parse(Buffer.concat(chunks,size).toString("utf8"));
+  }
+
+  // Native transport owns the socket. Never delegate the credential to the
+  // system proxy or a redirect policy supplied by the renderer.
+  async function pinnedJsonRequest(load, endpoint, {headers, signal, allowLocal=false}, redirects=0) {
+    const local = allowLocal && localGatewayUrl(endpoint);
+    if (!local && !validateHttpsUrl(endpoint,load("node:net").isIP)) throw Error("address");
+    const url = new URL(endpoint);
+    const req = load(local ? "node:http" : "node:https");
+    const response = await new Promise((resolve,reject) => {
+      const call = req.request(url, {
+        method:"GET", headers, agent:false, signal, lookup:pinnedLookup.bind(null,load,!!local),
+      },resolve);
+      call.on("error",reject);
+      call.end();
+    });
+    const limit = 1048576;
+    try {
+      const {statusCode:code} = response;
+      if (code >= 300 && code < 400) {
+        const next = response.headers.location;
+        if (!local || redirects>=3 || ![307,308].includes(code) || !next ||
+            (!localGatewayUrl(next) && !/^\/(?![\\/])/.test(next))) throw Error("redirect");
+        const target = new URL(next,url);
+        if (target.origin !== url.origin || !localGatewayUrl(target.href)) throw Error("redirect");
+        return pinnedJsonRequest(load,target.href,{headers,signal,allowLocal},redirects+1);
+      }
+      if (code===401 || code===403) throw Error("denied");
+      if (code!==200 || Number(response.headers["content-length"])>limit) throw Error("discovery");
+      const encoding = (response.headers["content-encoding"] || "identity").toLowerCase();
+      if (encoding === "identity") return await decodedJson(response,limit);
+      const zlib = load("node:zlib");
+      const decoder = encoding==="gzip" ? zlib.createGunzip() : encoding==="br" ? zlib.createBrotliDecompress()
+        : encoding==="deflate" ? zlib.createInflate() : null;
+      if (!decoder) throw Error("discovery");
+      response.once("error", error=>decoder.destroy(error));
+      return await decodedJson(response.pipe(decoder),limit);
+    } finally { response.destroy(); }
+  }
+
   function sanitizeBadgeIcon(raw) {
     if (typeof raw !== "string") return null;
     const trimmed = raw.trim();
@@ -390,7 +483,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   // Run once before the host reads the gateway. This path performs local
   // work only. Key validation and model discovery stay on the worker.
-  function resumePending(client, helper, load, platform) {
+  function resumePending(client, helper, load, platform, onResumed) {
     if (platform !== "win32" || !validBalanceHelper(helper)) return false;
     const [file, digest] = helper;
     try {
@@ -398,15 +491,16 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       if (!fs.lstatSync(file).isFile() ||
           load("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== digest) return false;
       const result = JSON.parse(load(file).exchange(JSON.stringify({portalClient: client, action:"resume"})));
+      if (result==="replaced" || result==="reload") onResumed?.(result);
       return ["deferred", "changed", "conflict", "invalid-model"].includes(result);
     } catch { return false; }
   }
 
   // Keep the native revision in the main process, scoped to the trusted window.
   // The panel receives a short-lived ticket and model names, never an endpoint or saved key.
-  function createKeyEditor(client, helper, load, platform, verification, modelProtocol) {
+  function createKeyEditor(client, helper, load, platform, verification, modelProtocol, onResumed) {
     const editors = new WeakMap();
-    let staged = resumePending(client, helper, load, platform);
+    let staged = resumePending(client, helper, load, platform, onResumed);
     let pending = false;
     return async function edit(mode, trusted, apply, owner, input) {
       if (input?.op === "status") return Boolean(owner && trusted() && staged);
@@ -454,7 +548,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
               Object.keys(models).some(k => !editor.fields.includes(k)) ||
               editor.fields.some(k => typeof models[k] !== "string" ||
                 !/^[a-zA-Z0-9._:/+@\[\]-]{0,256}$/.test(models[k]) || models[k].startsWith("sk-")))) return "invalid-model";
-          const reuse = mode !== "setup" && input.key === "" && models &&
+          const reuse = mode !== "setup" && !editor.requireKey && input.key === "" && models &&
             editor.fields.some(k => models[k] !== editor.models[k]);
           if (!reuse && (typeof input.key !== "string" || !/^[!-~]{1,2048}$/.test(input.key))) return "invalid";
           request.submission = { key: input.key, revision: editor.revision };
@@ -463,7 +557,10 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         }
         const operation = invokePlugin(helper, load, platform, request);
         const result = await (verification ? verification.trackSave(operation) : operation);
-        if (["invalid","denied","unverified","invalid-model","not-listed"].includes(result)) return result;
+        if (["invalid","denied","unverified","invalid-model","not-listed"].includes(result)) {
+          if (request.submission?.key) editor.requireKey=true;
+          return result;
+        }
         editors.delete(owner);
         if (result === "deferred") { staged = true; return result; }
         if (result === "discarded") { staged = false; return result; }
@@ -482,6 +579,16 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return invokePlugin(helper, load, platform, { portalClient: client, action: "balance", reason });
   }
 
+  // An app-server acknowledgement is local. Only the digest of the effective
+  // route, model and credential may leave the host process for this check.
+  async function confirmCodexRoute(helper,load,platform,gateway,model,key) {
+    const fingerprint=load("node:crypto").createHash("sha256")
+      .update([gateway.replace(/\/+$/,""),model,key].join("\0")).digest("hex");
+    return true === await invokePlugin(helper,load,platform,{
+      portalClient:"codex",action:"acknowledge",route:{gateway,fingerprint},
+    });
+  }
+
   const extraKeyLimit = 5;
   const validModelKey = key => typeof key === "string" && /^[!-~]{1,2048}$/.test(key);
   const effortLevels = Object.freeze(["none","minimal","low","medium","high","xhigh","max"]);
@@ -497,24 +604,23 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
   }
 
   // Bound the decoded stream as well as Content-Length (chunking, gzip).
-  async function fetchModelRows(request, token, protocol) {
-    const response = await request("https://lampapi.com/v1/models", {
+  async function fetchModelRows(request, token, protocol, endpoint, load) {
+    const options = {
       headers: { Authorization: "Bearer " + token }, redirect: "error",
       signal: AbortSignal.timeout(protocol === "messages" ? 8000 : 4500),
-    });
+    };
+    if (!request) {
+      const {data} = await pinnedJsonRequest(load,endpoint,options);
+      if (!Array.isArray(data) || data.length > 2048) throw Error("discovery");
+      return modelRows(data,token,protocol);
+    }
+    const response = await request(endpoint,options);
     const maxBytes = 1048576;
     if (!response.ok || Number(response.headers?.get("content-length")) > maxBytes) {
       await response.body?.cancel();
       throw Error([401,403].includes(response.status) ? "denied" : "discovery");
     }
-    let total = 0;
-    const chunks = [];
-    for await (const chunk of response.body) {
-      total += chunk.byteLength;
-      if (total > maxBytes) throw Error("discovery");
-      chunks.push(chunk);
-    }
-    const {data} = JSON.parse(Buffer.concat(chunks,total).toString("utf8"));
+    const {data} = await decodedJson(response.body,maxBytes);
     if (!Array.isArray(data) || data.length > 2048) throw Error("discovery");
     return modelRows(data, token, protocol);
   }
@@ -555,17 +661,18 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return [...models.values()];
   }
 
-  function createModelDiscovery(loadModule, request = globalThis.fetch) {
+  function createModelDiscovery(loadModule, request, endpoint) {
     const cache = new Map();
+    const origin = modelOrigin(endpoint);
     return function discover(baseUrl, token, protocol) {
-      if (!/^https:\/\/lampapi\.com(?:\/v1)?\/?$/.test(baseUrl) ||
+      if (!isManagedBase(baseUrl, origin) ||
           !validModelKey(token) ||
           !["responses","openai","genai","messages"].includes(protocol)) return Promise.resolve([]);
-      const id = protocol + ":" + loadModule("node:crypto").createHash("sha256").update(token).digest("hex");
+      const id = loadModule("node:crypto").createHash("sha256").update(JSON.stringify([baseUrl,protocol,token])).digest("hex");
       const previous = cache.get(id);
       if (previous && Date.now() < previous.expires) return previous.promise;
       const entry = { id, expires: Date.now() + 300000 };
-      entry.promise = fetchModelRows(request,token,protocol).catch(error =>
+      entry.promise = fetchModelRows(request,token,protocol,endpoint,loadModule).catch(error =>
         Object.assign([],{reason:error?.message==="denied" ? "无访问权限" : "暂不可用"})).then(rows => {
         if (!rows.length) entry.expires = Date.now() + 15000;
         return rows;
@@ -621,23 +728,65 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   // Electron main only. Bind the encrypted group file to this client and
   // primary credential. Renderer IPC receives labels and IDs, never routes.
-  function createModelRouter(load, client, electron, request) {
-    const discover = createModelDiscovery(load, request);
+  function createModelRouter(load, client, electron, request, endpoint, brandName) {
+    const discover = createModelDiscovery(load, request, endpoint);
     const digest = value => load("node:crypto").createHash("sha256").update(value).digest("hex");
     const valid = validModelKey;
-    // Keep each existing installation's file name and credential binding.
-    const owner = route => client==="claude" ? digest(route.token) : digest(JSON.stringify([client,route.protocol,route.token]));
-    const file = () => load("node:path").join(electron.app.getPath("userData"),
-      client==="claude" ? "cca-lampapi-groups.bin" : "cca-lampapi-"+client+"-groups.bin");
+    const owner = route => digest(JSON.stringify([client,route.protocol,route.baseUrl,route.token]));
+    const previousOwner = route => client==="claude" ? digest(route.token) : digest(JSON.stringify([client,route.protocol,route.token]));
+    const file = () => {
+      const fs = load("node:fs"), path = load("node:path");
+      const root = electron.app.getPath("userData");
+      if (!path.isAbsolute(root)) throw Error("storage");
+      for (let dir=root; ; dir=path.dirname(dir)) {
+        if (!fs.lstatSync(dir).isDirectory()) throw Error("storage");
+        if (dir===path.dirname(dir)) break;
+      }
+      return path.join(root,"cca-model-groups.bin");
+    };
     const storage = () => modelStorage(load,client,electron);
-    async function read(route) {
+    const readBlob = path => {
       const fs = load("node:fs");
+      let st;
+      try { st = fs.lstatSync(path); } catch (err) {
+        if (err.code === "ENOENT") return null;
+        throw err;
+      }
+      if (!st.isFile() || st.size>65536 || st.nlink!==1) throw Error("storage");
+      return fs.readFileSync(path);
+    };
+    const contents = async () => {
+      const blob = readBlob(file());
+      if (!blob) return {};
+      const doc = JSON.parse(await storage().decryptString(blob));
+      if (doc.schema !== 1 || !doc.owners || typeof doc.owners !== "object" ||
+          Array.isArray(doc.owners) || !Object.keys(doc.owners).every(key=>/^[0-9a-f]{64}$/.test(key)))
+        throw Error("storage");
+      return doc.owners;
+    };
+    async function read(route) {
       const empty = {owner:owner(route),keys:[],preferred:""};
-      if (!electron?.app?.getPath || !fs.existsSync(file())) return empty;
-      const st = fs.lstatSync(file());
-      if (!st.isFile() || st.size>65536) throw Error("storage");
-      const state = JSON.parse(await storage().decryptString(fs.readFileSync(file())));
-      if (state.owner !== empty.owner) return empty;
+      if (!electron?.app?.getPath) return empty;
+      const owners = await contents();
+      let state = owners[empty.owner];
+      if (!state) {
+        // Read the previous per-client name only for the configured origin,
+        // and migrate only after decrypting and authenticating its owner.
+        const brand = brandName?.toLowerCase();
+        if (!brand || !/^[a-z0-9_-]+$/.test(brand) ||
+            !isManagedBase(route.baseUrl,modelOrigin(endpoint)) ||
+            new URL(endpoint).hostname.split(".")[0]!==brand) return empty;
+        const suffix = client==="claude" ? "" : "-"+client;
+        const previous = load("node:path").join(electron.app.getPath("userData"),"cca-"+brand+suffix+"-groups.bin");
+        if (previous===file()) return empty;
+        const blob = readBlob(previous);
+        if (!blob) return empty;
+        state = JSON.parse(await storage().decryptString(blob));
+        if (state.owner !== previousOwner(route)) return empty;
+        state.owner = empty.owner;
+        Object.defineProperty(state,"migrate",{value:true});
+      }
+      if (state.owner!==empty.owner) throw Error("storage");
       if (!Array.isArray(state.keys) || state.keys.length>extraKeyLimit || !state.keys.every(valid) ||
           (state.preferred && !chatModel(state.preferred,route.protocol))) throw Error("storage");
       if (!Array.isArray(state.known) || state.known.length!==1+state.keys.length ||
@@ -646,19 +795,18 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     }
     async function write(state, expected) {
       const fs = load("node:fs"), path = file(), tmp = path+"."+load("node:crypto").randomUUID();
-      let blob = await storage().encryptString(JSON.stringify(state));
-      if (blob?.length>65536 && state.known) blob = await storage().encryptString(JSON.stringify({...state,known:undefined}));
+      const owners = await contents();
+      const encode = record => storage().encryptString(JSON.stringify({schema:1,owners:{...owners,[state.owner]:record}}));
+      let blob = await encode(state);
+      if (blob?.length>65536 && state.known) blob = await encode({...state,known:undefined});
       if (!blob?.length || blob.length>65536) throw Error("storage");
       if (expected!==undefined && expected!==stamp()) throw Error("changed");
       fs.writeFileSync(tmp,blob,{flag:"wx",mode:0o600});
       try { fs.renameSync(tmp,path); } finally { try { fs.unlinkSync(tmp); } catch {} }
     }
     const stamp = () => {
-      const fs=load("node:fs"), path=file();
-      if (!fs.existsSync(path)) return "";
-      const st=fs.lstatSync(path);
-      if (!st.isFile() || st.size>65536) throw Error("storage");
-      return digest(fs.readFileSync(path));
+      const blob=readBlob(file());
+      return blob ? digest(blob) : "";
     };
     const version = state => digest(JSON.stringify([state.owner,state.keys,state.preferred||""]));
     let locked = false, running;
@@ -667,23 +815,44 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const groups = await Promise.all(keys.map(key=>discover(route.baseUrl,key,route.protocol)));
       const known = keys.map((_,i)=>state.known?.[i] || []);
       const merged = mergeModelGroups(keys,groups,known);
-      state.known = known;
+      // If the primary is offline a secondary may only serve an ID already
+      // proven to be exclusively its own. No previous directory means no
+      // evidence of ownership, even if a different group reports that ID.
+      if (!groups[0]?.length) {
+        for (const [id,row] of merged.routes) {
+          if (!state.known?.[0]?.length || !state.known[row.index]?.includes(id)) merged.routes.delete(id);
+        }
+        // Do not teach a subsequent retry to accept newly seen overlaps
+        // until the primary has participated in the same discovery.
+        state.known = keys.map((_,i)=>state.known?.[i] || []);
+      } else {
+        state.known = known;
+      }
       return {...merged,groups,preferred:state.preferred || "",revision:version(state)};
     }
     async function active(route) {
       if (!valid(route.token)) return;
-      if (running?.owner !== owner(route)) {
-        const state = await read(route);
-        running = state;
+      let state=running;
+      if (state?.owner !== owner(route)) {
+        try { state=await read(route); }
+        catch {
+          // A damaged group file cannot authorize fallback. Keep the primary
+          // usable and preserve all evidence for the user to repair.
+          return catalog(route,{owner:owner(route),keys:[],preferred:""});
+        }
+        running=state;
       }
-      const state=running, before=JSON.stringify(state.known);
+      const before=JSON.stringify(state.known);
       const result=await catalog(route,state);
-      if (state.keys.length && !locked && before!==JSON.stringify(state.known)) {
+      if (!locked && (state.migrate || (state.keys.length && before!==JSON.stringify(state.known)))) {
         // Remember ownership across cold starts without affecting the editor
         // revision or overwriting a different instance's staged edits.
         try {
           const expected=stamp();
-          if (version(await read(route))===result.revision && !locked) await write(state,expected);
+          if (version(await read(route))===result.revision && !locked) {
+            await write(state,expected);
+            running={...state};
+          }
         } catch { /* Discovery never depends on persisting metadata. */ }
       }
       return result;
@@ -737,6 +906,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   return Object.freeze({
     fetchModelRows, mergeModelGroups, groupLabel, validModelKey, extraKeyLimit, effortLevels, fitsTargetWindow,
+    localGatewayUrl, modelOrigin, isManagedBase, pinnedJsonRequest,
     createModelDiscovery,
     createModelRouter,
     BALANCE_INTERVALS,
@@ -758,6 +928,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     validBalanceHelper,
     isPrivacyPreferenceHidden,
     execPinnedBalanceHelper,
+    confirmCodexRoute,
     createKeyEditor,
     createRouteVerifier,
   });

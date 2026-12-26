@@ -192,19 +192,12 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
             TargetApp::Codex => {
                 // Compute and consume the same preview digest natively, scoped to
                 // the previously opted-in copy. No renderer confirmation is reused.
-                let action = CodexAccountSidebarAction::Install;
-                let policy = installation_policy(&self.connections, action)?;
-                let preview = self.state.coordinator.preview_codex_account_sidebar(
+                apply_checked_codex_sidebar(
+                    &self.state,
+                    &self.connections,
                     path,
-                    action,
-                    policy.as_ref(),
-                )?;
-                self.state.coordinator.apply_codex_account_sidebar(
-                    path,
-                    action,
-                    &preview.confirmation,
-                    policy.as_ref().zip(installation_assets()),
-                    self.state.process_probe.as_ref(),
+                    CodexAccountSidebarAction::Install,
+                    None,
                 )?;
                 return Ok(());
             }
@@ -225,6 +218,16 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
         }
         .map_err(|error| WorkbenchError::new(error.code, error.message))
     }
+}
+
+#[cfg(any(cca_client_portal, test))]
+fn managed_model_endpoint(connections: &ConnectionIpcState) -> Option<String> {
+    let policy = &connections.account.policy;
+    policy
+        .validation
+        .as_ref()
+        .filter(|_| policy.managed_model_discovery)
+        .map(|endpoint| endpoint.url.clone())
 }
 
 #[cfg(any(cca_client_portal, test))]
@@ -256,6 +259,8 @@ fn antigravity_portal_config(
     // supplies portal settings, allowed links and the balance helper identity.
     Ok(workbench::AntigravityPortalConfig {
         brand_name: portal.display_name.trim().to_owned(),
+        model_endpoint: managed_model_endpoint(connections),
+        allow_custom_endpoints: flavor.allow_custom_endpoints,
         website_url,
         route_state_path: state
             .coordinator
@@ -296,6 +301,8 @@ fn claude_portal_config(
     // supplies portal settings, allowed links and the balance helper identity.
     Ok(workbench::ClaudePortalConfig {
         brand_name: portal.display_name.trim().to_owned(),
+        model_endpoint: managed_model_endpoint(connections),
+        allow_custom_endpoints: flavor.allow_custom_endpoints,
         website_url,
         allow_mode_relaunch: true,
         balance_helper: pinned_balance_helper(connections)?,
@@ -472,25 +479,50 @@ pub fn apply_codex_account_sidebar(
     connections: State<'_, ConnectionIpcState>,
     reviews: State<'_, CodexSidebarReviews>,
 ) -> IpcResult<TxJournal> {
+    apply_checked_codex_sidebar(
+        &state,
+        &connections,
+        std::path::Path::new(&asar_path),
+        action,
+        Some((&reviews, &confirmation)),
+    )
+    .map_err(Into::into)
+}
+
+fn apply_checked_codex_sidebar(
+    state: &AppState,
+    connections: &ConnectionIpcState,
+    asar: &std::path::Path,
+    action: CodexAccountSidebarAction,
+    manual: Option<(&CodexSidebarReviews, &str)>,
+) -> Result<TxJournal, WorkbenchError> {
     let _selection = state.coordinator.hold_selection("codex")?;
-    state
-        .coordinator
-        .check_plugin_target("codex", std::path::Path::new(&asar_path))?;
-    let policy = installation_policy(&connections, action)?;
-    let digest = reviews.take(&asar_path, action, &confirmation)?;
-    if policy.is_some() {
-        install_portal_native(&connections)?;
-    }
-    state
-        .coordinator
-        .apply_codex_account_sidebar(
-            &PathBuf::from(asar_path),
+    state.coordinator.check_plugin_target("codex", asar)?;
+    let policy = installation_policy(connections, action)?;
+    let digest = match manual {
+        Some((reviews, confirmation)) => reviews.take(
+            asar.to_str()
+                .ok_or_else(|| WorkbenchError::precondition("无法读取安装路径。"))?,
             action,
-            &digest,
-            policy.as_ref().zip(installation_assets()),
-            state.process_probe.as_ref(),
-        )
-        .map_err(Into::into)
+            confirmation,
+        )?,
+        None => {
+            state
+                .coordinator
+                .preview_codex_account_sidebar(asar, action, policy.as_ref())?
+                .confirmation
+        }
+    };
+    if policy.is_some() {
+        install_portal_native(connections)?;
+    }
+    state.coordinator.apply_codex_account_sidebar(
+        asar,
+        action,
+        &digest,
+        policy.as_ref().zip(installation_assets()),
+        state.process_probe.as_ref(),
+    )
 }
 
 fn parse_pack_locale(locale: Option<&str>) -> IpcResult<PackLocale> {
@@ -2220,7 +2252,10 @@ pub fn prepare_claude_portable_copy(
 pub(crate) fn pinned_balance_helper(
     connections: &ConnectionIpcState,
 ) -> Result<Option<(String, String)>, WorkbenchError> {
-    if !cfg!(windows) || connections.account.policy.balance.is_none() {
+    let needs_credential_reader =
+        portal::enabled_portal(&connections.flavor, PortalClient::Antigravity).is_some();
+    if !cfg!(windows) || (connections.account.policy.balance.is_none() && !needs_credential_reader)
+    {
         return Ok(None);
     }
     #[cfg(all(windows, cca_codex_route_switch))]

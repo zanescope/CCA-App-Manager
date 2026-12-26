@@ -20,7 +20,9 @@ fn write_connection_flavor() -> Result<(), &'static str> {
         if portal.codex_in_process_sidebar {
             println!("cargo:rustc-cfg=cca_codex_account_sidebar");
         }
-        let needs_native = portal.codex_in_process_sidebar || compiled.account.balance.is_some();
+        let needs_native = portal.codex_in_process_sidebar
+            || portal.clients.antigravity
+            || compiled.account.balance.is_some();
         if needs_native && env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
             let workspace = PathBuf::from(
                 env::var_os("CARGO_MANIFEST_DIR").ok_or("missing Cargo manifest directory")?,

@@ -140,6 +140,10 @@ pub(crate) fn installation_policy(
             .map_err(|_| WorkbenchError::precondition("此发行版未授权 Codex 网页入口。"))?;
     }
     let sidebar = sidebar
+        .with_gateway_policy(
+            policy.managed_model_discovery,
+            endpoints.allow_custom_endpoints,
+        )
         .with_web_actions(web_actions)?
         .with_balance_helper(crate::commands::pinned_balance_helper(connections)?);
     let badge_icon = portal

@@ -74,6 +74,10 @@ pub const CODEX_SIDEBAR_OWNED_ENTRIES: &[&str] = &[MARKER, MODULE, ROUTE_MODULE,
 #[serde(rename_all = "camelCase")]
 pub struct AccountSidebarPolicy {
     fixture: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    managed_model_discovery: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    allow_custom_endpoints: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     balance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,6 +248,8 @@ impl AccountSidebarPolicy {
         }
         Ok(Self {
             fixture: false,
+            managed_model_discovery: false,
+            allow_custom_endpoints: false,
             balance: balance.as_ref().map(|(url, _)| url.to_string()),
             balance_helper: None,
             validation: validation.to_string(),
@@ -267,6 +273,8 @@ impl AccountSidebarPolicy {
         }
         Ok(Self {
             fixture: true,
+            managed_model_discovery: false,
+            allow_custom_endpoints: false,
             balance: Some(format!("http://127.0.0.1:{port}/balance")),
             balance_helper: None,
             validation: format!("http://127.0.0.1:{port}/v1/models"),
@@ -310,6 +318,16 @@ impl AccountSidebarPolicy {
     pub fn signature(&self) -> Result<String, SidebarError> {
         self.validate_balance_helper()?;
         Ok(asar_core::sha256_hex(&serde_json::to_vec(self)?))
+    }
+
+    pub fn with_gateway_policy(
+        mut self,
+        managed_model_discovery: bool,
+        allow_custom_endpoints: bool,
+    ) -> Self {
+        self.managed_model_discovery = managed_model_discovery;
+        self.allow_custom_endpoints = allow_custom_endpoints;
+        self
     }
 
     pub fn with_windows_menu(mut self) -> Self {
@@ -1263,12 +1281,10 @@ pub fn plan_account_sidebar(
     plan_model_host(
         &parsed,
         &mut spec,
-        policy.balance_helper.is_some()
-            && policy
-                .brand_name
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("lampapi"))
-            && policy.validation.starts_with("https://lampapi.com/"),
+        !policy.fixture
+            && policy.managed_model_discovery
+            && Url::parse(&policy.validation)
+                .is_ok_and(|url| url.path().trim_end_matches('/') == "/v1/models"),
     )?;
 
     let raw_preload = parsed.read_entry_utf8(PRELOAD)?;

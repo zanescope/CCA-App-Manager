@@ -62,6 +62,10 @@ pub struct AntigravityPortalWebAction {
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityPortalConfig {
     pub brand_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_custom_endpoints: bool,
     pub route_state_path: String,
     pub balance_endpoint_url: Option<String>,
     /// Absolute native plugin path and pinned SHA-256, never sent to the renderer.
@@ -443,6 +447,9 @@ fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
     if let Some(url) = &config.balance_endpoint_url {
         crate::gateway::validate_https_endpoint(url)?;
     }
+    if let Some(url) = &config.model_endpoint {
+        crate::gateway::validate_https_endpoint(url)?;
+    }
     if let Some((exe, digest)) = &config.balance_helper {
         if !balance_helper::valid(exe, digest) || contains_portal_sentinel(exe) {
             return Err(AntigravityError::InvalidGatewayConfig(
@@ -733,6 +740,8 @@ mod tests {
     fn sample_config() -> AntigravityPortalConfig {
         AntigravityPortalConfig {
             brand_name: "CCA Portal".into(),
+            model_endpoint: None,
+            allow_custom_endpoints: false,
             route_state_path: "C:/Users/test/.cca/ag-route.json".into(),
             balance_endpoint_url: Some("https://api.example.com/v1/usage".into()),
             balance_helper: None,

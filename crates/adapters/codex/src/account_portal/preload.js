@@ -364,7 +364,7 @@
   }
 
   async function refreshSavedCredit(reason) {
-    if (!meta.savedBalanceEnabled || !focused || document.hidden || creditInFlight) return;
+    if (!meta.savedBalanceEnabled || accountInfo?.localGateway || !focused || document.hidden || creditInFlight) return;
     if (reason === "manual") pendingTurn = false;
     const version = creditGeneration;
     creditInFlight = true;
@@ -474,7 +474,7 @@
       routeChecking: accountPending && !busy,
       canEditKey: Boolean(meta.savedBalanceEnabled && !routeDirty && routeSwitchEnabled),
       routeLabel: switchHint ? "目标线路" : "当前线路",
-      routeText: switchHint ? previewTarget : route.routeText,
+      routeText: switchHint ? previewTarget : accountInfo?.localGateway ? "本机网关（余额不可用）" : route.routeText,
       switchHint,
       confirmAlternatives: canMigrate || canFork,
       showBalance,
@@ -577,7 +577,7 @@
       const info = await (meta.savedBalanceEnabled ? invoke("account") : invoke("account", reason));
       if (id !== seq || document.hidden) return;
       if (info?.mode === "signed-out") return "signed-out";
-      if (info?.mode === "unavailable" && ["backend", "unrecognized-route", "unknown-login"].includes(info.reason)) {
+      if (info?.mode === "unavailable" && ["backend", "unrecognized-route", "unknown-login", "reload"].includes(info.reason)) {
         return info.reason;
       }
       if (info?.mode !== "provider" && info?.mode !== "official") return;
@@ -602,7 +602,8 @@
           monitorDisplay(id);
         }
       }
-      accountInfo = { mode: info.mode, keyStatus: info.keyStatus, balanceScope: info.balance?.scope };
+      if (info.localGateway) savedCredit = null;
+      accountInfo = { mode: info.mode, keyStatus: info.keyStatus, localGateway:info.localGateway, balanceScope: info.balance?.scope };
     } catch { return "backend"; }
   }
 
@@ -642,7 +643,8 @@
     // The app server confirmed the official provider. Only the route reader
     // knows whether a gateway is saved, independently of the official login.
     if (accountCheck === "signed-out") accountInfo = { mode: "official", signedOut: true };
-    if (accountCheck === "unverified-display") errorText = "账户详情尚未核实，已隐藏，请刷新";
+    if (accountCheck === "reload") errorText = "已保存配置，尚未确认生效。请重启 Codex 后再使用。";
+    else if (accountCheck === "unverified-display") errorText = "账户详情尚未核实，已隐藏，请刷新";
     else if (accountCheck === "signed-out" && routeState === "unavailable") {
       errorText = "网关配置待核实，请稍后刷新";
     } else if (accountCheck === "unrecognized-route") {

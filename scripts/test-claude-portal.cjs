@@ -9,6 +9,27 @@ const { runPortalPreload } = require("./portal-preload-fixture.cjs");
 const { loadPortalMainSource, routeWindow } = require("./portal-main-fixture.cjs");
 
 const portal = require("../crates/adapters/claude/src/portal/main.cjs");
+
+test("Claude profiles follow the host LocalCache family without ever selecting another track", t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"cca-claude-family-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const env={LOCALAPPDATA:path.join(root,"Local"),APPDATA:path.join(root,"Roaming")};
+  const cache=path.join(env.LOCALAPPDATA,"Packages","Claude_example123456","LocalCache");
+  const third=path.join(cache,"Local","Claude-3p");
+  const first=path.join(cache,"Roaming","Claude");
+  const app={getPath:()=>first};
+  for(const home of [third,path.join(env.LOCALAPPDATA,"Claude-3p")]) {
+    fs.mkdirSync(home,{recursive:true});
+    fs.writeFileSync(path.join(home,"claude_desktop_config.json"),'{}');
+  }
+  for(const home of [first,path.join(env.APPDATA,"Claude")]) {
+    fs.mkdirSync(path.join(home,"claude-code-sessions"),{recursive:true});
+  }
+  assert.equal(portal.resolve3pConfigRoot(app,env,"win32"),third);
+  assert.equal(portal.resolve1pConfigRoot(app,env,"win32"),first);
+  assert.equal(portal.resolve3pConfigRoot({getPath:()=>path.join(root,"normal")},env,"win32"),
+    path.join(env.LOCALAPPDATA,"Claude-3p"));
+});
 const {fetchModelRows,mergeModelGroups} = require("../crates/adapters/shared/portal-main-helpers.cjs");
 
 test("shared discovery uses the nearest explicit window and effort independently within one product and key",async()=>{
@@ -63,16 +84,174 @@ test("shared discovery stops an oversized chunked response without reading the r
   assert.equal(cancelled,true);
 });
 
+test("model discovery pins DNS and reads the actual decoded byte count", async () => {
+  const { pinnedJsonRequest, localGatewayUrl } = require("../crates/adapters/shared/portal-main-helpers.cjs");
+  for (const url of ["http://2130706433:82", "http://127.0.0.2", "http://[::ffff:127.0.0.1]",
+      "http://localhost:", "http://localhost:0", "http://localhost:65536", "http://demo.localhost",
+      "http://user@localhost", "http://localhost?q", "http://localhost#f", "http://127.1"]) {
+    assert.equal(localGatewayUrl(url), null, url);
+  }
+  let calls = 0;
+  const injected = id => {
+    if (id === "node:dns") return {lookup(host, opts, cb) {
+      calls++;
+      cb(null,[{family:4,address:"127.0.0.1"}]);
+    }};
+    return require(id);
+  };
+  await assert.rejects(pinnedJsonRequest(injected, "https://api.example.test/v1/models",
+    {headers:{Authorization:"Bearer fixture"},signal:AbortSignal.timeout(5000)}), /address/);
+  assert.equal(calls, 1);
+  const http = require("node:http");
+  const server = http.createServer((req, res) => {
+    if (req.url === "/redirect") return res.writeHead(307,{Location:"/ok"}).end();
+    if (req.url === "/escape") return res.writeHead(307,{Location:"http://localhost:1/"}).end();
+    if (req.url === "/ok") return res.end(JSON.stringify({key:req.headers.authorization}));
+    res.writeHead(200,{"Content-Encoding":"gzip"});
+    res.write(require("node:zlib").gzipSync(Buffer.alloc(1048577)));
+    res.end();
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const probe = path=>pinnedJsonRequest(require, "http://127.0.0.1:"+server.address().port+path,
+    {headers:{Authorization:"Bearer local"},signal:AbortSignal.timeout(5000), allowLocal:true});
+  try {
+    assert.deepEqual(await probe("/redirect"), {key:"Bearer local"});
+    await assert.rejects(probe("/escape"),/redirect/);
+    await assert.rejects(probe("/bytes"),/discovery/);
+  } finally {server.close();}
+});
+
+test("managed model ownership survives offline launch, key rotation, unsafe storage and overlapping IDs", async t => {
+  const source = loadPortalMainSource("../crates/adapters/claude/src/portal/models.cjs");
+  const create = new Function("require", source + "\nreturn __ccaCreateClaudeModels;")(require);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"cca-model-scope-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const origin="https://models.example.test";
+  const modelEndpoint=origin+"/v1/models";
+  let primary="first-key", calls=0, now=Date.now();
+  t.mock.method(Date,"now",()=>now);
+  const start=()=>create({root:()=>root, profile:()=>({}), matchesPrimary:async key=>key===primary,
+    modelEndpoint, schema:'behavesAs:z.enum(["claude-sonnet-8-1","claude-sonnet-8-11","claude-sonnet-8-2"])',
+    storage:{isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},
+    request:async(url,{headers})=>{
+      assert.equal(url,modelEndpoint);
+      if (++calls===1) throw Error("offline");
+      return Response.json({data:[{id:"gpt-6.1"},...(headers.Authorization==="Bearer second-key"?[{id:"gemini-4-pro"}]:[])]});
+    }});
+  const app=start();
+  const creds=()=>({provider:"gateway",baseUrl:origin,apiKey:primary,models:[]});
+  const original=creds();
+  await app.discover(original);
+  assert.equal(calls,1);
+  now+=16000;
+  await app.discover(original);
+  assert.equal(original.models[0].behavesAs,"claude-sonnet-8-11");
+  const trusted=()=>true;
+  const status=await app.groups({op:"status"},trusted);
+  assert.equal((await app.groups({op:"add",revision:status.revision,key:"second-key"},trusted)).changed,true);
+  const reboot=start();
+  await reboot.discover(creds());
+  const env={ANTHROPIC_BASE_URL:origin,ANTHROPIC_API_KEY:primary,
+    ANTHROPIC_CUSTOM_HEADERS:"X-App: first-key-ID\nAuthorization: Bearer first-key\nx-api-key: first-key\nOther: first-key"};
+  const routed=reboot.options({model:"gemini-4-pro",env}).env;
+  assert.equal(routed.ANTHROPIC_API_KEY,"second-key");
+  assert.equal(routed.ANTHROPIC_CUSTOM_HEADERS,"X-App: first-key-ID\nAuthorization: Bearer second-key\nx-api-key: second-key\nOther: first-key");
+  primary="rotated-key";
+  const fresh=creds();
+  await reboot.discover(fresh);
+  assert.deepEqual(fresh.models.map(m=>m.name),["gpt-6.1"]);
+  assert.equal(reboot.allows("gemini-4-pro"),false);
+  const next=await reboot.groups({op:"status"},trusted);
+  assert.deepEqual(next.groups,[]);
+  assert.equal((await reboot.groups({op:"add",key:"other-key",revision:next.revision},trusted)).changed,true);
+  primary="first-key";
+  const again=start();
+  await again.discover(creds());
+  assert.equal(again.allows("gemini-4-pro"),true);
+  const store=path.join(root,"cca-model-groups.bin");
+  assert.ok(fs.existsSync(store));
+  fs.writeFileSync(store,"damaged");
+  const corrupt=start();
+  const safe=creds();
+  await corrupt.discover(safe);
+  assert.deepEqual(safe.models.map(m=>m.name),["gpt-6.1"]);
+  assert.ok((await corrupt.groups({op:"status"},trusted)).error);
+  assert.equal(fs.readFileSync(store,"utf8"),"damaged");
+});
+
+test("an outage cannot teach the next retry that a new model belongs to another key", async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"cca-groups-retry-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const {createModelRouter}=require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const electron={app:{getPath:()=>root},safeStorage:{isEncryptionAvailable:()=>true,
+    encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()}};
+  const baseUrl="https://synthetic.example";
+  const route={baseUrl,protocol:"messages",token:"first-key"};
+  let offline=false;
+  const start=()=>createModelRouter(require,"claude",electron,async (_,init)=>{
+    if (init.headers.Authorization==="Bearer first-key") {
+      if (offline) return new Response(null,{status:502});
+      return Response.json({data:[{id:"gpt-6"}]});
+    }
+    return Response.json({data:[{id:"gemini-4"},...(offline ? [{id:"gpt-7"}] : [])]});
+  },baseUrl+"/v1/models","Synthetic");
+  const editor=start();
+  const {revision}=await editor.groups({op:"status"},async()=>route);
+  const added=await editor.groups({op:"add",key:"backup-key",revision},async()=>route);
+  assert.equal(added.changed,true);
+  offline=true;
+  for (const attempt of [1,2,3]) {
+    const catalog=await start().active(route);
+    assert.equal(catalog.routes.has("gpt-7"),false,"unconfirmed model on retry "+attempt);
+    assert.equal(catalog.routes.get("gemini-4")?.index,1);
+  }
+});
+
+test("legacy groups migrate only for their owner and never authorize unknown fallback IDs", async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"cca-legacy-groups-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const {createModelRouter}=require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const electron={app:{getPath:()=>root},safeStorage:{isEncryptionAvailable:()=>true,
+    encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()}};
+  const old = path.join(root,"cca-synthetic-groups.bin");
+  const owner = require("node:crypto").createHash("sha256").update("primary-key").digest("hex");
+  const data = JSON.stringify({owner,keys:["backup-key"]});
+  fs.writeFileSync(old,data);
+  const baseUrl = "https://synthetic.example";
+  const router = createModelRouter(require,"claude",electron,async (_,init)=>
+      init.headers.Authorization === "Bearer backup-key" ? Response.json({data:[{id:"gpt-6"}]}) :
+      new Response(null,{status:502}),baseUrl+"/v1/models","Synthetic");
+  const route = {baseUrl,protocol:"messages",token:"another-key"};
+  assert.equal((await router.active(route)).groups.length,1);
+  const file = path.join(root,"cca-model-groups.bin");
+  assert.equal(fs.existsSync(file),false);
+  route.token = "primary-key";
+  const catalog = await router.active(route);
+  assert.equal(catalog.groups.length,2);
+  assert.equal(catalog.routes.has("gpt-6"),false);
+  assert.equal(fs.existsSync(file),true);
+  assert.equal(fs.readFileSync(old,"utf8"),data);
+  const other=fs.mkdtempSync(path.join(os.tmpdir(),"cca-unsafe-groups-"));
+  t.after(()=>fs.rmSync(other,{recursive:true,force:true}));
+  const link = path.join(root,"unsafe");
+  fs.symlinkSync(other,link,"junction");
+  electron.app.getPath=()=>link;
+  const unsafe = await router.groups({op:"status"},async()=>route);
+  assert.ok(unsafe.error);
+  assert.deepEqual(fs.readdirSync(other),[]);
+});
+
 test("Claude managed picker discovers once, isolates group edits and switches idle sessions by credential", async t => {
   const source = loadPortalMainSource("../crates/adapters/claude/src/portal/models.cjs");
   const create = new Function("require", source + "\nreturn __ccaCreateClaudeModels;")(require);
   const root = fs.mkdtempSync(path.join(os.tmpdir(),"cca-picker-"));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
-  const host = "https://lampapi.com";
+  const host = "https://models.example.test";
   const trusted = () => true;
   const auth = [];
   const creds = () => ({provider:"gateway",apiKey:"primary",baseUrl:host,models:[{name:"gpt-6.3-astra"}]});
   const start = (unavailable, extra=[]) => create({
+    modelEndpoint:host+"/v1/models",
     root:()=>root,profile:()=>({}),matchesPrimary:async key=>key==="primary",
     storage:{isEncryptionAvailable:trusted,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},
     request:async (url,options)=>{
@@ -1578,6 +1757,24 @@ test("Claude preload distinguishes five-minute panel refresh from a manual click
   assert.equal(poll().delay, 300_000);
   adapter.onOpenChange(false);
   assert.equal(poll(), undefined);
+});
+
+test("Clipboard success alone never consumes a Claude handoff or edits ProseMirror directly", async t => {
+  let cleared = 0;
+  const { adapter, document, state, view } = await mountClaudePreload(t, {
+    "take-handoff": () => ({ handoff: { fromMode: "3p", content: "progress" } }),
+    "clear-handoff": () => { cleared++; return { ok: true }; },
+  });
+  state.hasPendingHandoff = true;
+  await adapter.onRefresh();
+  document.body.innerHTML = '<div class="ProseMirror" contenteditable="true"><p></p></div>';
+  const editor = document.querySelector(".ProseMirror");
+  editor.getBoundingClientRect = () => ({ width: 300, height: 80 });
+  document.execCommand = action => action === "copy";
+  await adapter.onSecondaryAction();
+  assert.equal(cleared, 0);
+  assert.equal(editor.innerHTML, "<p></p>");
+  assert.match(view().secondaryActionLabel, /填入/);
 });
 
 test("Claude handoff retains unavailable drafts and reports clipboard failure accurately", async t => {

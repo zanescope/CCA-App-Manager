@@ -218,7 +218,9 @@ pub fn compile(
         presentation::branding(source.branding.unwrap_or_default(), logo, &mut asset)?;
     let (portal, account) =
         presentation::portal(source.client_portal, &flavor.flavor_id, &mut asset)?;
-    if portal.as_ref().is_some_and(|p| p.codex_in_process_sidebar) && !flavor.allow_custom_endpoints
+    if (portal.as_ref().is_some_and(|p| p.codex_in_process_sidebar)
+        || account.managed_model_discovery)
+        && !flavor.allow_custom_endpoints
     {
         let endpoint = account
             .validation

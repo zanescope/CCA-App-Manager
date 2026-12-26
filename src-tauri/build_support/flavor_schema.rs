@@ -198,6 +198,8 @@ pub enum PortalAction {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct PortalAccountPolicy {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_model_discovery: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub available_models: bool,
     pub balance: Option<BalanceEndpoint>,
     pub validation: Option<ProbeEndpoint>,

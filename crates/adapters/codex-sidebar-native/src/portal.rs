@@ -41,6 +41,7 @@ enum Action {
     Replace,
     Balance,
     Verification,
+    Acknowledge,
     Policy,
     Resume,
 }
@@ -72,6 +73,12 @@ struct Pending {
     binding: String,
     id: String,
     owner: u32,
+    #[serde(default)]
+    owner_started_at: u64,
+    #[serde(default)]
+    home: String,
+    #[serde(default)]
+    generation: String,
     key: String,
     models: Option<ModelSettings>,
 }
@@ -81,6 +88,29 @@ impl Drop for Pending {
     }
 }
 impl Pending {
+    fn matches(&self, target: &connections::PortalKeyTarget) -> bool {
+        self.owner_started_at != 0
+            && !self.generation.is_empty()
+            && target.home_id() == self.home
+            && target.generation() == self.generation
+            && target.revision() == self.binding
+    }
+
+    fn snapshot(vault: &dyn CredentialVault, slot: &str) -> Option<Option<String>> {
+        let raw = vault.get(slot).ok()?;
+        Some(raw.map(|bytes| tx_engine::sha256_hex(bytes.as_slice())))
+    }
+
+    fn discard(vault: &dyn CredentialVault, slot: &str, revision: &str) -> Option<bool> {
+        // A review ticket binds the raw slot, including an undecodable draft.
+        // Do not parse a credential to decide whether it can be discarded.
+        if Self::snapshot(vault, slot)?.as_deref() != Some(revision) {
+            return Some(false);
+        }
+        vault.remove(slot).ok()?;
+        Some(true)
+    }
+
     fn read(vault: &dyn CredentialVault, slot: &str) -> Option<Option<Self>> {
         match vault.get(slot).ok()? {
             None => Some(None),
@@ -94,23 +124,49 @@ impl Pending {
         }
     }
     fn owner_running(&self) -> bool {
+        match Self::owner_identity(self.owner) {
+            Some((started, running)) => running && started == self.owner_started_at,
+            None => true, // ACCESS_DENIED is not evidence of exit.
+        }
+    }
+
+    fn await_exit(&self) -> bool {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while self.owner_running() {
+            if self.owner == std::process::id() || Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        true
+    }
+
+    fn owner_identity(pid: u32) -> Option<(u64, bool)> {
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER},
+            Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME},
             System::Threading::{
-                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         };
         // A second launcher can run before the host takes its single-instance
         // lock. Do not apply a draft while its original process is still alive.
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.owner);
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return GetLastError() != ERROR_INVALID_PARAMETER;
+                return (GetLastError() == ERROR_INVALID_PARAMETER).then_some((0, false));
             }
+            let mut started = FILETIME::default();
+            let mut ended = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let known =
+                GetProcessTimes(handle, &mut started, &mut ended, &mut kernel, &mut user) != 0;
             let mut code = 0;
             let running = GetExitCodeProcess(handle, &mut code) == 0 || code == 259;
             CloseHandle(handle);
-            running
+            let id = (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime);
+            (known && id != 0).then_some((id, running))
         }
     }
 }
@@ -173,11 +229,50 @@ impl ModelSettings {
 #[serde(rename_all = "camelCase")]
 struct BuildFlavor {
     flavor_id: String,
+    #[serde(default)]
+    allow_custom_endpoints: bool,
     allowed_endpoint_hosts: Vec<String>,
     default_preset_id: Option<String>,
     presets: Vec<Preset>,
     client_portal: Option<Portal>,
 }
+
+impl BuildFlavor {
+    fn endpoint_policy(&self, name: &str) -> EndpointPolicy {
+        EndpointPolicy {
+            allow_custom_endpoints: self.allow_custom_endpoints,
+            allowed_hosts: self.allowed_endpoint_hosts.iter().cloned().collect(),
+            codex_provider_name: Some(name.to_owned()),
+        }
+    }
+}
+
+pub(super) fn antigravity_credential_flavor() -> Option<String> {
+    let (flavor, _): (BuildFlavor, Account) =
+        serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/policy.json"))).ok()?;
+    (flavor.client_portal?.clients.antigravity
+        && !flavor.flavor_id.is_empty()
+        && !flavor
+            .flavor_id
+            .eq_ignore_ascii_case(workbench::default_flavor_id()))
+    .then_some(flavor.flavor_id)
+}
+
+// The only local source is a previously confirmed native slot. Setup and
+// background account requests remain bound to the compiled public origin.
+fn editor_endpoint(
+    policy: &EndpointPolicy,
+    saved: &str,
+    account: Option<&str>,
+    setup: bool,
+) -> Option<url::Url> {
+    let base = policy.validated_endpoint(saved).ok()?;
+    if base.scheme() == "http" {
+        return (!setup).then_some(base);
+    }
+    same_origin(&base, account?).then_some(base)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Portal {
@@ -301,6 +396,18 @@ fn effective_gateway(client: PortalClient, profile: &ProviderProfile) -> Option<
     url::Url::parse(&gateway).ok()
 }
 
+fn preview_guard(lock_file: &std::path::Path) -> Option<Option<std::fs::File>> {
+    let path = tx_engine::checked_path(lock_file).ok()?;
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            file.try_lock_shared().ok()?;
+            Some(Some(file))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
 pub(super) fn execute(cmd: Command) -> Value {
     if cmd.action == Action::Policy {
         return json!(env!("CCA_NATIVE_POLICY"));
@@ -332,11 +439,7 @@ fn run(cmd: Command) -> Option<Value> {
     {
         return None;
     }
-    let policy = EndpointPolicy {
-        allow_custom_endpoints: false,
-        allowed_hosts: flavor.allowed_endpoint_hosts.iter().cloned().collect(),
-        codex_provider_name: Some(portal.display_name.clone()),
-    };
+    let policy = flavor.endpoint_policy(&portal.display_name);
     let shared = tx_engine::SharedStateRoot::default_persistent().ok()?;
     let privacy = workbench::PrivacyMode::new(shared.base_dir());
     let lock_file = shared.base_dir().join(format!("portal-edit-{name}.lock"));
@@ -349,11 +452,11 @@ fn run(cmd: Command) -> Option<Value> {
         flavor.flavor_id.clone(),
     )
     .with_antigravity_route_mirror(portal.clients.antigravity);
-    let endpoint = &account.balance.as_ref()?.endpoint.url;
-    let base = url::Url::parse(endpoint).ok()?;
+    let endpoint = account.balance.as_ref().map(|b| b.endpoint.url.as_str());
+    let base = endpoint.and_then(|url| url::Url::parse(url).ok());
     let validation = account
         .validation
-        .filter(|v| same_origin(&base, &v.url))
+        .filter(|v| base.as_ref().is_some_and(|b| same_origin(b, &v.url)))
         .map(|v| v.url);
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -366,9 +469,24 @@ fn run(cmd: Command) -> Option<Value> {
         &SystemVault,
         &flavor.flavor_id,
         name,
-        validation.as_deref().unwrap_or(endpoint),
+        validation.as_deref().or(endpoint).unwrap_or("local-only"),
     );
+    if cmd.action == Action::Acknowledge {
+        let live = cmd.route?;
+        if !matches!(client, PortalClient::Codex) || live.key.is_some() {
+            return None;
+        }
+        let target = state.portal_key_target(app, &policy, &SystemVault).ok()?;
+        let profile = target.profile()?;
+        let gateway = effective_gateway(client, profile)?;
+        let matched = target.live()
+            && url::Url::parse(&live.gateway).ok()? == gateway
+            && live.fingerprint? == codex_receipt(&gateway, &profile.model, target.saved_key()?);
+        return Some(json!(matched));
+    }
     if cmd.action == Action::Verification {
+        let endpoint = endpoint?;
+        let base = base?;
         let live = cmd.route?;
         let url = url::Url::parse(&live.gateway).ok()?;
         if url.scheme() != "https"
@@ -427,6 +545,7 @@ fn run(cmd: Command) -> Option<Value> {
         }));
     }
     if cmd.action == Action::Balance {
+        let endpoint = endpoint?;
         let rt = runtime()?;
         let resolve = || {
             if privacy.read().ok()? {
@@ -476,19 +595,13 @@ fn run(cmd: Command) -> Option<Value> {
         return Some(json!({"identity":credential.identity(),"amountCny":amount}));
     }
     let pending_slot = format!("{}-pending", proof.slot);
-    let pending = Pending::read(&SystemVault, &pending_slot)?;
-    let draft = pending.as_ref();
     let resume = cmd.action == Action::Resume;
-    if resume && draft.is_none_or(Pending::owner_running) {
-        return Some(json!(if draft.is_some() { "deferred" } else { "none" }));
-    }
     let applying = resume || cmd.operation == Some(Operation::Apply);
     let discard = cmd.operation == Some(Operation::Discard);
     let listing = cmd.operation == Some(Operation::Models);
     let setup = cmd.action == Action::Setup;
     let active = cmd.action == Action::Replace || resume;
-    let picker = account.available_models && validation.is_some();
-    let lock = || {
+    let acquire = || {
         let path = tx_engine::checked_path(&lock_file).ok()?;
         let guard = std::fs::OpenOptions::new()
             .create(true)
@@ -498,18 +611,47 @@ fn run(cmd: Command) -> Option<Value> {
             .open(path)
             .ok()?;
         guard.try_lock().ok()?;
-        let latest = Pending::read(&SystemVault, &pending_slot)?;
-        (latest.as_ref().map(|p| &p.id) == draft.map(|p| &p.id)).then_some(guard)
+        Some(guard)
     };
+    // Read the initial draft under the same cross-process guard as publication.
+    // Release it during the bounded wait for a relaunch parent and all network I/O.
     if discard {
-        if cmd.submission.as_ref()?.revision != draft?.id {
-            return Some(json!("changed"));
-        }
-        let _guard = lock()?;
-        SystemVault.remove(&pending_slot).ok()?;
-        return Some(json!("discarded"));
+        let _guard = acquire()?;
+        let removed = Pending::discard(
+            &SystemVault,
+            &pending_slot,
+            &cmd.submission.as_ref()?.revision,
+        )?;
+        return Some(json!(if removed { "discarded" } else { "changed" }));
     }
-    if !resume && cmd.reason.as_deref() == Some("review") {
+    let guard = preview_guard(&lock_file)?;
+    let snapshot = Pending::snapshot(&SystemVault, &pending_slot)?;
+    let review = !resume && cmd.reason.as_deref() == Some("review");
+    let Some(pending) = Pending::read(&SystemVault, &pending_slot) else {
+        return Some(if review {
+            json!({"revision": snapshot?, "changed":true, "keyChanged":false})
+        } else {
+            json!("changed")
+        });
+    };
+    if guard.is_none() && preview_guard(&lock_file)?.is_some() {
+        return Some(json!("changed"));
+    }
+    drop(guard);
+    let draft = pending.as_ref();
+    if resume {
+        let Some(staged) = draft else {
+            return Some(json!("none"));
+        };
+        if !staged.await_exit() {
+            return Some(json!("deferred"));
+        }
+    }
+    let lock = || {
+        let guard = acquire()?;
+        (Pending::snapshot(&SystemVault, &pending_slot)? == snapshot).then_some(guard)
+    };
+    if review {
         let draft = draft?;
         let target = state.portal_key_target(app, &policy, &SystemVault).ok();
         let visible = !privacy.read().unwrap_or(true);
@@ -535,9 +677,11 @@ fn run(cmd: Command) -> Option<Value> {
             .map(|m| m.model.as_str())
             .or(old)
             .filter(safe);
-        return Some(json!({"revision":draft.id,"current":old,"next":new,
-            "changed":target.as_ref().is_none_or(|t|t.revision()!=draft.binding),
-            "keyChanged":target.as_ref().and_then(|t|t.saved_key())!=Some(draft.key.as_str())}));
+        return Some(
+            json!({"revision":snapshot.as_deref()?,"current":old,"next":new,
+            "changed":target.as_ref().is_none_or(|t|!draft.matches(t)),
+            "keyChanged":target.as_ref().and_then(|t|t.saved_key())!=Some(draft.key.as_str())}),
+        );
     }
     let Ok(target) = state.portal_key_target(app, &policy, &SystemVault) else {
         return Some(json!(if cmd.submission.is_some() {
@@ -553,14 +697,9 @@ fn run(cmd: Command) -> Option<Value> {
         .profile()
         .cloned()
         .or_else(|| preset(&flavor, client))?;
-    let base = url::Url::parse(&profile.base_url).ok()?;
-    if base.scheme() != "https"
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || !same_origin(&base, endpoint)
-    {
-        return None;
-    }
+    let base = editor_endpoint(&policy, &profile.base_url, endpoint, setup)?;
+    let local = base.scheme() == "http";
+    let picker = local || (account.available_models && validation.is_some());
     // Antigravity selects a saved route in the language server, independently
     // of the file slot. Its main process checks the effective slot.
     if !setup && !matches!(app, ConnectionClient::Antigravity) && target.live() != active {
@@ -569,8 +708,8 @@ fn run(cmd: Command) -> Option<Value> {
     if applying {
         let draft = draft?;
         if !active
-            || draft.binding != target.revision()
-            || (!resume && cmd.submission.as_ref()?.revision != draft.id)
+            || !draft.matches(&target)
+            || (!resume && cmd.submission.as_ref()?.revision != snapshot.as_deref()?)
         {
             return Some(json!("changed"));
         }
@@ -579,10 +718,16 @@ fn run(cmd: Command) -> Option<Value> {
                 return Some(json!("invalid-model"));
             }
         }
-        let _guard = lock()?;
+        let Some(_guard) = lock() else {
+            return Some(json!("changed"));
+        };
+        let current = state.portal_key_target(app, &policy, &SystemVault).ok()?;
+        if !draft.matches(&current) {
+            return Some(json!("changed"));
+        }
         return Some(json!(match state.apply_portal_key(
             app,
-            &target,
+            &current,
             &profile,
             &draft.key,
             &policy,
@@ -602,7 +747,7 @@ fn run(cmd: Command) -> Option<Value> {
             Err(_) => "changed",
         }));
     }
-    if draft.is_some_and(|d| !active || d.binding != target.revision()) {
+    if draft.is_some_and(|d| !active || !d.matches(&target)) {
         return Some(json!("changed"));
     }
     let revision = Pending::revision(target.revision(), draft);
@@ -646,6 +791,21 @@ fn run(cmd: Command) -> Option<Value> {
         return None;
     }
     let accepted = rt.block_on(async {
+        if local {
+            let protocol = match app {
+                ConnectionClient::ClaudeDesktop => workbench::ApiProtocol::Anthropic,
+                ConnectionClient::Antigravity
+                    if profile.wire_protocol.as_deref() == Some("genai") =>
+                {
+                    workbench::ApiProtocol::Gemini
+                }
+                _ => workbench::ApiProtocol::OpenAi,
+            };
+            let (status, names) =
+                workbench::local_portal_models(&profile.base_url, key, protocol).await;
+            available = names;
+            return status;
+        }
         if let Some(url) = &validation {
             if picker && !privacy.read().unwrap_or(true) {
                 let (status, names) = workbench::portal_models(url, key).await;
@@ -711,7 +871,9 @@ fn run(cmd: Command) -> Option<Value> {
             return Some(json!("not-listed"));
         }
     }
-    let _guard = lock()?;
+    let Some(_guard) = lock() else {
+        return Some(json!("changed"));
+    };
     if active {
         if state
             .portal_key_target(app, &policy, &SystemVault)
@@ -725,11 +887,19 @@ fn run(cmd: Command) -> Option<Value> {
             binding: target.revision().into(),
             id: tx_engine::sha256_hex(tx_engine::next_tx_id("draft").as_bytes()),
             owner: std::process::id(),
+            owner_started_at: Pending::owner_identity(std::process::id())?.0,
+            home: target.home_id().to_owned(),
+            generation: target.generation().to_owned(),
             key: key.to_string(),
             models: changes,
         };
         let bytes = Zeroizing::new(serde_json::to_vec(&new).ok()?);
         SystemVault.put(&pending_slot, &bytes).ok()?;
+        if Pending::snapshot(&SystemVault, &pending_slot)?.as_deref()
+            != Some(tx_engine::sha256_hex(&bytes).as_str())
+        {
+            return None;
+        }
         return Some(json!("deferred"));
     }
     let result = state.apply_portal_key(app, &target, &profile, key, &policy, &SystemVault);
@@ -747,6 +917,12 @@ fn run(cmd: Command) -> Option<Value> {
             _ => "unavailable",
         },
     }))
+}
+
+fn codex_receipt(gateway: &url::Url, model: &str, key: &str) -> String {
+    let normalized = gateway.as_str().trim_end_matches('/');
+    let input = Zeroizing::new(format!("{normalized}\0{model}\0{key}"));
+    tx_engine::sha256_hex(input.as_bytes())
 }
 
 fn preset(flavor: &BuildFlavor, client: PortalClient) -> Option<ProviderProfile> {
@@ -805,10 +981,30 @@ mod tests {
     struct TestVault(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
 
     #[test]
+    fn viewing_or_resuming_an_empty_slot_does_not_create_an_edit_lock() {
+        let path = std::env::temp_dir().join(tx_engine::next_tx_id("portal-read"));
+        assert!(preview_guard(&path).unwrap().is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn pending_owner_pid_reuse_is_not_a_live_owner() {
+        let staged: Pending = serde_json::from_value(json!({
+            "binding":"state", "id":"test", "owner":std::process::id(),
+            "owner_started_at":1, "key":"synthetic", "home":"physical", "generation":"new",
+        }))
+        .unwrap();
+        assert!(!staged.owner_running());
+    }
+
+    #[test]
     fn pending_edits_bind_to_both_revisions_and_wait_for_the_owner_to_exit() {
         let vault = TestVault::default();
         let mut staged = Pending {
             binding: "active".into(),
+            owner_started_at: Pending::owner_identity(std::process::id()).unwrap().0,
+            home: "home".into(),
+            generation: "generation".into(),
             id: "first".into(),
             owner: std::process::id(),
             key: "synthetic".into(),
@@ -820,6 +1016,7 @@ mod tests {
             .unwrap();
         let saved = Pending::read(&vault, "draft").unwrap().unwrap();
         assert!(saved.owner_running());
+        assert!(!saved.await_exit());
         let rev = Pending::revision("active", Some(&saved));
         assert_ne!(rev, Pending::revision("active", None));
         assert_ne!(rev, Pending::revision("external", Some(&saved)));
@@ -827,6 +1024,15 @@ mod tests {
         assert_ne!(rev, Pending::revision("active", Some(&staged)));
         vault.put("draft", b"malformed").unwrap();
         assert!(Pending::read(&vault, "draft").is_none());
+        let stale = Pending::snapshot(&vault, "draft").unwrap().unwrap();
+        vault.put("draft", b"newer-malformed").unwrap();
+        assert!(!Pending::discard(&vault, "draft", &stale).unwrap());
+        let current = Pending::snapshot(&vault, "draft").unwrap().unwrap();
+        assert!(Pending::discard(&vault, "draft", &current).unwrap());
+        assert!(Pending::read(&vault, "draft").unwrap().is_none());
+        if let Some(flavor) = antigravity_credential_flavor() {
+            assert_ne!(flavor.to_lowercase(), workbench::default_flavor_id());
+        }
     }
 
     impl connections::vault::CredentialVault for TestVault {
@@ -876,6 +1082,26 @@ mod tests {
             assert!(!proof(client).matches(&first, "old"));
             proof(client).revoke("new");
             assert!(!proof(client).matches(&first, "new"));
+        }
+    }
+
+    #[test]
+    fn native_editor_allows_compiled_in_local_manual_routes_only() {
+        for enabled in [true, false] {
+            let flavor: BuildFlavor = serde_json::from_value(json!({
+                "flavorId":"test", "allowedEndpointHosts":["example.org"],
+                "allowCustomEndpoints":enabled, "presets":[]
+            }))
+            .unwrap();
+            let policy = flavor.endpoint_policy("Test");
+            let validate =
+                |url| editor_endpoint(&policy, url, Some("https://example.org/balance"), false);
+            assert_eq!(validate("http://localhost:80/v1").is_some(), enabled);
+            assert_eq!(validate("http://127.0.0.1:1234").is_some(), enabled);
+            assert!(editor_endpoint(&policy, "http://localhost:80", None, true).is_none());
+            assert!(validate("http://127.1").is_none());
+            assert!(validate("https://other.org/").is_none());
+            assert!(validate("https://example.org/v1").is_some());
         }
     }
 

@@ -80,6 +80,10 @@ pub struct ClaudePortalWebAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudePortalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_custom_endpoints: bool,
     /// Native plugin path and SHA-256, only supplied by the native installer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_helper: Option<(String, String)>,
@@ -219,6 +223,12 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
         actions.push(ClaudePortalWebAction { id, label, url });
     }
     Ok(ClaudePortalConfig {
+        model_endpoint: config
+            .model_endpoint
+            .as_deref()
+            .map(validate_https_website_url)
+            .transpose()?,
+        allow_custom_endpoints: config.allow_custom_endpoints,
         balance_helper: config.balance_helper.clone(),
         brand_name,
         website_url,
@@ -741,6 +751,8 @@ mod tests {
     fn discovers_hash_independent_claude_surfaces_and_patches_launcher_and_preload_idempotently() {
         let original = mock_claude_18_asar();
         let cfg = ClaudePortalConfig {
+            model_endpoint: None,
+            allow_custom_endpoints: false,
             balance_helper: Some((
                 format!("C:/fixture/portal-{}.node", "a".repeat(64)),
                 "a".repeat(64),
@@ -879,6 +891,8 @@ mod tests {
             "javascript:alert(1)",
         ] {
             let cfg = ClaudePortalConfig {
+                model_endpoint: None,
+                allow_custom_endpoints: false,
                 balance_helper: None,
                 brand_name: "CCA Claude".into(),
                 website_url: Some(bad.into()),
@@ -900,6 +914,8 @@ mod tests {
         let original_exe = std::fs::read(&exe_path).expect("read stock Claude.exe");
 
         let cfg = ClaudePortalConfig {
+            model_endpoint: None,
+            allow_custom_endpoints: false,
             balance_helper: None,
             brand_name: "CCA Claude".into(),
             website_url: Some("https://portal.example.com".into()),

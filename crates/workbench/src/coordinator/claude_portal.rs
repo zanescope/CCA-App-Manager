@@ -156,6 +156,8 @@ impl OperationCoordinator {
     ) -> Result<ClaudePortalApplyResult, WorkbenchError> {
         let config = ClaudePortalConfig {
             balance_helper: extras.balance_helper,
+            model_endpoint: None,
+            allow_custom_endpoints: false,
             brand_name: brand_name.trim().to_string(),
             website_url,
             allow_mode_relaunch,

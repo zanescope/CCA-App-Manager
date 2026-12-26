@@ -12,7 +12,7 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-groups-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
-  const primary='mock-primary',secondary='mock-secondary',gatewayUrl='https://lampapi.com/v1';
+  const primary='mock-primary',secondary='mock-secondary',gatewayUrl='https://models.example.test/v1';
   const route={slot:'provider',gatewayUrl,wireProtocol:'openai',models:['gpt-6.3-astra'],
     secretRef:'cca-ag-portal:gateway-api-key'};
   fs.writeFileSync(routeStatePath,JSON.stringify(route));
@@ -27,7 +27,7 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
     const electron={app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,
       encryptString:s=>Buffer.from([...s].reverse().join('')),decryptString:b=>[...b.toString()].reverse().join('')},
       ipcMain:{handle:(k,fn)=>handlers.set(k,fn)}};
-    const runtime=portalMain.createRuntime({electron,...bridge,config:{routeStatePath,userConfigPath,brandName:'LampAPI'},
+    const runtime=portalMain.createRuntime({electron,...bridge,config:{routeStatePath,userConfigPath,brandName:'Fixture',modelEndpoint:'https://models.example.test/v1/models'},
       isPrivacyHidden:()=>hidden,readSecret:()=>key,fetchModels:async (_,init)=>{
         const first=init.headers.Authorization==='Bearer '+primary;
         if (!first && denied) return new Response(null,{status:403});
@@ -336,11 +336,11 @@ test('Antigravity discovers only the active key’s chat models at native servic
   const calls = [];
   const start = async (patch = {}) => {
     fs.writeFileSync(routeStatePath, JSON.stringify({
-      slot:'provider', gatewayUrl:'https://lampapi.com/v1', wireProtocol:'openai',
+      slot:'provider', gatewayUrl:'https://models.example.test/v1', wireProtocol:'openai',
       models:['claude-sonnet-5-6'], secretRef:'cca-ag-portal:gateway-api-key', ...patch,
     }));
     const runtime = portalMain.createRuntime({
-      config:{routeStatePath,brandName:'LampAPI'}, readSecret:()=>key, isPrivacyHidden:()=>hidden,
+      config:{routeStatePath,brandName:'Fixture',modelEndpoint:'https://models.example.test/v1/models'}, readSecret:()=>key, isPrivacyHidden:()=>hidden,
       fetchModels:async (url,init)=>{
         calls.push([url,init.headers.Authorization,init.redirect]);
         if (key === 'offline') throw Error('offline');
@@ -358,7 +358,7 @@ test('Antigravity discovers only the active key’s chat models at native servic
   };
   const current = await start();
   assert.equal(current(), 'claude-sonnet-5-6,gpt-6.4-astra,gemini-4-carbon');
-  assert.deepEqual(calls,[['https://lampapi.com/v1/models','Bearer fixture-one','error']]);
+  assert.deepEqual(calls,[['https://models.example.test/v1/models','Bearer fixture-one','error']]);
   key = 'fixture-two';
   assert.equal(current(), 'claude-sonnet-5-6');
   assert.equal((await start({wireProtocol:'genai',models:[]}))(), 'gemini-4-carbon');
@@ -368,7 +368,7 @@ test('Antigravity discovers only the active key’s chat models at native servic
   const count = calls.length;
   await start({tierFlash:'gemini-4-carbon'});
   await start({models:['gpt-5','gpt-6']});
-  await start({gatewayUrl:'https://lampapi.com.example/v1'});
+  await start({gatewayUrl:'https://models.example.test.example/v1'});
   await start({slot:'official'});
   key = '';
   await start();
@@ -376,6 +376,65 @@ test('Antigravity discovers only the active key’s chat models at native servic
   hidden = true;
   await start();
   assert.equal(calls.length,count);
+});
+
+test('Antigravity generation mismatch keeps the UI recoverable and blocks both gateway and OAuth traffic', async t => {
+  const config = {...managerConfig(t), allowRouteSwitch:true};
+  const route={slot:'provider',gatewayUrl:'https://old.example.test',wireProtocol:'genai',secretRef:'route-ref',generation:'old'};
+  fs.writeFileSync(config.routeStatePath, JSON.stringify(route));
+  let calls = 0, poll = 0;
+  const runtime = portalMain.createRuntime({config,readCredential:request=>{
+    calls++;
+    assert.deepEqual(JSON.parse(request),{secretRef:route.secretRef,generation:'old',
+      gatewayUrl:route.gatewayUrl,wireProtocol:'genai'});
+    throw Error('credential changed');
+  },languageServer:{ccaRestartForRoute:async()=>{}},readBalance:()=>{poll++;},isPrivacyHidden:()=>false});
+  const env = {AGY_LLM_GATEWAY_API_KEY:'stale'};
+  runtime.applyLsEnv(env);
+  assert.equal(calls,1);
+  assert.equal(new URL(env.AGY_LLM_GATEWAY_URL).hostname,'127.0.0.1');
+  assert.equal(new URL(env.AGY_LLM_GATEWAY_URL).port,'0');
+  assert.equal(env.AGY_LLM_GATEWAY_WIRE_PROTOCOL,'genai');
+  assert.notEqual(env.AGY_LLM_GATEWAY_API_KEY,'stale');
+  const snap = await runtime.querySnapshot({autoBalance:true});
+  assert.equal(snap.activeSlot,'provider');
+  assert.equal(snap.gatewayBlocked,true);
+  assert.equal(poll,0);
+  assert.equal((await runtime.switchRoute('official')).ok,true);
+  runtime.applyLsEnv(env);
+  assert.deepEqual(env,{});
+});
+
+test('a stale credential cannot trigger a balance call before language server startup', async t => {
+  const config=managerConfig(t,'provider');
+  const route=JSON.parse(fs.readFileSync(config.routeStatePath,'utf8'));
+  fs.writeFileSync(config.routeStatePath,JSON.stringify({...route,generation:'stale',wireProtocol:'openai'}));
+  let sent=0;
+  const runtime=portalMain.createRuntime({config,readCredential:()=>'',isPrivacyHidden:()=>false,
+    readBalance:()=>{sent++;}});
+  const state=await runtime.querySnapshot({autoBalance:true});
+  assert.equal(sent,0);
+  assert.equal(state.gatewayBlocked,true);
+  assert.equal(state.allowRouteSwitch,true);
+});
+
+test('local gateways are opt-in, support default port and do not poll balances or models', async t => {
+  const config = {...managerConfig(t), allowCustomEndpoints:true, modelEndpoint:'https://gw.example/v1/models'};
+  let requests = 0;
+  for (const gatewayUrl of [' HTTP://localhost/v1 ', 'http://127.0.0.1:80', 'http://[::1]:1234/api']) {
+    fs.writeFileSync(config.routeStatePath, JSON.stringify({slot:'provider',gatewayUrl,wireProtocol:'openai',secretRef:'ref'}));
+    const runtime = portalMain.createRuntime({config,readSecret:()=> 'local', isPrivacyHidden:()=>false,
+      fetchModels:()=>{requests++;}, readBalance:()=>{requests++;}});
+    await runtime.prepareModels();
+    const env = {};
+    runtime.applyLsEnv(env);
+    assert.equal(env.AGY_LLM_GATEWAY_API_KEY, 'local');
+    assert.equal(new URL(env.AGY_LLM_GATEWAY_URL).href, new URL(gatewayUrl).href);
+    const snap = await runtime.querySnapshot({autoBalance:true});
+    assert.equal(snap.localGateway, true);
+    assert.equal(snap.amountDisplay, null);
+  }
+  assert.equal(requests, 0);
 });
 
 test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly without touching OAuth', async () => {
@@ -1519,28 +1578,40 @@ test('Antigravity reloaded during a restart keeps progress visible until the loc
 test('Antigravity switch distinguishes Windows preflight outcomes and never commits a changed route', async t => {
   const config = { ...managerConfig(t), allowRouteSwitch: true };
   const ref = 'cca-ag-portal:gateway-api-key';
-  const route = { slot: 'official', gatewayUrl: 'https://example.com', secretRef: ref };
+  const route = { slot: 'official', gatewayUrl: 'https://example.com', secretRef: ref, generation:"v1", wireProtocol:"openai" };
   const save = data => fs.writeFileSync(config.routeStatePath, JSON.stringify(data));
   save(route);
   let calls = 0, restarts = 0, outcome;
   const mod = { exports: {} };
-  const child = {
-    execFile(exe, args, opts, done) {
+  const addon = {
+    readCredential(args) {
+      const request=JSON.parse(args);
+      if (request.secretRef!==ref) throw {code:'INVALID_TARGET'};
       ++calls;
-      assert.equal(path.win32.isAbsolute(exe), true);
-      assert.equal(opts.env.CCA_CRED_TARGET, ref);
-      assert.equal(opts.windowsHide, true);
-      assert.equal(opts.timeout, 15000);
+      assert.equal(path.win32.isAbsolute(config.balanceHelper[0]), true);
+      assert.deepEqual(request,{secretRef:ref, generation:"v1", gatewayUrl:route.gatewayUrl, wireProtocol:"openai"});
       assert.equal(args.includes('fixture-only'), false);
       const [error, value] = outcome;
-      setImmediate(() => done(error, value));
+      if (error) throw error;
+      return value;
     },
-    execFileSync() { assert.fail('interactive switch must not block Electron'); },
   };
+  const bytes=Buffer.from("mock addon");
+  const digest=require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+  config.balanceHelper=['C:/fixture/portal-'+digest+'.node',digest];
+  let processLoads=0;
   const source = loadPortalMainSource('../crates/adapters/antigravity/src/portal/main.cjs');
   require('node:vm').runInNewContext(source, {
     module: mod, process: { platform: 'win32', env: {} }, URL,
-    require: name => name.endsWith('child_process') ? child : require(name),
+    require: name => {
+      if (name.endsWith('child_process')) { ++processLoads; assert.fail('must not spawn PowerShell'); }
+      if (name===config.balanceHelper[0]) return addon;
+      if (name==='fs' || name==='node:fs') return {...fs,
+        lstatSync:(file,...args)=>file===config.balanceHelper[0] ? {isFile:()=>true} : fs.lstatSync(file,...args),
+        readFileSync:(file,...args)=>file===config.balanceHelper[0] ? bytes : fs.readFileSync(file,...args),
+      };
+      return require(name);
+    },
   });
   const serviceEnv = {};
   const runtime = mod.exports.createRuntime({
@@ -1553,7 +1624,7 @@ test('Antigravity switch distinguishes Windows preflight outcomes and never comm
     },
   });
   for (const [error, value, code] of [
-    [{ killed: true }, 'fixture-only', 'secret_timeout'],
+    [{ code:'ETIMEDOUT' }, 'fixture-only', 'secret_timeout'],
     [{ code: 2 }, 'fixture-only', 'secret_read_failed'],
     [null, 'bad\ninput', 'secret_read_failed'],
   ]) {
@@ -1587,14 +1658,15 @@ test('Antigravity switch distinguishes Windows preflight outcomes and never comm
   assert.equal(restarts, 2);
   assert.deepEqual(serviceEnv, {});
   assert.equal(JSON.parse(fs.readFileSync(config.routeStatePath)).slot, 'official');
-  assert.equal(calls, 5, 'neither a duplicate click nor returning to official should re-read the key');
+  assert.equal(calls, 6, 'the native call rechecks the generation at injection, never on duplicate click or official');
   outcome = [null, ''];
-  assert.equal((await runtime.switchRoute('provider')).ok, true);
-  assert.equal(serviceEnv.AGY_LLM_GATEWAY_URL, route.gatewayUrl);
+  assert.equal((await runtime.switchRoute('provider')).error, 'secret_missing');
+  assert.equal(serviceEnv.AGY_LLM_GATEWAY_URL, undefined);
   assert.equal(serviceEnv.AGY_LLM_GATEWAY_API_KEY, undefined);
-  assert.equal((await runtime.querySnapshot()).keyStatus, 'missing');
+  assert.equal((await runtime.querySnapshot()).keyStatus, 'official');
   assert.equal((await runtime.switchRoute('official')).ok, true);
-  assert.equal(calls, 6);
+  assert.equal(calls, 7);
+  assert.equal(processLoads, 0);
 });
 
 test('Antigravity direct balance requests also send plugin tags to the HTTPS origin', async t => {

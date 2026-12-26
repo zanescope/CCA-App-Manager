@@ -177,19 +177,19 @@ test("Regular menu preserves both buttons and only permits settled routes to swi
   for (const [slot, configured, keyStatus, badge, expected, enabled] of [
     ["official", false, "", "未配置", "官方订阅", false],
     ["official", true, "", "未启用", "官方订阅", true],
-    ["provider", true, "valid", "使用中", "LampAPI 网关", true],
-    ["provider", true, "unverified", "使用中", "LampAPI 网关（未验证）", true],
-    ["provider", false, "missing", "密钥无效", "LampAPI 网关（不可用）", true],
-    ["provider", true, "invalid", "密钥无效", "LampAPI 网关（不可用）", true],
+    ["provider", true, "valid", "使用中", "Fixture 网关", true],
+    ["provider", true, "unverified", "使用中", "Fixture 网关（未验证）", true],
+    ["provider", false, "missing", "密钥无效", "Fixture 网关（不可用）", true],
+    ["provider", true, "invalid", "密钥无效", "Fixture 网关（不可用）", true],
     ["unknown", true, "invalid", "线路未知", "—", false],
     ["official", true, "missing", "未启用", "官方订阅", true],
     ["official", true, "invalid", "未启用", "官方订阅", true],
     ["official", false, "invalid", "未配置", "官方订阅", false],
-    ["provider", false, "unverified", "线路未知", "LampAPI 网关（未验证）", true],
+    ["provider", false, "unverified", "线路未知", "Fixture 网关（未验证）", true],
     ["unknown", true, "", "线路未知", "—", false],
   ]) {
-    const state = route({ slot, configured, keyStatus, brand: "LampAPI" });
-    api.render({ ...state, brandName: "LampAPI", actions: regularActions(), errorText: "查看操作详情" });
+    const state = route({ slot, configured, keyStatus, brand: "Fixture" });
+    api.render({ ...state, brandName: "Fixture", actions: regularActions(), errorText: "查看操作详情" });
     assert.equal(panel.querySelector(".badge").textContent, badge);
     assert.equal(panel.querySelector(".badge").dataset.state === "invalid", badge === "密钥无效");
     assert.equal(panel.querySelector(".badge").hidden, false);
@@ -222,7 +222,7 @@ for (const client of ["codex", "claude", "antigravity"]) {
     });
     win.happyDOM.setViewport({ width: 1200, height: 800 });
     api.openPopover();
-    api.render({ brandName:"LampAPI", activeSlot:"official", gatewayState:"standby", canEditKey:true, actions:regularActions() });
+    api.render({ brandName:"Fixture", activeSlot:"official", gatewayState:"standby", canEditKey:true, actions:regularActions() });
     const click = selector => trustedClick(win, panel.querySelector(selector));
     click(".gear");
     await new Promise(resolve => setImmediate(resolve));
@@ -288,7 +288,7 @@ for (const client of ["codex", "claude", "antigravity"]) {
       await new Promise(resolve => setImmediate(resolve));
     };
     api.openPopover();
-    api.render({brandName:"LampAPI",activeSlot:"provider",gatewayState:"active",canEditKey:true,actions:regularActions()});
+    api.render({brandName:"Fixture",activeSlot:"provider",gatewayState:"active",canEditKey:true,actions:regularActions()});
     await click(".gear");
     await click(".edit-models");
     assert.equal(panel.querySelector(".model-form select"), null);
@@ -327,7 +327,7 @@ for (const client of ["codex", "claude", "antigravity"]) {
     const tick = () => new Promise(resolve => setImmediate(resolve));
     const click = selector => trustedClick(win, panel.querySelector(selector));
     api.openPopover();
-    api.render({ brandName:"LampAPI", activeSlot:"official", gatewayState:"unconfigured", canEditKey:true, actions:regularActions() });
+    api.render({ brandName:"Fixture", activeSlot:"official", gatewayState:"unconfigured", canEditKey:true, actions:regularActions() });
     click(".gear");
     await tick();
     click(".edit-models");
@@ -355,6 +355,48 @@ for (const client of ["codex", "claude", "antigravity"]) {
   });
 }
 
+test("failed simultaneous key and model edit never retries using the saved key", async t => {
+  for (const picker of [true, false]) {
+    const calls = [];
+    const { api, panel, win } = await mountWidget(t, {
+      keyClient: "codex",
+      onEditKey: async (_, data) => {
+        if (!data) return { ticket: "ticket", models: { model:"old" }, picker };
+        if (data.op === "models") return ["old","new"];
+        calls.push([data.key, data.models.model]);
+        return calls.length === 1 ? "unverified" : "replaced";
+      },
+      onRefresh: () => {},
+    });
+    const click = async selector => {
+      trustedClick(win, panel.querySelector(selector));
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    api.openPopover();
+    api.render({activeSlot:"provider",gatewayState:"active",canEditKey:true,actions:regularActions()});
+    await click(".gear");
+    const key = win.__testField.querySelector("input");
+    const type = () => {
+      key.value = "fixture-new";
+      key.dispatchEvent(new win.Event("input", {bubbles:true}));
+    };
+    type();
+    await click(".edit-models");
+    const model = panel.querySelector(picker ? ".model-form select" : ".model-form input");
+    model.value = "new";
+    model.dispatchEvent(new win.Event(picker ? "change" : "input", {bubbles:true}));
+    await click(".model-footer button");
+    assert.deepEqual(calls,[["fixture-new","new"]]);
+    assert.equal(key.value, "");
+    assert.equal(panel.querySelector(".key-page .primary").disabled, true);
+    await click(".key-page .primary");
+    assert.equal(calls.length, 1);
+    type();
+    await click(".key-page .primary");
+    assert.deepEqual(calls,[["fixture-new","new"],["fixture-new","new"]]);
+  }
+});
+
 test("Antigravity group picker saves a launch model without changing a live key", async t => {
   const calls=[];
   let hint;
@@ -370,7 +412,7 @@ test("Antigravity group picker saves a launch model without changing a live key"
   });
   const route=vm.runInNewContext(widgetSrc+"\nccaPortalRoute");
   win.happyDOM.setViewport({width:1200,height:800});
-  api.render({...route({slot:"provider",configured:true,keyStatus:"valid",brand:"LampAPI"}),
+  api.render({...route({slot:"provider",configured:true,keyStatus:"valid",brand:"Fixture"}),
     canEditKey:true,actions:regularActions()});
   api.openPopover();
   trustedClick(win,panel.querySelector(".gear"));
@@ -429,7 +471,7 @@ test("settings use the same inline editor in each state and never submit on badg
     ["official",false,"","setup"],["official",true,"","standby"],["provider",true,"valid","replace"],
     ["provider",true,"invalid","replace"],["provider",false,"missing","replace"],["unknown",true,"",null],
   ]) {
-    const view = { ...route({slot,configured,keyStatus,brand:"LampAPI"}), actions:regularActions() };
+    const view = { ...route({slot,configured,keyStatus,brand:"Fixture"}), actions:regularActions() };
     api.render(view);
     assert.equal(gear.disabled,true);
     api.render({...view,canEditKey:true});
@@ -696,13 +738,13 @@ test("A broken gateway hides cached credit, late replies, tooltips and reveal co
   const { api, panel } = await mountWidget(t, { onOpenAction: () => {} });
   const route = vm.runInNewContext(widgetSrc + "\nccaPortalRoute");
   for (const keyStatus of ["missing", "invalid"]) {
-    api.render({ ...route({ slot: "official", configured: true, brand: "LampAPI", keyStatus }),
+    api.render({ ...route({ slot: "official", configured: true, brand: "Fixture", keyStatus }),
       actions: regularActions(), showBalance: true, savedBalance: true, amountMasked: false, remainingText: "¥12.34" });
     assert.equal(panel.querySelector(".badge").textContent, "未启用");
     assert.doesNotMatch(panel.innerHTML, /12\.34/);
     for (const layout of [{ actions: regularActions() }, { actions: regularActions(), separateBalance: true }, { actions: [] }]) {
       const render = (status, amount) => api.render({
-        ...layout, ...route({ slot: "provider", configured: true, brand: "LampAPI", keyStatus: status }),
+        ...layout, ...route({ slot: "provider", configured: true, brand: "Fixture", keyStatus: status }),
         showBalance: true, savedBalance: true, amountMasked: false, canToggleMask: true,
         remainingText: amount, balanceText: "剩余额度：" + amount, balanceUpdatedAt: Date.now(),
         usageDisplay: "今日 ¥3.20", keyName: "团队 A",

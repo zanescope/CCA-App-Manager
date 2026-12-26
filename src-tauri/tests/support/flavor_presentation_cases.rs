@@ -103,6 +103,31 @@ fn available_model_picker_requires_the_native_key_probe_and_defaults_to_input() 
 }
 
 #[test]
+fn native_model_discovery_is_an_independent_build_opt_in_bound_to_key_validation() {
+    let mut source = configured();
+    source["allowedEndpointHosts"] = json!(["portal.example"]);
+    let compile = |source: &Value| {
+        flavor_config::compile(Some(&serde_json::to_vec(source).unwrap()), None, |_| {
+            Err("fixture has no image")
+        })
+    };
+    let default = compile(&source).unwrap();
+    source["clientPortal"]["managedModelDiscovery"] = json!(true);
+    assert!(compile(&source).is_err());
+    source["clientPortal"]["keyValidation"]["endpointUrl"] =
+        json!("https://portal.example/v1/models");
+    let enabled = compile(&source).unwrap();
+    assert_eq!(enabled.public, default.public);
+    assert!(!enabled.account.available_models);
+    assert_eq!(
+        serde_json::to_value(enabled.account).unwrap()["managed_model_discovery"],
+        true
+    );
+    source["clientPortal"]["keyValidation"]["enabled"] = json!(false);
+    assert!(compile(&source).is_err());
+}
+
+#[test]
 fn codex_native_sidebar_can_use_only_an_authorized_key_probe() {
     let mut source = configured();
     source["allowedEndpointHosts"] = json!(["portal.example"]);

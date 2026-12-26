@@ -1869,6 +1869,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       if (!edit || edit.review || edit.saving || !edit.ticket || submit.disabled || keyPage.classList.contains("models") !== fromModels || keyMode(latestView) !== edit.mode) return;
       edit.error = "";
       edit.saving = true;
+      const replacingKey = input.value !== "";
       let result;
       try {
         const pending = adapter.onEditKey(edit.mode, { ticket: edit.ticket, key: input.value,
@@ -1898,11 +1899,11 @@ function createCcaUnifiedPortalWidget(adapter) {
       }
       if (!["saved","replaced","reload"].includes(result)) {
         if (fromModels) closeModels();
-        if (result === "invalid") edit.requireKey = true;
+        if (result === "invalid" || replacingKey) edit.requireKey = true;
         edit.error = result === "invalid-model" ? "请核对模型或隐私设置。"
           : result === "invalid" ? "密钥无效，请重新输入。"
           : result === "denied" ? "无分组权限，请核对分组或更换密钥。"
-          : result === "unverified" ? "暂时无法验证，请稍后重试。"
+          : result === "unverified" ? (replacingKey ? "暂时无法验证，请重新输入密钥后稍后重试。" : "暂时无法验证，请稍后重试。")
           : result === "changed" ? "配置已变化，请返回并刷新。" : "未能确认结果，请返回并刷新。";
         if (!["invalid", "denied", "unverified", "invalid-model"].includes(result)) edit.ticket = null;
         updateKeyPage();

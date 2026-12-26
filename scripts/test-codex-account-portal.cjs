@@ -140,12 +140,16 @@ async function savedBalanceMainFixture(home, fileSystem, catalog) {
         close: async () => {},
       }),
     },
-    'node:fs': fileSystem || {},
+    'node:fs': catalog?.exchange ? {
+      ...fileSystem, lstatSync:name=>name===exe ? {isFile:()=>true} : fileSystem.lstatSync(name),
+      readFileSync:name=>name===exe ? bytes : fileSystem.readFileSync(name),
+    } : fileSystem || {},
+    [exe]:{exchange:input=>JSON.stringify(catalog.exchange(JSON.parse(input)))},
     'node:worker_threads': { Worker: class extends require('node:events').EventEmitter {
       constructor(script, { workerData }) {
         super();
         const parentPort = {
-          postMessage: value => Promise.resolve(value ? state.result : null)
+          postMessage: value => Promise.resolve(catalog?.exchange ? value : value ? state.result : null)
             .then(result => this.emit('message', result)),
         };
         vm.runInNewContext(script, { require: id => {
@@ -157,6 +161,7 @@ async function savedBalanceMainFixture(home, fileSystem, catalog) {
             const request = JSON.parse(input);
             calls.push([id, request.portalClient, request.action]);
             state.reasons.push(request.reason);
+            if (catalog?.exchange) return JSON.stringify(catalog.exchange(request));
             return JSON.stringify({ pending: true });
           } };
         } });
@@ -178,12 +183,76 @@ async function savedBalanceMainFixture(home, fileSystem, catalog) {
   state.local = catalog?.local;
   module.exports.install(() => state.local ?? null, {
     validation: 'https://api.fixture.test/v1/models', balance: 'https://api.fixture.test/balance',
-    ...(catalog && {brandName:'LampAPI', validation:'https://lampapi.com/v1/models', balance:'https://lampapi.com/balance'}),
+    ...(catalog && {brandName:'Fixture', validation:'https://models.example.test/v1/models', balance:'https://models.example.test/balance'}),
     balanceHelper: [exe, digest],
-  });
+    managedModelDiscovery:Boolean(catalog),
+    ...catalog?.policy,
+  }, catalog?.request);
   const read = (...extra) => handler(event, 'saved-balance', ...extra);
   return { calls, exe, state, read, handler, event, installModelHost:module.exports.installModelHost };
 }
+
+test('Codex confirms applied and resumed credentials against the reloaded local app-server', async ()=>{
+  for (const startup of [false,true]) for (const stale of [false,true]) {
+    const expected='replaced-key', current='previous-key';
+    let key=current, restarts=0;
+    const model='codex-test', gateway='https://models.example.test/v1';
+    const ack=Promise.withResolvers();
+    const local={
+      getConnectionState:()=> 'connected',
+      restart:async ({intent})=>{
+        assert.equal(intent,'restart');
+        restarts++;
+        if (!stale) key=expected;
+      },
+      async sendAppServerRequest(method) {
+        if (method==='modelProvider/list') return {defaultProviderId:'cca_managed'};
+        assert.equal(method,'config/read');
+        return {config:{model,model_provider:'cca_managed',model_providers:{cca_managed:{
+          wire_api:'responses',base_url:gateway,requires_openai_auth:false,experimental_bearer_token:key,
+        }}}};
+      },
+    };
+    const exchange = request=>{
+      if (request.action==='resume') return startup ? "replaced" : "deferred";
+      if (request.action==='acknowledge') {
+        const digest=require("node:crypto").createHash("sha256").update([gateway,model,expected].join("\0")).digest("hex");
+        assert.equal(JSON.stringify(request).includes(expected),false);
+        const valid=request.route.fingerprint===digest;
+        ack.resolve(valid);
+        return valid;
+      }
+      if (request.reason==='review') return {revision:'b'.repeat(64)};
+      if (request.operation==='apply') return 'replaced';
+      return null;
+    };
+    const {handler,event}=await savedBalanceMainFixture(null,require('node:fs'),{local,exchange});
+    if (!startup) {
+      const {ticket}=await handler(event,'edit-key','replace',{op:'review'});
+      const result=await handler(event,'edit-key','replace',{op:'apply',ticket});
+      assert.equal(result,stale ? "reload" : "replaced");
+    }
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(restarts,1);
+    assert.equal(await ack.promise,!stale);
+  }
+});
+
+test('Codex recognizes a managed local HTTP route without verifying it or polling the saved balance', async ()=>{
+  const provider={wire_api:'responses',base_url:' HTTP://localhost:80/v1 ',requires_openai_auth:false,
+    experimental_bearer_token:'local'};
+  const config={model_provider:'cca_managed',model_providers:{cca_managed:provider}};
+  const local={getConnectionState:()=> 'connected',sendAppServerRequest:async()=>({config})};
+  const {event,handler,read,calls}=await savedBalanceMainFixture(null,require('node:fs'),{
+    local,policy:{allowCustomEndpoints:true}});
+  const account = await handler(event,'account');
+  assert.equal(account.mode,'provider');
+  assert.equal(account.localGateway,true);
+  assert.equal(await read('auto'),null);
+  assert.equal(calls.length,0);
+  provider.base_url = 'http://2130706433:80';
+  assert.equal((await handler(event,'account')).mode,'unavailable');
+});
 
 test('split Codex uses the local host queue and encrypted user storage across partial outages',async t=>{
   const fs=require('node:fs');
@@ -192,7 +261,7 @@ test('split Codex uses the local host queue and encrypted user storage across pa
   const keys=['test-primary','test-second','test-third'];
   const ids=['gpt-6.3-astra','gemini-4-neon','claude-fable-5-2'];
   const config={model_provider:'cca_managed',model:ids[0],model_providers:{cca_managed:{
-    base_url:'https://lampapi.com/v1',wire_api:'responses',requires_openai_auth:false,experimental_bearer_token:keys[0]}}};
+    base_url:'https://models.example.test/v1',wire_api:'responses',requires_openai_auth:false,experimental_bearer_token:keys[0]}}};
   let failed=-1;
   async function boot(){
     class Desktop { prepareRequest() {} }
@@ -241,7 +310,7 @@ test('Codex native thread preparation binds grouped keys, limits and effort per 
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const primary='mock-primary',secondary='mock-secondary';
   const config={model:'gpt-6.3-astra',model_provider:'cca_managed',model_reasoning_effort:'xhigh',
-    model_providers:{cca_managed:{base_url:'https://lampapi.com/v1',wire_api:'responses',
+    model_providers:{cca_managed:{base_url:'https://models.example.test/v1',wire_api:'responses',
       requires_openai_auth:false,experimental_bearer_token:primary}}};
   const electron={app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,
     encryptString:s=>Buffer.from([...s].reverse().join('')),decryptString:b=>[...b.toString()].reverse().join('')}};
@@ -386,9 +455,26 @@ test('Codex handoff compacts on the old credential before resuming the same thre
   }
 });
 
+test('Codex managed model discovery is independent of the optional balance endpoint',async()=>{
+  const provider={base_url:'https://models.example.test/v1',wire_api:'responses',
+    requires_openai_auth:false,experimental_bearer_token:'fixture-A'};
+  for (const enabled of [false,true]) {
+    let queried=0;
+    const config={model:'gpt-5',model_provider:'cca_managed',model_providers:{cca_managed:provider}};
+    const local={getConnectionState:()=> 'connected',
+      sendAppServerRequest:async()=>({config}),sendInternalRequest:async()=>({result:{data:[]}})};
+    await savedBalanceMainFixture(null,null,{local,
+      policy:{managedModelDiscovery:enabled,balance:undefined,balanceHelper:undefined},
+      request:async()=>{queried++;return Response.json({data:[{id:'gpt-5'}]});}});
+    const list=await local.sendInternalRequest({method:'model/list',id:1,params:{}});
+    assert.equal(queried,Number(enabled));
+    assert.equal(list.result.data.length,Number(enabled));
+  }
+});
+
 test('Codex native model/list scopes both request paths to the current managed credential',async()=>{
   const native = {id:7,result:{data:[{model:'gpt-5',displayName:'Native GPT',isDefault:true}],nextCursor:null}};
-  const provider = {base_url:'https://lampapi.com/v1',wire_api:'responses',requires_openai_auth:false,
+  const provider = {base_url:'https://models.example.test/v1',wire_api:'responses',requires_openai_auth:false,
     experimental_bearer_token:'fixture-A'};
   const config = {model:'gemini-4-carbon',model_provider:'cca_managed',model_providers:{cca_managed:provider}};
   const calls = [], pending = new Map();
@@ -432,7 +518,7 @@ test('Codex native model/list scopes both request paths to the current managed c
   pending.get('7').request = {...req};
   assert.equal(local.routeIncomingMessage(native),native);
   assert.equal(await list({limit:1}),native);
-  assert.deepEqual(calls,[['https://lampapi.com/v1/models','Bearer fixture-A','error']]);
+  assert.deepEqual(calls,[['https://models.example.test/v1/models','Bearer fixture-A','error']]);
   state.now += 300001;
   assert.equal(await list({cursor:'p2'}),native);
   assert.equal(await list({modelProvider:'openai'}),native);

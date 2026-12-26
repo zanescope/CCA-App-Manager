@@ -271,15 +271,17 @@ function inspectBalance(result, format, token, newApiQuota) {
   return { successfulJson: true, fields };
 }
 
-function activeManagedRoute(config, origin, fixture) {
+function activeManagedRoute(config, origin, fixture, allowCustomEndpoints=false) {
   if (config?.model_provider !== "cca_managed" || config.profile != null) return null;
   const provider = config.model_providers?.cca_managed;
   if (provider?.wire_api !== "responses" || provider.requires_openai_auth !== false ||
       ["auth","env_key","gateway_oauth","aws","credential_file","query_params","http_headers","env_http_headers"]
         .some(field => hasValue(provider[field]))) return null;
   let base;
-  try { base = allowedUrl(provider.base_url, fixture); } catch { return null; }
+  const local = !fixture && allowCustomEndpoints && __ccaShared.localGatewayUrl(provider.base_url);
+  try { base = local ? new URL(local) : allowedUrl(provider.base_url, fixture); } catch { return null; }
   const token = provider.experimental_bearer_token;
+  if (local) return {token,baseUrl:base.href,localGateway:true};
   if (base.origin !== origin) return null;
   if (token == null || token === "") return { token: null, baseUrl: base.href };
   if (typeof token !== "string" || token.length > 8192 || !/^[A-Za-z0-9._~+\/-]+={0,4}$/.test(token)) return null;
@@ -623,7 +625,7 @@ function installThreadRoutes(local, readCatalog) {
       if (row.index || entry.private) {
         if (Object.keys(config).some(k=>/^(?:model_provider|profile|model_providers)(?:\.|$)/.test(k))) restart();
         config.model_providers = {cca_managed:{
-          name:"LampAPI",base_url:catalog.baseUrl,wire_api:"responses",requires_openai_auth:false,
+          name:"CCA-App-Manager",base_url:catalog.baseUrl,wire_api:"responses",requires_openai_auth:false,
           experimental_bearer_token:row.key,
         }};
         p.modelProvider = "cca_managed";
@@ -729,7 +731,7 @@ function installModelList(local, readCatalog) {
         })};
       }
       return {
-        id, model:id, displayName:id, description:"LampAPI", hidden:false,
+        id, model:id, displayName:id, description:"CCA-App-Manager", hidden:false,
         isDefault:id===current, inputModalities:["text"],
         defaultReasoningEffort:efforts.includes("medium") ? "medium" : efforts[0] ?? "medium",
         supportedReasoningEfforts:efforts.map(level=>({reasoningEffort:level,description:level})),
@@ -794,7 +796,7 @@ function installModelHost(local, desktop) {
   if (enabled) desktop.ccaModelReady().catch(()=>{});
 }
 
-function install(getLocalConnection, rawPolicy) {
+function install(getLocalConnection, rawPolicy, modelRequest) {
   if (rawPolicy.routeSwitch) {
     try {
       require("./cca-route-switch.cjs").install({
@@ -816,9 +818,43 @@ function install(getLocalConnection, rawPolicy) {
   const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
   const verification = __ccaShared.createRouteVerifier("codex", rawPolicy.balanceHelper, require, process.platform);
   const validation = allowedUrl(rawPolicy.validation, fixture);
-  const lamp = brandName.toLowerCase() === "lampapi" && validation.origin === "https://lampapi.com";
+  const modelOrigin = rawPolicy.managedModelDiscovery && __ccaShared.modelOrigin(validation.href);
+  const allowLocal = rawPolicy.allowCustomEndpoints === true || rawPolicy.routeSwitch?.allowCustomEndpoints === true;
+  let reloadRequired=false;
+  async function reconnectAfterEdit() {
+    const local=getLocalConnection();
+    if (typeof local?.restart!=="function") return false;
+    // No batchWrite here. The guarded native transaction has already committed
+    // the user's TOML, and the client can hold an earlier config in memory.
+    let timer;
+    const timeout = new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error("timeout")),8000);
+      timer.unref?.();
+    });
+    const verify = async () => {
+      await local.restart({intent:"restart"});
+      if (local!==getLocalConnection() || local.getConnectionState()!=="connected") return false;
+      const reply=await local.sendAppServerRequest("config/read",{includeLayers:false});
+      const config=reply?.config;
+      const active=activeManagedRoute(config,validation.origin,fixture,allowLocal);
+      if (!active?.token || !config.model || local!==getLocalConnection()) return false;
+      const catalog=await local.sendAppServerRequest("modelProvider/list",{});
+      return catalog?.defaultProviderId==="cca_managed" &&
+        await __ccaShared.confirmCodexRoute(rawPolicy.balanceHelper,require,process.platform,
+          active.baseUrl,config.model,active.token) &&
+        local===getLocalConnection() && local.getConnectionState()==="connected";
+    };
+    try { return await Promise.race([verify(),timeout]); }
+    catch { return false; }
+    finally { clearTimeout(timer); }
+  }
+  let startupReceipt;
   const editKey = __ccaShared.createKeyEditor("codex", rawPolicy.balanceHelper, require, process.platform, verification,
-    () => lamp && "responses");
+    () => modelOrigin && "responses", () => {
+      startupReceipt=Promise.resolve().then(reconnectAfterEdit).catch(()=>false).then(confirmed=>{
+        reloadRequired=!confirmed;
+      });
+    });
   let rejected = false;
   const displayedAccounts = new WeakMap();
   let credit = null;
@@ -826,6 +862,13 @@ function install(getLocalConnection, rawPolicy) {
   let attempted = -Infinity;
   async function savedBalance(event, reason, withSchedule) {
     if (!savedBalanceEnabled || await privacyHidden()) { credit = null; return null; }
+    if (allowLocal) {
+      const config = await snapshot(getLocalConnection(), AbortSignal.timeout(2500));
+      if (!config || __ccaShared.localGatewayUrl(config.model_providers?.cca_managed?.base_url)) {
+        credit = null;
+        return null;
+      }
+    }
     // Keep the throttle here so all renderer windows share the same clock,
     // including when a previous lookup failed or an old panel was destroyed.
     const interval = BALANCE_INTERVALS[reason] ?? BALANCE_INTERVALS.auto;
@@ -849,15 +892,15 @@ function install(getLocalConnection, rawPolicy) {
     return withSchedule ? __ccaShared.balanceWithSchedule(display, performance.now() - attempted) : display;
   }
   let editGroups;
-  if (savedBalanceEnabled && lamp) {
-    const router = __ccaShared.createModelRouter(require,"codex",require("electron"));
+  if (!fixture && modelOrigin) {
+    const router = __ccaShared.createModelRouter(require,"codex",require("electron"),modelRequest,validation.href,brandName);
     let local;
     try { local = getLocalConnection(); } catch { /* Native picker remains available. */ }
     async function current() {
       if (await privacyHidden()) return;
       const config = await snapshot(local, AbortSignal.timeout(2500));
       const route = activeManagedRoute(config, validation.origin, false);
-      if (route?.token && /^https:\/\/lampapi\.com(?:\/v1)?\/?$/.test(route.baseUrl))
+      if (route?.token && __ccaShared.isManagedBase(route.baseUrl,modelOrigin))
         return {...route,protocol:"responses",selected:config.model,limit:config.model_context_window,effort:config.model_reasoning_effort};
     }
     async function readCatalog() {
@@ -1022,6 +1065,11 @@ function install(getLocalConnection, rawPolicy) {
   ipcMain.handle(channel, async (event, action, ...extra) => {
     try {
       if (!trustedWindow(event)) return unavailable();
+      if (startupReceipt) {
+        await startupReceipt;
+        startupReceipt = null;
+        if (!trustedWindow(event)) return unavailable();
+      }
       if (action === "groups" && editGroups) return editGroups(event,extra[0]);
       if (action === "edit-key" && savedBalanceEnabled && extra.length === 2) {
         return editKey(extra[0], () => trustedWindow(event), async result => {
@@ -1030,6 +1078,10 @@ function install(getLocalConnection, rawPolicy) {
           verification.reset();
           rejected = false;
           credit = null;
+          if (extra[0]==="replace" && result==="replaced") {
+            reloadRequired=!await reconnectAfterEdit();
+            if (reloadRequired) result="reload";
+          }
           routes.notify();
           return result;
         }, event.sender, extra[1]);
@@ -1060,6 +1112,7 @@ function install(getLocalConnection, rawPolicy) {
       }
       if (action === "display") return await displayState(event);
       if (action !== "account" || running) return unavailable();
+      if (reloadRequired) return unavailable("reload");
       displayed.delete(event.sender);
       // File events reach all windows together. Local-only reads do not use
       // the shared credential probe session.
@@ -1076,7 +1129,12 @@ function install(getLocalConnection, rawPolicy) {
           config = null;
         }
         if (!trustedWindow(event)) return unavailable();
-        const scoped = activeManagedRoute(config, validation.origin, fixture);
+        const scoped = activeManagedRoute(config, validation.origin, fixture, allowLocal);
+        if (scoped?.localGateway) {
+          credit = session = accountEvidence = null;
+          rejected = false;
+          return {mode:"provider",localGateway:true,hidden:true,keyStatus:scoped.token ? "unverified" : "missing"};
+        }
         if (!scoped?.token) {
           session = undefined;
           if (scoped) {

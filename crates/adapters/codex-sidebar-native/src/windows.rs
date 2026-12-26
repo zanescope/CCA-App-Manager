@@ -230,6 +230,29 @@ unsafe extern "C" fn handle_request(env: Handle, info: Handle) -> Handle {
     }
 }
 
+unsafe extern "C" fn read_credential(env: Handle, info: Handle) -> Handle {
+    let result = std::panic::catch_unwind(|| {
+        let input = unsafe { read_request(env, info) }?;
+        let route: connections::vault::GatewayCredential = serde_json::from_slice(&input).ok()?;
+        let flavor = crate::portal::antigravity_credential_flavor()?;
+        route.read(&flavor).ok()
+    })
+    .ok()
+    .flatten();
+    let key = result
+        .as_ref()
+        .map_or(&[][..], connections::SecretBytes::as_slice);
+    let mut value = ptr::null_mut();
+    // The JS engine copies the UTF-8 bytes. The native allocation is zeroized on return.
+    if unsafe { napi_create_string_utf8(env, key.as_ptr().cast(), key.len(), &mut value) }
+        == NAPI_OK
+    {
+        value
+    } else {
+        ptr::null_mut()
+    }
+}
+
 #[no_mangle]
 extern "C" fn node_api_module_get_api_version_v1() -> c_int {
     8
@@ -237,23 +260,26 @@ extern "C" fn node_api_module_get_api_version_v1() -> c_int {
 
 #[no_mangle]
 unsafe extern "C" fn napi_register_module_v1(env: Handle, exports: Handle) -> Handle {
-    let name = c"exchange";
-    let mut function = ptr::null_mut();
-    // The loader supplies a live environment and exports object.
-    if unsafe {
-        napi_create_function(
-            env,
-            name.as_ptr(),
-            name.count_bytes(),
-            handle_request,
-            ptr::null_mut(),
-            &mut function,
-        )
-    } == NAPI_OK
-        && unsafe { napi_set_named_property(env, exports, name.as_ptr(), function) } == NAPI_OK
-    {
-        exports
-    } else {
-        ptr::null_mut()
+    for (name, callback) in [
+        (c"exchange", handle_request as Callback),
+        (c"readCredential", read_credential as Callback),
+    ] {
+        let mut function = ptr::null_mut();
+        // The loader supplies a live environment and exports object.
+        if unsafe {
+            napi_create_function(
+                env,
+                name.as_ptr(),
+                name.count_bytes(),
+                callback,
+                ptr::null_mut(),
+                &mut function,
+            )
+        } != NAPI_OK
+            || unsafe { napi_set_named_property(env, exports, name.as_ptr(), function) } != NAPI_OK
+        {
+            return ptr::null_mut();
+        }
     }
+    exports
 }
