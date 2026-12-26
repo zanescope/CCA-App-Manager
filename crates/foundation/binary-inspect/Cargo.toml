@@ -1,0 +1,9 @@
+[package]
+name = "binary-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bounded read-only parsing of native images and Electron fuse wires."
+
+[dependencies]
+memchr = "2"

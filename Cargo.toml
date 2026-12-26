@@ -4,6 +4,7 @@ members = [
     "src-tauri",
     "crates/foundation/tx-engine",
     "crates/foundation/fs-guard",
+    "crates/foundation/binary-inspect",
     "crates/foundation/endpoint-policy",
     "crates/foundation/http-transport",
     "crates/foundation/privacy-redact",
@@ -14,6 +15,7 @@ members = [
     "crates/engines/connections",
     "crates/engines/verifier",
     "crates/adapters/codex",
+    "crates/adapters/shared",
     "crates/adapters/codex-launcher",
     "crates/adapters/codex-sidebar-native",
     "crates/adapters/claude",
@@ -29,6 +31,8 @@ authors = ["CCA-App-Manager Contributors"]
 repository = "https://github.com/zanescope/CCA-App-Manager"
 
 [workspace.dependencies]
+adapter-shared = { path = "crates/adapters/shared" }
+binary-inspect = { path = "crates/foundation/binary-inspect" }
 endpoint-policy = { path = "crates/foundation/endpoint-policy" }
 fs-guard = { path = "crates/foundation/fs-guard" }
 # Serde aliases and deny_unknown_fields constrain input only. Keep serde-compat

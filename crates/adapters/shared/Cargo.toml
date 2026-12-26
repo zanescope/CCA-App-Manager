@@ -1,0 +1,13 @@
+[package]
+name = "adapter-shared"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared desktop adapter policy, sentinel and portable launcher rules."
+
+[dependencies]
+directories.workspace = true
+fs-guard.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
