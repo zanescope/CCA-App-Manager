@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { balanceText, useBalanceRequest } from "../../shared/BalanceReadout";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { getClientPortalStatus, type PortalClient } from "../../shared/ipc";
 import { watchBalanceVisibility } from "./balanceVisibility";
 import { portalBusyKey } from "./clientIdentity";
 
 export type PortalStatusResult = Awaited<ReturnType<typeof getClientPortalStatus>>;
-const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 
 type Props = {
   client: PortalClient;
@@ -24,34 +24,14 @@ export function ClientPortalStatus({
   onStatusChange,
   extraActions,
 }: Props) {
-  const [status, setStatus] = useState<PortalStatusResult | null>(null);
-  const [reading, setReading] = useState(true);
   const [visible, setVisible] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
   const active = useRef(false);
-  const pending = useRef<symbol | null>(null);
-  const onStatusChangeRef = useRef(onStatusChange);
-  onStatusChangeRef.current = onStatusChange;
-
-  const read = useCallback(async (manual: boolean) => {
-    if (!active.current || pending.current) return;
-    const request = Symbol();
-    pending.current = request;
-    setReading(true);
-    setStatus(null);
-    onStatusChangeRef.current?.(null);
-    let result: PortalStatusResult | null;
-    try {
-      result = await getClientPortalStatus(client, manual);
-    } catch {
-      result = null;
-    }
-    if (pending.current !== request) return;
-    pending.current = null;
-    setStatus(result);
-    onStatusChangeRef.current?.(result);
-    setReading(false);
-  }, [client]);
+  const { snapshot, read, clear } = useBalanceRequest<PortalStatusResult>(
+    client, manual => getClientPortalStatus(client, manual), { onChange: onStatusChange },
+  );
+  const status = snapshot?.value ?? null;
+  const reading = snapshot?.reading ?? visible;
 
   useEffect(() => {
     let subscribed = true;
@@ -60,10 +40,7 @@ export function ClientPortalStatus({
       active.current = foreground;
       setVisible(foreground);
       if (!foreground) {
-        pending.current = null;
-        setReading(false);
-        setStatus(null);
-        onStatusChangeRef.current?.(null);
+        clear();
         return;
       }
       queueMicrotask(() => { if (subscribed && active.current) void read(false); });
@@ -72,18 +49,11 @@ export function ClientPortalStatus({
       subscribed = false;
       stop();
       active.current = false;
-      pending.current = null;
-    };
-  }, [read]);
 
-  let summary = "余额查询失败";
-  if (!visible) summary = "余额已隐藏";
-  else if (reading) summary = "正在查询服务商状态…";
-  else if (status?.mode === "official") summary = "当前使用官方订阅";
-  else if (status?.mode === "invalidKey") summary = "服务商密钥未生效";
-  else if (status?.mode === "live" && typeof status.balanceCny === "number" && Number.isFinite(status.balanceCny)) {
-    summary = privacyMode ? "余额已隐藏" : `实时余额 ${currency.format(status.balanceCny)}${status.lowBalance ? "（余额较低）" : ""}`;
-  }
+    };
+  }, [read, clear]);
+
+  const summary = visible ? balanceText({ kind: "portal", status }, privacyMode, reading) : "余额已隐藏";
 
   return (
     <div ref={panel} className="portal-status" aria-label="服务商状态">
@@ -108,7 +78,7 @@ export function ClientPortalStatus({
             disabled={disabled}
             onAction={async () => {
               await onHomepage();
-              await read(false);
+              if (active.current) await read(false);
             }}
           >
             {status.homepageLabel}

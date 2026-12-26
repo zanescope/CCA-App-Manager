@@ -1,45 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PortalAccountStatus } from "../shared/ipc/generated";
 import { localPortal, readPrivacy, type LocalPortalContext } from "./ipc";
 
-const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
-
-function balanceText(status: PortalAccountStatus | null, hidden: boolean) {
-  if (status?.mode === "official") return "当前使用官方订阅";
-  if (status?.mode !== "live") return "余额查询失败";
-  if (hidden) return "余额已隐藏";
-  return typeof status.balanceCny === "number" && Number.isFinite(status.balanceCny)
-    ? `${currency.format(status.balanceCny)}${status.lowBalance ? "（余额较低）" : ""}` : "余额查询失败";
-}
+import { balanceText, useBalanceRequest } from "../shared/BalanceReadout";
 
 export function AccountWindow({ context, hidden }: { context: LocalPortalContext; hidden: boolean }) {
-  const [status, setStatus] = useState<PortalAccountStatus | null>(null);
-  const [reading, setReading] = useState(true);
-  const [masked, setMasked] = useState(true);
+  const { snapshot, read } = useBalanceRequest<{ status: PortalAccountStatus | null; masked: boolean }>(
+    JSON.stringify([context.client, hidden]),
+    async (manual, current) => {
+      const next = await localPortal.status(manual);
+      if (!current()) return null;
+      const masked = hidden || (next?.mode === "live" && await readPrivacy());
+      return { masked, status: next && masked ? { ...next, balanceCny: null, lowBalance: false } : next };
+    },
+  );
+  const { status, masked } = snapshot?.value ?? { status: null, masked: true };
+  const reading = snapshot?.reading ?? true;
   const [openError, setOpenError] = useState(false);
   const [opening, setOpening] = useState(false);
   const openInFlight = useRef(false);
-  const request = useRef(0);
   const mounted = useRef(false);
-
-  const read = useCallback(async (manual: boolean) => {
-    const id = ++request.current;
-    setReading(true);
-    setStatus(null);
-    setMasked(true);
-    const next = await localPortal.status(manual).catch(() => null);
-    if (request.current !== id) return;
-    const mask = hidden || (next?.mode === "live" && await readPrivacy());
-    if (request.current !== id) return;
-    setMasked(mask);
-    setStatus(next && mask ? { ...next, balanceCny: null, lowBalance: false } : next);
-    setReading(false);
-  }, [hidden]);
 
   useEffect(() => {
     mounted.current = true;
     void read(false);
-    return () => { mounted.current = false; ++request.current; };
+    return () => { mounted.current = false; };
   }, [read]);
 
   async function open(id: string) {
@@ -63,7 +48,7 @@ export function AccountWindow({ context, hidden }: { context: LocalPortalContext
   const invalid = status?.mode === "invalidKey";
   return <>
     <section aria-label="账户状态" className="panel">
-      <h2>{reading ? "正在查询服务商状态…" : balanceText(status, hidden || masked)}</h2>
+      <h2>{balanceText({ kind: "window", status }, hidden || masked, reading)}</h2>
       {!reading && status?.mode !== "official" && <p role="status">{
         invalid ? "服务商密钥已确认无效" : status?.keyStatus === "valid" ? "服务商密钥已验证" : "服务商密钥暂未核验"
       }</p>}

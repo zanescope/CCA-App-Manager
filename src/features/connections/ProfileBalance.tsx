@@ -1,3 +1,4 @@
+import { balanceText, useBalanceRequest } from "../../shared/BalanceReadout";
 import { useEffect, useRef, useState } from "react";
 import { queryProfileBalance } from "../../shared/ipc";
 import { EyeIcon, EyeOffIcon, RefreshIcon } from "../../ui/Icons";
@@ -17,67 +18,41 @@ export function ProfileBalance({
   masked: boolean;
   onMask: (masked: boolean) => void;
 }) {
-  const [amount, setAmount] = useState<number | null>(null);
-  const [state, setState] = useState<"hidden" | "reading" | "ready" | "failed">("hidden");
   const [cooling, setCooling] = useState(false);
-  const refresh = useRef<(() => void) | null>(null);
-
+  const cooldown = useRef<number | undefined>(undefined);
+  const { snapshot, read, clear } = useBalanceRequest<number>(
+    JSON.stringify([client, id, masked]),
+    async manual => {
+      const value = await (manual ? queryProfileBalance(client, id, true) : queryProfileBalance(client, id));
+      return typeof value === "number" && Number.isFinite(value) ? value : null;
+    },
+    { retainOnFailure: true },
+  );
   useEffect(() => {
-    if (masked) {
-      setAmount(null);
-      setState("hidden");
-      return;
-    }
     let active = true;
-    let reading = false;
-    let cooldown: number | undefined;
-
-    async function read(manual = false) {
-      if (!active || reading || (manual && cooldown !== undefined)) return;
-      if (manual) {
-        setCooling(true);
-        cooldown = window.setTimeout(() => {
-          cooldown = undefined;
-          setCooling(false);
-        }, MANUAL_BALANCE_INTERVAL_MS);
-      }
-      reading = true;
-      setState("reading");
-      // The native cache resolves the current credential. Only an explicit click forces a refresh.
-      const next = await (manual ? queryProfileBalance(client, id, true) : queryProfileBalance(client, id))
-        .catch(() => null);
-      if (!active) return;
-      reading = false;
-      if (typeof next === "number" && Number.isFinite(next)) {
-        setAmount(next);
-        setState("ready");
-      } else {
-        // Only a refresh of this same visible profile can retain a prior amount.
-        setState("failed");
-      }
-    }
-
-    refresh.current = () => void read(true);
     setCooling(false);
-    // Defer past Strict Mode's immediate setup/cleanup pair.
-    void Promise.resolve().then(() => read());
+    if (masked) clear();
+    else queueMicrotask(() => { if (active) void read(false); });
     return () => {
       active = false;
-      refresh.current = null;
-      window.clearTimeout(cooldown);
+      window.clearTimeout(cooldown.current);
+      cooldown.current = undefined;
     };
-  }, [client, id, masked]);
+  }, [read, clear, masked]);
 
-  const hidden = masked || state === "hidden";
-  const reading = state === "reading";
-  const failed = state === "failed";
-  const label = hidden
-    ? "余额已隐藏"
-    : amount !== null
-      ? (failed ? "上次 ¥" : "余额 ¥") + amount.toFixed(2)
-      : failed
-        ? "余额查询失败"
-        : "余额查询中…";
+  const hidden = masked || !snapshot;
+  const reading = snapshot?.reading ?? false;
+  const failed = snapshot?.failed ?? false;
+  const label = balanceText({ kind: "profile", amount: snapshot?.value ?? null, failed }, hidden, reading);
+  function refresh() {
+    if (hidden || reading || cooldown.current !== undefined) return;
+    setCooling(true);
+    cooldown.current = window.setTimeout(() => {
+      cooldown.current = undefined;
+      setCooling(false);
+    }, MANUAL_BALANCE_INTERVAL_MS);
+    void read(true);
+  }
   const retry = failed ? "重试查询余额" : "刷新余额";
   return (
     <span
@@ -113,7 +88,7 @@ export function ProfileBalance({
                   ? "未能更新余额，点击重试"
                   : "刷新余额"
         }
-        onClick={() => refresh.current?.()}
+        onClick={refresh}
       >
         <RefreshIcon />
       </button>
