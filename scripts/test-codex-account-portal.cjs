@@ -1999,3 +1999,49 @@ test('Codex popover keeps a fresh balance on open without a duplicate request an
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(panel.classList.contains('open'), false);
 });
+
+test('Codex queued model lists expire before delivery on route or privacy changes', async()=>{
+  const request={method:'model/list',id:117,params:{}};
+  const native={id:117,result:{data:[],nextCursor:null}};
+  let pending,changed,epoch=1;
+  const home=path.resolve('fixture-codex-home');
+  const files={
+    lstatSync(file){
+      const name=path.basename(file);
+      if(name==='privacy-display.guard' || !['config.toml','auth.json','privacy-mode.json'].includes(name))
+        throw Object.assign(new Error('missing'),{code:'ENOENT'});
+      return {isFile:()=>true,ino:1,size:5,mtimeNs:name===changed?epoch:1};
+    },
+    existsSync:()=>false,
+  };
+  const config={model:'gpt-5',model_provider:'cca_managed',model_providers:{cca_managed:{
+    base_url:'https://models.example.test/v1',wire_api:'responses',requires_openai_auth:false,
+    experimental_bearer_token:'fixture-queue',
+  }}};
+  const local={
+    getConnectionState:()=> 'connected',
+    sendAppServerRequest:async()=>({config:structuredClone(config)}),
+    sendInternalRequest:async()=>native,routeIncomingMessage:msg=>msg,
+    clientRequestQueue:{
+      enqueueDestination(dest,req,prewarm,schedule,options){pending={request:req,method:req.method,...options};},
+      get:()=>pending,
+    },
+  };
+  const {state,handler,event}=await savedBalanceMainFixture(home,files,{local,request:async()=>Response.json({data:[{id:'gpt-5'}]})});
+  const enqueue=async()=>{
+    local.clientRequestQueue.enqueueDestination({},{...request},false,{}, {});
+    await pending.dispatchBarrier;
+  };
+  await enqueue();
+  assert.equal(local.routeIncomingMessage(native).result.data[0].model,'gpt-5');
+  for (const file of ['config.toml','auth.json','privacy-mode.json']){
+    changed=file;
+    await enqueue();
+    epoch++;
+    assert.equal(local.routeIncomingMessage(native),native,file);
+  }
+  await enqueue();
+  state.hidden=true;
+  await handler(event,'privacy');
+  assert.equal(local.routeIncomingMessage(native),native,'privacy epoch');
+});

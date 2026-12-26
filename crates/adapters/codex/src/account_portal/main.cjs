@@ -46,7 +46,14 @@ async function tinyFile(file, limit) {
   }
 }
 
+let modelDeliveryEpoch=0;
 async function privacyHidden() {
+  const hidden=await readPrivacyPreference();
+  if (hidden) modelDeliveryEpoch++;
+  return hidden;
+}
+
+async function readPrivacyPreference() {
   try {
     if (!process.env.LOCALAPPDATA) return true;
     const root = path.join(process.env.LOCALAPPDATA, PRIVACY_STATE.dirName);
@@ -309,7 +316,7 @@ function connectionObserver(getLocalConnection) {
             return sender.send(routeChanged);
           }
           if (local.getConnectionState() !== "connected") return pending.clear();
-          if (method === "account/updated") return sender.send(routeChanged);
+          if (method === "account/updated") { modelDeliveryEpoch++; return sender.send(routeChanged); }
           const { threadId, turn } = params ?? {};
           if (typeof threadId !== "string" || !threadId || typeof turn?.id !== "string" || !turn.id) return;
           if (method === "turn/started") {
@@ -661,9 +668,35 @@ function installThreadRoutes(local, readCatalog) {
   return true;
 }
 
-// Adapt only successful local model/list results. Keep the native request,
-// authorization, transport, errors and non-gateway providers untouched.
+// Only successful local results can be projected. Authentication, transport,
+// errors and non-gateway providers stay with the host.
 const modelListConnections = new WeakSet();
+// Delivery is synchronous in both the browser and utility hosts. Bind a
+// queued projection to the physical files observed at dispatch, including
+// the privacy guard. No credential value is read into this generation.
+function modelDeliveryStamp() {
+  try {
+    const host=require("node:fs");
+    if (typeof host.lstatSync !== "function") return modelDeliveryEpoch;
+    const root=path.join(process.env.LOCALAPPDATA,PRIVACY_STATE.dirName);
+    const targets=routeWatchTargets();
+    const names=[path.join(root,PRIVACY_STATE.modeFile),path.join(root,PRIVACY_STATE.guardFile),
+      path.join(targets[0][0],"config.toml"),path.join(targets[0][0],"auth.json")];
+    if (targets[1]) for (const file of ["current.json","pending.json","library-publish.json"])
+      names.push(path.join(targets[1][0],file));
+    return modelDeliveryEpoch+":"+names.map(name=>{
+      try {
+        const info=host.lstatSync(name,{bigint:true});
+        if (!info.isFile()) throw Error("route changed");
+        return [info.dev,info.ino,info.size,info.ctimeNs,info.mtimeNs].join(",");
+      } catch (error) {
+        if (error.code==="ENOENT") return "-";
+        throw error;
+      }
+    }).join("/");
+  } catch { return null; }
+}
+
 function installModelList(local, readCatalog) {
   if (!local || typeof local.sendInternalRequest !== "function" || modelListConnections.has(local)) return;
   modelListConnections.add(local);
@@ -718,15 +751,22 @@ function installModelList(local, readCatalog) {
     if (!eligible(req) || !options) return enqueue.apply(this,arguments);
     // Register immediately so that cancellation and duplicate-ID handling
     // still work while the catalog is loading.
-    const dispatchBarrier = Promise.resolve(options.dispatchBarrier).then(()=>prepare(req)).then(catalog=>{
-      if (catalog) catalogs.set(req,catalog);
+    const dispatchBarrier = Promise.resolve(options.dispatchBarrier).then(async()=>{
+      const generation=modelDeliveryStamp();
+      if (generation===null) return;
+      const catalog=await prepare(req);
+      if (catalog && generation===modelDeliveryStamp()) catalogs.set(req,{catalog,generation});
     });
     return enqueue.call(this,destination,req,prewarm,schedule,{...options,dispatchBarrier},...args);
   };
   local.routeIncomingMessage = function(response,...args) {
     if (response?.id != null && Array.isArray(response.result?.data)) {
       const pending = queue.get(String(response.id));
-      if (pending?.method === "model/list") response = project(response,catalogs.get(pending.request));
+      if (pending?.method === "model/list") {
+        const queued=catalogs.get(pending.request);
+        catalogs.delete(pending.request);
+        if (queued && queued.generation===modelDeliveryStamp()) response=project(response,queued.catalog);
+      }
     }
     return deliver.call(this,response,...args);
   };
@@ -1021,7 +1061,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
   const observeConnection = connectionObserver(getLocalConnection);
   const routes = __ccaShared.createRouteEvents({
     fs: require("node:fs"), path, targets: routeWatchTargets, trusted: trustedWindow,
-    channel: routeChanged, changed: watching => watching,
+    channel: routeChanged, changed: watching => { modelDeliveryEpoch++; return watching; },
   });
   __ccaShared.registerIpc(ipcMain,channel, async (event, action, ...extra) => {
     try {
@@ -1031,12 +1071,17 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
         startupReceipt = null;
         if (!trustedWindow(event)) return unavailable();
       }
-      if (action === "groups" && editGroups) return editGroups(event,extra[0]);
+      if (action === "groups" && editGroups) {
+        const reply=await editGroups(event,extra[0]);
+        if (reply?.changed) modelDeliveryEpoch++;
+        return reply;
+      }
       if (action === "edit-key" && savedBalanceEnabled && extra.length === 2) {
         return editKey(extra[0], () => trustedWindow(event), async result => {
           if (reading) await reading;
           attempted = -Infinity;
           verification.reset();
+          modelDeliveryEpoch++;
           rejected = false;
           credit = null;
           if (extra[0]==="replace" && result==="replaced") {
