@@ -31,7 +31,14 @@ const HOOKS: &[(&str, &str)] = &[
 pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String, Vec<u8>)>> {
     let hooks: Vec<_> = HOOKS
         .iter()
-        .map(|(a, b)| (*a, b.replace('@', BRIDGE)))
+        .enumerate()
+        .map(|(index, (a, b))| {
+            let legacy = b.replace('@', BRIDGE);
+            let current = format!(
+                "/*CCA_MODEL_HOOK_V1_{index}_BEGIN*/{legacy}/*CCA_MODEL_HOOK_V1_{index}_END*/"
+            );
+            (*a, legacy, current)
+        })
         .collect();
     let mut files = Vec::new();
     let mut counts = vec![0; hooks.len()];
@@ -48,19 +55,25 @@ pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String,
         let Ok(src) = parsed.read_entry_utf8(name) else {
             continue;
         };
-        if !install && !src.contains(BRIDGE) && !src.contains("ccaPause:") {
+        let tagged = src.contains("CCA_MODEL_HOOK_");
+        if !install && !tagged && !src.contains(BRIDGE) && !src.contains("ccaPause:") {
             continue;
         }
         let mut clean = src.clone();
-        if src.contains(BRIDGE) || src.contains("ccaPause:") {
-            for (a, b) in &hooks {
-                if clean.contains(b) {
-                    clean = clean.replace(b, a);
-                }
+        if tagged || src.contains(BRIDGE) || src.contains("ccaPause:") {
+            for (a, legacy, current) in &hooks {
+                // Old releases did not delimit the injected expression. Match
+                // their full expansion only, after removing known v1 pairs.
+                clean = clean.replace(current, a).replace(legacy, a);
+            }
+            if clean.contains("CCA_MODEL_HOOK_") {
+                return Err(crate::ClaudeError::InvalidPack(
+                    "模型选择器哨兵版本不受支持或已损坏。".into(),
+                ));
             }
         }
         let mut relevant = src != clean;
-        for (k, (a, _)) in hooks.iter().enumerate() {
+        for (k, (a, _, _)) in hooks.iter().enumerate() {
             if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") {
                 let n = clean.matches(a).count();
                 counts[k] += n;
@@ -75,7 +88,7 @@ pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String,
     let mut result = Vec::new();
     for (name, src, mut next) in files {
         if enable {
-            for (a, b) in &hooks {
+            for (a, _, b) in &hooks {
                 if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") && next.contains(a)
                 {
                     next = next.replace(a, b);
@@ -105,6 +118,54 @@ mod tests {
         assert!(enabled(&read(raw.clone())));
         raw["allowModeRelaunch"] = false.into();
         assert!(!enabled(&read(raw)));
+    }
+
+    #[test]
+    fn each_hook_has_a_versioned_inverse_and_legacy_bytes_are_preserved() {
+        let mut raw = BTreeMap::<String, Vec<u8>>::new();
+        let mut old = raw.clone();
+        let mut tagged = raw.clone();
+        for (index, &(anchor, template)) in HOOKS.iter().enumerate() {
+            let path = if schema_anchor(anchor) {
+                ".vite/build/managedConfigSchemas.js"
+            } else {
+                ".vite/build/index.chunk-golden.js"
+            };
+            let legacy = template.replace('@', BRIDGE);
+            raw.entry(path.into())
+                .or_default()
+                .extend_from_slice(anchor.as_bytes());
+            old.entry(path.into())
+                .or_default()
+                .extend_from_slice(legacy.as_bytes());
+            tagged.entry(path.into()).or_default().extend_from_slice(
+                format!(
+                    "/*CCA_MODEL_HOOK_V1_{index}_BEGIN*/{legacy}/*CCA_MODEL_HOOK_V1_{index}_END*/"
+                )
+                .as_bytes(),
+            );
+        }
+        let parse = |files: &BTreeMap<String, Vec<u8>>| {
+            let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+            for (name, bytes) in files {
+                builder.add_file(name, bytes.clone());
+            }
+            asar_core::parse_asar_bytes(builder.build_bytes().unwrap().0).unwrap()
+        };
+        let edits = |files: &BTreeMap<String, Vec<u8>>, enabled| {
+            changes(&parse(files), enabled)
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(edits(&raw, true), tagged);
+        assert_eq!(edits(&old, false), raw);
+        assert_eq!(edits(&old, true), tagged);
+        assert_eq!(edits(&tagged, false), raw);
+        assert!(edits(&tagged, true).is_empty());
+        tagged.values_mut().next().unwrap().pop();
+        assert!(changes(&parse(&tagged), false).is_err());
+        assert!(changes(&parse(&tagged), true).is_err());
     }
 
     #[test]
