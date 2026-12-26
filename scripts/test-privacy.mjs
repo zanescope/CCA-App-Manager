@@ -553,3 +553,8 @@ test("maskUrlOrPathField and maskSensitiveJson structurally redact standalone UR
   assert.equal(parsedRawEscaped[0].note.includes("客户专域"), false);
   assert.equal(parsedRawEscaped[0].note.includes('请求地址="https://***"，结束'), true);
 });
+
+test("portable scanning never trusts a drive-root test directory", () => {
+  const source = fs.readFileSync(new URL("../crates/adapters/codex/src/lib.rs", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /portable_candidates\.push\(PathBuf::from\(r?"[a-z]:[\\/]/i);
+});

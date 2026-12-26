@@ -332,7 +332,6 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
             portable_candidates.push(local_path.join("Programs").join("Codex"));
             portable_candidates.push(local_path.join("Codex").join("app"));
         }
-        portable_candidates.push(PathBuf::from(r"C:\CodexZhPlain"));
 
         for root in portable_candidates {
             let payload = resolve_codex_payload_root(&root).unwrap_or_else(|_| root.clone());
