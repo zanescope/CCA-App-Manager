@@ -217,70 +217,184 @@ pub fn sanitize_claude_code_thinking_signatures(
     Ok(updated)
 }
 
-fn find_active_code_session_bucket(root: &Path) -> Option<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSessionBucket {
+    pub token: String,
+    pub label: String,
+    pub sessions: usize,
+    #[ts(type = "number")]
+    pub last_activity_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSessionPreview {
+    pub source: Vec<ClaudeSessionBucket>,
+    pub target: Vec<ClaudeSessionBucket>,
+}
+
+struct Bucket {
+    path: PathBuf,
+    public: ClaudeSessionBucket,
+}
+
+fn inventory(root: &Path) -> io::Result<Vec<Bucket>> {
     let base = root.join("claude-code-sessions");
-    if !base.exists() || is_link(&base) {
-        return None;
-    }
-    let mut best: Option<(PathBuf, usize, std::time::SystemTime)> = None;
-    for acct in fs::read_dir(&base).ok()?.flatten() {
+    tx_engine::checked_path(&base).map_err(io::Error::other)?;
+    let accounts = match fs::read_dir(&base) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut rows = Vec::new();
+    for acct in accounts {
+        let acct = acct?;
         let acct_path = acct.path();
-        if is_link(&acct_path) {
-            continue;
-        }
         let Some(acct_name) = acct.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !acct_path.is_dir() || !is_uuid_dir(&acct_name) {
+        if !is_uuid_dir(&acct_name) || is_link(&acct_path) || !acct_path.is_dir() {
             continue;
         }
-        for org in fs::read_dir(&acct_path).ok()?.flatten() {
-            let org_path = org.path();
-            if is_link(&org_path) {
-                continue;
-            }
+        for org in fs::read_dir(&acct_path)? {
+            let org = org?;
+            let path = org.path();
             let Some(org_name) = org.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !org_path.is_dir() || !is_uuid_dir(&org_name) {
+            if !is_uuid_dir(&org_name) || is_link(&path) || !path.is_dir() {
                 continue;
             }
-            let mut score = 0usize;
-            let mut latest = std::time::UNIX_EPOCH;
-            if let Ok(files) = fs::read_dir(&org_path) {
-                for entry in files.flatten() {
-                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    let weight = if extract_local_session_uuid(&name).is_some() {
-                        10
-                    } else if name == "scheduled-tasks.json" {
-                        1
-                    } else {
-                        0
-                    };
-                    if weight > 0 {
-                        score += weight;
-                        if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
-                            if m > latest {
-                                latest = m;
-                            }
-                        }
-                    }
+            let mut sessions = 0;
+            let mut last_activity_ms = 0;
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .and_then(extract_local_session_uuid)
+                    .is_none()
+                {
+                    continue;
                 }
-            }
-            let better = match &best {
-                None => true,
-                Some((_, best_score, best_time)) => {
-                    score > *best_score || (score == *best_score && latest > *best_time)
+                let meta = fs::symlink_metadata(entry.path())?;
+                if !meta.is_file() || fs_guard::metadata_is_link(&meta) {
+                    continue;
                 }
-            };
-            if better {
-                best = Some((org_path, score, latest));
+                sessions += 1;
+                let activity = read_session_activity(&entry.path())
+                    .map(|(_, _, t)| t)
+                    .or_else(|| {
+                        meta.modified()
+                            .ok()?
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_millis() as u64)
+                    })
+                    .unwrap_or(0);
+                last_activity_ms = last_activity_ms.max(activity);
             }
+            let token = tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes());
+            let label = format!("…{} / …{}", &acct_name[32..], &org_name[32..]);
+            rows.push(Bucket {
+                path,
+                public: ClaudeSessionBucket {
+                    token,
+                    label,
+                    sessions,
+                    last_activity_ms,
+                },
+            });
         }
     }
-    best.map(|(dir, _, _)| dir)
+    if rows.iter().any(|r| r.public.sessions > 0) {
+        rows.retain(|r| r.public.sessions > 0);
+    }
+    rows.sort_by(|a, b| a.public.token.cmp(&b.public.token));
+    Ok(rows)
+}
+
+/// A read-only, directional inventory. A missing destination never causes a
+/// session tree to be created for an account we cannot identify.
+pub struct SessionPlan {
+    source: Vec<Bucket>,
+    target: Vec<Bucket>,
+}
+
+impl SessionPlan {
+    pub fn inspect(first: &Path, third: &Path, to_provider: bool) -> io::Result<Self> {
+        let (source, target) = if to_provider {
+            (first, third)
+        } else {
+            (third, first)
+        };
+        Ok(Self {
+            source: inventory(source)?,
+            target: inventory(target)?,
+        })
+    }
+
+    fn candidates(&self) -> ClaudeSessionPreview {
+        let rows = |buckets: &[Bucket]| buckets.iter().map(|b| b.public.clone()).collect();
+        ClaudeSessionPreview {
+            source: rows(&self.source),
+            target: rows(&self.target),
+        }
+    }
+
+    fn can_sync(&self) -> bool {
+        self.source.iter().any(|b| b.public.sessions != 0) && !self.target.is_empty()
+    }
+
+    pub fn preview(&self) -> Option<ClaudeSessionPreview> {
+        (self.can_sync() && (self.source.len() > 1 || self.target.len() > 1))
+            .then(|| self.candidates())
+    }
+
+    pub fn fingerprint(&self) -> io::Result<String> {
+        let bytes = serde_json::to_vec(&self.candidates()).map_err(io::Error::other)?;
+        Ok(tx_engine::sha256_hex(&bytes))
+    }
+
+    pub fn choose(&self, selected: Option<(&str, &str)>) -> io::Result<Option<SessionSync>> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "请重新预览并选择 Claude 会话同步范围。",
+            )
+        };
+        if !self.can_sync() {
+            return if selected.is_none() {
+                Ok(None)
+            } else {
+                Err(invalid())
+            };
+        }
+        let (source, target) = match (self.source.as_slice(), self.target.as_slice(), selected) {
+            ([one], [two], None) => (one, two),
+            (_, _, Some((src, dst))) if self.source.len() > 1 || self.target.len() > 1 => (
+                self.source
+                    .iter()
+                    .find(|b| b.public.token == src)
+                    .ok_or_else(invalid)?,
+                self.target
+                    .iter()
+                    .find(|b| b.public.token == dst)
+                    .ok_or_else(invalid)?,
+            ),
+            _ => return Err(invalid()),
+        };
+        Ok(Some(SessionSync {
+            source: source.path.clone(),
+            target: target.path.clone(),
+        }))
+    }
+}
+
+pub struct SessionSync {
+    source: PathBuf,
+    target: PathBuf,
 }
 
 fn read_session_activity(path: &Path) -> Option<(String, Option<String>, u64)> {
@@ -322,89 +436,92 @@ pub fn sync_claude_desktop_code_sessions(
     to_provider: bool,
     tx: &str,
 ) -> io::Result<ClaudeCodeSyncReport> {
-    let (source_root, target_root) = if to_provider {
-        (first_party_root, third_party_root)
-    } else {
-        (third_party_root, first_party_root)
+    let plan = SessionPlan::inspect(first_party_root, third_party_root, to_provider)?;
+    let Some(pair) = plan.choose(None)? else {
+        return Ok(ClaudeCodeSyncReport::default());
     };
-    let mut report = ClaudeCodeSyncReport::default();
-    let mut cli_ids = HashSet::new();
+    pair.execute(claude_code_home, tx)
+}
 
-    if let (Some(src_dir), Some(dst_dir)) = (
-        find_active_code_session_bucket(source_root),
-        find_active_code_session_bucket(target_root),
-    ) {
+impl SessionSync {
+    pub fn execute(self, claude_code_home: &Path, tx: &str) -> io::Result<ClaudeCodeSyncReport> {
+        let src_dir = self.source;
+        let dst_dir = self.target;
+        for path in [&src_dir, &dst_dir, claude_code_home] {
+            tx_engine::checked_path(path).map_err(io::Error::other)?;
+        }
+        let mut report = ClaudeCodeSyncReport::default();
+        let mut cli_ids = HashSet::new();
+
         if src_dir != dst_dir {
-            if let Ok(entries) = fs::read_dir(&src_dir) {
-                for entry in entries.flatten() {
-                    let src_path = entry.path();
-                    if is_link(&src_path) {
-                        continue;
+            for entry in fs::read_dir(&src_dir)? {
+                let entry = entry?;
+                let src_path = entry.path();
+                if is_link(&src_path) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(uuid) = extract_local_session_uuid(&name) else {
+                    continue;
+                };
+                if dst_dir.join(format!("deleted_{uuid}")).exists() {
+                    continue;
+                }
+                let Some((src_id, cli_id, src_at)) = read_session_activity(&src_path) else {
+                    continue;
+                };
+                if let Some(id) = cli_id {
+                    cli_ids.insert(id);
+                }
+                let dst_path = dst_dir.join(&name);
+                if is_link(&dst_path) {
+                    continue;
+                }
+                let should_copy = if dst_path.exists() {
+                    match read_session_activity(&dst_path) {
+                        Some((dst_id, _, dst_at)) => dst_id == src_id && src_at > dst_at,
+                        None => false,
                     }
-                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    let Some(uuid) = extract_local_session_uuid(&name) else {
-                        continue;
-                    };
-                    if dst_dir.join(format!("deleted_{uuid}")).exists() {
-                        continue;
+                } else {
+                    true
+                };
+                if should_copy {
+                    let bytes = fs::read(&src_path)?;
+                    let tmp = tx_engine::tx_scoped_sibling_path(&dst_path, tx, "code-sync.tmp");
+                    let _ = fs::remove_file(&tmp);
+                    tx_engine::write_synced_bytes(&tmp, &bytes).map_err(io::Error::other)?;
+                    #[cfg(unix)]
+                    {
+                        fs::rename(&tmp, &dst_path)?;
+                        let _ = tx_engine::sync_parent(&dst_path);
                     }
-                    let Some((src_id, cli_id, src_at)) = read_session_activity(&src_path) else {
-                        continue;
-                    };
-                    if let Some(id) = cli_id {
-                        cli_ids.insert(id);
-                    }
-                    let dst_path = dst_dir.join(&name);
-                    if is_link(&dst_path) {
-                        continue;
-                    }
-                    let should_copy = if dst_path.exists() {
-                        match read_session_activity(&dst_path) {
-                            Some((dst_id, _, dst_at)) => dst_id == src_id && src_at > dst_at,
-                            None => false,
-                        }
-                    } else {
-                        true
-                    };
-                    if should_copy {
-                        let bytes = fs::read(&src_path)?;
-                        let tmp = tx_engine::tx_scoped_sibling_path(&dst_path, tx, "code-sync.tmp");
-                        let _ = fs::remove_file(&tmp);
-                        tx_engine::write_synced_bytes(&tmp, &bytes).map_err(io::Error::other)?;
-                        #[cfg(unix)]
-                        {
-                            fs::rename(&tmp, &dst_path)?;
-                            let _ = tx_engine::sync_parent(&dst_path);
-                        }
-                        #[cfg(not(unix))]
-                        tx_engine::atomic_replace_file_with_tx_id(&tmp, &dst_path, tx)
-                            .map_err(io::Error::other)?;
-                        report.synced_sessions += 1;
-                    }
+                    #[cfg(not(unix))]
+                    tx_engine::atomic_replace_file_with_tx_id(&tmp, &dst_path, tx)
+                        .map_err(io::Error::other)?;
+                    report.synced_sessions += 1;
                 }
             }
-            if let Ok(entries) = fs::read_dir(&dst_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(name) = entry.file_name().to_str() {
-                        if extract_local_session_uuid(name).is_some() {
-                            if let Some((_, Some(id), _)) = read_session_activity(&path) {
-                                cli_ids.insert(id);
-                            }
+            for entry in fs::read_dir(&dst_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if let Some(name) = entry.file_name().to_str() {
+                    if extract_local_session_uuid(name).is_some() {
+                        if let Some((_, Some(id), _)) = read_session_activity(&path) {
+                            cli_ids.insert(id);
                         }
                     }
                 }
             }
         }
-    }
 
-    if !cli_ids.is_empty() {
-        report.sanitized_files =
-            sanitize_claude_code_thinking_signatures(claude_code_home, Some(&cli_ids), tx)?;
+        if !cli_ids.is_empty() {
+            report.sanitized_files =
+                sanitize_claude_code_thinking_signatures(claude_code_home, Some(&cli_ids), tx)?;
+        }
+        Ok(report)
     }
-    Ok(report)
 }
 
 #[cfg(test)]
@@ -464,11 +581,82 @@ mod tests {
     }
 
     #[test]
+    fn nonempty_session_buckets_must_not_be_guessed_by_age_or_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let first = root.join("Claude");
+        let third = root.join("Claude-3p");
+        let make = |root: &Path, n: u64| {
+            let bucket = root
+                .join("claude-code-sessions")
+                .join("28d92e8d-e9e5-4b3c-8308-60d4b2c7543e")
+                .join(format!("00000000-0000-4000-8000-{n:012}"));
+            fs::create_dir_all(&bucket).unwrap();
+            fs::write(
+                bucket.join(format!("local_{n:08}.json")),
+                json!({"sessionId":format!("local_{n:08}"), "lastActivityAt":n * 1000}).to_string(),
+            )
+            .unwrap();
+            bucket
+        };
+        let source = make(&first, 1);
+        let a = make(&third, 2);
+        let b = make(&third, 3);
+        let cli = root.join(".claude");
+        assert!(
+            sync_claude_desktop_code_sessions(&first, &third, &cli, true, "ambiguity").is_err()
+        );
+        assert!(sync_claude_desktop_code_sessions(
+            &first,
+            &third,
+            &cli,
+            false,
+            "ambiguity-reverse"
+        )
+        .is_err());
+        assert!(!a.join("local_00000001.json").exists());
+        assert!(!b.join("local_00000001.json").exists());
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+        let plan = SessionPlan::inspect(&first, &third, true).unwrap();
+        let preview = plan.preview().unwrap();
+        assert_eq!(preview.source.len(), 1);
+        assert_eq!(preview.target.len(), 2);
+        let wire = serde_json::to_string(&preview).unwrap();
+        assert!(
+            !wire.contains("28d92e8d")
+                && !wire.contains("00000000-0000")
+                && !wire.contains("local_")
+        );
+        assert!(preview.target.iter().all(|row| row.sessions == 1));
+        let src = &preview.source[0].token;
+        let selected = &preview
+            .target
+            .iter()
+            .find(|bucket| bucket.last_activity_ms == 2000)
+            .unwrap()
+            .token;
+        assert!(plan.choose(Some((src, "../../bad"))).is_err());
+        assert!(plan.choose(Some((selected, src))).is_err());
+        let pair = plan.choose(Some((src, selected))).unwrap().unwrap();
+        assert_eq!(pair.execute(&cli, "selected").unwrap().synced_sessions, 1);
+        assert!(a.join("local_00000001.json").exists());
+        assert!(!b.join("local_00000001.json").exists());
+        assert_ne!(
+            plan.fingerprint().unwrap(),
+            SessionPlan::inspect(&first, &third, true)
+                .unwrap()
+                .fingerprint()
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn desktop_code_sessions_sync_bidirectionally_and_respect_deleted_tombstones() {
         let tmp = tempfile::tempdir().unwrap();
-        let root_1p = tmp.path().join("Claude");
-        let root_3p = tmp.path().join("Claude-3p");
-        let claude_home = tmp.path().join(".claude");
+        let root = tmp.path().canonicalize().unwrap();
+        let root_1p = root.join("Claude");
+        let root_3p = root.join("Claude-3p");
+        let claude_home = root.join(".claude");
         let bucket_1p = root_1p
             .join("claude-code-sessions")
             .join("28d92e8d-e9e5-4b3c-8308-60d4b2c7543e")

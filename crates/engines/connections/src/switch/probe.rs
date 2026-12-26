@@ -98,8 +98,7 @@ impl ConnectionEngine<'_> {
         // Serialize vault revision, live selectors, and local key reads against every
         // switch/recovery. Release before networking so an offline service cannot block
         // returning to a subscription. The caller rechecks identity before using results.
-        let _lock =
-            self.acquire_read_lock(&scope, &tx_engine::next_tx_id("probe"), "connection-read")?;
+        let _lock = self.acquire_read_lock(&scope)?;
         scope.require_other_idle()?;
         if scope.has_pending()? || scope.active()? != active {
             return Ok(Unavailable);
@@ -127,7 +126,7 @@ impl ConnectionEngine<'_> {
         let Some(route) = route else {
             return Ok(Unavailable);
         };
-        let Ok(provider) = self.endpoints.validated_endpoint(&route.base_url) else {
+        let Ok(provider) = self.endpoints.validated_import_endpoint(&route.base_url) else {
             return Ok(Unavailable);
         };
         let permitted: Vec<String> = endpoint_urls

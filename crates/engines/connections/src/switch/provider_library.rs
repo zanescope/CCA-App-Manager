@@ -209,10 +209,9 @@ impl<'a> ConnectionEngine<'a> {
         client: Client,
     ) -> Result<Vec<SavedConnectionProfile>> {
         let scope = Scope::new(self.shared, home, client)?;
-        let tx = tx_engine::next_tx_id("connection-library");
-        let _lock = self.acquire_read_lock(&scope, &tx, "connection-library")?;
-        if !scope.has_pending()? {
-            self.settle_library(&scope, None)?;
+        let _lock = self.acquire_read_lock(&scope)?;
+        if read(&scope.publication_path())?.is_some() {
+            return Err(Error::Pending);
         }
         let library = self.provider_library(&scope)?;
         let active = scope.active()?;
@@ -258,7 +257,13 @@ impl<'a> ConnectionEngine<'a> {
     ) -> Result<Option<T>> {
         let scope = Scope::new(self.shared, home, Client::Antigravity)?;
         let tx = tx_engine::next_tx_id("ag-portal-profile");
-        let _lock = self.acquire_read_lock(&scope, &tx, "connection-read")?;
+        let _lock = self.shared.acquire_lock_waiting_for(
+            &scope.home,
+            self.flavor,
+            &tx,
+            "connection-read",
+            |_| true,
+        )?;
         scope.require_other_idle()?;
         self.require_settled_library(&scope)?;
         let active = scope.active()?;
@@ -297,7 +302,10 @@ impl<'a> ConnectionEngine<'a> {
         if client == Client::ClaudeCode {
             return Ok(None);
         }
-        let origin = self.endpoints.validated_endpoint(endpoint_url)?.origin();
+        let origin = self
+            .endpoints
+            .validated_import_endpoint(endpoint_url)?
+            .origin();
         let eligible = |profile: &ProviderProfile, key: &str| {
             !key.trim().is_empty()
                 && !key.chars().any(char::is_control)
@@ -307,10 +315,9 @@ impl<'a> ConnectionEngine<'a> {
                     .is_ok_and(|base| base.origin() == origin)
         };
         let scope = Scope::new(self.shared, home, client)?;
-        let _lock =
-            self.acquire_read_lock(&scope, &tx_engine::next_tx_id("balance"), "connection-read")?;
+        let _lock = self.acquire_read_lock(&scope)?;
         scope.require_other_idle()?;
-        self.require_settled_library(&scope)?;
+        self.require_readable_library(&scope)?;
         let active = scope.active()?;
         let (slot, applied) = self.library_slot(&scope, &active)?;
         // Resolve exactly the list shown to the user. A legacy saved gateway can
@@ -377,19 +384,25 @@ impl<'a> ConnectionEngine<'a> {
         verification: Option<(&str, bool)>,
     ) -> Result<Zeroizing<String>> {
         tx_engine::validate_id(id)?;
-        self.endpoints.validated_endpoint(base_url)?;
+        let destination = self.endpoints.validated_endpoint(base_url)?;
         let scope = Scope::new(self.shared, home, client)?;
-        let tx = tx_engine::next_tx_id("connection-library");
-        let _lock =
-            self.shared
-                .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
-        self.require_settled_library(&scope)?;
+        let _lock = self.acquire_read_lock(&scope)?;
+        self.require_readable_library(&scope)?;
         let entry = self
             .provider_library(&scope)?
             .entries
             .into_iter()
-            .find(|entry| entry.id == id && entry.profile.base_url == base_url)
+            .find(|entry| {
+                entry.id == id
+                    && self
+                        .endpoints
+                        .validated_endpoint(&entry.profile.base_url)
+                        .is_ok_and(|saved| saved.origin() == destination.origin())
+            })
             .ok_or(Error::Conflict)?;
+        if privacy_redact::endpoint_contains_known_secret(&destination, &[&entry.key]) {
+            return Err(Error::Conflict);
+        }
         if let Some((revision, gemini)) = verification {
             let saved_gemini = client == Client::Antigravity
                 && entry.profile.wire_protocol.as_deref().map(str::trim) == Some("genai");
@@ -428,6 +441,8 @@ impl<'a> ConnectionEngine<'a> {
         key: &str,
         name: Option<&str>,
     ) -> Result<String> {
+        self.endpoints
+            .validated_import_endpoint(&profile.base_url)?;
         self.store_provider_profile(home, client, LibraryWrite::Import { name }, profile, key)
     }
 
@@ -499,14 +514,15 @@ impl<'a> ConnectionEngine<'a> {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                format!(
-                    "{} · {}",
+                let host = if endpoint_policy::loopback_http(&profile.base_url).is_some() {
+                    "本机网关".to_owned()
+                } else {
                     url::Url::parse(&profile.base_url)
                         .ok()
                         .and_then(|url| url.host_str().map(str::to_owned))
-                        .unwrap_or_default(),
-                    profile.model
-                )
+                        .unwrap_or_default()
+                };
+                format!("{host} · {}", profile.model)
             });
         if name.chars().count() > 120
             || name.chars().any(char::is_control)
@@ -631,6 +647,13 @@ impl<'a> ConnectionEngine<'a> {
         }
         self.vault.remove(&key)?;
         unlink(&scope.publication_path())
+    }
+
+    pub(super) fn require_readable_library(&self, scope: &Scope) -> Result<()> {
+        if scope.has_pending()? || read(&scope.publication_path())?.is_some() {
+            return Err(Error::Pending);
+        }
+        Ok(())
     }
 
     pub(super) fn require_settled_library(&self, scope: &Scope) -> Result<()> {

@@ -24,6 +24,8 @@ mod linux_vault;
 mod native_claude;
 #[path = "switch/native_codex.rs"]
 mod native_codex;
+#[path = "switch/portal_legacy.rs"]
+mod portal_legacy;
 #[path = "switch/portal_probe.rs"]
 mod portal_probe;
 
@@ -608,6 +610,57 @@ fn restricted_flavor_cannot_reuse_a_hidden_profile_key() {
 }
 
 #[test]
+fn connection_reads_leave_no_lockfiles_or_publication_side_effects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Codex;
+    assert_eq!(
+        engine.status(&f.home, client).unwrap().slot,
+        Some(Slot::Official)
+    );
+    assert!(engine
+        .list_provider_profiles(&f.home, client)
+        .unwrap()
+        .is_empty());
+    assert!(engine
+        .portal_key_target(&f.home, client)
+        .unwrap()
+        .profile()
+        .is_none());
+    assert!(engine
+        .preview(&f.home, client, Selection::Provider(&profile(), KEY))
+        .is_ok());
+    assert!(!f.shared.base_dir().exists());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    f.vault.1.lock().unwrap().fail_publish = true;
+    let entry = Some(connections::ProfileEntry {
+        id: None,
+        name: Some("retained"),
+    });
+    assert!(engine
+        .save_provider_with_entry(&f.home, client, &profile(), KEY, entry)
+        .is_err());
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let marker = root.join("connection-codex/library-publish.json");
+    let contents = fs::read(&marker).unwrap();
+    let before = f.vault.0.lock().unwrap().clone();
+    assert!(engine.status(&f.home, client).unwrap().recovery_pending);
+    assert!(matches!(
+        engine.list_provider_profiles(&f.home, client),
+        Err(ConnectionError::Pending)
+    ));
+    assert!(matches!(
+        engine.portal_key_target(&f.home, client),
+        Err(ConnectionError::Pending)
+    ));
+    assert_eq!(contents, fs::read(&marker).unwrap());
+    assert!(before == *f.vault.0.lock().unwrap());
+    assert_eq!(f.vault.1.lock().unwrap().writes, 0);
+}
+
+#[test]
 fn restart_completes_library_publication_exactly_once_for_save_and_confirm() {
     for switching in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
@@ -649,15 +702,16 @@ fn restart_completes_library_publication_exactly_once_for_save_and_confirm() {
         let marker = fs::read_to_string(dir.join("library-publish.json")).unwrap();
         assert!(!marker.contains(KEY) && !marker.contains("interrupted"));
         f.vault.1.lock().unwrap().fail_cleanup = true;
+        assert!(f.engine().status(&f.home, client).unwrap().recovery_pending);
+        assert_eq!(f.vault.1.lock().unwrap().writes, 0);
+        // Only the explicit recovery action may publish or retry cleanup.
         assert!(matches!(
-            f.engine().status(&f.home, client),
+            f.engine().recover(&f.home, client, CLOSED),
             Err(ConnectionError::Vault(_))
         ));
         for _ in 0..2 {
             let e = f.engine();
-            if switching {
-                e.recover(&f.home, client, CLOSED).unwrap();
-            }
+            e.recover(&f.home, client, CLOSED).unwrap();
             let rows = e.list_provider_profiles(&f.home, client).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].name, "interrupted");
@@ -1264,6 +1318,161 @@ fn changed_history_or_config_and_client_reopening_invalidate_confirm() {
     );
     assert_file(&f.home.join("auth.json"), AUTH);
     assert!(f.vault.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn local_slot_is_available_manually_but_never_by_external_link_or_balance() {
+    for client in [
+        Client::Codex,
+        Client::ClaudeCode,
+        Client::ClaudeDesktop,
+        Client::Antigravity,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut f = Fixture::at(tmp.path());
+        f.initialize();
+        f.endpoints.allow_custom_endpoints = true;
+        let engine = f.engine();
+        let mut route = profile();
+        route.base_url = "http://127.0.0.1/v1".into();
+        let apply = |selection: Selection<'_>| {
+            let preview = engine.preview(&f.home, client, selection).unwrap();
+            engine
+                .confirm(&f.home, client, selection, &preview.confirmation, CLOSED)
+                .unwrap()
+        };
+        assert_eq!(apply(Selection::Provider(&route, "local")), Slot::Provider);
+        assert!(engine
+            .profile_balance_credential(&f.home, client, None, "https://gateway.fixture.test")
+            .unwrap()
+            .is_none());
+        assert_eq!(apply(official()), Slot::Official);
+        assert!(matches!(
+            engine.preview(&f.home, client, Selection::ImportedSavedProvider),
+            Err(ConnectionError::Endpoint)
+        ));
+        assert_eq!(apply(Selection::SavedProvider), Slot::Provider);
+        assert_eq!(apply(official()), Slot::Official);
+        assert_file(&f.home.join("auth.json"), AUTH);
+    }
+}
+
+#[test]
+fn local_route_round_trip_and_origin_scoped_saved_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = Fixture::at(tmp.path());
+    f.initialize();
+    f.endpoints.allow_custom_endpoints = true;
+    let engine = f.engine();
+    let mut p = profile();
+    for path in ["/local", "/loc%61l", "/loc%2561l"] {
+        p.base_url = format!("http://localhost{path}");
+        assert!(engine.stage_provider(&p, "local").is_err());
+    }
+    for url in [
+        " HTTP://localhost:80/v1 ",
+        "http://127.0.0.1",
+        "http://[::1]:65535",
+    ] {
+        p.base_url = url.into();
+        assert!(engine.stage_provider(&p, "local").is_ok(), "{url}");
+        assert!(engine
+            .import_provider_profile(&f.home, Client::Codex, &p, "local", None)
+            .is_err());
+    }
+    for host in [
+        "localhost:",
+        "localhost:0",
+        "localhost:+80",
+        "localhost:65536",
+        "localhost.",
+        "a.localhost",
+        "127.0.0.2",
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "[::ffff:127.0.0.1]",
+        "[0:0::1]",
+        "10.0.0.1",
+        "a@localhost",
+        "localhost\\foo",
+    ] {
+        p.base_url = format!("http://{host}/v1");
+        assert!(engine.stage_provider(&p, "local").is_err(), "{host}");
+    }
+    p.base_url = "http://localhost:80".into();
+    let restricted = EndpointPolicy {
+        allow_custom_endpoints: false,
+        allowed_hosts: ["localhost".into()].into(),
+        ..Default::default()
+    };
+    assert!(f
+        .with_policy(&restricted)
+        .stage_provider(&p, "local")
+        .is_err());
+    let id = engine
+        .save_provider_profile(&f.home, Client::Codex, None, None, &p, "local")
+        .unwrap();
+    for next in ["http://localhost/v1", "http://localhost:80/tenant/"] {
+        assert_eq!(
+            engine
+                .provider_profile_key(&f.home, Client::Codex, &id, next)
+                .unwrap()
+                .as_str(),
+            "local"
+        );
+    }
+    for next in [
+        "https://localhost",
+        "http://127.0.0.1",
+        "http://localhost:81",
+        "https://external.test",
+    ] {
+        assert!(
+            engine
+                .provider_profile_key(&f.home, Client::Codex, &id, next)
+                .is_err(),
+            "{next}"
+        );
+    }
+    let entries = engine
+        .list_provider_profiles(&f.home, Client::Codex)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(f.select(Selection::Provider(&p, "local")), Slot::Provider);
+    assert!(fs::read_to_string(f.home.join("config.toml"))
+        .unwrap()
+        .contains("http://localhost"));
+    assert_eq!(
+        f.select(Selection::Official(OfficialProfile)),
+        Slot::Official
+    );
+    assert_file(&f.home.join("auth.json"), AUTH);
+    p.base_url = "https://a.example.test/one".into();
+    let id = engine
+        .save_provider_profile(&f.home, Client::Codex, None, None, &p, KEY)
+        .unwrap();
+    assert_eq!(
+        engine
+            .provider_profile_key(
+                &f.home,
+                Client::Codex,
+                &id,
+                "https://a.example.test:443/two/"
+            )
+            .unwrap()
+            .as_str(),
+        KEY
+    );
+    assert!(engine
+        .provider_profile_key(
+            &f.home,
+            Client::Codex,
+            &id,
+            "https://a.example.test:444/two/"
+        )
+        .is_err());
 }
 
 #[test]

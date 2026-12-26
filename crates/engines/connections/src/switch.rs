@@ -45,6 +45,8 @@ pub enum Selection<'a> {
     Official(OfficialProfile),
     Provider(&'a ProviderProfile, &'a str),
     SavedProvider,
+    /// An external link can request the saved slot, but never a local service.
+    ImportedSavedProvider,
 }
 
 pub struct ProfileEntry<'a> {
@@ -78,19 +80,25 @@ impl EndpointPolicy {
         self.validated_endpoint(&profile.base_url).map(|_| ())
     }
 
-    /// Validate an endpoint before it appears in an import prompt or a switch plan.
+    /// The local UI and existing, user-confirmed profiles may use loopback.
     pub fn validated_endpoint(&self, base_url: &str) -> Result<url::Url> {
         let url = profiles::endpoint_url(base_url).map_err(|_| Error::Endpoint)?;
         let host = url.host_str().ok_or(Error::Endpoint)?;
         if !self.allow_custom_endpoints
-            && !self
-                .allowed_hosts
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(host))
+            && (url.scheme() != "https"
+                || !self
+                    .allowed_hosts
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(host)))
         {
             return Err(Error::Endpoint);
         }
         Ok(url)
+    }
+
+    pub fn validated_import_endpoint(&self, base_url: &str) -> Result<url::Url> {
+        profiles::public_endpoint_url(base_url).map_err(|_| Error::Endpoint)?;
+        self.validated_endpoint(base_url)
     }
 }
 
@@ -109,6 +117,9 @@ pub struct SwitchPreview {
     pub fields: Vec<FieldChange>,
     pub provider_host: Option<String>,
     pub synchronize_history: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub claude_sessions: Option<crate::claude_history::ClaudeSessionPreview>,
     pub confirmation: String,
 }
 
@@ -163,18 +174,32 @@ fn mask_saved_key_hint(raw: &str) -> Option<String> {
 }
 
 impl ConnectionEngine<'_> {
-    // Restoring the window can start a list refresh and several balance/status
-    // reads together. Wait only for the home lock, never replay vault access,
-    // library settlement or a transaction. Writers still fail fast.
-    fn acquire_read_lock(
-        &self,
-        scope: &Scope,
-        tx: &str,
-        operation: &str,
-    ) -> Result<tx_engine::TargetLockGuard> {
-        Ok(self
-            .shared
-            .acquire_lock_waiting_for(&scope.home, self.flavor, tx, operation, |_| true)?)
+    // Observe an existing lock without creating a state directory, a lock
+    // file or owner metadata. Every publication creates this lock first.
+    fn acquire_read_lock(&self, scope: &Scope) -> Result<Option<fs::File>> {
+        let (_, state) = self.shared.install_dir_for(&scope.home)?;
+        let path = tx_engine::checked_path(&state.join("target.lock"))?;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if let Err(error) = tx_engine::lock_file_shared(&file) {
+            if error.kind() != std::io::ErrorKind::TimedOut {
+                return Err(error.into());
+            }
+            let owner = read(&state.join("target.lock.owner.json"))?
+                .and_then(|bytes| decode::<tx_engine::LockOwnerMetadata>(&bytes).ok())
+                .map(|owner| {
+                    format!(
+                        "PID {}, flavor={}, op={}, tx={}",
+                        owner.pid, owner.flavor_id, owner.operation, owner.tx_id
+                    )
+                })
+                .unwrap_or_else(|| "另一进程或发行版实例".into());
+            return Err(tx_engine::TxError::TargetLocked { owner }.into());
+        }
+        Ok(Some(file))
     }
 
     fn observed_desktop_slot(&self, scope: &Scope, saved: Option<&Saved>) -> Result<Option<Slot>> {
@@ -210,9 +235,7 @@ impl ConnectionEngine<'_> {
             return Ok(unsettled());
         }
         if read(&scope.publication_path())?.is_some() {
-            let tx = tx_engine::next_tx_id("connection-library");
-            let _lock = self.acquire_read_lock(&scope, &tx, "connection-library")?;
-            self.require_settled_library(&scope)?;
+            return Ok(unsettled());
         }
         let active = scope.active()?;
         let applied = active
@@ -243,7 +266,10 @@ impl ConnectionEngine<'_> {
                 None
             }
         };
-        if scope.has_pending()? {
+        if scope.has_pending()?
+            || read(&scope.publication_path())?.is_some()
+            || scope.active()? != active
+        {
             return Ok(unsettled());
         }
         let active_model = applied
@@ -442,6 +468,7 @@ impl ConnectionEngine<'_> {
             let saved = Saved {
                 profile: profile.clone(),
                 key: api_key.to_owned(),
+                portal_write_hash: None,
                 official,
                 applied,
                 origin_hash,
@@ -585,6 +612,7 @@ impl ConnectionEngine<'_> {
         let saved = Saved {
             profile: old_saved.profile.clone(),
             key: old_saved.key.clone(),
+            portal_write_hash: None,
             official: if old_saved.official.is_empty() {
                 live
             } else {
@@ -645,6 +673,10 @@ struct Saved {
     official: ProfileFiles,
     #[serde(with = "profile_text")]
     applied: ProfileFiles,
+    /// For a live portal edit the WAL contains full host images, but the
+    /// reusable slot advances only the credential and managed model fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portal_write_hash: Option<String>,
     origin_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_provider_gateway: Option<String>,
@@ -728,6 +760,9 @@ impl ConnectionEngine<'_> {
         selection: Selection<'_>,
     ) -> Result<SwitchPreview> {
         let scope = Scope::new(self.shared, home, client)?;
+        if !scope.has_pending()? && read(&scope.publication_path())?.is_some() {
+            return Err(Error::Pending);
+        }
         Ok(self.plan(&scope, selection, false)?.preview)
     }
 
@@ -874,7 +909,10 @@ impl ConnectionEngine<'_> {
             None
         };
         let mut next = None;
-        let staged_saved = if matches!(selection, Selection::SavedProvider) {
+        let staged_saved = if matches!(
+            selection,
+            Selection::SavedProvider | Selection::ImportedSavedProvider
+        ) {
             active
                 .staged_provider
                 .as_deref()
@@ -887,7 +925,7 @@ impl ConnectionEngine<'_> {
             let current_key;
             let (profile, key) = match selection {
                 Selection::Provider(p, k) => (p, k),
-                Selection::SavedProvider => {
+                Selection::SavedProvider | Selection::ImportedSavedProvider => {
                     if let Some(staged) = staged_saved.as_ref() {
                         (&staged.profile, staged.key.as_str())
                     } else {
@@ -902,7 +940,12 @@ impl ConnectionEngine<'_> {
                 }
                 Selection::Official(_) => unreachable!(),
             };
-            self.endpoints.check(profile)?;
+            if matches!(selection, Selection::ImportedSavedProvider) {
+                self.endpoints
+                    .validated_import_endpoint(&profile.base_url)?;
+            } else {
+                self.endpoints.check(profile)?;
+            }
             let dormant = if scope.client == Client::ClaudeDesktop && active.slot == Slot::Official
             {
                 let proof = scope.dormant_gateway(self.vault, &active)?;
@@ -933,6 +976,7 @@ impl ConnectionEngine<'_> {
             next = Some(Saved {
                 profile: profile.clone(),
                 key: key.into(),
+                portal_write_hash: None,
                 official: official.clone(),
                 applied: files.clone(),
                 origin_hash: String::new(),
@@ -1019,6 +1063,7 @@ impl ConnectionEngine<'_> {
                 fields,
                 provider_host,
                 synchronize_history: migrate_history,
+                claude_sessions: None,
                 confirmation,
             },
             active,
@@ -1299,7 +1344,13 @@ impl ConnectionEngine<'_> {
         let scope = Scope::new(self.shared, home, Client::Codex)?;
         if scope.has_pending()? {
             let tx = tx_engine::next_tx_id("portal-key-recovery");
-            let _outer = self.acquire_read_lock(&scope, &tx, "connection-read")?;
+            let _outer = self.shared.acquire_lock_waiting_for(
+                &scope.home,
+                self.flavor,
+                &tx,
+                "connection-read",
+                |_| true,
+            )?;
             scope.require_other_idle()?;
             if let Some(bytes) = read(&scope.dir.join("pending.json"))? {
                 let pending = Pending::parse(&bytes)?;

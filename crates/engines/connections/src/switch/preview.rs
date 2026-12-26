@@ -7,6 +7,9 @@ use super::*;
 pub(super) fn public_host(endpoint: &str, key: &str, previous_key: Option<&str>) -> Option<String> {
     let url = url::Url::parse(endpoint).ok()?;
     let host = url.host_str()?;
+    if endpoint_policy::loopback_http(endpoint).is_some() {
+        return Some(host.to_owned());
+    }
     let (unicode, _) = idna::domain_to_unicode(host);
     let unicode = unicode.to_lowercase();
     for secret in std::iter::once(key).chain(previous_key) {
