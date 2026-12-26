@@ -37,6 +37,65 @@ fn json_response(body: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn declared_validation_uses_exactly_one_protocol_and_never_retries_a_credential() {
+    let openai = r#"{"data":[{"id":"fixture"}]}"#;
+    let anthropic = r#"{"data":[{"id":"fixture","type":"model","display_name":"Fixture","created_at":"2026-01-01T00:00:00Z"}],"has_more":false}"#;
+    let gemini = r#"{"models":[{"name":"models/fixture","supportedGenerationMethods":["generateContent"]}]}"#;
+    for (declared, payload, header, version) in [
+        (None, openai, "authorization: Bearer", false),
+        (Some("openai"), openai, "authorization: Bearer", false),
+        (Some("anthropic"), anthropic, "x-api-key:", true),
+        (
+            Some("anthropic-bearer"),
+            anthropic,
+            "authorization: Bearer",
+            true,
+        ),
+        (Some("gemini"), gemini, "x-goog-api-key:", false),
+    ] {
+        let (origin, pool, server) = tls_origin(vec![json_response(payload)]);
+        let mut names = vec![];
+        let result = request(
+            &format!("{origin}/configured/verification"),
+            FAKE_KEY,
+            (PortalProbeKind::KeyValidation, declared),
+            AddressPolicy::PublicHttpsOrLocalService,
+            &pool,
+            Duration::from_secs(5),
+            Some(&mut names),
+        )
+        .await;
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let wire = &requests[0];
+        assert_eq!(wire.matches(FAKE_KEY).count(), 1);
+        assert!(wire
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("{header} {FAKE_KEY}"))));
+        assert_eq!(
+            wire.to_ascii_lowercase()
+                .contains("anthropic-version: 2023-06-01"),
+            version
+        );
+        assert_eq!(result, PortalProbeResult::KeyAccepted, "{declared:?}");
+        assert_eq!(names, ["fixture"]);
+    }
+    let (origin, pool, server) = tls_origin(vec![json_response(openai)]);
+    let result = request(
+        &format!("{origin}/v1/models"),
+        FAKE_KEY,
+        (PortalProbeKind::KeyValidation, Some("gemini")),
+        AddressPolicy::PublicHttpsOrLocalService,
+        &pool,
+        Duration::from_secs(5),
+        None,
+    )
+    .await;
+    assert_eq!(result, PortalProbeResult::Unavailable);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
 async fn request_fixture(response: String, kind: PortalProbeKind) -> PortalProbeResult {
     let (origin, pool, server) = tls_origin(vec![response]);
     let result = probe(

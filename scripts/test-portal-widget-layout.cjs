@@ -511,7 +511,7 @@ test("settings use the same inline editor in each state and never submit on badg
     assert.equal(input.value,"");
     assert.equal(submit.disabled,true);
     assert.match(panel.querySelector(".key-tip").textContent,/密钥无效/);
-    for (const [failure, expected] of [["denied", /分组权限/], ["unverified", /稍后重试/]]) {
+    for (const [failure, expected] of [["denied", /分组权限/], ["unverified", /稍后重试/], ["privacy-blocked", /隐私遮罩/]]) {
       response = failure;
       type();
       api.render({...view, activeSlot:"unknown", busy:true, routeChecking:true});
@@ -672,6 +672,8 @@ test("native key submissions require the same window, mode and revision and do n
     const models = {...opened.models,model:"new-model"};
     const submission = {ticket:opened.ticket,key:"",models};
     assert.equal(await edit("standby",yes,apply,owner,{...submission,models:{...models,url:"other"}}),"invalid-model");
+    output = "privacy-blocked";
+    assert.equal(await edit("standby",yes,apply,owner,submission),"privacy-blocked");
     output = "replaced";
     assert.equal(await edit("standby",yes,apply,owner,submission),"replaced");
     assert.equal(calls.at(-1).submission.models.model,"new-model");

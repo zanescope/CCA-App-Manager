@@ -628,7 +628,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         }
         const operation = invokePlugin(helper, load, platform, request);
         const result = await (verification ? verification.trackSave(operation) : operation);
-        if (["invalid","denied","unverified","invalid-model","not-listed"].includes(result)) {
+        if (["invalid","denied","unverified","invalid-model","privacy-blocked","not-listed"].includes(result)) {
           if (request.submission?.key) editor.requireKey=true;
           return result;
         }

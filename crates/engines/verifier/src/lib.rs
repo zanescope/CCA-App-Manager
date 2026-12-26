@@ -32,7 +32,8 @@ mod portal;
 pub use http::AuthMode;
 use http::{auth_headers, read_body, BodyError};
 pub use portal::{
-    local_portal_models, portal_models, probe_portal_account, PortalProbeKind, PortalProbeResult,
+    local_portal_models, portal_models, portal_models_with_protocol, probe_portal_account,
+    probe_portal_account_with_protocol, PortalProbeKind, PortalProbeResult,
 };
 pub mod evidence;
 

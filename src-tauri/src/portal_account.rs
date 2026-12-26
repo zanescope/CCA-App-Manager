@@ -162,8 +162,13 @@ impl PortalAccount {
     }
 
     pub(crate) fn system(policy: PortalAccountPolicy) -> Self {
-        Self::new(policy, |url, key, kind| {
-            Box::pin(workbench::probe_portal_account(url, key, kind))
+        let protocol = policy.validation_protocol.clone();
+        Self::new(policy, move |url, key, kind| {
+            let protocol = protocol.clone();
+            Box::pin(async move {
+                workbench::probe_portal_account_with_protocol(url, key, kind, protocol.as_deref())
+                    .await
+            })
         })
     }
 

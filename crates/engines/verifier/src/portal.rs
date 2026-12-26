@@ -61,17 +61,45 @@ async fn probe(
     pool: &PinnedClients,
     timeout: Duration,
 ) -> PortalProbeResult {
-    request(endpoint, key, kind, policy, pool, timeout, None).await
+    request(endpoint, key, (kind, None), policy, pool, timeout, None).await
+}
+
+/// A declared validation endpoint uses one credential header only. Balance
+/// probes keep their separate Bearer contract, including plugin telemetry.
+pub async fn probe_portal_account_with_protocol(
+    endpoint: &str,
+    key: &str,
+    kind: PortalProbeKind,
+    validation_protocol: Option<&str>,
+) -> PortalProbeResult {
+    request(
+        endpoint,
+        key,
+        (kind, validation_protocol),
+        AddressPolicy::PublicHttps,
+        PinnedClients::shared(),
+        PROBE_TIMEOUT,
+        None,
+    )
+    .await
 }
 
 /// Same pinned, non-redirecting endpoint as key validation. The caller must
 /// filter names for its own client before exposing them to a renderer.
 pub async fn portal_models(endpoint: &str, key: &str) -> (PortalProbeResult, Vec<String>) {
+    portal_models_with_protocol(endpoint, key, None).await
+}
+
+pub async fn portal_models_with_protocol(
+    endpoint: &str,
+    key: &str,
+    validation_protocol: Option<&str>,
+) -> (PortalProbeResult, Vec<String>) {
     let mut names = Vec::new();
     let result = request(
         endpoint,
         key,
-        PortalProbeKind::KeyValidation,
+        (PortalProbeKind::KeyValidation, validation_protocol),
         AddressPolicy::PublicHttps,
         PinnedClients::shared(),
         PROBE_TIMEOUT,
@@ -144,7 +172,7 @@ pub async fn local_portal_models(
 async fn request(
     endpoint: &str,
     key: &str,
-    kind: PortalProbeKind,
+    (kind, declared): (PortalProbeKind, Option<&str>),
     policy: AddressPolicy,
     pool: &PinnedClients,
     timeout: Duration,
@@ -161,7 +189,23 @@ async fn request(
     {
         return PortalProbeResult::Unavailable;
     }
-    let Ok(mut headers) = auth_headers(ApiProtocol::OpenAi, key, AuthMode::ProtocolDefault) else {
+    let (protocol, auth) = match (kind, declared) {
+        (PortalProbeKind::KeyValidation, Some("anthropic")) => {
+            (ApiProtocol::Anthropic, AuthMode::ProtocolDefault)
+        }
+        (PortalProbeKind::KeyValidation, Some("anthropic-bearer")) => {
+            (ApiProtocol::Anthropic, AuthMode::ClaudeBearer)
+        }
+        (PortalProbeKind::KeyValidation, Some("gemini")) => {
+            (ApiProtocol::Gemini, AuthMode::ProtocolDefault)
+        }
+        (PortalProbeKind::KeyValidation, None | Some("openai"))
+        | (PortalProbeKind::Balance | PortalProbeKind::PluginBalance { .. }, _) => {
+            (ApiProtocol::OpenAi, AuthMode::ProtocolDefault)
+        }
+        (PortalProbeKind::KeyValidation, Some(_)) => return PortalProbeResult::Unavailable,
+    };
+    let Ok(mut headers) = auth_headers(protocol, key, auth) else {
         return PortalProbeResult::Unavailable;
     };
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -194,6 +238,18 @@ async fn request(
             return PortalProbeResult::Unavailable;
         };
         if status == 200 {
+            if kind == PortalProbeKind::KeyValidation && declared.is_some() {
+                let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+                    return PortalProbeResult::Unavailable;
+                };
+                if !valid_portal_models(protocol, &json, key) {
+                    return PortalProbeResult::Unavailable;
+                }
+                if let Some(names) = models {
+                    collect_protocol_models(&json, key, names, protocol);
+                }
+                return PortalProbeResult::KeyAccepted;
+            }
             let result = parse_payload(&bytes, key, kind);
             if let (PortalProbeResult::KeyAccepted, Some(names)) = (result, models) {
                 if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {

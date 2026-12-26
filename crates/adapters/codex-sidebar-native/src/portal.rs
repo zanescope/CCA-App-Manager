@@ -303,6 +303,7 @@ struct Preset {
 struct Account {
     balance: Option<Balance>,
     validation: Option<Endpoint>,
+    validation_protocol: Option<String>,
     #[serde(default)]
     available_models: bool,
 }
@@ -411,6 +412,29 @@ pub(super) fn execute(cmd: Command) -> Value {
     }
     run(cmd).unwrap_or(Value::Null)
 }
+
+fn validation_slots<'a>(
+    vault: &'a dyn CredentialVault,
+    flavor: &str,
+    client: &str,
+    balance: Option<&str>,
+    validation: Option<&str>,
+    protocol: Option<&str>,
+) -> (Verification<'a>, String) {
+    let endpoint = validation.or(balance).unwrap_or("local-only");
+    let scope = match protocol {
+        None | Some("openai") => endpoint.to_owned(),
+        Some(protocol) => format!("{endpoint}\0{protocol}"),
+    };
+    let proof = Verification::new(vault, flavor, client, &scope);
+    // Drafts must stay addressable across upgrades and explicit manager
+    // switches, even when the validation receipt changes protocol.
+    let draft_scope = workbench::coordinator::portal_draft_endpoint(balance, validation);
+    let draft = Verification::new(vault, flavor, client, draft_scope);
+    let pending = format!("{}-pending", draft.slot);
+    (proof, pending)
+}
+
 fn run(cmd: Command) -> Option<Value> {
     let (flavor, account): (BuildFlavor, Account) =
         serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/policy.json"))).ok()?;
@@ -450,11 +474,14 @@ fn run(cmd: Command) -> Option<Value> {
     )
     .with_antigravity_route_mirror(portal.clients.antigravity);
     let endpoint = account.balance.as_ref().map(|b| b.endpoint.url.as_str());
-    let base = endpoint.and_then(|url| url::Url::parse(url).ok());
+    let approved = endpoint.or_else(|| account.validation.as_ref().map(|v| v.url.as_str()));
+    let base = approved.and_then(|url| url::Url::parse(url).ok());
+    let validation_protocol = account.validation_protocol.as_deref();
     let validation = account
         .validation
+        .as_ref()
         .filter(|v| base.as_ref().is_some_and(|b| same_origin(b, &v.url)))
-        .map(|v| v.url);
+        .map(|v| v.url.as_str());
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -462,11 +489,13 @@ fn run(cmd: Command) -> Option<Value> {
             .build()
             .ok()
     };
-    let proof = Verification::new(
+    let (proof, pending_slot) = validation_slots(
         &SystemVault,
         &flavor.flavor_id,
         name,
-        validation.as_deref().or(endpoint).unwrap_or("local-only"),
+        endpoint,
+        validation,
+        validation_protocol,
     );
     if cmd.action == Action::Acknowledge {
         let live = cmd.route?;
@@ -482,7 +511,7 @@ fn run(cmd: Command) -> Option<Value> {
         return Some(json!(matched));
     }
     if cmd.action == Action::Verification {
-        let endpoint = endpoint?;
+        let endpoint = approved?;
         let base = base?;
         let live = cmd.route?;
         let url = url::Url::parse(&live.gateway).ok()?;
@@ -523,11 +552,11 @@ fn run(cmd: Command) -> Option<Value> {
         }
         // Only the compiled same-origin validation endpoint may receive the
         // credential. Neither the renderer nor a config file can pick a URL.
-        let check = validation.as_ref()?;
-        let result = runtime()?.block_on(workbench::probe_portal_account(
-            check,
+        let result = runtime()?.block_on(workbench::probe_portal_account_with_protocol(
+            validation?,
             key,
             PortalProbeKind::KeyValidation,
+            validation_protocol,
         ));
         return Some(json!(match result {
             PortalProbeResult::KeyAccepted => {
@@ -581,10 +610,11 @@ fn run(cmd: Command) -> Option<Value> {
             }
             PortalProbeResult::AuthRejected => {
                 let validation = validation?;
-                let rejected = rt.block_on(workbench::probe_portal_account(
-                    &validation,
+                let rejected = rt.block_on(workbench::probe_portal_account_with_protocol(
+                    validation,
                     credential.key(),
                     PortalProbeKind::KeyValidation,
+                    validation_protocol,
                 ));
                 if rejected == PortalProbeResult::AuthRejected && current() {
                     proof.revoke(credential.key());
@@ -596,7 +626,6 @@ fn run(cmd: Command) -> Option<Value> {
         };
         return Some(json!({"identity":credential.identity(),"amountCny":amount}));
     }
-    let pending_slot = format!("{}-pending", proof.slot);
     let resume = cmd.action == Action::Resume;
     let applying = resume || cmd.operation == Some(Operation::Apply);
     let discard = cmd.operation == Some(Operation::Discard);
@@ -699,7 +728,7 @@ fn run(cmd: Command) -> Option<Value> {
         .profile()
         .cloned()
         .or_else(|| preset(&flavor, client))?;
-    let base = editor_endpoint(&policy, &profile.base_url, endpoint, setup)?;
+    let base = editor_endpoint(&policy, &profile.base_url, approved, setup)?;
     let local = base.scheme() == "http";
     let picker = local || (account.available_models && validation.is_some());
     // Antigravity selects a saved route in the language server, independently
@@ -775,7 +804,10 @@ fn run(cmd: Command) -> Option<Value> {
     let model_edit = submission.models.is_some();
     let changes = submission.models.or(saved_models);
     if let Some(models) = changes.clone() {
-        if privacy.read().unwrap_or(true) || !models.apply(client, &mut profile) {
+        if privacy.read().unwrap_or(true) {
+            return Some(json!("privacy-blocked"));
+        }
+        if !models.apply(client, &mut profile) {
             return Some(json!("invalid-model"));
         }
     }
@@ -789,7 +821,10 @@ fn run(cmd: Command) -> Option<Value> {
     }
     let rt = runtime()?;
     let mut available = Vec::new();
-    if listing && (!picker || privacy.read().unwrap_or(true)) {
+    if listing && privacy.read().unwrap_or(true) {
+        return Some(json!("privacy-blocked"));
+    }
+    if listing && !picker {
         return None;
     }
     let accepted = rt.block_on(async {
@@ -808,13 +843,20 @@ fn run(cmd: Command) -> Option<Value> {
             available = names;
             return status;
         }
-        if let Some(url) = &validation {
+        if let Some(url) = validation {
             if picker && !privacy.read().unwrap_or(true) {
-                let (status, names) = workbench::portal_models(url, key).await;
+                let (status, names) =
+                    workbench::portal_models_with_protocol(url, key, validation_protocol).await;
                 available = names;
                 return status;
             }
-            return workbench::probe_portal_account(url, key, PortalProbeKind::KeyValidation).await;
+            return workbench::probe_portal_account_with_protocol(
+                url,
+                key,
+                PortalProbeKind::KeyValidation,
+                validation_protocol,
+            )
+            .await;
         }
         let protocol = match app {
             ConnectionClient::ClaudeDesktop => "anthropic",
@@ -852,7 +894,7 @@ fn run(cmd: Command) -> Option<Value> {
     }
     if listing {
         if privacy.read().unwrap_or(true) {
-            return None;
+            return Some(json!("privacy-blocked"));
         }
         return Some(json!({"available":available}));
     }
@@ -876,6 +918,9 @@ fn run(cmd: Command) -> Option<Value> {
     let Some(_guard) = lock() else {
         return Some(json!("changed"));
     };
+    if changes.is_some() && privacy.read().unwrap_or(true) {
+        return Some(json!("privacy-blocked"));
+    }
     if active {
         if state
             .portal_key_target(app, &policy, &SystemVault)
@@ -981,6 +1026,29 @@ mod tests {
 
     #[derive(Default)]
     struct TestVault(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
+
+    #[test]
+    fn validation_protocol_changes_only_the_proof_and_preserves_the_managers_pending_slot() {
+        let vault = TestVault::default();
+        let check = "https://example.org/v1/models";
+        for balance in [None, Some("https://example.org/balance")] {
+            let slots = |protocol| {
+                validation_slots(&vault, "fixture", "claude", balance, Some(check), protocol)
+            };
+            let (legacy, pending) = slots(None);
+            let (explicit, other_pending) = slots(Some("anthropic"));
+            let prior_endpoint = if balance.is_some() {
+                check
+            } else {
+                "local-only"
+            };
+            let expected = Verification::new(&vault, "fixture", "claude", prior_endpoint);
+            assert_eq!(pending, format!("{}-pending", expected.slot));
+            assert_eq!(pending, other_pending);
+            assert_ne!(legacy.slot, explicit.slot);
+            assert_eq!(legacy.slot, slots(Some("openai")).0.slot);
+        }
+    }
 
     #[test]
     fn viewing_or_resuming_an_empty_slot_does_not_create_an_edit_lock() {

@@ -218,6 +218,7 @@ fn enabled(
 struct KeySource {
     enabled: bool,
     endpoint_url: Option<String>,
+    protocol: Option<String>,
     auth_header: Option<String>,
     cooldown_sec: Option<u32>,
 }
@@ -310,14 +311,22 @@ pub(super) fn portal(
         return Err("modelPicker requires keyValidation");
     }
     if let Some(key) = p.key_validation {
-        if (key.enabled && key.endpoint_url.is_none())
-            || key.auth_header.as_deref().is_some_and(|v| v != "bearer")
-            || key.cooldown_sec == Some(0)
-        {
+        if (key.enabled && key.endpoint_url.is_none()) || key.cooldown_sec == Some(0) {
             return Err("invalid keyValidation configuration");
         }
+        // The gateway endpoint declares its own protocol independently of
+        // the desktop client. Never infer credentials from a host or model ID.
+        let protocol = match (key.protocol.as_deref(), key.auth_header.as_deref()) {
+            (None, None | Some("bearer")) => None,
+            (Some("openai"), None | Some("bearer")) => Some("openai"),
+            (Some("anthropic"), Some("bearer")) => Some("anthropic-bearer"),
+            (Some("anthropic"), None | Some("x-api-key")) => Some("anthropic"),
+            (Some("gemini" | "genai"), None | Some("x-goog-api-key")) => Some("gemini"),
+            _ => return Err("invalid keyValidation protocol or authHeader"),
+        };
         let url = key.endpoint_url.as_deref().map(approved).transpose()?;
         if key.enabled {
+            account.validation_protocol = protocol.map(str::to_owned);
             account.validation = Some(ProbeEndpoint {
                 url: url.ok_or("missing keyValidation endpoint")?,
                 cooldown_secs: key.cooldown_sec.unwrap_or(60),

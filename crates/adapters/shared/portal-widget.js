@@ -1559,6 +1559,7 @@ function createCcaUnifiedPortalWidget(adapter) {
           edit.listError = "retry";
           modelForm.textContent = result === "denied" ? "无分组权限，请返回更换密钥。" :
             result === "invalid" ? "密钥无效，请返回更换密钥。" :
+            result === "privacy-blocked" ? "请先关闭隐私遮罩，再读取模型列表。" :
             result === "changed" ? "配置已变化，请重新打开设置。" : "未获取到可用模型，请重试。";
           validateModels();
           return;
@@ -1906,12 +1907,13 @@ function createCcaUnifiedPortalWidget(adapter) {
       if (!["saved","replaced","reload"].includes(result)) {
         if (fromModels) closeModels();
         if (result === "invalid" || replacingKey) edit.requireKey = true;
-        edit.error = result === "invalid-model" ? "请核对模型或隐私设置。"
+        edit.error = result === "privacy-blocked" ? "请先关闭隐私遮罩，再修改模型。"
+          : result === "invalid-model" ? "请核对模型名称。"
           : result === "invalid" ? "密钥无效，请重新输入。"
           : result === "denied" ? "无分组权限，请核对分组或更换密钥。"
           : result === "unverified" ? (replacingKey ? "暂时无法验证，请重新输入密钥后稍后重试。" : "暂时无法验证，请稍后重试。")
           : result === "changed" ? "配置已变化，请返回并刷新。" : "未能确认结果，请返回并刷新。";
-        if (!["invalid", "denied", "unverified", "invalid-model"].includes(result)) edit.ticket = null;
+        if (!["invalid", "denied", "unverified", "invalid-model", "privacy-blocked"].includes(result)) edit.ticket = null;
         updateKeyPage();
         if (!popoverOpen) leaveKeyPage(false);
         else if (edit.ticket) input.focus({ preventScroll: true });

@@ -28,6 +28,33 @@ fn project(s: &Value) -> Result<super::flavor_schema::BuildFlavor, &'static str>
 }
 
 #[test]
+fn portal_validation_protocol_is_explicit_and_rejects_mixed_authentication() {
+    for (protocol, header) in [
+        ("openai", "bearer"),
+        ("anthropic", "bearer"),
+        ("anthropic", "x-api-key"),
+        ("gemini", "x-goog-api-key"),
+    ] {
+        let mut source = configured();
+        source["clientPortal"]["keyValidation"]["protocol"] = json!(protocol);
+        source["clientPortal"]["keyValidation"]["authHeader"] = json!(header);
+        project(&source).unwrap();
+    }
+    for (protocol, header) in [
+        ("unknown", "bearer"),
+        ("gemini", "bearer"),
+        ("openai", "x-goog-api-key"),
+        ("anthropic", "x-goog-api-key"),
+        ("anthropic", "cookie"),
+    ] {
+        let mut source = configured();
+        source["clientPortal"]["keyValidation"]["protocol"] = json!(protocol);
+        source["clientPortal"]["keyValidation"]["authHeader"] = json!(header);
+        assert!(project(&source).is_err(), "{protocol}/{header}");
+    }
+}
+
+#[test]
 fn codex_in_process_sidebar_requires_explicit_opt_in_and_approved_same_origin_probes() {
     let mut source = configured();
     assert!(

@@ -203,6 +203,9 @@ pub struct PortalAccountPolicy {
     pub available_models: bool,
     pub balance: Option<BalanceEndpoint>,
     pub validation: Option<ProbeEndpoint>,
+    /// Native-only validation policy. Absence preserves legacy Bearer gateways.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_protocol: Option<String>,
     pub homepage: Option<SupportLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_in_process_balance: Option<CodexBalanceEndpoint>,
