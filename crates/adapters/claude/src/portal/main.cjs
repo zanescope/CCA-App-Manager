@@ -242,7 +242,7 @@ function sanitizeClaudeCodeJsonlFile(filePath) {
         unlinkSilent(tmpPath);
         return false;
       }
-      fs.renameSync(tmpPath, filePath);
+      __ccaShared.replaceFile(fs,tmpPath,filePath);
       return true;
     } catch {
       unlinkSilent(tmpPath);
@@ -352,7 +352,7 @@ function syncClaudeCodeSessions({ sourceRoot, targetRoot, claudeHome }) {
         const tmpPath = makeTempPath(dstPath);
         try {
           fs.copyFileSync(srcPath, tmpPath, fs.constants.COPYFILE_EXCL);
-          fs.renameSync(tmpPath, dstPath);
+          __ccaShared.replaceFile(fs,tmpPath,dstPath);
           result.synced += 1;
         } catch {
           unlinkSilent(tmpPath);
@@ -504,7 +504,7 @@ function writeTextAtomic(filePath, serialized) {
   const tmpPath = makeTempPath(filePath);
   try {
     fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    fs.renameSync(tmpPath, filePath);
+    __ccaShared.replaceFile(fs,tmpPath,filePath);
   } catch (err) {
     unlinkSilent(tmpPath);
     throw err;
@@ -932,10 +932,7 @@ function installClaudePortalMain(electron, options = {}) {
   if (ipcMain && typeof ipcMain.handle === "function") {
     const safeRegister = (channel, handler) => {
       try {
-        if (typeof ipcMain.removeHandler === "function") {
-          ipcMain.removeHandler(channel);
-        }
-        ipcMain.handle(channel, handler);
+        __ccaShared.registerIpc(ipcMain,channel,handler);
       } catch {
         // Ignore duplicate registration errors in exotic runtimes.
       }
@@ -1017,8 +1014,11 @@ function installClaudePortalMain(electron, options = {}) {
       // configuration. A missing identity means no access, not a network error.
       if (typeof result?.identity === "string" && /^[a-f0-9]{64}$/.test(result.identity)) {
         const { identity, amountCny } = result;
-        if (Number.isFinite(amountCny) && amountCny >= 0) {
-          lastCredit = { identity, route, display: { amountCny, updatedAt: Date.now() } };
+        const amount=__ccaShared.money(result);
+        if (amount) {
+          lastCredit = { identity, route, display: { ...amount, updatedAt: Date.now() } };
+        } else if(amountCny!==null) {
+          lastCredit=null;
         }
         if (lastCredit?.identity !== identity || lastCredit.route !== route) {
           lastCredit = null;

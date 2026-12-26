@@ -8,8 +8,6 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { lookup } = require("node:dns");
 const { isIP } = require("node:net");
-const https = require("node:https");
-const http = require("node:http");
 
 const __ccaShared =
   typeof __CCA_PORTAL_MAIN_HELPERS__ !== "undefined"
@@ -28,8 +26,6 @@ const {
 } = __ccaShared;
 
 const channel = "cca:codex-account:read";
-const maxBody = 64 * 1024;
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const unavailable = reason => ({ mode: "unavailable", keyStatus: "unknown", ...(reason && { reason }) });
 const hasValue = value => value !== undefined && value !== null && value !== false;
 const balanceFormats = new Set(["reportedBalance", "cnyUsage", "usdKeyBudget", "usdKeyLimit", "sub2ApiUsage"]);
@@ -112,49 +108,13 @@ function errorEnvelope(value, successStatuses = successCodes, allowedCodes = suc
     (Object.hasOwn(value, "status") && !successStatuses.includes(value.status));
 }
 
-function getJson(endpoint, token, signal, readStatuses = [200], balanceReason) {
-  return new Promise(resolve => {
-    const secure = endpoint.protocol === "https:";
-    const transport = secure ? https : http;
-    const request = transport.get(endpoint, {
-      signal, agent: false,
-      ...(secure ? { lookup: pinLookup, rejectUnauthorized: true } : {}),
-      headers: {
-        authorization: "Bearer " + token, accept: "application/json",
-        ...(balanceReason && __ccaShared.balanceHeaders("codex", balanceReason)),
-      },
-    }, response => {
-      const code = response.statusCode;
-      const mime = String(response.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
-      if (!readStatuses.includes(code) || !/^application\/(?:json|[a-z0-9.+-]+\+json)$/.test(mime) ||
-          Number(response.headers["content-length"]) > maxBody) {
-        resolve({ code });
-        response.destroy();
-        return;
-      }
-      const chunks = [];
-      let size = 0;
-      response.on("data", chunk => {
-        size += chunk.length;
-        if (size > maxBody) {
-          resolve({});
-          response.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on("end", () => {
-        try {
-          if (!response.complete || size > maxBody) return resolve({});
-          const data = JSON.parse(utf8.decode(Buffer.concat(chunks)));
-          resolve({ code, data });
-        } catch { resolve({}); }
-      });
-      response.on("error", () => resolve({}));
-      response.on("close", () => resolve({}));
-    });
-    request.on("error", () => resolve({}));
-  });
+function getJson(endpoint,token,signal,readStatuses=[200],balanceReason) {
+  return __ccaShared.pinnedJsonRequest(require,endpoint,{
+    headers:{authorization:"Bearer "+token,accept:"application/json",
+      ...(balanceReason && __ccaShared.balanceHeaders("codex",balanceReason))},
+    signal,statuses:readStatuses,allowLocal:endpoint.protocol==="http:",
+    lookup:endpoint.protocol==="https:" ? pinLookup : undefined,
+  }).catch(()=>({}));
 }
 
 function validatedKey(result, format) {
@@ -295,7 +255,7 @@ function trustedWindow({sender: contents, senderFrame: frame}) {
   const view = URL.parse(frame.url);
   if (!view) return false;
   return view.protocol === "app:" && view.hostname === "-" && !view.username && !view.password &&
-    !view.port && ["/","/index.html"].includes(view.pathname);
+    !view.port && (["/","/index.html"].includes(view.pathname) || /^\/local\/[a-z0-9_-]{1,128}\/?$/i.test(view.pathname));
 }
 
 const routeChanged = "cca:codex-account:route-changed";
@@ -805,7 +765,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
         exchange: require("./cca-route-switch.node").exchange,
       });
     } catch {
-      ipcMain.handle("cca:codex-route:switch", () => ({ status: "unavailable" }));
+      __ccaShared.registerIpc(ipcMain,"cca:codex-route:switch", () => ({ status: "unavailable" }));
     }
   }
   const brandName = typeof rawPolicy.brandName === "string" && rawPolicy.brandName.trim()
@@ -878,9 +838,10 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
         rejected = value?.keyStatus === "invalid";
         if (rejected) verification.reset();
         if (!/^[a-f0-9]{64}$/.test(value?.identity)) { credit = null; return; }
-        if (Number.isFinite(value.amountCny) && value.amountCny >= 0) {
-          credit = { identity: value.identity, amountCny: value.amountCny, updatedAt: Date.now() };
-        } else if (credit?.identity !== value.identity) credit = null;
+        const amount=__ccaShared.money(value);
+        if (amount) {
+          credit = { identity: value.identity, display: {...amount,updatedAt: Date.now()} };
+        } else if (credit?.identity !== value.identity || value.amountCny!==null) credit = null;
       }).finally(() => { reading = null; });
     }
     if (reading) await reading;
@@ -888,7 +849,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
     if (!trustedWindow(event)) return null;
     if (credit) displayedAccounts.set(event.sender, credit.identity);
     const display = rejected ? { keyStatus: "invalid" } :
-      credit ? { amountCny: credit.amountCny, updatedAt: credit.updatedAt } : null;
+      credit?.display ?? null;
     return withSchedule ? __ccaShared.balanceWithSchedule(display, performance.now() - attempted) : display;
   }
   let editGroups;
@@ -1062,7 +1023,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
     fs: require("node:fs"), path, targets: routeWatchTargets, trusted: trustedWindow,
     channel: routeChanged, changed: watching => watching,
   });
-  ipcMain.handle(channel, async (event, action, ...extra) => {
+  __ccaShared.registerIpc(ipcMain,channel, async (event, action, ...extra) => {
     try {
       if (!trustedWindow(event)) return unavailable();
       if (startupReceipt) {

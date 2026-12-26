@@ -213,6 +213,7 @@ function install({ ipcMain, getLocalConnection, trustedWindow, privacyHidden, po
     } catch { /* The saved outcome can be reread after reconnect. */ }
     return { status: "reconnect" };
   };
+  ipcMain.removeHandler?.(channel);
   ipcMain.handle(channel, async (event, action, id, ...extra) => {
     try {
       if (!trustedWindow(event) || extra.length || busy) return unavailable;

@@ -450,9 +450,8 @@
     balanceSchedule.observeResult(account?.updatedAt);
     scheduleBalance();
     remaining = usageDisplay = groupName = "";
-    const amount = typeof account === "number" ? account : account?.amountCny;
     rejectedKey = account?.keyStatus === "invalid";
-    remaining = formatCcaCnyAmount(amount);
+    remaining = formatCcaPluginAmount(account);
     if (typeof account?.usageDisplay === "string") usageDisplay = account.usageDisplay.trim();
     if (typeof account?.groupName === "string") groupName = account.groupName.trim();
     balanceUpdatedAt = account?.updatedAt || refreshedAt;

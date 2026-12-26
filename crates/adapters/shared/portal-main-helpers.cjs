@@ -50,7 +50,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     const windows = new Map();
     const watchers = [];
     let timer, watching = false, reattach = false, failed = false;
-    let sources = [], revision;
+    let sources = [], revision, routeFailures = 0;
 
     // A directory event can refer to the watch root itself, including its
     // creation before subscribe(). Ignore directory mtime and unrelated files.
@@ -78,6 +78,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
     function stop() {
       clearTimeout(timer);
+      timer = undefined;
       watching = false;
       reattach = failed = false;
       sources = [];
@@ -98,18 +99,28 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     }
 
     function schedule(reconcile = false) {
+      if (failed && routeFailures && timer) return;
       clearTimeout(timer);
       timer = setTimeout(() => {
+        timer = undefined;
         const next = routeRevision();
+        if (failed) {
+          const changed = revision !== next;
+          routeFailures = Math.min(8,routeFailures + 1);
+          start();
+          if (changed || routeFailures===1) notify();
+          return;
+        }
         if (!failed && next === revision && (next !== null || reconcile)) {
           reattach = false;
           return;
         }
+        routeFailures = 0;
         revision = next;
         // A silent change during registration can also create a profile directory.
         if (reattach || reconcile) start();
         notify();
-      }, 120);
+      }, failed ? Math.min(30000, 250 * 2**routeFailures) : 120);
       timer.unref?.();
     }
 
@@ -148,7 +159,13 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
             if (!file || checks.some(match => match(String(file).toLowerCase(), kind))) schedule();
           });
           watchers.push(watcher);
-          watcher.on("error", () => { failed = reattach = true; schedule(); });
+          watcher.on("error", () => {
+            if (!watchers.includes(watcher) || failed) return;
+            failed = reattach = true;
+            clearTimeout(timer);
+            timer = undefined;
+            schedule();
+          });
         }
         watching = watchers.length > 0;
         // macOS can miss a change made immediately after fs.watch returns.
@@ -318,45 +335,88 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       if (size > limit) throw Error("discovery");
       chunks.push(bytes);
     }
-    return JSON.parse(Buffer.concat(chunks,size).toString("utf8"));
+    const Decoder=typeof TextDecoder==="function" ? TextDecoder : require("node:util").TextDecoder;
+    return JSON.parse(new Decoder("utf-8",{fatal:true,ignoreBOM:true}).decode(Buffer.concat(chunks,size)));
   }
 
   // Native transport owns the socket. Never delegate the credential to the
   // system proxy or a redirect policy supplied by the renderer.
-  async function pinnedJsonRequest(load, endpoint, {headers, signal, allowLocal=false}, redirects=0) {
-    const local = allowLocal && localGatewayUrl(endpoint);
-    if (!local && !validateHttpsUrl(endpoint,load("node:net").isIP)) throw Error("address");
+  async function pinnedJsonRequest(load, endpoint, options, redirects=0) {
+    const {headers,signal,allowLocal=false,statuses,lookup,legacyBalance=false}=options;
+    const local = allowLocal && localGatewayUrl(String(endpoint));
+    if (!local && !validateHttpsUrl(String(endpoint),load("node:net").isIP)) throw Error("address");
     const url = new URL(endpoint);
     const req = load(local ? "node:http" : "node:https");
     const response = await new Promise((resolve,reject) => {
-      const call = req.request(url, {
-        method:"GET", headers, agent:false, signal, lookup:pinnedLookup.bind(null,load,!!local),
-      },resolve);
+      const settings={method:"GET", headers, agent:false, signal,
+        lookup:lookup || pinnedLookup.bind(null,load,!!local),
+        ...(!local && {rejectUnauthorized:true})};
+      const call=statuses ? req.get(url,settings,resolve) : req.request(endpoint,settings,resolve);
       call.on("error",reject);
-      call.end();
+      if (!statuses) call.end();
     });
-    const limit = 1048576;
+    const limit = statuses || legacyBalance ? 65536 : 1048576;
     try {
       const {statusCode:code} = response;
+      const mime=String(response.headers["content-type"]??"").split(";",1)[0].trim().toLowerCase();
+      const jsonMime=/^application\/(?:json|[a-z0-9.+-]+\+json)$/.test(mime);
+      if (statuses && (!statuses.includes(code) || !jsonMime || Number(response.headers["content-length"])>limit)) return {code};
+      if (legacyBalance && mime && !jsonMime) throw Error("invalid_content_type");
       if (code >= 300 && code < 400) {
         const next = response.headers.location;
         if (!local || redirects>=3 || ![307,308].includes(code) || !next ||
             (!localGatewayUrl(next) && !/^\/(?![\\/])/.test(next))) throw Error("redirect");
         const target = new URL(next,url);
         if (target.origin !== url.origin || !localGatewayUrl(target.href)) throw Error("redirect");
-        return pinnedJsonRequest(load,target.href,{headers,signal,allowLocal},redirects+1);
+        return pinnedJsonRequest(load,target.href,options,redirects+1);
       }
-      if (code===401 || code===403) throw Error("denied");
-      if (code!==200 || Number(response.headers["content-length"])>limit) throw Error("discovery");
+      if (!statuses) {
+        if (legacyBalance && code!==200) throw Error("http_"+code);
+        if (code===401 || code===403) throw Error("denied");
+        if (code!==200 || Number(response.headers["content-length"])>limit) throw Error("discovery");
+      }
+      const parse = async stream=>{
+        const data=await decodedJson(stream,limit);
+        if (response.complete===false) throw Error("incomplete");
+        return statuses ? {code,data} : data;
+      };
       const encoding = (response.headers["content-encoding"] || "identity").toLowerCase();
-      if (encoding === "identity") return await decodedJson(response,limit);
+      if (encoding === "identity") return await parse(response);
       const zlib = load("node:zlib");
       const decoder = encoding==="gzip" ? zlib.createGunzip() : encoding==="br" ? zlib.createBrotliDecompress()
         : encoding==="deflate" ? zlib.createInflate() : null;
       if (!decoder) throw Error("discovery");
       response.once("error", error=>decoder.destroy(error));
-      return await decodedJson(response.pipe(decoder),limit);
+      return await parse(response.pipe(decoder));
     } finally { response.destroy(); }
+  }
+
+  function registerIpc(ipcMain,channel,handler) {
+    ipcMain.removeHandler?.(channel);
+    ipcMain.handle(channel,handler);
+  }
+
+  function replaceFile(fs,source,destination) {
+    for (let attempt=0;;attempt++) {
+      try { return fs.renameSync(source,destination); }
+      catch (error) {
+        if (process.platform!=="win32" || attempt>=4 ||
+            !["EBUSY","EPERM","EACCES"].includes(error.code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,3 * 2**attempt);
+      }
+    }
+  }
+
+  function money(value) {
+    if (value?.currency==="USD" && Number.isFinite(value.amount)) return {amount:value.amount,currency:"USD"};
+    const amount=typeof value==="number" ? value : value?.amountCny;
+    return Number.isFinite(amount) ? {amountCny:amount} : null;
+  }
+
+  function amountText(value) {
+    const valid=money(value);
+    if (!valid) return null;
+    return valid.currency==="USD" ? "$"+valid.amount.toFixed(2) : "¥"+valid.amountCny.toFixed(2);
   }
 
   function sanitizeBadgeIcon(raw) {
@@ -438,9 +498,20 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const worker = new Worker("(" + pluginWorker.toString() + ")()", {
         eval: true, execArgv: [], workerData: { file, digest, request },
       });
-      worker.once("message", resolve);
-      worker.once("error", () => resolve(null));
-      worker.once("exit", () => resolve(null));
+      let done=false;
+      const finish=value=>{
+        if (done) return;
+        done=true;
+        if (timer) clearTimeout(timer);
+        try { Promise.resolve(worker.terminate?.()).catch(()=>{}); } catch {}
+        resolve(value);
+      };
+      // A lost reply is not proof a native commit failed. Never retry it.
+      const timer=typeof setTimeout==="function" ? setTimeout(()=>finish(null),45000) : null;
+      timer?.unref?.();
+      worker.once("message",finish);
+      worker.once("error",()=>finish(null));
+      worker.once("exit",()=>finish(null));
     });
   }
 
@@ -802,7 +873,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       if (!blob?.length || blob.length>65536) throw Error("storage");
       if (expected!==undefined && expected!==stamp()) throw Error("changed");
       fs.writeFileSync(tmp,blob,{flag:"wx",mode:0o600});
-      try { fs.renameSync(tmp,path); } finally { try { fs.unlinkSync(tmp); } catch {} }
+      try { replaceFile(fs,tmp,path); } finally { try { fs.unlinkSync(tmp); } catch {} }
     }
     const stamp = () => {
       const blob=readBlob(file());
@@ -906,7 +977,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   return Object.freeze({
     fetchModelRows, mergeModelGroups, groupLabel, validModelKey, extraKeyLimit, effortLevels, fitsTargetWindow,
-    localGatewayUrl, modelOrigin, isManagedBase, pinnedJsonRequest,
+    localGatewayUrl, modelOrigin, isManagedBase, pinnedJsonRequest, registerIpc, replaceFile, money, amountText,
     createModelDiscovery,
     createModelRouter,
     BALANCE_INTERVALS,

@@ -27,6 +27,7 @@ pub enum PortalProbeKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PortalProbeResult {
     Balance { amount_cny: f64 },
+    BalanceUsd { amount_usd: f64 },
     KeyAccepted,
     AuthRejected,
     PermissionDenied,
@@ -129,7 +130,7 @@ pub async fn local_portal_models(
         let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
             return unavailable();
         };
-        if !models_from_json(protocol, &json, key).is_ok_and(|(count, _)| count > 0) {
+        if !valid_portal_models(protocol, &json, key) {
             return unavailable();
         }
         let mut names = Vec::new();
@@ -209,7 +210,33 @@ async fn request(
 }
 
 fn collect_models(json: &Value, key: &str, names: &mut Vec<String>) {
-    collect_protocol_models(json, key, names, ApiProtocol::OpenAi)
+    collect_protocol_models(json, key, names, response_protocol(json))
+}
+
+fn response_protocol(json: &Value) -> ApiProtocol {
+    if json.get("models").is_some() && json.get("data").is_none() {
+        ApiProtocol::Gemini
+    } else if json.get("has_more").is_some() {
+        ApiProtocol::Anthropic
+    } else {
+        ApiProtocol::OpenAi
+    }
+}
+
+fn valid_portal_models(protocol: ApiProtocol, json: &Value, key: &str) -> bool {
+    if signals_error(json) {
+        return false;
+    }
+    let (array, field) = if protocol == ApiProtocol::Gemini {
+        ("models", "name")
+    } else {
+        ("data", "id")
+    };
+    let mut valid = json.clone();
+    if let Some(rows) = valid[array].as_array_mut() {
+        rows.retain(|row| !row[field].as_str().is_some_and(|id| id.trim().is_empty()));
+    }
+    models_from_json(protocol, &valid, key).is_ok_and(|(count, _)| count > 0)
 }
 
 fn collect_protocol_models(
@@ -329,7 +356,7 @@ fn parse_payload(bytes: &[u8], key: &str, kind: PortalProbeKind) -> PortalProbeR
     }
     match kind {
         PortalProbeKind::KeyValidation => {
-            if models_from_json(ApiProtocol::OpenAi, &json, key).is_ok_and(|(count, _)| count > 0) {
+            if valid_portal_models(response_protocol(&json), &json, key) {
                 PortalProbeResult::KeyAccepted
             } else {
                 PortalProbeResult::Unavailable
@@ -337,7 +364,12 @@ fn parse_payload(bytes: &[u8], key: &str, kind: PortalProbeKind) -> PortalProbeR
         }
         PortalProbeKind::Balance | PortalProbeKind::PluginBalance { .. } => {
             let data = json.get("data").unwrap_or(&json);
-            if signals_error(data) || data.get("currency").and_then(Value::as_str) != Some("CNY") {
+            let currency = data.get("currency").and_then(Value::as_str);
+            if signals_error(data)
+                || !(currency == Some("CNY")
+                    || (currency == Some("USD")
+                        && matches!(kind, PortalProbeKind::PluginBalance { .. })))
+            {
                 return PortalProbeResult::Unavailable;
             }
             match data.get("balance").and_then(Value::as_f64) {
@@ -346,7 +378,13 @@ fn parse_payload(bytes: &[u8], key: &str, kind: PortalProbeKind) -> PortalProbeR
                 Some(amount_cny)
                     if amount_cny.is_finite() && key.parse::<f64>().ok() != Some(amount_cny) =>
                 {
-                    PortalProbeResult::Balance { amount_cny }
+                    if currency == Some("USD") {
+                        PortalProbeResult::BalanceUsd {
+                            amount_usd: amount_cny,
+                        }
+                    } else {
+                        PortalProbeResult::Balance { amount_cny }
+                    }
                 }
                 _ => PortalProbeResult::Unavailable,
             }

@@ -310,6 +310,35 @@ async fn even_a_redirect_to_a_valid_same_origin_balance_is_never_followed() {
 }
 
 #[test]
+fn currency_is_preserved_for_plugin_balances_only() {
+    let input = br#"{"currency":"USD","balance":-2.7}"#;
+    assert_ne!(
+        parse_payload(
+            input,
+            FAKE_KEY,
+            PortalProbeKind::PluginBalance {
+                client: "claude",
+                reason: "manual"
+            }
+        ),
+        PortalProbeResult::Unavailable
+    );
+}
+
+#[test]
+fn portal_models_accept_protocol_native_rows_but_require_one_nonempty_id() {
+    for payload in [
+        r#"{"data":[{"id":""},{"id":"claude-3"}]}"#,
+        r#"{"models":[{"name":"models/gemini-4"},{"name":""}]}"#,
+    ] {
+        assert_eq!(
+            parse_payload(payload.as_bytes(), FAKE_KEY, PortalProbeKind::KeyValidation),
+            PortalProbeResult::KeyAccepted
+        );
+    }
+}
+
+#[test]
 fn unsupported_units_billing_limits_error_documents_and_empty_models_are_inconclusive() {
     let amount = |body: &str| parse_payload(body.as_bytes(), FAKE_KEY, PortalProbeKind::Balance);
     for body in [

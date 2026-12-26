@@ -373,7 +373,7 @@
     if (version !== creditGeneration) return;
     creditInFlight = false;
     balanceSchedule.record(reason, latest?.autoRetryMs);
-    const credit = Number.isFinite(latest?.amountCny) && latest.amountCny >= 0 ? latest : null;
+    const credit = formatCcaPluginAmount(latest) ? latest : null;
     rejectedKey = latest?.keyStatus === "invalid";
     balanceSchedule.observeResult(credit?.updatedAt);
     if (pendingTurn) queueTurnRead();
@@ -441,7 +441,7 @@
     const currentSlotName = currentSlot();
     const isProvider = route.activeSlot === "provider";
     const amount = meta.savedBalanceEnabled
-      ? (savedCredit ? formatCcaCnyAmount(savedCredit.amountCny) : "") : balanceDisplay;
+      ? (savedCredit ? formatCcaPluginAmount(savedCredit) : "") : balanceDisplay;
     const showBalance = meta.savedBalanceEnabled
       ? Boolean(savedCredit) && routeState !== "pending" && routeState !== "reconnect"
       : balanceEnabled && isProvider;

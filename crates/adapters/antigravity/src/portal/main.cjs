@@ -9,7 +9,6 @@
 
 const dns = require('dns');
 const fs = require('fs');
-const https = require('https');
 const net = require('net');
 const os = require('os');
 const path = require('path');
@@ -116,7 +115,7 @@ function replaceConfigFile(filePath, text) {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   try {
     fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    fs.renameSync(tmp, filePath);
+    __ccaShared.replaceFile(fs,tmp,filePath);
   } catch (err) {
     if (err.code !== 'EEXIST') {
       try { fs.unlinkSync(tmp); } catch {}
@@ -138,14 +137,25 @@ function disableUserConfigGatewayIfEnabled(explicitPath) {
     return;
   }
   if (!parsed?.gateway || parsed.gateway.enabled !== true) return;
+  const original = {...parsed.gateway};
   parsed.gateway.enabled = false;
   const next = JSON.stringify(parsed, null, 2) + '\n';
   replaceConfigFile(cfgPath, next);
   return () => {
     // Never roll back over user edits made during the asynchronous restart.
     const st = fs.lstatSync(cfgPath);
-    if (st.isSymbolicLink() || !st.isFile() || fs.readFileSync(cfgPath, 'utf8') !== next) return false;
-    replaceConfigFile(cfgPath, raw);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 4194304) return false;
+    const observed = fs.readFileSync(cfgPath, 'utf8');
+    const latest = JSON.parse(observed);
+    // Only the enabled bit was changed. A native plugin refresh should not
+    // prevent undo, but a different URL/credential must never be re-enabled.
+    const fields = ['url','apiKey','wireProtocol','customHeaders'];
+    if (!latest?.gateway || ![false,true].includes(latest.gateway.enabled) ||
+        fields.some(key=>JSON.stringify(latest.gateway[key])!==JSON.stringify(original[key]))) return false;
+    if (latest.gateway.enabled === true) return true;
+    latest.gateway.enabled = original.enabled;
+    if (fs.readFileSync(cfgPath,'utf8')!==observed) return false;
+    replaceConfigFile(cfgPath, observed===next ? raw : JSON.stringify(latest,null,2)+'\n');
     return true;
   };
 }
@@ -418,10 +428,10 @@ function createRuntime(deps) {
       const legacy = typeof value === 'number';
       const identity = legacy ? Symbol() : typeof value?.identity === 'string' && /^[a-f0-9]{64}$/i.test(value.identity)
         ? value.identity : null;
-      const amount = legacy ? value : value?.amountCny;
-      if (identity && Number.isFinite(amount) && amount >= 0) {
-        lastBalance = { identity, visible: { amountDisplay: '¥' + amount.toFixed(2), balanceUpdatedAt: Date.now() } };
-      } else if (!identity || amount !== null || identity !== lastBalance?.identity) {
+      const amount = legacy && value<0 ? null : __ccaShared.amountText(value);
+      if (identity && amount) {
+        lastBalance = { identity, visible: { amountDisplay: amount, balanceUpdatedAt: Date.now() } };
+      } else if (!identity || value?.amountCny !== null || identity !== lastBalance?.identity) {
         lastBalance = null;
       }
       return lastBalance?.visible ?? null;
@@ -484,7 +494,9 @@ function createRuntime(deps) {
     if (!previous || typeof previous.defaultModelId!=='string' ||
         Object.keys(previous).some(k=>k!=='defaultModelId') ||
         previous.defaultModelId!==(activeRoute.models[0] || '') ||
-        data.gateway?.url!==activeRoute.gatewayUrl || data.gateway.apiKey!==catalog.primary ||
+        data.gateway?.url!==activeRoute.gatewayUrl ||
+        (data.gateway.apiKey!==catalog.primary && !(activeRoute.generation && data.gateway.apiKey==null &&
+          validSecret(readSecret(activeRoute))===catalog.primary)) ||
         (data.gateway.wireProtocol || 'openai')!==activeRoute.wireProtocol) return;
     if (!catalog.selected.index && !catalog.rows.some(r=>r.context || r.output || r.efforts.length || r.thinking!=null) &&
         previous.defaultModelId===catalog.selected.id) return;
@@ -986,7 +998,7 @@ function createRuntime(deps) {
     globalThis.__ccaAgPortalPrepareModels = prepareModels;
     globalThis.__ccaAgPortalApplyLsEnv = applyLsEnv;
     if (electron && electron.ipcMain && typeof electron.ipcMain.handle === 'function') {
-      if (modelOrigin && config.allowRouteSwitch) electron.ipcMain.handle('cca:ag-portal:groups', async (evt,input) => {
+      if (modelOrigin && config.allowRouteSwitch) __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:groups', async (evt,input) => {
         if (input?.op==='switch') return changeModel(evt,input);
         const route = activeRoute;
         const result=await router.groups(input, () => {
@@ -996,7 +1008,7 @@ function createRuntime(deps) {
           result.activeGroup=installedModel.index;
         return result;
       });
-      electron.ipcMain.handle('cca:ag-portal:snapshot', async (evt, opts) => {
+      __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:snapshot', async (evt, opts) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
         if (hasBalanceHelper && !routes.subscribe(evt)) routeSummary = null;
         const snap = await querySnapshot(opts, evt.sender);
@@ -1006,7 +1018,7 @@ function createRuntime(deps) {
         }
         return isTrustedPortalEvent(evt) ? snap : { ok: false, error: 'untrusted_sender' };
       });
-      electron.ipcMain.handle('cca:ag-portal:can-display', (evt, generation) => {
+      __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:can-display', (evt, generation) => {
         if (!isTrustedPortalEvent(evt) || switching || routeRestartCount !== generation) return false;
         if (isPrivacyHidden()) {
           revokeManagerBalance();
@@ -1015,7 +1027,7 @@ function createRuntime(deps) {
         return hasBalanceHelper ? Boolean(lastBalance && displayedAccounts.get(evt.sender) === lastBalance.identity)
           : activeRoute.slot === 'provider';
       });
-      electron.ipcMain.handle('cca:ag-portal:edit-key', (evt, mode, input) => {
+      __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:edit-key', (evt, mode, input) => {
         if (!isTrustedPortalEvent(evt)) return 'unavailable';
         if (mode !== 'status' && activeRoute.slot !== (mode === 'replace' ? 'provider' : 'official')) return 'changed';
         if (!hasBalanceHelper || !config.allowRouteSwitch || switching) return 'unavailable';
@@ -1030,17 +1042,17 @@ function createRuntime(deps) {
           return result;
         }, evt.sender, input);
       });
-      electron.ipcMain.handle('cca:ag-portal:switch-route', (evt, slot) => {
+      __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:switch-route', (evt, slot) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
         return switchRoute(slot, (target, phase) => {
           if (isTrustedPortalEvent(evt)) evt.senderFrame.send('cca:ag-portal:restarting', target, phase);
         });
       });
-      electron.ipcMain.handle('cca:ag-portal:open-action', (evt, actionId) => {
+      __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:open-action', (evt, actionId) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
         return openAction(actionId);
       });
-      electron.ipcMain.handle('cca:ag-portal:open-website', async (evt) => {
+      __ccaShared.registerIpc(electron.ipcMain,'cca:ag-portal:open-website', async (evt) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
         if (websiteUrl) return openLink(websiteUrl);
         return { ok: false };
@@ -1194,52 +1206,11 @@ function pinnedLookup(hostname, opts, cb) {
   });
 }
 
-function defaultFetchJson(url, bearerToken, reason) {
-  return new Promise((resolve, reject) => {
-    if (!isSafeHttpsUrl(url)) {
-      reject(new Error('unsafe_url'));
-      return;
-    }
-    const headers = { Accept: 'application/json', ...__ccaShared.balanceHeaders('antigravity', reason) };
-    if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
-    const req = https.request(url, { method: 'GET', headers, timeout: 6000, lookup: pinnedLookup }, (res) => {
-      res.on('error', reject);
-      if (res.statusCode >= 300 && res.statusCode < 400) {
-        res.destroy();
-        reject(new Error('redirect_blocked'));
-        return;
-      }
-      const ctype = String(res.headers['content-type'] || '').toLowerCase();
-      if (ctype && !ctype.includes('json')) {
-        res.destroy();
-        reject(new Error('invalid_content_type'));
-        return;
-      }
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        if (body.length + chunk.length > 65536) {
-          res.destroy();
-          reject(new Error('response_too_large'));
-          return;
-        }
-        body += chunk;
-      });
-      res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`http_${res.statusCode}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(body));
-        } catch {
-          reject(new Error('invalid_json'));
-        }
-      });
-    });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
-    req.end();
+function defaultFetchJson(url,bearerToken,reason) {
+  const headers={Accept:'application/json',...__ccaShared.balanceHeaders('antigravity',reason)};
+  if (bearerToken) headers.Authorization='Bearer '+bearerToken;
+  return __ccaShared.pinnedJsonRequest(require,url,{
+    headers,signal:AbortSignal.timeout(6000),legacyBalance:true,lookup:pinnedLookup,
   });
 }
 

@@ -192,6 +192,18 @@ async function savedBalanceMainFixture(home, fileSystem, catalog) {
   return { calls, exe, state, read, handler, event, installModelHost:module.exports.installModelHost };
 }
 
+test('Codex trusts local desktop conversation paths only on the owned app main frame',async ()=>{
+  const {event,handler}=await savedBalanceMainFixture();
+  for (const [url,ok] of [
+    ['app://-/local/abc-123',true],['app://-/local/abc/system',false],
+    ['app://other/local/abc-123',false],['https://example.com/local/abc-123',false],
+  ]) {
+    event.senderFrame.url=url;
+    const meta=await handler(event,'meta');
+    assert.equal(Boolean(meta?.brandName),ok,url);
+  }
+});
+
 test('Codex confirms applied and resumed credentials against the reloaded local app-server', async ()=>{
   for (const startup of [false,true]) for (const stale of [false,true]) {
     const expected='replaced-key', current='previous-key';

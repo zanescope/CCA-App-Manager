@@ -64,6 +64,12 @@ function formatCcaCnyAmount(amount) {
   return Number.isFinite(amount) && amount >= 0 ? "¥" + amount.toFixed(2) : "";
 }
 
+function formatCcaPluginAmount(receipt) {
+  if (receipt?.currency==="USD" && Number.isFinite(receipt.amount)) return "$"+receipt.amount.toFixed(2);
+  if (Number.isFinite(receipt?.amountCny)) return "¥"+receipt.amountCny.toFixed(2);
+  return formatCcaCnyAmount(receipt);
+}
+
 // Fail-closed local privacy/visibility monitor shared by all desktop preloads.
 // Guarantees displayed balances are concealed if the host check returns false,
 // throws, or stalls past `expiryMs`.
