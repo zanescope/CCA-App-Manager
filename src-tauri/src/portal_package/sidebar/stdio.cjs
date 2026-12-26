@@ -1,8 +1,7 @@
 'use strict';
 const { createInterface } = require('node:readline');
-const { createSession } = require('./catalog.cjs');
+const { createSession, rpc } = require('./catalog.cjs');
 const catalog = require('./catalog.json');
-const MAX_LINE_BYTES = 65536;
 const local = catalog.client === 'codex' && catalog.bridgeId;
 const account = local && catalog.accountStatusUrl ? require('./account.cjs') : null;
 const routes = local ? require('./navigation.cjs').createNavigation(catalog) : [];
@@ -10,17 +9,8 @@ const hasStatusPageTool = routes.some(r => r.tool.name === 'open_codex_status_pa
 const dispatch = createSession(undefined, account, routes);
 const write = response => process.stdout.write(JSON.stringify(response) + '\n');
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
-  if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
-    write({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } });
-    return;
-  }
-  let request;
-  try {
-    request = JSON.parse(line);
-  } catch {
-    write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-    return;
-  }
+  const request = rpc.parseLine(line,write);
+  if (request === undefined) return;
   let response;
   try {
     response = dispatch(request);

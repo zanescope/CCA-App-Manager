@@ -276,7 +276,13 @@ fn static_files(
             put_json(&mut files, "manifest.json", &manifest);
             files.insert(
                 "server/index.cjs".into(),
-                include_bytes!("portal_package/claude.cjs").to_vec(),
+                concat!(
+                    include_str!("portal_package/rpc.cjs"),
+                    "\n",
+                    include_str!("portal_package/claude.cjs")
+                )
+                .as_bytes()
+                .to_vec(),
             );
             "claude.mcpb"
         }

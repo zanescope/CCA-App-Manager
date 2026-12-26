@@ -3,10 +3,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const catalog = require('./catalog.json');
 const view = readFileSync(join(__dirname, 'view.html'), 'utf8');
-const MODERN = '2026-07-28';
-const DEFAULT_LEGACY = '2025-03-26';
-const LEGACY = ['2025-11-25', '2025-06-18', DEFAULT_LEGACY, '2024-11-05'];
-const SUPPORTED_VERSIONS = [MODERN, ...LEGACY];
+const { MODERN, DEFAULT_LEGACY, SUPPORTED_VERSIONS, object:isPlainObject } = rpc;
 const uri = 'ui://cca-portal/catalog.html';
 const serverInfo = { name: catalog.name, version: catalog.version };
 const capabilities = { tools: {}, resources: {} };
@@ -28,7 +25,6 @@ const tool = {
 const resource = { uri, name: 'portal-catalog', title: catalog.title, mimeType: 'text/html;profile=mcp-app' };
 const resourceMeta = { ui: { csp: { connectDomains: [], resourceDomains: [] } } };
 const invalidParams = { error: { code: -32602, message: 'Invalid parameters' } };
-const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function serve(method, params, account, routes) {
   switch (method) {
@@ -60,51 +56,10 @@ function serve(method, params, account, routes) {
 }
 
 function createSession(negotiatedVersion, account, routes = []) {
-  let phase = LEGACY.includes(negotiatedVersion) ? 'ready' : 'new';
-  return request => {
-    if (!isPlainObject(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
-      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } };
-    }
-    const { id, method, params = {} } = request;
-    if (id === undefined) {
-      if (phase === 'negotiated' && method === 'notifications/initialized') phase = 'ready';
-      return undefined;
-    }
-    if (typeof id !== 'string' && !Number.isSafeInteger(id)) {
-      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request ID' } };
-    }
-    const envelope = { jsonrpc: '2.0', id };
-    if (!isPlainObject(params)) return { ...envelope, ...invalidParams };
-    const requested = params._meta?.['io.modelcontextprotocol/protocolVersion'];
-    if (requested !== undefined) {
-      if (requested !== MODERN) return { ...envelope, error: { code: -32022, message: 'Unsupported protocol version',
-        data: { supported: SUPPORTED_VERSIONS, requested } } };
-      if (!isPlainObject(params._meta['io.modelcontextprotocol/clientCapabilities'])) return { ...envelope, ...invalidParams };
-      const reply = method === 'server/discover'
-        ? { result: { supportedVersions: SUPPORTED_VERSIONS, capabilities } } : serve(method, params, account, routes);
-      if (reply.result) {
-        reply.result.resultType = 'complete';
-        reply.result._meta = { 'io.modelcontextprotocol/serverInfo': serverInfo };
-        if (cacheableMethods.has(method)) {
-          // All entries are public and identical for every caller of this package.
-          reply.result.ttlMs = 60000;
-          reply.result.cacheScope = 'public';
-        }
-      }
-      return { ...envelope, ...reply };
-    }
-    if (method === 'initialize') {
-      if ((!negotiatedVersion && phase !== 'new') || typeof params.protocolVersion !== 'string') {
-        return { ...envelope, ...invalidParams };
-      }
-      phase = 'negotiated';
-      return { ...envelope, result: { capabilities, serverInfo,
-        protocolVersion: LEGACY.includes(params.protocolVersion) ? params.protocolVersion : LEGACY[0] } };
-    }
-    if (method === 'ping') return { ...envelope, result: {} };
-    if (phase !== 'ready') return { ...envelope, error: { code: -32600, message: 'Not initialized' } };
-    return { ...envelope, ...serve(method, params, account, routes) };
-  };
+  return rpc.session({
+    serverInfo, capabilities, cacheable:cacheableMethods, version:negotiatedVersion,
+    serve:(method,params)=>serve(method,params,account,routes),
+  });
 }
 
-module.exports = { MODERN, DEFAULT_LEGACY, SUPPORTED_VERSIONS, createSession };
+module.exports = { MODERN, DEFAULT_LEGACY, SUPPORTED_VERSIONS, createSession, rpc };

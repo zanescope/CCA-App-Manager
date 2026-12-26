@@ -163,7 +163,13 @@ pub(crate) fn export(
     put_json(&mut files, &format!("{server_dir}catalog.json"), &catalog);
     files.insert(
         format!("{server_dir}catalog.cjs"),
-        include_bytes!("sidebar/catalog.cjs").to_vec(),
+        concat!(
+            include_str!("rpc.cjs"),
+            "\n",
+            include_str!("sidebar/catalog.cjs")
+        )
+        .as_bytes()
+        .to_vec(),
     );
     files.insert(
         format!("{server_dir}view.html"),

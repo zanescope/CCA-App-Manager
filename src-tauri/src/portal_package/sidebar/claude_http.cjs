@@ -1,8 +1,8 @@
 'use strict';
 const http = require('node:http');
-const { createSession, DEFAULT_LEGACY, MODERN, SUPPORTED_VERSIONS } = require('./catalog.cjs');
+const { createSession, DEFAULT_LEGACY, MODERN, SUPPORTED_VERSIONS, rpc } = require('./catalog.cjs');
 
-const MAX_BODY_BYTES = 65536;
+const MAX_BODY_BYTES = rpc.limit;
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
 const utf8NoBom = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const nameFields = new Map([['tools/call', 'name'], ['prompts/get', 'name'], ['resources/read', 'uri']]);
@@ -65,7 +65,7 @@ function createHttpServer(publicOrigin) {
       }
       body = JSON.parse(utf8Fatal.decode(Buffer.concat(chunks)));
     } catch { return send(400); }
-    if (!body || Array.isArray(body) || body.jsonrpc !== '2.0' || typeof body.method !== 'string') return send(400);
+    if (!rpc.valid(body)) return send(400);
     const version = req.headers['mcp-protocol-version'];
     const declared = body.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
     if (declared !== undefined || version === MODERN) {
@@ -76,9 +76,7 @@ function createHttpServer(publicOrigin) {
       }
     }
     if (version !== undefined && !SUPPORTED_VERSIONS.includes(version)) {
-      return send(400, { jsonrpc: '2.0', id: body.id ?? null, error: {
-        code: -32022, message: 'Unsupported protocol version', data: { supported: SUPPORTED_VERSIONS, requested: version },
-      } });
+      return send(400, { jsonrpc: '2.0', id: body.id ?? null, ...rpc.unsupported(version) });
     }
     try {
       const dispatch = body.method === 'initialize' ? createSession() : createSession(version || DEFAULT_LEGACY);
