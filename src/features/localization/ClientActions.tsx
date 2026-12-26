@@ -35,7 +35,7 @@ export function ClientLanguageAction({ client, actions, switching, language, don
     <BusyButton busyKey={language.busyKey} className={className} disabled={switching || !language.canLocalize}
       title={localizationHint ?? (sidebar && !done && autoPortable ? "自动从 MSIX 创建可写便携副本并立即完成汉化" : undefined)}
       onAction={language.runLocalize}>
-      {done ? "重新汉化" : switchToPortable ? "切换到便携版" : "一键汉化"}
+      {language.missingPack ? "选择词库" : done ? "重新汉化" : switchToPortable ? "切换到便携版" : "一键汉化"}
     </BusyButton>
   );
 }
@@ -61,7 +61,7 @@ export function ClientLaunchButton({ client, actions, switching, launch, title, 
 export function languageMenu(language: LanguageAction, switching: boolean): StepMoreMenuItem[] {
   if (!language.canRestore) return [];
   const items: StepMoreMenuItem[] = [{
-    id: "relocalize", label: "重新汉化", description: language.localizationHint,
+    id: "relocalize", label: language.missingPack ? "选择词库" : "重新汉化", description: language.localizationHint,
     disabled: switching || !language.canLocalize, onSelect: language.runLocalize,
   }];
   if (language.canKeepPlugin) items.push({

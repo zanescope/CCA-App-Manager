@@ -159,7 +159,12 @@ export function localizationAction(
     option => option.installKind === "portable" && !option.active,
   ));
   const busyKey = switchToPortable ? `${client}:TrackProtocol` : autoPortable ? `${client}:${name}PortableClone` : `${client}:Localize${name}`;
+  const missingPack = !autoPortable && compatibility?.localization === "deferred" &&
+    Boolean(compatibility.message?.includes("自定义词库快照不可用"));
   const runLocalize = () => {
+    if (missingPack && asarPath) {
+      return actions.requestReplacementPack({ client, asarPath, installRoot, preferredLocale: compatibility?.preferredLocale });
+    }
     if (switchToPortable) {
       return client === "claude" ? actions.handleConfigureClaudeProtocol("portable", false)
         : actions.handleSyncClientProtocol(client, "portable", false);
@@ -178,7 +183,7 @@ export function localizationAction(
   const canLocalize = switchToPortable || (target.canLocalize && !blocked && !unsupported);
   const referenceClient = target.detected && isMacOs(scan?.os) && client !== "codex" &&
     !target.isLocalized && (blocked || unsupported) ? client : null;
-  const localizationHint = switchToPortable
+  const localizationHint = missingPack ? "原自定义词库不可用，请重新选择词库" : switchToPortable
     ? "原版只读，请切换到已有的便携版进行汉化或还原"
     : referenceClient
       ? client === "antigravity" ? "优先使用应用内语言设置" : "保留原版，可离线查词"
@@ -190,7 +195,7 @@ export function localizationAction(
   const restoreAll = () => actions.handleRestore(client, asarPath, installRoot);
   const disableLanguage = () => actions.handleDisableLanguage(client, asarPath, installRoot);
   return { ...target, switchToPortable, canLocalize, referenceClient, localizationHint, busyKey, runLocalize,
-    canKeepPlugin, restoreAll, disableLanguage };
+    canKeepPlugin, restoreAll, disableLanguage, missingPack };
 }
 
 export function clientLaunchInfo(

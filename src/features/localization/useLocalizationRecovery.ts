@@ -8,7 +8,7 @@ import {
   isUnverifiedVersionChangeError,
   resolveFailure,
 } from "../../shared/errorCopy";
-import { acceptUnverifiedVersion } from "../../shared/ipc";
+import { acceptUnverifiedVersion, type PackLocale } from "../../shared/ipc";
 import { closeConfirmedProcesses } from "../../shared/closeConfirmedProcesses";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
 import type { RunningProcessPrompt } from "./RunningProcessDialog";
@@ -27,11 +27,16 @@ interface RecoveryActionOptions {
 }
 
 type Action = RecoveryActionOptions & { execute: () => Promise<void> };
-type PendingPrompt = { action: Action } & (
-  | { kind: "process"; prompt: RunningProcessPrompt; acceptPath?: string }
-  | { kind: "version"; prompt: UnverifiedVersionPrompt; acceptPath: string }
-  | { kind: "pack"; prompt: { client: ClientKey; asarPath: string; installRoot: string | null } }
-);
+interface MissingPackPrompt {
+  client: ClientKey;
+  asarPath: string;
+  installRoot: string | null;
+  preferredLocale?: PackLocale;
+}
+type PendingPrompt =
+  | { kind: "process"; action: Action; prompt: RunningProcessPrompt; acceptPath?: string }
+  | { kind: "version"; action: Action; prompt: UnverifiedVersionPrompt; acceptPath: string }
+  | { kind: "pack"; action?: Action; prompt: MissingPackPrompt };
 
 interface RecoveryDependencies {
   setStatusMessage: (message: string) => void;
@@ -46,7 +51,7 @@ export function useLocalizationRecovery({
 }: RecoveryDependencies) {
   const busyStore = useOptionalBusyStore();
   const closeFailures = useRef<Partial<Record<ClientKey, string>>>({});
-  // Both kinds of dialog own focus and Escape. Show only the oldest unanswered request.
+  // Only the oldest unanswered request owns focus and Escape.
   const queue = useRef<PendingPrompt[]>([]);
   const [current, setCurrent] = useState<PendingPrompt | null>(null);
 
@@ -131,15 +136,15 @@ export function useLocalizationRecovery({
   }
 
   const dismissRunningProcessPrompt = useCallback(() => {
-    void takeCurrent("process")?.action.onAbort?.();
+    void takeCurrent("process")?.action?.onAbort?.();
   }, [takeCurrent]);
 
   const dismissUnverifiedVersionPrompt = useCallback(() => {
-    void takeCurrent("version")?.action.onAbort?.();
+    void takeCurrent("version")?.action?.onAbort?.();
   }, [takeCurrent]);
 
   async function confirm(kind: "process" | "version") {
-    if (!current || current.kind !== kind) return;
+    if (!current || current.kind === "pack" || current.kind !== kind) return;
     const resume = async () => {
       const request = takeCurrent(kind);
       if (!request || request.kind === "pack") return;
@@ -177,11 +182,14 @@ export function useLocalizationRecovery({
 
   return {
     missingPackPrompt: current?.kind === "pack" ? current.prompt : null,
+    async requestReplacementPack(prompt: MissingPackPrompt) {
+      enqueue({ kind: "pack", prompt });
+    },
     takeMissingPackPrompt() {
       const request = takeCurrent("pack");
       return request?.kind === "pack" ? request.prompt : null;
     },
-    dismissMissingPackPrompt: () => { void takeCurrent("pack")?.action.onAbort?.(); },
+    dismissMissingPackPrompt: () => { void takeCurrent("pack")?.action?.onAbort?.(); },
     runningProcessPrompt: current?.kind === "process" ? current.prompt : null,
     unverifiedVersionPrompt: current?.kind === "version" ? current.prompt : null,
     confirmCloseAndContinue: () => confirm("process"),

@@ -147,7 +147,7 @@ export function useLocalization({
     if (!prompt) return;
     const { client, asarPath } = prompt;
     const options = {
-      locale: packLocales[client],
+      locale: prompt.preferredLocale ?? packLocales[client],
       ...(directory ? { overridePackDir: directory.trim() } : {}),
     };
     await runRecoverableAction({
@@ -620,6 +620,7 @@ export function useLocalization({
     handleBackup,
     handleDisableLanguage,
     missingPackPrompt: recovery.missingPackPrompt,
+    requestReplacementPack: recovery.requestReplacementPack,
     dismissMissingPackPrompt: recovery.dismissMissingPackPrompt,
     chooseReplacementPack,
     handleRestore,

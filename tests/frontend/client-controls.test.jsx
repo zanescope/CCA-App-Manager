@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import * as ipc from "../../src/shared/ipc";
 import { ProcessCloseController, ProcessCloseSource } from "../../src/app/ProcessCloseController";
 import { ClientLanguageAction, languageMenu } from "../../src/features/localization/ClientActions";
+import { ClientDialogs } from "../../src/features/localization/ClientDialogs";
 import { localizationAction } from "../../src/features/localization/clientMetadata";
 import { useLocalization } from "../../src/features/localization/useLocalization";
 
@@ -86,6 +87,51 @@ test("missing custom packs require an explicit choice and never silently substit
     });
     expect(controller.missingPackPrompt).toBeNull();
   }
+});
+
+test.each([false, true])("deferred automatic recovery opens the two pack choices before localization, sidebar=%s", async sidebar => {
+  const report = {
+    app: "codex", localization: "deferred", preferredLocale: "zh-HK",
+    message: "自定义词库快照不可用，请重新选择词库目录或切换为内置词库。",
+  };
+  const next = {
+    ...scan, codex: { ...scanned, localized: false }, capabilities: [{ ...capability, canRestore: false }],
+  };
+  function Recovery({ privacyMode }) {
+    const actions = useLocalization({ onStatus, refreshAll: refresh });
+    const language = localizationAction("codex", next, actions, report);
+    return <>
+      <ClientLanguageAction client="codex" actions={actions} language={language} done={false} sidebar={sidebar} />
+      <ClientDialogs client="codex" scan={next} actions={actions} privacyMode={privacyMode}
+        packOpen={false} closePack={vi.fn()} showRecovery />
+    </>;
+  }
+  ipc.localizeCodex.mockResolvedValue({ menuStats: { replacedCount: 1 } });
+  const button = text => [...node.querySelectorAll("button")].find(b => b.textContent === text);
+  const show = privacyMode => act(async () => root.render(<Recovery privacyMode={privacyMode} />));
+  await show(false);
+  expect(button("选择词库")).toBeTruthy();
+  await act(async () => button("选择词库").click());
+  expect(ipc.localizeCodex).not.toHaveBeenCalled();
+  expect(button("应用自定义词库").disabled).toBe(true);
+  expect(button("切换为内置词库")).toBeTruthy();
+  const input = node.querySelector('[role="dialog"] input');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, "C:/private/terms");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(button("应用自定义词库").disabled).toBe(false);
+  if (sidebar) {
+    await act(async () => button("应用自定义词库").click());
+    expect(ipc.localizeCodex).toHaveBeenCalledExactlyOnceWith(path, { locale: "zh-HK", overridePackDir: "C:/private/terms" });
+  } else {
+    await show(true);
+    expect(node.innerHTML).not.toContain("C:/private/terms");
+    expect(button("应用自定义词库").disabled).toBe(true);
+    await act(async () => button("切换为内置词库").click());
+    expect(ipc.localizeCodex).toHaveBeenCalledExactlyOnceWith(path, { locale: "zh-HK" });
+  }
+  expect(node.querySelector('[role="dialog"]')).toBeNull();
 });
 
 test("only one process dialog owns Escape and a stale button cannot confirm its successor", async () => {
