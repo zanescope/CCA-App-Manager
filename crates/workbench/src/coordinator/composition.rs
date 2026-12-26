@@ -232,16 +232,9 @@ impl<'a> ClientDriver<'a> {
                     &live, view, sink,
                 )?)
             }
-            "antigravity"
-                if adapter_antigravity::portal_patch::inspect_antigravity_portal_in_archive(
-                    &live,
-                )?
-                .0 =>
-            {
-                Some(adapter_antigravity::portal_patch::reapply_on_view(
-                    &live, view, sink,
-                )?)
-            }
+            "antigravity" if adapter_antigravity::portal_patch::has_portal_layer(&live)? => Some(
+                adapter_antigravity::portal_patch::reapply_on_view(&live, view, sink)?,
+            ),
             "codex" if adapter_codex::account_portal::has_account_sidebar_in_parsed(&live)? => {
                 Some(adapter_codex::account_portal::reapply_on_view(&live, view)?)
             }

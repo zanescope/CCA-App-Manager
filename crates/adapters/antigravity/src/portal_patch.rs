@@ -637,6 +637,26 @@ fn installed_config(main: &str) -> Result<AntigravityPortalConfig> {
     Ok(config)
 }
 
+/// Detect *evidence* of an installed hook before requiring the portal
+/// layout. A translation may bind another preload by archive digest. A
+/// partial hook, on the other hand, must reach the strict replay probe.
+pub fn has_portal_layer(parsed: &ParsedAsar) -> Result<bool> {
+    if parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some()
+        && parsed.read_entry_bytes(PORTAL_MAIN_MODULE_ENTRY)? != MAIN_STUB
+    {
+        return Ok(true);
+    }
+    for name in [MAIN_ENTRY, PRELOAD_ENTRY, LANGUAGE_SERVER_ENTRY] {
+        if parsed.entry(name).is_some() {
+            let source = read_text_entry(parsed, name)?;
+            if source.contains(CCA_AG_PORTAL_BEGIN) || source.contains(CCA_AG_PORTAL_END) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Only the coordinator may supply a previously authenticated live archive.
 pub fn reapply_on_view(
     live: &ParsedAsar,
@@ -745,6 +765,30 @@ mod tests {
         "async function startAndMonitorLanguageServer(port, csrf, options = {}) {";
     const MAIN_BOOT_ANCHOR: &str =
         "(0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;";
+
+    #[test]
+    fn custom_preload_needs_no_portal_layout_but_damaged_hooks_are_not_discarded() {
+        let fixture = |extra: Option<(&str, &str)>| {
+            let mut fixture = AsarFixtureBuilder::new();
+            fixture.add_text("win/entry.cjs", "// verified localized entry");
+            if let Some((path, data)) = extra {
+                fixture.add_text(path, data);
+            }
+            asar_core::parse_asar_bytes(fixture.build_bytes().unwrap().0).unwrap()
+        };
+        let stock = fixture(None);
+        assert!(!has_portal_layer(&stock).unwrap());
+        for fragment in [
+            (MAIN_ENTRY, CCA_AG_PORTAL_BEGIN),
+            (LANGUAGE_SERVER_ENTRY, CCA_AG_PORTAL_END),
+            (PRELOAD_ENTRY, CCA_AG_PORTAL_BEGIN),
+            (PORTAL_MAIN_MODULE_ENTRY, "partial"),
+        ] {
+            let partial = fixture(Some(fragment));
+            assert!(has_portal_layer(&partial).unwrap());
+            assert!(reapply_on_view(&partial, &stock, &asar_core::memory_replacement).is_err());
+        }
+    }
 
     fn sample_config() -> AntigravityPortalConfig {
         AntigravityPortalConfig {
