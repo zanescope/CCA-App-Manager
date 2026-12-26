@@ -4,7 +4,7 @@
 
 use crate::{ErrorCode, WorkbenchError};
 use electron_state::InstallTargetFiles;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Commands stored by other clients must still work after this process exits.
@@ -65,56 +65,7 @@ impl Default for PathGuard {
 }
 
 fn normalize_for_prefix(path: &Path) -> Result<PathBuf, WorkbenchError> {
-    if path.as_os_str().is_empty() {
-        return Err(WorkbenchError::new(ErrorCode::UnsafePath, "路径不能为空"));
-    }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                format!("拒绝包含上级跳转(..)的不安全路径: {}", path.display()),
-            ));
-        }
-    }
-
-    if path.exists() {
-        return path.canonicalize().map_err(|e| {
-            WorkbenchError::from(e).context(format!("无法规范化路径 {}", path.display()))
-        });
-    }
-
-    let mut missing_tail = Vec::new();
-    let mut cursor = path.to_path_buf();
-    while !cursor.try_exists()? {
-        if std::fs::symlink_metadata(&cursor).is_ok() {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                format!("路径包含无法解析的链接: {}", cursor.display()),
-            ));
-        }
-        let Some(name) = cursor.file_name() else {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                format!("目标路径的上级目录不存在: {}", path.display()),
-            ));
-        };
-        missing_tail.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            return Err(WorkbenchError::new(
-                ErrorCode::UnsafePath,
-                format!("无法解析目标路径父目录: {}", path.display()),
-            ));
-        };
-        cursor = parent.to_path_buf();
-    }
-
-    let mut base = cursor.canonicalize().map_err(|e| {
-        WorkbenchError::from(e).context(format!("无法规范化父目录 {}", cursor.display()))
-    })?;
-    for seg in missing_tail.into_iter().rev() {
-        base.push(seg);
-    }
-    Ok(base)
+    tx_engine::checked_path(path).map_err(WorkbenchError::from)
 }
 
 impl PathGuard {
@@ -451,7 +402,7 @@ impl PathGuard {
         target: &Path,
     ) -> Result<PathBuf, WorkbenchError> {
         if let Ok(meta) = std::fs::symlink_metadata(target) {
-            let is_link = fs_guard::metadata_is_link(&meta);
+            let is_link = fs_guard::is_redirect(target, &meta)?;
             if is_link {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,

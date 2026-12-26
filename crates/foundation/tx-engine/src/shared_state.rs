@@ -65,43 +65,50 @@ pub fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve existing ancestors, including a target that has not yet been created.
-/// Rejects relative paths, `..`, and any symlink or Windows reparse point at the
-/// target or its nearest existing ancestor.
+/// Check the complete path before resolving its longest existing prefix.
+/// In particular, a real leaf under a junction does not make the path safe.
 pub fn checked_path(path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(TxError::UnsafePath(path.display().to_string()));
+    let invalid = || TxError::UnsafePath(path.display().to_string());
+    if !path.is_absolute() {
+        return Err(invalid());
     }
     let mut clean = PathBuf::new();
     for comp in path.components() {
-        if !matches!(comp, Component::CurDir) {
-            clean.push(comp.as_os_str());
-        }
-    }
-    let mut missing = Vec::new();
-    for p in clean.ancestors() {
-        match fs::symlink_metadata(p) {
-            Ok(meta) => {
-                let linked = fs_guard::metadata_is_link(&meta);
-                if linked {
-                    return Err(TxError::UnsafePath(format!(
-                        "Linked transaction path: {}",
-                        p.display()
-                    )));
-                }
-                let mut physical = p.canonicalize()?;
-                physical.extend(missing.into_iter().rev());
-                return Ok(physical);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(name) = p.file_name() {
-                    missing.push(name);
+        match comp {
+            Component::ParentDir => return Err(invalid()),
+            Component::CurDir => continue,
+            #[cfg(windows)]
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                if name.ends_with(['.', ' ']) || name.contains(':') {
+                    return Err(invalid());
                 }
             }
-            Err(e) => return Err(e.into()),
+            _ => {}
+        }
+        clean.push(comp.as_os_str());
+    }
+    let ancestors: Vec<_> = clean.ancestors().filter(|p| p.is_absolute()).collect();
+    let mut existing = None;
+    for part in ancestors.into_iter().rev() {
+        match fs::symlink_metadata(part) {
+            Ok(meta) if fs_guard::is_redirect(part, &meta)? => {
+                return Err(TxError::UnsafePath(format!(
+                    "Linked transaction path: {}",
+                    part.display()
+                )));
+            }
+            Ok(_) => existing = Some(part),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
         }
     }
-    Err(TxError::UnsafePath(path.display().to_string()))
+    let base = existing.ok_or_else(invalid)?;
+    let mut physical = base.canonicalize()?;
+    if base != clean {
+        physical.push(clean.strip_prefix(base).map_err(|_| invalid())?);
+    }
+    Ok(physical)
 }
 
 /// Normalize an installation root path (including targets that do not yet exist)

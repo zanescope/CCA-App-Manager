@@ -1435,6 +1435,9 @@ dependencies = [
 [[package]]
 name = "fs-guard"
 version = "1.0.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "futures-channel"
