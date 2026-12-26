@@ -457,6 +457,30 @@ pub fn plan_claude_portal_file(
     plan_claude_portal_with(config, sink, || Ok(asar_core::open_header(asar_path)?))
 }
 
+/// Resolve launcher, main-view and optional model hooks on the same
+/// language-adjusted view. Neither planner writes an intermediate ASAR.
+pub fn plan_on_view(
+    view: &ParsedAsar,
+    config: &ClaudePortalConfig,
+    sink: &ReplacementSink<'_>,
+) -> Result<ClaudePortalPatchPlan> {
+    plan_claude_portal_with(config, sink, || Ok(view.clone()))
+}
+
+pub fn reapply_on_view(
+    live: &ParsedAsar,
+    view: &ParsedAsar,
+    sink: &ReplacementSink<'_>,
+) -> Result<AsarPatchSpec> {
+    if !probe_archive(live, None)?.installed {
+        return Err(ClaudeError::InvalidPack("Claude 门户未安装。".into()));
+    }
+    let config: ClaudePortalConfig =
+        serde_json::from_slice(&live.read_entry_bytes(CLAUDE_PORTAL_CONFIG_ENTRY)?)
+            .map_err(|error| ClaudeError::InvalidPack(error.to_string()))?;
+    Ok(plan_on_view(view, &config, sink)?.spec)
+}
+
 fn plan_claude_portal_with(
     config: &ClaudePortalConfig,
     sink: &ReplacementSink<'_>,

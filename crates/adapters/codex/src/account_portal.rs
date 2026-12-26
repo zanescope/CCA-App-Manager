@@ -1198,13 +1198,28 @@ pub fn plan_account_sidebar(
     {
         return Err(SidebarError::InvalidLayout);
     }
-    if let Some(marker) = read_install_marker(&parsed)? {
+    plan_on_view(&parsed, policy, assets, pinned_version)
+}
+
+/// The caller authenticates the live launcher before projecting the stock
+/// layer. An overlaid header intentionally differs from the launcher's slot.
+pub fn plan_on_view(
+    parsed: &ParsedAsar,
+    policy: &AccountSidebarPolicy,
+    assets: AccountSidebarAssets<'_>,
+    pinned_version: Option<String>,
+) -> Result<AsarPatchSpec, SidebarError> {
+    policy.validate_balance_helper()?;
+    if policy.route_switch.is_some() != assets.route_switch.is_some() {
+        return Err(SidebarError::InvalidLayout);
+    }
+    if let Some(marker) = read_install_marker(parsed)? {
         if marker.removed != Some(true) && marker.schema_version < 3 {
             return Err(SidebarError::LegacySidebarRequiresRemoval);
         }
     }
 
-    let layout = inspect_sidebar_layout_in_parsed(&parsed)?;
+    let layout = inspect_sidebar_layout_in_parsed(parsed)?;
     let recorded_version = pinned_version.unwrap_or_else(|| layout.version.clone());
 
     let raw_main = parsed.read_entry_utf8(&layout.main_chunk)?;
@@ -1219,10 +1234,10 @@ pub fn plan_account_sidebar(
         main = replace_anchor(&main, &wm.call_anchor, &menu_replacement(wm))?;
     }
 
-    let mut spec = AsarPatchSpec::for_archive(&parsed);
+    let mut spec = AsarPatchSpec::for_archive(parsed);
     spec.replace(&layout.main_chunk, main.into_bytes());
     plan_model_host(
-        &parsed,
+        parsed,
         &mut spec,
         !policy.fixture
             && policy.managed_model_discovery
@@ -1242,8 +1257,8 @@ pub fn plan_account_sidebar(
         if !addon.starts_with(b"MZ") {
             return Err(SidebarError::InvalidLayout);
         }
-        put_entry(&parsed, &mut spec, ROUTE_MODULE, module.to_vec());
-        put_entry(&parsed, &mut spec, ROUTE_ADDON, addon.to_vec());
+        put_entry(parsed, &mut spec, ROUTE_MODULE, module.to_vec());
+        put_entry(parsed, &mut spec, ROUTE_ADDON, addon.to_vec());
     } else {
         if parsed.entry(ROUTE_MODULE).is_some() {
             spec.replace(ROUTE_MODULE, STUB_CJS_MODULE.to_vec());
@@ -1254,9 +1269,9 @@ pub fn plan_account_sidebar(
     }
     let next_preload = format!("{clean_preload}{block}");
     spec.replace(PRELOAD, next_preload.into_bytes());
-    put_entry(&parsed, &mut spec, MODULE, assets.main.to_vec());
+    put_entry(parsed, &mut spec, MODULE, assets.main.to_vec());
     put_entry(
-        &parsed,
+        parsed,
         &mut spec,
         MARKER,
         serde_json::to_vec(&InstallMarker {
@@ -1266,6 +1281,56 @@ pub fn plan_account_sidebar(
             removed: None,
         })?,
     );
+    Ok(spec)
+}
+
+/// Reproject an already verified sidebar without interpreting its saved
+/// routing configuration as new installation authority. Only reviewed entry
+/// roles and the exact existing binding may cross into the new view.
+pub fn reapply_on_view(
+    live: &ParsedAsar,
+    view: &ParsedAsar,
+) -> Result<AsarPatchSpec, SidebarError> {
+    if !probe_archive(live, None, None)?.installed {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let previous = inspect_sidebar_layout_in_parsed(live)?;
+    let target = inspect_sidebar_layout_in_parsed(view)?;
+    if previous.main_chunk != target.main_chunk || previous.version != target.version {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let main = live.read_entry_utf8(&previous.main_chunk)?;
+    let binding = connection_prefix(&previous);
+    let raw = unique(main.match_indices(&binding))
+        .and_then(|(pos, _)| main[pos + binding.len()..].split_once(CCA_CODEX_PORTAL_END))
+        .and_then(|(policy, _)| policy.strip_suffix(')'))
+        .ok_or(SidebarError::InvalidLayout)?;
+    let flags: InstalledFlags = serde_json::from_str(raw)?;
+    let mut next = replace_anchor(
+        &view.read_entry_utf8(&target.main_chunk)?,
+        &target.connection_anchor,
+        &format!("{}{raw}){CCA_CODEX_PORTAL_END}", connection_prefix(&target)),
+    )?;
+    if let Some(menu) = target.windows_menu.as_ref().filter(|_| flags.windows_menu) {
+        next = replace_anchor(&next, &menu.call_anchor, &menu_replacement(menu))?;
+    }
+    let mut spec = AsarPatchSpec::for_archive(view);
+    spec.replace(&target.main_chunk, next.into_bytes());
+    let active = live.read_entry_utf8(PRELOAD)?;
+    let block = extract_preload_sentinel_block(&active)?.ok_or(SidebarError::InvalidLayout)?;
+    let mut preload = strip_codex_portal_preload_sentinels(&view.read_entry_utf8(PRELOAD)?)?;
+    preload.push_str(&block);
+    spec.replace(PRELOAD, preload.into_bytes());
+    for path in CODEX_SIDEBAR_OWNED_ENTRIES {
+        if live.entry(path).is_some() {
+            put_entry(view, &mut spec, path, live.read_entry_bytes(path)?);
+        }
+    }
+    let enabled = live.entry(APP_SERVER_HOST).is_some()
+        && live
+            .read_entry_utf8(APP_SERVER_HOST)?
+            .contains("ccaModelHost=");
+    plan_model_host(view, &mut spec, enabled)?;
     Ok(spec)
 }
 

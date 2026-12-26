@@ -420,6 +420,15 @@ pub fn plan_antigravity_portal_file(
     plan_antigravity_portal_with(config, sink, || Ok(asar_core::open_header(asar_path)?))
 }
 
+/// Plan against an immutable in-memory localization view.
+pub fn plan_on_view(
+    view: &ParsedAsar,
+    config: &AntigravityPortalConfig,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<AntigravityPortalPatchPlan> {
+    plan_antigravity_portal_with(config, sink, || Ok(view.clone()))
+}
+
 fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
     if !adapter_shared::valid_label(&config.brand_name, contains_portal_sentinel)
         || contains_portal_sentinel(&config.route_state_path)
@@ -589,6 +598,20 @@ fn probe_archive(
     if helper.is_empty() || helper.as_bytes() == MAIN_STUB {
         return Err(damaged());
     }
+    let config = installed_config(&main)?;
+    let next_preload = patch_preload(&preload, Some(&config))?;
+    let next_main = patch_main(&main, expected.unwrap_or(&config))?;
+    Ok(PluginProbe {
+        installed,
+        outdated: main != next_main
+            || ls != next_ls
+            || preload != next_preload
+            || helper != PORTAL_MAIN_JS,
+    })
+}
+
+fn installed_config(main: &str) -> Result<AntigravityPortalConfig> {
+    let damaged = || AntigravityError::PortalAnchorMissing("门户配置无效".into());
     let config = main
         .split_once(CCA_AG_PORTAL_BEGIN)
         .and_then(|(_, s)| s.split_once(CCA_AG_PORTAL_END))
@@ -601,15 +624,20 @@ fn probe_archive(
         .ok_or_else(damaged)?;
     let config: AntigravityPortalConfig = serde_json::from_str(config).map_err(|_| damaged())?;
     validate_config(&config).map_err(|_| damaged())?;
-    let next_preload = patch_preload(&preload, Some(&config))?;
-    let next_main = patch_main(&main, expected.unwrap_or(&config))?;
-    Ok(PluginProbe {
-        installed,
-        outdated: main != next_main
-            || ls != next_ls
-            || preload != next_preload
-            || helper != PORTAL_MAIN_JS,
-    })
+    Ok(config)
+}
+
+/// Only the coordinator may supply a previously authenticated live archive.
+pub fn reapply_on_view(
+    live: &ParsedAsar,
+    view: &ParsedAsar,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<AsarPatchSpec> {
+    if !probe_archive(live, None)?.installed {
+        return Err(AntigravityError::PortalAnchorMissing("门户未安装".into()));
+    }
+    let config = installed_config(&read_text_entry(live, MAIN_ENTRY)?)?;
+    Ok(plan_on_view(view, &config, sink)?.spec)
 }
 
 /// Inspect whether an Antigravity `app.asar` currently contains active CCA portal sentinels
