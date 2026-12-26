@@ -1516,10 +1516,12 @@ mod tests {
         )
         .unwrap();
         let bytes = STANDARD.decode(encoded).unwrap();
-        let utf16: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect();
+        let (units, tail) = bytes.as_chunks::<2>();
+        assert!(
+            tail.is_empty(),
+            "incomplete UTF-16 unit in the encoded command"
+        );
+        let utf16: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
         let script = String::from_utf16(&utf16).unwrap();
         assert!(!script.contains(r"\\?\"));
         assert!(script.contains(r"C:\Users\O''Brien‘‘Test\Downloads\ChatGPT.msix"));
