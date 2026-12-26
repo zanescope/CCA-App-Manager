@@ -558,6 +558,17 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<AuditRecord, WorkbenchError> {
+        self.execute_versioned_restore_with_gateway(app, asar_path, sig_verifier, probe, None)
+    }
+
+    pub fn execute_versioned_restore_with_gateway(
+        &self,
+        app: &str,
+        asar_path: &Path,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        gateway: Option<(&crate::EndpointPolicy, &dyn crate::CredentialVault)>,
+    ) -> Result<AuditRecord, WorkbenchError> {
         let target = self.resolve_install_target_from_asar(app, asar_path)?;
         let tx_id = tx_engine::next_tx_id("rst");
         let (journal, extra_note) = match ClientAdapter::for_install(&target.app)?.kind {
@@ -572,13 +583,13 @@ impl OperationCoordinator {
                 (res.journal, suffix)
             }
             TargetApp::Antigravity => {
-                let res = self.execute_guarded_antigravity_restore(
+                let res = self.execute_antigravity_restore_with_gateway(
                     &target,
                     &tx_id,
-                    true,
                     None,
                     sig_verifier,
                     probe,
+                    gateway,
                 )?;
                 let suffix = if res.cleared_cache_dirs.is_empty() {
                     None

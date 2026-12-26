@@ -316,6 +316,31 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityRestoreResult, WorkbenchError> {
+        self.execute_antigravity_restore_with_gateway(
+            target,
+            tx_id,
+            if clear_caches {
+                cache_data_roots
+            } else {
+                Some(Vec::new())
+            },
+            sig_verifier,
+            probe,
+            None,
+        )
+    }
+
+    /// Both full-restore IPC entry points use the same protected gateway
+    /// handoff. None selects the standard cache roots, an empty list skips GC.
+    pub fn execute_antigravity_restore_with_gateway(
+        &self,
+        target: &InstallTargetFiles,
+        tx_id: &str,
+        cache_data_roots: Option<Vec<PathBuf>>,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        gateway: Option<(&crate::EndpointPolicy, &dyn crate::CredentialVault)>,
+    ) -> Result<AntigravityRestoreResult, WorkbenchError> {
         if target.app != "antigravity" {
             return Err(WorkbenchError::new(
                 ErrorCode::PreconditionFailed,
@@ -332,13 +357,36 @@ impl OperationCoordinator {
             &sig_verifier_owned,
             probe,
         )?;
-        let journal = self.restore_in_session(&session, &[], &sig_verifier_owned)?;
-        let (cleared_cache_dirs, skipped_cache_dirs) = if clear_caches {
-            let roots = cache_data_roots.unwrap_or_else(default_antigravity_userdata_roots);
-            self.clean_antigravity_caches_guarded(&roots)
+        let handoff = if let Some((policy, vault)) =
+            gateway.filter(|(_, vault)| self.antigravity_route_mirror && vault.is_system_vault())
+        {
+            use adapter_antigravity::portal_patch::{
+                inspect_antigravity_portal_in_archive, PORTAL_MAIN_MODULE_ENTRY,
+            };
+            let live = asar_core::open_header(&session.target.primary_asar)?;
+            if live.entry(PORTAL_MAIN_MODULE_ENTRY).is_some()
+                && inspect_antigravity_portal_in_archive(&live)?.0
+            {
+                let selection = self.hold_selection("antigravity")?;
+                self.require_active_root("antigravity", &session.target.install_root)?;
+                Some((
+                    selection,
+                    self.prepare_native_gateway_restore(policy, vault)?,
+                ))
+            } else {
+                None
+            }
         } else {
-            (vec![], vec![])
+            None
         };
+        let journal = self.restore_in_session(&session, &[], &sig_verifier_owned)?;
+        if let Some((_selection, project)) = handoff {
+            project()
+                .map_err(|error| error.context("原版已还原，Antigravity 网关配置移交未完成"))?;
+        }
+        let roots = cache_data_roots.unwrap_or_else(default_antigravity_userdata_roots);
+        let (cleared_cache_dirs, skipped_cache_dirs) =
+            self.clean_antigravity_caches_guarded(&roots);
         Ok(AntigravityRestoreResult {
             journal,
             cleared_cache_dirs,

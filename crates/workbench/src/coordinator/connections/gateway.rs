@@ -120,6 +120,36 @@ impl OperationCoordinator {
         Ok(())
     }
 
+    /// Validate the route before retiring the only host hook able to read its
+    /// protected key. Keep only the non-secret pointer across the ASAR commit.
+    pub(in crate::coordinator) fn prepare_native_gateway_restore<'a>(
+        &'a self,
+        policy: &'a EndpointPolicy,
+        vault: &'a dyn CredentialVault,
+    ) -> Result<impl FnOnce() -> Result<(), WorkbenchError> + 'a, WorkbenchError> {
+        let expected = self
+            .gateway_pointer()
+            .map_err(|error| error.context("无法核对 Antigravity 网关线路"))?;
+        if expected.is_some() {
+            let home = self.connection_home(Client::Antigravity)?;
+            let engine = self.connection_engine(policy, vault);
+            let (slot, _) = self.observed_gateway(&engine, &home)?.ok_or_else(changed)?;
+            let saved = engine.observe_antigravity_portal_profile(&home, |slot, _, _| slot)?;
+            if saved.unwrap_or(Slot::Official) != slot || self.gateway_pointer()? != expected {
+                return Err(changed());
+            }
+        }
+        Ok(move || {
+            if self.gateway_pointer()? != expected {
+                return Err(changed());
+            }
+            if expected.is_some() {
+                self.restore_antigravity_native_gateway(policy, vault)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn restore_antigravity_native_gateway(
         &self,
         policy: &EndpointPolicy,

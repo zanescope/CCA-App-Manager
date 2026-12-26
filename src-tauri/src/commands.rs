@@ -452,11 +452,12 @@ pub fn restore_asar_backup(
     app: String,
     asar_path: String,
     state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<AuditRecord> {
     let verifier = state.coordinator.signature_verifier_for(&app);
     state
         .coordinator
-        .execute_guarded_versioned_restore_by_asar_path(
+        .execute_versioned_restore_with_gateway(
             &app,
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
@@ -1456,6 +1457,7 @@ pub fn restore_antigravity_localization(
     asar_path: String,
     clear_caches: Option<bool>,
     state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<AntigravityRestoreResult> {
     let target = state
         .coordinator
@@ -1464,13 +1466,16 @@ pub fn restore_antigravity_localization(
     let verifier = state.coordinator.signature_verifier_for("antigravity");
     state
         .coordinator
-        .execute_guarded_antigravity_restore(
+        .execute_antigravity_restore_with_gateway(
             &target,
             &tx_id,
-            clear_caches.unwrap_or(true),
-            None,
+            (clear_caches == Some(false)).then(Vec::new),
             verifier.as_ref(),
             state.process_probe.as_ref(),
+            Some((
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )),
         )
         .map_err(Into::into)
 }
