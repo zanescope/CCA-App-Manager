@@ -30,6 +30,9 @@ pub struct CodexArchiveInstallOptions {
     /// Automatically re-apply localization after a fresh install or version upgrade.
     #[serde(default = "default_true")]
     pub auto_relocalize: bool,
+    /// The user did not opt out. Preserve the saved language for a later retry.
+    #[serde(default)]
+    pub defer_relocalize: bool,
     /// Explicit confirmation to accept an unverified signature upgrade as a new local initial baseline.
     #[serde(default)]
     pub accept_unverified_upgrade: bool,
@@ -48,6 +51,7 @@ impl Default for CodexArchiveInstallOptions {
             app_version: None,
             expected_sha256: None,
             auto_relocalize: true,
+            defer_relocalize: false,
             accept_unverified_upgrade: false,
             locale_options: CodexLocalizeOptions::default(),
         }
@@ -1464,7 +1468,13 @@ impl OperationCoordinator {
         let classification = self.inspect_baseline(&target, sig_verifier)?;
         let baseline_state_after_publish = classification.state;
 
-        let (relocalize_status, relocalize_detail, localize_result) = if !options.auto_relocalize {
+        let (relocalize_status, relocalize_detail, localize_result) = if options.defer_relocalize {
+            (
+                RelocalizeHandoffStatus::NotRequested,
+                format!("版本 {detected_version} 已安装，原有的汉化和插件偏好已保留。"),
+                None,
+            )
+        } else if !options.auto_relocalize {
             self.remember_compatibility(&target, crate::compatibility::Change::ForgetLanguage);
             (
                 RelocalizeHandoffStatus::NotRequested,
@@ -1491,13 +1501,17 @@ impl OperationCoordinator {
             }
 
             let loc_tx_id = tx_engine::next_tx_id("handoff-loc");
-            match self.execute_guarded_codex_localize(
-                &target,
-                &options.locale_options,
-                &loc_tx_id,
-                sig_verifier,
-                probe,
-            ) {
+            match self
+                .archive_locale_options(&target, &options.locale_options)
+                .and_then(|locale| {
+                    self.execute_guarded_codex_localize(
+                        &target,
+                        &locale,
+                        &loc_tx_id,
+                        sig_verifier,
+                        probe,
+                    )
+                }) {
                 Ok(loc) => (
                     RelocalizeHandoffStatus::Applied,
                     match loc.language_notice() {

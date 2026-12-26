@@ -140,6 +140,7 @@ impl Fixture {
         let mut status = ClientCompatibility {
             app: "antigravity".into(),
             version: Some(version.into()),
+            preferred_locale: None,
             match_kind: "unknown".into(),
             localization: "unknown".into(),
             plugin: "unknown".into(),
@@ -181,6 +182,65 @@ impl Fixture {
             )
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn inspecting_a_legacy_translation_never_invents_an_intent_or_rewrites_history() {
+    let mut f = Fixture::fresh();
+    f.localize();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    fs::remove_file(&key).unwrap();
+    let before = fs::read(&f.target.primary_asar).unwrap();
+    let (changed, status) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(status.localization, "installed");
+    assert!(status.preferred_locale.is_none());
+    assert!(!key.exists(), "legacy observations are read only");
+    let legacy = include_bytes!("../../../../tests/fixtures/intent-v1.json");
+    fs::write(&key, legacy).unwrap();
+    let (changed, status) = f.inspect("2.38.0", true);
+    assert!(!changed);
+    assert_eq!(
+        status.preferred_locale,
+        PackLocale::ZhHk.is_bundled().then_some(PackLocale::ZhHk)
+    );
+    assert_eq!(fs::read(&key).unwrap(), legacy);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), before);
+}
+
+#[test]
+fn portable_archive_handoff_uses_the_destination_choice_without_rewriting_it() {
+    let f = Fixture::fresh();
+    let mut target = f.target.clone();
+    target.app = "codex".into();
+    let key = preferences::key(&f.coord, &target).unwrap();
+    fs::create_dir_all(key.parent().unwrap()).unwrap();
+    let legacy = include_bytes!("../../../../tests/fixtures/intent-v1.json");
+    fs::write(&key, legacy).unwrap();
+    let input = CodexLocalizeOptions {
+        patch_config_toml: false,
+        ..Default::default()
+    };
+    let result = f.coord.archive_locale_options(&target, &input);
+    if PackLocale::ZhHk.is_bundled() {
+        let chosen = result.unwrap();
+        assert_eq!(chosen.locale, PackLocale::ZhHk);
+        assert!(chosen.patch_config_toml);
+    } else {
+        assert!(result.unwrap_err().message.contains("语种"));
+    }
+    assert_eq!(fs::read(&key).unwrap(), legacy);
+    fs::write(
+        &key,
+        br#"{"language":null,"custom_language":"2.0","plugin":null}"#,
+    )
+    .unwrap();
+    assert!(f
+        .coord
+        .archive_locale_options(&target, &input)
+        .unwrap_err()
+        .message
+        .contains("自定义词库"));
 }
 
 #[tokio::test]
@@ -442,7 +502,9 @@ fn recovery_revalidates_selection_under_lock_and_does_not_leak_into_manual_calls
 
 #[test]
 fn language_only_upgrade_respects_the_embedded_channel() {
-    let mut f = Fixture::new();
+    // Fixture::new installs a mock signed channel, which would shadow the
+    // compiled source and its empty initial cache in both build profiles.
+    let mut f = Fixture::fresh();
     // A custom build re-reads its signed feed under the installation lock.
     // A fresh cache has no verified revision and must not be treated as opt-out.
     f.feed = compatibility_feed::load(&f.coord);

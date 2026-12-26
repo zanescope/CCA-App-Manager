@@ -12,6 +12,20 @@ import { apps } from "./pack-schema.mjs";
 
 const tool = fileURLToPath(new URL("./sign-compatibility.mjs", import.meta.url));
 
+test("automatic and manual Codex restores deploy native assets; standalone Antigravity needs the credential reader", () => {
+  const read = file => fs.readFileSync(new URL("../src-tauri/" + file, import.meta.url), "utf8");
+  const commands = read("src/commands.rs");
+  const host = commands.slice(commands.indexOf("impl workbench::compatibility::PluginHost"), commands.indexOf("fn antigravity_portal_config"));
+  const manual = commands.slice(commands.indexOf("pub fn apply_codex_account_sidebar"), commands.indexOf("fn parse_pack_locale"));
+  assert.ok(host.includes("apply_checked_codex_sidebar("));
+  assert.ok(manual.includes("apply_checked_codex_sidebar("));
+  assert.ok(manual.indexOf("install_portal_native(") >= 0);
+  assert.ok(manual.indexOf("install_portal_native(") < manual.indexOf(".apply_codex_account_sidebar("));
+  assert.match(read("build.rs"), /let needs_native\s*=[^;]*portal\.clients\.antigravity/);
+  const helper = commands.slice(commands.indexOf("pub(crate) fn pinned_balance_helper"), commands.indexOf("const PORTAL_NATIVE"));
+  assert.match(helper, /PortalClient::Antigravity/);
+});
+
 function publisher(t) {
   const prefix = path.resolve(os.tmpdir(), "cca-compatibility-");
   const cwd = fs.mkdtempSync(prefix);

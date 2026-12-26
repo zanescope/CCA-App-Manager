@@ -47,6 +47,10 @@ pub struct ClientCompatibility {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub version: Option<String>,
+    /// An explicit choice saved for this physical installation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preferred_locale: Option<PackLocale>,
     pub match_kind: String,
     pub localization: String,
     pub plugin: String,
@@ -238,6 +242,35 @@ impl Change {
 }
 
 impl OperationCoordinator {
+    /// A selected archive may target a different portable copy than the last
+    /// scan. Prefer that destination's on-disk choices, including patch_config.
+    pub(crate) fn archive_locale_options(
+        &self,
+        target: &InstallTargetFiles,
+        requested: &crate::coordinator::CodexLocalizeOptions,
+    ) -> Result<crate::coordinator::CodexLocalizeOptions, WorkbenchError> {
+        let history = preferences::key(self, target)?;
+        let intent = preferences::read::<Intent>(&history)?;
+        let mut options = requested.clone();
+        if options.override_pack_dir.is_none() {
+            if intent.custom_language.is_some() {
+                return Err(WorkbenchError::precondition(
+                    "请重新选择之前的自定义词库目录，或明确切换为内置词库。",
+                ));
+            }
+            if let Some(language) = intent.language {
+                options.locale = language.locale;
+                options.patch_config_toml = language.patch_config;
+            }
+            if !options.locale.is_bundled() {
+                return Err(WorkbenchError::precondition(
+                    "当前构建缺少原先选择的语种，已保留语言偏好。",
+                ));
+            }
+        }
+        Ok(options)
+    }
+
     /// A committed plugin patch sets is_patched by itself. Only label it as
     /// translated if a language was also applied to this version.
     pub(crate) fn portal_has_language(

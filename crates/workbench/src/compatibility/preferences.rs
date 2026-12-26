@@ -133,6 +133,17 @@ pub(super) fn update<T: DeserializeOwned + Serialize + Default + PartialEq + Clo
     let mut next = previous.clone();
     change(&mut next);
     if next != previous || !path.is_file() {
+        // Match write_atomic_json's exact encoding (including indentation).
+        // The legacy reader also accepts a file of exactly 8192 bytes.
+        if serde_json::to_vec_pretty(&next)
+            .map_err(|_| WorkbenchError::precondition("兼容性记录无法序列化。"))?
+            .len()
+            >= 8192
+        {
+            return Err(WorkbenchError::precondition(
+                "兼容性记录必须小于 8192 字节，已保留原记录。",
+            ));
+        }
         tx_engine::write_atomic_json(path, &next, &tx_engine::next_tx_id("compat"))?;
     }
     Ok(next)
@@ -160,6 +171,30 @@ pub(super) fn settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writing_at_or_over_the_legacy_limit_preserves_the_last_readable_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("intent.json");
+        let legacy = include_bytes!("../../../../tests/fixtures/intent-v1.json");
+        fs::write(&path, legacy).unwrap();
+        let original: Intent = read(&path).unwrap();
+        assert_eq!(original.language.as_ref().unwrap().locale, PackLocale::ZhHk);
+        assert_eq!(original.plugin.as_ref().unwrap().revision, 9);
+        let mut candidate = original.clone();
+        candidate.plugin.as_mut().unwrap().version.clear();
+        let overhead = serde_json::to_vec_pretty(&candidate).unwrap().len();
+        for size in [8192, 8193] {
+            candidate.plugin.as_mut().unwrap().version = "x".repeat(size - overhead);
+            assert!(update(&path, |next: &mut Intent| *next = candidate.clone()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), legacy);
+        }
+        candidate.plugin.as_mut().unwrap().version = "x".repeat(8191 - overhead);
+        update(&path, |next: &mut Intent| *next = candidate.clone()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 8191);
+        assert_eq!(read::<Intent>(&path).unwrap(), candidate);
+    }
+
     #[test]
     fn only_versioned_claude_siblings_share_user_choices() {
         let root = Path::new("demo/app-19.1.3");

@@ -412,6 +412,23 @@ test.each(["custom", "github-mirror-gh-proxy"])("a signed catalog does not overr
   expect(lifecycle.allDownloadSources.some(source => source.manifestUrl === catalog.catalogUrl)).toBe(true);
 });
 
+test("offline imports preserve the user's Traditional Chinese locale and pending restoration", async () => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({
+    ...report, clients: [{ ...client, localization: "deferred", preferredLocale: "zh-HK" }],
+  });
+  ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });
+  await render();
+  await act(async () => lifecycle.setArchivePath("manual.zip"));
+  await act(async () => lifecycle.handleImportCodexArchive());
+  expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(expect.objectContaining({
+    locale: "zh-HK", autoRelocalize: true,
+  }));
+  await act(async () => lifecycle.handleImportCodexArchive({ archivePath: "catalog.zip" }));
+  expect(ipc.importLocalCodexArchive).toHaveBeenLastCalledWith(expect.objectContaining({
+    locale: "zh-HK", autoRelocalize: true,
+  }));
+});
+
 test("automatic portable upgrades use the global setting and local import keeps the user's choice", async () => {
   ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, autoRestore: false });
   ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });

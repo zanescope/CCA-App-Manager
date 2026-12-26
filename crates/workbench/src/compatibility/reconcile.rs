@@ -120,6 +120,7 @@ impl RunState {
             let mut status = ClientCompatibility {
                 app: client.app.as_str().into(),
                 version,
+                preferred_locale: None,
                 match_kind: "unknown".into(),
                 localization: "unknown".into(),
                 plugin: "unsupported".into(),
@@ -195,34 +196,14 @@ impl RunState {
         };
         let history = preferences::key(coord, &target)?;
         let has_plugin = client.marked || probe.is_some_and(|p| p.installed);
-        let intent = if !history.try_exists()? && client.backed && (client.localized || has_plugin)
-        {
-            // Migration from versions without history. A combined backup flag alone
-            // cannot distinguish a plugin-only installation from a localization.
-            let mut first = Intent::default();
-            if has_plugin && enabled && probe.is_some_and(|p| p.installed) {
-                first.plugin = Some(Plugin {
-                    version: version.into(),
-                    revision: 1,
-                });
-            }
-            if client.localized {
-                first.language = Some(Language {
-                    version: version.into(),
-                    locale: PackLocale::ZhCn,
-                    brand: BrandTitleMode::English,
-                    patch_config: false,
-                    manifest: None,
-                });
-            }
-            preferences::update(&history, |current: &mut Intent| {
-                if *current == Intent::default() {
-                    *current = first;
-                }
-            })?
-        } else {
-            preferences::read::<Intent>(&history)?
-        };
+        // Legacy marks describe what is installed, but cannot establish
+        // consent to replay a plugin or infer the user's original locale.
+        let intent = preferences::read::<Intent>(&history)?;
+        status.preferred_locale = intent
+            .language
+            .as_ref()
+            .map(|l| l.locale)
+            .filter(|locale| locale.is_bundled());
 
         let translated = client.localized && client.backed;
         status.match_kind = if policy.upgrade_manager || (!policy.localization && !policy.plugin) {

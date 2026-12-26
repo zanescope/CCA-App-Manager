@@ -897,6 +897,7 @@ pub fn import_local_codex_archive(
     catalog_version: Option<String>,
     expected_install_root: Option<String>,
     auto_relocalize: Option<bool>,
+    defer_relocalize: Option<bool>,
     accept_unverified_upgrade: Option<bool>,
     locale: Option<String>,
     state: State<'_, AppState>,
@@ -952,6 +953,7 @@ pub fn import_local_codex_archive(
         app_version: catalog_version,
         expected_sha256: expected_sha256.filter(|s| !s.trim().is_empty()),
         auto_relocalize: auto_relocalize.unwrap_or(true),
+        defer_relocalize: defer_relocalize.unwrap_or(false),
         accept_unverified_upgrade: accept_unverified_upgrade.unwrap_or(false),
         locale_options: CodexLocalizeOptions {
             locale: parsed_locale,

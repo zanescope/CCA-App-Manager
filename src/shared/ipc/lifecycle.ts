@@ -72,6 +72,7 @@ export async function importLocalCodexArchive(params: {
   catalogVersion?: string;
   expectedInstallRoot?: string;
   autoRelocalize?: boolean;
+  deferRelocalize?: boolean;
   acceptUnverifiedUpgrade?: boolean;
   locale?: PackLocale;
 }): Promise<CodexArchiveInstallResult> {
@@ -82,8 +83,9 @@ export async function importLocalCodexArchive(params: {
     catalogVersion: params.catalogVersion ?? null,
     expectedInstallRoot: params.expectedInstallRoot,
     autoRelocalize: params.autoRelocalize ?? true,
+    deferRelocalize: params.deferRelocalize ?? false,
     acceptUnverifiedUpgrade: params.acceptUnverifiedUpgrade ?? false,
-    locale: params.locale ?? "zh-CN",
+    locale: params.locale ?? null,
   });
 }
 

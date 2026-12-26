@@ -124,7 +124,11 @@ export type ClaudeTrackSnapshot = { claude: ClaudeInstallation, claudeInstallOpt
 
 export type ClearOverridePacksReport = { removedFiles: number, activePacks: Array<PackSummary>, };
 
-export type ClientCompatibility = { app: string, version?: string, matchKind: string, localization: string, plugin: string, pluginRevision: number, message?: string, };
+export type ClientCompatibility = { app: string, version?: string,
+/**
+ * An explicit choice saved for this physical installation.
+ */
+preferredLocale?: PackLocale, matchKind: string, localization: string, plugin: string, pluginRevision: number, message?: string, };
 
 export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, balanceEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 
@@ -451,7 +455,7 @@ export interface IpcCommands {
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };
   get_pending_connection_import: { args: Record<string, never>; result: PendingConnectionImport | null };
   get_privacy_mode: { args: Record<string, never>; result: boolean };
-  import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; catalogVersion?: string | null; expectedInstallRoot?: string | null; autoRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
+  import_local_codex_archive: { args: { archivePath: string; destRoot?: string | null; expectedSha256?: string | null; catalogVersion?: string | null; expectedInstallRoot?: string | null; autoRelocalize?: boolean | null; deferRelocalize?: boolean | null; acceptUnverifiedUpgrade?: boolean | null; locale?: string | null }; result: CodexArchiveInstallResult };
   import_provided_profile: { args: { client: ConnectionClient; provider: CcSwitchProvider; apiKey: string }; result: string };
   inspect_asar_summary: { args: { asarPath: string }; result: AsarSummary };
   inspect_config_plugin: { args: { client: PortalClient; asarPath: string }; result: ConfigPluginAction };

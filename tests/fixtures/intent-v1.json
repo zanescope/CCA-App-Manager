@@ -1,0 +1,14 @@
+{
+  "language": {
+    "version": "26.1120.6357.0",
+    "locale": "zh-HK",
+    "brand": "english",
+    "patch_config": true,
+    "manifest": null
+  },
+  "custom_language": null,
+  "plugin": {
+    "version": "26.1120.6357.0",
+    "revision": 9
+  }
+}

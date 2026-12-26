@@ -124,12 +124,16 @@ export function useArtifactInstall(deps: {
   useEffect(() => {
     if (autoRestore === false) setAutoRelocalize(null);
   }, [autoRestore]);
-  const canRestore = autoRestore === true && !compatibilityPending && !compatibilityError;
+  const canRestore = autoRestore === true && !compatibilityPending && !compatibilityError &&
+    (!compatibilityReport?.configured || compatibilityReport.revision > 0);
   const autoRelocalize = manualRelocalize ?? canRestore;
   const codexStatus = currentCompatibility("codex", scan, compatibilityReport);
-  const restoreCodexOnUpgrade =
-    canRestore &&
-    (codexStatus?.localization === "installed" || codexStatus?.localization === "restored");
+  const restoreCodexOnUpgrade = canRestore && (
+    codexStatus?.localization === "installed" || codexStatus?.localization === "restored" ||
+    (codexStatus?.localization === "deferred" && Boolean(codexStatus.preferredLocale))
+  );
+  const handoff = useRef({ autoRelocalize, manualRelocalize, restoreCodexOnUpgrade, codexStatus });
+  handoff.current = { autoRelocalize, manualRelocalize, restoreCodexOnUpgrade, codexStatus };
   const [lastInstallResult, setLastInstallResult] = useState<CodexArchiveInstallResult | null>(
     null,
   );
@@ -225,9 +229,14 @@ export function useArtifactInstall(deps: {
     catalogVersion?: string;
   }) {
     const { manualImport, ...archive } = params;
+    const choice = handoff.current;
+    const restore = manualImport ? choice.autoRelocalize : choice.restoreCodexOnUpgrade;
     const res = await importLocalCodexArchive({
       ...archive,
-      autoRelocalize: manualImport ? autoRelocalize : restoreCodexOnUpgrade,
+      autoRelocalize: restore,
+      // A paused/failed preference lookup is never an explicit opt-out.
+      deferRelocalize: !restore && !(manualImport && choice.manualRelocalize === false),
+      locale: choice.codexStatus?.preferredLocale,
       acceptUnverifiedUpgrade: archive.acceptUnverifiedUpgrade ?? false,
     });
     setLastInstallResult(res);
@@ -412,7 +421,7 @@ export function useArtifactInstall(deps: {
       if (prepareRuntime) runtime.afterInstall(result.expectedVersion, true);
       await refreshAuditLogs(() => true);
       const message = isMacOs(scan?.os)
-        ? `已打开 ${result.fileName}，尚未确认安装。请${/\.dmg$/i.test(result.fileName) ? "按镜像中的说明将应用装入「应用程序」" : "按系统提示完成安装"}，然后点击「重新扫描」核对版本。`
+        ? `已打开 ${result.fileName}，尚未确认安装。请${/\.dmg$/i.test(result.fileName) ? "按镜像中的说明将应用装入「应用程序」" : "按系统提示完成安装"}。点击「重新扫描」，选中本次安装的副本，再点击「确认安装」核对版本。`
         : `已打开安装程序 ${result.fileName}，安装完成后点击「重新扫描」即可。`;
       setStatusMessage(message, options);
       return;
