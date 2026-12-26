@@ -99,6 +99,7 @@ export function useClaudeRuntime({
   // installed through this workflow, also handle later Desktop self-updates once per version.
   useEffect(() => {
     if (!scan || scan === waitingForScan.current || !asarPath || !version || busy.current) return;
+    if (scan.backupCheckPending || scan.macosPendingHandoffs?.includes("claude")) return;
     if (tracked.expected) {
       if (![version, scan.claudeMsixPackageVersion].some(v => (compareVersions(v, tracked.expected) ?? -1) >= 0)) return;
     } else if (!tracked.prepared || (compareVersions(version, tracked.prepared) ?? 0) <= 0) return;

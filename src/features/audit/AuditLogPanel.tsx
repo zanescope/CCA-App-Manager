@@ -13,6 +13,7 @@ interface AuditLogPanelProps {
   onExportAuditLogs?: (privacyMode: boolean) => Promise<void>;
   onCollectDiagnostics?: () => Promise<void>;
   onClearAuditLogs?: () => Promise<void>;
+  onSaveScanSummary?: () => Promise<void>;
 }
 
 const APP_FILTERS = ["all", "claude", "codex", "antigravity"] as const;
@@ -27,6 +28,7 @@ const APP_FILTER_LABELS: Record<AppFilter, string> = {
 
 const ACTION_LABELS: Record<string, string> = {
   scan_all_apps: "环境扫描",
+  scan: "环境扫描",
   localize_codex: "汉化 Codex",
   localize_claude: "汉化 Claude",
   localize_antigravity: "汉化 Antigravity",
@@ -69,6 +71,7 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   onExportAuditLogs,
   onCollectDiagnostics,
   onClearAuditLogs,
+  onSaveScanSummary,
 }: AuditLogPanelProps) {
   const [filter, setFilter] = useState<AppFilter>("all");
   const [query, setQuery] = useState("");
@@ -130,6 +133,12 @@ export const AuditLogPanel = memo(function AuditLogPanel({
           )}
         </div>
         <div className="row-wrap">
+          {onSaveScanSummary && (
+            <BusyButton busyKey="SaveScanSummary" className="btn btn-sm" onAction={onSaveScanSummary}
+              title="将最近一次扫描的检测结果写入审计日志，并保存可复用的扫描缓存">
+              记录最近扫描
+            </BusyButton>
+          )}
           {onExportAuditLogs && (
             <BusyButton busyKey="ExportAuditLogs" className="btn btn-sm" onAction={() => onExportAuditLogs(privacyMode)}>
               {privacyMode ? "导出脱敏日志 JSON" : "导出审计日志 JSON"}

@@ -353,8 +353,6 @@ pub(crate) fn scan_claude_track(
             });
         }
     }
-    #[cfg(windows)]
-    coordinator.scan_digests.flush();
     Ok(snapshot)
 }
 

@@ -188,6 +188,7 @@ export function AdvancedToolsPage({
             onExportAuditLogs={audit.handleExportAuditLogs}
             onCollectDiagnostics={audit.handleCollectDiagnostics}
             onClearAuditLogs={audit.handleClearAuditLogs}
+            onSaveScanSummary={audit.handleSaveScanSummary}
           />
         </div>
       )}

@@ -234,6 +234,7 @@ pub struct OperationCoordinator {
     bundle_signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
     pub(crate) catalog_evidence: crate::installer_trust::CatalogEvidence,
     pub(super) scan_digests: electron_state::ScanDigestCache,
+    pub(crate) last_scan_summary: std::sync::Mutex<Option<AuditRecord>>,
     pub(crate) host_integration: std::sync::Arc<dyn crate::host_integration::HostIntegration>,
 }
 
@@ -261,6 +262,7 @@ impl OperationCoordinator {
             signature_verifiers: SignatureVerifierRegistry::conservative(),
             bundle_signer: std::sync::Arc::new(electron_state::PlatformBundleSigner),
             scan_digests: Default::default(),
+            last_scan_summary: Default::default(),
             catalog_evidence: Default::default(),
             host_integration: std::sync::Arc::new(crate::host_integration::NoopHostIntegration),
         }
@@ -826,6 +828,40 @@ impl OperationCoordinator {
             .map(|track| crate::claude_protocol::client_track(&normalized_app, track))
             .transpose()?;
         let saved = crate::claude_protocol::read_client_track(&self.shared_state, &normalized_app);
+        if cfg!(target_os = "macos") {
+            let track = requested
+                .filter(|id| id.starts_with("macos-"))
+                .ok_or_else(|| WorkbenchError::precondition("请选择系统或个人应用程序目录。"))?;
+            let (_, selected) =
+                crate::scan::macos::discover_selected(&normalized_app, Some(track))?;
+            let root = selected
+                .ok_or_else(|| WorkbenchError::precondition("所选应用已移除，请重新扫描。"))?;
+            let options = crate::scan::macos::options(&normalized_app, Some(track));
+            let option = options
+                .iter()
+                .find(|o| o.active && o.track == track && Path::new(&o.install_root) == root)
+                .ok_or_else(|| WorkbenchError::precondition("安装位置已变化，请重新扫描。"))?;
+            crate::claude_protocol::write_client_track(&self.shared_state, &normalized_app, track)?;
+            // macOS uses Launch Services. No Windows shortcut, registry or
+            // protocol registration is part of selecting a bundle.
+            return Ok(crate::ClaudeProtocolApplyResult {
+                claude_snapshot: None,
+                active_track: track.into(),
+                display_name: option.label.clone(),
+                target_exe: None,
+                win32_registered: false,
+                requires_system_default_selection: false,
+                opened_system_settings: false,
+                status: crate::ClaudeProtocolStatus {
+                    registered_command_exe: None,
+                    msix_protocol_present: false,
+                    matches_active_exe: false,
+                    win32_progid_registered: false,
+                    user_choice_progid: None,
+                },
+                guidance: format!("已选中{}，打开应用与后续操作将使用此副本。", option.label),
+            });
+        }
         let remember = || -> Result<(), WorkbenchError> {
             if let Some(track) = requested.filter(|v| saved.as_deref() != Some(*v)) {
                 crate::claude_protocol::write_client_track(

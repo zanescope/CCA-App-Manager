@@ -8,6 +8,7 @@ import {
   collectDiagnostics,
   exportAuditLogs,
   getAuditLogs,
+  saveScanSummary,
 } from "../../shared/ipc";
 
 interface AuditDependencies {
@@ -181,6 +182,17 @@ export function useAuditLogs({
     }
   }
 
+  async function handleSaveScanSummary() {
+    try {
+      await saveScanSummary();
+    } catch (err) {
+      publishStatus(formatFailureBanner("记录扫描结果失败", err));
+      return;
+    }
+    publishStatus("已记录最近一次扫描结果。");
+    await refreshAuditLogs();
+  }
+
   async function handleClearAuditLogs() {
     listRequestSeqRef.current += 1;
     exportRequestSeqRef.current += 1;
@@ -203,6 +215,7 @@ export function useAuditLogs({
     handleExportAuditLogs,
     handleCollectDiagnostics,
     handleClearAuditLogs,
+    handleSaveScanSummary,
   };
 }
 

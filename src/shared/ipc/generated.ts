@@ -6,7 +6,7 @@ export type AcceptUnverifiedVersionReport = { app: string, appVersion: string, b
 
 export type ActiveOperationSnapshot = { busy: boolean, phase: OperationPhase, operationKind?: string, txId?: string, activeCount: number, progress?: OperationProgress, operations?: Array<OperationProgress>, };
 
-export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, codex: CodexInstallation, codexInstallOptions?: Array<ClaudeInstallOption>, codexMsixPackageVersion?: string, codexMsixAppVersion?: string, codexPortablePackageVersion?: string, codexMsixInstallRoot?: string, codexProtocolStatus?: ClientProtocolStatus, claude: ClaudeInstallation, claudeMsixPackageVersion?: string, claudeMsixAppVersion?: string, claudeMsixInstallRoot?: string, claudeInstallOptions?: Array<ClaudeInstallOption>, claudeProtocolStatus?: ClaudeProtocolStatus, antigravity: AntigravityInstallation, antigravityInstallOptions?: Array<ClaudeInstallOption>, antigravityProtocolStatus?: ClientProtocolStatus, };
+export type AllAppsScanReport = { scannedAt: string, os: string, arch: string, macosPendingHandoffs?: Array<string>, codex: CodexInstallation, codexInstallOptions?: Array<ClaudeInstallOption>, codexMsixPackageVersion?: string, codexMsixAppVersion?: string, codexPortablePackageVersion?: string, codexMsixInstallRoot?: string, codexProtocolStatus?: ClientProtocolStatus, claude: ClaudeInstallation, claudeMsixPackageVersion?: string, claudeMsixAppVersion?: string, claudeMsixInstallRoot?: string, claudeInstallOptions?: Array<ClaudeInstallOption>, claudeProtocolStatus?: ClaudeProtocolStatus, antigravity: AntigravityInstallation, antigravityInstallOptions?: Array<ClaudeInstallOption>, antigravityProtocolStatus?: ClientProtocolStatus, };
 
 export type AntigravityAppOAuth = { clientId: string, };
 
@@ -424,6 +424,7 @@ export interface IpcCommands {
   collect_diagnostics: { args: Record<string, never>; result: string };
   configure_claude_protocol_handler: { args: { targetTrack?: string | null; openSystemSettings?: boolean | null }; result: ClaudeProtocolApplyResult };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
+  confirm_macos_installation: { args: { app: string; track: string }; result: string };
   control_catalog_download: { args: { operationId: string; action: string; revision: number }; result: boolean };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   delete_connection_profile: { args: { client: ConnectionClient; profileId: string }; result: null };
@@ -502,6 +503,7 @@ export interface IpcCommands {
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string; profileClient?: ConnectionClient | null; profileId?: string | null; profileRevision?: string | null }; result: VerificationEvidence };
   save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };
   save_pending_connection_profile: { args: { importId: string; keyName?: string | null }; result: string };
+  save_scan_summary: { args: Record<string, never>; result: null };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_cc_switch_import_enabled: { args: { enabled: boolean }; result: null };
   set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };

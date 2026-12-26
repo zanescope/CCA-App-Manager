@@ -338,6 +338,8 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         "launch_manager_installer",
         "open_manager_release_url",
         "clear_audit_logs",
+        "save_scan_summary",
+        "confirm_macos_installation",
     ];
     let legacy_names = LEGACY
         .iter()

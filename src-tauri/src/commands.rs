@@ -101,7 +101,7 @@ pub fn scan_all_apps<R: tauri::Runtime>(
         pending_backups: &'a [&'a str],
     }
     let channel = on_discovery.map(|id| id.channel_on::<R, serde_json::Value>(webview));
-    let mut report = workbench::scan::scan_all_apps_with_progress(
+    let report = workbench::scan::scan_all_apps_with_progress(
         &state.coordinator,
         manual.unwrap_or(false),
         |report, pending_backups| {
@@ -115,7 +115,6 @@ pub fn scan_all_apps<R: tauri::Runtime>(
             }
         },
     )?;
-    state.coordinator.reconcile_macos_handoffs(&mut report);
     compatibility.scanned(&report);
     Ok(report)
 }
@@ -797,6 +796,11 @@ pub fn export_audit_logs(privacy_mode: bool, state: State<'_, AppState>) -> IpcR
         .audit_store
         .export_json(privacy_mode)
         .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn save_scan_summary(state: State<'_, AppState>) -> IpcResult<()> {
+    workbench::scan::save_scan_summary(&state.coordinator).map_err(Into::into)
 }
 
 #[tauri::command(async)]
@@ -2555,6 +2559,18 @@ pub fn configure_claude_protocol_handler(
             target_track.as_deref(),
             open_system_settings.unwrap_or(false),
         )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn confirm_macos_installation(
+    app: String,
+    track: String,
+    state: State<'_, AppState>,
+) -> IpcResult<String> {
+    state
+        .coordinator
+        .confirm_macos_installation(&app, &track)
         .map_err(Into::into)
 }
 

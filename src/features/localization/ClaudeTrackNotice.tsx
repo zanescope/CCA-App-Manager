@@ -12,7 +12,7 @@ interface ClaudeTrackNoticeProps {
   privacyMode?: boolean;
   scan: AllAppsScanReport | null;
   actions: Pick<LocalizationController, "handleConfigureClaudeProtocol"> &
-    Partial<Pick<LocalizationController, "handleSyncClientProtocol">>;
+    Partial<Pick<LocalizationController, "handleSyncClientProtocol" | "handleConfirmMacosInstallation">>;
 }
 
 const PROGID_BY_CLIENT: Record<ClientKey, { scheme: string; progid: string }> = {
@@ -25,6 +25,7 @@ function toChannelTrack(track: string, kind: string): ClientInstallTrack | null 
   switch (track) {
     case "official": case "store": case "msix": case "portable":
     case "system": case "windows-user": case "windows-user-alt": case "windows-system":
+    case "macos-system": case "macos-user": case "macos-system-codex": case "macos-user-codex":
       return track;
     default:
       return kind === "official-installer" ? "official" : null;
@@ -41,7 +42,7 @@ export function ClaudeTrackNotice({
 }: ClaudeTrackNoticeProps) {
   const [dismissedByClient, setDismissedByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
 
-  if (!scan || scan.os !== "windows") {
+  if (!scan || !["windows", "macos"].includes(scan.os)) {
     return null;
   }
 
@@ -51,13 +52,17 @@ export function ClaudeTrackNotice({
   }
 
   const name = CLIENT_DISPLAY_NAMES[client];
+  const mac = scan.os === "macos";
   const options = scan[`${client}InstallOptions`] ?? [];
   const hasMultipleChannels = options.length > 1;
+  const activeMacCopy = mac && scan.macosPendingHandoffs?.includes(client)
+    ? options.find((option) => option.active)
+    : undefined;
   const showVersions = new Set(options.map(item => item.appVersion)).size > 1;
 
   async function switchTrack(track: ClientInstallTrack | null, settings = false) {
     setDismissedByClient(prev => ({ ...prev, [client]: false }));
-    if (client === "claude") {
+    if (client === "claude" && !mac) {
       if (track === null || track === "official" || track === "store" || track === "portable" || track === "msix") {
         await actions.handleConfigureClaudeProtocol(track, settings);
       }
@@ -86,9 +91,9 @@ export function ClaudeTrackNotice({
     isStoreRaw && proto?.userChoiceProgid === protoMeta.progid,
   );
   const showProtocolAction =
-    !dismissedByClient[client] && (hasWin32ProtocolConflict || hasStoreRevertNotice);
+    !mac && !dismissedByClient[client] && (hasWin32ProtocolConflict || hasStoreRevertNotice);
 
-  if (!hasMultipleChannels && !showProtocolAction) {
+  if (!hasMultipleChannels && !showProtocolAction && !activeMacCopy) {
     return null;
   }
 
@@ -105,7 +110,7 @@ export function ClaudeTrackNotice({
     <aside
       className={inline ? "claude-track-inline" : "claude-track-floating"}
       aria-label={
-        hasMultipleChannels ? `${name} 版本选择与登录回调设置` : `${protoMeta.scheme} 协议回调设置`
+        mac ? name + " 安装位置与确认" : hasMultipleChannels ? `${name} 版本选择与登录回调设置` : `${protoMeta.scheme} 协议回调设置`
       }
       role="region"
     >
@@ -128,7 +133,8 @@ export function ClaudeTrackNotice({
                 busyKey={`${client}:TrackProtocol`}
                 className={`seg-tab claude-track-pill${opt.active ? " active" : ""}`}
                 aria-pressed={opt.active}
-                disabled={disabled || opt.active || !track || (client !== "claude" && !actions.handleSyncClientProtocol)}
+                disabled={disabled || (!mac && opt.active) || !track ||
+                  ((client !== "claude" || mac) && !actions.handleSyncClientProtocol)}
                 title={pillTitle}
                 onAction={() => switchTrack(track)}
               >
@@ -141,6 +147,15 @@ export function ClaudeTrackNotice({
 
       {!inline && hasMultipleChannels && showProtocolAction && (
         <span className="claude-track-sep" aria-hidden="true" />
+      )}
+
+      {activeMacCopy && (
+        <BusyButton busyKey={client + ":TrackProtocol"} className="btn btn-sm"
+          title={"核对并登记" + activeMacCopy.label + "中的应用包和版本"}
+          disabled={disabled || !actions.handleConfirmMacosInstallation}
+          onAction={async () => { await actions.handleConfirmMacosInstallation?.(client, activeMacCopy.track); }}>
+          确认安装
+        </BusyButton>
       )}
 
       {showProtocolAction && (

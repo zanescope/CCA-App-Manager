@@ -306,6 +306,8 @@ fn plan_desktop_install(
 struct DesktopInstaller<'a, F> {
     coordinator: &'a OperationCoordinator,
     client: &'a str,
+    macos_track: Option<String>,
+    target_root_id: Option<String>,
     invoke: F,
     result: RefCell<Option<(String, Option<i32>, bool)>>,
     observed: RefCell<Option<String>>,
@@ -314,7 +316,7 @@ struct DesktopInstaller<'a, F> {
 impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'_, F> {
     fn discover(&self) -> Result<(Option<String>, Option<std::path::PathBuf>), WorkbenchError> {
         if cfg!(target_os = "macos") {
-            return crate::scan::macos::discover(self.client);
+            return crate::scan::macos::discover_selected(self.client, self.macos_track.as_deref());
         }
         if cfg!(windows) && self.client == "codex" {
             let pkg = WindowsStoreUpgradeDriver.query_installed_store_codex()?;
@@ -352,13 +354,26 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDri
         cfg!(target_os = "macos")
     }
 
+    fn target_root_id(&self) -> Option<&str> {
+        self.target_root_id.as_deref()
+    }
+
     fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
         self.discover()
-            .map(|(version, _)| {
+            .and_then(|(version, root)| {
+                if let Some(expected) = self.target_root_id() {
+                    if root.as_deref().is_none_or(|path| {
+                        tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()) != expected
+                    }) {
+                        return Err(WorkbenchError::precondition(
+                            "安装位置已变化，请重新选择应用包。",
+                        ));
+                    }
+                }
                 if self.result.borrow().is_some() {
                     self.observed.replace(version.clone());
                 }
-                version
+                Ok(version)
             })
             .map_err(|e| installer::InstallerError::Hook(Box::new(e)))
     }
@@ -385,14 +400,17 @@ impl OperationCoordinator {
         client: &str,
         root: Option<&Path>,
         version: Option<&str>,
+        track: Option<&str>,
     ) -> installer::Result<Option<String>> {
-        installer::native_installer::reconcile_desktop_handoff(
+        let root_id = root.map(|path| tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()));
+        installer::native_installer::reconcile_desktop_handoff_for_root(
             &self.shared_state,
             client,
             &self.flavor_id,
             &self.audit_store,
+            root_id.as_deref(),
             || {
-                let (observed, path) = crate::scan::macos::discover(client)
+                let (observed, path) = crate::scan::macos::discover_selected(client, track)
                     .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
                 if path.as_deref() != root
                     || !observed.as_deref().zip(version).is_some_and(|(a, b)| {
@@ -406,40 +424,30 @@ impl OperationCoordinator {
         )
     }
 
-    /// Run after the complete scan only. Keep discovery and progress events read-only.
-    pub fn reconcile_macos_handoffs(&self, report: &mut crate::scan::AllAppsScanReport) {
-        if !cfg!(target_os = "macos") || report.os != "macos" {
-            return;
+    /// Only an explicit confirmation can settle an asynchronous DMG handoff.
+    pub fn confirm_macos_installation(
+        &self,
+        client: &str,
+        track: &str,
+    ) -> Result<String, WorkbenchError> {
+        if !cfg!(target_os = "macos") || !track.starts_with("macos-") {
+            return Err(WorkbenchError::precondition("此平台不支持应用包安装确认。"));
         }
-        let reconcile =
-            |client: &str, root: Option<&str>, version: Option<&str>, notes: &mut Vec<String>| {
-                let outcome = self.reconcile_macos_handoff(client, root.map(Path::new), version);
-                match outcome {
-                    Ok(Some(v)) => notes.push(format!("重新扫描已确认安装版本 {v}。")),
-                    Ok(None) => (),
-                    Err(_) => {
-                        notes.push("上次安装尚未确认，请核对应用程序目录和版本后重新扫描。".into())
-                    }
-                }
-            };
-        reconcile(
-            "codex",
-            report.codex.install_root.as_deref(),
-            report.codex.app_version.as_deref(),
-            &mut report.codex.notes,
-        );
-        reconcile(
-            "claude",
-            report.claude.install_root.as_deref(),
-            report.claude.app_version.as_deref(),
-            &mut report.claude.notes,
-        );
-        reconcile(
-            "antigravity",
-            report.antigravity.install_root.as_deref(),
-            report.antigravity.app_version.as_deref(),
-            &mut report.antigravity.notes,
-        );
+        let _selection = self.hold_selection(client)?;
+        let candidate = crate::scan::macos::discover_selected(client, Some(track))?;
+        let root = candidate.1.as_deref().ok_or_else(unavailable)?;
+        self.require_active_root(client, root)?;
+        let _operation = self.operation_tracker.try_enter(
+            "macos-install-confirm",
+            tx_engine::next_tx_id("macos-handoff"),
+            OperationPhase::Finishing,
+        )?;
+        self.reconcile_macos_handoff(client, Some(root), candidate.0.as_deref(), Some(track))?
+            .ok_or_else(|| {
+                WorkbenchError::precondition(
+                    "尚未核对到目标安装包。请确认已完成复制并选中正确的应用程序目录。",
+                )
+            })
     }
 
     pub fn launch_catalog_installer(
@@ -487,14 +495,24 @@ impl OperationCoordinator {
         };
         #[cfg(not(windows))]
         let expected = entry.version.clone();
-        let driver = DesktopInstaller {
+        let _selection = self.hold_selection(client)?;
+        let mut driver = DesktopInstaller {
             coordinator: self,
             client,
+            macos_track: cfg!(target_os = "macos")
+                .then(|| crate::claude_protocol::read_client_track(&self.shared_state, client))
+                .flatten(),
+            target_root_id: None,
             invoke: launch,
             result: RefCell::default(),
             observed: RefCell::default(),
         };
         let (current, root) = driver.discover()?;
+        if driver.interactive_handoff() {
+            driver.target_root_id = root
+                .as_deref()
+                .map(|path| tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()));
+        }
         let action = plan_desktop_install(
             client,
             root.as_deref(),
@@ -504,18 +522,23 @@ impl OperationCoordinator {
             probe,
         )?;
         let tx_id = tx_engine::next_tx_id("native");
-        let _guard = self.operation_tracker.enter(
+        let _guard = self.operation_tracker.try_enter(
             format!("installer-launch:{client}"),
             tx_id.clone(),
             OperationPhase::Applying,
-        );
+        )?;
         use installer::{InstallerError, NativeInstallResolution};
         let resolution = match action {
             DesktopAction::ReconcileOnly => {
                 // The client may be running. Recheck under the product lock, without
                 // ever falling through to a launch if the app changed in the meantime.
                 let version = self
-                    .reconcile_macos_handoff(client, root.as_deref(), Some(&expected))?
+                    .reconcile_macos_handoff(
+                        client,
+                        root.as_deref(),
+                        Some(&expected),
+                        driver.macos_track.as_deref(),
+                    )?
                     .ok_or_else(|| {
                         WorkbenchError::precondition("已安装目标版本，无需再次打开安装包。")
                     })?;

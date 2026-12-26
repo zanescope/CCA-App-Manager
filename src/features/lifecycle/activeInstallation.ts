@@ -4,7 +4,7 @@ import type { ClientKey } from "../localization/clientMetadata";
 // The native scanner resolves the installation. A webview must never invent a
 // path from a label, and a saved download target must not select an installation.
 export function activeInstallation(scan: AllAppsScanReport | null, client: ClientKey) {
-  if (scan?.os !== "windows" || !scan[client]?.detected) return undefined;
+  if (!scan || !["windows", "macos"].includes(scan.os) || !scan[client]?.detected) return undefined;
   const options = scan[`${client}InstallOptions`];
   const active = options?.find(item => item.active);
   if (!active) return undefined;
@@ -19,7 +19,7 @@ export function activeInstallation(scan: AllAppsScanReport | null, client: Clien
     label: active.installKind === "portable" ? "便携版" : active.label,
     multiple: (options?.length ?? 0) > 1,
     // Scope-less vendor installers cannot choose between two installations.
-    ambiguousInstaller: client === "antigravity" && (options?.length ?? 0) > 1,
+    ambiguousInstaller: scan.os === "windows" && client === "antigravity" && (options?.length ?? 0) > 1,
   } as const;
 }
 

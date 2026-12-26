@@ -1,6 +1,6 @@
 //! Read-only discovery for installer handoffs. A mounted image must never
 //! count as an installed copy. Do not silently pick one of multiple installs.
-use crate::WorkbenchError;
+use crate::{ClaudeInstallOption, WorkbenchError};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -60,26 +60,121 @@ pub(super) fn release_version(info: &plist::Value) -> Option<String> {
 type Installation = (Option<String>, Option<PathBuf>);
 
 pub(crate) fn discover(client: &str) -> Result<Installation, WorkbenchError> {
+    discover_in(client, &locations()?)
+}
+
+fn locations() -> Result<[PathBuf; 2], WorkbenchError> {
     let user = directories::UserDirs::new()
         .ok_or_else(|| WorkbenchError::precondition("无法确认个人应用程序目录。"))?;
-    discover_in(
-        client,
-        &[
-            PathBuf::from("/Applications"),
-            user.home_dir().join("Applications"),
-        ],
-    )
+    Ok([
+        PathBuf::from("/Applications"),
+        user.home_dir().join("Applications"),
+    ])
+}
+
+fn candidates<'a>(
+    client: &str,
+    dirs: &'a [PathBuf],
+) -> impl Iterator<Item = (&'static str, PathBuf)> + 'a {
+    let names = names(client);
+    dirs.iter().take(2).enumerate().flat_map(move |(i, dir)| {
+        names.iter().map(move |name| {
+            let track = match (i == 0, *name == "Codex.app") {
+                (true, false) => "macos-system",
+                (false, false) => "macos-user",
+                (true, true) => "macos-system-codex",
+                (false, true) => "macos-user-codex",
+            };
+            (track, dir.join(name))
+        })
+    })
+}
+
+/// Resolve only a native location identifier. No caller supplies a bundle path.
+pub(crate) fn discover_selected(
+    client: &str,
+    track: Option<&str>,
+) -> Result<Installation, WorkbenchError> {
+    let Some(track) = track.filter(|v| v.starts_with("macos-")) else {
+        return discover(client);
+    };
+    let dirs = locations()?;
+    let (_, root) = candidates(client, &dirs)
+        .find(|(id, _)| *id == track)
+        .ok_or_else(|| WorkbenchError::precondition("未识别所选应用程序目录。"))?;
+    let selected = discover_at(client, &dirs, Some(&root))?;
+    if selected.1.is_none() {
+        return Err(WorkbenchError::precondition(
+            "所选应用包已移除，请重新扫描。",
+        ));
+    }
+    Ok(selected)
+}
+
+pub(crate) fn options(client: &str, preferred: Option<&str>) -> Vec<ClaudeInstallOption> {
+    let Ok(dirs) = locations() else {
+        return Vec::new();
+    };
+    options_in(client, &dirs, preferred)
+}
+
+fn options_in(client: &str, dirs: &[PathBuf], preferred: Option<&str>) -> Vec<ClaudeInstallOption> {
+    let mut options: Vec<_> = candidates(client, dirs)
+        .filter_map(|(track, root)| {
+            // Only structural checks here. A locally patched copy can still need
+            // restoration. An installer handoff always rechecks the resource seal.
+            let (version, path) = inspect_at(client, dirs, Some(&root)).ok()?;
+            let root = path?;
+            let location = if track.starts_with("macos-system") {
+                "系统应用"
+            } else {
+                "个人应用"
+            };
+            let label = if client == "codex" {
+                format!("{location} · {}", root.file_name()?.to_str()?)
+            } else {
+                location.into()
+            };
+            Some(ClaudeInstallOption {
+                track: track.into(),
+                install_kind: "macos-app".into(),
+                label,
+                install_root: root.display().to_string(),
+                exe_path: None,
+                app_version: version,
+                active: Some(track) == preferred,
+            })
+        })
+        .collect();
+    if !options.iter().any(|o| o.active) {
+        if let Some(first) = options.first_mut() {
+            first.active = true;
+        }
+    }
+    options
 }
 
 fn discover_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, WorkbenchError> {
-    let found = inspect_in(client, dirs)?;
+    discover_at(client, dirs, None)
+}
+
+fn discover_at(
+    client: &str,
+    dirs: &[PathBuf],
+    only: Option<&Path>,
+) -> Result<Installation, WorkbenchError> {
+    let inspect = || match only {
+        Some(root) => inspect_at(client, dirs, Some(root)),
+        None => inspect_in(client, dirs),
+    };
+    let found = inspect()?;
     // Finder can copy Info.plist, MacOS and app.asar before the rest of the
     // bundle. Confirm the contents, without claiming an official publisher.
     #[cfg(target_os = "macos")]
     if let Some(root) = &found.1 {
         let verified = electron_state::platform_signature::check_macos_resource_seal(root)
             .is_ok_and(|result| result.success);
-        if !verified || inspect_in(client, dirs)? != found {
+        if !verified || inspect()? != found {
             return Err(WorkbenchError::precondition(
                 "应用包尚未完整复制或校验未通过。请等访达完成复制后重新扫描。",
             ));
@@ -89,6 +184,14 @@ fn discover_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, Workbench
 }
 
 fn inspect_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, WorkbenchError> {
+    inspect_at(client, dirs, None)
+}
+
+fn inspect_at(
+    client: &str,
+    dirs: &[PathBuf],
+    only: Option<&Path>,
+) -> Result<Installation, WorkbenchError> {
     let invalid =
         || WorkbenchError::precondition("无法确认应用包的身份、完整性或版本，请在访达中核对。");
     let expected = identity(client).ok_or_else(invalid)?;
@@ -96,6 +199,9 @@ fn inspect_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, WorkbenchE
     for dir in dirs {
         for name in names(client) {
             let root = dir.join(name);
+            if only.is_some_and(|selected| selected != root) {
+                continue;
+            }
             match fs::symlink_metadata(&root) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Ok(meta) if meta.is_dir() => (),
@@ -240,6 +346,49 @@ mod tests {
             Some("2.38")
         );
         assert!(discover_in("codex", &dirs).is_err());
+    }
+
+    #[test]
+    fn both_locations_are_visible_but_only_a_selected_copy_can_be_handed_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dirs = [
+            root.join("system/Applications"),
+            root.join("user/Applications"),
+        ];
+        for (client, name) in [
+            ("codex", "ChatGPT"),
+            ("claude", "Claude"),
+            ("antigravity", "Antigravity"),
+        ] {
+            for dir in &dirs {
+                bundle(
+                    &dir.join(format!("{name}.app")),
+                    identity(client).unwrap(),
+                    name,
+                    "2.38.0",
+                    true,
+                );
+            }
+            assert!(inspect_in(client, &dirs).is_err());
+            let all = options_in(client, &dirs, None);
+            assert_eq!(all.len(), 2);
+            assert!(all[0].active && !all[1].active);
+            assert_eq!(all[0].track, "macos-system");
+            let selected = options_in(client, &dirs, Some("macos-user"));
+            assert!(!selected[0].active && selected[1].active);
+            let personal = dirs[1].join(format!("{name}.app"));
+            assert_eq!(
+                inspect_at(client, &dirs, Some(&personal))
+                    .unwrap()
+                    .1
+                    .as_ref(),
+                Some(&personal)
+            );
+            fs::remove_file(personal.join("Contents/MacOS").join(name)).unwrap();
+            assert!(inspect_at(client, &dirs, Some(&personal)).is_err());
+            assert_eq!(options_in(client, &dirs, Some("macos-user")).len(), 1);
+        }
     }
 
     #[test]

@@ -26,7 +26,12 @@ export type AllAppsScanReport = WireScanReport & {
 };
 
 export type ClaudeInstallTrack = "official" | "store" | "msix" | "portable";
-export type ClientInstallTrack = ClaudeInstallTrack | "system" | "windows-user" | "windows-user-alt" | "windows-system";
+
+export function confirmMacosInstallation(app: string, track: string) {
+  return invokeCommand("confirm_macos_installation", { app, track });
+}
+export type ClientInstallTrack = ClaudeInstallTrack | "system" | "windows-user" | "windows-user-alt" | "windows-system"
+  | "macos-system" | "macos-user" | "macos-system-codex" | "macos-user-codex";
 
 export async function scanAllApps(
   manual = false,

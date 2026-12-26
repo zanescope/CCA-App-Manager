@@ -97,6 +97,48 @@ async function openClient(client) {
   expect(container.querySelector(".step-stack").contains(control)).toBe(false);
 }
 
+test.each(["codex", "claude", "antigravity"])("macOS %s offers both Applications locations and switches only by native track", async client => {
+  const choices = [
+    { track: "macos-system", label: "系统应用", installRoot: "/Applications/Client.app" },
+    { track: "macos-user", label: "个人应用", installRoot: "/Users/private/Applications/Client.app" },
+  ].map((option, index) => ({ ...option, installKind: "macos-app", appVersion: "2.38.0", active: index === 0 }));
+  const scan = { ...initial, os: "macos", [client + "InstallOptions"]: choices, [client]: {
+    detected: true, ...choices[0], notes: [], asarPath: choices[0].installRoot + "/Contents/Resources/app.asar",
+  } };
+  const update = { ...scan, [client + "InstallOptions"]: choices.map(option => ({ ...option, active: !option.active })),
+    [client]: { ...scan[client], installRoot: choices[1].installRoot, asarPath: choices[1].installRoot + "/Contents/Resources/app.asar" } };
+  ipc.scanAllApps.mockResolvedValue(scan);
+  await act(async () => workbench.lifecycle.refreshAll());
+  await act(async () => root.render(<BusyProvider><Harness client={client} /></BusyProvider>));
+  const pills = container.querySelectorAll(".claude-track-pill");
+  expect(pills.length).toBe(2);
+  expect(pills[0].getAttribute("aria-pressed")).toBe("true");
+  expect(pills[1].title).not.toContain("private");
+  expect(container.querySelector(".claude-track-proto-btn")).toBeNull();
+  ipc.syncClientProtocolHandler.mockResolvedValue({ guidance: "已切换" });
+  ipc.scanAllApps.mockResolvedValue(update);
+  await click(pills[1]);
+  expect(ipc.syncClientProtocolHandler).toHaveBeenCalledWith(client, "macos-user", false);
+  expect(ipc.configureClaudeProtocolHandler).not.toHaveBeenCalled();
+  expect(workbench.lifecycle.scan[client].installRoot).toBe(choices[1].installRoot);
+});
+
+test("macOS pending installation is confirmed only by an explicit click on the selected copy", async () => {
+  const active = { track: "macos-system", label: "系统应用", installRoot: "/Applications/Claude.app", installKind: "macos-app", active: true };
+  const scan = { ...initial, os: "macos", claude: { detected: true, ...active, notes: [] }, claudeInstallOptions: [active],
+    macosPendingHandoffs: ["claude"] };
+  ipc.scanAllApps.mockResolvedValue(scan);
+  await act(async () => workbench.lifecycle.refreshAll());
+  expect(ipc.syncClientProtocolHandler).not.toHaveBeenCalled();
+  expect(action("确认安装")).toBeTruthy();
+  ipc.confirmMacosInstallation.mockResolvedValue("2.38.0");
+  ipc.scanAllApps.mockResolvedValue({ ...scan, macosPendingHandoffs: [] });
+  await click(action("确认安装"));
+  expect(ipc.confirmMacosInstallation).toHaveBeenCalledWith("claude", "macos-system");
+  expect(ipc.syncClientProtocolHandler).not.toHaveBeenCalled();
+  expect(action("确认安装")).toBeUndefined();
+});
+
 test.each(["codex", "antigravity"])("%s switches launch, localization and restore paths and waits for fresh detection", async client => {
   await openClient(client);
   const codex = client === "codex";

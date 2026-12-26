@@ -30,6 +30,18 @@ afterEach(async () => {
   container.remove();
 });
 
+test("only an explicit action writes the latest scan summary", async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  await act(async () => root.render(<BusyProvider>
+    <AuditLogPanel auditLogs={[]} privacyMode={true} onSaveScanSummary={save} />
+  </BusyProvider>));
+  expect(save).not.toHaveBeenCalled();
+  const button = [...container.querySelectorAll("button")].find((item) => item.textContent === "记录最近扫描");
+  expect(button).toBeTruthy();
+  await act(async () => button.click());
+  expect(save).toHaveBeenCalledOnce();
+});
+
 test("audit records keep their position on load more and scroll back to the header on filter or search", async () => {
   await act(async () => root.render(
     <BusyProvider>

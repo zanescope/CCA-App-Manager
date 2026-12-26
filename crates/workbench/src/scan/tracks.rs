@@ -72,7 +72,7 @@ pub(super) fn select_antigravity(
     others: Vec<AntigravityInstallation>,
     preferred: Option<&str>,
 ) -> Vec<ClaudeInstallOption> {
-    if !active.install_kind.starts_with("windows-") {
+    if !active.install_kind.starts_with("windows-") && !active.install_kind.starts_with("linux-") {
         return Vec::new();
     }
     let mut options = Vec::new();
@@ -81,7 +81,17 @@ pub(super) fn select_antigravity(
         let Some(root) = &copy.install_root else {
             continue;
         };
-        let (track, label) = if copy.install_kind == "windows-system" {
+        let linux = copy.install_kind.starts_with("linux-");
+        let (track, label) = if linux {
+            match root.as_str() {
+                "/opt/Antigravity" => ("linux-opt", "系统目录（opt）"),
+                "/usr/share/antigravity" => ("linux-system", "系统目录（share）"),
+                _ if root.ends_with("/.local/opt/Antigravity") => {
+                    ("linux-user-opt", "用户目录（opt）")
+                }
+                _ => ("linux-user", "用户目录（share）"),
+            }
+        } else if copy.install_kind == "windows-system" {
             ("windows-system", "系统版")
         } else if Path::new(root)
             .parent()
@@ -105,7 +115,11 @@ pub(super) fn select_antigravity(
         if Some(track) == preferred {
             selected = Some(copy.clone());
         }
-        let exe = Path::new(root).join("Antigravity.exe");
+        let exe = Path::new(root).join(if linux {
+            "antigravity"
+        } else {
+            "Antigravity.exe"
+        });
         options.push(ClaudeInstallOption {
             track: track.into(),
             label: label.into(),
@@ -130,6 +144,32 @@ mod tests {
     use super::*;
     use crate::claude_protocol::{read_client_track, write_client_track};
     use serde_json::json;
+
+    #[test]
+    fn linux_antigravity_preview_has_one_track_per_root() {
+        let app = |path: &str| -> AntigravityInstallation {
+            serde_json::from_value(json!({
+                "detected":true, "installKind":"linux-portable",
+                "installRoot":path, "hasBackup":false, "cacheDirsFound":0, "notes":[],
+            }))
+            .unwrap()
+        };
+        let mut active = app("/opt/Antigravity");
+        let options = select_antigravity(
+            &mut active,
+            vec![
+                app("/usr/share/antigravity"),
+                app("/home/test/.local/opt/Antigravity"),
+            ],
+            Some("linux-user-opt"),
+        );
+        assert_eq!(options.len(), 3);
+        assert_eq!(options.iter().filter(|o| o.active).count(), 1);
+        assert!(options[2].active);
+        assert_eq!(options[0].track, "linux-opt");
+        assert_eq!(options[1].track, "linux-system");
+        assert_eq!(options[2].track, "linux-user-opt");
+    }
 
     #[test]
     fn switches_both_clients_without_leaking_roots_or_preferences() {

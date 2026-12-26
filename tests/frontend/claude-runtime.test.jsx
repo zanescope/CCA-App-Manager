@@ -72,6 +72,18 @@ test("an interactive installer waits for the new scan and later upgrades run onc
   expect(deps.endBusy).toHaveBeenCalledTimes(2);
 });
 
+test("a macOS discovery preview or pending handoff never installs a runtime", async () => {
+  await render(detected("1.0.0"));
+  await act(async () => runtime.afterInstall("2.0.0", true));
+  const installed = { ...detected("2.0.0"), os: "macos" };
+  await render({ ...installed, backupCheckPending: true });
+  await render({ ...installed, macosPendingHandoffs: ["claude"] });
+  expect(prepareClaudeRuntime).not.toHaveBeenCalled();
+  expect(deps.catalog.catalogForInstall).not.toHaveBeenCalled();
+  await render({ ...installed, macosPendingHandoffs: [] });
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+});
+
 test("a failed download leaves the installer successful and offline retry explicit", async () => {
   prepareClaudeRuntime.mockRejectedValueOnce(new Error("offline"));
   await render(detected("1.2.0"));

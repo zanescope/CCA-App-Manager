@@ -163,6 +163,8 @@ pub struct AllAppsScanReport {
     pub scanned_at: String,
     pub os: String,
     pub arch: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macos_pending_handoffs: Vec<String>,
     pub codex: CodexInstallation,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub codex_install_options: Vec<ClaudeInstallOption>,
@@ -747,14 +749,14 @@ fn scan_results_inner(
         .as_deref()
         .filter(|_| codex.install_kind == "portable")
         .and_then(|root| read_appx_manifest_version(Path::new(root)));
-    let codex_install_options = tracks::select_codex(
+    let mut codex_install_options = tracks::select_codex(
         &mut codex,
         best_codex_msix_root,
         codex_msix_app_version.as_deref(),
         tracks::preference(coordinator, "codex", requested).as_deref(),
         !pending_recovery_keys.is_empty(),
     );
-    let antigravity_install_options = tracks::select_antigravity(
+    let mut antigravity_install_options = tracks::select_antigravity(
         &mut antigravity,
         other_antigravity,
         tracks::preference(coordinator, "antigravity", requested).as_deref(),
@@ -778,6 +780,61 @@ fn scan_results_inner(
         &persisted_claude_targets,
         read_preferred_claude_track(&coordinator.shared_state).as_deref(),
     );
+
+    if cfg!(target_os = "macos") {
+        // Resolve the physical copy before registering writable roots or
+        // inspecting backups. The two Applications folders share preferences.
+        for (app, kind, root, asar, options) in [
+            (
+                "codex",
+                &codex.install_kind,
+                &mut codex.install_root,
+                &mut codex.asar_path,
+                &mut codex_install_options,
+            ),
+            (
+                "claude",
+                &claude.install_kind,
+                &mut claude.install_root,
+                &mut claude.app_asar_path,
+                &mut claude_install_options,
+            ),
+            (
+                "antigravity",
+                &antigravity.install_kind,
+                &mut antigravity.install_root,
+                &mut antigravity.asar_path,
+                &mut antigravity_install_options,
+            ),
+        ] {
+            if kind != "macos-app" {
+                continue;
+            }
+            *options = macos::options(
+                app,
+                tracks::preference(coordinator, app, requested).as_deref(),
+            );
+            if let Some(active) = options.iter().find(|option| option.active) {
+                *root = Some(active.install_root.clone());
+                *asar = Some(
+                    Path::new(&active.install_root)
+                        .join("Contents/Resources/app.asar")
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+        if claude.install_kind == "macos-app" {
+            claude.frontend_asar_path = claude
+                .install_root
+                .as_deref()
+                .map(|root| Path::new(root).join("Contents/Resources/ion-dist.asar"))
+                .filter(|path| {
+                    path.is_file() && !fs_guard::is_symlink_or_reparse(path).unwrap_or(true)
+                })
+                .map(|path| path.display().to_string());
+        }
+    }
 
     let targets = [
         scan_target(
@@ -909,6 +966,21 @@ fn scan_results_inner(
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
+        macos_pending_handoffs: if cfg!(target_os = "macos") {
+            ["codex", "claude", "antigravity"]
+                .into_iter()
+                .filter(|client| {
+                    installer::native_installer::pending_desktop_handoff(
+                        &coordinator.shared_state,
+                        client,
+                    )
+                    .unwrap_or(false)
+                })
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        },
         codex,
         codex_install_options,
         codex_msix_package_version,
@@ -997,35 +1069,54 @@ fn scan_results_inner(
         }
     });
 
-    #[cfg(windows)]
-    coordinator.scan_digests.flush();
-    if manual {
-        coordinator.audit_store.try_push(AuditRecord {
-            timestamp: Utc::now().to_rfc3339(),
-            app: "system".into(),
-            action: "scan".into(),
-            root_id: None,
-            tx_id: None,
-            target_path: "local-default-install-paths".into(),
-            before_sha256: None,
-            after_sha256: None,
-            backup_path: None,
-            files: vec![],
-            note: format!(
-                "只读扫描完成：Codex={} / Claude={} / Antigravity={}",
-                report.codex.detected, report.claude.detected, report.antigravity.detected
-            ),
-        })?;
-    }
+    // Keep only a public summary in memory. A scan (including a manual
+    // refresh) has no authority to create a state directory or audit file.
+    *coordinator
+        .last_scan_summary
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(AuditRecord {
+        timestamp: report.scanned_at.clone(),
+        app: "system".into(),
+        action: "scan".into(),
+        root_id: None,
+        tx_id: None,
+        target_path: "local-default-install-paths".into(),
+        before_sha256: None,
+        after_sha256: None,
+        backup_path: None,
+        files: vec![],
+        note: format!(
+            "{}扫描完成，Codex={} / Claude={} / Antigravity={}",
+            if manual { "手动" } else { "自动" },
+            report.codex.detected,
+            report.claude.detected,
+            report.antigravity.detected
+        ),
+    });
 
     Ok(report)
+}
+
+pub fn save_scan_summary(
+    coordinator: &crate::coordinator::OperationCoordinator,
+) -> Result<(), WorkbenchError> {
+    let record = coordinator
+        .last_scan_summary
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| WorkbenchError::precondition("请先完成一次扫描。"))?;
+    coordinator.audit_store.try_push(record)?;
+    #[cfg(windows)]
+    coordinator.scan_digests.flush();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn startup_scan_is_read_only_and_manual_refresh_is_audited() {
+    fn startup_and_manual_scans_are_read_only_until_the_user_records_a_summary() {
         let base = std::env::temp_dir().join(format!(
             "cca-startup-scan-{}-{}",
             std::process::id(),
@@ -1056,6 +1147,9 @@ mod tests {
         assert!(coordinator.audit_store.list().unwrap().is_empty());
         assert!(!base.exists());
         run_scan(true);
+        assert!(coordinator.audit_store.list().unwrap().is_empty());
+        assert!(!base.exists());
+        save_scan_summary(&coordinator).unwrap();
         assert_eq!(coordinator.audit_store.list().unwrap()[0].action, "scan");
         assert!(!base.join("shared").exists());
         std::fs::remove_dir_all(base).unwrap();

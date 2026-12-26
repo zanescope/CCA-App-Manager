@@ -10,6 +10,7 @@ import {
   type ClientInstallTrack,
   type ClaudeProtocolApplyResult,
   configureClaudeProtocolHandler,
+  confirmMacosInstallation,
   createAsarBackup,
   inspectAsarSummary,
   invokeCommand,
@@ -406,12 +407,22 @@ export function useLocalization({
     }
   }
 
+  async function handleConfirmMacosInstallation(app: ClientKey, track: string) {
+    try {
+      const version = await confirmMacosInstallation(app, track);
+      setStatusMessage("已确认安装 " + CLIENT_DISPLAY_NAMES[app] + " v" + version + "。");
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("核对安装失败", err));
+    }
+    await refreshAll(false);
+  }
+
   async function handleSyncClientProtocol(
     app: "claude" | "codex" | "antigravity",
     targetTrack?: ClientInstallTrack | null,
     openSystemSettings = false,
   ) {
-    if (app === "claude") {
+    if (app === "claude" && !targetTrack?.startsWith("macos-")) {
       if (targetTrack && !["official", "store", "msix", "portable"].includes(targetTrack)) return;
       await handleConfigureClaudeProtocol(targetTrack as ClaudeInstallTrack | null, openSystemSettings);
       return;
@@ -585,6 +596,7 @@ export function useLocalization({
     handleRemoveClaudeCodeStatusline,
     handleConfigureClaudeProtocol,
     handleSyncClientProtocol,
+    handleConfirmMacosInstallation,
     handleApplyClaudeInProcessPortal,
     handleRemoveClaudeInProcessPortal,
     handleApplyAntigravityInProcessPortal,

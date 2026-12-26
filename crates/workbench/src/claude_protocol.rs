@@ -199,12 +199,24 @@ fn track_file(app: &str) -> Result<&'static str, WorkbenchError> {
 
 pub(crate) fn client_track(app: &str, raw: &str) -> Result<&'static str, WorkbenchError> {
     match (app, raw) {
+        ("claude" | "codex" | "antigravity", "macos-system") if cfg!(target_os = "macos") => {
+            Ok("macos-system")
+        }
+        ("claude" | "codex" | "antigravity", "macos-user") if cfg!(target_os = "macos") => {
+            Ok("macos-user")
+        }
+        ("codex", "macos-system-codex") if cfg!(target_os = "macos") => Ok("macos-system-codex"),
+        ("codex", "macos-user-codex") if cfg!(target_os = "macos") => Ok("macos-user-codex"),
         ("claude", _) => normalize_track(raw),
         ("codex", "system") => Ok("system"),
         ("codex", "portable") => Ok("portable"),
         ("antigravity", "windows-user") => Ok("windows-user"),
         ("antigravity", "windows-user-alt") => Ok("windows-user-alt"),
         ("antigravity", "windows-system") => Ok("windows-system"),
+        ("antigravity", "linux-opt") => Ok("linux-opt"),
+        ("antigravity", "linux-system") => Ok("linux-system"),
+        ("antigravity", "linux-user-opt") => Ok("linux-user-opt"),
+        ("antigravity", "linux-user") => Ok("linux-user"),
         _ => Err(WorkbenchError::precondition("该客户端不支持此安装类型。")),
     }
 }

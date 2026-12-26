@@ -333,6 +333,7 @@ function Workbench() {
                     onExportAuditLogs={audit.handleExportAuditLogs}
                     onCollectDiagnostics={audit.handleCollectDiagnostics}
                     onClearAuditLogs={audit.handleClearAuditLogs}
+                    onSaveScanSummary={audit.handleSaveScanSummary}
                   />
                 )}
 
