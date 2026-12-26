@@ -2239,6 +2239,48 @@ pub async fn verify_connection_preview(
     .map_err(Into::into)
 }
 
+fn switch_and_retire_draft(
+    client: ConnectionClient,
+    state: &AppState,
+    services: &ConnectionIpcState,
+    apply: impl FnOnce() -> Result<ConnectionSlot, WorkbenchError>,
+) -> IpcResult<ConnectionSlot> {
+    let desktop = match client {
+        ConnectionClient::Codex => Some(PortalClient::Codex),
+        ConnectionClient::ClaudeDesktop => Some(PortalClient::Claude),
+        ConnectionClient::Antigravity => Some(PortalClient::Antigravity),
+        ConnectionClient::ClaudeCode => None,
+    };
+    let vault = services.vault.as_ref();
+    let draft = if cfg!(windows)
+        && desktop.is_some_and(|app| portal::enabled_portal(&services.flavor, app).is_some())
+    {
+        let policy = &services.account.policy;
+        let balance = policy.balance.as_ref().map(|b| b.endpoint.url.as_str());
+        let check = workbench::coordinator::portal_draft_endpoint(
+            balance,
+            policy.validation.as_ref().map(|v| v.url.as_str()),
+        );
+        state.coordinator.portal_draft_before_switch(
+            client,
+            check,
+            &services.flavor.endpoint_policy(),
+            vault,
+        )?
+    } else {
+        None
+    };
+    let slot = apply().map_err(public_error)?;
+    if let Some(pending) = draft {
+        pending.retire(vault).map_err(|_| {
+            WorkbenchError::precondition(
+                "线路已切换，旧门户草稿尚未清除。请在客户端检查并丢弃旧草稿。",
+            )
+        })?;
+    }
+    Ok(slot)
+}
+
 #[tauri::command(async)]
 pub fn confirm_connection_switch(
     client: ConnectionClient,
@@ -2268,9 +2310,8 @@ pub fn confirm_connection_switch(
     let digest = bound.strip_prefix(&format!("{binding}:")).ok_or_else(|| {
         WorkbenchError::precondition("配置目录或当前版本已切换，请重新预览后再应用。")
     })?;
-    state
-        .coordinator
-        .confirm_connection_with_services(
+    switch_and_retire_draft(client, &state, &connections, || {
+        state.coordinator.confirm_connection_with_services(
             client,
             profile_choice(&selection),
             &connections.flavor.endpoint_policy(),
@@ -2278,7 +2319,7 @@ pub fn confirm_connection_switch(
             connections.vault.as_ref(),
             state.process_probe.as_ref(),
         )
-        .map_err(public_error)
+    })
 }
 
 #[tauri::command]
@@ -2296,15 +2337,14 @@ pub fn recover_connection_switch(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
-    state
-        .coordinator
-        .recover_connection_with_services(
+    switch_and_retire_draft(client, &state, &connections, || {
+        state.coordinator.recover_connection_with_services(
             client,
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
             state.process_probe.as_ref(),
         )
-        .map_err(public_error)
+    })
 }
 
 #[tauri::command(async)]

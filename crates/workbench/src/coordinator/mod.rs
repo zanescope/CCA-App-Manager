@@ -120,6 +120,15 @@ mod codex;
 mod codex_account_sidebar;
 mod codex_native_mcp;
 pub(crate) mod connections;
+pub use connections::{portal_draft_endpoint, PortalDraft};
+
+pub fn portal_verification_slot(flavor: &str, client: &str, check: &str) -> String {
+    let scope = tx_engine::sha256_hex(
+        format!("portal-verification-v1\0{flavor}\0{client}\0{check}").as_bytes(),
+    );
+    format!("portal-verification-{scope}")
+}
+
 mod installations;
 mod lifecycle;
 mod mutation;

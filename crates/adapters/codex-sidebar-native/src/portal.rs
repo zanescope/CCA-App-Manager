@@ -328,12 +328,9 @@ impl<'a> Verification<'a> {
         client: &str,
         check: &str,
     ) -> Self {
-        let scope = tx_engine::sha256_hex(
-            format!("portal-verification-v1\0{flavor}\0{client}\0{check}").as_bytes(),
-        );
         Self {
             vault,
-            slot: format!("portal-verification-{scope}"),
+            slot: workbench::coordinator::portal_verification_slot(flavor, client, check),
         }
     }
     fn receipt(url: &url::Url, key: &str) -> String {

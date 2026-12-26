@@ -8,6 +8,8 @@ use connections::{
 
 use super::OperationCoordinator;
 mod gateway;
+mod portal_draft;
+pub use portal_draft::{portal_draft_endpoint, PortalDraft};
 #[cfg(any(windows, test))]
 mod session_buckets;
 use crate::{
