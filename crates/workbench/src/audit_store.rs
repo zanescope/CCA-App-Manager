@@ -195,7 +195,9 @@ impl AuditStore {
     }
 
     fn snapshot<T>(&self, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        segments::check_path(&self.log_path)?;
         let path = self.lock_path();
+        segments::check_path(&path)?;
         if fs_guard::is_symlink_or_reparse(&path).unwrap_or(false) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -365,11 +367,14 @@ impl AuditStore {
     }
 
     fn clear_inner(&self) -> io::Result<usize> {
+        segments::check_path(&self.log_path)?;
+        segments::check_path(&self.watermark_path())?;
         let parent = segments::parent(&self.log_path);
         if !parent.exists() {
             return Ok(0);
         }
         let lock_path = self.lock_path();
+        segments::check_path(&lock_path)?;
         if fs_guard::is_symlink_or_reparse(&lock_path).unwrap_or(false) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -493,8 +498,10 @@ impl AuditStore {
     }
 
     fn persist(&self, record: &AuditRecord) -> io::Result<()> {
+        segments::check_path(&self.log_path)?;
         create_synced_directories(segments::parent(&self.log_path))?;
         let lock_path = self.lock_path();
+        segments::check_path(&lock_path)?;
         if fs_guard::is_symlink_or_reparse(&lock_path).unwrap_or(false) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -786,6 +793,36 @@ mod tests {
         assert!(store.try_push(event()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"unreadable complete line\n");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn redirected_parent_cannot_export_append_or_clear_an_external_ledger() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let real = base.join("external");
+        let alias = base.join("alias");
+        fs::create_dir_all(real.join("audit")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", "alias", "external"])
+            .current_dir(&base)
+            .status()
+            .unwrap()
+            .success());
+        let ledger = real.join("audit/audit.jsonl");
+        let archive = real.join("audit/audit-202512-001.jsonl");
+        let bytes = serde_json::to_vec(&event()).unwrap();
+        fs::write(&ledger, &bytes).unwrap();
+        fs::write(&archive, [bytes.as_slice(), b"\n"].concat()).unwrap();
+        let store = AuditStore::open(alias.join("audit/audit.jsonl"));
+        assert!(store.export_json(false).is_err());
+        assert!(store.try_push(event()).is_err());
+        assert!(store.clear().is_err());
+        assert_eq!(fs::read(&ledger).unwrap(), bytes);
+        assert!(archive.is_file());
+        assert_eq!(fs::read_dir(real.join("audit")).unwrap().count(), 2);
     }
 
     #[test]

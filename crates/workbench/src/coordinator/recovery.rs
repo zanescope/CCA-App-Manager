@@ -53,21 +53,28 @@ impl OperationCoordinator {
     /// Finalize completed transactions before clearing the user-visible audit.
     /// A live or unresolved transaction retains its recovery evidence.
     pub fn clear_settled_audit(&self) -> Result<usize, WorkbenchError> {
-        if self.operation_snapshot().busy {
-            return Err(WorkbenchError::new(
-                ErrorCode::OperationBusy,
-                "仍有操作正在执行，稍后再清空审计。",
-            ));
-        }
         let tx = tx_engine::next_tx_id("audit-clear");
         let _phase =
             self.operation_tracker
                 .try_enter("audit-clear", &tx, OperationPhase::Finishing)?;
+        let base = tx_engine::checked_path(self.shared_state.base_dir())?;
+        if !base.try_exists()? {
+            return self.audit_store.clear();
+        }
+        let mut known = self
+            .path_guard
+            .snapshot_roots()
+            .into_iter()
+            .map(|item| item.path)
+            .collect::<Vec<_>>();
+        if let Some(home) = self.codex_config_path.as_deref().and_then(Path::parent) {
+            known.push(home.to_owned());
+        }
         let mut resources = Vec::new();
-        for entry in self.path_guard.snapshot_roots() {
-            let (_, state) = self.shared_state.install_dir_for(&entry.path)?;
-            if !discover_pending_journals_readonly(&state)?.is_empty() {
-                resources.push(entry.path);
+        for root in known {
+            let (_, dir) = self.shared_state.install_dir_for(&root)?;
+            if dir.try_exists()? {
+                resources.push(root);
             }
         }
         let guards = self.shared_state.acquire_ordered_locks(
@@ -76,12 +83,60 @@ impl OperationCoordinator {
             &tx,
             "audit-clear",
         )?;
-        for guard in &guards {
-            let report = self.finalize_terminal_journals_under_lock(guard, "audit-finalize")?;
-            if !report.unresolved_journals.is_empty() {
-                return Err(WorkbenchError::precondition(
-                    "请先恢复未结算的事务，再清空审计。",
-                ));
+        let pending = || WorkbenchError::precondition("请先恢复未结算的事务，再清空审计。");
+        let mut orphan_locks = Vec::new();
+        for entry in fs::read_dir(&base)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| tx_engine::is_sha256_hex(id)) else {
+                continue;
+            };
+            let state = tx_engine::checked_path(&entry.path())?;
+            if !state.is_dir() {
+                continue;
+            }
+            if let Some(guard) = guards.iter().find(|g| g.root_id() == id) {
+                // Already in Finishing. Do not admit nested operations during the clear.
+                if !reread_and_finalize_under_lock(guard, &self.audit_store)?
+                    .unresolved_journals
+                    .is_empty()
+                {
+                    return Err(pending());
+                }
+            } else {
+                // Unregistered installs and shared profile homes have no safe
+                // mutation authority here. Hold their read locks through clear.
+                let path = tx_engine::checked_path(&state.join("target.lock"))?;
+                match fs::File::open(&path) {
+                    Ok(file) => {
+                        tx_engine::lock_file_shared(&file).map_err(|_| pending())?;
+                        orphan_locks.push(file);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+                if !discover_pending_journals_readonly(&state)?.is_empty() {
+                    return Err(pending());
+                }
+            }
+            for marker in [
+                "dir-publish.json",
+                "portable-staging.json",
+                "uninstall-tx.json",
+                "active-shared-tx.json",
+            ] {
+                if tx_engine::checked_path(&state.join(marker))?.try_exists()? {
+                    return Err(pending());
+                }
+            }
+            use ::connections::Client;
+            for client in [
+                Client::Codex,
+                Client::ClaudeDesktop,
+                Client::ClaudeCode,
+                Client::Antigravity,
+            ] {
+                ::connections::require_no_pending_switch(&state, client).map_err(|_| pending())?;
             }
         }
         self.audit_store.clear()

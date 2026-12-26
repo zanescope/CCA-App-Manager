@@ -969,3 +969,59 @@ fn historical_sidebar_marker_readers_preserve_all_three_generations() {
         }
     }
 }
+
+#[test]
+fn clearing_audit_must_check_unscanned_installations_and_connection_homes() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let state = SharedStateRoot::with_base_dir(base.join("state"));
+    let (_, unscanned) = state.install_dir_for(&base.join("other")).unwrap();
+    let coord = OperationCoordinator::new(
+        state,
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        crate::default_flavor_id(),
+    );
+    let row: AuditRecord = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/disk-v1/audit.json"
+    ))
+    .unwrap();
+    coord.audit_store.try_push(row).unwrap();
+    for marker in [
+        "portable-staging.json",
+        "dir-publish.json",
+        "uninstall-tx.json",
+        "connection-codex/pending.json",
+        "connection-claude-desktop/pending.json",
+    ] {
+        let path = unscanned.join(marker);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(
+            coord.clear_settled_audit().unwrap_err().code,
+            ErrorCode::PreconditionFailed
+        );
+        assert_eq!(coord.audit_store.list().unwrap().len(), 1);
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(coord.clear_settled_audit().unwrap(), 1);
+}
+
+#[test]
+fn audit_clear_cannot_overlap_an_unrelated_admitted_operation() {
+    let tracker = OperationStateTracker::new();
+    let clear = tracker
+        .try_enter("audit-clear", "a", OperationPhase::Finishing)
+        .unwrap();
+    assert!(tracker
+        .try_enter("uninstall", "b", OperationPhase::Committing)
+        .is_err());
+    drop(clear);
+    let write = tracker
+        .try_enter("uninstall", "c", OperationPhase::Committing)
+        .unwrap();
+    assert!(tracker
+        .try_enter("audit-clear", "d", OperationPhase::Finishing)
+        .is_err());
+    drop(write);
+}

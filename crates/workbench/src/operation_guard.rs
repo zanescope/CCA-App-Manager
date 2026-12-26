@@ -474,6 +474,19 @@ impl OperationStateTracker {
                 "管理器正在启动更新，已暂停接收新操作。",
             ));
         }
+        // Admission and the emptiness check share the same critical section.
+        // A clear cannot race a new transaction, even one without target IDs.
+        let operation_kind = operation_kind.into();
+        if (operation_kind == "audit-clear" && !active.is_empty())
+            || active
+                .iter()
+                .any(|op| op.progress.operation_kind == "audit-clear")
+        {
+            return Err(crate::WorkbenchError::new(
+                crate::ErrorCode::OperationBusy,
+                "操作尚未结束，暂时无法清空审计或开始新的写入。",
+            ));
+        }
         let queued = !target_ids.is_empty()
             && active.iter().any(|op| op.conflicts_with(&target_ids))
             && !active.iter().any(|op| {
@@ -487,7 +500,7 @@ impl OperationStateTracker {
         };
         let progress = OperationProgress {
             operation_id: Uuid::new_v4().to_string(),
-            operation_kind: operation_kind.into(),
+            operation_kind,
             phase,
             revision: 1,
             cancellable: phase.cancellable(),

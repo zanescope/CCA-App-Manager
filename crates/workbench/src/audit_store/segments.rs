@@ -36,8 +36,17 @@ pub(super) fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Validate the entire ledger namespace, including already existing leaves.
+/// An ordinary looking segment beneath a redirected audit directory is unsafe.
+pub(super) fn check_path(path: &Path) -> io::Result<()> {
+    tx_engine::checked_path(&std::path::absolute(path)?)
+        .map(|_| ())
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))
+}
+
 /// Derive the segment namespace from the active filename, including its extension.
 pub(super) fn archives(active: &Path) -> io::Result<Vec<(u32, u64, PathBuf)>> {
+    check_path(active)?;
     let entries = match fs::read_dir(parent(active)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -147,14 +156,9 @@ pub(super) fn recent(
 }
 
 pub(super) fn open_file(path: &Path) -> io::Result<File> {
+    check_path(path)?;
     let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    };
-    #[cfg(not(windows))]
-    let linked = meta.is_symlink();
+    let linked = fs_guard::is_redirect(path, &meta)?;
     if linked || !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
