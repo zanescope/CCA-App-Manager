@@ -12,15 +12,15 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+use super::portable::publisher::{StoreLayout, StorePortablePublisher, StoreRelease};
 use fs_guard::is_symlink_or_reparse;
 use installer::portable_publish::{
-    publish_prepared_generation, recover_dir_publish_with_hooks, DirPublishFault,
-    DirPublishJournal, DirPublishPhase, PublishHooks, PublishKind, StoreClonePayload,
-    VerifiedStoreCredential,
+    recover_dir_publish_with_hooks, DirPublishFault, DirPublishJournal, PublishHooks, PublishKind,
+    StoreClonePayload, VerifiedStoreCredential,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-use tx_engine::{checked_path, file_sha256_hex, write_atomic_json};
+use tx_engine::{checked_path, file_sha256_hex};
 
 use super::*;
 
@@ -422,46 +422,20 @@ impl OperationCoordinator {
             "claude-portable-clone"
         };
         let tx_id = tx_engine::next_tx_id(op_action);
-        let phase = self.enter_install_operation("claude", &checked_dest, op_action, &tx_id)?;
-        let protected = super::connections::claude_desktop_homes()?
-            .into_iter()
-            .chain(super::connections::claude_code_home())
-            .collect::<Vec<_>>();
-        let (lock, _parents) = installer::portable_publish::lock_publish_parents(
-            &self.shared_state,
+        let publisher = StorePortablePublisher::open(
+            self,
+            StoreLayout::Claude,
+            &canonical_source,
             &checked_dest,
-            &self.flavor_id,
-            &tx_id,
             op_action,
-            protected.iter().map(PathBuf::as_path),
-        )?;
-        self.finalize_terminal_journals_under_lock(&lock, "claude-portable-wal-finalize")?;
-        installer::portable_publish::ensure_directory_publish_ready(&lock, &|| {
-            phase
-                .transition(OperationPhase::Committing)
-                .map_err(|_| installer::InstallerError::Cancelled)
-        })?;
-        // Refuse while target Claude user processes are running in source or destination.
-        // Ignore the WindowsApps LocalSystem `CoworkVMService` on read-only Store sources since
-        // reading Store files and writing into `~/.claude/portable-app` do not collide with it.
-        let proc_report_src = crate::process_guard::check_app_processes_for_installer_launch(
-            "claude",
-            Some(&canonical_source),
+            &tx_id,
             probe,
-        );
-        if let Some(blocked) = proc_report_src.into_blocking_error() {
-            return Err(blocked);
-        }
-        let proc_report_dst =
-            check_app_processes_for_target_with_probe("claude", Some(&checked_dest), None, probe);
-        if let Some(blocked) = proc_report_dst.into_blocking_error() {
-            return Err(blocked);
-        }
-
+        )?;
+        let lock = &publisher.lock;
         let marker = lock.install_state_dir().join("dir-publish.json");
         if marker.try_exists()? {
-            phase.transition(OperationPhase::Committing)?;
-            if let Some(report) = self.recover_claude_publish(&lock)? {
+            publisher.enter_commit()?;
+            if let Some(report) = self.recover_claude_publish(lock)? {
                 // Completing a previous transaction does not prove that this request
                 // installed its selected release, even if the source path was reused.
                 let requested = src_layout.digests()?;
@@ -480,7 +454,7 @@ impl OperationCoordinator {
                 }
             }
         }
-        let install_id = format!("claude-portable-{}", &lock.root_id()[..12]);
+        let install_id = publisher.install_id();
         installer::verify_managed_install_binding(
             &self.shared_state,
             &install_id,
@@ -569,107 +543,63 @@ impl OperationCoordinator {
         }
         let source_digests = src_layout.digests()?;
 
-        let staging = tx_scoped_sibling_path(&checked_dest, &tx_id, "new");
-        let old = tx_scoped_sibling_path(&checked_dest, &tx_id, "old");
-        let mut journal = DirPublishJournal {
-            schema_version: 2,
-            publish_kind: Some(PublishKind::StoreClone {
-                provenance_payload: StoreClonePayload {
-                    recorded_at: chrono::Utc::now(),
-                    source_root: canonical_source.display().to_string(),
-                    payload_root: src_layout.payload_root.display().to_string(),
-                    header_sha256: primary_header_sha,
-                    exe_sha256: source_digests.exe.clone(),
-                    unpacked_tree_digest: None,
-                    copied_file_count: 0,
-                    verified_credential: verified_blockmap.map(|(blockmap_sha256, publisher)| {
-                        VerifiedStoreCredential {
-                            blockmap_sha256,
-                            publisher,
-                        }
-                    }),
-                },
-            }),
-            tx_id: tx_id.clone(),
-            install_id,
-            app_id: "claude".into(),
+        let release = StoreRelease {
+            package: &canonical_source,
+            payload: &src_layout.payload_root,
             version: app_version,
-            artifact_sha256: source_digests.primary.clone(),
-            provenance: installer::ManifestProvenance::UserSuppliedLocal {
-                source_path: canonical_source.clone(),
-                manifest_sha256: source_digests.primary.clone(),
-            },
-            phase: DirPublishPhase::Staging,
-            dest_root: checked_dest.display().to_string(),
-            staging_dir: staging.display().to_string(),
-            old_backup_dir: old.display().to_string(),
-            had_previous_install,
-            previous_old_fingerprint: had_previous_install
+            asar_sha256: source_digests.primary.clone(),
+            header_sha256: primary_header_sha,
+            exe_sha256: source_digests.exe.clone(),
+            unpacked_tree_digest: None,
+            credential: verified_blockmap.map(|(blockmap_sha256, publisher)| {
+                VerifiedStoreCredential {
+                    blockmap_sha256,
+                    publisher,
+                }
+            }),
+            previous_fingerprint: had_previous_install
                 .then(|| installer::compute_dir_tree_fingerprint(&checked_dest))
                 .transpose()?,
-            expected_new_fingerprint: None,
-            record_persisted: false,
-            audit_committed: false,
-            preserved_user_files_dir: None,
-            verified_store_credential: None,
+            dest_existed_empty: false,
+            fault: DirPublishFault::None,
         };
-        phase.transition(OperationPhase::Committing)?;
-        installer::portable_publish::begin_directory_staging(&lock, &journal)?;
-        let stage = || -> Result<_, WorkbenchError> {
-            let files = super::portable::snapshot_files(&canonical_source)?;
-            super::portable::copy_verified_tree(&canonical_source, &staging, &files, None)?;
-            let count = files.len();
-            if resolve_claude_payload_layout(&staging)?.digests()? != source_digests {
-                return Err(WorkbenchError::new(
-                    ErrorCode::IntegrityMismatch,
-                    "Claude 便携副本复制前后核心文件 SHA-256 不一致，已中止发布。",
-                ));
-            }
-            installer::portable_publish::write_owned_files_manifest(&staging)?;
-            Ok((count, installer::compute_dir_tree_fingerprint(&staging)?))
-        };
-        let (copied_file_count, fingerprint) = match stage() {
-            Ok(result) => result,
-            Err(error) => {
-                // No rename has taken place. Reuse the validated Staging cleanup
-                // and leave the journal intact if cleanup itself cannot complete.
-                self.recover_claude_publish(&lock)?;
-                return Err(error);
-            }
-        };
-        if let Some(PublishKind::StoreClone { provenance_payload }) = &mut journal.publish_kind {
-            provenance_payload.copied_file_count = copied_file_count;
-        }
-        journal.expected_new_fingerprint = Some(fingerprint);
-        write_atomic_json(&marker, &journal, &tx_id)?;
-
-        let report = std::cell::OnceCell::new();
-        let finish =
-            |lk: &TargetLockGuard, jrn: &DirPublishJournal, payload: &StoreClonePayload| {
-                phase
-                    .transition(OperationPhase::Finishing)
-                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
-                let result = self
-                    .finalize_claude_publish(lk, jrn, payload, store_provenance_verified)
-                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
-                let _ = report.set(result);
+        publisher.publish(
+            release,
+            None,
+            |source| {
+                let unchanged = |path: &Path, expected: &str| {
+                    path.strip_prefix(&canonical_source)
+                        .is_ok_and(|key| source.get(key).is_some_and(|v| v == expected))
+                };
+                let secondary_ok = match (&src_layout.secondary_asar, &source_digests.secondary) {
+                    (None, None) => true,
+                    (Some(path), Some(hash)) => unchanged(path, hash),
+                    _ => false,
+                };
+                if !secondary_ok
+                    || !unchanged(&src_layout.primary_asar, &source_digests.primary)
+                    || !unchanged(&src_layout.exe_path, &source_digests.exe)
+                {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::IntegrityMismatch,
+                        "Claude 复制开始前核心文件已发生变化。",
+                    ));
+                }
                 Ok(())
-            };
-        publish_prepared_generation(
-            &self.shared_state,
-            &lock,
-            journal,
-            false,
-            &self.audit_store,
-            PublishHooks {
-                store_finalize: Some(&finish),
-                ..Default::default()
             },
-            DirPublishFault::None,
-        )?;
-        report
-            .into_inner()
-            .ok_or_else(|| WorkbenchError::precondition("发布完成后缺少 Claude 便携副本校验报告。"))
+            |staging| {
+                if resolve_claude_payload_layout(staging)?.digests()? != source_digests {
+                    return Err(WorkbenchError::new(
+                        ErrorCode::IntegrityMismatch,
+                        "Claude 便携副本复制前后核心文件 SHA-256 不一致，已中止发布。",
+                    ));
+                }
+                Ok(())
+            },
+            |lk, jrn, payload| {
+                self.finalize_claude_publish(lk, jrn, payload, store_provenance_verified)
+            },
+        )
     }
 
     pub(super) fn recover_claude_publish(
