@@ -62,6 +62,20 @@ impl UpdateTickets {
         if state.generation != generation {
             return Err(stale());
         }
+        if !flavor.eq_ignore_ascii_case(crate::default_flavor_id())
+            && report.asset.as_ref().is_some_and(|asset| {
+                let upstream = format!("{}/download/", super::DEFAULT_MANAGER_RELEASE_PAGE_URL);
+                asset
+                    .download_url
+                    .to_ascii_lowercase()
+                    .starts_with(&upstream.to_ascii_lowercase())
+            })
+        {
+            state.ticket = None;
+            return Err(WorkbenchError::precondition(
+                "当前构建不能使用默认仓库的管理器安装包。",
+            ));
+        }
         state.ticket = report
             .asset
             .as_ref()
@@ -140,6 +154,46 @@ mod tests {
                 size_bytes: 25,
                 sha256: Some("b".repeat(64)),
             }),
+        }
+    }
+
+    #[test]
+    fn dedicated_channel_cannot_issue_a_ticket_for_an_upstream_manager_binary() {
+        let tickets = UpdateTickets::default();
+        let mut report = sample();
+        report.asset.as_mut().unwrap().download_url = format!(
+            "{}/download/v2.0.0/setup.exe",
+            super::super::DEFAULT_MANAGER_RELEASE_PAGE_URL
+        );
+        let generation = tickets.begin_check().unwrap();
+        assert!(tickets.checked(generation, "Dedicated", &report).is_err());
+        assert!(tickets
+            .download("Dedicated", report.asset.as_ref().unwrap())
+            .is_err());
+        tickets
+            .checked(generation, crate::default_flavor_id(), &report)
+            .unwrap();
+        tickets
+            .download(crate::default_flavor_id(), report.asset.as_ref().unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn invalid_github_api_paths_do_not_become_custom_update_endpoints() {
+        for path in [
+            "user",
+            "repos/org/repo/issues",
+            "repos/org/bad%2Frepo/releases/latest",
+            "repos/org/repo/releases/assets/123",
+        ] {
+            assert!(
+                super::super::normalize_manager_update_url(
+                    Some(&format!("https://api.github.com/{path}")),
+                    installer::AddressPolicy::PublicHttps,
+                )
+                .is_err(),
+                "{path}"
+            );
         }
     }
 

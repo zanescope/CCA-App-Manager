@@ -246,8 +246,10 @@ pub fn normalize_manager_update_url(
         ));
     }
     if host == "api.github.com"
-        && segments.len() >= 4
+        && segments.len() == 5
         && segments[0].eq_ignore_ascii_case("repos")
+        && segments[3].eq_ignore_ascii_case("releases")
+        && segments[4].eq_ignore_ascii_case("latest")
         && is_valid_github_segment(segments[1])
         && is_valid_github_segment(segments[2])
     {
@@ -265,6 +267,11 @@ pub fn normalize_manager_update_url(
         return Ok((api.to_string(), fallback_page));
     }
 
+    if host == "api.github.com" {
+        return Err(WorkbenchError::precondition(
+            "请填写 GitHub 仓库的最新发行版 API 地址。",
+        ));
+    }
     Ok((parsed.to_string(), parsed.to_string()))
 }
 
