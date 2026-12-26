@@ -3,6 +3,8 @@ import type { previewConnectionSwitch } from "../../shared/ipc";
 import { CONNECTION_CLIENT_NAMES } from "./clientIdentity";
 import { ConnectionPreviewDetails } from "./ConnectionPreviewDetails";
 import type { Client } from "./ProviderFields";
+import { ModalDialog } from "../../ui/ModalDialog";
+import { ClaudeSessionPicker, useSessionTicket } from "./ClaudeSessionPicker";
 
 export type ConnectionPreview = Awaited<ReturnType<typeof previewConnectionSwitch>>;
 
@@ -19,7 +21,7 @@ interface ConnectionPreviewBoxProps {
   pendingImport: boolean;
   privacyMode: boolean;
   busyKey: string;
-  onConfirm: () => Promise<void>;
+  onConfirm: (confirmation: string) => Promise<void>;
   onCancel: () => void;
 }
 
@@ -33,9 +35,10 @@ export function ConnectionPreviewBox({
   onConfirm,
   onCancel,
 }: ConnectionPreviewBoxProps) {
-  return (
-    <div className="connection-diff banner connection-preview-box" aria-label="变更预览">
-      <h3>变更预览</h3>
+  const selection = useSessionTicket(preview.primary);
+  const options = preview.primary.claudeSessions;
+  const details = (
+    <>
       <ConnectionPreviewDetails
         clientName={CONNECTION_CLIENT_NAMES[client]}
         preview={preview.primary}
@@ -58,14 +61,32 @@ export function ConnectionPreviewBox({
           {CONNECTION_CLIENT_NAMES[client]} 应用配置。 可稍后在「{CONNECTION_CLIENT_NAMES[syncTarget]}」标签单独处理。
         </p>
       )}
-      <div className="card-actions">
-        <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn" onAction={onConfirm}>
+    </>
+  );
+  const buttons = (
+    <div className="card-actions">
+        <BusyButton busyKey={busyKey} className="btn btn-primary step-cta-btn"
+          disabled={!selection.ticket} onAction={async () => {
+            if (selection.ticket) await onConfirm(selection.ticket);
+          }}>
           {pendingImport ? "确认切换" : preview.primary.to === "Official" ? "确认还原" : "确认应用"}
         </BusyButton>
         <button type="button" className="btn step-inline-btn" onClick={onCancel}>
           取消预览
         </button>
-      </div>
+    </div>
+  );
+  if (options) return (
+    <ModalDialog title="选择 Claude 会话同步范围" onClose={onCancel} actions={buttons}>
+      {details}
+      <ClaudeSessionPicker options={options} selection={selection} hidden={privacyMode} />
+    </ModalDialog>
+  );
+  return (
+    <div className="connection-diff banner connection-preview-box" aria-label="变更预览">
+      <h3>变更预览</h3>
+      {details}
+      {buttons}
     </div>
   );
 }

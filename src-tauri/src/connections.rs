@@ -74,6 +74,7 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
             ConnectionRequestWire::Official => OwnedSelection::Official,
             ConnectionRequestWire::SavedProvider => OwnedSelection::SavedProvider {
                 from_official: false,
+                imported: false,
             },
             ConnectionRequestWire::Provider {
                 base_url,
@@ -88,7 +89,15 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                 wire_protocol,
             } => OwnedSelection::Provider(
                 Box::new(ProviderProfile {
-                    base_url,
+                    base_url: if base_url
+                        .trim()
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                    {
+                        format!("http://{}", &base_url.trim()[7..])
+                    } else {
+                        base_url
+                    },
                     model,
                     sonnet_model,
                     opus_model,
@@ -114,14 +123,19 @@ pub(crate) struct ProfileIdentity {
 
 enum OwnedSelection {
     Official,
-    SavedProvider { from_official: bool },
+    SavedProvider { from_official: bool, imported: bool },
     Provider(Box<ProviderProfile>, Zeroizing<String>, ProfileIdentity),
 }
 impl ConnectionRequest {
     pub(crate) fn selection(&self) -> ConnectionSelection<'_> {
         match &self.0 {
             OwnedSelection::Official => ConnectionSelection::Official(OfficialProfile),
-            OwnedSelection::SavedProvider { .. } => ConnectionSelection::SavedProvider,
+            OwnedSelection::SavedProvider { imported: true, .. } => {
+                ConnectionSelection::ImportedSavedProvider
+            }
+            OwnedSelection::SavedProvider {
+                imported: false, ..
+            } => ConnectionSelection::SavedProvider,
             OwnedSelection::Provider(profile, key, _) => {
                 ConnectionSelection::Provider(profile, key)
             }
@@ -165,7 +179,8 @@ impl ConnectionRequest {
         matches!(
             &self.0,
             OwnedSelection::SavedProvider {
-                from_official: true
+                from_official: true,
+                ..
             }
         )
     }
@@ -504,6 +519,12 @@ impl Tickets {
 /// and a stable error code cross the desktop boundary for these commands.
 pub(crate) fn public_error(error: WorkbenchError) -> IpcError {
     let message = match error.message.as_str() {
+        "Claude 会话目录或选择已变化，请重新预览。" => {
+            "Claude 会话目录或选择已变化，请重新预览。"
+        }
+        "线路已切换，但 Claude 会话同步未完成。请核对账号和组织后重新预览。" => {
+            "线路已切换，但 Claude 会话同步未完成。请核对账号和组织后重新预览。"
+        }
         "此发行版未授权这个服务商地址。" => "此发行版未授权这个服务商地址。",
         "配置在预览后发生变化，请重新预览或核对未决切换。" => {
             "配置在预览后发生变化，请重新预览或核对未决切换。"

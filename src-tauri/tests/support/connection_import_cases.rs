@@ -19,6 +19,37 @@ fn pending(view: &tauri::WebviewWindow<MockRuntime>) -> Value {
 }
 
 #[test]
+fn local_route_is_manual_only_even_if_a_link_references_a_saved_slot() {
+    let f = Fixture::new();
+    let (app, view) = f.open_with_policy(&[], true);
+    for authority in [
+        "http%3A%2F%2Flocalhost",
+        "https%3A%2F%2F127.0.0.1",
+        "https%3A%2F%2F10.0.0.1",
+    ] {
+        let url = format!("cca://import?app=codex&baseUrl={authority}%2Fv1&model=demo");
+        assert_eq!(receive(&app, &view, &url)["kind"], "rejected");
+        let url = format!(
+            "cca://v1/import?resource=provider&app=codex&endpoint={authority}%2Fv1&model=demo"
+        );
+        assert_eq!(receive(&app, &view, &url)["kind"], "rejected");
+    }
+    let selection = json!({"kind":"provider","baseUrl":" HTTP://localhost:80/v1 ","model":"demo","apiKey":"local"});
+    let initial = preview(&view, selection);
+    assert_eq!(initial["providerHost"], "localhost");
+    assert_eq!(confirm(&view, &initial).unwrap(), "Provider");
+    let config = fs::read_to_string(f.home.join("config.toml")).unwrap();
+    assert!(config.contains("http://localhost"));
+    let back = preview(&view, json!({"kind":"official"}));
+    assert_eq!(confirm(&view, &back).unwrap(), "Official");
+    let link = receive(&app, &view, "cca://switch-mode?app=codex&mode=provider");
+    assert!(import_preview(&view, &link, None).is_err());
+    assert_eq!(status(&view)["slot"], "Official");
+    let manual = preview(&view, json!({"kind":"savedProvider"}));
+    assert_eq!(confirm(&view, &manual).unwrap(), "Provider");
+}
+
+#[test]
 fn provided_api_key_is_saved_once_and_never_applied_or_returned() {
     let f = Fixture::new();
     let (app, view) = f.open_with_policy(&[], true);

@@ -2160,7 +2160,20 @@ pub fn confirm_connection_switch(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
-    let (selection, bound) = connections.take(client, &confirmation)?;
+    let (receipt, sessions) = match confirmation.split_once('.') {
+        Some((receipt, rest)) if client == ConnectionClient::ClaudeDesktop => {
+            let (source, target) = rest
+                .split_once('.')
+                .filter(|(a, b)| workbench::is_sha256_hex(a) && workbench::is_sha256_hex(b))
+                .ok_or_else(|| WorkbenchError::precondition("请重新选择 Claude 会话同步范围。"))?;
+            (receipt, Some((source, target)))
+        }
+        _ => (confirmation.as_str(), None),
+    };
+    let (selection, mut bound) = connections.take(client, receipt)?;
+    if let Some((source, target)) = sessions {
+        bound.push_str(&format!(":{source}:{target}"));
+    }
     let binding = state
         .coordinator
         .connection_binding(client)

@@ -9,7 +9,10 @@ import {
   toPortalClient,
 } from "./clientIdentity";
 import type { ConnectionNotice, SwitchImport } from "./PendingImportBanner";
-import { balanceOrigin, sameRoute, unsafePublicField } from "./routeValidation";
+import {
+  balanceOrigin, isLocalGateway, publicFieldContainsKey, routeOrigin,
+  sameRoute, sameRouteOrigin, unsafePublicField,
+} from "./routeValidation";
 import { watchBalanceVisibility } from "./balanceVisibility";
 import { errorCodeOf, operationError } from "./operationError";
 import {
@@ -178,6 +181,7 @@ export function useConnectionPanel({
   const { inputRef: password, bindInput: bindPassword, clearInput: clearPassword } = useTransientSecretInput();
   const [hasKey, setHasKey] = useState(false);
   const [preview, setPreview] = useState<ConnectionPreviewBundle | null>(null);
+  const sessionPreview = useRef<ConnectionPreviewBundle | null>(null);
   const ticket = useRef<string | null>(null);
   const syncTicket = useRef<{ client: Client; confirmation: string } | null>(null);
   const generation = useRef(0);
@@ -242,6 +246,7 @@ export function useConnectionPanel({
 
   const invalidate = useCallback(() => {
     generation.current += 1;
+    sessionPreview.current = null;
     releaseTicket(ticket.current);
     ticket.current = null;
     if (syncTicket.current) {
@@ -488,7 +493,7 @@ export function useConnectionPanel({
 
   const reuseKey = Boolean(
     selected &&
-      selected.profile.base_url === (preset?.baseUrl ?? activeRoute.baseUrl).trim() &&
+      sameRouteOrigin(selected.profile.base_url, preset?.baseUrl ?? activeRoute.baseUrl) &&
       !(syncTarget && syncEnabled),
   );
 
@@ -498,14 +503,7 @@ export function useConnectionPanel({
       if (!flavor?.allowCustomEndpoints && client === "antigravity") {
         const matching = presets.find((p) => (p.wireProtocol ?? "openai") === nextProtocol);
         if (matching) {
-          const sameHost = (() => {
-            try {
-              return new URL(matching.baseUrl).host === (preset ? new URL(preset.baseUrl).host : "");
-            } catch {
-              return false;
-            }
-          })();
-          edit(!sameHost);
+          edit(!sameRouteOrigin(matching.baseUrl, preset?.baseUrl ?? ""));
           setChosenPreset(matching.id);
           setRoute(routeFromPreset(matching));
           setRouteSourcePreset(matching.id);
@@ -518,7 +516,7 @@ export function useConnectionPanel({
       return;
     }
     const unsafe = unsafePublicField(field, value, password.current?.value || "");
-    edit(field === "baseUrl");
+    edit(field === "baseUrl" && (unsafe || !sameRouteOrigin(activeRoute.baseUrl, value)));
     setRoute({ ...activeRoute, [field]: unsafe ? "" : value });
     setRouteSourcePreset(preset?.id ?? null);
     if (unsafe) {
@@ -554,7 +552,9 @@ export function useConnectionPanel({
     const key = password.current?.value.trim() ?? "";
     if (
       key.length >= 8 &&
-      [...Object.values(activeRoute), profileName].some((value) => value.includes(key))
+      (profileName.includes(key) || (Object.keys(activeRoute) as (keyof RouteFields)[]).some(
+        (field) => publicFieldContainsKey(field, activeRoute[field], key),
+      ))
     ) {
       clearKey();
       setProfileName("");
@@ -659,6 +659,7 @@ export function useConnectionPanel({
           result.primary.from === "Provider" &&
           result.primary.to === "Official" &&
           !result.primary.synchronizeHistory &&
+          !result.primary.claudeSessions &&
           !result.synced &&
           !result.syncWarning
         ) {
@@ -815,11 +816,13 @@ export function useConnectionPanel({
       const prepared =
         commitMode === "save"
           ? await sendStageProvider()?.then((res) => ({
+              sessionPreview: null,
               primary: res.primary,
               synced: res.synced,
               syncWarning: res.syncWarning,
             }))
           : await sendPreview("provider")?.then((res) => ({
+              sessionPreview: res.primary.claudeSessions ? res : null,
               primary: res.primary,
               synced: res.synced
                 ? { client: res.synced.client, confirmation: res.synced.preview.confirmation }
@@ -836,6 +839,7 @@ export function useConnectionPanel({
         return;
       }
       primaryConfirmation = prepared.primary.confirmation;
+      sessionPreview.current = prepared.sessionPreview;
       providerHost = prepared.primary.providerHost ?? null;
       syncedClient = prepared.synced?.client ?? null;
       syncWarning = prepared.syncWarning ?? null;
@@ -909,9 +913,17 @@ export function useConnectionPanel({
       verifiedLatencyMs?: number | null;
       companionPreviewWarning?: string | null;
       directOfficial?: boolean;
+      confirmation?: string;
     },
   ) {
-    const confirmation = ticket.current;
+    const confirmation = opts?.confirmation ?? ticket.current;
+    if (kind === "confirm" && sessionPreview.current && !opts?.confirmation) {
+      setVerifyWarning(null);
+      setPreview(sessionPreview.current);
+      setPhase(null);
+      return;
+    }
+    sessionPreview.current = null;
     const companion = kind === "confirm" ? syncTicket.current : null;
     if (kind === "confirm" && !confirmation) return;
     if (writeInFlight.current) return;
@@ -1163,7 +1175,7 @@ export function useConnectionPanel({
       !pendingImport &&
       !statusError,
   );
-  const hasEffectiveBaseUrl = Boolean((preset ? preset.baseUrl : activeRoute.baseUrl).trim());
+  const hasEffectiveBaseUrl = Boolean(routeOrigin(preset ? preset.baseUrl : activeRoute.baseUrl));
   const hasEffectiveModel = Boolean(activeRoute.model.trim());
   const canPreview = pendingImport
     ? pendingImport.kind !== "provider" || hasKey
@@ -1312,7 +1324,7 @@ export function useConnectionPanel({
     canImport,
     closeImportDialog,
     balanceClient,
-    balanceEnabled,
+    balanceEnabled: balanceEnabled && !isLocalGateway(balanceProfile?.profile.base_url ?? ""),
     balanceProfile,
     balanceMasked,
     setBalanceMasked,

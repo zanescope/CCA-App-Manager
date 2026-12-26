@@ -150,6 +150,84 @@ test("only macOS Claude Desktop explains the separate Code histories before swit
   }
 });
 
+test("Claude desktop asks for a masked account and organization before applying a verified route", async () => {
+  const bucket = (token, label, sessions) => ({ token, label, sessions, lastActivityMs: 1700000000000 });
+  const sessions = {
+    source: [bucket("a".repeat(64), "…AAAA / …BBBB", 1)],
+    target: [bucket("b".repeat(64), "…CCCC / …DDDD", 2), bucket("c".repeat(64), "…EEEE / …FFFF", 3)],
+  };
+  ipc.previewConnectionSwitch.mockResolvedValue({ ...preview, synchronizeHistory: false, claudeSessions: sessions });
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage privacyMode={false} os="windows" lockedClient="claude-desktop" />
+  </BusyProvider></FlavorProvider>));
+  await customForm();
+  await click("应用配置");
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledOnce();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("…CCCC / …DDDD");
+  expect(dialog.textContent).toContain("3 个会话");
+  const button = dialog.querySelector("button.btn-primary");
+  expect(button.disabled).toBe(true);
+  const choices = dialog.querySelectorAll('input[type="radio"]');
+  expect(choices.length).toBe(2);
+  await act(async () => choices[1].click());
+  expect(button.disabled).toBe(false);
+  await act(async () => button.click());
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledWith("claude-desktop", [preview.confirmation, "a".repeat(64), "c".repeat(64)].join("."));
+});
+
+test.each([
+  ["HTTP://localhost:80/v1", "local"],
+  ["http://localhost", "localhost"],
+  ["http://[::1]:1234", "1234"],
+  ["http://127.0.0.1/v1", "local"],
+])("manual loopback entry %s survives per-character editing and placeholder keys", async (url, key) => {
+  await render();
+  for (let i = 1; i <= url.length; i++) {
+    const prefix = url.slice(0, i);
+    await input("connection-url", prefix);
+    expect(byId("connection-url").value).toBe(prefix);
+  }
+  await input("connection-model", "demo");
+  await input("connection-api-key", key);
+  expect(ipc.queryProfileBalance).not.toHaveBeenCalled();
+  expect(ipc.verifyConnectionPreview).not.toHaveBeenCalled();
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("codex", expect.objectContaining({
+    baseUrl: url.toLowerCase(), apiKey: key,
+  }));
+  expect(ipc.verifyConnectionPreview).toHaveBeenCalledOnce();
+});
+
+test("manual local entry rejects non-literal hosts, malformed ports and credentials in the path", async () => {
+  await render();
+  for (const host of ["127.1", "127.0.0.2", "2130706433", "[::ffff:127.0.0.1]", "[::1", "localhost:0", "localhost:", "localhost:65536", "localhost:1/v1/local", "a.localhost", "192.168.0.1"]) {
+    await input("connection-url", "http://" + host);
+    await input("connection-model", "demo");
+    await input("connection-api-key", "local");
+    await click("保存配置");
+    expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
+  }
+});
+
+test("saved keys follow same-origin path edits only", async () => {
+  const row = { id: "loop", name: "demo", keyHint: "****", profile: { base_url: "http://localhost:80/v1", model: "demo" } };
+  ipc.listConnectionProfiles.mockResolvedValue([row]);
+  await render();
+  await select("connection-mode", "loop");
+  for (const base of ["http://localhost:81", "http://127.0.0.1", "https://localhost"]) {
+    await input("connection-url", base);
+    expect(button("保存配置").disabled).toBe(true);
+  }
+  await input("connection-url", "http://localhost/proxy/v1");
+  expect(button("保存配置").disabled).toBe(false);
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("codex", expect.objectContaining({
+    profileId: "loop", apiKey: "", baseUrl: "http://localhost/proxy/v1",
+  }));
+});
+
 test("custom save clears the password before the reply, verifies the key, and saves to credential vault without switching", async () => {
   const stageDeferred = Promise.withResolvers();
   const verifyDeferred = Promise.withResolvers();

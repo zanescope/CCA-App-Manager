@@ -343,6 +343,7 @@ impl ImportDraft {
             (Official, None, None) => OwnedSelection::Official,
             (SavedProvider, None, None) => OwnedSelection::SavedProvider {
                 from_official: self.from_portal,
+                imported: true,
             },
             (Provider, Some(profile), Some(key)) => {
                 OwnedSelection::Provider(Box::new(profile.clone()), key.0, Default::default())
@@ -469,7 +470,10 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
 }
 
 fn checked_endpoint(base_url: &str, flavor: &BuildFlavor) -> Option<url::Url> {
-    let endpoint = flavor.endpoint_policy().validated_endpoint(base_url).ok()?;
+    let endpoint = flavor
+        .endpoint_policy()
+        .validated_import_endpoint(base_url)
+        .ok()?;
     let host = endpoint.host_str()?;
     // URL canonicalization folds ASCII host case, including the common AIza key prefix.
     let sensitive = workbench::redaction::mask_sensitive(host) != host

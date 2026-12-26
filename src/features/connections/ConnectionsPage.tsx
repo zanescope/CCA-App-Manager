@@ -572,7 +572,7 @@ function ConnectionPanel({
           pendingImport={Boolean(pendingImport)}
           privacyMode={privacyMode}
           busyKey={vm.busyKey}
-          onConfirm={() => vm.guardSwitch(() => vm.apply("confirm"))}
+          onConfirm={(confirmation) => vm.guardSwitch(() => vm.apply("confirm", { confirmation }))}
           onCancel={() => (pendingImport ? finishImport() : vm.edit(true))}
         />
       ) : (

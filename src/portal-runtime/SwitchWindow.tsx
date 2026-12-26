@@ -3,6 +3,7 @@ import type { ConnectionSlot, SwitchPreview } from "../shared/ipc/generated";
 import { ConnectionPreviewDetails, slotNames } from "../features/connections/ConnectionPreviewDetails";
 import { operationError } from "../features/connections/operationError";
 import { localPortal, type LocalPortalContext } from "./ipc";
+import { ClaudeSessionPicker, useSessionTicket } from "../features/connections/ClaudeSessionPicker";
 
 function discard(preview: SwitchPreview) {
   void localPortal.discard(preview.confirmation).catch(() => {});
@@ -15,6 +16,7 @@ export function SwitchWindow({ context, clientName, revision, ready, hidden }: {
   const [error, setError] = useState("");
   const [stage, setStage] = useState<"preview" | "confirming" | "cancelled" | "applied" | "failed">("preview");
   const ticket = useRef<SwitchPreview | null>(null);
+  const selection = useSessionTicket(preview?.plan);
   const mounted = useRef(false);
   const target: ConnectionSlot = context.action === "switch_saved_provider" ? "Provider" : "Official";
 
@@ -47,12 +49,12 @@ export function SwitchWindow({ context, clientName, revision, ready, hidden }: {
   }, [ready, revision, hidden, stage, target]);
 
   async function confirm(plan: SwitchPreview) {
-    if (!ready || preview?.revision !== revision || preview.hidden !== hidden || ticket.current !== plan) return;
+    if (!ready || !selection.ticket || preview?.revision !== revision || preview.hidden !== hidden || ticket.current !== plan) return;
     ticket.current = null;
     setPreview(null);
     setStage("confirming");
     try {
-      const applied = await localPortal.confirm(plan.confirmation);
+      const applied = await localPortal.confirm(selection.ticket);
       if (!mounted.current) return;
       if (applied !== target) throw new Error();
       setStage("applied");
@@ -78,8 +80,9 @@ export function SwitchWindow({ context, clientName, revision, ready, hidden }: {
     {plan ? <ConnectionPreviewDetails clientName={clientName} preview={plan} privacyMode={hidden} />
       : <p role="status">正在读取本机变更预览…</p>}
     {plan && target === "Provider" && hidden && !plan.providerHost && <p>已保存的 API 线路 · 目标主机已隐藏</p>}
+    {plan?.claudeSessions && <ClaudeSessionPicker options={plan.claudeSessions} selection={selection} hidden={hidden} />}
     <div className="buttons">
-      {plan && <button type="button" className="primary" onClick={() => void confirm(plan)}>确认切换</button>}
+      {plan && <button type="button" className="primary" disabled={!selection.ticket} onClick={() => void confirm(plan)}>确认切换</button>}
       <button type="button" onClick={cancel}>取消预览</button>
     </div>
   </section>;

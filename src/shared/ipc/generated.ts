@@ -116,6 +116,10 @@ export type ClaudeRuntimeRequest = { asarPath: string, offlineOnly: boolean, exp
 
 export type ClaudeRuntimeStatus = { version: string, platform: string, folder: string, alreadyReady: boolean, exported: boolean, };
 
+export type ClaudeSessionBucket = { token: string, label: string, sessions: number, lastActivityMs: number, };
+
+export type ClaudeSessionPreview = { source: Array<ClaudeSessionBucket>, target: Array<ClaudeSessionBucket>, };
+
 export type ClaudeStatusLineApplyResult = { settingsPath: string, command: string, alreadyUpToDate: boolean, };
 
 export type ClaudeStatusLineRemoveResult = { settingsPath: string, removed: boolean, };
@@ -338,7 +342,7 @@ export type StagedProviderPreview = { confirmation: string, providerHost: string
 
 export type SupportLink = { id: string, label: string, url: string, };
 
-export type SwitchPreview = { from: ConnectionSlot, to: ConnectionSlot, files: Array<[string, FileChange]>, fields: Array<FieldChange>, providerHost: string | null, synchronizeHistory: boolean, confirmation: string, };
+export type SwitchPreview = { from: ConnectionSlot, to: ConnectionSlot, files: Array<[string, FileChange]>, fields: Array<FieldChange>, providerHost: string | null, synchronizeHistory: boolean, claudeSessions?: ClaudeSessionPreview, confirmation: string, };
 
 export type TargetApp = "codex" | "claude" | "antigravity";
 
