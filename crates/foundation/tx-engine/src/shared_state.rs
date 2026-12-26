@@ -161,6 +161,39 @@ impl SharedStateRoot {
         install_state_dir.join("backups")
     }
 
+    /// Validate every resource before taking the first lock. The order is
+    /// independent of the caller, the flavor, and the existence of the leaf.
+    pub fn acquire_ordered_locks(
+        &self,
+        targets: &[PathBuf],
+        flavor_id: &str,
+        tx_id: &str,
+        operation: &str,
+    ) -> Result<Vec<TargetLockGuard>> {
+        let mut resources = std::collections::BTreeMap::new();
+        for target in targets {
+            let (physical, id) = canonical_install_root_id(target)?;
+            let key = physical.to_string_lossy().replace('\\', "/");
+            #[cfg(windows)]
+            let key = key.to_ascii_lowercase();
+            if let Some((_, old)) = resources.insert(key, (physical, id.clone())) {
+                if old != id {
+                    return Err(TxError::UnsafePath(target.display().to_string()));
+                }
+            }
+        }
+        let mut guards = Vec::with_capacity(resources.len());
+        for (physical, id) in resources.into_values() {
+            let guard =
+                self.acquire_lock_waiting_for(&physical, flavor_id, tx_id, operation, |_| true)?;
+            if guard.root_id() != id {
+                return Err(TxError::UnsafePath(physical.display().to_string()));
+            }
+            guards.push(guard);
+        }
+        Ok(guards)
+    }
+
     /// Acquire an OS-level exclusive non-blocking file lock (`LockFileEx` on Windows, `flock` on Unix)
     /// for `install_root`. Shared across all processes and all build flavors targeting the same path.
     pub fn try_acquire_lock(
@@ -313,6 +346,45 @@ impl Drop for TargetLockGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_set_deduplicates_sorts_and_releases_earlier_locks_on_failure() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(crate::next_tx_id("lock-test"));
+        fs::create_dir(&root).unwrap();
+        let state = SharedStateRoot::with_base_dir(root.join("state"));
+        let a = root.join("a");
+        let b = root.join("b");
+        let request = || {
+            state.acquire_ordered_locks(
+                &[b.clone(), a.clone(), b.clone()],
+                "Fixture",
+                "tx",
+                "install",
+            )
+        };
+        let held = state
+            .try_acquire_lock(&b, "Other", "owner", "test")
+            .unwrap();
+        assert!(
+            matches!(request(), Err(TxError::TargetLocked { owner }) if owner.contains("Other"))
+        );
+        drop(
+            state
+                .try_acquire_lock(&a, "Other", "proof", "test")
+                .unwrap(),
+        );
+        drop(held);
+        let locks = request().unwrap();
+        assert_eq!(locks.len(), 2);
+        assert_eq!(locks[0].install_root(), a);
+        assert_eq!(locks[1].install_root(), b);
+        assert!(!a.exists() && !b.exists());
+        drop(locks);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cross_flavor_target_lock_enforces_mutual_exclusion_and_releases_on_drop() {

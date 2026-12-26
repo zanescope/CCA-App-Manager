@@ -9,6 +9,8 @@ pub mod audit;
 pub mod error;
 #[doc(hidden)]
 pub mod fault_injection;
+mod file_lock;
+pub use file_lock::lock_file;
 pub mod fs_retry;
 pub mod hash;
 pub mod journal;
