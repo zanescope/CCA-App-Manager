@@ -1124,57 +1124,44 @@ impl OperationCoordinator {
         install_root: Option<&Path>,
         probe: &dyn ProcessProbe,
     ) -> Result<crate::process_guard::CloseAppProcessesReport, WorkbenchError> {
-        let adapter = ClientAdapter::for_install(app)?;
-        let mut roots: Vec<PathBuf> = Vec::new();
-        let mut target_exes: Vec<PathBuf> = Vec::new();
-
-        if let Some(root) = install_root {
-            let detected = self.path_guard.install_root(root)?;
-            if detected.app != app {
-                return Err(WorkbenchError::precondition(
-                    "应用与已扫描的安装目录不匹配。",
-                ));
-            }
-            if let Some(target) = self.path_guard.installation_by_root(app, &detected.path) {
-                if let Some(exe) = target.exe_path {
-                    target_exes.push(exe);
+        ClientAdapter::for_install(app)?;
+        let selected = match install_root {
+            Some(root) => self.path_guard.install_root(root)?,
+            None => {
+                let mut candidates = self
+                    .path_guard
+                    .snapshot_roots()
+                    .into_iter()
+                    .filter(|entry| entry.app == app);
+                let first = candidates.next().ok_or_else(|| {
+                    WorkbenchError::precondition("请先扫描并选择要关闭的客户端副本。")
+                })?;
+                if candidates.any(|entry| entry.path != first.path) {
+                    return Err(WorkbenchError::precondition(
+                        "检测到多个副本，请选择要关闭的安装目录。",
+                    ));
                 }
+                self.path_guard.install_root(&first.path)?
             }
-            roots.push(detected.path.clone());
-            // When cloning a read-only Store copy into the default portable destination,
-            // `prepare_codex_portable_copy` also guards the portable destination root.
-            if adapter.kind == TargetApp::Codex && detected.read_only {
-                if let Some(default_portable) = adapter_codex::default_codex_portable_dir() {
-                    if let Ok(validated) = self.path_guard.validate_allowed(&default_portable) {
-                        if !roots.contains(&validated) {
-                            roots.push(validated);
-                        }
-                    }
-                }
-            }
-        } else {
-            for detected in self.path_guard.snapshot_roots() {
-                if detected.app == app {
-                    if let Some(target) = self.path_guard.installation_by_root(app, &detected.path)
-                    {
-                        if let Some(exe) = target.exe_path {
-                            if !target_exes.contains(&exe) {
-                                target_exes.push(exe);
-                            }
-                        }
-                    }
-                    if !roots.contains(&detected.path) {
-                        roots.push(detected.path);
-                    }
-                }
-            }
+        };
+        if selected.app != app {
+            return Err(WorkbenchError::precondition(
+                "应用与已扫描的安装目录不匹配。",
+            ));
         }
+        let target_exes = self
+            .path_guard
+            .installation_by_root(app, &selected.path)
+            .and_then(|target| target.exe_path)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let roots = [selected.path];
 
-        let _phase_guard = self.operation_tracker.enter(
+        let _phase_guard = self.operation_tracker.try_enter(
             format!("close-app-processes:{app}"),
             "",
             OperationPhase::Applying,
-        );
+        )?;
         let report = probe.close_matching_processes(app, &roots, &target_exes)?;
         if !report.closed_processes.is_empty() {
             let primary_root = roots.first();

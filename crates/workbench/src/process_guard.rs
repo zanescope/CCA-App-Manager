@@ -4,10 +4,14 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+mod ticket;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+#[cfg(test)]
+use ticket::linux_start_ticks;
+use ticket::ProcessCloseTicket;
 
 use serde::{Deserialize, Serialize};
 use tx_engine::{run_command_captured, ProcessCaptureConfig, ProcessCaptureOutput};
@@ -672,6 +676,17 @@ fn matching_target_process_entries(
     matched
 }
 
+fn issue_close_tickets(
+    roots: &[PathBuf],
+    entries: &[RunningProcessEntry],
+) -> Vec<ProcessCloseTicket> {
+    let [root] = roots else { return Vec::new() };
+    entries
+        .iter()
+        .filter_map(|entry| ProcessCloseTicket::issue(root, entry))
+        .collect()
+}
+
 fn collect_unique_names(entries: &[RunningProcessEntry]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for entry in entries {
@@ -970,16 +985,21 @@ mod win32_close {
         ctx.posted
     }
 
-    pub(super) fn terminate_pids(pids: &[u32]) -> HashSet<u32> {
+    pub(super) fn terminate_pids(pids: &[(u32, u64)]) -> HashSet<u32> {
         let mut access_denied = HashSet::new();
-        for &pid in pids {
+        for &(pid, started) in pids {
             // SAFETY: Standard Win32 process handle lifecycle; closed before returning.
-            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | 0x1000, 0, pid) };
             if handle == 0 {
                 let err = unsafe { GetLastError() };
                 if err == ERROR_ACCESS_DENIED {
                     access_denied.insert(pid);
                 }
+                continue;
+            }
+            // Compare creation FILETIME on the very handle used to terminate.
+            if super::ticket::handle_time(handle) != Some(started) {
+                unsafe { CloseHandle(handle) };
                 continue;
             }
             let terminated = unsafe { TerminateProcess(handle, 1) };
@@ -1005,7 +1025,7 @@ mod win32_close {
         crate::store_upgrade::win32_appx::inspect_current_process_token().is_elevated
     }
 
-    pub(super) fn terminate_pids_elevated(targets: &[(u32, std::path::PathBuf)]) -> bool {
+    pub(super) fn terminate_pids_elevated(targets: &[(u32, std::path::PathBuf, u64)]) -> bool {
         use crate::store_upgrade::{
             resolve_powershell_exe,
             win32_appx::{run_elevated_powershell, ElevatedRunOutcome},
@@ -1023,15 +1043,15 @@ mod win32_close {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn build_elevated_stop_process_encoded_command(targets: &[(u32, PathBuf)]) -> Option<String> {
+fn build_elevated_stop_process_encoded_command(targets: &[(u32, PathBuf, u64)]) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     if targets.is_empty() {
         return None;
     }
     let mut statements = Vec::with_capacity(targets.len());
-    for (pid, path) in targets {
-        if *pid == 0 || *pid == 4 {
+    for (pid, path, started) in targets {
+        if *pid == 0 || *pid == 4 || *started == 0 {
             return None;
         }
         let raw = path.to_string_lossy();
@@ -1048,9 +1068,12 @@ fn build_elevated_stop_process_encoded_command(targets: &[(u32, PathBuf)]) -> Op
         }
         statements.push(format!(
             "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
-             if ($p -and $p.Path -and ($p.Path -ieq '{escaped}')) {{ \
-               Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue \
-             }}"
+             if ($p) {{ try {{ $held = $p.Handle; \
+               if ($held -and $p.Path -and ($p.Path -ieq '{escaped}') -and \
+                   ($p.StartTime.ToUniversalTime().ToFileTimeUtc() -eq {started})) {{ \
+                 Stop-Process -Id {pid} -Force -ErrorAction Stop \
+               }} \
+             }} finally {{ $p.Dispose() }} }}"
         ));
     }
     let script = statements.join("; ");
@@ -1154,7 +1177,53 @@ fn close_system_processes_for_targets(
     }
 
     let mut closed_names = collect_unique_names(&initial_matched);
-    let initial_pids: HashSet<u32> = initial_matched.iter().map(|e| e.pid).collect();
+    let tickets = issue_close_tickets(install_roots, &initial_matched);
+    let fresh = list_entries()?;
+    let initial_pids: HashSet<u32> = fresh
+        .iter()
+        .filter(|entry| tickets.iter().any(|t| t.valid(entry)))
+        .map(|entry| entry.pid)
+        .collect();
+    // Unknown images do not enter either non-elevated close stage. Only
+    // consider names for which this particular installation supplies a real image.
+    let mut protected = Vec::new();
+    if let [root] = install_roots {
+        for entry in &initial_entries {
+            if entry.executable_path.is_some()
+                || is_protected_system_pid(entry.pid, current_pid)
+                || !check_entries(std::slice::from_ref(entry)).blocking
+            {
+                continue;
+            }
+            let Some(started) = ticket::protected_creation_time(entry.pid) else {
+                continue;
+            };
+            let mut expected = target_exe_paths.to_vec();
+            for dir in [root.clone(), root.join("app")] {
+                if Path::new(&entry.name).file_name() == Some(entry.name.as_ref()) {
+                    expected.push(dir.join(&entry.name));
+                }
+            }
+            for path in expected {
+                if !path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&entry.name))
+                    || !path.is_file()
+                {
+                    continue;
+                }
+                let Ok(image) = tx_engine::checked_path(&path) else {
+                    continue;
+                };
+                if !path_is_inside_or_equal(&normalize_path_cmp(&image), &normalize_path_cmp(root))
+                {
+                    continue;
+                }
+                protected.push((entry.pid, image, started));
+                break;
+            }
+        }
+    }
 
     // Stage 1: Request graceful close on any visible top-level windows belonging to matched PIDs.
     if !initial_pids.is_empty() && win32_close::post_wm_close_to_pids(&initial_pids) > 0 {
@@ -1184,13 +1253,14 @@ fn close_system_processes_for_targets(
             break;
         }
         let now = list_entries()?;
-        let remaining = matching_target_process_entries(
+        let mut remaining = matching_target_process_entries(
             app,
             install_roots,
             target_exe_paths,
             &now,
             current_pid,
         );
+        remaining.retain(|entry| tickets.iter().any(|ticket| ticket.valid(entry)));
         if remaining.is_empty() {
             break;
         }
@@ -1200,7 +1270,13 @@ fn close_system_processes_for_targets(
                 closed_names.push(name);
             }
         }
-        let pids: Vec<u32> = remaining.iter().map(|e| e.pid).collect();
+        let pids: Vec<_> = remaining
+            .iter()
+            .filter_map(|entry| {
+                let ticket = tickets.iter().find(|t| t.process == *entry)?;
+                Some((entry.pid, ticket.started))
+            })
+            .collect();
         denied = win32_close::terminate_pids(&pids);
         attempted = remaining;
         for _ in 0..12 {
@@ -1222,7 +1298,8 @@ fn close_system_processes_for_targets(
     // Stage 3: When target client processes ran elevated (`ERROR_ACCESS_DENIED`) while the
     // manager runs non-elevated, directly elevate a path-bound `Stop-Process` helper without
     // prompting a second in-app confirmation.
-    if !denied.is_empty() && !win32_close::is_current_process_elevated() {
+    if (!denied.is_empty() || !protected.is_empty()) && !win32_close::is_current_process_elevated()
+    {
         let now = list_entries()?;
         let remaining_now = matching_target_process_entries(
             app,
@@ -1231,11 +1308,19 @@ fn close_system_processes_for_targets(
             &now,
             current_pid,
         );
-        let to_elevate: Vec<(u32, PathBuf)> = remaining_now
+        let mut to_elevate: Vec<_> = remaining_now
             .iter()
             .filter(|entry| denied.contains(&entry.pid) && attempted.contains(entry))
-            .filter_map(|entry| Some((entry.pid, entry.executable_path.clone()?)))
+            .filter_map(|entry| {
+                let ticket = tickets.iter().find(|t| t.process == *entry)?;
+                Some((entry.pid, entry.executable_path.clone()?, ticket.started))
+            })
             .collect();
+        to_elevate.extend(protected.into_iter().filter(|(pid, _, stamp)| {
+            now.iter().any(|p| p.pid == *pid)
+                && ticket::protected_creation_time(*pid) == Some(*stamp)
+        }));
+        used_force |= !to_elevate.is_empty();
         if !to_elevate.is_empty() && win32_close::terminate_pids_elevated(&to_elevate) {
             denied.clear();
         }
@@ -1254,7 +1339,7 @@ fn close_system_processes_for_targets(
             app: app.to_string(),
             closed_processes: closed_names.clone(),
             remaining_processes: vec![],
-            already_stopped: initial_matched.is_empty(),
+            already_stopped: initial_matched.is_empty() && !used_force,
             used_force,
             guidance: "已确认目标应用退出。".into(),
         });
@@ -1335,7 +1420,30 @@ fn enumerate_unix_process_entries() -> Result<Vec<RunningProcessEntry>, String> 
     let output = run_command_captured(&mut cmd, &process_list_capture_config())
         .map_err(|err| err.to_string())?;
     let stdout = checked_stdout(output)?;
-    Ok(parse_unix_ps_pid_comm(&stdout))
+    let entries = parse_unix_ps_pid_comm(&stdout);
+    #[cfg(target_os = "linux")]
+    let entries = entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            use std::os::unix::fs::MetadataExt;
+            let process = PathBuf::from("/proc").join(entry.pid.to_string());
+            // SAFETY: geteuid has no preconditions or failure modes.
+            if process.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
+                return None;
+            }
+            if let Ok(path) = std::fs::read_link(process.join("exe")) {
+                use std::os::unix::ffi::OsStrExt;
+                let raw = path.as_os_str().as_bytes();
+                let executable = Path::new(std::ffi::OsStr::from_bytes(
+                    raw.strip_suffix(b" (deleted)").unwrap_or(raw),
+                ));
+                entry.name = executable.file_name()?.to_string_lossy().into_owned();
+                entry.executable_path = Some(executable.to_owned());
+            }
+            Some(entry)
+        })
+        .collect();
+    Ok(entries)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1347,22 +1455,34 @@ fn list_system_processes_with_paths() -> Result<Vec<ActiveProcessInfo>, String> 
 }
 
 #[cfg(not(target_os = "windows"))]
-fn send_unix_signal(signal: &str, pids: &[u32]) -> bool {
-    if pids.is_empty() {
-        return false;
-    }
-    let mut cmd = Command::new("kill");
-    cmd.arg(signal).stdin(Stdio::null());
-    for pid in pids {
-        cmd.arg(pid.to_string());
-    }
-    match run_command_captured(&mut cmd, &process_list_capture_config()) {
-        Ok(output) => {
-            let stderr = output.stderr_text().to_ascii_lowercase();
-            !output.success && (stderr.contains("not permitted") || stderr.contains("eperm"))
+fn send_unix_signal(
+    signal: libc::c_int,
+    tickets: &[ProcessCloseTicket],
+    live: &[RunningProcessEntry],
+) -> Result<bool, crate::WorkbenchError> {
+    let mut denied = false;
+    for ticket in tickets {
+        let Some(entry) = live.iter().find(|entry| ticket.valid(entry)) else {
+            continue;
+        };
+        // pid 0 or a negative pid would signal an entire process group.
+        let Ok(pid) = libc::pid_t::try_from(entry.pid) else {
+            continue;
+        };
+        if pid <= 1 || is_protected_system_pid(entry.pid, std::process::id()) {
+            continue;
         }
-        Err(_) => false,
+        // SAFETY: the PID is positive and still matches the initial process lifetime.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => continue,
+                Some(libc::EPERM) => denied = true,
+                _ => return Err(error.into()),
+            }
+        }
     }
+    Ok(denied)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1414,10 +1534,8 @@ fn close_system_processes_for_targets(
     }
 
     let mut closed_names = collect_unique_names(&initial_matched);
-    let initial_pids: Vec<u32> = initial_matched.iter().map(|e| e.pid).collect();
-
-    // Stage 1: SIGTERM graceful exit.
-    let mut access_denied = send_unix_signal("-TERM", &initial_pids);
+    let tickets = issue_close_tickets(install_roots, &initial_matched);
+    let mut access_denied = send_unix_signal(libc::SIGTERM, &tickets, &list_entries()?)?;
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(150));
         let now = list_entries()?;
@@ -1437,13 +1555,14 @@ fn close_system_processes_for_targets(
     let mut used_force = false;
     for _round in 0..2 {
         let now = list_entries()?;
-        let remaining = matching_target_process_entries(
+        let mut remaining = matching_target_process_entries(
             app,
             install_roots,
             target_exe_paths,
             &now,
             current_pid,
         );
+        remaining.retain(|entry| tickets.iter().any(|ticket| ticket.valid(entry)));
         if remaining.is_empty() {
             break;
         }
@@ -1453,10 +1572,7 @@ fn close_system_processes_for_targets(
                 closed_names.push(name);
             }
         }
-        let pids: Vec<u32> = remaining.iter().map(|e| e.pid).collect();
-        if send_unix_signal("-KILL", &pids) {
-            access_denied = true;
-        }
+        access_denied |= send_unix_signal(libc::SIGKILL, &tickets, &remaining)?;
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(120));
             let after = list_entries()?;
@@ -1470,28 +1586,6 @@ fn close_system_processes_for_targets(
             if left.is_empty() {
                 break;
             }
-        }
-    }
-
-    // Stage 3: When target client processes ran elevated (`ERROR_ACCESS_DENIED`) while the
-    // manager runs non-elevated, directly elevate a path-bound `Stop-Process` helper without
-    // prompting a second in-app confirmation.
-    if !denied.is_empty() && !win32_close::is_current_process_elevated() {
-        let now = list_entries()?;
-        let remaining_now = matching_target_process_entries(
-            app,
-            install_roots,
-            target_exe_paths,
-            &now,
-            current_pid,
-        );
-        let to_elevate: Vec<(u32, PathBuf)> = remaining_now
-            .iter()
-            .filter(|entry| denied.contains(&entry.pid) && attempted.contains(entry))
-            .filter_map(|entry| Some((entry.pid, entry.executable_path.clone()?)))
-            .collect();
-        if !to_elevate.is_empty() && win32_close::terminate_pids_elevated(&to_elevate) {
-            denied.clear();
         }
     }
 
@@ -1831,6 +1925,41 @@ mod tests {
             assert!(report.blocking && report.running_processes.is_empty());
             assert!(report.guidance.contains("snapshot failed"));
         }
+    }
+
+    #[test]
+    fn close_ticket_is_specific_to_one_snapshot_and_process_birth() {
+        let root = PathBuf::from("target");
+        let entry = RunningProcessEntry {
+            pid: 9422,
+            name: "client".into(),
+            executable_path: Some(root.join("client")),
+        };
+        let ticket = ProcessCloseTicket {
+            root,
+            process: entry.clone(),
+            started: 5044,
+        };
+        assert!(ticket.matches(&entry, Some(5044)));
+        assert!(!ticket.matches(&entry, Some(5045)));
+        assert!(!ticket.matches(&entry, None));
+        let mut other = entry.clone();
+        other.pid += 1;
+        assert!(!ticket.matches(&other, Some(5044)));
+        let mut other = entry.clone();
+        other.executable_path = Some(PathBuf::from("other/client"));
+        assert!(!ticket.matches(&other, Some(5044)));
+    }
+
+    #[test]
+    fn linux_stat_parser_handles_process_names_with_spaces_and_right_parentheses() {
+        assert_eq!(
+            linux_start_ticks(
+                "1234 (app ) ) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 9876 20"
+            ),
+            Some(9876)
+        );
+        assert_eq!(linux_start_ticks("1234 (app) Z 4"), None);
     }
 
     #[test]
@@ -2406,6 +2535,7 @@ mod tests {
         let encoded = build_elevated_stop_process_encoded_command(&[(
             4104,
             PathBuf::from(r"\\?\C:\Apps\O'Neil\ChatGPT.exe"),
+            12345678,
         )])
         .unwrap();
         let bytes = STANDARD.decode(encoded).unwrap();
@@ -2415,10 +2545,14 @@ mod tests {
             .collect();
         let script = String::from_utf16(&utf16).unwrap();
         assert!(script.contains("Get-Process -Id 4104"));
+        assert!(script.contains("ToFileTimeUtc() -eq 12345678"));
         assert!(script.contains(r"$p.Path -ieq 'C:\Apps\O''Neil\ChatGPT.exe'"));
         assert!(script.contains("Stop-Process -Id 4104 -Force"));
-        assert!(
-            build_elevated_stop_process_encoded_command(&[(0, PathBuf::from("a.exe"))]).is_none()
-        );
+        assert!(build_elevated_stop_process_encoded_command(&[(
+            0,
+            PathBuf::from("a.exe"),
+            12345678
+        )])
+        .is_none());
     }
 }

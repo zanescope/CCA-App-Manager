@@ -673,6 +673,71 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
 }
 
 #[test]
+fn store_close_never_authorizes_the_parallel_portable_copy() {
+    struct Scoped(PathBuf);
+    impl ProcessProbe for Scoped {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn close_matching_processes(
+            &self,
+            _: &str,
+            roots: &[PathBuf],
+            _: &[PathBuf],
+        ) -> Result<crate::process_guard::CloseAppProcessesReport, WorkbenchError> {
+            assert_eq!(roots, std::slice::from_ref(&self.0));
+            Err(WorkbenchError::unknown("recorded"))
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let store = dir.join("store");
+    let portable = dir.join("portable");
+    let guard = PathGuard::empty();
+    if let Some(default) = adapter_codex::default_codex_portable_dir() {
+        guard.allow_root(&default).unwrap();
+    }
+    guard
+        .set_scan(
+            vec![
+                crate::path_guard::DetectedRoot {
+                    app: "codex".into(),
+                    path: store.clone(),
+                    read_only: true,
+                },
+                crate::path_guard::DetectedRoot {
+                    app: "codex".into(),
+                    path: portable,
+                    read_only: false,
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(dir.join("shared")),
+        guard,
+        AuditStore::open(dir.join("audit.jsonl")),
+        crate::default_flavor_id(),
+    );
+    let probe = Scoped(store.clone());
+    assert_eq!(
+        coord
+            .close_app_processes("codex", Some(&store), &probe)
+            .unwrap_err()
+            .code,
+        ErrorCode::Unknown
+    );
+    assert_eq!(
+        coord
+            .close_app_processes("codex", None, &probe)
+            .unwrap_err()
+            .code,
+        ErrorCode::PreconditionFailed
+    );
+}
+
+#[test]
 fn close_app_processes_enforces_path_guard_scopes_target_and_writes_audit() {
     use crate::process_guard::CloseAppProcessesReport;
     use std::sync::Mutex;
