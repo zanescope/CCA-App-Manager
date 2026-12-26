@@ -162,8 +162,61 @@ pub(super) fn official(
     let clean_official = !has_gateway_route(&old)?;
     let original = if clean_official { &old } else { &empty };
 
-    merge_field(&mut config, "gateway", original, &after, CONFIG)?;
-    merge_field(&mut config, "models", original, &after, CONFIG)?;
+    let mut expected = after.clone();
+    match config.get("gateway") {
+        None | Some(Value::Null) => {
+            // The desktop host can remove the gateway when returning to OAuth.
+            config.remove("gateway");
+            expected.remove("gateway");
+        }
+        Some(Value::Object(gateway)) if gateway.get("enabled") == Some(&Value::Bool(false)) => {
+            // Disabled is safe only if all remaining routing fields still
+            // belong to the recorded provider. Never clear an external key.
+            let prior = after
+                .get("gateway")
+                .and_then(Value::as_object)
+                .ok_or(ProfileError::Conflict(CONFIG))?;
+            if gateway
+                .iter()
+                .any(|(field, value)| field != "enabled" && prior.get(field) != Some(value))
+            {
+                return Err(ProfileError::Conflict(CONFIG));
+            }
+            expected.insert("gateway".into(), Value::Object(gateway.clone()));
+        }
+        _ => {}
+    }
+    merge_field(&mut config, "gateway", original, &expected, CONFIG)?;
+    if let Some(Value::Object(models)) = config.get_mut("models") {
+        let prior = original
+            .get("models")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let applied = after
+            .get("models")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        if let Some(value) = models.get("defaultModelId") {
+            if !value.is_string() {
+                return Err(ProfileError::Conflict(CONFIG));
+            }
+        }
+        // Selecting a different model in the host is not a change of route.
+        match prior.get("defaultModelId") {
+            Some(value) => {
+                models.insert("defaultModelId".into(), value.clone());
+            }
+            None => {
+                models.remove("defaultModelId");
+            }
+        }
+        merge_field(models, "list", prior, applied, CONFIG)?;
+        if models.is_empty() && !original.contains_key("models") {
+            config.remove("models");
+        }
+    } else {
+        merge_field(&mut config, "models", original, &after, CONFIG)?;
+    }
 
     let mut out = current.clone();
     if has_gateway_route(&config)? {

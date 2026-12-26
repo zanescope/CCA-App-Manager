@@ -7,6 +7,7 @@ use connections::{
 };
 
 use super::OperationCoordinator;
+mod gateway;
 #[cfg(any(windows, test))]
 mod session_buckets;
 use crate::{
@@ -464,11 +465,28 @@ impl OperationCoordinator {
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) {
-        self.mirror_committed_antigravity_profile(
-            policy,
-            vault,
-            "插件已安装，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。",
-        );
+        let sync = || -> Result<(), WorkbenchError> {
+            if self.sync_antigravity_portal_from_saved_with_services(
+                policy,
+                vault,
+                vault.is_system_vault(),
+            )? && vault.is_system_vault()
+            {
+                let home = self.connection_home(Client::Antigravity)?;
+                let engine = self.connection_engine(policy, vault);
+                if let Some(slot) =
+                    engine.observe_antigravity_portal_profile(&home, |slot, _, _| slot)?
+                {
+                    engine.project_protected_gateway(&home, slot)?;
+                }
+            }
+            Ok(())
+        };
+        if sync().is_err() {
+            if let Some(notify) = self.antigravity_portal_warning.get() {
+                notify("插件已安装，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。");
+            }
+        }
     }
 
     pub fn connection_status_with_services(
@@ -479,7 +497,17 @@ impl OperationCoordinator {
     ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
         let home = self.connection_home(client)?;
         let engine = self.connection_engine(policy, vault);
-        Ok(engine.status(&home, client)?)
+        let mut status = engine.status(&home, client)?;
+        if client == Client::Antigravity
+            && !status.recovery_pending
+            && self.uses_protected_gateway(vault)?
+        {
+            if let Some((slot, model)) = self.observed_gateway(&engine, &home)? {
+                status.slot = Some(slot);
+                status.active_model = (slot == Slot::Provider).then_some(model);
+            }
+        }
+        Ok(status)
     }
 
     /// The native caller supplies only probe URLs from the compiled distribution.
@@ -524,9 +552,12 @@ impl OperationCoordinator {
             ::connections::require_local_desktop_configuration()?;
         }
         let home = self.connection_home(client)?;
-        let preview = self
-            .connection_engine(policy, vault)
-            .preview(&home, client, selection)?;
+        let engine = self.connection_engine(policy, vault);
+        let preview = if client == Client::Antigravity && self.uses_protected_gateway(vault)? {
+            engine.preview_portal_gateway(&home, selection)?
+        } else {
+            engine.preview(&home, client, selection)?
+        };
         #[cfg(windows)]
         if client == Client::ClaudeDesktop && vault.is_system_vault() && preview.from != preview.to
         {
@@ -542,9 +573,27 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
     ) -> Result<Vec<::connections::SavedConnectionProfile>, WorkbenchError> {
         let home = self.connection_home(client)?;
-        Ok(self
-            .connection_engine(policy, vault)
-            .list_provider_profiles(&home, client)?)
+        let engine = self.connection_engine(policy, vault);
+        let mut rows = engine.list_provider_profiles(&home, client)?;
+        if client == Client::Antigravity && self.uses_protected_gateway(vault)? {
+            if let Some((slot, _)) = self.observed_gateway(&engine, &home)? {
+                if slot == Slot::Official {
+                    for row in &mut rows {
+                        row.is_active = false;
+                    }
+                } else if !rows
+                    .iter()
+                    .any(|row| row.is_active || row.has_pending_changes)
+                {
+                    let target = engine.portal_key_target(&home, client)?;
+                    let active_id = target.profile_id();
+                    for row in &mut rows {
+                        row.is_active = Some(row.id.as_str()) == active_id;
+                    }
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// Import is library-only. The client configuration and active slot are untouched.
@@ -609,9 +658,17 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
     ) -> Result<(), WorkbenchError> {
         let home = self.connection_home(client)?;
-        Ok(self
-            .connection_engine(policy, vault)
-            .delete_provider_profile(&home, client, id)?)
+        let engine = self.connection_engine(policy, vault);
+        if client != Client::Antigravity || !self.antigravity_route_mirror {
+            return Ok(engine.delete_provider_profile(&home, client, id)?);
+        }
+        engine.delete_provider_with_cleanup(&home, client, id, |slot| {
+            if slot != Slot::Official {
+                return Err(ConnectionError::Conflict);
+            }
+            self.clear_gateway_mirror(vault).map_err(gate_error)
+        })?;
+        Ok(())
     }
 
     pub fn stage_connection_provider(
@@ -716,14 +773,12 @@ impl OperationCoordinator {
                 .transition(OperationPhase::Committing)
                 .map_err(gate_error)
         };
-        let slot = self.connection_engine(policy, vault).confirm_with_gate(
-            &home,
-            client,
-            choice,
-            confirmation,
-            &closed,
-            &commit,
-        )?;
+        let engine = self.connection_engine(policy, vault);
+        let slot = if client == Client::Antigravity && self.uses_protected_gateway(vault)? {
+            engine.confirm_portal_gateway(&home, choice.into(), confirmation, &closed, &commit)?
+        } else {
+            engine.confirm_with_gate(&home, client, choice, confirmation, &closed, &commit)?
+        };
         if client == Client::Antigravity && self.antigravity_route_mirror {
             self.mirror_committed_antigravity_profile(
                 policy,
@@ -771,9 +826,17 @@ impl OperationCoordinator {
             self.connection_client_closed(client, probe)
                 .map_err(gate_error)
         };
-        Ok(self
+        let slot = self
             .connection_engine(policy, vault)
-            .recover(&home, client, &closed)?)
+            .recover(&home, client, &closed)?;
+        if client == Client::Antigravity && self.antigravity_route_mirror {
+            self.mirror_committed_antigravity_profile(
+                policy,
+                vault,
+                "已恢复连接事务，但未能更新插件线路。请重新同步插件。",
+            );
+        }
+        Ok(slot)
     }
 }
 

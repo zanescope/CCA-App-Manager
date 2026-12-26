@@ -542,6 +542,15 @@ impl OperationCoordinator {
         asar_path: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
+        self.remove_antigravity_with_projection(asar_path, probe, || Ok(()))
+    }
+
+    pub fn remove_antigravity_with_projection(
+        &self,
+        asar_path: &Path,
+        probe: &dyn ProcessProbe,
+        project: impl FnOnce() -> Result<(), WorkbenchError>,
+    ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
         if !cfg!(windows) {
             return Err(WorkbenchError::precondition(
                 "Antigravity 进程内固定底栏移除仅支持 Windows。",
@@ -617,6 +626,7 @@ impl OperationCoordinator {
                 &session.target,
                 crate::compatibility::Change::Plugin(false),
             );
+            project()?;
             return Ok(AntigravityPortalRemoveResult {
                 tx_id,
                 preserved_localization: true,
@@ -639,6 +649,7 @@ impl OperationCoordinator {
 
         session.enter_finishing()?;
         self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(false));
+        project()?;
         Ok(AntigravityPortalRemoveResult {
             tx_id,
             preserved_localization: false,

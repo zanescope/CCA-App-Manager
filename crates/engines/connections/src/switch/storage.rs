@@ -98,6 +98,10 @@ impl Scope {
     pub fn has_pending(&self) -> Result<bool> {
         Ok(safe(&self.dir.join("pending.json"))?.try_exists()?)
     }
+    pub fn has_thread_sync(&self) -> Result<bool> {
+        Ok(self.client == Client::Codex
+            && safe(&self.dir.join("thread-sync.json"))?.try_exists()?)
+    }
     pub fn active(&self) -> Result<Active> {
         let Some(bytes) = read(&self.dir.join("current.json"))? else {
             return Ok(Active::default());
@@ -191,7 +195,8 @@ impl Scope {
         Ok(read(&self.home.join(rel))?.map(Zeroizing::new))
     }
     pub fn require_other_idle(&self) -> Result<()> {
-        if safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?
+        if self.has_thread_sync()?
+            || safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?
             || !tx_engine::discover_pending_journals_readonly(&self.outer)?.is_empty()
         {
             return Err(Error::Pending);
@@ -390,6 +395,41 @@ impl Intent {
         }
         Ok(())
     }
+
+    fn merge_antigravity_key(&mut self, live: &ProfileFiles, saved: &Saved) -> Result<()> {
+        if saved.portal_write_hash.is_none() || !saved.matches_write(&self.after) {
+            return Ok(());
+        }
+        let now = profiles::antigravity_portal_identity(live)?;
+        let mut merged = live.clone();
+        if now == profiles::antigravity_portal_identity(&self.before)? {
+            let expected =
+                profiles::antigravity_probe_route(&self.after)?.ok_or(Error::Conflict)?;
+            if !expected.matches_profile(Client::Antigravity, &saved.profile) {
+                return Err(Error::Conflict);
+            }
+            let mut current: serde_json::Value =
+                decode(live["config.json"].as_deref().ok_or(Error::Conflict)?)?;
+            let desired: serde_json::Value = decode(
+                self.after["config.json"]
+                    .as_deref()
+                    .ok_or(Error::Conflict)?,
+            )?;
+            current["gateway"] = desired["gateway"].clone();
+            if let Some(models) = desired.get("models") {
+                current["models"] = models.clone();
+            }
+            merged.insert(
+                "config.json".into(),
+                Some(serde_json::to_vec_pretty(&current).map_err(|_| Error::Invalid)?),
+            );
+        } else if now != profiles::antigravity_portal_identity(&self.after)? {
+            return Err(Error::Conflict);
+        }
+        self.before = live.clone();
+        self.after = merged;
+        Ok(())
+    }
 }
 
 impl Materialize<'_> {
@@ -437,6 +477,10 @@ impl Materialize<'_> {
             if intent.codex_key_only(&saved) {
                 intent.merge_codex_key(&live, &saved)?;
             }
+        }
+        if scope.client == Client::Antigravity && intent.target.slot == Slot::Provider {
+            let saved: Saved = scope.secret(self.vault, &tx, "slot")?;
+            intent.merge_antigravity_key(&live, &saved)?;
         }
         if self.recovering && scope.client == Client::Codex {
             let name = "auth.json";

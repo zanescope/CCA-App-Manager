@@ -3,6 +3,45 @@ use super::*;
 // Bind edits to the selected credential and routing fields, while using the
 // newest file bytes as the actual transaction preimage.
 impl ConnectionEngine<'_> {
+    pub(in crate::switch) fn preserve_external_gateway(
+        &self,
+        scope: &Scope,
+        current: &ProfileFiles,
+    ) -> Result<()> {
+        let Some(bytes) = current.get("config.json").and_then(Option::as_deref) else {
+            return Ok(());
+        };
+        let config: serde_json::Value = decode(bytes)?;
+        let Some(gateway) = config.get("gateway").and_then(serde_json::Value::as_object) else {
+            return Ok(());
+        };
+        if !gateway
+            .get("apiKey")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Ok(());
+        }
+        let raw = zeroize::Zeroizing::new(encode(gateway)?);
+        let name = format!(
+            "external-gateway-{}",
+            digest(&(&scope.id, self.flavor, gateway))?
+        );
+        match self.vault.get(&name)? {
+            Some(stored) if stored.as_slice() == raw.as_slice() => return Ok(()),
+            Some(_) => return Err(Error::Conflict),
+            None => self.vault.put(&name, &raw)?,
+        }
+        if self
+            .vault
+            .get(&name)?
+            .is_none_or(|saved| saved.as_slice() != raw.as_slice())
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     pub(in crate::switch) fn portal_binding(
         &self,
         scope: &Scope,
@@ -37,6 +76,9 @@ pub struct PortalKeyTarget {
     live: bool,
 }
 impl PortalKeyTarget {
+    pub fn profile_id(&self) -> Option<&str> {
+        self.row.as_ref().map(|r| r.id.as_str())
+    }
     /// Physical home + client identity, without a user-visible filesystem path.
     pub fn home_id(&self) -> &str {
         &self.home
@@ -200,6 +242,7 @@ impl ConnectionEngine<'_> {
             },
             None,
             Some(target),
+            false,
             &|| Ok(()),
             &|| Ok(()),
         )?;
@@ -221,11 +264,20 @@ impl ConnectionEngine<'_> {
         if self.portal_binding(scope, &active, &current)? != target.binding {
             return Err(Error::Conflict);
         }
+        let projected = scope.client == Client::Antigravity
+            && profiles::antigravity_probe_route(&current)?
+                .is_some_and(|route| route.token.is_none())
+            && profiles::antigravity_probe_route(&saved.applied)?
+                .is_some_and(|route| route.token.is_none());
         let mut desired = current.clone();
         profiles::replace_portal_key(scope.client, &mut desired, &saved.profile, key)?;
         // The WAL needs the newest bytes; the saved receipt must not learn
         // unrelated user edits made since the original switch.
         profiles::replace_portal_key(scope.client, &mut saved.applied, &saved.profile, key)?;
+        if projected {
+            project_gateway_key(&mut desired, key, true)?;
+            project_gateway_key(&mut saved.applied, key, true)?;
+        }
         if &saved.profile != profile {
             profiles::replace_portal_models(scope.client, &mut desired, profile)?;
             profiles::replace_portal_models(scope.client, &mut saved.applied, profile)?;

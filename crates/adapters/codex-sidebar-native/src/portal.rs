@@ -577,6 +577,11 @@ fn run(cmd: Command) -> Option<Value> {
         }
         let amount = match result {
             PortalProbeResult::Balance { amount_cny } => Some(amount_cny),
+            PortalProbeResult::BalanceUsd { amount_usd } => {
+                return Some(
+                    json!({"identity":credential.identity(),"currency":"USD","amount":amount_usd}),
+                );
+            }
             PortalProbeResult::AuthRejected => {
                 let validation = validation?;
                 let rejected = rt.block_on(workbench::probe_portal_account(

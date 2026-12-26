@@ -198,6 +198,63 @@ fn check_deadline(deadline: Option<Instant>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadStep {
+    version: u8,
+    phase: ThreadPhase,
+    database: String,
+    relative: PathBuf,
+    tag: String,
+    change: Change<JsonProvider>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ThreadPhase {
+    Prepared,
+    Header,
+}
+
+pub(crate) fn settle_thread(home: &Path, state: &Path) -> Result<()> {
+    let marker = scoped_path(state, Path::new("thread-sync.json"))?;
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    if fs::metadata(&marker)?.len() > 65536 {
+        return Err(HistoryError::Format);
+    }
+    let step: ThreadStep =
+        serde_json::from_slice(&fs::read(&marker)?).map_err(|_| HistoryError::Format)?;
+    let before = step
+        .change
+        .before
+        .value()?
+        .unwrap_or_else(|| "openai".into());
+    let after = step.change.after.value()?.ok_or(HistoryError::Format)?;
+    if step.version != 1
+        || tx_engine::validate_id(&step.tag).is_err()
+        || !matches!(
+            (before.as_str(), after.as_str()),
+            ("openai", "cca_managed") | ("cca_managed", "openai")
+        )
+    {
+        return Err(HistoryError::Format);
+    }
+    let path = checked_rollout_path(home, &step.relative)?;
+    // SQLite is the commit decision. Edit only the first-line provider
+    // token in the newest file so appended turns survive either outcome.
+    database::recover_thread_provider(home, &step.database, &step.change.id, &path, |provider| {
+        if provider != before && provider != after {
+            return Err(HistoryError::Conflict);
+        }
+        rollout::apply(&path, &step.change, provider == after, &step.tag)
+    })?;
+    fs::remove_file(&marker)?;
+    tx_engine::sync_parent(&marker)?;
+    Ok(())
+}
+
 /// Migrate exactly one unloaded local thread. Do not reuse the all-history plan:
 /// it permits sibling rollouts and follows moved files during recovery.
 pub(crate) fn sync_thread(home: &Path, work: &Path, id: &str, from: &str, to: &str) -> Result<()> {
@@ -223,16 +280,41 @@ pub(crate) fn sync_thread(home: &Path, work: &Path, id: &str, from: &str, to: &s
         )),
     };
     let tag = tx_engine::next_tx_id("history");
-    let mut replaced = false;
-    let result = database::update_thread(home, work, id, &path, (from, to), deadline, || {
+    let state = work
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(HistoryError::UnsafePath)?;
+    let marker = scoped_path(state, Path::new("thread-sync.json"))?;
+    if marker.try_exists()? {
+        return Err(HistoryError::Conflict);
+    }
+    let mut recorded = false;
+    let result = database::update_thread(home, work, id, &path, (from, to), deadline, |database| {
+        let mut step = ThreadStep {
+            version: 1,
+            phase: ThreadPhase::Prepared,
+            database: database.into(),
+            relative: path
+                .strip_prefix(home)
+                .map_err(|_| HistoryError::UnsafePath)?
+                .to_owned(),
+            tag: tag.clone(),
+            change: change.clone(),
+        };
+        tx_engine::write_atomic_json(&marker, &step, &tag)?;
+        recorded = true;
         rollout::apply(&path, &change, true, &tag)?;
-        replaced = true;
+        step.phase = ThreadPhase::Header;
+        tx_engine::write_atomic_json(&marker, &step, &tag)?;
         Ok(())
     });
-    if replaced && result.is_err() {
-        // SQLite commit failed after the atomic rename. Restore only this
-        // provider token; never overwrite other threads from the snapshot.
-        rollout::apply(&path, &change, false, &tag)?;
+    if recorded {
+        if result.is_err() {
+            settle_thread(home, state)?;
+        } else {
+            fs::remove_file(&marker)?;
+            tx_engine::sync_parent(&marker)?;
+        }
     }
     result
 }

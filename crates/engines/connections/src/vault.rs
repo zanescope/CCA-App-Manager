@@ -156,6 +156,26 @@ pub struct GatewayCredential {
 }
 
 impl GatewayCredential {
+    pub fn clear_flavor(flavor: &str) -> Result<(), ConnectionError> {
+        #[cfg(windows)]
+        {
+            use bank::NativeEntries;
+            let first = Self::next_target(flavor, "");
+            for target in [Self::next_target(flavor, &first), first] {
+                windows::NativeStore.delete(&target)?;
+                if windows::NativeStore.read(&target)?.is_some() {
+                    return Err(ConnectionError::Conflict);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flavor;
+            Err(ConnectionError::Invalid)
+        }
+    }
+
     pub fn next_target(flavor: &str, current: &str) -> String {
         let scope = tx_engine::sha256_hex(flavor.as_bytes());
         let first = format!("{ANTIGRAVITY_PORTAL_SECRET_TARGET}:{scope}:0");

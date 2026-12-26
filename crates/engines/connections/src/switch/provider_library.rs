@@ -187,7 +187,7 @@ impl<'a> ConnectionEngine<'a> {
         if scope.has_pending()? {
             return Ok((None, None));
         }
-        let applied = if scope.client == Client::ClaudeDesktop || active.slot == Slot::Provider {
+        let applied = if scope.client != Client::ClaudeCode || active.slot == Slot::Provider {
             active
                 .provider
                 .as_deref()
@@ -195,7 +195,7 @@ impl<'a> ConnectionEngine<'a> {
         } else {
             None
         };
-        let slot = if scope.client == Client::ClaudeDesktop {
+        let slot = if scope.client != Client::ClaudeCode {
             self.observed_desktop_slot(scope, applied.as_ref())?
         } else {
             Some(active.slot)
@@ -266,6 +266,26 @@ impl<'a> ConnectionEngine<'a> {
         )?;
         scope.require_other_idle()?;
         self.require_settled_library(&scope)?;
+        self.read_antigravity_portal_profile(&scope, publish)
+    }
+
+    pub fn observe_antigravity_portal_profile<T>(
+        &self,
+        home: &Path,
+        observe: impl FnOnce(Slot, &ProviderProfile, &str) -> T,
+    ) -> Result<Option<T>> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        scope.require_other_idle()?;
+        self.require_readable_library(&scope)?;
+        self.read_antigravity_portal_profile(&scope, observe)
+    }
+
+    fn read_antigravity_portal_profile<T>(
+        &self,
+        scope: &Scope,
+        publish: impl FnOnce(Slot, &ProviderProfile, &str) -> T,
+    ) -> Result<Option<T>> {
         let active = scope.active()?;
         let Some(revision) = active.provider.as_deref() else {
             return Ok(None);
@@ -664,6 +684,18 @@ impl<'a> ConnectionEngine<'a> {
     }
 
     pub fn delete_provider_profile(&self, home: &Path, client: Client, id: &str) -> Result<()> {
+        self.delete_provider_with_cleanup(home, client, id, |_| Ok(()))
+    }
+
+    /// The native portal may only lose its final route after an explicit
+    /// return to Official. Hold the physical home lock through mirror removal.
+    pub fn delete_provider_with_cleanup(
+        &self,
+        home: &Path,
+        client: Client,
+        id: &str,
+        clear: impl FnOnce(Slot) -> Result<()>,
+    ) -> Result<()> {
         tx_engine::validate_id(id)?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection-library");
@@ -691,8 +723,107 @@ impl<'a> ConnectionEngine<'a> {
         {
             library.last_applied_id = None;
         }
+        let retiring = if client == Client::Antigravity && library.entries.is_empty() {
+            let active = scope.active()?;
+            clear(active.slot)?;
+            (active.slot == Slot::Official).then_some(active)
+        } else {
+            None
+        };
         self.vault
             .put(&scope.library_key(), &Zeroizing::new(encode(&library)?))?;
+        if let Some(active) = retiring {
+            // A stale slot must not remain selectable via SavedProvider once
+            // the library and its portal projection have been explicitly cleared.
+            if active.provider.is_some() || active.staged_provider.is_some() {
+                let marker = scope.dir.join("current.json");
+                tx_engine::checked_path(&marker)?;
+                tx_engine::write_atomic_json(&marker, &Active::default(), &tx)?;
+            }
+            for (id, role) in [
+                (active.provider, "slot"),
+                (active.staged_provider, "staged"),
+            ] {
+                if let Some(id) = id {
+                    self.vault.remove(&scope.key(&id, role)?)?;
+                }
+            }
+        }
         Ok(())
     }
+
+    pub fn project_native_gateway(&self, home: &Path, slot: Slot) -> Result<()> {
+        self.project_gateway(home, slot, false)
+    }
+
+    pub fn project_protected_gateway(&self, home: &Path, slot: Slot) -> Result<()> {
+        self.project_gateway(home, slot, true)
+    }
+
+    fn project_gateway(&self, home: &Path, expected: Slot, protected: bool) -> Result<()> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let tx = tx_engine::next_tx_id("gateway-mode");
+        let _guard = self
+            .shared
+            .try_acquire_lock(&scope.home, self.flavor, &tx, "gateway-mode")?;
+        scope.require_other_idle()?;
+        self.require_settled_library(&scope)?;
+        let active = scope.active()?;
+        if active.slot != expected {
+            return Err(Error::Conflict);
+        }
+        if active.slot == Slot::Official {
+            return Ok(());
+        }
+        let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
+        let mut saved: Saved = scope.secret(self.vault, revision, "slot")?;
+        let library = self.provider_library(&scope)?;
+        if library.active_id(&saved).is_none() && library.pending_id(Some(revision)).is_none() {
+            return Err(Error::Conflict);
+        }
+        self.endpoints.check(&saved.profile)?;
+        let current = scope.read_profiles()?;
+        let route = profiles::antigravity_probe_route(&current)?.ok_or(Error::Conflict)?;
+        if !route.matches_profile(Client::Antigravity, &saved.profile)
+            || route
+                .token
+                .as_ref()
+                .is_some_and(|k| k.as_str() != saved.key)
+        {
+            return Err(Error::Conflict);
+        }
+        let mut desired = current.clone();
+        project_gateway_key(&mut desired, &saved.key, protected)?;
+        project_gateway_key(&mut saved.applied, &saved.key, protected)?;
+        saved.portal_write_hash = None;
+        scope.write_profiles_atomic(&current, &desired, &tx)?;
+        if let Err(error) = scope.put(self.vault, revision, "slot", &saved) {
+            scope.write_profiles_atomic(&desired, &current, &tx)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn project_gateway_key(
+    files: &mut ProfileFiles,
+    key: &str,
+    protected: bool,
+) -> Result<()> {
+    let file = files
+        .get_mut("config.json")
+        .and_then(Option::as_mut)
+        .ok_or(Error::Invalid)?;
+    let mut value: serde_json::Value = decode(file)?;
+    let gateway = value
+        .get_mut("gateway")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(Error::Conflict)?;
+    if protected {
+        gateway.remove("apiKey");
+    } else {
+        gateway.insert("apiKey".into(), key.into());
+    }
+    *file = serde_json::to_vec_pretty(&value).map_err(|_| Error::Invalid)?;
+    Ok(())
 }

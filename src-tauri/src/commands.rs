@@ -2474,6 +2474,7 @@ pub fn apply_antigravity_in_process_portal(
 pub fn remove_antigravity_in_process_portal(
     asar_path: String,
     state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<AntigravityPortalRemoveResult> {
     let _selection = state.coordinator.hold_selection("antigravity")?;
     state
@@ -2481,9 +2482,15 @@ pub fn remove_antigravity_in_process_portal(
         .check_plugin_target("antigravity", std::path::Path::new(&asar_path))?;
     state
         .coordinator
-        .remove_antigravity_in_process_portal(
+        .remove_antigravity_with_projection(
             &PathBuf::from(&asar_path),
             state.process_probe.as_ref(),
+            || {
+                state.coordinator.restore_antigravity_native_gateway(
+                    &connections.flavor.endpoint_policy(),
+                    connections.vault.as_ref(),
+                )
+            },
         )
         .map_err(Into::into)
 }

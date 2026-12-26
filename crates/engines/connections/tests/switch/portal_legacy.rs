@@ -4,6 +4,243 @@ use serde_json::Value;
 const SNAPSHOT: &str = include_str!("../../../../../tests/fixtures/portal-official-roundtrip.json");
 
 #[test]
+fn last_gateway_removal_is_gated_by_official_and_cannot_resurrect_deleted_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Antigravity;
+    let id = switch_with_entry(&engine, &f.home, client, &profile());
+    let clear = |slot| {
+        if slot == Slot::Official {
+            Ok(())
+        } else {
+            Err(ConnectionError::Conflict)
+        }
+    };
+    assert!(engine
+        .delete_provider_with_cleanup(&f.home, client, &id, clear)
+        .is_err());
+    assert_eq!(
+        engine
+            .list_provider_profiles(&f.home, client)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        select_on(&engine, &f.home, client, official()),
+        Slot::Official
+    );
+    engine
+        .delete_provider_with_cleanup(&f.home, client, &id, clear)
+        .unwrap();
+    assert!(!engine.status(&f.home, client).unwrap().has_saved_provider);
+    assert!(engine
+        .saved_provider_credentials(&f.home, client)
+        .unwrap()
+        .is_none());
+    assert!(engine
+        .preview(&f.home, client, Selection::SavedProvider)
+        .is_err());
+    assert!(!f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|key| key.ends_with("-slot")));
+}
+
+#[test]
+fn projected_gateway_never_persists_a_second_plaintext_key_and_is_reversible() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Antigravity;
+    let path = f.home.join("config.json");
+    fs::write(&path, b"{\"plugins\":{\"custom\":true}}").unwrap();
+    let p = profile();
+    let choice = Selection::Provider(&p, KEY);
+    let preview = engine.preview_portal_gateway(&f.home, choice).unwrap();
+    engine
+        .confirm_portal_gateway(
+            &f.home,
+            connections::ProfileChoice {
+                selection: choice,
+                entry: Some(connections::ProfileEntry {
+                    id: None,
+                    name: None,
+                }),
+            },
+            &preview.confirmation,
+            CLOSED,
+            CLOSED,
+        )
+        .unwrap();
+    let live = json_file(&path);
+    assert!(live["gateway"].get("apiKey").is_none());
+    let target = engine.portal_key_target(&f.home, client).unwrap();
+    engine
+        .apply_portal_key(&f.home, client, &target, &p, "next-key")
+        .unwrap();
+    assert!(json_file(&path)["gateway"].get("apiKey").is_none());
+    engine
+        .project_native_gateway(&f.home, Slot::Provider)
+        .unwrap();
+    assert_eq!(json_file(&path)["gateway"]["apiKey"], "next-key");
+    assert_eq!(json_file(&path)["plugins"], live["plugins"]);
+    assert_eq!(
+        select_on(&engine, &f.home, client, official()),
+        Slot::Official
+    );
+    assert!(!fs::read_to_string(&path).unwrap().contains("next-key"));
+}
+
+#[test]
+fn interrupted_single_thread_reconciles_the_header_without_losing_later_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let id = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+    let path = f
+        .rollout("sessions/one.jsonl", id, CODEX_PROVIDER_ID)
+        .canonicalize()
+        .unwrap();
+    let db = f.db();
+    db.execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES(?1,'openai','one',1,?2)",
+        params![id, path.to_str().unwrap()],
+    )
+    .unwrap();
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let dir = root.join("connection-codex");
+    fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("thread-sync.json");
+    fs::write(&marker,serde_json::to_vec(&serde_json::json!({
+        "version":1,"phase":"header","database":"state_5.sqlite","relative":"sessions/one.jsonl","tag":"history-test",
+        "change":{"id":id,"before":"\"openai\"","after":"\"cca_managed\""}
+    })).unwrap()).unwrap();
+    let late = b"{\"type\":\"message\",\"text\":\"new turn\"}\n";
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(late)
+        .unwrap();
+    assert_eq!(
+        f.engine().recover(&f.home, Client::Codex, CLOSED).unwrap(),
+        Slot::Official
+    );
+    assert!(!marker.exists());
+    let bytes = fs::read(&path).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("\"model_provider\":\"openai\""));
+    assert!(bytes.ends_with(late));
+    f.check_thread(id, "openai", "one");
+}
+
+#[test]
+fn observed_slot_detects_live_official_and_refuses_an_external_gateway() {
+    for client in [Client::Antigravity, Client::Codex] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        switch_with_entry(&engine, &f.home, client, &profile());
+        let config = f.home.join(if client == Client::Codex {
+            "config.toml"
+        } else {
+            "config.json"
+        });
+        let managed = fs::read_to_string(&config).unwrap();
+        fs::write(
+            &config,
+            managed.replace("gateway.fixture.test", "unmanaged.example"),
+        )
+        .unwrap();
+        assert_eq!(engine.status(&f.home, client).unwrap().slot, None);
+        assert!(!engine.list_provider_profiles(&f.home, client).unwrap()[0].is_active);
+        if client == Client::Codex {
+            fs::write(&config, CONFIG).unwrap();
+        } else {
+            fs::write(&config, b"{}").unwrap();
+        }
+        assert_eq!(
+            engine.status(&f.home, client).unwrap().slot,
+            Some(Slot::Official)
+        );
+        assert!(!engine.list_provider_profiles(&f.home, client).unwrap()[0].is_active);
+    }
+}
+
+#[test]
+fn antigravity_returns_from_disabled_or_removed_gateway_after_host_edits() {
+    for removed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let client = Client::Antigravity;
+        let path = f.home.join("config.json");
+        fs::write(
+            &path,
+            br#"{"models":{"defaultModelId":"original"},"plugins":{"a":true}}"#,
+        )
+        .unwrap();
+        switch_with_entry(&engine, &f.home, client, &profile());
+        let mut live = json_file(&path);
+        live["plugins"]["added"] = true.into();
+        live["models"]["defaultModelId"] = "user-choice".into();
+        if removed {
+            live.as_object_mut().unwrap().remove("gateway");
+        } else {
+            live["gateway"]["enabled"] = false.into();
+        }
+        fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        assert_eq!(
+            select_on(&engine, &f.home, client, official()),
+            Slot::Official
+        );
+        let restored = json_file(&path);
+        assert_eq!(restored["plugins"], live["plugins"]);
+        assert_eq!(restored["models"]["defaultModelId"], "original");
+        assert!(restored.get("gateway").is_none());
+    }
+}
+
+#[test]
+fn taking_over_an_external_gateway_preserves_a_separate_verified_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Antigravity;
+    let path = f.home.join("config.json");
+    let before=br#"{"gateway":{"url":"https://external.example","wireProtocol":"genai","enabled":true,"apiKey":"fixture-handwritten-key"},"plugins":{"a":true}}"#;
+    fs::write(&path, before).unwrap();
+    let profile = profile();
+    let choice = Selection::Provider(&profile, KEY);
+    let preview = engine.preview(&f.home, client, choice).unwrap();
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_file(&path, before);
+    engine
+        .confirm(&f.home, client, choice, &preview.confirmation, CLOSED)
+        .unwrap();
+    assert!(f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(id, bytes)| id.contains("external-gateway")
+            && String::from_utf8_lossy(bytes).contains("fixture-handwritten-key")));
+    assert_eq!(json_file(&path)["gateway"]["apiKey"], KEY);
+}
+
+#[test]
 fn legacy_slots_that_captured_user_fields_still_restore_only_managed_changes() {
     for (client, config) in [
         (Client::Codex, "config.toml"),

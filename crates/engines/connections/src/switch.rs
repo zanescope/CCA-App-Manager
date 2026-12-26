@@ -204,6 +204,22 @@ impl ConnectionEngine<'_> {
 
     fn observed_desktop_slot(&self, scope: &Scope, saved: Option<&Saved>) -> Result<Option<Slot>> {
         let live = scope.read_profiles()?;
+        if matches!(scope.client, Client::Antigravity | Client::Codex) {
+            if profiles::validate_official(scope.client, &live).is_ok() {
+                return Ok(Some(Slot::Official));
+            }
+            let Some(saved) = saved else { return Ok(None) };
+            let route = if scope.client == Client::Codex {
+                profiles::codex_probe_route(live.get("config.toml").and_then(Option::as_deref))
+            } else {
+                profiles::antigravity_probe_route(&live)
+            };
+            return Ok(route
+                .ok()
+                .flatten()
+                .filter(|r| r.matches_profile(scope.client, &saved.profile))
+                .map(|_| Slot::Provider));
+        }
         let entry = scope.read_desktop_applied_entry(&live)?;
         if profiles::desktop_is_official(&live, entry.as_deref().map(Vec::as_slice))? {
             return Ok(Some(Slot::Official));
@@ -231,7 +247,7 @@ impl ConnectionEngine<'_> {
             recovery_pending: true,
             can_return_official: self.interrupted_provider(&scope).is_ok(),
         };
-        if scope.has_pending()? {
+        if scope.has_pending()? || scope.has_thread_sync()? {
             return Ok(unsettled());
         }
         if read(&scope.publication_path())?.is_some() {
@@ -247,7 +263,7 @@ impl ConnectionEngine<'_> {
                     || active.staged_provider.is_none()
             })
             .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok());
-        let slot = if client == Client::ClaudeDesktop && active.provider.is_some() {
+        let slot = if client != Client::ClaudeCode && active.provider.is_some() {
             self.observed_desktop_slot(&scope, applied.as_ref())?
         } else if active.provider.is_some() {
             Some(active.slot)
@@ -767,6 +783,28 @@ impl ConnectionEngine<'_> {
     }
 
     fn plan(&self, scope: &Scope, selection: Selection<'_>, live: bool) -> Result<Planned> {
+        self.plan_gateway(scope, selection, live, false)
+    }
+
+    /// The caller has verified that the selected installation runs the
+    /// in-process gateway. Preview binds the key-free host projection too.
+    pub fn preview_portal_gateway(
+        &self,
+        home: &Path,
+        selection: Selection<'_>,
+    ) -> Result<SwitchPreview> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        self.require_readable_library(&scope)?;
+        Ok(self.plan_gateway(&scope, selection, false, true)?.preview)
+    }
+
+    fn plan_gateway(
+        &self,
+        scope: &Scope,
+        selection: Selection<'_>,
+        live: bool,
+        portal_gateway: bool,
+    ) -> Result<Planned> {
         scope.require_other_idle()?;
         let interrupted = if scope.has_pending()? {
             if !matches!(selection, Selection::Official(_)) {
@@ -959,7 +997,7 @@ impl ConnectionEngine<'_> {
                 dormant_gateway.take()
             };
             let official_entry = scope.read_desktop_applied_entry(&official)?;
-            let files = profiles::render_provider(
+            let mut files = profiles::render_provider(
                 scope.client,
                 &official,
                 profile,
@@ -973,6 +1011,9 @@ impl ConnectionEngine<'_> {
                     codex_provider_name: self.endpoints.codex_provider_name.as_deref(),
                 },
             )?;
+            if portal_gateway {
+                provider_library::project_gateway_key(&mut files, key, true)?;
+            }
             next = Some(Saved {
                 profile: profile.clone(),
                 key: key.into(),
@@ -1046,6 +1087,7 @@ impl ConnectionEngine<'_> {
             &current,
             to,
             &desired,
+            portal_gateway.then(|| next.as_ref().map(|s| (&s.profile, &s.key))),
             &history_fingerprint,
             interrupted.as_ref().map(|(prior, _)| &prior.tx),
         ))?;
@@ -1105,6 +1147,27 @@ impl ConnectionEngine<'_> {
             choice.into(),
             Some(confirmation),
             None,
+            false,
+            closed,
+            commit,
+        )
+    }
+
+    pub fn confirm_portal_gateway(
+        &self,
+        home: &Path,
+        choice: ProfileChoice<'_>,
+        confirmation: &str,
+        closed: &dyn Fn() -> Result<()>,
+        commit: &dyn Fn() -> Result<()>,
+    ) -> Result<Slot> {
+        self.commit_checked(
+            home,
+            Client::Antigravity,
+            choice,
+            Some(confirmation),
+            None,
+            true,
             closed,
             commit,
         )
@@ -1118,6 +1181,7 @@ impl ConnectionEngine<'_> {
         choice: ProfileChoice<'_>,
         confirmation: Option<&str>,
         repair: Option<&PortalKeyTarget>,
+        portal_gateway: bool,
         closed: &dyn Fn() -> Result<()>,
         commit: &dyn Fn() -> Result<()>,
     ) -> Result<Slot> {
@@ -1136,7 +1200,7 @@ impl ConnectionEngine<'_> {
                 self.portal_edit_plan(&scope, target, profile, key)?
             }
             (None, _) => {
-                let plan = self.plan(&scope, selection, false)?;
+                let plan = self.plan_gateway(&scope, selection, false, portal_gateway)?;
                 if Some(plan.preview.confirmation.as_str()) != confirmation {
                     return Err(Error::Conflict);
                 }
@@ -1144,6 +1208,12 @@ impl ConnectionEngine<'_> {
             }
             _ => return Err(Error::Invalid),
         };
+        if client == Client::Antigravity
+            && planned.active.slot == Slot::Official
+            && planned.preview.to == Slot::Provider
+        {
+            self.preserve_external_gateway(&scope, &planned.current)?;
+        }
         let edit = match (entry, selection) {
             (Some(entry), Selection::Provider(profile, key)) => {
                 Some(self.plan_library_edit(&scope, entry, profile, key, true)?)
@@ -1154,6 +1224,8 @@ impl ConnectionEngine<'_> {
         if planned.active.slot == planned.preview.to
             && planned.current == planned.desired
             && planned.active.staged_provider.is_none()
+            && !portal_gateway
+            && !(client == Client::Antigravity && repair.is_some())
         {
             self.stage_library(&scope, &tx, &planned.active, &planned.active, edit)?;
             return Ok(planned.active.slot);
@@ -1325,6 +1397,9 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &id, "connection-recover")?;
+        if scope.has_thread_sync()? && !scope.has_pending()? {
+            history::settle_thread(&scope.home, &scope.dir)?;
+        }
         scope.require_other_idle()?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             self.settle_library(&scope, None)?;

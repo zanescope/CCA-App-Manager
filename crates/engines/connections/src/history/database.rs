@@ -122,6 +122,47 @@ type RowChanges = Vec<Change<Option<String>>>;
 /// one authoritative row, including its rollout binding, across both layouts.
 /// No path read from SQLite is ever opened. Only the path found below CODEX_HOME
 /// is used, allowing Windows' verbatim and ordinary spellings of the same file.
+pub(super) fn recover_thread_provider(
+    home: &Path,
+    name: &str,
+    id: &str,
+    rollout: &Path,
+    settle_header: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    if !NAMES.contains(&name) {
+        return Err(HistoryError::UnsafePath);
+    }
+    let path = scoped_path(home, Path::new(name))?;
+    check_sidecars(&path)?;
+    let mut db = open(fs::canonicalize(&path)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (provider, recorded): (Option<String>, String) = tx.query_row(
+        "SELECT model_provider,rollout_path FROM threads WHERE id=?1 COLLATE BINARY",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let actual = fs::canonicalize(rollout)?;
+    let actual = actual.to_str().ok_or(HistoryError::UnsafePath)?;
+    #[cfg(windows)]
+    let same = {
+        let normalize = |s: &str| {
+            s.replace('\\', "/")
+                .trim_start_matches("//?/")
+                .to_ascii_lowercase()
+        };
+        normalize(actual) == normalize(&recorded)
+    };
+    #[cfg(not(windows))]
+    let same = actual == recorded;
+    if !same {
+        return Err(HistoryError::Conflict);
+    }
+    settle_header(provider.as_deref().unwrap_or("openai"))?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn update_thread(
     home: &Path,
     work: &Path,
@@ -129,7 +170,7 @@ pub(super) fn update_thread(
     rollout: &Path,
     (from, to): (&str, &str),
     deadline: Instant,
-    replace_header: impl FnOnce() -> Result<()>,
+    replace_header: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let canonical = fs::canonicalize(rollout)?;
     let full = canonical.to_str().ok_or(HistoryError::UnsafePath)?;
@@ -209,7 +250,7 @@ pub(super) fn update_thread(
     }
     // Dropping the transaction rolls back the row if the rollout is in use or changed.
     super::check_deadline(Some(deadline))?;
-    replace_header()?;
+    replace_header(name)?;
     tx.commit()?;
     Ok(())
 }

@@ -1,0 +1,139 @@
+use super::*;
+use crate::coordinator::antigravity_portal::AntigravityPortalRouteState;
+use ::connections::vault::GatewayCredential;
+use adapter_antigravity::{gateway::normalize_gateway_url, AntigravityGatewayWireProtocol};
+
+fn changed() -> WorkbenchError {
+    WorkbenchError::precondition("Antigravity 的受管线路已变化，请重新同步配置插件。")
+}
+
+impl OperationCoordinator {
+    pub(super) fn uses_protected_gateway(
+        &self,
+        vault: &dyn CredentialVault,
+    ) -> Result<bool, WorkbenchError> {
+        if !self.antigravity_route_mirror || !vault.is_system_vault() {
+            return Ok(false);
+        }
+        let Some(root) = self.active_root("antigravity") else {
+            return Ok(false);
+        };
+        let Some(target) = self
+            .path_guard
+            .installation_by_root("antigravity", &root.path)
+        else {
+            return Ok(false);
+        };
+        let (installed, _) = adapter_antigravity::portal_patch::inspect_antigravity_portal_state(
+            &target.primary_asar,
+        )?;
+        Ok(installed)
+    }
+
+    fn gateway_pointer(&self) -> Result<Option<AntigravityPortalRouteState>, WorkbenchError> {
+        let path = tx_engine::checked_path(&self.antigravity_portal_route_state_path())?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.len() > 65536 {
+            return Err(changed());
+        }
+        Ok(Some(serde_json::from_slice(&std::fs::read(&path)?)?))
+    }
+
+    pub(super) fn observed_gateway(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        home: &Path,
+    ) -> Result<Option<(Slot, String)>, WorkbenchError> {
+        let Some(route) = self.gateway_pointer()? else {
+            return Ok(None);
+        };
+        if route.slot == "official" {
+            return Ok(Some((Slot::Official, String::new())));
+        }
+        if route.slot != "provider" {
+            return Err(changed());
+        }
+        let result = engine.observe_antigravity_portal_profile(
+            home,
+            |_, profile, key| -> Result<_, WorkbenchError> {
+                let wire = if profile.wire_protocol.as_deref() == Some("genai") {
+                    AntigravityGatewayWireProtocol::GenAi
+                } else {
+                    AntigravityGatewayWireProtocol::OpenAi
+                };
+                if route.wire_protocol != wire.as_str()
+                    || route.gateway_url != normalize_gateway_url(&profile.base_url, wire)?
+                {
+                    return Err(changed());
+                }
+                #[cfg(windows)]
+                {
+                    let binding = GatewayCredential {
+                        secret_ref: route.secret_ref.clone(),
+                        generation: route.generation.clone(),
+                        gateway_url: route.gateway_url.clone(),
+                        wire_protocol: route.wire_protocol.clone(),
+                    };
+                    if binding.read(&self.flavor_id)?.as_slice() != key.as_bytes() {
+                        return Err(changed());
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = key;
+                Ok((Slot::Provider, profile.model.clone()))
+            },
+        )?;
+        if self.gateway_pointer()?.as_ref() != Some(&route) {
+            return Err(changed());
+        }
+        result.transpose()
+    }
+
+    pub(super) fn clear_gateway_mirror(
+        &self,
+        vault: &dyn CredentialVault,
+    ) -> Result<(), WorkbenchError> {
+        let path = tx_engine::checked_path(&self.antigravity_portal_route_state_path())?;
+        let parent = path.parent().ok_or_else(changed)?;
+        let tx = tx_engine::next_tx_id("gateway-clear");
+        let _guard =
+            self.shared_state
+                .try_acquire_lock(parent, &self.flavor_id, &tx, "gateway-clear")?;
+        if self
+            .gateway_pointer()?
+            .is_some_and(|r| r.slot != "official")
+        {
+            return Err(WorkbenchError::precondition(
+                "请先将 Antigravity 切回官方，再删除最后一个档案。",
+            ));
+        }
+        if vault.is_system_vault() {
+            GatewayCredential::clear_flavor(&self.flavor_id)?;
+        }
+        if path.try_exists()? {
+            std::fs::remove_file(&path)?;
+            tx_engine::sync_parent(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_antigravity_native_gateway(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<(), WorkbenchError> {
+        if !self.antigravity_route_mirror || !vault.is_system_vault() {
+            return Ok(());
+        }
+        let home = self.connection_home(Client::Antigravity)?;
+        let engine = self.connection_engine(policy, vault);
+        let Some((slot, _)) = self.observed_gateway(&engine, &home)? else {
+            return Ok(());
+        };
+        engine.project_native_gateway(&home, slot)?;
+        Ok(())
+    }
+}
