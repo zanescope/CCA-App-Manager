@@ -195,6 +195,25 @@ impl Release {
     }
 }
 
+// The caller has authenticated this release against the Desktop pin. Bind
+// its receipt to an actual archive snapshot under the download writer's lock.
+fn snapshot_cached_runtime(
+    shared: &tx_engine::SharedStateRoot,
+    flavor: &str,
+    tx: &str,
+    pin: &Pin,
+    release: &Release,
+) -> Result<fs::File, WorkbenchError> {
+    let staging = checked_path(&shared.base_dir().join("downloads"))?;
+    let _slot =
+        shared.try_acquire_lock(&staging.join(&pin.checksum), flavor, tx, "runtime-cache")?;
+    let archive = checked_path(&staging.join(format!("{}.verified", pin.checksum)))?;
+    let receipt = checked_path(&staging.join(format!("{}.release.json", pin.checksum)))?;
+    let snapshot = payload::snapshot(&archive, pin)?;
+    tx_engine::write_atomic_json(&receipt, release, tx)?;
+    Ok(snapshot)
+}
+
 struct Source {
     entry: CatalogAppEntry,
     redirects: Vec<String>,
@@ -434,8 +453,7 @@ impl OperationCoordinator {
                     return Err(WorkbenchError::precondition(hint));
                 };
                 release.verify(&pin)?;
-                tx_engine::write_atomic_json(&cache, &release, "runtime")?;
-                payload::snapshot(&verified_archive_cache, &pin)?
+                snapshot_cached_runtime(&self.shared_state, &self.flavor_id, &tx, &pin, &release)?
             } else {
                 let release = if let Some(release) = local_verified_release {
                     release
@@ -465,7 +483,7 @@ impl OperationCoordinator {
                     .download_catalog_entry(&source.entry, &source.redirects, &guard)
                     .await
                     .map_err(|e| e.context(&hint))?;
-                tx_engine::write_atomic_json(&cache, &release, "runtime")?;
+                tx_engine::write_atomic_json(&cache, &release, &tx)?;
                 if req.export {
                     release.export(
                         &offline

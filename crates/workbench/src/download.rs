@@ -230,6 +230,7 @@ pub fn validate_verified_download_file(
 ) -> Result<(PathBuf, String), WorkbenchError> {
     let clean_name = validate_single_download_filename(file_name)?;
     let expected = validate_sha256_hex(expected_sha256)?;
+    tx_engine::checked_path(downloads_dir)?;
     if !downloads_dir.is_dir() || is_symlink_or_reparse(downloads_dir)? {
         return Err(WorkbenchError::new(
             ErrorCode::UnsafePath,
@@ -237,6 +238,7 @@ pub fn validate_verified_download_file(
         ));
     }
     let target = downloads_dir.join(clean_name);
+    tx_engine::checked_path(&target)?;
     let meta = fs::symlink_metadata(&target).map_err(|_| {
         WorkbenchError::precondition("在下载目录中未找到该安装包文件（可能已被移动或删除）。")
     })?;
@@ -525,9 +527,13 @@ pub(crate) fn export_verified_to_downloads(
     preferred_name: &str,
     expected_sha256: &str,
 ) -> Result<(String, PathBuf), WorkbenchError> {
+    let preferred_name = validate_single_download_filename(preferred_name)?;
+    tx_engine::checked_path(verified_src)?;
+    tx_engine::checked_path(downloads_dir)?;
     if !downloads_dir.exists() {
         fs::create_dir_all(downloads_dir)?;
     }
+    tx_engine::checked_path(downloads_dir)?;
     if is_symlink_or_reparse(downloads_dir)? || !downloads_dir.is_dir() {
         return Err(WorkbenchError::new(
             ErrorCode::UnsafePath,
@@ -547,7 +553,7 @@ pub(crate) fn export_verified_to_downloads(
         };
         let target = downloads_dir.join(&candidate_name);
         if let Ok(meta) = fs::symlink_metadata(&target) {
-            if !metadata_is_link(&meta)
+            if !fs_guard::is_redirect(&target, &meta)?
                 && meta.is_file()
                 && meta.len() == size
                 && file_sha256_hex(&target)
@@ -557,6 +563,7 @@ pub(crate) fn export_verified_to_downloads(
             }
             continue;
         }
+        tx_engine::checked_path(&target)?;
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1218,6 +1225,41 @@ mod tests {
         assert_eq!(coord.catalog_partial_bytes(&id, None).unwrap(), 8);
         assert_eq!(coord.catalog_partial_bytes(&id, Some(8)).unwrap(), 0);
         assert!(verified.exists());
+    }
+
+    #[test]
+    fn redirected_download_parent_cannot_export_or_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let real = base.join("external");
+        let alias = base.join("alias");
+        fs::create_dir_all(real.join("Downloads")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", "alias", "external"])
+            .current_dir(&base)
+            .status()
+            .unwrap()
+            .success());
+        let source = base.join("fixture.verified");
+        fs::write(&source, b"verified").unwrap();
+        let sha = tx_engine::sha256_hex(b"verified");
+        fs::write(real.join("Downloads/app.exe"), b"verified").unwrap();
+        assert!(
+            validate_verified_download_file(&alias.join("Downloads"), "app.exe", &sha).is_err()
+        );
+        assert!(
+            export_verified_to_downloads(&source, &alias.join("uncreated"), "app.exe", &sha)
+                .is_err()
+        );
+        assert!(!real.join("uncreated").exists());
+        assert!(
+            export_verified_to_downloads(&source, &base.join("normal"), "../escape.exe", &sha)
+                .is_err()
+        );
+        assert!(!base.join("escape.exe").exists());
     }
 
     #[test]

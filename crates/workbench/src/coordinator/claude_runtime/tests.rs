@@ -127,15 +127,25 @@ fn cached_runtime_is_verified_in_its_slot_before_publishing_a_receipt() {
     let (pin, bytes) = test_payload();
     let staging = shared.base_dir().join("downloads");
     fs::create_dir_all(&staging).unwrap();
-    let archive = staging.join(format!("{}.verified",pin.checksum));
-    let receipt = staging.join(format!("{}.release.json",pin.checksum));
-    let release = Release { manifest:"fixture".into(), signature:"fixture".into() };
+    let archive = staging.join(format!("{}.verified", pin.checksum));
+    let receipt = staging.join(format!("{}.release.json", pin.checksum));
+    let release = Release {
+        manifest: "fixture".into(),
+        signature: "fixture".into(),
+    };
     let publish = || snapshot_cached_runtime(&shared, "fixture", "fixture-cache", &pin, &release);
-    fs::write(&archive,vec![0; bytes.len()]).unwrap();
+    fs::write(&archive, vec![0; bytes.len()]).unwrap();
     assert!(publish().is_err());
     assert!(!receipt.exists());
-    fs::write(&archive,bytes).unwrap();
-    let held = shared.try_acquire_lock(&staging.join(&pin.checksum), "other", "held", "catalog-download").unwrap();
+    fs::write(&archive, bytes).unwrap();
+    let held = shared
+        .try_acquire_lock(
+            &staging.join(&pin.checksum),
+            "other",
+            "held",
+            "catalog-download",
+        )
+        .unwrap();
     assert!(publish().is_err());
     assert!(!receipt.exists());
     drop(held);
