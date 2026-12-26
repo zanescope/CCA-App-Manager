@@ -54,6 +54,7 @@ function loadBundledConfig(configPath) {
         websiteUrl: typeof parsed.websiteUrl === "string" ? validateHttpsUrl(parsed.websiteUrl) : null,
         allowModeRelaunch: parsed.allowModeRelaunch !== false,
         modelEndpoint: parsed.modelEndpoint,
+        validationProtocol: parsed.validationProtocol,
         allowCustomEndpoints: parsed.allowCustomEndpoints === true,
         badgeIconDataUrl: sanitizeBadgeIcon(parsed.badgeIconDataUrl),
         themeAccent: sanitizeThemeAccent(parsed.themeAccent),
@@ -843,7 +844,7 @@ function installClaudePortalMain(electron, options = {}) {
       if (stat.isFile() && stat.size<=8388608) schema=fs.readFileSync(file,"utf8");
     } catch { /* No schema-specific capabilities on this host. */ }
     models = __ccaCreateClaudeModels({root:getRootDir,profile,matchesPrimary,storage:electron.safeStorage,
-      schema,modelEndpoint:config.modelEndpoint,brandName:config.brandName});
+      schema,modelEndpoint:config.modelEndpoint,validationProtocol:config.validationProtocol,brandName:config.brandName});
     globalThis.__ccaClaudeModels = models;
   }
   const get1pRootDir = () => options.firstPartyRootDir || resolve1pConfigRoot(app, env, platform);

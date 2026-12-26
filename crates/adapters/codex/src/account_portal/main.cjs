@@ -115,16 +115,18 @@ function errorEnvelope(value, successStatuses = successCodes, allowedCodes = suc
     (Object.hasOwn(value, "status") && !successStatuses.includes(value.status));
 }
 
-function getJson(endpoint,token,signal,readStatuses=[200],balanceReason) {
+function getJson(endpoint,token,signal,readStatuses=[200],balanceReason,validationProtocol) {
+  const auth = __ccaShared.validationHeaders(validationProtocol,token);
+  if (!auth) return Promise.resolve({});
   return __ccaShared.pinnedJsonRequest(require,endpoint,{
-    headers:{authorization:"Bearer "+token,accept:"application/json",
+    headers:{...auth,accept:"application/json",
       ...(balanceReason && __ccaShared.balanceHeaders("codex",balanceReason))},
     signal,statuses:readStatuses,allowLocal:endpoint.protocol==="http:",
     lookup:endpoint.protocol==="https:" ? pinLookup : undefined,
   }).catch(()=>({}));
 }
 
-function validatedKey(result, format) {
+function validatedKey(result, format, validationProtocol) {
   const code = result.data?.code;
   const errorCode = result.data?.error?.code;
   if (result.code === 401) {
@@ -141,9 +143,11 @@ function validatedKey(result, format) {
     return format !== "newApiTokenUsage" && code === "API_KEY_EXPIRED" && errorCode == null
       ? "invalid" : "unknown";
   }
-  if (result.code === 200 && !errorEnvelope(result.data) && Array.isArray(result.data.data) &&
-      result.data.data.length && result.data.data.every(m => typeof m?.id === "string" && m.id.trim())) {
-    return "valid";
+  if (result.code === 200 && !errorEnvelope(result.data)) {
+    const rows = __ccaShared.validationRows(result.data, validationProtocol);
+    if (Array.isArray(rows) && rows.length && rows.every(m => typeof m?.id === "string" && m.id.trim())) {
+      return "valid";
+    }
   }
   return "unknown";
 }
@@ -818,6 +822,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
   const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
   const verification = __ccaShared.createRouteVerifier("codex", rawPolicy.balanceHelper, require, process.platform);
   const validation = allowedUrl(rawPolicy.validation, fixture);
+  const validationProtocol = rawPolicy.validationProtocol;
   const modelOrigin = rawPolicy.managedModelDiscovery && __ccaShared.modelOrigin(validation.href);
   const allowLocal = rawPolicy.allowCustomEndpoints === true || rawPolicy.routeSwitch?.allowCustomEndpoints === true;
   let reloadRequired=false;
@@ -894,7 +899,8 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
   }
   let editGroups;
   if (!fixture && modelOrigin) {
-    const router = __ccaShared.createModelRouter(require,"codex",require("electron"),modelRequest,validation.href,brandName);
+    const router = __ccaShared.createModelRouter(require,"codex",require("electron"),modelRequest,
+      {url:validation.href,validationProtocol},brandName);
     let local;
     try { local = getLocalConnection(); } catch { /* Native picker remains available. */ }
     async function current() {
@@ -971,7 +977,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
     .update(scoped.baseUrl).update("\0").update(scoped.token ?? "").digest("hex");
   const readStatuses = format === "sub2ApiUsage" ? [200, 401, 403, 429] : [200, 401, 403];
   const probeKey = async (token, signal) =>
-    validatedKey(await getJson(validation, token, signal, readStatuses), format);
+    validatedKey(await getJson(validation, token, signal, readStatuses, undefined, validationProtocol), format, validationProtocol);
   const readBalance = (token, signal, reason) => getJson(balance, token, signal, [200], reason);
   const confirmKeyRejection = async (token, signal, reason = "auto") =>
     (await readBalance(token, signal, reason)).code === 401 ? "invalid" : "unknown";

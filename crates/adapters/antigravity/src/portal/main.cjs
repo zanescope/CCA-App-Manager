@@ -455,7 +455,7 @@ function createRuntime(deps) {
   }
 
   const router = __ccaShared.createModelRouter(require, 'antigravity', electron, deps.fetchModels,
-    config.modelEndpoint, config.brandName);
+    {url:config.modelEndpoint, validationProtocol:config.validationProtocol}, config.brandName);
   const catalogs = new WeakMap();
   const unavailable = new WeakSet();
   let requestedModel, installedModel, modelNotice;

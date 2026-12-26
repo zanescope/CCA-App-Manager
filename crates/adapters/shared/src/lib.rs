@@ -140,6 +140,16 @@ pub fn valid_helper(exe: &str, digest: &str) -> bool {
     balance_helper::valid(exe, digest)
 }
 
+/// The declared authentication belongs to a compiled model endpoint. Legacy
+/// configs omit the field entirely and keep their default Bearer contract.
+pub fn valid_model_auth(endpoint: Option<&str>, protocol: Option<&str>) -> bool {
+    match protocol {
+        None => true,
+        Some("openai" | "anthropic" | "anthropic-bearer" | "gemini") => endpoint.is_some(),
+        Some(_) => false,
+    }
+}
+
 pub fn valid_color(value: &str) -> bool {
     value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }

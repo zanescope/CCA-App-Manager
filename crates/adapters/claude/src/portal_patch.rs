@@ -80,6 +80,8 @@ pub struct ClaudePortalWebAction {
 pub struct ClaudePortalConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_protocol: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_custom_endpoints: bool,
     /// Native plugin path and SHA-256, only supplied by the native installer.
@@ -204,7 +206,14 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
         let url = validate_https_website_url(&action.url)?;
         actions.push(ClaudePortalWebAction { id, label, url });
     }
+    if !adapter_shared::valid_model_auth(
+        config.model_endpoint.as_deref(),
+        config.validation_protocol.as_deref(),
+    ) {
+        return Err(ClaudeError::InvalidPack("模型端点或认证协议无效。".into()));
+    }
     Ok(ClaudePortalConfig {
+        validation_protocol: config.validation_protocol.clone(),
         model_endpoint: config
             .model_endpoint
             .as_deref()
@@ -743,10 +752,28 @@ mod tests {
     }
 
     #[test]
+    fn model_auth_roundtrips_without_changing_legacy_config() {
+        let raw = serde_json::json!({
+            "brandName":"Fixture", "allowModeRelaunch":true, "websiteUrl":null,
+        });
+        let read = |raw| serde_json::from_value::<ClaudePortalConfig>(raw).unwrap();
+        let mut json = serde_json::to_value(read(raw)).unwrap();
+        assert!(json.get("validationProtocol").is_none());
+        json["validationProtocol"] = "anthropic-bearer".into();
+        assert!(validate_config(&read(json.clone())).is_err());
+        json["modelEndpoint"] = "https://api.example.com/v1/models".into();
+        let config = validate_config(&read(json.clone())).unwrap();
+        assert_eq!(serde_json::to_value(config).unwrap(), json);
+        json["validationProtocol"] = "unknown".into();
+        assert!(validate_config(&read(json)).is_err());
+    }
+
+    #[test]
     fn discovers_hash_independent_claude_surfaces_and_patches_launcher_and_preload_idempotently() {
         let original = mock_claude_18_asar();
         let cfg = ClaudePortalConfig {
             model_endpoint: None,
+            validation_protocol: None,
             allow_custom_endpoints: false,
             balance_helper: Some((
                 format!("C:/fixture/portal-{}.node", "a".repeat(64)),
@@ -887,6 +914,7 @@ mod tests {
         ] {
             let cfg = ClaudePortalConfig {
                 model_endpoint: None,
+                validation_protocol: None,
                 allow_custom_endpoints: false,
                 balance_helper: None,
                 brand_name: "CCA Claude".into(),
@@ -910,6 +938,7 @@ mod tests {
 
         let cfg = ClaudePortalConfig {
             model_endpoint: None,
+            validation_protocol: None,
             allow_custom_endpoints: false,
             balance_helper: None,
             brand_name: "CCA Claude".into(),

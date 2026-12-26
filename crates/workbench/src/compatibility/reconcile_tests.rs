@@ -39,6 +39,7 @@ impl PluginHost for Host<'_> {
             crate::AntigravityPortalConfig {
                 brand_name: "Demo Portal".into(),
                 model_endpoint: None,
+                validation_protocol: None,
                 allow_custom_endpoints: false,
                 route_state_path: self
                     .0

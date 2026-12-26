@@ -154,6 +154,7 @@ impl OperationCoordinator {
         let config = ClaudePortalConfig {
             balance_helper: extras.balance_helper,
             model_endpoint: None,
+            validation_protocol: None,
             allow_custom_endpoints: false,
             brand_name: brand_name.trim().to_string(),
             website_url,

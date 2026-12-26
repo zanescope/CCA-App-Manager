@@ -81,6 +81,8 @@ pub struct AccountSidebarPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     balance_helper: Option<(String, String)>,
     validation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validation_protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     balance_cooldown_ms: Option<u64>,
     validation_cooldown_ms: u64,
@@ -250,6 +252,7 @@ impl AccountSidebarPolicy {
             allow_custom_endpoints: false,
             balance: balance.as_ref().map(|(url, _)| url.to_string()),
             balance_helper: None,
+            validation_protocol: None,
             validation: validation.to_string(),
             balance_cooldown_ms: balance.map(|(_, cooldown)| cooldown),
             validation_cooldown_ms: u64::from(validation_cooldown_secs) * 1_000,
@@ -275,6 +278,7 @@ impl AccountSidebarPolicy {
             allow_custom_endpoints: false,
             balance: Some(format!("http://127.0.0.1:{port}/balance")),
             balance_helper: None,
+            validation_protocol: None,
             validation: format!("http://127.0.0.1:{port}/v1/models"),
             balance_cooldown_ms: Some(750),
             validation_cooldown_ms: 750,
@@ -326,6 +330,17 @@ impl AccountSidebarPolicy {
         self.managed_model_discovery = managed_model_discovery;
         self.allow_custom_endpoints = allow_custom_endpoints;
         self
+    }
+
+    pub fn with_validation_protocol(
+        mut self,
+        protocol: Option<String>,
+    ) -> Result<Self, SidebarError> {
+        if !adapter_shared::valid_model_auth(Some(&self.validation), protocol.as_deref()) {
+            return Err(SidebarError::Endpoint);
+        }
+        self.validation_protocol = protocol;
+        Ok(self)
     }
 
     pub fn with_windows_menu(mut self) -> Self {
@@ -1682,6 +1697,28 @@ mod tests {
         let policy = policy.with_windows_menu();
         assert!(policy.windows_menu);
         assert_ne!(policy.signature().unwrap(), original);
+    }
+
+    #[test]
+    fn model_auth_is_signed_and_omission_preserves_the_legacy_signature() {
+        let policy =
+            AccountSidebarPolicy::validation_only("https://api.example.test/v1/models", 18)
+                .unwrap();
+        let legacy = policy.signature().unwrap();
+        let configured = policy
+            .clone()
+            .with_validation_protocol(Some("anthropic".into()))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&configured).unwrap()["validationProtocol"],
+            "anthropic"
+        );
+        assert_ne!(configured.signature().unwrap(), legacy);
+        let reset = configured.with_validation_protocol(None).unwrap();
+        assert_eq!(reset.signature().unwrap(), legacy);
+        assert!(policy
+            .with_validation_protocol(Some("unknown".into()))
+            .is_err());
     }
 
     #[test]

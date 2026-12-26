@@ -371,6 +371,7 @@ impl OperationCoordinator {
         let config = AntigravityPortalConfig {
             brand_name: brand_name.trim().to_string(),
             model_endpoint: None,
+            validation_protocol: None,
             allow_custom_endpoints: false,
             route_state_path: route_state_path.display().to_string(),
             balance_endpoint_url,

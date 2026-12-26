@@ -280,13 +280,15 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
 }
 
 #[cfg(any(cca_client_portal, test))]
-fn managed_model_endpoint(connections: &ConnectionIpcState) -> Option<String> {
+fn managed_model_endpoint(connections: &ConnectionIpcState) -> (Option<String>, Option<String>) {
     let policy = &connections.account.policy;
-    policy
-        .validation
-        .as_ref()
-        .filter(|_| policy.managed_model_discovery)
-        .map(|endpoint| endpoint.url.clone())
+    match &policy.validation {
+        Some(endpoint) if policy.managed_model_discovery => (
+            Some(endpoint.url.clone()),
+            policy.validation_protocol.clone(),
+        ),
+        _ => (None, None),
+    }
 }
 
 #[cfg(any(cca_client_portal, test))]
@@ -316,9 +318,11 @@ fn antigravity_portal_config(
         .collect();
     // Offer the official subscription unconditionally. Only the native host
     // supplies portal settings, allowed links and the balance helper identity.
+    let (model_endpoint, validation_protocol) = managed_model_endpoint(connections);
     Ok(workbench::AntigravityPortalConfig {
         brand_name: portal.display_name.trim().to_owned(),
-        model_endpoint: managed_model_endpoint(connections),
+        model_endpoint,
+        validation_protocol,
         allow_custom_endpoints: flavor.allow_custom_endpoints,
         website_url,
         route_state_path: state
@@ -358,9 +362,11 @@ fn claude_portal_config(
         .collect();
     // Offer the official subscription unconditionally. Only the native host
     // supplies portal settings, allowed links and the balance helper identity.
+    let (model_endpoint, validation_protocol) = managed_model_endpoint(connections);
     Ok(workbench::ClaudePortalConfig {
         brand_name: portal.display_name.trim().to_owned(),
-        model_endpoint: managed_model_endpoint(connections),
+        model_endpoint,
+        validation_protocol,
         allow_custom_endpoints: flavor.allow_custom_endpoints,
         website_url,
         allow_mode_relaunch: true,

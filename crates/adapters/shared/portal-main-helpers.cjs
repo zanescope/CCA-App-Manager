@@ -674,24 +674,50 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       (protocol !== "genai" || id.startsWith("gemini-"));
   }
 
+  // Only the compiled endpoint chooses authentication. The desktop wire
+  // protocol filters model names but must never change how a key is sent.
+  function validationHeaders(declared, token) {
+    switch (declared) {
+      case undefined:
+      case "openai": return { Authorization: "Bearer " + token };
+      case "anthropic": return { "x-api-key": token, "anthropic-version": "2023-06-01" };
+      case "anthropic-bearer": return { Authorization: "Bearer " + token, "anthropic-version": "2023-06-01" };
+      case "gemini": return { "x-goog-api-key": token };
+      default: return null;
+    }
+  }
+
+  function validationRows(body, declared, limit = Infinity) {
+    if (declared !== "gemini") return body?.data;
+    if (!Array.isArray(body?.models) || body.models.length > limit) return null;
+    return body.models.map(row => ({
+      id: typeof row?.name === "string" ? row.name.replace(/^models\//,"") : undefined,
+      input_token_limit: row?.inputTokenLimit,
+      output_token_limit: row?.outputTokenLimit,
+    }));
+  }
+
   // Bound the decoded stream as well as Content-Length (chunking, gzip).
-  async function fetchModelRows(request, token, protocol, endpoint, load) {
+  async function fetchModelRows(request, token, protocol, endpoint, load, declared) {
+    const headers = validationHeaders(declared,token);
+    if (!headers) throw Error("discovery");
     const options = {
-      headers: { Authorization: "Bearer " + token }, redirect: "error",
+      headers, redirect: "error",
       signal: AbortSignal.timeout(protocol === "messages" ? 8000 : 4500),
     };
+    let body;
     if (!request) {
-      const {data} = await pinnedJsonRequest(load,endpoint,options);
-      if (!Array.isArray(data) || data.length > 2048) throw Error("discovery");
-      return modelRows(data,token,protocol);
+      body = await pinnedJsonRequest(load,endpoint,options);
+    } else {
+      const response = await request(endpoint,options);
+      const maxBytes = 1048576;
+      if (!response.ok || Number(response.headers?.get("content-length")) > maxBytes) {
+        await response.body?.cancel();
+        throw Error([401,403].includes(response.status) ? "denied" : "discovery");
+      }
+      body = await decodedJson(response.body,maxBytes);
     }
-    const response = await request(endpoint,options);
-    const maxBytes = 1048576;
-    if (!response.ok || Number(response.headers?.get("content-length")) > maxBytes) {
-      await response.body?.cancel();
-      throw Error([401,403].includes(response.status) ? "denied" : "discovery");
-    }
-    const {data} = await decodedJson(response.body,maxBytes);
+    const data = validationRows(body,declared,2048);
     if (!Array.isArray(data) || data.length > 2048) throw Error("discovery");
     return modelRows(data, token, protocol);
   }
@@ -732,7 +758,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return [...models.values()];
   }
 
-  function createModelDiscovery(loadModule, request, endpoint) {
+  function createModelDiscovery(loadModule, request, endpoint, declared) {
     const cache = new Map();
     const origin = modelOrigin(endpoint);
     return function discover(baseUrl, token, protocol) {
@@ -743,7 +769,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const previous = cache.get(id);
       if (previous && Date.now() < previous.expires) return previous.promise;
       const entry = { id, expires: Date.now() + 300000 };
-      entry.promise = fetchModelRows(request,token,protocol,endpoint,loadModule).catch(error =>
+      entry.promise = fetchModelRows(request,token,protocol,endpoint,loadModule,declared).catch(error =>
         Object.assign([],{reason:error?.message==="denied" ? "无访问权限" : "暂不可用"})).then(rows => {
         if (!rows.length) entry.expires = Date.now() + 15000;
         return rows;
@@ -799,8 +825,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   // Electron main only. Bind the encrypted group file to this client and
   // primary credential. Renderer IPC receives labels and IDs, never routes.
-  function createModelRouter(load, client, electron, request, endpoint, brandName) {
-    const discover = createModelDiscovery(load, request, endpoint);
+  function createModelRouter(load, client, electron, request, destination, brandName) {
+    const endpoint = typeof destination === "string" ? destination : destination?.url;
+    const discover = createModelDiscovery(load, request, endpoint, destination?.validationProtocol);
     const digest = value => load("node:crypto").createHash("sha256").update(value).digest("hex");
     const valid = validModelKey;
     const owner = route => digest(JSON.stringify([client,route.protocol,route.baseUrl,route.token]));
@@ -976,6 +1003,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
   }
 
   return Object.freeze({
+    validationHeaders, validationRows,
     fetchModelRows, mergeModelGroups, groupLabel, validModelKey, extraKeyLimit, effortLevels, fitsTargetWindow,
     localGatewayUrl, modelOrigin, isManagedBase, pinnedJsonRequest, registerIpc, replaceFile, money, amountText,
     createModelDiscovery,

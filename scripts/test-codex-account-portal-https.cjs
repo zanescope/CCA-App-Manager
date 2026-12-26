@@ -79,7 +79,7 @@ async function fixture(t, { separateBalanceOrigin = false } = {}) {
 
   function client({
     serverHost = host, trustFixture = true, timeout = AbortSignal.timeout,
-    balanceFormat, allowModelKeyOnBalanceOrigin, webActions, validationOnly = false,
+    balanceFormat, allowModelKeyOnBalanceOrigin, webActions, validationOnly = false, validationProtocol,
   } = {}) {
     const origin = `https://${serverHost}:${server.address().port}`;
     const balanceOrigin = balanceServer ? `https://${serverHost}:${balanceServer.address().port}` : origin;
@@ -151,7 +151,7 @@ async function fixture(t, { separateBalanceOrigin = false } = {}) {
     });
     module.exports.install(() => connection, {
       ...(validationOnly ? {} : { balance: balanceOrigin + "/balance", balanceCooldownMs: 1000 }),
-      validation: origin + "/v1/models", validationCooldownMs: 60_000,
+      validation: origin + "/v1/models", validationCooldownMs: 60_000, validationProtocol,
       balanceFormat, allowModelKeyOnBalanceOrigin, webActions,
     });
     function openWindow() {
@@ -821,6 +821,103 @@ test("a displayed amount expires with privacy changes, reconnection and key chan
   sidebar.provider.experimental_bearer_token = secondKey;
   assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
   assert.equal(requests.length, 2);
+});
+
+const validationCases = [
+  [undefined, { authorization: "Bearer " + firstKey }],
+  ["openai", { authorization: "Bearer " + firstKey }],
+  ["anthropic", { "x-api-key": firstKey, "anthropic-version": "2023-06-01" }],
+  ["anthropic-bearer", { authorization: "Bearer " + firstKey, "anthropic-version": "2023-06-01" }],
+  ["gemini", { "x-goog-api-key": firstKey }],
+];
+function validationHeaders(headers) {
+  const allowed = ["authorization", "x-api-key", "x-goog-api-key", "anthropic-version"];
+  return Object.fromEntries(Object.entries(headers).map(([k,v]) => [k.toLowerCase(),v]).filter(([k]) => allowed.includes(k)));
+}
+const validationPayload = protocol => protocol === "gemini"
+  ? { models: [{ name: "models/gemini-5", inputTokenLimit: 32768 }] }
+  : { data: [{ id: "gemini-5" }] };
+
+test("validation-only and homepage rechecks send the single declared authentication to the compiled URL", async t => {
+  const { client, requests, opened, wire } = await fixture(t);
+  const homepage = "https://account.example.test/";
+  for (const [validationProtocol, expected] of validationCases) {
+    const sidebar = client({ validationOnly: true, validationProtocol,
+      webActions: [{ id: "homepage", label: "访问官网", url: homepage }] });
+    const seen = [];
+    const start = requests.length;
+    wire.respond = (req,res) => {
+      seen.push(validationHeaders(req.headers));
+      if (seen.length === 1) json(res, validationPayload(validationProtocol));
+      else json(res, invalidApiKey, 401);
+    };
+    assert.deepEqual(await sidebar.read(), status("valid"));
+    sidebar.advance(60_000);
+    assert.deepEqual(await sidebar.read(), { ...status("invalid"), homepageAvailable: true });
+    assert.equal(await sidebar.read("open-link", "homepage"), true);
+    assert.deepEqual(seen, [expected, expected, expected]);
+    assert.deepEqual(requests.slice(start).map(r=>[r.method,r.url]), Array(3).fill(["GET","/v1/models"]));
+  }
+  assert.deepEqual(opened, Array(validationCases.length).fill(homepage));
+  const count = requests.length;
+  assert.deepEqual(await client({ validationOnly:true, validationProtocol:"unknown" }).read(), status("unknown"));
+  assert.equal(requests.length,count);
+});
+
+test("discovery authenticates the model endpoint independently from all three desktop wire protocols", async () => {
+  const { createModelDiscovery, createModelRouter } = require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const origin = "https://synthetic.example", endpoint = origin + "/v1/models";
+  for (const [validationProtocol, expected] of validationCases) {
+    for (const protocol of ["responses","messages","openai","genai"]) {
+      const calls = [];
+      const discover = createModelDiscovery(require, async (url, init) => {
+        calls.push([url,validationHeaders(init.headers)]);
+        return Response.json(validationPayload(validationProtocol));
+      }, endpoint, validationProtocol);
+      const rows = await discover(origin, firstKey, protocol);
+      assert.deepEqual(calls, [[endpoint,expected]]);
+      assert.deepEqual(rows.map(r=>r.id), ["gemini-5"]);
+      if (validationProtocol === "gemini") assert.equal(rows[0].context,32768);
+      assert.equal(JSON.stringify(rows).includes(firstKey),false);
+    }
+    for (const [client, protocol] of [["codex","responses"],["claude","messages"],["antigravity","genai"]]) {
+      const calls = [];
+      const router = createModelRouter(require, client, null, async (url, init) => {
+        calls.push([url,validationHeaders(init.headers)]);
+        return Response.json(validationPayload(validationProtocol));
+      }, { url:endpoint, validationProtocol });
+      const route = {baseUrl:origin, token:firstKey, protocol};
+      const catalog = await router.active(route);
+      assert.deepEqual([...catalog.routes.keys()], ["gemini-5"]);
+      assert.deepEqual(calls, [[endpoint,expected]]);
+    }
+  }
+  for (const validationProtocol of ["gemini","unknown"]) {
+    let count = 0;
+    const discover = createModelDiscovery(require, async () => {
+      ++count;
+      return Response.json(validationPayload("openai"));
+    }, endpoint, validationProtocol);
+    assert.equal((await discover(origin,firstKey,"responses")).length,0);
+    assert.equal(count,validationProtocol === "gemini" ? 1 : 0);
+  }
+});
+
+test("a separate balance contract never inherits the authentication of the validation endpoint", async t => {
+  const { client, wire } = await fixture(t);
+  for (const [validationProtocol, expected] of validationCases) {
+    const seen = [];
+    wire.respond = (req,res) => {
+      seen.push([req.url,validationHeaders(req.headers)]);
+      if (req.url === "/balance") json(res, invalidApiKey, 401);
+      else json(res, validationPayload(validationProtocol));
+    };
+    assert.deepEqual(await client({validationProtocol}).read(), status("valid"));
+    assert.deepEqual(seen, [
+      ["/balance", {authorization:"Bearer " + firstKey}],
+      ["/v1/models", expected],
+    ]);
+  }
 });
 
 test("validation-only sidebars use one scoped endpoint and discard stale route evidence", async t => {

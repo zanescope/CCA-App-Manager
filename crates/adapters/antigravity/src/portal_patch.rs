@@ -62,6 +62,8 @@ pub struct AntigravityPortalConfig {
     pub brand_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_protocol: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_custom_endpoints: bool,
     pub route_state_path: String,
@@ -440,6 +442,14 @@ fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
     if let Some(url) = &config.balance_endpoint_url {
         crate::gateway::validate_https_endpoint(url)?;
     }
+    if !adapter_shared::valid_model_auth(
+        config.model_endpoint.as_deref(),
+        config.validation_protocol.as_deref(),
+    ) {
+        return Err(AntigravityError::InvalidGatewayConfig(
+            "模型端点或认证协议无效。".into(),
+        ));
+    }
     if let Some(url) = &config.model_endpoint {
         crate::gateway::validate_https_endpoint(url)?;
     }
@@ -740,6 +750,7 @@ mod tests {
         AntigravityPortalConfig {
             brand_name: "CCA Portal".into(),
             model_endpoint: None,
+            validation_protocol: None,
             allow_custom_endpoints: false,
             route_state_path: "C:/Users/test/.cca/ag-route.json".into(),
             balance_endpoint_url: Some("https://api.example.com/v1/usage".into()),
@@ -750,6 +761,21 @@ mod tests {
             theme_accent: None,
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn model_auth_roundtrips_without_changing_legacy_config() {
+        let mut json = serde_json::to_value(sample_config()).unwrap();
+        assert!(json.get("validationProtocol").is_none());
+        json["validationProtocol"] = "gemini".into();
+        let read = |raw| serde_json::from_value::<AntigravityPortalConfig>(raw).unwrap();
+        assert!(validate_config(&read(json.clone())).is_err());
+        json["modelEndpoint"] = "https://api.example.com/v1/models".into();
+        let config = read(json.clone());
+        validate_config(&config).unwrap();
+        assert_eq!(serde_json::to_value(config).unwrap(), json);
+        json["validationProtocol"] = "unknown".into();
+        assert!(validate_config(&read(json)).is_err());
     }
 
     fn mock_antigravity_238_asar(extra_preload_tail: &str) -> Vec<u8> {

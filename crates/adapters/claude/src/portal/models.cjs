@@ -2,7 +2,7 @@
 
 // Windows managed profiles only. This bridge lives in the main process.
 // The native picker owns the selected model, transcript, compaction and retries.
-const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,modelEndpoint,brandName,schema}) => {
+const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,modelEndpoint,validationProtocol,brandName,schema}) => {
   const {createModelRouter,validModelKey:valid,modelOrigin,isManagedBase} = __CCA_PORTAL_MAIN_HELPERS__;
   const origin = modelOrigin(modelEndpoint);
   const pinned = url => isManagedBase(url,origin);
@@ -10,7 +10,8 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     /^(gpt|gemini|claude)-(?:[a-z0-9]+[.-])*[a-z0-9]+$/i.exec(id)?.[1].toLowerCase();
   const bare = id => typeof id === "string" ? id.replace(/\[1m\]$/i, "") : "";
   const label = id => id.split("-").map(s => s === "gpt" ? "GPT" : s[0].toUpperCase()+s.slice(1)).join(" ");
-  const router = createModelRouter(require,"claude",{app:{getPath:root},safeStorage:storage},request,modelEndpoint,brandName);
+  const router = createModelRouter(require,"claude",{app:{getPath:root},safeStorage:storage},request,
+    {url:modelEndpoint,validationProtocol},brandName);
   const scope = token => ({token,baseUrl:origin,protocol:"messages"});
   let active, loading, generation=0;
   function schemaBase() {

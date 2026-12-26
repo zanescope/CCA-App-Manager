@@ -144,6 +144,7 @@ pub(crate) fn installation_policy(
             policy.managed_model_discovery,
             endpoints.allow_custom_endpoints,
         )
+        .with_validation_protocol(policy.validation_protocol.clone())?
         .with_web_actions(web_actions)?
         .with_balance_helper(crate::commands::pinned_balance_helper(connections)?);
     let badge_icon = portal
