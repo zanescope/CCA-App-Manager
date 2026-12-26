@@ -44,7 +44,7 @@ fn bytes(path: &Path) -> Result<Vec<u8>, WorkbenchError> {
     Ok(data)
 }
 
-fn restore_pack(
+pub(super) fn restore_pack(
     coord: &OperationCoordinator,
     app: TargetApp,
     snapshot: &CustomSnapshot,

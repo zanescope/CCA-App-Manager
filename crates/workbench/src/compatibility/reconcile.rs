@@ -194,8 +194,7 @@ impl RunState {
                     Ok(written) => changed |= written,
                     Err(_) => {
                         status.match_kind = "unknown".into();
-                        status.message =
-                            Some("无法安全识别当前安装或本地记录，请重新扫描。".into());
+                        status.explain("无法安全识别当前安装或本地记录，请重新扫描。");
                     }
                 }
             } else {
@@ -325,10 +324,20 @@ impl RunState {
             status.message = Some("无法唯一识别插件入口，请保留原文件并等待适配。".into());
         }
         let newer = |old: &str| compare_dotted_versions(version, old) == Some(Ordering::Greater);
-        let custom = intent.custom_language.as_ref().filter(|old| newer(old));
+        let custom = intent
+            .custom_language
+            .as_ref()
+            .filter(|old| policy.localization && (old.as_str() == version || newer(old)));
+        // Validate the referenced snapshot before cooldown, busy or paused
+        // returns. Existence alone does not establish its digest, app or locale.
+        // The transactional planner repeats the read under the mutation lock.
+        let snapshot = custom
+            .and(intent.custom_snapshot.as_ref())
+            .filter(|snapshot| language::restore_pack(coord, app, snapshot).is_ok());
         let custom_choice =
             custom
-                .zip(intent.custom_snapshot.as_ref())
+                .filter(|old| newer(old))
+                .zip(snapshot)
                 .map(|(version, snapshot)| Language {
                     version: version.clone(),
                     locale: snapshot.locale,
@@ -338,7 +347,7 @@ impl RunState {
                 });
         // A historical version alone cannot authorize switching to a built-in
         // pack. Leave that wish intact while allowing independent plugin work.
-        if policy.localization && custom.is_some() && custom_choice.is_none() {
+        if custom.is_some() && snapshot.is_none() {
             status.localization = "deferred".into();
             status.message = Some(language::UNAVAILABLE.into());
         }
@@ -515,7 +524,7 @@ impl RunState {
                 }
                 Err(error) => {
                     status.plugin = failed_state(&error).into();
-                    status.message = Some("插件恢复未完成，已保留其他已成功的操作。".into());
+                    status.explain("插件恢复未完成，已保留其他已成功的操作。");
                     self.retry.insert(app, (stamp, Instant::now()));
                     return Ok(changed);
                 }
@@ -592,6 +601,14 @@ pub(super) fn trusted_for_recovery(baseline: &electron_state::BaselineClassifica
 }
 
 impl ClientCompatibility {
+    // The renderer uses this message to present both explicit replacement
+    // choices. A plugin's separate status must not hide the language action.
+    fn explain(&mut self, reason: &str) {
+        if self.message.as_deref() != Some(language::UNAVAILABLE) {
+            self.message = Some(reason.into());
+        }
+    }
+
     fn defer(&mut self, language: bool, plugin: bool, reason: &str) {
         if language {
             self.localization = "deferred".into();
@@ -599,7 +616,7 @@ impl ClientCompatibility {
         if plugin {
             self.plugin = "deferred".into();
         }
-        self.message = Some(reason.into());
+        self.explain(reason);
     }
 }
 

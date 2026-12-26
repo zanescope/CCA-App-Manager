@@ -157,6 +157,15 @@ impl Fixture {
     }
 
     fn inspect(&mut self, version: &str, active: bool) -> (bool, ClientCompatibility) {
+        self.inspect_with(version, active, Host)
+    }
+
+    fn inspect_with<'a, H: PluginHost>(
+        &'a mut self,
+        version: &str,
+        active: bool,
+        host: impl FnOnce(&'a OperationCoordinator) -> H,
+    ) -> (bool, ClientCompatibility) {
         let path = &self.target.primary_asar;
         let (marked, translated) =
             adapter_antigravity::inspect_antigravity_portal_state(path).unwrap();
@@ -182,7 +191,7 @@ impl Fixture {
         let run = Run {
             coordinator: &self.coord,
             process: &Processes(active),
-            plugins: &Host(&self.coord),
+            plugins: &host(&self.coord),
             feed: &self.feed,
             settings: preferences::settings(&self.coord, None, None).unwrap(),
         };
@@ -628,6 +637,100 @@ fn native_preparation_failure_commits_language_only_and_preserves_plugin_intent(
         adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
         (false, true)
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn unavailable_snapshot_keeps_both_actions_during_plugin_deferral_failure_and_cooldown() {
+    struct FailedInstall<'a>(Host<'a>);
+    impl PluginHost for FailedInstall<'_> {
+        fn enabled(&self, app: TargetApp) -> bool {
+            self.0.enabled(app)
+        }
+        fn recovery_plugin(
+            &self,
+            app: TargetApp,
+        ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+            self.0.recovery_plugin(app)
+        }
+        fn prepare_recovery(&self, _app: TargetApp, _path: &Path) -> Result<(), WorkbenchError> {
+            panic!("an invalid snapshot cannot start a composition")
+        }
+        fn finish_recovery(&self, _app: TargetApp) {
+            panic!("a failed install cannot be finalized")
+        }
+        fn install(&self, _app: TargetApp, _path: &Path) -> Result<(), WorkbenchError> {
+            Err(WorkbenchError::precondition("plugin fixture rejected"))
+        }
+    }
+
+    for damaged in [false, true] {
+        let mut f = Fixture::new();
+        f.localize();
+        f.install();
+        let key = preferences::key(&f.coord, &f.target).unwrap();
+        let cache = f.coord.shared_state.base_dir().join("custom-packs");
+        let pack = i18n_pack::builtin_pack(TargetApp::Antigravity, PackLocale::ZhCn).unwrap();
+        let cached = cache.join(format!(
+            "antigravity-{}.json",
+            pack.fingerprint_sha256().unwrap()
+        ));
+        if damaged {
+            let choice = f
+                .coord
+                .language_choice(
+                    &pack,
+                    BrandTitleMode::Hidden,
+                    false,
+                    Some(Path::new("unmounted")),
+                    "verified-override",
+                )
+                .unwrap();
+            f.coord.remember_compatibility(&f.target, choice);
+            fs::write(&cached, b"corrupt").unwrap();
+        } else {
+            preferences::update(&key, |intent: &mut Intent| {
+                intent.language = None;
+                intent.custom_language = Some("2.38.0".into());
+            })
+            .unwrap();
+        }
+        let before = fs::read(&key).unwrap();
+        let (changed, current) = f.inspect("2.38.0", false);
+        assert!(!changed, "{current:?}");
+        assert_eq!(current.message.as_deref(), Some(language::UNAVAILABLE));
+        assert_eq!(current.localization, "deferred");
+        f.upgrade("2.41.1");
+        let asar = fs::read(&f.target.primary_asar).unwrap();
+        let count = f.coord.audit_store.list().unwrap().len();
+        let verify = |(changed, status): (bool, ClientCompatibility), plugin: &str| {
+            assert!(!changed, "{status:?}");
+            assert_eq!(
+                status.message.as_deref(),
+                Some(language::UNAVAILABLE),
+                "{status:?}"
+            );
+            assert_eq!(status.localization, "deferred");
+            assert_eq!(status.plugin, plugin);
+        };
+        preferences::settings(&f.coord, Some(false), None).unwrap();
+        verify(f.inspect("2.41.1", false), "deferred");
+        preferences::settings(&f.coord, Some(true), None).unwrap();
+        verify(f.inspect("2.41.1", true), "deferred");
+        verify(
+            f.inspect_with("2.41.1", false, |coord| FailedInstall(Host(coord))),
+            "failed",
+        );
+        verify(f.inspect("2.41.1", false), "deferred");
+        assert_eq!(fs::read(&key).unwrap(), before);
+        assert_eq!(fs::read(&f.target.primary_asar).unwrap(), asar);
+        assert_eq!(f.coord.audit_store.list().unwrap().len(), count);
+        if damaged {
+            assert_eq!(fs::read(cached).unwrap(), b"corrupt");
+        } else {
+            assert!(!cache.exists());
+        }
+    }
 }
 
 #[cfg(windows)]
