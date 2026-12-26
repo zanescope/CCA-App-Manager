@@ -99,7 +99,7 @@ fn route(base_url: String, model: String) -> Option<ProviderProfile> {
     if base_url.len() > 2048 || model.trim().is_empty() || model.len() > 256 {
         return None;
     }
-    crate::profiles::endpoint_url(&base_url).ok()?;
+    crate::profiles::public_endpoint_url(&base_url).ok()?;
     Some(ProviderProfile {
         base_url,
         model,
@@ -329,6 +329,19 @@ fn desktop_profiles(dir: &Path) -> io::Result<Vec<ProviderProfile>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_reject_loopback_and_private_networks() {
+        for base in [
+            "http://localhost:80",
+            "https://localhost",
+            "https://[::1]",
+            "https://127.0.0.1",
+            "https://192.168.0.1",
+        ] {
+            assert!(route(base.into(), "demo".into()).is_none(), "{base}");
+        }
+    }
 
     #[test]
     fn codex_reads_only_the_selected_table_and_model() {

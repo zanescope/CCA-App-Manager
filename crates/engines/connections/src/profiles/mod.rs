@@ -200,6 +200,9 @@ pub fn provider(
 /// The native clients receive the supplied URL text. Reject spellings that a URL
 /// parser would silently repair before comparing its host with the build policy.
 pub(crate) fn endpoint_url(raw: &str) -> Result<url::Url, ProfileError> {
+    if let Some(local) = endpoint_policy::loopback_http(raw) {
+        return Ok(local);
+    }
     let invalid = || ProfileError::Invalid("base_url");
     let (scheme, remainder) = raw.split_once("://").ok_or_else(invalid)?;
     let authority = remainder.split('/').next().unwrap_or_default();
@@ -213,8 +216,24 @@ pub(crate) fn endpoint_url(raw: &str) -> Result<url::Url, ProfileError> {
         return Err(invalid());
     }
     let url = url::Url::parse(raw).map_err(|_| invalid())?;
-    if url.host().is_none() || url.query().is_some() || url.fragment().is_some() {
+    if url.host().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || authority.ends_with(':')
+        || url.port() == Some(0)
+    {
         return Err(invalid());
+    }
+    Ok(url)
+}
+
+pub(crate) fn public_endpoint_url(raw: &str) -> Result<url::Url, ProfileError> {
+    let url = endpoint_url(raw)?;
+    let authority = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next());
+    if url.scheme() != "https" || !authority.is_some_and(endpoint_policy::is_public_authority) {
+        return Err(ProfileError::Invalid("base_url"));
     }
     Ok(url)
 }
@@ -243,7 +262,12 @@ pub fn validate_provider_inputs(
     profile: &ProviderProfile,
     api_key: &str,
 ) -> Result<(), ProfileError> {
-    endpoint_url(&profile.base_url)?;
+    let url = endpoint_url(&profile.base_url)?;
+    // The host is separately protected in preview::public_host. Check the
+    // path even if the user elects to save after a failed verification.
+    if privacy_redact::endpoint_fields_contain_known_secret(&url, &[api_key]) {
+        return Err(ProfileError::Invalid("base_url"));
+    }
     if api_key.trim().is_empty() || api_key.chars().any(char::is_control) {
         return Err(ProfileError::Invalid("api_key"));
     }

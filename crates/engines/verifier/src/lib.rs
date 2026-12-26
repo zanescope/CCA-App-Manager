@@ -4,8 +4,8 @@
 //! - Remote endpoints MUST use `https://`; plaintext `http://` is permitted strictly for
 //!   local loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) so API keys are never transmitted
 //!   unencrypted over remote networks.
-//! - Default redirect policy is `Policy::none()` so `x-api-key`, `x-goog-api-key`, and
-//!   `Authorization` headers are NEVER leaked to cross-origin redirect targets.
+//! - Requests never redirect across origins. Local HTTP model lists may follow a
+//!   same-origin path-only 307, including a server adding a trailing slash.
 //! - Optional `RedirectMode::SameHttpsOrigin` permits only strictly identical HTTPS origins.
 //! - Gemini native keys are sent exclusively via `x-goog-api-key` header (never URL `?key=`).
 //! - User-supplied URLs and redirect targets cannot carry the submitted API key.
@@ -31,7 +31,9 @@ mod http;
 mod portal;
 pub use http::AuthMode;
 use http::{auth_headers, read_body, BodyError};
-pub use portal::{portal_models, probe_portal_account, PortalProbeKind, PortalProbeResult};
+pub use portal::{
+    local_portal_models, portal_models, probe_portal_account, PortalProbeKind, PortalProbeResult,
+};
 pub mod evidence;
 
 #[derive(Debug, thiserror::Error)]
@@ -65,7 +67,7 @@ pub enum ApiProtocol {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum RedirectMode {
-    /// Strictly forbid all HTTP 3xx redirects (default).
+    /// No HTTPS redirects. Local services permit same-origin 307 path changes.
     #[default]
     None,
     /// Allow up to 3 redirects strictly within the exact same HTTPS scheme, host, and port.
@@ -106,9 +108,21 @@ pub struct ModelsCheckReport {
     pub message: String,
 }
 
-fn validate_base_url(raw: &str) -> Result<&str> {
+fn validate_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let parsed = Url::parse(trimmed).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
+    let parsed = if let Some(url) = endpoint_policy::loopback_http(trimmed) {
+        url
+    } else {
+        if !trimmed
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        {
+            return Err(VerifierError::InvalidUrl(
+                "仅限 HTTPS 或本机回环 HTTP 地址".into(),
+            ));
+        }
+        Url::parse(trimmed).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?
+    };
     AddressPolicy::PublicHttpsOrLocalService
         .validate(&parsed)
         .map_err(|e| VerifierError::InvalidUrl(e.into()))?;
@@ -117,22 +131,25 @@ fn validate_base_url(raw: &str) -> Result<&str> {
             "接口根地址不得包含查询参数或锚点（密钥仅通过请求头传递）".into(),
         ));
     }
-    Ok(trimmed)
+    if parsed.scheme() == "http" {
+        return Ok(parsed.as_str().trim_end_matches('/').to_owned());
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Normalize base URL for OpenAI / Codex compatible endpoints (ensures trailing `/v1`).
 pub fn normalize_openai_base(raw: &str) -> Result<String> {
-    Ok(endpoint_policy::openai_base(validate_base_url(raw)?))
+    Ok(endpoint_policy::openai_base(&validate_base_url(raw)?))
 }
 
 /// Normalize base URL for Anthropic / Claude compatible endpoints (strips trailing `/v1`).
 pub fn normalize_anthropic_base(raw: &str) -> Result<String> {
-    Ok(endpoint_policy::without_v1(validate_base_url(raw)?).to_owned())
+    Ok(endpoint_policy::without_v1(&validate_base_url(raw)?).to_owned())
 }
 
 /// Normalize base URL for Gemini native endpoints (ensures trailing `/v1beta`).
 pub fn normalize_gemini_base(raw: &str) -> Result<String> {
-    Ok(endpoint_policy::gemini_base(validate_base_url(raw)?))
+    Ok(endpoint_policy::gemini_base(&validate_base_url(raw)?))
 }
 
 struct VerifyPolicy<'a> {
@@ -141,9 +158,36 @@ struct VerifyPolicy<'a> {
 }
 
 impl VerifyPolicy<'_> {
-    fn allows(&self, requested: &Url, next: &Url) -> bool {
-        self.mode == RedirectMode::SameHttpsOrigin
-            && http_transport::same_https_origin(requested, next)
+    fn allows(&self, requested: &Url, next: &Url, response: &reqwest::Response) -> bool {
+        let allowed = if requested.scheme() == "http" {
+            if response.status() != reqwest::StatusCode::TEMPORARY_REDIRECT
+                || next.origin() != requested.origin()
+                || next.query().is_some()
+                || next.fragment().is_some()
+            {
+                return false;
+            }
+            // Reject ambiguous absolute and network-path references even if
+            // WHATWG URL normalization would happen to produce the same host.
+            let Some(raw) = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+            else {
+                return false;
+            };
+            if raw.starts_with("//") {
+                endpoint_policy::loopback_http(&format!("http:{raw}")).is_some()
+            } else if raw.split('/').next().is_some_and(|s| s.contains(':')) {
+                endpoint_policy::loopback_http(raw).is_some()
+            } else {
+                !raw.contains('\\') && !raw.chars().any(char::is_control)
+            }
+        } else {
+            self.mode == RedirectMode::SameHttpsOrigin
+                && http_transport::same_https_origin(requested, next)
+        };
+        allowed
             && AddressPolicy::PublicHttpsOrLocalService
                 .validate(next)
                 .is_ok()
@@ -167,7 +211,9 @@ impl VerifyPolicy<'_> {
                 )
                 .await?;
             match http_transport::redirect_target(&resp) {
-                Some(next) if hop < MAX_REDIRECTS && self.allows(requested, &next) => url = next,
+                Some(next) if hop < MAX_REDIRECTS && self.allows(requested, &next, &resp) => {
+                    url = next
+                }
                 _ => return Ok(resp),
             }
         }
@@ -363,15 +409,7 @@ pub async fn verify_models_with_auth(
     }
 }
 
-async fn verify(
-    raw_base_url: &str,
-    api_key: &str,
-    protocol: ApiProtocol,
-    auth: AuthMode,
-    redirect_mode: RedirectMode,
-    pool: &PinnedClients,
-) -> Result<ModelsCheckReport> {
-    let key = api_key.trim();
+fn model_list_destination(raw_base_url: &str, key: &str, protocol: ApiProtocol) -> Result<Url> {
     if key.is_empty() {
         return Err(VerifierError::EmptyApiKey);
     }
@@ -391,10 +429,23 @@ async fn verify(
         ApiProtocol::Gemini => format!("{}/models", normalize_gemini_base(raw_base_url)?),
     };
 
-    let parsed_requested =
-        Url::parse(&requested_url).map_err(|e| VerifierError::InvalidUrl(e.to_string()))?;
-    let requested_url =
-        privacy_redact::sanitize_endpoint_url_for_audit_with_secrets(&requested_url, &[key]);
+    Url::parse(&requested_url).map_err(|e| VerifierError::InvalidUrl(e.to_string()))
+}
+
+async fn verify(
+    raw_base_url: &str,
+    api_key: &str,
+    protocol: ApiProtocol,
+    auth: AuthMode,
+    redirect_mode: RedirectMode,
+    pool: &PinnedClients,
+) -> Result<ModelsCheckReport> {
+    let key = api_key.trim();
+    let parsed_requested = model_list_destination(raw_base_url, key, protocol)?;
+    let requested_url = privacy_redact::sanitize_endpoint_url_for_audit_with_secrets(
+        parsed_requested.as_str(),
+        &[key],
+    );
     let headers = auth_headers(protocol, key, auth)
         .map_err(|_| VerifierError::InvalidUrl("鉴权信息包含无效字符".into()))?;
     let started = Instant::now();
@@ -718,6 +769,125 @@ mod tests {
                 matches!(err, VerifierError::InvalidUrl(_)),
                 "expected InvalidUrl for remote http on {proto:?}, got: {err}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_portal_lists_use_saved_protocol_and_keep_balance_offline() {
+        for (protocol, path, expected_header, envelope) in [
+            (
+                ApiProtocol::OpenAi,
+                "/v1/models",
+                "authorization: bearer local",
+                r#"{"data":[{"id":"demo"}]}"#,
+            ),
+            (
+                ApiProtocol::Anthropic,
+                "/v1/models",
+                "authorization: bearer local",
+                r#"{"data":[{"id":"demo"}]}"#,
+            ),
+            (
+                ApiProtocol::Gemini,
+                "/v1beta/models",
+                "x-goog-api-key: local",
+                r#"{"models":[{"name":"models/demo"}]}"#,
+            ),
+        ] {
+            let body = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{envelope}", envelope.len());
+            let (base, reqs, server) = spawn_single_response_server(body.into_bytes());
+            assert_eq!(
+                portal_models(&base, "local").await.0,
+                PortalProbeResult::Unavailable
+            );
+            assert_eq!(
+                probe_portal_account(&base, "local", PortalProbeKind::Balance).await,
+                PortalProbeResult::Unavailable
+            );
+            assert_eq!(
+                local_portal_models(&base, "local", protocol).await,
+                (PortalProbeResult::KeyAccepted, vec!["demo".into()])
+            );
+            server.join().unwrap();
+            let request = reqs.lock().unwrap()[0].to_lowercase();
+            assert!(request.starts_with(&format!("get {path} ")));
+            assert!(request.contains(expected_header));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_models_follow_a_same_origin_307_but_never_a_changed_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut paths = vec![];
+            while paths.len() < 2 && Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0; 4096];
+                let mut n = 0;
+                while !buf[..n].windows(4).any(|end| end == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf[n..]).unwrap();
+                    assert_ne!(count, 0, "truncated local verification request");
+                    n += count;
+                }
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request
+                    .to_lowercase()
+                    .contains("authorization: bearer local"));
+                paths.push(request.split_whitespace().nth(1).unwrap().to_owned());
+                if paths.len() == 1 {
+                    stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/models/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    let body = r#"{"data":[{"id":"demo"}]}"#;
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                }
+            }
+            paths
+        });
+        let report = verify_models_zero_cost(&base, "local", ApiProtocol::OpenAi)
+            .await
+            .unwrap();
+        assert!(report.ok, "{}", report.message);
+        assert_eq!(handle.join().unwrap(), ["/v1/models", "/v1/models/"]);
+        for location in [
+            "http://127.0.0.1:9/v1/models",
+            "http://localhost/v1/models",
+            "/local/",
+        ] {
+            let redirect = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let (url, _, server) = spawn_single_response_server(redirect.into_bytes());
+            let report = verify_models_zero_cost(&url, "local", ApiProtocol::OpenAi)
+                .await
+                .unwrap();
+            assert_eq!(report.auth_evidence, AuthEvidence::RedirectBlocked);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn local_verification_blocks_non_literal_hosts_before_normalization() {
+        for raw in [
+            "http://127.1",
+            "http://127.0.0.2",
+            "http://2130706433",
+            "http://localhost.",
+            "http://[::ffff:127.0.0.1]",
+            "http://[0:0::1]",
+            "http://localhost:0",
+            "http://localhost:",
+            "http:localhost",
+            "http://%6cocalhost",
+        ] {
+            assert!(normalize_openai_base(raw).is_err(), "{raw}");
         }
     }
 

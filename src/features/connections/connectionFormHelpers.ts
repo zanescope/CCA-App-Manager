@@ -1,7 +1,7 @@
 import { slotNames } from "./ConnectionPreviewDetails";
 import { CONNECTION_CLIENT_NAMES, toDesktopProcessTarget } from "./clientIdentity";
 import type { ConnectionNotice } from "./PendingImportBanner";
-import { unsafePublicField } from "./routeValidation";
+import { isLocalGateway, routeOrigin, unsafePublicField } from "./routeValidation";
 import { operationError } from "./operationError";
 import {
   checkAppProcesses,
@@ -64,7 +64,8 @@ export function buildProviderSelection(params: {
 }): ProviderSelectionBuildResult {
   const { client, flavor, preset, activeRoute, key, reuseKey, selected, profileName } = params;
   if (!flavor || (!preset && !flavor.allowCustomEndpoints)) return { kind: "empty" };
-  const effectiveBaseUrl = (preset ? preset.baseUrl : activeRoute.baseUrl).trim();
+  const effectiveBaseUrl = (preset ? preset.baseUrl : activeRoute.baseUrl)
+    .trim().replace(/^https?:/i, (scheme) => scheme.toLowerCase());
   const effectiveModel = activeRoute.model.trim();
   if (!effectiveBaseUrl || !effectiveModel || (!key.trim() && !reuseKey)) {
     return { kind: "empty" };
@@ -81,6 +82,8 @@ export function buildProviderSelection(params: {
     subagentModel: activeRoute.subagentModel,
   };
   if (
+    !routeOrigin(effectiveBaseUrl) ||
+    (isLocalGateway(effectiveBaseUrl) && (!flavor.allowCustomEndpoints || Boolean(preset))) ||
     unsafePublicField("model", profileName, key) ||
     (["baseUrl", "model", "sonnetModel", "opusModel", "haikuModel", "subagentModel"] as const).some(
       (field) => unsafePublicField(field, publicValues[field] || "", key),
@@ -127,6 +130,7 @@ export function hasUnsavedProfileChanges(params: {
     !saved ||
     hasKey ||
     !reuseKey ||
+    (preset?.baseUrl ?? activeRoute.baseUrl).trim() !== saved.base_url ||
     (profileName.trim() !== "" && profileName.trim() !== selected.name) ||
     activeRoute.model.trim() !== saved.model ||
     (client === "antigravity" &&
@@ -167,7 +171,7 @@ export function getPreviewDisabledHint(params: {
   if (!hasEffectiveBaseUrl && !hasEffectiveModel && !hasKey) {
     return "请填写接口地址、默认模型与 API 密钥";
   }
-  if (!hasEffectiveBaseUrl) return "请填写 HTTPS 接口地址";
+  if (!hasEffectiveBaseUrl) return "请填写有效的接口地址";
   if (!hasEffectiveModel) return "请填写默认模型";
   if (!hasKey && !reuseKey) {
     return selected && syncEnabled ? "同步到其他客户端需重新输入 API 密钥" : "请输入 API 密钥";

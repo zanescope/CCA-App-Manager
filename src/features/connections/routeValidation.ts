@@ -38,15 +38,78 @@ export function balanceOrigin(value: string): string | null {
   return null;
 }
 
+const loopbackNames = ["127.0.0.1", "[::1]", "localhost"];
+
+function loopbackAuthority(authority: string, editing: boolean): boolean {
+  return loopbackNames.some((host) => {
+    if (authority === host || (editing && host.startsWith(authority))) return true;
+    if (!authority.startsWith(host + ":")) return false;
+    const port = authority.slice(host.length + 1);
+    return (editing && port === "") || (/^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535);
+  });
+}
+
+/** Inspect the literal host before URL turns e.g. 127.1 into 127.0.0.1. */
+export function routeOrigin(value: string): string | null {
+  const raw = value.trim();
+  if (/[?#\\\s]/.test(raw)) return null;
+  const match = /^(https?):\/\/([^/]+)/i.exec(raw);
+  if (!match || match[2].includes("@") || match[2].endsWith(":")) return null;
+  if (match[1].toLowerCase() === "http" && !loopbackAuthority(match[2], false)) return null;
+  try {
+    const url = new URL(raw);
+    return url.port !== "0" && !url.username && !url.password ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export function sameRouteOrigin(left: string, right: string): boolean {
+  const origin = routeOrigin(left);
+  return origin !== null && origin === routeOrigin(right);
+}
+
+export function isLocalGateway(value: string): boolean {
+  return routeOrigin(value)?.startsWith("http://") === true;
+}
+
+export function publicFieldContainsKey(field: keyof RouteFields, value: string, key: string): boolean {
+  const secret = key.trim();
+  if (!secret) return false;
+  // Only the three fixed loopback authorities can collide with a placeholder.
+  // Public hosts still require the full credential check.
+  const candidate = field === "baseUrl" && isLocalGateway(value)
+    ? value.trim().replace(/^http:\/\/[^/]+/i, "")
+    : value;
+  if (candidate.trim() === secret || (secret.length >= 4 && candidate.includes(secret))) return true;
+  if (field !== "baseUrl") return false;
+  try {
+    const path = new URL(value.trim()).pathname;
+    let decoded = path;
+    for (let i = 0; i <= 2; i++) {
+      if (secret.length < 3 ? decoded.split("/").includes(secret) : decoded.includes(secret)) return true;
+      decoded = decodeURIComponent(decoded);
+    }
+  } catch {
+    // A partial input may not be a URL yet. Submission requires routeOrigin.
+  }
+  return false;
+}
+
 export function unsafePublicField(field: keyof RouteFields, value: string, key: string): boolean {
   if (field === "wireProtocol") return false;
-  const secret = key.trim();
-  if (secret && (value.trim() === secret || (secret.length >= 4 && value.includes(secret)))) return true;
+  if (publicFieldContainsKey(field, value, key)) return true;
   if (hasEmbeddedCredential(value)) return true;
   if (field !== "baseUrl" || !value) return false;
-  const url = value.trim().toLowerCase();
-  if ("https://".startsWith(url)) return false;
-  if (!url.startsWith("https://") || /[?#\\\s]/.test(url)) return true;
+  const raw = value.trim();
+  const url = raw.toLowerCase();
+  if ("https://".startsWith(url) || "http://".startsWith(url)) return false;
+  if (/[?#\\\s]/.test(url)) return true;
+  if (url.startsWith("http://")) {
+    const rest = raw.slice(7);
+    return !loopbackAuthority(rest.split("/")[0], !rest.includes("/"));
+  }
+  if (!url.startsWith("https://")) return true;
   const authority = url.slice(8).split("/")[0];
   return authority.includes("@") || (!authority.startsWith("[") && /:\D/.test(authority));
 }

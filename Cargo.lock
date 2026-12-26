@@ -764,6 +764,7 @@ dependencies = [
  "fs-guard",
  "idna",
  "plist",
+ "privacy-redact",
  "ring",
  "rusqlite",
  "secret-service",

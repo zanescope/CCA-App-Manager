@@ -5,6 +5,26 @@ const publicFields = new Set([
 ]);
 const credential = /\b(?:sk[-_][\w-]{6,}|AIza[\w-]{8,}|gh[pousr]_[\w-]{16,}|eyJ[\w-]+\.eyJ[\w-]+\.)/i;
 
+// Match the native import boundary for literal addresses. DNS answers are
+// checked by the transport when the user explicitly verifies the route.
+function publicAddress(hostname: string): boolean {
+  if (hostname.startsWith("[")) {
+    const [a, b] = hostname.slice(1, -1).split(":").map((part) => parseInt(part || "0", 16));
+    return (a & 0xe000) === 0x2000 && !(a === 0x2001 && (b < 0x200 || b === 0xdb8))
+      && a !== 0x2002 && !(a === 0x3fff && b < 0x1000);
+  }
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return true;
+  const [a, b, c] = hostname.split(".").map(Number);
+  return !(
+    [0, 10, 127].includes(a) || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 88 && c === 99) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113) || hostname === "168.63.129.16"
+  );
+}
+
 function validEndpoint(value: string): boolean {
   if (value.length > 2048 || credential.test(value)) return false;
   // Inspect the spelling before URL normalizes credentials, dot segments or numeric hosts.
@@ -13,7 +33,7 @@ function validEndpoint(value: string): boolean {
   const { hostname, port } = new URL(value);
   if (port === "0" || hostname === "localhost" || hostname.endsWith(".localhost")) return false;
   if (hostname.startsWith(".") || hostname.endsWith(".") || hostname.includes("..")) return false;
-  return hostname.startsWith("[") || hostname === match[1].split(":")[0].toLowerCase();
+  return publicAddress(hostname) && (hostname.startsWith("[") || hostname === match[1].split(":")[0].toLowerCase());
 }
 
 function validModel(value: string): boolean {

@@ -5,6 +5,31 @@
 use std::net::{IpAddr, Ipv4Addr};
 use url::{Host, Url};
 
+/// Local HTTP is a manual profile capability, never an import or download
+/// capability. Check the source spelling before WHATWG normalizes numeric IPs.
+pub fn loopback_http(raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http")
+        || rest
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#'))
+    {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    let suffix = ["127.0.0.1", "[::1]", "localhost"]
+        .into_iter()
+        .find_map(|host| authority.strip_prefix(host))?;
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+    }
+    Url::parse(&format!("http://{rest}")).ok()
+}
+
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     !matches!(
@@ -119,6 +144,35 @@ pub fn openai_gateway(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_literal_loopback_and_decimal_effective_ports_round_trip() {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let bare = loopback_http(&format!(" HTTP://{host}/v1 ")).unwrap();
+            let port = loopback_http(&format!("http://{host}:80/v1")).unwrap();
+            assert_eq!(port, bare);
+            assert_eq!(loopback_http(port.as_str()).unwrap(), bare);
+            assert_eq!(bare.port_or_known_default(), Some(80));
+            for bad in [":", ":0", ":+80", ":65536", ":80@127.0.0.1", "."] {
+                assert!(loopback_http(&format!("http://{host}{bad}/v1")).is_none());
+            }
+        }
+        for host in [
+            "localhost.localdomain",
+            "2130706433",
+            "127.1",
+            "127.0.0.2",
+            "0x7f000001",
+            "[::ffff:127.0.0.1]",
+            "192.168.1.1",
+            "%6cocalhost",
+        ] {
+            assert!(
+                loopback_http(&format!("http://{host}/v1")).is_none(),
+                "{host}"
+            );
+        }
+    }
 
     #[test]
     fn authorities_use_the_transport_address_rules() {

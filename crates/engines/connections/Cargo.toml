@@ -11,6 +11,7 @@ chrono.workspace = true
 ts-rs.workspace = true
 fs-guard.workspace = true
 idna = "1"
+privacy-redact = { path = "../../foundation/privacy-redact" }
 ring.workspace = true
 rusqlite = { version = "0.39", features = ["backup", "bundled"] }
 serde.workspace = true

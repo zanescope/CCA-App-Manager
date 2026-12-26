@@ -33,7 +33,7 @@ fn is_tun_fake_ip_v4(ip: Ipv4Addr) -> bool {
 fn local_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(h)) => h.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     }
@@ -69,7 +69,11 @@ impl AddressPolicy {
 
     fn allows(self, local: bool, ip: IpAddr) -> bool {
         if local {
-            self == Self::PublicHttpsOrLocalService && ip.is_loopback()
+            self == Self::PublicHttpsOrLocalService
+                && match ip {
+                    IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+                    IpAddr::V6(v6) => v6.is_loopback(),
+                }
         } else {
             is_public_ip(ip)
         }
@@ -527,6 +531,14 @@ impl PinnedClients {
         read_timeout: Duration,
         single_attempt: bool,
     ) -> Result<Client, TransportError> {
+        if policy == AddressPolicy::PublicHttpsOrLocalService && url.domain() == Some("localhost") {
+            // macOS /etc/hosts includes fe80::1%lo0 next to ::1. Never dial
+            // it. A different link-local, public or LAN answer still fails.
+            addresses.retain(|addr| {
+                !matches!(addr, SocketAddr::V6(v6)
+                if v6.ip().segments() == [0xfe80, 0, 0, 0, 0, 0, 0, 1])
+            });
+        }
         addresses.sort_unstable();
         addresses.dedup();
         // Some TUN resolvers pair the supported Fake-IP A with a benchmarking
@@ -683,6 +695,37 @@ mod tests {
         assert!(pool
             .for_answers(local, &localhost, vec![good], READ_TIMEOUT, false)
             .is_err());
+    }
+
+    #[test]
+    fn localhost_filters_only_macos_link_local_and_rejects_rebinding() {
+        let pool = PinnedClients::default();
+        let localhost = Url::parse("http://localhost:80/").unwrap();
+        let connect = |answers| {
+            pool.for_answers(
+                AddressPolicy::PublicHttpsOrLocalService,
+                &localhost,
+                answers,
+                READ_TIMEOUT,
+                false,
+            )
+        };
+        let scoped = "[fe80::1%1]:80".parse().unwrap();
+        let v4 = "127.0.0.1:80".parse().unwrap();
+        let v6 = "[::1]:80".parse().unwrap();
+        assert!(connect(vec![v4, v6, scoped]).is_ok());
+        assert!(connect(vec![scoped]).is_err());
+        for other in [
+            "127.0.0.2:80",
+            "[fe80::2%1]:80",
+            "10.0.0.1:80",
+            "8.8.8.8:80",
+        ] {
+            assert!(
+                connect(vec![v4, other.parse().unwrap()]).is_err(),
+                "{other}"
+            );
+        }
     }
 
     #[test]

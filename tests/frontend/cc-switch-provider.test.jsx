@@ -83,6 +83,8 @@ test.each([
 });
 
 test.each([
+  "http://localhost:80", "https://127.0.0.1", "https://[::1]", "https://[::ffff:127.0.0.1]",
+  "https://192.168.0.1", "https://10.0.0.1", "https://169.254.169.254",
   "http://gateway.test", "https:///gateway.test", "https://user@host.test",
   "https://@host.test", "https://host.test?", "https://host.test/#", "https://host.test/?secret=x",
   "https://host.test/%2e%2e", "https://host.test/../api", "https://host.test/api/.",

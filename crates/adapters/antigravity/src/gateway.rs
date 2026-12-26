@@ -139,7 +139,11 @@ pub fn normalize_gateway_url(
     raw: &str,
     protocol: AntigravityGatewayWireProtocol,
 ) -> Result<String> {
-    let clean = validate_https_endpoint(raw)?;
+    let clean = if let Some(url) = endpoint_policy::loopback_http(raw) {
+        url.as_str().trim_end_matches('/').to_owned()
+    } else {
+        validate_https_endpoint(raw)?
+    };
     Ok(match protocol {
         AntigravityGatewayWireProtocol::OpenAi => endpoint_policy::openai_gateway(&clean),
         AntigravityGatewayWireProtocol::GenAi => endpoint_policy::genai_gateway(&clean).to_owned(),
@@ -294,6 +298,30 @@ mod tests {
         );
         assert_eq!(genai_env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"], "genai");
         assert!(!genai_env.contains_key("AGY_LLM_GATEWAY_MODELS"));
+    }
+
+    #[test]
+    fn local_gateway_preserves_both_protocols_and_explicit_origin() {
+        for (wire, expected) in [
+            (
+                AntigravityGatewayWireProtocol::OpenAi,
+                "http://[::1]:1234/v1",
+            ),
+            (AntigravityGatewayWireProtocol::GenAi, "http://[::1]:1234"),
+        ] {
+            let route = AntigravityGatewayRoute {
+                base_url: " HTTP://[::1]:1234/ ".into(),
+                wire_protocol: wire,
+                models: vec![],
+                tier_pro: None,
+                tier_flash: None,
+                tier_flash_lite: None,
+            };
+            let env = build_gateway_env_patch(&route, "1234").unwrap();
+            assert_eq!(env["AGY_LLM_GATEWAY_URL"], expected);
+            assert_eq!(env["AGY_LLM_GATEWAY_API_KEY"], "1234");
+            assert_eq!(env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"], wire.as_str());
+        }
     }
 
     #[test]

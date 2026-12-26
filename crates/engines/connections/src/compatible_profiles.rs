@@ -196,7 +196,7 @@ fn profile(row: &Row<'_>, client: Client) -> Option<ProviderProfile> {
     }
     let agy = client == Client::Antigravity;
     let base_url = text(0)?;
-    crate::profiles::endpoint_url(base_url).ok()?;
+    crate::profiles::public_endpoint_url(base_url).ok()?;
     let role = |i| {
         if agy {
             None

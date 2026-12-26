@@ -258,7 +258,7 @@ export function ProviderFields({
                 </div>
               )}
               <div className="field">
-                <label htmlFor="connection-url">HTTPS 接口地址</label>
+                <label htmlFor="connection-url">{baseUrlLocked ? "HTTPS 接口地址" : "接口地址"}</label>
                 <input
                   id="connection-url"
                   type="url"
@@ -276,6 +276,9 @@ export function ProviderFields({
                   placeholder={urlPlaceholder}
                   onChange={baseUrlLocked ? undefined : (e) => onField("baseUrl", e.target.value)}
                 />
+                {!baseUrlLocked && !privacyMode && /^http:/i.test(effectiveBaseUrl.trim()) && (
+                  <span className="hint">本机网关（余额不可用）。建议填写 127.0.0.1 或 [::1]，确保连接到指定服务。</span>
+                )}
               </div>
               <div className="field">
                 <label htmlFor="connection-model">默认模型</label>

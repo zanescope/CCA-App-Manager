@@ -134,6 +134,25 @@ fn segment_matches_secret(raw_seg: &str, dec_seg: &str, secret: &str, dec_secret
 /// Check a request destination before connecting. Redirect queries may be legitimate,
 /// so unlike audit redaction this compares their contents instead of dropping them.
 pub fn endpoint_contains_known_secret(url: &url::Url, secrets: &[&str]) -> bool {
+    // The authority of a local gateway is fixed. In particular a placeholder
+    // "local" must not be mistaken for a credential embedded in localhost.
+    let host = url.domain().filter(|host| *host != "localhost");
+    endpoint_fields_contain_known_secret(url, secrets)
+        || host.is_some_and(|host| {
+            secrets.iter().any(|secret| {
+                let secret = secret.trim();
+                if secret.len() < 3 {
+                    !secret.is_empty() && host.split('.').any(|s| s.eq_ignore_ascii_case(secret))
+                } else {
+                    host.contains(&secret.to_ascii_lowercase())
+                }
+            })
+        })
+}
+
+/// Compare only user-controlled credential, path, query and fragment fields.
+/// Profile previews independently redact public host labels.
+pub fn endpoint_fields_contain_known_secret(url: &url::Url, secrets: &[&str]) -> bool {
     secrets.iter().any(|secret| {
         let secret = secret.trim();
         if secret.is_empty() {
@@ -142,22 +161,22 @@ pub fn endpoint_contains_known_secret(url: &url::Url, secrets: &[&str]) -> bool 
         let decoded = percent_decode_lossy(secret);
         let matches =
             |raw: &str| segment_matches_secret(raw, &percent_decode_lossy(raw), secret, &decoded);
+        if matches(url.username())
+            || url.password().is_some_and(matches)
+            || url.fragment().is_some_and(matches)
+        {
+            return true;
+        }
         // Short local credentials must match a whole field. Never match a digit
         // in the loopback IP or port, or a letter inside an unrelated path.
         if secret.len() < 3 {
-            return url
-                .domain()
-                .is_some_and(|host| host.split('.').any(|s| s.eq_ignore_ascii_case(secret)))
-                || url.path().split('/').any(matches)
+            return url.path().split('/').any(matches)
                 || url
                     .query()
                     .is_some_and(|query| query.split(['&', '=']).any(matches));
         }
         // Match the entire path so a key containing a literal slash is detected too.
-        url.domain()
-            .is_some_and(|host| host.contains(&secret.to_ascii_lowercase()))
-            || matches(url.path())
-            || url.query().is_some_and(matches)
+        matches(url.path()) || url.query().is_some_and(matches)
     })
 }
 
@@ -1615,6 +1634,20 @@ pub fn sanitize_content_type(raw: &str, secrets: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn local_placeholders_never_match_the_loopback_authority() {
+        for key in ["local", "localhost", "1234"] {
+            let url = url::Url::parse("http://localhost:1234/v1").unwrap();
+            assert!(!endpoint_contains_known_secret(&url, &[key]));
+            for suffix in [format!("/{key}"), format!("?q={key}"), format!("#{key}")] {
+                assert!(endpoint_contains_known_secret(
+                    &url.join(&suffix).unwrap(),
+                    &[key]
+                ));
+            }
+        }
+    }
 
     #[test]
     fn destination_checks_distinguish_pasted_credentials_from_short_substrings() {

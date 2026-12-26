@@ -146,6 +146,6 @@ pub use tx_engine::{
 };
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{
-    portal_models, probe_portal_account, ApiProtocol, AuthEvidence, ModelsCheckReport,
-    PortalProbeKind, PortalProbeResult,
+    local_portal_models, portal_models, probe_portal_account, ApiProtocol, AuthEvidence,
+    ModelsCheckReport, PortalProbeKind, PortalProbeResult,
 };

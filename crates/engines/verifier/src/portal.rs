@@ -80,6 +80,66 @@ pub async fn portal_models(endpoint: &str, key: &str) -> (PortalProbeResult, Vec
     (result, names)
 }
 
+/// For a manual key submission or model picker only. The caller obtains the
+/// route from a saved slot and the protocol from the native client policy.
+pub async fn local_portal_models(
+    base: &str,
+    key: &str,
+    protocol: ApiProtocol,
+) -> (PortalProbeResult, Vec<String>) {
+    let unavailable = || (PortalProbeResult::Unavailable, Vec::new());
+    if endpoint_policy::loopback_http(base).is_none() || !key.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return unavailable();
+    }
+    let Ok(url) = super::model_list_destination(base, key, protocol) else {
+        return unavailable();
+    };
+    let auth = if protocol == ApiProtocol::Anthropic {
+        AuthMode::ClaudeBearer
+    } else {
+        AuthMode::ProtocolDefault
+    };
+    let Ok(headers) = auth_headers(protocol, key, auth) else {
+        return unavailable();
+    };
+    let policy = super::VerifyPolicy {
+        key,
+        mode: super::RedirectMode::None,
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let Ok(response) = policy.get(&url, headers, PinnedClients::shared()).await else {
+            return unavailable();
+        };
+        let status = response.status().as_u16();
+        if !matches!(status, 200 | 401 | 403)
+            || response
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_some_and(|value| !is_json(value))
+        {
+            return unavailable();
+        }
+        let Ok(bytes) = read_body(response, MAX_BODY_BYTES).await else {
+            return unavailable();
+        };
+        if status != 200 {
+            return (parse_key_rejection(&bytes, status), Vec::new());
+        }
+        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+            return unavailable();
+        };
+        if !models_from_json(protocol, &json, key).is_ok_and(|(count, _)| count > 0) {
+            return unavailable();
+        }
+        let mut names = Vec::new();
+        collect_protocol_models(&json, key, &mut names, protocol);
+        (PortalProbeResult::KeyAccepted, names)
+    })
+    .await
+    .unwrap_or_else(|_| unavailable())
+}
+
 async fn request(
     endpoint: &str,
     key: &str,
@@ -149,10 +209,29 @@ async fn request(
 }
 
 fn collect_models(json: &Value, key: &str, names: &mut Vec<String>) {
+    collect_protocol_models(json, key, names, ApiProtocol::OpenAi)
+}
+
+fn collect_protocol_models(
+    json: &Value,
+    key: &str,
+    names: &mut Vec<String>,
+    protocol: ApiProtocol,
+) {
     let mut seen = std::collections::HashSet::new();
-    for row in json["data"].as_array().into_iter().flatten() {
-        let Some(id) = row["id"].as_str().map(str::trim) else {
+    let (array, field) = if protocol == ApiProtocol::Gemini {
+        ("models", "name")
+    } else {
+        ("data", "id")
+    };
+    for row in json[array].as_array().into_iter().flatten() {
+        let Some(id) = row[field].as_str().map(str::trim) else {
             continue;
+        };
+        let id = if protocol == ApiProtocol::Gemini {
+            id.strip_prefix("models/").unwrap_or(id)
+        } else {
+            id
         };
         if id.is_empty()
             || id.len() > 256
