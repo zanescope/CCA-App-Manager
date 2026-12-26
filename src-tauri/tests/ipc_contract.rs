@@ -86,7 +86,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("list_managed_installations", ""),
     (
         "import_local_codex_archive",
-        "archivePath destRoot? expectedSha256? catalogVersion? expectedInstallRoot? autoRelocalize? acceptUnverifiedUpgrade? locale?",
+        "archivePath destRoot? expectedSha256? catalogVersion? expectedInstallRoot? autoRelocalize? acceptUnverifiedUpgrade? locale? deferRelocalize?",
     ),
     ("preview_uninstall_plan", "installId selection"),
     ("execute_uninstall_plan", "installId expectedPlan selection"),
@@ -102,7 +102,7 @@ const LEGACY: &[(&str, &str)] = &[
     ),
     (
         "fetch_catalog_manifest",
-        "manifestUrl expectedManifestSha256? mirrorPrefix?",
+        "manifestUrl expectedManifestSha256? mirrorPrefix? runtimeOnly?",
     ),
     (
         "download_and_stage_catalog_artifact",

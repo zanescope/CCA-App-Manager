@@ -22,6 +22,16 @@ fn pending(view: &tauri::WebviewWindow<MockRuntime>) -> Value {
 fn local_route_is_manual_only_even_if_a_link_references_a_saved_slot() {
     let f = Fixture::new();
     let (app, view) = f.open_with_policy(&[], true);
+    let state = app.state::<ConnectionIpcState>();
+    // Exercise the compatibility parser itself. An opted-out handler would
+    // reject even the positive control before looking at the endpoint.
+    invoke(
+        &view,
+        "set_cc_switch_import_enabled",
+        json!({"enabled":true}),
+    )
+    .unwrap();
+    assert_eq!(receive(&app, &view, COMPATIBLE)["kind"], "provider");
     for authority in [
         "http%3A%2F%2Flocalhost",
         "https%3A%2F%2F127.0.0.1",
@@ -29,11 +39,26 @@ fn local_route_is_manual_only_even_if_a_link_references_a_saved_slot() {
     ] {
         let url = format!("cca://import?app=codex&baseUrl={authority}%2Fv1&model=demo");
         assert_eq!(receive(&app, &view, &url)["kind"], "rejected");
+        let rejected = pending(&view);
         let url = format!(
             "cca://v1/import?resource=provider&app=codex&endpoint={authority}%2Fv1&model=demo"
         );
-        assert_eq!(receive(&app, &view, &url)["kind"], "rejected");
+        // Unlike a native import, malformed compatibility links are ignored
+        // entirely. They must not even replace the pending rejection notice.
+        for raw in [fixture_uri(&url), url.replacen("cca:", "ccswitch:", 1)] {
+            assert!(!state.receive_connection_link(&raw));
+            let current = pending(&view);
+            assert_eq!(current["kind"], "rejected");
+            assert_eq!(current, rejected);
+            assert!(import_preview(&view, &current, Some(KEY)).is_err());
+        }
     }
+    assert!(f.memory.values.lock().unwrap().is_empty());
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), f.auth);
+    assert_eq!(
+        fs::read(f.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
     let selection = json!({"kind":"provider","baseUrl":" HTTP://localhost:80/v1 ","model":"demo","apiKey":"local"});
     let initial = preview(&view, selection);
     assert_eq!(initial["providerHost"], "localhost");
