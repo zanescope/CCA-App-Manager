@@ -22,8 +22,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AntigravityError, Result};
 
-#[path = "../../shared/balance_helper.rs"]
-mod balance_helper;
 #[path = "../../shared/portal_compat.rs"]
 mod portal_compat;
 #[path = "../../shared/portal_menu.rs"]
@@ -88,35 +86,23 @@ pub struct AntigravityPortalPatchPlan {
     pub touched_entries: Vec<String>,
 }
 
+const PORTAL_MARKER: adapter_shared::Sentinel<'static> = adapter_shared::Sentinel {
+    begin: CCA_AG_PORTAL_BEGIN,
+    end: CCA_AG_PORTAL_END,
+};
+
 fn strip_portal_sentinels(source: &str) -> Result<String> {
-    let mut out = source.to_string();
-    loop {
-        let start = out.find(CCA_AG_PORTAL_BEGIN);
-        let end = out.find(CCA_AG_PORTAL_END);
-        match (start, end) {
-            (None, None) => break,
-            (Some(s), Some(e)) if e >= s => {
-                let tail_start = e + CCA_AG_PORTAL_END.len();
-                let mut remove_start = s;
-                if remove_start > 0 && out.as_bytes()[remove_start - 1] == b'\n' {
-                    remove_start -= 1;
-                }
-                out.replace_range(remove_start..tail_start, "");
-            }
-            _ => {
-                return Err(AntigravityError::CorruptSentinelBlock(
-                    "检测到不完整的 CCA_AG_PORTAL 哨兵块。".into(),
-                ));
-            }
-        }
-    }
-    Ok(out)
+    PORTAL_MARKER
+        .strip(source, adapter_shared::Edges::Leading)
+        .map_err(|_| {
+            AntigravityError::CorruptSentinelBlock("检测到不完整的 CCA_AG_PORTAL 哨兵块。".into())
+        })
 }
 
 fn inject(source: &mut String, pos: usize, payload: &str) {
     source.insert_str(
         pos,
-        &format!("\n{CCA_AG_PORTAL_BEGIN}\n{payload}\n{CCA_AG_PORTAL_END}"),
+        &PORTAL_MARKER.wrap(payload, adapter_shared::Edges::Leading),
     );
 }
 
@@ -435,9 +421,7 @@ pub fn plan_antigravity_portal_file(
 }
 
 fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
-    if config.brand_name.trim().is_empty()
-        || config.brand_name.chars().any(char::is_control)
-        || contains_portal_sentinel(&config.brand_name)
+    if !adapter_shared::valid_label(&config.brand_name, contains_portal_sentinel)
         || contains_portal_sentinel(&config.route_state_path)
     {
         return Err(AntigravityError::InvalidGatewayConfig(
@@ -451,7 +435,7 @@ fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
         crate::gateway::validate_https_endpoint(url)?;
     }
     if let Some((exe, digest)) = &config.balance_helper {
-        if !balance_helper::valid(exe, digest) || contains_portal_sentinel(exe) {
+        if !adapter_shared::valid_helper(exe, digest) || contains_portal_sentinel(exe) {
             return Err(AntigravityError::InvalidGatewayConfig(
                 "余额查询需要工作台的绝对路径和小写 SHA-256 摘要。".into(),
             ));
@@ -461,23 +445,14 @@ fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
         crate::gateway::validate_https_endpoint(url)?;
     }
     if let Some(icon) = &config.badge_icon_data_url {
-        let valid_prefix = icon.starts_with("data:image/svg+xml;base64,")
-            || icon.starts_with("data:image/png;base64,");
-        if !valid_prefix
-            || icon.len() > 700_000
-            || icon.chars().any(char::is_control)
-            || contains_portal_sentinel(icon)
-        {
+        if !adapter_shared::valid_icon(icon, contains_portal_sentinel) {
             return Err(AntigravityError::InvalidGatewayConfig(
                 "门户图标必须是安全的内联 SVG/PNG Data URL。".into(),
             ));
         }
     }
     if let Some(accent) = &config.theme_accent {
-        if accent.len() != 7
-            || !accent.starts_with('#')
-            || !accent[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if !adapter_shared::valid_color(accent) {
             return Err(AntigravityError::InvalidGatewayConfig(
                 "门户主题色必须是 6 位十六进制颜色值。".into(),
             ));
@@ -489,12 +464,8 @@ fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
         ));
     }
     for action in &config.actions {
-        if action.id.trim().is_empty()
-            || action.label.trim().is_empty()
-            || action.id.chars().any(char::is_control)
-            || action.label.chars().any(char::is_control)
-            || contains_portal_sentinel(&action.id)
-            || contains_portal_sentinel(&action.label)
+        if !adapter_shared::valid_label(&action.id, contains_portal_sentinel)
+            || !adapter_shared::valid_label(&action.label, contains_portal_sentinel)
         {
             return Err(AntigravityError::InvalidGatewayConfig(
                 "门户快捷链接包含非法标识、标签或保留哨兵标记。".into(),

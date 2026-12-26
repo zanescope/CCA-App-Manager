@@ -68,6 +68,73 @@ impl OperationCoordinator {
         Ok(())
     }
 
+    /// Validate the physical host, not the manager's build target. Deployment
+    /// is separate from the archive transaction, so fail before creating the
+    /// content-addressed plugin directory on an incompatible installation.
+    pub fn validate_portal_native(
+        &self,
+        app: &str,
+        asar: &Path,
+        bytes: &[u8],
+    ) -> Result<(), WorkbenchError> {
+        let target = self.resolve_install_target_from_asar(app, asar)?;
+        let root = self.require_active_root(app, &target.install_root)?;
+        let invalid = || {
+            WorkbenchError::precondition("客户端归档或主程序完整性无法确认，已停止安装配置插件。")
+        };
+        if root.read_only
+            || self.path_guard.validate_allowed(asar)?
+                != self.path_guard.validate_allowed(&target.primary_asar)?
+        {
+            return Err(invalid());
+        }
+        let image = match app {
+            "codex" | "claude" => target.exe_path.clone().ok_or_else(invalid)?,
+            "antigravity" => target.install_root.join("Antigravity.exe"),
+            _ => return Err(invalid()),
+        };
+        let image = self.path_guard.validate_allowed(&image)?;
+        if !image.starts_with(self.path_guard.validate_allowed(&target.install_root)?) {
+            return Err(invalid());
+        }
+        let mut host = std::fs::File::open(&image)?;
+        binary_inspect::verify_addon(&mut host, bytes).map_err(|_| {
+            WorkbenchError::precondition("客户端主程序与插件模块的 Windows 架构不匹配或无法识别。")
+        })?;
+        let enforced = binary_inspect::embedded_integrity(&mut host).map_err(|_| invalid())?;
+        if app == "antigravity" && enforced == Some(true) {
+            return Err(WorkbenchError::precondition(
+                "该安装包启用了归档完整性校验，无法安全安装配置插件。",
+            ));
+        }
+        for archive in std::iter::once(&target.primary_asar).chain(target.secondary_asar.iter()) {
+            let header = asar_core::open_header(archive).map_err(|_| invalid())?;
+            if app != "antigravity" {
+                let name = archive
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(invalid)?;
+                let embedded = asar_core::integrity::read_embedded_asar_hash_file(&image, name)
+                    .map_err(|_| invalid())?;
+                if !embedded.eq_ignore_ascii_case(&header.header_sha256()) {
+                    return Err(invalid());
+                }
+            }
+        }
+        // Codex already ran the policy-bound sidebar preview, including
+        // its stock restoration path for legacy markers.
+        match app {
+            "claude" => {
+                adapter_claude::portal_patch::probe_plugin(asar)?;
+            }
+            "antigravity" => {
+                adapter_antigravity::portal_patch::probe_plugin(asar)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn check_update_target(
         &self,
         app: &str,

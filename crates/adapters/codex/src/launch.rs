@@ -17,7 +17,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use asar_core::{parse_asar_file, ParsedAsar};
@@ -161,13 +161,7 @@ pub fn detect_app_contained_core(asar_path: &Path) -> Result<bool> {
 /// Locate the bundled Codex CLI binary inside `payload_root` (modern `resources/codex.exe`
 /// first, then legacy `resources/bin/codex.exe`, plus Unix equivalents).
 pub fn find_bundled_codex_cli(payload_root: &Path) -> Option<PathBuf> {
-    let candidates = [
-        payload_root.join("resources").join("codex.exe"),
-        payload_root.join("resources").join("bin").join("codex.exe"),
-        payload_root.join("resources").join("codex"),
-        payload_root.join("resources").join("bin").join("codex"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    adapter_shared::bundled_codex_cli(payload_root)
 }
 
 /// Choose the child process working directory: prefer `USERPROFILE`, then `HOME`, and
@@ -345,38 +339,16 @@ pub fn parse_portable_launch_config(content: &str) -> Result<(String, bool)> {
 }
 
 fn validate_relative_launch_target(target: &str) -> Result<()> {
-    let normalized = target.replace('\\', "/");
-    if normalized.contains(':')
-        || normalized.starts_with('/')
-        || !normalized.to_ascii_lowercase().ends_with(".exe")
-    {
-        return Err(CodexError::InvalidPortableDestination(format!(
-            "便携启动目标路径不安全或不是相对 .exe 路径: {target}"
-        )));
-    }
-    let parts: Vec<Component<'_>> = Path::new(&normalized).components().collect();
-    let all_normal = parts.iter().all(|c| matches!(c, Component::Normal(_)));
-    if !all_normal {
-        return Err(CodexError::InvalidPortableDestination(format!(
-            "便携启动目标路径包含越界或非法段: {target}"
-        )));
-    }
-    let valid_shape = match parts.as_slice() {
-        [Component::Normal(name)] => {
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            lower != "launchcodex.exe"
-        }
-        [Component::Normal(dir), Component::Normal(_)] => {
-            dir.to_string_lossy().eq_ignore_ascii_case("app")
-        }
-        _ => false,
-    };
-    if !valid_shape {
-        return Err(CodexError::InvalidPortableDestination(format!(
-            "便携启动目标层级不受支持（仅允许根目录主程序或 app/<exe>）: {target}"
-        )));
-    }
-    Ok(())
+    use adapter_shared::LaunchError;
+    adapter_shared::launch_target(target).map_err(|error| {
+        CodexError::InvalidPortableDestination(match error {
+            LaunchError::Unsafe => format!("便携启动目标路径不安全或不是相对 .exe 路径: {target}"),
+            LaunchError::Segment => format!("便携启动目标路径包含越界或非法段: {target}"),
+            LaunchError::Layout => {
+                format!("便携启动目标层级不受支持（仅允许根目录主程序或 app/<exe>）: {target}")
+            }
+        })
+    })
 }
 
 /// Strictly validate a single `codex:` protocol URL before passing it to the GUI executable,

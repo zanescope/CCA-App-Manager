@@ -1,6 +1,69 @@
 use super::*;
 use std::io::Cursor;
 
+#[test]
+fn runtime_selection_preserves_elf_mach_and_separate_coff_probe() {
+    for (cpu, expected) in [(62u16, Image::LinuxX64), (183, Image::LinuxArm64)] {
+        let mut elf = [0; 20];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[18..].copy_from_slice(&cpu.to_le_bytes());
+        assert_eq!(runtime_image(&mut Cursor::new(elf)).unwrap(), expected);
+        elf[4] = 1;
+        assert!(runtime_image(&mut Cursor::new(elf)).is_err());
+    }
+    let mut old = [0; 128];
+    old[..2].copy_from_slice(b"MZ");
+    old[60] = 64;
+    old[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    assert_eq!(
+        runtime_image(&mut Cursor::new(old)).unwrap(),
+        Image::Windows(PeAbi::X64)
+    );
+    assert!(pe_abi(&mut Cursor::new(old)).is_err());
+    for little in [false, true] {
+        for wide in [false, true] {
+            let mut fat = [0; 192];
+            let encode = |n: u32| {
+                if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                }
+            };
+            let encode_offset = |n: u64| {
+                if wide {
+                    if little {
+                        n.to_le_bytes()
+                    } else {
+                        n.to_be_bytes()
+                    }
+                    .to_vec()
+                } else {
+                    encode(n as u32).to_vec()
+                }
+            };
+            fat[..4].copy_from_slice(&encode(if wide { 0xcafebabf } else { 0xcafebabe }));
+            fat[4..8].copy_from_slice(&encode(2));
+            for (i, cpu) in [0x0100_0007u32, 0x0100_000c].into_iter().enumerate() {
+                let offset = 128 + 32 * i;
+                let row = 8 + i * if wide { 32 } else { 20 };
+                let width = if wide { 8 } else { 4 };
+                fat[row..row + 4].copy_from_slice(&encode(cpu));
+                fat[row + 8..row + 8 + width].copy_from_slice(&encode_offset(offset as u64));
+                fat[row + 8 + width..row + 8 + 2 * width].copy_from_slice(&encode_offset(32));
+                fat[offset..offset + 4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+                fat[offset + 4..offset + 8].copy_from_slice(&cpu.to_le_bytes());
+            }
+            assert_eq!(
+                runtime_image(&mut Cursor::new(fat)).unwrap(),
+                Image::MacUniversal
+            );
+            fat[164] ^= 1;
+            assert!(runtime_image(&mut Cursor::new(fat)).is_err());
+        }
+    }
+}
+
 fn pe(machine: u16, chpe: bool) -> Vec<u8> {
     let mut data = vec![0; 0x600];
     data[..2].copy_from_slice(b"MZ");

@@ -8,3 +8,6 @@ description = "Lightweight Windows portable wrapper launcher for Codex Desktop c
 [[bin]]
 name = "LaunchCodex"
 path = "src/main.rs"
+
+[dependencies]
+adapter-shared.workspace = true

@@ -17,7 +17,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// Stable marker matching `adapter_codex::PORTABLE_LAUNCHER_MARKER`.
@@ -29,48 +29,16 @@ static CCA_LAUNCHER_MARKER: [u8; 33] = *b"CCA_PORTABLE_LAUNCHER_V1_4e7b9a21";
 const CONFIG_FILE_NAME: &str = "cca-portable-launch.txt";
 
 fn is_symlink_or_reparse(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
+    adapter_shared::unsafe_link(path)
 }
 
 fn validate_relative_launch_target(target: &str) -> Result<(), String> {
-    let normalized = target.replace('\\', "/");
-    if normalized.contains(':')
-        || normalized.starts_with('/')
-        || !normalized.to_ascii_lowercase().ends_with(".exe")
-    {
-        return Err(format!("unsafe or non-exe relative target: {target}"));
-    }
-    let parts: Vec<Component<'_>> = Path::new(&normalized).components().collect();
-    if !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(format!("invalid path component in target: {target}"));
-    }
-    let valid_shape = match parts.as_slice() {
-        [Component::Normal(name)] => !name
-            .to_string_lossy()
-            .eq_ignore_ascii_case("launchcodex.exe"),
-        [Component::Normal(dir), Component::Normal(name)] => {
-            dir.to_string_lossy().eq_ignore_ascii_case("app")
-                && !name
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("launchcodex.exe")
-        }
-        _ => false,
-    };
-    if !valid_shape {
-        return Err(format!("unsupported launch target layout: {target}"));
-    }
-    Ok(())
+    use adapter_shared::LaunchError;
+    adapter_shared::launch_target(target).map_err(|error| match error {
+        LaunchError::Unsafe => format!("unsafe or non-exe relative target: {target}"),
+        LaunchError::Segment => format!("invalid path component in target: {target}"),
+        LaunchError::Layout => format!("unsupported launch target layout: {target}"),
+    })
 }
 
 fn parse_portable_launch_config(content: &str) -> Result<(String, bool), String> {
@@ -172,8 +140,7 @@ fn build_launch_command(
     if !target_exe.is_file() || is_symlink_or_reparse(&target_exe) {
         return Err("target GUI executable is missing or untrusted".into());
     }
-    let canonical_exe = target_exe
-        .canonicalize()
+    let canonical_exe = adapter_shared::contained_file(&canonical_root, &target_exe)
         .map_err(|e| format!("failed to canonicalize target executable: {e}"))?;
     if !canonical_exe.starts_with(&canonical_root) {
         return Err("target executable escaped portable root".into());
@@ -186,18 +153,17 @@ fn build_launch_command(
         .and_then(OsStr::to_str)
         .is_some_and(|s| !s.trim().is_empty());
 
-    let bundled_cli = payload_dir.join("resources").join("codex.exe");
-    let resolved_bundled_cli = if bundled_cli.is_file() && !is_symlink_or_reparse(&bundled_cli) {
-        let canon_cli = bundled_cli
-            .canonicalize()
-            .map_err(|e| format!("failed to canonicalize bundled CLI: {e}"))?;
-        if !canon_cli.starts_with(&canonical_root) {
-            return Err("bundled CLI escaped portable root".into());
-        }
-        Some(canon_cli)
-    } else {
-        None
-    };
+    let resolved_bundled_cli =
+        if let Some(bundled_cli) = adapter_shared::bundled_codex_cli(payload_dir) {
+            let canon_cli = adapter_shared::contained_file(&canonical_root, &bundled_cli)
+                .map_err(|e| format!("failed to canonicalize bundled CLI: {e}"))?;
+            if !canon_cli.starts_with(&canonical_root) {
+                return Err("bundled CLI escaped portable root".into());
+            }
+            Some(canon_cli)
+        } else {
+            None
+        };
 
     if requires_cli && !has_user_cli_override && resolved_bundled_cli.is_none() {
         return Err("required bundled resources/codex.exe is missing".into());

@@ -1,6 +1,10 @@
 //! Read-only rules shared by client adapters and the portable launcher.
 use std::path::{Component, Path, PathBuf};
 
+pub fn unsafe_link(path: &Path) -> bool {
+    fs_guard::is_symlink_or_reparse(path).unwrap_or(true)
+}
+
 #[path = "../balance_helper.rs"]
 mod balance_helper;
 

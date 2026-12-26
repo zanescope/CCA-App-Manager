@@ -181,47 +181,6 @@ pub fn plan_claude_code_settings_patch(
     }
 }
 
-#[cfg(target_os = "macos")]
-#[path = "../../shared/macos_cli.rs"]
-mod macos_cli;
-#[cfg(target_os = "macos")]
-use macos_cli::installed as find_on_path;
-
-#[cfg(not(target_os = "macos"))]
-fn find_on_path(binary: &str) -> bool {
-    let matches_in_dir = |dir: &Path| {
-        dir.join(binary).is_file()
-            || dir.join(format!("{binary}.exe")).is_file()
-            || dir.join(format!("{binary}.cmd")).is_file()
-            || dir.join(format!("{binary}.bat")).is_file()
-            || dir.join(format!("{binary}.ps1")).is_file()
-    };
-    if std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| matches_in_dir(&dir)))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
-        fallback_dirs.push(home.join(".local").join("bin"));
-        fallback_dirs.push(home.join(".claude").join("local"));
-        fallback_dirs.push(home.join(".volta").join("bin"));
-        fallback_dirs.push(home.join(".npm-global").join("bin"));
-        fallback_dirs.push(home.join(".bun").join("bin"));
-    }
-    #[cfg(target_os = "windows")]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        fallback_dirs.push(PathBuf::from(appdata).join("npm"));
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        fallback_dirs.push(PathBuf::from("/usr/local/bin"));
-    }
-    fallback_dirs.iter().any(|dir| matches_in_dir(dir))
-}
-
 #[cfg(target_os = "windows")]
 fn parse_msix_version_tuple(dir_name: &str) -> Vec<u64> {
     dir_name
@@ -358,7 +317,7 @@ pub fn detect_claude_installation_with_registered_store_roots(
 ) -> ClaudeInstallation {
     #[cfg(not(target_os = "windows"))]
     let _ = registered_store_roots;
-    let cli_detected = find_on_path("claude");
+    let cli_detected = adapter_shared::cli_installed(adapter_shared::Cli::Claude);
     let settings_file = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(|dir| PathBuf::from(dir).join("settings.json"))

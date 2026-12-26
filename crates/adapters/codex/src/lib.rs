@@ -110,25 +110,6 @@ pub fn default_codex_portable_dir() -> Option<PathBuf> {
     })
 }
 
-#[cfg(target_os = "macos")]
-#[path = "../../shared/macos_cli.rs"]
-mod macos_cli;
-#[cfg(target_os = "macos")]
-use macos_cli::installed as find_on_path;
-
-#[cfg(not(target_os = "macos"))]
-fn find_on_path(binary: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.join(binary).is_file()
-                    || dir.join(format!("{binary}.exe")).is_file()
-                    || dir.join(format!("{binary}.cmd")).is_file()
-            })
-        })
-        .unwrap_or(false)
-}
-
 /// Read the product identity for discovery. Mutation still requires signature verification.
 pub fn has_macos_codex_bundle_id(bundle: &Path) -> bool {
     asar_core::macos_plist_file_has_bundle_id(
@@ -292,7 +273,7 @@ pub fn detect_codex_installation_in_home_with_registered_store_roots(
 ) -> CodexInstallation {
     #[cfg(not(target_os = "windows"))]
     let _ = registered_store_roots;
-    let cli_detected = find_on_path("codex");
+    let cli_detected = adapter_shared::cli_installed(adapter_shared::Cli::Codex);
     let mut notes = Vec::new();
 
     // A migrated Windows portable copy must never shadow a macOS application.

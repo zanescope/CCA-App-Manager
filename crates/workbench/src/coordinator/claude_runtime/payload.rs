@@ -2,7 +2,7 @@ use super::{invalid, manifest::Pin, WorkbenchError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek},
     path::{Component, Path, PathBuf},
 };
 use tx_engine::{checked_path, create_synced_directories, file_sha256_hex, write_synced_bytes};
@@ -15,109 +15,26 @@ struct Payload {
     size: u64,
 }
 
-fn pe_arch(file: &mut File) -> Result<&'static str, WorkbenchError> {
-    file.seek(SeekFrom::Start(60))?;
-    let mut offset = [0; 4];
-    file.read_exact(&mut offset)?;
-    file.seek(SeekFrom::Start(u32::from_le_bytes(offset).into()))?;
-    let mut header = [0; 6];
-    file.read_exact(&mut header)?;
-    match &header {
-        b"PE\0\0\x64\x86" => Ok("win32-x64"),
-        b"PE\0\0\x64\xaa" => Ok("win32-arm64"),
-        _ => Err(invalid()),
-    }
-}
-
 pub(super) fn architecture(path: &Path) -> Result<&'static str, WorkbenchError> {
+    use binary_inspect::{Image, PeAbi};
     let mut file = File::open(path)?;
-    let mut magic = [0; 20];
-    file.read_exact(&mut magic)?;
-    match &magic[..8] {
-        b"\xcf\xfa\xed\xfe\x0c\0\0\x01" => Ok("darwin-arm64"),
-        b"\xcf\xfa\xed\xfe\x07\0\0\x01" => Ok("darwin-x64"),
-        m if m.starts_with(b"MZ") => pe_arch(&mut file),
-        m if m.starts_with(b"\x7fELF\x02\x01") => match &magic[18..20] {
-            b"\x3e\0" => Ok("linux-x64"),
-            b"\xb7\0" => Ok("linux-arm64"),
-            _ => Err(invalid()),
-        },
-        b if matches!(
-            &b[..4],
-            b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf" | b"\xbe\xba\xfe\xca" | b"\xbf\xba\xfe\xca"
-        ) =>
-        {
-            fat_arch(&mut file, &magic)
-        }
-        _ => Err(invalid()),
-    }
-}
-
-fn fat_arch(file: &mut File, header: &[u8; 20]) -> Result<&'static str, WorkbenchError> {
-    let little = header[0] != 0xca;
-    let wide = header[if little { 0 } else { 3 }] == 0xbf;
-    let word = |mut b: [u8; 4]| {
-        if little {
-            b.reverse()
-        }
-        u32::from_be_bytes(b)
-    };
-    let address = |b: &[u8]| -> u64 {
-        if wide {
-            let mut value = [0; 8];
-            value.copy_from_slice(&b[..8]);
-            if little {
-                value.reverse()
-            }
-            u64::from_be_bytes(value)
+    let image = binary_inspect::runtime_image(&mut file).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            invalid()
         } else {
-            u64::from(word([b[0], b[1], b[2], b[3]]))
+            e.into()
         }
-    };
-    let count = word([header[4], header[5], header[6], header[7]]);
-    if !(1..=32).contains(&count) {
-        return Err(invalid());
-    }
-    let stride = if wide { 32 } else { 20 };
-    let len = file.metadata()?.len();
-    let mut ranges = Vec::new();
-    let mut x64 = false;
-    let mut arm64 = false;
-    for i in 0..count {
-        let mut item = [0; 32];
-        file.seek(SeekFrom::Start(8 + u64::from(i) * stride))?;
-        file.read_exact(&mut item[..stride as usize])?;
-        let cpu = word([item[0], item[1], item[2], item[3]]);
-        let offset = address(&item[8..]);
-        let size = address(&item[if wide { 16 } else { 12 }..]);
-        let end = offset.checked_add(size).ok_or_else(invalid)?;
-        if offset < 8 + u64::from(count) * stride
-            || size < 32
-            || end > len
-            || ranges
-                .iter()
-                .any(|&(start, stop)| offset < stop && start < end)
-        {
-            return Err(invalid());
-        }
-        ranges.push((offset, end));
-        let mut slice = [0; 8];
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut slice)?;
-        if &slice[..4] != b"\xcf\xfa\xed\xfe" || slice[4..] != cpu.to_le_bytes() {
-            return Err(invalid());
-        }
-        match cpu {
-            0x0100_0007 => x64 = true,
-            0x0100_000c => arm64 = true,
-            _ => return Err(invalid()),
-        }
-    }
-    match (x64, arm64) {
-        (_, true) if !x64 || cfg!(target_arch = "aarch64") => Ok("darwin-arm64"),
-        (true, _) => Ok("darwin-x64"),
-        _ => Err(invalid()),
-    }
+    })?;
+    Ok(match image {
+        Image::Windows(PeAbi::X64) => "win32-x64",
+        Image::Windows(PeAbi::Arm64 | PeAbi::Arm64Ec | PeAbi::Arm64X) => "win32-arm64",
+        Image::LinuxX64 => "linux-x64",
+        Image::LinuxArm64 => "linux-arm64",
+        Image::MacX64 => "darwin-x64",
+        Image::MacArm64 => "darwin-arm64",
+        Image::MacUniversal if cfg!(target_arch = "aarch64") => "darwin-arm64",
+        Image::MacUniversal => "darwin-x64",
+    })
 }
 
 pub(super) fn destination(home: &Path, pin: &Pin) -> Result<PathBuf, WorkbenchError> {

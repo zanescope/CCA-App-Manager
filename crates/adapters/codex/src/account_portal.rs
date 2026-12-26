@@ -9,8 +9,6 @@ use serde::Serialize;
 use std::{fs, io::ErrorKind, path::Path};
 use url::{Host, Url};
 
-#[path = "../../shared/balance_helper.rs"]
-mod balance_helper;
 #[path = "../../shared/portal_compat.rs"]
 mod portal_compat;
 pub use portal_compat::PluginProbe;
@@ -308,7 +306,7 @@ impl AccountSidebarPolicy {
 
     fn validate_balance_helper(&self) -> Result<(), SidebarError> {
         if let Some((exe, digest)) = &self.balance_helper {
-            if !balance_helper::valid(exe, digest) {
+            if !adapter_shared::valid_helper(exe, digest) {
                 return Err(SidebarError::BalanceHelper);
             }
         }
@@ -384,24 +382,13 @@ impl AccountSidebarPolicy {
         theme_accent: Option<&str>,
     ) -> Result<Self, SidebarError> {
         let name = brand_name.trim();
-        if name.is_empty()
-            || name.len() > 128
-            || name.chars().any(char::is_control)
-            || name.contains(CCA_CODEX_PORTAL_BEGIN)
-            || name.contains(CCA_CODEX_PORTAL_END)
-        {
+        let reserved = |s: &str| PORTAL_MARKER.contains(s);
+        if name.len() > 128 || !adapter_shared::valid_label(name, reserved) {
             return Err(SidebarError::WebAction);
         }
         let icon = match badge_icon_data_url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
-                let valid = raw.starts_with("data:image/svg+xml;base64,")
-                    || raw.starts_with("data:image/png;base64,");
-                if !valid
-                    || raw.len() > 700_000
-                    || raw.chars().any(char::is_control)
-                    || raw.contains(CCA_CODEX_PORTAL_BEGIN)
-                    || raw.contains(CCA_CODEX_PORTAL_END)
-                {
+                if !adapter_shared::valid_icon(raw, reserved) {
                     return Err(SidebarError::WebAction);
                 }
                 Some(raw.to_owned())
@@ -410,10 +397,7 @@ impl AccountSidebarPolicy {
         };
         let accent = match theme_accent.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
-                if raw.len() != 7
-                    || !raw.starts_with('#')
-                    || !raw[1..].bytes().all(|b| b.is_ascii_hexdigit())
-                {
+                if !adapter_shared::valid_color(raw) {
                     return Err(SidebarError::WebAction);
                 }
                 Some(raw.to_owned())
@@ -691,83 +675,42 @@ fn is_local_host_expr(s: &str) -> bool {
     obj != "this" && is_js_ident(obj) && is_js_ident(prop)
 }
 
-/// Remove all inline `CCA_CODEX_PORTAL_BEGIN..END` sentinel blocks from a main-process chunk,
-/// restoring any wrapped `CCA_CODEX_PORTAL_ORIG..ORIG_END` expression byte-for-byte.
+const PORTAL_MARKER: adapter_shared::Sentinel<'static> = adapter_shared::Sentinel {
+    begin: CCA_CODEX_PORTAL_BEGIN,
+    end: CCA_CODEX_PORTAL_END,
+};
+
+/// Strip inline hooks, recovering each wrapped original expression byte for byte.
 pub fn strip_codex_portal_inline_sentinels(source: &str) -> Result<String, SidebarError> {
-    let mut out = source.to_owned();
-    loop {
-        let start = out.find(CCA_CODEX_PORTAL_BEGIN);
-        let end = out.find(CCA_CODEX_PORTAL_END);
-        match (start, end) {
-            (None, None) => {
-                if out.contains(CCA_CODEX_PORTAL_ORIG_BEGIN)
-                    || out.contains(CCA_CODEX_PORTAL_ORIG_END)
-                {
-                    return Err(SidebarError::InvalidLayout);
-                }
-                return Ok(out);
+    use adapter_shared::InvalidSentinel;
+    let orig = adapter_shared::Sentinel {
+        begin: CCA_CODEX_PORTAL_ORIG_BEGIN,
+        end: CCA_CODEX_PORTAL_ORIG_END,
+    };
+    let clean = PORTAL_MARKER
+        .rewrite(source, None, |inner| {
+            if !orig.contains(inner) {
+                return Ok(String::new());
             }
-            (Some(s), Some(e)) if s < e => {
-                let inner = &out[s + CCA_CODEX_PORTAL_BEGIN.len()..e];
-                if inner.contains(CCA_CODEX_PORTAL_BEGIN) {
-                    return Err(SidebarError::InvalidLayout);
-                }
-                let replacement = if inner.contains(CCA_CODEX_PORTAL_ORIG_BEGIN)
-                    || inner.contains(CCA_CODEX_PORTAL_ORIG_END)
-                {
-                    if inner.matches(CCA_CODEX_PORTAL_ORIG_BEGIN).count() != 1
-                        || inner.matches(CCA_CODEX_PORTAL_ORIG_END).count() != 1
-                    {
-                        return Err(SidebarError::InvalidLayout);
-                    }
-                    let os = inner
-                        .find(CCA_CODEX_PORTAL_ORIG_BEGIN)
-                        .ok_or(SidebarError::InvalidLayout)?;
-                    let oe = inner
-                        .find(CCA_CODEX_PORTAL_ORIG_END)
-                        .ok_or(SidebarError::InvalidLayout)?;
-                    if os >= oe {
-                        return Err(SidebarError::InvalidLayout);
-                    }
-                    inner[os + CCA_CODEX_PORTAL_ORIG_BEGIN.len()..oe].to_owned()
-                } else {
-                    String::new()
-                };
-                out.replace_range(s..e + CCA_CODEX_PORTAL_END.len(), &replacement);
+            if inner.matches(orig.begin).count() != 1 || inner.matches(orig.end).count() != 1 {
+                return Err(InvalidSentinel);
             }
-            _ => return Err(SidebarError::InvalidLayout),
-        }
+            let start = inner.find(orig.begin).ok_or(InvalidSentinel)? + orig.begin.len();
+            let end = inner.find(orig.end).ok_or(InvalidSentinel)?;
+            Ok(inner.get(start..end).ok_or(InvalidSentinel)?.to_owned())
+        })
+        .map_err(|_| SidebarError::InvalidLayout)?;
+    if orig.contains(&clean) {
+        return Err(SidebarError::InvalidLayout);
     }
+    Ok(clean)
 }
 
-/// Remove the appended `CCA_CODEX_PORTAL_BEGIN..END` block from `.vite/build/preload.js`,
-/// restoring exact original preload bytes.
+/// The Codex preload hook owns one newline at each end.
 pub fn strip_codex_portal_preload_sentinels(source: &str) -> Result<String, SidebarError> {
-    let mut out = source.to_owned();
-    loop {
-        let start = out.find(CCA_CODEX_PORTAL_BEGIN);
-        let end = out.find(CCA_CODEX_PORTAL_END);
-        match (start, end) {
-            (None, None) => return Ok(out),
-            (Some(s), Some(e)) if s < e => {
-                let inner = &out[s + CCA_CODEX_PORTAL_BEGIN.len()..e];
-                if inner.contains(CCA_CODEX_PORTAL_BEGIN) {
-                    return Err(SidebarError::InvalidLayout);
-                }
-                let remove_start = if s > 0 && out.as_bytes()[s - 1] == b'\n' {
-                    s - 1
-                } else {
-                    s
-                };
-                let mut remove_end = e + CCA_CODEX_PORTAL_END.len();
-                if out.as_bytes().get(remove_end) == Some(&b'\n') {
-                    remove_end += 1;
-                }
-                out.replace_range(remove_start..remove_end, "");
-            }
-            _ => return Err(SidebarError::InvalidLayout),
-        }
-    }
+    PORTAL_MARKER
+        .strip(source, adapter_shared::Edges::Both)
+        .map_err(|_| SidebarError::InvalidLayout)
 }
 
 // A comma can delimit a sequence of expressions, but also function arguments

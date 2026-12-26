@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure Claude Desktop & Claude Code detector, structural JS literal guard, and settings patch planner."
 
 [dependencies]
+adapter-shared.workspace = true
 endpoint-policy.workspace = true
 ts-rs.workspace = true
 asar-core = { path = "../../foundation/asar-core" }

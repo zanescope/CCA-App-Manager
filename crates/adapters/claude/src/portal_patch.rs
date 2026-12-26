@@ -34,8 +34,6 @@ pub const CLAUDE_PORTAL_CONFIG_ENTRY: &str = ".vite/build/cca-claude-portal-conf
 const TRAY_BUILD_TEMPLATE_MARKER: &str = ".Menu.buildFromTemplate(";
 const APP_MENU_SET_MARKER: &str = "setApplicationMenu";
 const SKIP_WINDOW_BOUNDS_MARKER: &str = "skipWindowBoundsReset";
-#[path = "../../shared/balance_helper.rs"]
-mod balance_helper;
 #[path = "../../shared/portal_compat.rs"]
 mod portal_compat;
 #[path = "../../shared/portal_menu.rs"]
@@ -147,17 +145,14 @@ fn validate_https_website_url(raw: &str) -> Result<String> {
 
 fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
     if let Some((exe, digest)) = &config.balance_helper {
-        if !balance_helper::valid(exe, digest) || contains_sentinel_marker(exe) {
+        if !adapter_shared::valid_helper(exe, digest) || contains_sentinel_marker(exe) {
             return Err(ClaudeError::InvalidPack(
                 "余额查询需要工作台的绝对路径和小写 SHA-256 摘要。".into(),
             ));
         }
     }
     let brand_name = config.brand_name.trim().to_string();
-    if brand_name.is_empty()
-        || brand_name.chars().any(char::is_control)
-        || contains_sentinel_marker(&brand_name)
-    {
+    if !adapter_shared::valid_label(&brand_name, contains_sentinel_marker) {
         return Err(ClaudeError::InvalidPack(
             "门户品牌名称无效或包含非法标记。".into(),
         ));
@@ -169,13 +164,7 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
     let badge_icon_data_url = match config.badge_icon_data_url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let trimmed = raw.trim();
-            let valid_prefix = trimmed.starts_with("data:image/svg+xml;base64,")
-                || trimmed.starts_with("data:image/png;base64,");
-            if !valid_prefix
-                || trimmed.len() > 700_000
-                || trimmed.chars().any(char::is_control)
-                || contains_sentinel_marker(trimmed)
-            {
+            if !adapter_shared::valid_icon(trimmed, contains_sentinel_marker) {
                 return Err(ClaudeError::InvalidPack(
                     "门户图标必须是安全的内联 SVG/PNG Data URL。".into(),
                 ));
@@ -187,10 +176,7 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
     let theme_accent = match config.theme_accent.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let trimmed = raw.trim();
-            if trimmed.len() != 7
-                || !trimmed.starts_with('#')
-                || !trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
-            {
+            if !adapter_shared::valid_color(trimmed) {
                 return Err(ClaudeError::InvalidPack(
                     "门户主题色必须是 6 位十六进制颜色值。".into(),
                 ));
@@ -208,12 +194,8 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
     for action in &config.actions {
         let id = action.id.trim().to_string();
         let label = action.label.trim().to_string();
-        if id.is_empty()
-            || label.is_empty()
-            || id.chars().any(char::is_control)
-            || label.chars().any(char::is_control)
-            || contains_sentinel_marker(&id)
-            || contains_sentinel_marker(&label)
+        if !adapter_shared::valid_label(&id, contains_sentinel_marker)
+            || !adapter_shared::valid_label(&label, contains_sentinel_marker)
         {
             return Err(ClaudeError::InvalidPack(
                 "门户快捷链接包含非法标识、标签或保留哨兵标记。".into(),
@@ -239,34 +221,20 @@ fn validate_config(config: &ClaudePortalConfig) -> Result<ClaudePortalConfig> {
     })
 }
 
+const PORTAL_MARKER: adapter_shared::Sentinel<'static> = adapter_shared::Sentinel {
+    begin: CCA_CLAUDE_PORTAL_BEGIN,
+    end: CCA_CLAUDE_PORTAL_END,
+};
+
 fn strip_claude_portal_sentinels(source: &str, launcher: bool) -> Result<String> {
-    let mut out = source.to_string();
-    loop {
-        let start = out.find(CCA_CLAUDE_PORTAL_BEGIN);
-        let end = out.find(CCA_CLAUDE_PORTAL_END);
-        match (start, end) {
-            (None, None) => break,
-            (Some(s), Some(e)) if e >= s => {
-                let mut tail_end = e + CCA_CLAUDE_PORTAL_END.len();
-                let mut remove_start = s;
-                // The launcher inserts a trailing newline. The preload appends
-                // a leading newline. Preserve the client's own line endings.
-                if launcher && out.as_bytes().get(tail_end) == Some(&b'\n') {
-                    tail_end += 1;
-                } else if !launcher && remove_start > 0 && out.as_bytes()[remove_start - 1] == b'\n'
-                {
-                    remove_start -= 1;
-                }
-                out.replace_range(remove_start..tail_end, "");
-            }
-            _ => {
-                return Err(ClaudeError::InvalidPack(
-                    "检测到损坏的 CCA_CLAUDE_PORTAL 哨兵块。".into(),
-                ));
-            }
-        }
-    }
-    Ok(out)
+    let edges = if launcher {
+        adapter_shared::Edges::Trailing
+    } else {
+        adapter_shared::Edges::Leading
+    };
+    PORTAL_MARKER
+        .strip(source, edges)
+        .map_err(|_| ClaudeError::InvalidPack("检测到损坏的 CCA_CLAUDE_PORTAL 哨兵块。".into()))
 }
 
 // Only a standalone, top-level require is a safe place to prepend a statement.
@@ -301,8 +269,9 @@ fn launcher_position(clean: &str) -> Result<usize> {
 fn patch_launcher(source: &str) -> Result<String> {
     let clean = strip_claude_portal_from_launcher(source)?;
     let pos = launcher_position(&clean)?;
-    let hook = format!(
-        "{CCA_CLAUDE_PORTAL_BEGIN}\ntry{{require(\"./cca-claude-portal-main.cjs\")}}catch{{}}\n{CCA_CLAUDE_PORTAL_END}\n"
+    let hook = PORTAL_MARKER.wrap(
+        r#"try{require("./cca-claude-portal-main.cjs")}catch{}"#,
+        adapter_shared::Edges::Trailing,
     );
     let mut out = String::with_capacity(clean.len() + hook.len());
     out.push_str(&clean[..pos]);
@@ -328,9 +297,11 @@ fn patch_preload(source: &str, config: Option<&ClaudePortalConfig>) -> Result<St
         )
     });
     let preload = preload.as_deref().unwrap_or(PORTAL_PRELOAD_JS);
-    Ok(format!(
-        "{clean}\n{CCA_CLAUDE_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{preload}\n{CCA_CLAUDE_PORTAL_END}"
-    ))
+    let block = PORTAL_MARKER.wrap(
+        &format!("{PORTAL_WIDGET_JS}\n{preload}"),
+        adapter_shared::Edges::Leading,
+    );
+    Ok(format!("{clean}{block}"))
 }
 
 fn portal_entries(parsed: &ParsedAsar) -> Result<(String, String)> {

@@ -513,7 +513,7 @@ fn apply_checked_codex_sidebar(
         }
     };
     if policy.is_some() {
-        install_portal_native(connections)?;
+        install_portal_native(state, connections, "codex", asar)?;
     }
     state.coordinator.apply_codex_account_sidebar(
         asar,
@@ -2305,14 +2305,22 @@ pub(crate) fn pinned_balance_helper(
 #[cfg(all(windows, cca_codex_route_switch))]
 const PORTAL_NATIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/codex-sidebar-native.dll"));
 
-fn install_portal_native(connections: &ConnectionIpcState) -> Result<(), WorkbenchError> {
+fn install_portal_native(
+    state: &AppState,
+    connections: &ConnectionIpcState,
+    app: &str,
+    asar: &std::path::Path,
+) -> Result<(), WorkbenchError> {
     let Some((file, _)) = pinned_balance_helper(connections)? else {
         return Ok(());
     };
     #[cfg(all(windows, cca_codex_route_switch))]
-    publish_portal_native(std::path::Path::new(&file), PORTAL_NATIVE)?;
+    {
+        state.coordinator.validate_portal_native(app, asar, PORTAL_NATIVE)?;
+        publish_portal_native(std::path::Path::new(&file), PORTAL_NATIVE)?;
+    }
     #[cfg(not(all(windows, cca_codex_route_switch)))]
-    let _ = file;
+    let _ = (state, app, asar, file);
     Ok(())
 }
 
@@ -2448,7 +2456,7 @@ pub fn apply_antigravity_in_process_portal(
             .coordinator
             .check_plugin_target("antigravity", std::path::Path::new(&asar_path))?;
         let config = antigravity_portal_config(&state, &connections)?;
-        install_portal_native(&connections)?;
+        install_portal_native(&state, &connections, "antigravity", std::path::Path::new(&asar_path))?;
         let result = state.coordinator.apply_antigravity_portal_config(
             &PathBuf::from(&asar_path),
             config,
@@ -2523,7 +2531,7 @@ pub fn apply_claude_in_process_portal(
             .coordinator
             .check_plugin_target("claude", std::path::Path::new(&asar_path))?;
         let config = claude_portal_config(&connections)?;
-        install_portal_native(&connections)?;
+        install_portal_native(&state, &connections, "claude", std::path::Path::new(&asar_path))?;
         let result = state.coordinator.apply_claude_portal_config(
             &PathBuf::from(&asar_path),
             config,

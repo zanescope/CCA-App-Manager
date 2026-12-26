@@ -6,6 +6,7 @@ version = 4
 name = "adapter-antigravity"
 version = "1.0.0"
 dependencies = [
+ "adapter-shared",
  "asar-core",
  "directories",
  "endpoint-policy",
@@ -26,6 +27,7 @@ dependencies = [
 name = "adapter-claude"
 version = "1.0.0"
 dependencies = [
+ "adapter-shared",
  "asar-core",
  "directories",
  "endpoint-policy",
@@ -45,6 +47,7 @@ dependencies = [
 name = "adapter-codex"
 version = "1.0.0"
 dependencies = [
+ "adapter-shared",
  "asar-core",
  "chrono",
  "directories",
@@ -716,6 +719,9 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 [[package]]
 name = "codex-launcher"
 version = "1.0.0"
+dependencies = [
+ "adapter-shared",
+]
 
 [[package]]
 name = "codex-sidebar-native"
@@ -6162,6 +6168,7 @@ dependencies = [
  "adapter-codex",
  "asar-core",
  "base64 0.22.1",
+ "binary-inspect",
  "chrono",
  "connections",
  "directories",

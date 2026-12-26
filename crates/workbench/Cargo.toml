@@ -9,6 +9,7 @@ description = "Runtime-independent application orchestration, safety guards, ins
 traditional = ["i18n-pack/traditional"]
 
 [dependencies]
+binary-inspect.workspace = true
 base64 = "0.22"
 connections = { path = "../engines/connections" }
 fs-guard.workspace = true
