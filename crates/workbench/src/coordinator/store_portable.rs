@@ -76,6 +76,47 @@ pub(in crate::coordinator) struct StorePortablePublisher<'a> {
     phase: OperationPhaseGuard<'a>,
 }
 
+// Only a destination inside Packages, or an ancestor that could replace it,
+// can overlap a virtualized profile. An unrelated Store registration must
+// never prevent locking the ordinary desktop and CLI homes for a local copy.
+#[cfg(any(windows, test))]
+fn windows_publish_profiles(
+    local: &Path,
+    roaming: &Path,
+    dest: &Path,
+    family: impl FnOnce() -> Result<Option<String>, WorkbenchError>,
+) -> Result<Vec<PathBuf>, WorkbenchError> {
+    let packages = checked_path(&local.join("Packages"))?;
+    let dest = checked_path(dest)?;
+    let family = if installer::path_contains_or_equals(&packages, &dest)
+        || installer::path_contains_or_equals(&dest, &packages)
+    {
+        family()?
+    } else {
+        None
+    };
+    Ok(crate::coordinator::connections::windows_desktop_homes(
+        local,
+        roaming,
+        family.as_deref(),
+    ))
+}
+
+#[cfg(windows)]
+fn claude_publish_profiles(dest: &Path) -> Result<Vec<PathBuf>, WorkbenchError> {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return Ok(Vec::new());
+    };
+    windows_publish_profiles(dirs.data_local_dir(), dirs.data_dir(), dest, || {
+        crate::store_family::claude_family(None)
+    })
+}
+
+#[cfg(not(windows))]
+fn claude_publish_profiles(_: &Path) -> Result<Vec<PathBuf>, WorkbenchError> {
+    crate::coordinator::connections::claude_desktop_homes()
+}
+
 impl<'a> StorePortablePublisher<'a> {
     pub fn open(
         owner: &'a OperationCoordinator,
@@ -90,7 +131,7 @@ impl<'a> StorePortablePublisher<'a> {
         let phase = owner.enter_install_operation(app, dest, action, tx)?;
         let (protected, finalize_label) = match layout {
             StoreLayout::Claude => (
-                crate::coordinator::connections::claude_desktop_homes()?
+                claude_publish_profiles(dest)?
                     .into_iter()
                     .chain(crate::coordinator::connections::claude_code_home())
                     .collect::<Vec<_>>(),
@@ -285,6 +326,59 @@ mod tests {
     impl ProcessProbe for Stopped {
         fn list_active_process_names(&self) -> Result<Vec<String>, String> {
             Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn store_handoff_only_queries_msix_for_related_destinations_and_keeps_all_profile_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let local = root.join("Local");
+        let roaming = root.join("Roaming");
+        let packages = local.join("Packages");
+        std::fs::create_dir_all(&packages).unwrap();
+        let family = "Claude_abc1234xyz987";
+        let package = packages.join(family).join("LocalCache");
+        for dest in [
+            local.join("Temp/copy"),
+            local.join("Packages-neighbor"),
+            roaming.join("Claude-3p/portable"),
+        ] {
+            let paths = windows_publish_profiles(&local, &roaming, &dest, || {
+                panic!("an unrelated portable destination cannot require MSIX discovery")
+            })
+            .unwrap();
+            assert_eq!(
+                paths,
+                vec![local.join("Claude-3p"), roaming.join("Claude-3p")]
+            );
+        }
+        for dest in [
+            root.clone(),
+            local.clone(),
+            packages.clone(),
+            package.join("Local/Claude-3p/portable"),
+        ] {
+            let paths =
+                windows_publish_profiles(&local, &roaming, &dest, || Ok(Some(family.into())))
+                    .unwrap();
+            assert_eq!(
+                paths,
+                vec![
+                    local.join("Claude-3p"),
+                    package.join("Local/Claude-3p"),
+                    roaming.join("Claude-3p"),
+                    package.join("Roaming/Claude-3p"),
+                ]
+            );
+            assert_eq!(
+                windows_publish_profiles(&local, &roaming, &dest, || Err(
+                    WorkbenchError::precondition("unverified")
+                ))
+                .unwrap_err()
+                .message,
+                "unverified"
+            );
         }
     }
 

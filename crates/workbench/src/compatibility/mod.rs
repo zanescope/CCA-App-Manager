@@ -94,6 +94,21 @@ pub struct Snapshot {
     feed: CompatibilityFeed,
 }
 
+/// Captured before the Store payload replaces the selected portable copy.
+/// Bind the operation to this installation, policy revision and exact intent.
+pub(crate) struct StoreLanguage {
+    key: PathBuf,
+    revision: u32,
+    intent: Intent,
+    locale: Option<PackLocale>,
+}
+
+impl StoreLanguage {
+    pub(crate) fn needs_selection(&self) -> bool {
+        self.locale.is_none()
+    }
+}
+
 /// Owned configuration kept only within the synchronous recovery scope. No
 /// caller-supplied JS, executable path or secret is persisted in Intent.
 #[derive(Clone)]
@@ -390,35 +405,101 @@ impl OperationCoordinator {
         &self,
         target: &InstallTargetFiles,
         verifier: &dyn electron_state::SignatureVerifier,
-    ) -> Option<(PackLocale, bool)> {
+    ) -> Option<StoreLanguage> {
         let feed = compatibility_feed::load(self);
         if !automatic_allowed(self, &feed, preferences::settings(self, None, None).ok()?)
             || !self.scan_backup_status(target, verifier).ok()?.is_patched
         {
             return None;
         }
-        let path = preferences::key(self, target).ok()?;
-        if path.try_exists().ok()? {
-            let language = preferences::read::<Intent>(&path).ok()?.language?;
-            return language
-                .locale
-                .is_bundled()
-                .then_some((language.locale, language.patch_config));
-        }
-        let parsed = asar_core::open_header(&target.primary_asar).ok()?;
-        let (app, portal) = match target.app.as_str() {
-            "codex" => (
-                TargetApp::Codex,
-                adapter_codex::account_portal::has_account_sidebar_in_parsed(&parsed).ok()?,
-            ),
-            "claude" => (
-                TargetApp::Claude,
-                adapter_claude::portal_patch::inspect_claude_portal_in_archive(&parsed).ok()?,
-            ),
-            _ => return None,
+        let key = preferences::key(self, target).ok()?;
+        let intent = preferences::read::<Intent>(&key).ok()?;
+        let locale = if intent.custom_language.is_some() {
+            // An uncached legacy choice still needs an explicit replacement
+            // prompt after synchronization. Never infer a bundled substitute.
+            intent.custom_snapshot.as_ref().map(|choice| choice.locale)
+        } else if key.try_exists().ok()? {
+            let locale = intent.language.as_ref()?.locale;
+            if !locale.is_bundled() {
+                return None;
+            }
+            Some(locale)
+        } else {
+            let parsed = asar_core::open_header(&target.primary_asar).ok()?;
+            let (app, portal) = match target.app.as_str() {
+                "codex" => (
+                    TargetApp::Codex,
+                    adapter_codex::account_portal::has_account_sidebar_in_parsed(&parsed).ok()?,
+                ),
+                "claude" => (
+                    TargetApp::Claude,
+                    adapter_claude::portal_patch::inspect_claude_portal_in_archive(&parsed).ok()?,
+                ),
+                _ => return None,
+            };
+            if portal && !reconcile::combined_localization(self, app, target, &parsed).ok()? {
+                return None;
+            }
+            // A historical patch can prove translation was present, but not
+            // which locale or dictionary its owner chose.
+            None
         };
-        (!portal || reconcile::combined_localization(self, app, target, &parsed).ok()?)
-            .then_some((PackLocale::ZhCn, false))
+        Some(StoreLanguage {
+            key,
+            revision: feed.revision,
+            intent,
+            locale,
+        })
+    }
+
+    pub(crate) fn with_store_language<T>(
+        &self,
+        target: &InstallTargetFiles,
+        language: StoreLanguage,
+        operation: impl FnOnce(PackLocale) -> Result<T, WorkbenchError>,
+    ) -> Result<T, WorkbenchError> {
+        if preferences::key(self, target)? != language.key {
+            return Err(WorkbenchError::precondition("便携副本已变化，请重新选择。"));
+        }
+        let intent = language.intent;
+        let locale = language.locale.ok_or_else(|| {
+            if intent.custom_language.is_some() {
+                missing_pack()
+            } else {
+                WorkbenchError::precondition("历史汉化记录未保留语种或词库，请重新选择。")
+            }
+        })?;
+        let version = asar_core::open_header(&target.primary_asar)?
+            .extract_package_version()
+            .ok_or_else(|| WorkbenchError::precondition("无法确认便携副本的新版本。"))?;
+        let prior = intent.custom_language.as_deref().or_else(|| {
+            intent
+                .language
+                .as_ref()
+                .map(|choice| choice.version.as_str())
+        });
+        if prior
+            .is_some_and(|old| compare_dotted_versions(&version, old) != Some(Ordering::Greater))
+        {
+            return Err(WorkbenchError::precondition(
+                "便携副本的版本与原语言选择不符。",
+            ));
+        }
+        if intent.custom_language.is_some() {
+            let snapshot = intent.custom_snapshot.as_ref().ok_or_else(missing_pack)?;
+            let app = crate::client_adapter::ClientAdapter::for_install(&target.app)?.kind;
+            language::restore_pack(self, app, snapshot)?;
+        }
+        recovery::apply(
+            &language.key,
+            &version,
+            language.revision,
+            recovery::Feature::Composition {
+                intent: Box::new(intent),
+                plugin: None,
+            },
+            || operation(locale),
+        )
     }
 
     // Called after successful commits, while the installation lock is still held.

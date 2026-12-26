@@ -32,7 +32,11 @@ pub(crate) fn antigravity_config_home() -> Option<PathBuf> {
 }
 
 #[cfg(any(windows, test))]
-fn windows_desktop_homes(local: &Path, roaming: &Path, family: Option<&str>) -> Vec<PathBuf> {
+pub(super) fn windows_desktop_homes(
+    local: &Path,
+    roaming: &Path,
+    family: Option<&str>,
+) -> Vec<PathBuf> {
     let Some(family) = family else {
         return vec![local.join("Claude-3p"), roaming.join("Claude-3p")];
     };

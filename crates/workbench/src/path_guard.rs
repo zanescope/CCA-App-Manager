@@ -53,6 +53,25 @@ struct ScanInventory {
     targets: Vec<InstallTargetFiles>,
 }
 
+// Scans put the current selection first. Refreshing its metadata must not
+// promote another installation, including an alternate read-only package.
+fn refresh_entry<T>(entries: &mut Vec<T>, value: T, same: impl Fn(&T, &T) -> bool) {
+    if let Some(index) = entries.iter().position(|entry| same(entry, &value)) {
+        entries.retain(|entry| !same(entry, &value));
+        entries.insert(index, value);
+    } else {
+        entries.push(value);
+    }
+}
+
+impl ScanInventory {
+    fn register(&mut self, root: DetectedRoot) {
+        refresh_entry(&mut self.roots, root, |old, new| {
+            old.app == new.app && old.path == new.path
+        });
+    }
+}
+
 pub struct PathGuard {
     allowed_roots: Mutex<Vec<PathBuf>>,
     installations: Mutex<ScanInventory>,
@@ -242,18 +261,14 @@ impl PathGuard {
             .installations
             .lock()
             .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
-        inventory
-            .roots
-            .retain(|r| !(r.app == target.app && r.path == normalized_root));
-        inventory.roots.push(DetectedRoot {
+        inventory.register(DetectedRoot {
             app: target.app.clone(),
-            path: normalized_root.clone(),
+            path: normalized_root,
             read_only: false,
         });
-        inventory
-            .targets
-            .retain(|t| !(t.app == target.app && t.install_root == normalized_root));
-        inventory.targets.push(target);
+        refresh_entry(&mut inventory.targets, target, |old, new| {
+            old.app == new.app && old.install_root == new.install_root
+        });
         Ok(())
     }
 
@@ -269,10 +284,7 @@ impl PathGuard {
             .installations
             .lock()
             .map_err(|_| WorkbenchError::unknown("安装目录清单锁异常"))?;
-        inventory
-            .roots
-            .retain(|r| !(r.app == app && r.path == normalized_root));
-        inventory.roots.push(DetectedRoot {
+        inventory.register(DetectedRoot {
             app: app.to_string(),
             path: normalized_root.clone(),
             read_only: true,

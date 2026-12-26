@@ -24,6 +24,10 @@ use tx_engine::{checked_path, file_sha256_hex};
 
 use super::*;
 
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "claude_handoff_tests.rs"]
+mod handoff_tests;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudePortableCloneReport {
@@ -232,11 +236,20 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<PortableHandoff, WorkbenchError> {
+        let _selection = self.hold_selection("claude")?;
+        let selected = self.active_root("claude").filter(|root| !root.read_only);
         let Some(existing_portable) = self
             .load_registered_portable_installations_checked()?
             .into_iter()
             .rev()
-            .find(|e| e.app.eq_ignore_ascii_case("claude") && Path::new(&e.install_root).is_dir())
+            .find(|entry| {
+                entry.app.eq_ignore_ascii_case("claude")
+                    && selected.as_ref().is_some_and(|root| {
+                        normalize_claude_path_key(&entry.install_root)
+                            == normalize_claude_path_key(&root.path.to_string_lossy())
+                    })
+                    && Path::new(&entry.install_root).is_dir()
+            })
         else {
             return Ok(PortableHandoff::default());
         };
@@ -269,7 +282,7 @@ impl OperationCoordinator {
             .register_read_only_root("claude", new_store_root);
         match self.sync_claude_portable_from_store_root(new_store_root, &portable_root, probe) {
             Ok(sync_report) => {
-                if let Some((locale, _)) = language {
+                if let Some(language) = language {
                     let synced_target = InstallTargetFiles {
                         app: "claude".into(),
                         install_root: PathBuf::from(&sync_report.dest_root),
@@ -280,16 +293,20 @@ impl OperationCoordinator {
                         explicit_app_version: None,
                     };
                     let loc_tx_id = tx_engine::next_tx_id("claude-store-handoff-loc");
-                    match self.execute_guarded_claude_localize(
-                        &synced_target,
-                        &ClaudeLocalizeOptions {
-                            locale,
-                            override_pack_dir: None,
-                        },
-                        &loc_tx_id,
-                        sig_verifier,
-                        probe,
-                    ) {
+                    let needs_selection = language.needs_selection();
+                    match self.with_store_language(&synced_target, language, |locale| {
+                        self.require_active_root("claude", &synced_target.install_root)?;
+                        self.execute_guarded_claude_localize(
+                            &synced_target,
+                            &ClaudeLocalizeOptions {
+                                locale,
+                                override_pack_dir: None,
+                            },
+                            &loc_tx_id,
+                            sig_verifier,
+                            probe,
+                        )
+                    }) {
                         Ok(_) => Ok(PortableHandoff {
                             sync: InstallStepStatus::Completed,
                             localization: InstallStepStatus::Completed,
@@ -305,13 +322,21 @@ impl OperationCoordinator {
                             {
                                 return Err(err);
                             }
+                            let note = if needs_selection
+                                || err.message == crate::compatibility::missing_pack().message
+                            {
+                                format!("Claude 便携副本已同步。{}", err.message)
+                            } else {
+                                format!(
+                                    "同时已同步更新本机既有 Claude 便携副本，但自动汉化未完成，可手动点击「一键汉化」重试（{}）。",
+                                    err.message
+                                )
+                            };
                             Ok(PortableHandoff {
                                 sync: InstallStepStatus::Completed,
                                 localization: InstallStepStatus::Failed,
-                                note: Some(format!(
-                                "同时已同步更新本机既有 Claude 便携副本，但自动汉化未完成，可手动点击「一键汉化」重试（{}）。",
-                                err.message
-                            ))})
+                                note: Some(note),
+                            })
                         }
                     }
                 } else {
@@ -695,7 +720,10 @@ impl OperationCoordinator {
                 .map(fs::canonicalize)
                 .transpose()?,
             exe_path: Some(final_layout.exe_path.canonicalize()?),
-            explicit_app_version: Some(app_version.clone()),
+            // The report and managed installation retain the MSIX package
+            // version. Backups and rollback evidence follow the embedded
+            // Electron version, including edits before the first rescan.
+            explicit_app_version: None,
         };
 
         let recorded_at = payload.recorded_at.to_rfc3339();

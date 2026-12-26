@@ -1527,7 +1527,13 @@ impl OperationCoordinator {
 
             let loc_tx_id = tx_engine::next_tx_id("handoff-loc");
             match self.with_archive_language(&target, &options.locale_options, |locale| {
-                self.execute_guarded_codex_localize(&target, locale, &loc_tx_id, sig_verifier, probe)
+                self.execute_guarded_codex_localize(
+                    &target,
+                    locale,
+                    &loc_tx_id,
+                    sig_verifier,
+                    probe,
+                )
             }) {
                 Ok(loc) => (
                     RelocalizeHandoffStatus::Applied,

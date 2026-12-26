@@ -57,11 +57,26 @@ impl TestChannel {
     }
 
     pub(crate) fn seed(&self, coord: &OperationCoordinator) -> CompatibilityFeed {
+        self.seed_fixture(coord, &release(1))
+    }
+
+    // Exercise the Store upgrade path independently of the default fixture's
+    // minimum-manager veto. The same temporary key, cache and verifier apply.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn seed_store_upgrade(&self, coord: &OperationCoordinator) -> CompatibilityFeed {
+        let mut fixture = release(1);
+        fixture["rules"] = json!([
+            {"app":"claude","localization":true,"plugin":false}
+        ]);
+        self.seed_fixture(coord, &fixture)
+    }
+
+    fn seed_fixture(&self, coord: &OperationCoordinator, fixture: &Value) -> CompatibilityFeed {
         let dir = self.directory(coord);
         create_synced_directories(&dir).unwrap();
         let cache = Cache {
             checked_at: Utc::now().timestamp(),
-            envelope: signed(&self.0, &release(1)),
+            envelope: signed(&self.0, fixture),
         };
         write_atomic_json(&dir.join("active.json"), &cache, "fixture").unwrap();
         let feed = load(coord);
