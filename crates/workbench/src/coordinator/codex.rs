@@ -567,13 +567,22 @@ impl OperationCoordinator {
             &pack,
             &asar_core::spooled_replacements(scratch.path()),
         )?;
-        adapter_codex::adapt_split_renderer(
-            &input.path,
-            &target.primary_asar,
-            &pack,
-            &mut plan,
-            &asar_core::spooled_replacements(scratch.path()),
-        )?;
+        // The split renderer adapter writes a preload into app.asar. A signed
+        // macOS bundle with native menus can use the external locale setting
+        // without changing the preload or requiring a new signature.
+        let sealed_bundle = target
+            .install_root
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if !sealed_bundle {
+            adapter_codex::adapt_split_renderer(
+                &input.path,
+                &target.primary_asar,
+                &pack,
+                &mut plan,
+                &asar_core::spooled_replacements(scratch.path()),
+            )?;
+        }
 
         if input.path != target.primary_asar {
             adapter_codex::account_portal::preserve_active_codex_sidebar_in_plan(
@@ -683,11 +692,7 @@ impl OperationCoordinator {
         };
 
         let mut plugin_patched_count = 0usize;
-        if target
-            .install_root
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
+        if sealed_bundle {
             // Sealed JSON resources cannot be supplied as generic extra writes to a signed bundle.
             locale_detail.push_str("。macOS 保留应用包内置插件清单原文。");
         } else if let Some(payload_root) = target.primary_asar.parent().and_then(Path::parent) {
