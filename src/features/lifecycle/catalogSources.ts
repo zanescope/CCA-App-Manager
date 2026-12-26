@@ -18,6 +18,11 @@ export function runtimeCatalogUrl(source: DownloadSourceProfile): string {
 export const DEFAULT_REPO_I18N_PACKS_MANIFEST_URL =
   "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json";
 
+export const DEFAULT_MANAGER_RELEASE_PAGE_URL =
+  "https://github.com/zanescope/CCA-App-Manager/releases";
+
+export const DEFAULT_MANAGER_UPDATE_URL = DEFAULT_MANAGER_RELEASE_PAGE_URL;
+
 export const BUILTIN_GITHUB_MIRROR_PROXIES: ReadonlyArray<{
   id: string;
   label: string;
@@ -59,9 +64,11 @@ export function catalogItemKey(id: string, version: string, platform: string): s
 }
 const GITHUB_HOSTS = new Set([
   "github.com",
+  "api.github.com",
   "raw.githubusercontent.com",
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com",
 ]);
 
 export function isGitHubHostedUrl(raw: string): boolean {
@@ -80,18 +87,113 @@ export function downloadSourceLabel(source: DownloadSourceProfile, privacyMode: 
   return index === undefined ? kind : `${kind}（线路 ${index + 1}）`;
 }
 
+export interface GitHubRouteContext {
+  autoRoute?: boolean;
+  allSources?: DownloadSourceProfile[];
+}
+
+export function resolveGitHubRoute(
+  targetUrl: string,
+  activeSource: DownloadSourceProfile | null | undefined,
+  privacyMode: boolean,
+  context?: GitHubRouteContext,
+): { mirrorPrefix: string | null; routeLabel: string | null } {
+  const trimmed = targetUrl.trim();
+  if (!trimmed) return { mirrorPrefix: null, routeLabel: null };
+  if (!isGitHubHostedUrl(trimmed)) return { mirrorPrefix: null, routeLabel: "直连自定义地址" };
+
+  const activeMirror = activeSource?.mirrorPrefix?.trim() || null;
+  if (activeMirror && activeSource) {
+    if (activeSource.id === "signed-compatibility") {
+      const matchedProxy =
+        context?.allSources?.find(
+          (src) => src.id !== "signed-compatibility" && src.mirrorPrefix?.trim() === activeMirror,
+        ) ?? BUILTIN_GITHUB_MIRROR_PROXIES.find((p) => p.mirrorPrefix === activeMirror);
+      const routeLabel = matchedProxy
+        ? "kind" in matchedProxy
+          ? downloadSourceLabel(matchedProxy, privacyMode)
+          : matchedProxy.label
+        : downloadSourceLabel(activeSource, privacyMode);
+      return { mirrorPrefix: activeMirror, routeLabel };
+    }
+    return {
+      mirrorPrefix: activeMirror,
+      routeLabel: downloadSourceLabel(activeSource, privacyMode),
+    };
+  }
+  if (activeSource?.id === "github-official") {
+    return { mirrorPrefix: null, routeLabel: "GitHub 直连" };
+  }
+  // When using the automatic route or the signed client catalog (which has no proxy prefix of its
+  // own), GitHub-hosted packs and manager releases should still use the configured GitHub mirror
+  // proxy (e.g. gh-proxy.com) instead of silently degrading to direct GitHub access.
+  if (context?.autoRoute || activeSource?.id === "signed-compatibility") {
+    const proxySource = context?.allSources?.find((src) => Boolean(src.mirrorPrefix?.trim()));
+    if (proxySource?.mirrorPrefix?.trim()) {
+      return {
+        mirrorPrefix: proxySource.mirrorPrefix.trim(),
+        routeLabel: downloadSourceLabel(proxySource, privacyMode),
+      };
+    }
+    const builtin = BUILTIN_GITHUB_MIRROR_PROXIES[0];
+    if (builtin) {
+      return { mirrorPrefix: builtin.mirrorPrefix, routeLabel: builtin.label };
+    }
+  }
+  return { mirrorPrefix: null, routeLabel: "GitHub 直连" };
+}
+
 export function resolveI18nPackRoute(
   manifestUrl: string,
   activeSource: DownloadSourceProfile | null | undefined,
   privacyMode: boolean,
+  context?: GitHubRouteContext,
 ) {
-  const trimmed = manifestUrl.trim();
-  if (!trimmed) return { mirrorPrefix: null, routeLabel: null };
-  if (!isGitHubHostedUrl(trimmed)) return { mirrorPrefix: null, routeLabel: "直连自定义地址" };
+  return resolveGitHubRoute(manifestUrl, activeSource, privacyMode, context);
+}
 
-  const mirrorPrefix = activeSource?.mirrorPrefix?.trim() || null;
-  const routeLabel = mirrorPrefix && activeSource ? downloadSourceLabel(activeSource, privacyMode) : "GitHub 直连";
-  return { mirrorPrefix, routeLabel };
+/**
+ * Download source choices for GitHub-based updates (manager & packs). Ensures the built-in
+ * `gh-proxy.com` mirror and direct GitHub options are always selectable even on custom flavor builds.
+ */
+export function buildVersionDownloadSources(allSources: DownloadSourceProfile[]): DownloadSourceProfile[] {
+  const result: DownloadSourceProfile[] = [];
+  const seenIds = new Set<string>();
+  const add = (src: DownloadSourceProfile) => {
+    if (seenIds.has(src.id)) return;
+    seenIds.add(src.id);
+    result.push(src);
+  };
+  for (const preset of BUILTIN_GITHUB_MIRROR_PROXIES) {
+    const existing = allSources.find((src) => src.id === preset.id);
+    add(
+      existing ?? {
+        id: preset.id,
+        label: preset.label,
+        kind: "builtin",
+        manifestUrl: DEFAULT_GITHUB_CATALOG_URL,
+        expectedManifestSha256: null,
+        mirrorPrefix: preset.mirrorPrefix,
+      },
+    );
+  }
+  const direct = allSources.find((src) => src.id === "github-official");
+  add(
+    direct ?? {
+      id: "github-official",
+      label: "GitHub 直连",
+      kind: "builtin",
+      manifestUrl: DEFAULT_GITHUB_CATALOG_URL,
+      expectedManifestSha256: null,
+      mirrorPrefix: null,
+    },
+  );
+  for (const src of allSources) {
+    if (src.kind === "custom" && src.mirrorPrefix?.trim()) {
+      add(src);
+    }
+  }
+  return result;
 }
 
 /**
@@ -118,22 +220,44 @@ export function detectCurrentPlatform(scan: AllAppsScanReport | null): CatalogPl
 
 // The native compatibility verifier only returns a catalog for a valid signed
 // policy. A partial response must never turn into an unpinned download.
-export function signedCatalogSource(url?: string | null, sha256?: string | null): DownloadSourceProfile | null {
+export function signedCatalogSource(
+  url?: string | null,
+  sha256?: string | null,
+  preferredMirrorPrefix?: string | null,
+): DownloadSourceProfile | null {
   if (!url || !sha256 || !SHA256_RE.test(sha256)) return null;
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    const mirrorPrefix = isGitHubHostedUrl(url)
+      ? preferredMirrorPrefix === undefined
+        ? BUILTIN_GITHUB_MIRROR_PROXIES[0]?.mirrorPrefix ?? null
+        : preferredMirrorPrefix?.trim() || null
+      : null;
     return {
       id: "signed-compatibility",
       label: "签名目录",
       kind: "flavor",
       manifestUrl: url,
       expectedManifestSha256: sha256.toLowerCase(),
-      mirrorPrefix: null,
+      mirrorPrefix,
     };
   } catch {
     return null;
   }
+}
+
+export function resolveInitialGitHubMirrorPrefix(flavor: BuildFlavor | null): string | null {
+  const defaults = buildDefaultDownloadSources(flavor);
+  const custom = loadCustomDownloadSources();
+  const allSources = [...defaults, ...custom];
+  const selectedId = loadSelectedDownloadSourceId();
+  const activeSource = allSources.find((src) => src.id === selectedId) ?? (selectedId === "signed-compatibility" ? null : allSources[0]);
+  const autoRoute = !selectedId && activeSource?.kind !== "custom";
+  return resolveGitHubRoute(DEFAULT_REPO_I18N_PACKS_MANIFEST_URL, activeSource, false, {
+    autoRoute: autoRoute || selectedId === "signed-compatibility",
+    allSources,
+  }).mirrorPrefix;
 }
 
 export function buildDefaultDownloadSources(flavor: BuildFlavor | null): DownloadSourceProfile[] {

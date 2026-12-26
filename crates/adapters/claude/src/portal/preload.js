@@ -360,7 +360,7 @@
       showBalance: Boolean(remaining),
       savedBalance: Boolean(remaining),
       balanceUpdatedAt,
-      balanceText: remaining ? "账户余额：" + remaining : "",
+      balanceText: remaining ? "剩余额度：" + remaining : "",
       remainingText: remaining,
       usageDisplay,
       groupName,
@@ -670,6 +670,8 @@
       void refresh({ reason: "open" });
     },
     keyClient: "claude",
+    onGroups: input => ipc.invoke("cca-claude-portal:groups",input),
+    onPending: () => ipc.invoke("cca-claude-portal:edit-key", "status", {op:"status"}),
     onEditKey: async (mode, input) => {
       const result = await ipc.invoke("cca-claude-portal:edit-key", mode, input);
       if (result === "saved" || result === "replaced" || result === "reload") {

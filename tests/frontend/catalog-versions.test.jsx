@@ -1107,3 +1107,74 @@ test("the OpenAI MSIX node is direct while the selected GitHub route still proxi
     selectedSourceUrl: expect.stringContaining("/2.9.0/"), mirrorPrefix: "https://gh-proxy.com/",
   }));
 });
+
+test("cached or downloaded mismatched Codex MSIX offers explicit actual-version install while keeping auto-target blocked", async () => {
+  ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "已安装便携版 v26.1215.22330" });
+  const current = manifest();
+  current.apps = [
+    {
+      ...entry("codex", "26.1215.71434", "b"),
+    },
+    {
+      id: "claude-code-runtime",
+      kind: "cli",
+      platform: "windows-x64",
+      version: "2.1.358",
+      sha256: "e".repeat(64),
+      sizeBytes: 127100000,
+      installerKind: "cli-binary",
+      actions: { store: false, portable: false, native: false },
+      sources: [{ kind: "mirror", priority: 1, host: "github.com", url: "https://github.com/test/runtime/claude.zst" }],
+    },
+  ];
+  current.rawCatalog = JSON.stringify({ apps: current.apps });
+  ipc.fetchCatalogManifest.mockResolvedValue(current);
+  ipc.listCachedCatalogArtifacts.mockResolvedValue([{
+    sha256: "b".repeat(64),
+    sizeBytes: 5000,
+    codexStoreVersions: {
+      cachedPackageVersion: "26.1215.2850.0",
+      cachedAppVersion: "26.1215.22330",
+    },
+  }]);
+  ipc.downloadAndStageCatalogArtifact.mockImplementation(async params => {
+    const app = current.apps.find(e => e.id === params.appId && e.version === params.version);
+    return {
+      ...app,
+      appId: app.id,
+      fileName: "codex-desktop-26.1215.2850.0-windows-x64.msix",
+      msixPackageVersion: "26.1215.2850.0",
+      msixAppVersion: "26.1215.22330",
+      verifiedPath: app.sha256 + ".verified",
+      exportedPath: "C:/Users/Administrator/Downloads/codex.msix",
+      sourceUrl: params.selectedSourceUrl,
+    };
+  });
+
+  await open();
+  expect(lifecycle.clientUpdates.byClient.codex.status).toBe("version-mismatch");
+  expect(container.textContent).toContain("Claude Code 桌面运行组件");
+  expect(container.textContent).toContain("桌面内置组件");
+
+  const codexCard = card("codex");
+  expect(codexCard.textContent).toContain("包内实测 v26.1215.22330");
+  const compactInstallBtn = button(codexCard, "按实测 v26.1215.22330 安装");
+  expect(compactInstallBtn).toBeTruthy();
+  await click(compactInstallBtn);
+  expect(ipc.upgradeCodexMsixStore).toHaveBeenCalledWith(expect.objectContaining({
+    catalogVersion: "26.1215.22330",
+    expectedSha256: "b".repeat(64),
+  }));
+
+  await click(codexCard.querySelector('[aria-haspopup="dialog"]'));
+  expect(dialog().querySelector('input[value="26.1215.71434"]').disabled).toBe(true);
+  expect(lifecycle.confirmCatalogTarget(current.apps[0], "system")).toBe(false);
+  await click(button(dialog(), "便携安装"));
+  const portableBtn = button(dialog(), "按实测 v26.1215.22330 便携安装");
+  expect(portableBtn).toBeTruthy();
+  await click(portableBtn);
+  expect(ipc.importLocalCodexArchive).toHaveBeenCalledWith(expect.objectContaining({
+    catalogVersion: "26.1215.22330",
+    expectedSha256: "b".repeat(64),
+  }));
+});

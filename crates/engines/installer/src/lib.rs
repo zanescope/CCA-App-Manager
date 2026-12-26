@@ -29,9 +29,10 @@ pub use cli_manager::{
 };
 pub use downloader::{
     download_verified_artifact, download_verified_artifact_controlled,
-    fetch_bounded_bytes_controlled, fetch_bounded_bytes_with_policy, import_local_package,
-    import_local_package_controlled, import_local_package_with_limit, rank_sources,
-    validate_download_url, DownloadOptions, DownloadedArtifact, DEFAULT_MAX_ARTIFACT_BYTES,
+    fetch_bounded_bytes_controlled, fetch_bounded_bytes_with_policy,
+    fetch_bounded_bytes_with_redirects, import_local_package, import_local_package_controlled,
+    import_local_package_with_limit, rank_sources, validate_download_url, DownloadOptions,
+    DownloadedArtifact, DEFAULT_MAX_ARTIFACT_BYTES,
 };
 pub use error::{InstallerError, Result};
 pub use http_transport::{AddressPolicy, CancellationToken};

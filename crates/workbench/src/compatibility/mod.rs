@@ -102,9 +102,19 @@ pub async fn refresh(
     auto_restore: Option<bool>,
     sync_enabled: Option<bool>,
 ) -> Result<Snapshot, WorkbenchError> {
+    refresh_with_mirror(coordinator, force, auto_restore, sync_enabled, None).await
+}
+
+pub async fn refresh_with_mirror(
+    coordinator: &OperationCoordinator,
+    force: bool,
+    auto_restore: Option<bool>,
+    sync_enabled: Option<bool>,
+    mirror_prefix: Option<&str>,
+) -> Result<Snapshot, WorkbenchError> {
     let settings = preferences::settings(coordinator, auto_restore, sync_enabled)?;
     let mut feed = if force || settings.sync_enabled {
-        compatibility_feed::sync(coordinator, force)
+        compatibility_feed::sync_with_mirror(coordinator, force, mirror_prefix)
             .await
             .unwrap_or_else(|_| {
                 let mut cached = compatibility_feed::load(coordinator);

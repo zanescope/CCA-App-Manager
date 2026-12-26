@@ -4,6 +4,7 @@ import { maskSensitiveJson } from "../../shared/privacy";
 import { copyToClipboard } from "../../shared/useCopyFeedback";
 import {
   AuditRecord,
+  clearAuditLogs,
   collectDiagnostics,
   exportAuditLogs,
   getAuditLogs,
@@ -180,12 +181,28 @@ export function useAuditLogs({
     }
   }
 
+  async function handleClearAuditLogs() {
+    listRequestSeqRef.current += 1;
+    exportRequestSeqRef.current += 1;
+    try {
+      const removed = await clearAuditLogs();
+      setAuditLogs([]);
+      setExportPreview(null);
+      publishStatus(
+        removed > 0 ? `已清理 ${removed} 条操作记录。` : "当前没有可清理的操作记录。",
+      );
+    } catch (err) {
+      publishStatus(formatFailureBanner("清理操作记录失败", err));
+    }
+  }
+
   return {
     auditLogs,
     exportPreview,
     refreshAuditLogs,
     handleExportAuditLogs,
     handleCollectDiagnostics,
+    handleClearAuditLogs,
   };
 }
 

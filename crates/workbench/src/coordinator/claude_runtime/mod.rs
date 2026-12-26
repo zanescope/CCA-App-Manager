@@ -4,10 +4,9 @@ mod payload;
 #[cfg(test)]
 mod tests;
 
-use super::{
-    connections::{claude_desktop_homes, select_desktop_home},
-    OperationCoordinator,
-};
+#[cfg(not(windows))]
+use super::connections::{claude_desktop_homes, select_desktop_home};
+use super::OperationCoordinator;
 use crate::{
     download::resolve_with_mirror_prefix, operation_guard::OperationPhase, ErrorCode,
     WorkbenchError,
@@ -52,32 +51,100 @@ fn invalid() -> WorkbenchError {
     )
 }
 
-fn homes() -> Result<Vec<PathBuf>, WorkbenchError> {
+fn collect_existing_or_default(
+    candidates: &[PathBuf],
+    default_fallback: PathBuf,
+) -> Result<Vec<PathBuf>, WorkbenchError> {
+    let mut existing = Vec::new();
+    for path in candidates {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !fs_guard::metadata_is_link(&meta) => {
+                existing.push(path.clone());
+            }
+            Ok(_) => {
+                return Err(WorkbenchError::new(
+                    ErrorCode::UnsafePath,
+                    "Claude 数据或第三方配置目录无效或指向链接。",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if existing.is_empty() {
+        existing.push(default_fallback);
+    }
+    Ok(existing)
+}
+
+#[cfg(any(windows, test))]
+fn collect_windows_scoped_runtime_homes(
+    local: &Path,
+    roaming: &Path,
+    packaged: bool,
+) -> Result<Vec<PathBuf>, WorkbenchError> {
+    let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
+    let (third_candidates, third_default, first_candidates, first_default) = if packaged {
+        let pkg_exists = package.is_dir();
+        (
+            vec![
+                package.join("Local/Claude-3p"),
+                package.join("Roaming/Claude-3p"),
+            ],
+            if pkg_exists {
+                package.join("Local/Claude-3p")
+            } else {
+                local.join("Claude-3p")
+            },
+            vec![
+                package.join("Local/Claude-Data"),
+                package.join("Roaming/Claude"),
+            ],
+            if pkg_exists {
+                package.join("Roaming/Claude")
+            } else {
+                roaming.join("Claude")
+            },
+        )
+    } else {
+        (
+            vec![local.join("Claude-3p"), roaming.join("Claude-3p")],
+            local.join("Claude-3p"),
+            vec![local.join("Claude-Data"), roaming.join("Claude")],
+            roaming.join("Claude"),
+        )
+    };
+    let mut out = collect_existing_or_default(&third_candidates, third_default)?;
+    for dir in collect_existing_or_default(&first_candidates, first_default.clone())? {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    if !out.contains(&first_default) {
+        out.push(first_default);
+    }
+    Ok(out)
+}
+
+fn homes(packaged: bool) -> Result<Vec<PathBuf>, WorkbenchError> {
     if std::env::var_os("CLAUDE_USER_DATA_DIR").is_some_and(|s| !s.is_empty()) {
         return Err(WorkbenchError::precondition(
             "Claude 正在使用自定义数据目录，无法安全确定组件安装位置。",
         ));
     }
-    let candidates = claude_desktop_homes();
-    let third = select_desktop_home(&candidates)?.ok_or_else(invalid)?;
     #[cfg(windows)]
-    let first = {
+    {
         let dirs = directories::BaseDirs::new().ok_or_else(invalid)?;
-        let local = dirs.data_local_dir();
-        let roaming = dirs.data_dir().join("Claude");
-        let package = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
-        [
-            local.join("Claude-Data"),
-            package.join("Local/Claude-Data"),
-            package.join("Roaming/Claude"),
-        ]
-        .into_iter()
-        .find(|p| p.is_dir())
-        .unwrap_or(roaming)
-    };
+        collect_windows_scoped_runtime_homes(dirs.data_local_dir(), dirs.data_dir(), packaged)
+    }
     #[cfg(not(windows))]
-    let first = third.with_file_name("Claude");
-    Ok(vec![third, first])
+    {
+        let _ = packaged;
+        let candidates = claude_desktop_homes();
+        let third = select_desktop_home(&candidates)?.ok_or_else(invalid)?;
+        let first = third.with_file_name("Claude");
+        Ok(vec![third, first])
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +197,7 @@ struct Source {
     entry: CatalogAppEntry,
     redirects: Vec<String>,
     release: Option<Release>,
+    catalog_runtime_version: Option<String>,
 }
 
 impl Source {
@@ -159,6 +227,7 @@ impl Source {
             },
             redirects: vec![],
             release: None,
+            catalog_runtime_version: None,
         }
     }
     fn matches(&self, entry: &CatalogAppEntry) -> bool {
@@ -182,6 +251,12 @@ impl OperationCoordinator {
         if let (Some(raw), Some(sha)) = (&req.catalog, &req.manifest_sha256) {
             // The catalog only locates bytes. It cannot change the Desktop pin or signing key.
             if let Ok(catalog) = self.catalog_evidence.recheck(raw, sha) {
+                source.catalog_runtime_version = catalog
+                    .manifest
+                    .apps
+                    .iter()
+                    .find(|e| e.id == source.entry.id && e.platform == source.entry.platform)
+                    .map(|e| e.version.clone());
                 if let Some((index, entry)) = catalog
                     .manifest
                     .apps
@@ -189,15 +264,26 @@ impl OperationCoordinator {
                     .enumerate()
                     .find(|(_, e)| source.matches(e))
                 {
-                    let mut chosen = entry
-                        .sources
-                        .iter()
-                        .min_by_key(|s| s.priority)
-                        .ok_or_else(invalid)?
-                        .clone();
-                    chosen.url =
-                        resolve_with_mirror_prefix(&chosen.url, req.mirror_prefix.as_deref())?;
-                    source.entry.sources = vec![chosen];
+                    let has_prefix = req
+                        .mirror_prefix
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty());
+                    let mut resolved: Vec<(bool, u32, CatalogSource)> = Vec::new();
+                    for candidate in &entry.sources {
+                        let url = resolve_with_mirror_prefix(
+                            &candidate.url,
+                            req.mirror_prefix.as_deref(),
+                        )?;
+                        let proxied = has_prefix && url != candidate.url;
+                        let mut next = candidate.clone();
+                        next.url = url;
+                        resolved.push((proxied, candidate.priority, next));
+                    }
+                    if resolved.is_empty() {
+                        return Err(invalid());
+                    }
+                    resolved.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    source.entry.sources = resolved.into_iter().map(|(_, _, s)| s).collect();
                     source.redirects = catalog.manifest.allowed_redirect_hosts;
                     let value: serde_json::Value = serde_json::from_str(raw)?;
                     if let Some(release) = value["apps"][index].get("claudeCodeRelease") {
@@ -214,7 +300,16 @@ impl OperationCoordinator {
         req: ClaudeRuntimeRequest,
         downloads: Option<&Path>,
     ) -> Result<ClaudeRuntimeStatus, WorkbenchError> {
-        self.prepare_runtime_in(req, downloads, homes()?).await
+        let target = self
+            .path_guard
+            .installation_by_asar("claude", Path::new(&req.asar_path))?;
+        let packaged = self
+            .path_guard
+            .install_root(&target.install_root)
+            .map(|r| r.read_only)
+            .unwrap_or(false);
+        self.prepare_runtime_in(req, downloads, homes(packaged)?)
+            .await
     }
 
     async fn prepare_runtime_in(
@@ -266,69 +361,89 @@ impl OperationCoordinator {
             .map(|p| checked_path(&p))
             .transpose()?;
         let import = !req.export && offline.as_ref().is_some_and(|dir| dir.is_dir());
-        let hint = format!(
-            "请将完整离线包放在系统下载目录的 {} 文件夹中，再选择离线安装。",
-            pin.folder()
-        );
+        let source = self.runtime_source(&req, &pin)?;
+        let hint = match source
+            .catalog_runtime_version
+            .as_deref()
+            .filter(|ver| *ver != pin.version)
+        {
+            Some(catalog_ver) if !req.offline_only => format!(
+                "当前 Claude 桌面端绑定组件 v{}（当前下载源仅提供最新版 v{catalog_ver}），直连官方源获取失败；可先将当前 Claude 副本更新到最新版，或将完整离线包放入系统下载目录的 {} 文件夹后离线安装。",
+                pin.version,
+                pin.folder()
+            ),
+            _ => format!(
+                "请将完整离线包放在系统下载目录的 {} 文件夹中，再选择离线安装。",
+                pin.folder()
+            ),
+        };
         let mut archive = if import {
             let dir = offline.as_ref().ok_or_else(invalid)?;
             Release::offline(dir)?.verify(&pin)?;
             payload::snapshot(&dir.join(pin.archive), &pin)?
         } else {
-            if req.offline_only {
-                return Err(WorkbenchError::precondition(hint));
-            }
-            let source = self.runtime_source(&req, &pin)?;
-            let cache = checked_path(
-                &self
-                    .shared_state
-                    .base_dir()
-                    .join("downloads")
-                    .join(format!("{}.release.json", pin.checksum)),
-            )?;
+            let downloads_cache_dir = self.shared_state.base_dir().join("downloads");
+            let cache =
+                checked_path(&downloads_cache_dir.join(format!("{}.release.json", pin.checksum)))?;
+            let verified_archive_cache =
+                checked_path(&downloads_cache_dir.join(format!("{}.verified", pin.checksum)))?;
             let cached = read_small(&cache, 4 * META_LIMIT)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Release>(&s).ok())
                 .filter(|r| r.verify(&pin).is_ok());
-            let release = if let Some(release) = cached.or(source.release) {
-                release
+            let local_verified_release =
+                cached.or_else(|| source.release.filter(|r| r.verify(&pin).is_ok()));
+            if req.offline_only {
+                let Some(release) =
+                    local_verified_release.filter(|_| verified_archive_cache.is_file())
+                else {
+                    return Err(WorkbenchError::precondition(hint));
+                };
+                release.verify(&pin)?;
+                tx_engine::write_atomic_json(&cache, &release, "runtime")?;
+                payload::snapshot(&verified_archive_cache, &pin)?
             } else {
-                let fetch = |name: &'static str| {
-                    let url = format!("{BASE}/{}/{name}", pin.version);
-                    let token = guard.token();
-                    async move {
-                        let (bytes, _) = fetch_bounded_bytes_with_policy(
-                            &url,
-                            META_LIMIT,
-                            20,
-                            AddressPolicy::PublicHttps,
-                            token,
-                        )
-                        .await?;
-                        String::from_utf8(bytes).map_err(|_| invalid())
+                let release = if let Some(release) = local_verified_release {
+                    release
+                } else {
+                    let fetch = |name: &'static str| {
+                        let url = format!("{BASE}/{}/{name}", pin.version);
+                        let token = guard.token();
+                        async move {
+                            let (bytes, _) = fetch_bounded_bytes_with_policy(
+                                &url,
+                                META_LIMIT,
+                                20,
+                                AddressPolicy::PublicHttps,
+                                token,
+                            )
+                            .await?;
+                            String::from_utf8(bytes).map_err(|_| invalid())
+                        }
+                    };
+                    Release {
+                        manifest: fetch(MANIFEST).await.map_err(|e| e.context(&hint))?,
+                        signature: fetch(SIGNATURE).await.map_err(|e| e.context(&hint))?,
                     }
                 };
-                Release {
-                    manifest: fetch(MANIFEST).await.map_err(|e| e.context(&hint))?,
-                    signature: fetch(SIGNATURE).await.map_err(|e| e.context(&hint))?,
+                release.verify(&pin)?;
+                let (artifact, _slot) = self
+                    .download_catalog_entry(&source.entry, &source.redirects, &guard)
+                    .await
+                    .map_err(|e| e.context(&hint))?;
+                tx_engine::write_atomic_json(&cache, &release, "runtime")?;
+                if req.export {
+                    release.export(
+                        &offline
+                            .ok_or_else(|| WorkbenchError::precondition("系统下载目录不可用。"))?,
+                        &artifact.path,
+                        &pin,
+                    )?;
+                    result.exported = true;
+                    return Ok(result);
                 }
-            };
-            release.verify(&pin)?;
-            let (artifact, _slot) = self
-                .download_catalog_entry(&source.entry, &source.redirects, &guard)
-                .await
-                .map_err(|e| e.context(&hint))?;
-            tx_engine::write_atomic_json(&cache, &release, "runtime")?;
-            if req.export {
-                release.export(
-                    &offline.ok_or_else(|| WorkbenchError::precondition("系统下载目录不可用。"))?,
-                    &artifact.path,
-                    &pin,
-                )?;
-                result.exported = true;
-                return Ok(result);
+                payload::snapshot(&artifact.path, &pin)?
             }
-            payload::snapshot(&artifact.path, &pin)?
         };
         guard.checkpoint()?;
         let _lock = self.shared_state.try_acquire_lock(

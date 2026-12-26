@@ -913,9 +913,15 @@ test("App renders floating monochrome dock without sidebar in default light mode
 
     const compatibilitySeg = packsSeg.nextElementSibling;
     expect(compatibilitySeg.textContent).toBe("版本兼容性");
-    expect(compatibilitySeg.nextElementSibling).toBe(auditSeg);
+    const updatesSeg = compatibilitySeg.nextElementSibling;
+    expect(updatesSeg.textContent).toBe("版本管理");
+    expect(updatesSeg.nextElementSibling).toBe(auditSeg);
     await act(async () => compatibilitySeg.click());
     expect(container.querySelectorAll('[aria-label="客户端兼容性"] li')).toHaveLength(3);
+    await act(async () => updatesSeg.click());
+    expect(container.textContent).toContain("切换下载源");
+    expect(container.textContent).toContain("启动时自动检查更新");
+    expect(container.textContent).toContain("软件更新说明");
 
     // Floating dock utility bar: GitHub repo + Dark/Light theme toggle
     const utilityBar = container.querySelector(".floating-utility-bar");

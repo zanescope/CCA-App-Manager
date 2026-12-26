@@ -178,6 +178,7 @@ impl OperationCoordinator {
         &self,
         profile: &::connections::ProviderProfile,
         key: Option<&str>,
+        previous_model: Option<&str>,
     ) -> Result<(), WorkbenchError> {
         let path = self.antigravity_portal_route_state_path();
         let conflict = || WorkbenchError::precondition("Antigravity 网关已变化，请重新核对线路。");
@@ -215,12 +216,27 @@ impl OperationCoordinator {
         {
             return Err(conflict());
         }
+        let mut changed = false;
+        if let Some(previous) = previous_model.filter(|old| *old != profile.model) {
+            if let Some(first) = route.models.first_mut() {
+                if first != previous && *first != profile.model {
+                    return Err(conflict());
+                }
+                first.clone_from(&profile.model);
+            } else {
+                route.models.push(profile.model.clone());
+            }
+            changed = true;
+        }
         if let Some(key) = key {
             ::connections::vault::write_antigravity_portal_secret(key)?;
             if route.secret_ref.is_empty() {
                 route.secret_ref = reference.into();
-                tx_engine::write_atomic_json(&path, &route, &tx)?;
+                changed = true;
             }
+        }
+        if changed {
+            tx_engine::write_atomic_json(&path, &route, &tx)?;
         }
         Ok(())
     }
@@ -664,15 +680,26 @@ mod tests {
         assert_eq!(parsed.models, vec!["gemini-4-carbon".to_string()]);
 
         coordinator
-            .rotate_antigravity_portal_secret(&profile, None)
+            .rotate_antigravity_portal_secret(&profile, None, None)
             .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let updated = ::connections::ProviderProfile {
+            model: "new-default".into(),
+            ..profile.clone()
+        };
+        coordinator
+            .rotate_antigravity_portal_secret(&updated, None, Some(&profile.model))
+            .unwrap();
+        let edited: AntigravityPortalRouteState =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(edited.models, ["new-default"]);
+        assert_eq!(edited.slot, "official");
         let other = ::connections::ProviderProfile {
             base_url: "https://other.example.com".into(),
             ..profile.clone()
         };
         assert!(coordinator
-            .rotate_antigravity_portal_secret(&other, None)
+            .rotate_antigravity_portal_secret(&other, None, None)
             .is_err());
         let genai_profile = ::connections::ProviderProfile {
             base_url: "https://gateway.example.com/v1beta".into(),

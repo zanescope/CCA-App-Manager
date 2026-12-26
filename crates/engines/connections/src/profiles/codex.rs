@@ -98,6 +98,17 @@ pub(crate) fn portal_config_identity(
     Ok(zeroize::Zeroizing::new(doc.to_string()))
 }
 
+pub(super) fn replace_portal_model(
+    files: &mut ProfileFiles,
+    model: &str,
+) -> Result<(), ProfileError> {
+    let original = file(files, CONFIG)?;
+    let mut doc = document(original)?;
+    set_string(&mut doc, "model", model);
+    files.insert(CONFIG.into(), Some(encode(&doc, original)));
+    Ok(())
+}
+
 pub(crate) fn replace_codex_portal_key(
     files: &mut ProfileFiles,
     key: &str,

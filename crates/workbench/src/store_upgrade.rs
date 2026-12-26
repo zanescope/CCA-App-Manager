@@ -15,7 +15,7 @@ use tx_engine::{file_sha256_hex, next_tx_id, AuditRecord};
 
 use crate::coordinator::{OperationCoordinator, RelocalizeHandoffStatus};
 use crate::operation_guard::OperationPhase;
-use crate::process_guard::{check_app_processes_for_target_with_probe, ProcessProbe};
+use crate::process_guard::{check_codex_msix_processes_with_probe, ProcessProbe};
 use crate::scan::detect_local_app_version;
 use crate::{ErrorCode, WorkbenchError};
 
@@ -163,7 +163,7 @@ pub(crate) fn detect_codex_app_version_in_root(root: &Path) -> Option<String> {
     detect_local_app_version(asar_str.as_deref(), Some(&root_str))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn is_in_use_appx_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("0x80073d02")
@@ -171,9 +171,37 @@ fn is_in_use_appx_error(text: &str) -> bool {
         || text.contains("正在使用它修改的资源")
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn is_elevation_required_appx_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("0x80070005")
+        || lower.contains("0x800702e4")
+        || lower.contains("access is denied")
+        || lower.contains("unauthorizedaccessexception")
+        || lower.contains("requires administrator")
+        || lower.contains("administrator privileges")
+        || lower.contains("run as administrator")
+        || text.contains("拒绝访问")
+        || text.contains("需要管理员权限")
+        || text.contains("管理员身份")
+        || text.contains("请求的操作需要提升")
+}
+
+#[cfg(any(windows, test))]
+fn is_builtin_admin_appx_error(text: &str, is_builtin_administrator: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("built-in administrator")
+        || text.contains("内置管理员")
+        || (is_builtin_administrator
+            && (lower.contains("0x80073cf9")
+                || lower.contains("cannot be activated")
+                || text.contains("无法激活")))
+}
+
+#[cfg(any(windows, test))]
 fn summarize_command_error(output: &str, exit_code: Option<i32>) -> String {
     let trimmed = output
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|l| {
@@ -193,10 +221,345 @@ fn summarize_command_error(output: &str, exit_code: Option<i32>) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
+fn classify_appx_install_failure(
+    combined: &str,
+    exit_code: Option<i32>,
+    is_builtin_administrator: bool,
+) -> WorkbenchError {
+    if is_in_use_appx_error(combined) {
+        return WorkbenchError::new(
+            ErrorCode::ProcessRunning,
+            "Windows AppX 提示 Codex 应用资源仍被占用（0x80073D02），可能是 Codex 窗口或后台沙盒服务（CodexSandboxService）仍在运行。",
+        );
+    }
+    if combined.to_ascii_lowercase().contains("license")
+        || combined.contains("许可证")
+        || combined.contains("许可文件")
+    {
+        return WorkbenchError::precondition(
+            "Windows 提示需要离线许可证。请让管理员按 OpenAI 的 Windows 部署指南，使用同版 MSIX 和 ChatGPT-License.xml 预配，或改选便携安装。",
+        );
+    }
+    let summary = summarize_command_error(combined, exit_code);
+    if is_builtin_admin_appx_error(combined, is_builtin_administrator)
+        || (is_builtin_administrator && is_elevation_required_appx_error(combined))
+    {
+        return WorkbenchError::new(
+            ErrorCode::Permission,
+            format!(
+                "Windows 拒绝在内置 Administrator 账户下部署 MSIX 系统包：{summary}。Windows 10 默认限制内置超级管理员注册或运行 MSIX 应用，建议在「版本选择」中改选「便携安装」（无需系统包权限且直接支持汉化），或在 secpol.msc 启用「用户账户控制: 用于内置管理员账户的管理员批准模式」并重启系统后再试。"
+            ),
+        );
+    }
+    if is_elevation_required_appx_error(combined) {
+        return WorkbenchError::new(
+            ErrorCode::Permission,
+            format!(
+                "Add-AppxPackage 安装失败（权限不足）：{summary}。Codex 官方 MSIX 包含系统级沙盒服务，部署需要管理员权限；请允许管理员提权（或以管理员身份运行 CCA-App-Manager），也可在「版本选择」中改选无需管理员权限的「便携安装」。"
+            ),
+        );
+    }
+    WorkbenchError::precondition(format!("Add-AppxPackage 安装失败：{summary}"))
+}
+
+#[cfg(any(windows, test))]
+fn clean_windows_msix_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+#[cfg(any(windows, test))]
+fn escape_ps_single_quoted_path(raw: &str) -> Result<String, WorkbenchError> {
+    if raw.is_empty() || raw.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(WorkbenchError::new(
+            ErrorCode::UnsafePath,
+            "MSIX 部署路径包含无效控制字符。",
+        ));
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        // Windows PowerShell 5.1 treats ASCII `'` and Unicode single-quote variants as string delimiters.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+#[cfg(any(windows, test))]
+fn build_elevated_add_appx_encoded_command(
+    msix_path: &Path,
+    expected_sha256: &str,
+    error_log_path: &Path,
+) -> Result<String, WorkbenchError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    if !tx_engine::is_sha256_hex(expected_sha256) {
+        return Err(WorkbenchError::precondition(
+            "缺少所选 Codex MSIX 的有效 SHA-256。",
+        ));
+    }
+    let clean_msix = escape_ps_single_quoted_path(&clean_windows_msix_path(msix_path))?;
+    let clean_err = escape_ps_single_quoted_path(&clean_windows_msix_path(error_log_path))?;
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $msix = '{clean_msix}'; \
+         $expectedSha = '{expected_sha256}'; \
+         $errFile = '{clean_err}'; \
+         try {{ \
+           $utlMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1'; \
+           $appxMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; \
+           if (Test-Path -LiteralPath $utlMod) {{ Import-Module $utlMod -ErrorAction Stop }}; \
+           if (Test-Path -LiteralPath $appxMod) {{ Import-Module $appxMod -ErrorAction Stop }}; \
+           $actual = (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash; \
+           if (-not $actual -or ($actual -ine $expectedSha)) {{ throw 'MSIX SHA-256 mismatch before elevated deployment' }}; \
+           Add-AppxPackage -Path $msix -ErrorAction Stop; \
+           exit 0 \
+         }} catch {{ \
+           ($_ | Out-String) | Set-Content -LiteralPath $errFile -Encoding UTF8 -Force; \
+           exit 1 \
+         }}"
+    );
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Ok(STANDARD.encode(utf16le))
+}
+
+#[cfg(windows)]
+pub(crate) mod win32_appx {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    const DOMAIN_USER_RID_ADMIN: u32 = 500;
+    const SECURITY_NT_NON_UNIQUE: u32 = 21;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const ERROR_CANCELLED: u32 = 1223;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const SW_HIDE: i32 = 0;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct WindowsAdminTokenInfo {
+        pub is_elevated: bool,
+        pub is_builtin_administrator: bool,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *const u8,
+        attributes: u32,
+    }
+
+    #[cfg_attr(target_arch = "x86", repr(C, packed(1)))]
+    #[cfg_attr(not(target_arch = "x86"), repr(C))]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: isize,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: isize,
+        lp_id_list: *mut core::ffi::c_void,
+        lp_class: *const u16,
+        hkey_class: isize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: isize,
+        h_process: isize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: isize,
+            token_information_class: u32,
+            token_information: *mut u8,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn IsValidSid(p_sid: *const u8) -> i32;
+        fn GetSidIdentifierAuthority(p_sid: *const u8) -> *const [u8; 6];
+        fn GetSidSubAuthorityCount(p_sid: *const u8) -> *const u8;
+        fn GetSidSubAuthority(p_sid: *const u8, n_sub_authority: u32) -> *const u32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    pub(crate) fn inspect_current_process_token() -> WindowsAdminTokenInfo {
+        let mut token: isize = 0;
+        // SAFETY: Read-only query against the current process pseudo-handle; closed before return.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token == 0
+        {
+            return WindowsAdminTokenInfo::default();
+        }
+        let mut info = WindowsAdminTokenInfo::default();
+        let mut elevation: u32 = 0;
+        let mut ret_len: u32 = 0;
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            )
+        } != 0
+        {
+            info.is_elevated = elevation != 0;
+        }
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed >= std::mem::size_of::<SidAndAttributes>() as u32 && needed <= 4096 {
+            let mut aligned = vec![0u64; (needed as usize).div_ceil(8)];
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TOKEN_USER_CLASS,
+                    aligned.as_mut_ptr().cast(),
+                    (aligned.len() * 8) as u32,
+                    &mut needed,
+                )
+            } != 0
+            {
+                let user = unsafe { &*(aligned.as_ptr() as *const SidAndAttributes) };
+                if !user.sid.is_null() && unsafe { IsValidSid(user.sid) } != 0 {
+                    let auth = unsafe { GetSidIdentifierAuthority(user.sid) };
+                    let count_ptr = unsafe { GetSidSubAuthorityCount(user.sid) };
+                    if !auth.is_null() && !count_ptr.is_null() {
+                        let is_nt_auth = unsafe { *auth } == [0, 0, 0, 0, 0, 5];
+                        let count = unsafe { *count_ptr } as u32;
+                        if is_nt_auth && count >= 2 {
+                            let first = unsafe { GetSidSubAuthority(user.sid, 0) };
+                            let last = unsafe { GetSidSubAuthority(user.sid, count - 1) };
+                            if !first.is_null() && !last.is_null() {
+                                info.is_builtin_administrator = unsafe { *first }
+                                    == SECURITY_NT_NON_UNIQUE
+                                    && unsafe { *last } == DOMAIN_USER_RID_ADMIN;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            CloseHandle(token);
+        }
+        info
+    }
+
+    pub(crate) enum ElevatedRunOutcome {
+        Completed(i32),
+        UserCancelled,
+        TimedOut,
+        LaunchFailed(u32),
+    }
+
+    pub(crate) fn run_elevated_powershell(
+        powershell_exe: &Path,
+        encoded_command: &str,
+        timeout_ms: u32,
+    ) -> ElevatedRunOutcome {
+        let verb: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = powershell_exe
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let params_str = format!(
+            "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded_command}"
+        );
+        let params: Vec<u16> = OsStr::new(&params_str)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: 0,
+            lp_verb: verb.as_ptr(),
+            lp_file: file.as_ptr(),
+            lp_parameters: params.as_ptr(),
+            lp_directory: std::ptr::null(),
+            n_show: SW_HIDE,
+            h_inst_app: 0,
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: 0,
+            dw_hot_key: 0,
+            h_icon_or_monitor: 0,
+            h_process: 0,
+        };
+
+        // SAFETY: All UTF-16 buffers outlive `ShellExecuteExW`; `h_process` is waited and closed.
+        let launched = unsafe { ShellExecuteExW(&mut sei) };
+        if launched == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return ElevatedRunOutcome::UserCancelled;
+            }
+            return ElevatedRunOutcome::LaunchFailed(err);
+        }
+        if sei.h_process == 0 || sei.h_process == -1 {
+            return ElevatedRunOutcome::Completed(0);
+        }
+        let raw_handle = sei.h_process;
+        let wait = unsafe { WaitForSingleObject(raw_handle, timeout_ms) };
+        if wait == WAIT_TIMEOUT {
+            unsafe {
+                CloseHandle(raw_handle);
+            }
+            return ElevatedRunOutcome::TimedOut;
+        }
+        let mut exit_code: u32 = 1;
+        let got_code =
+            wait == WAIT_OBJECT_0 && unsafe { GetExitCodeProcess(raw_handle, &mut exit_code) } != 0;
+        unsafe {
+            CloseHandle(raw_handle);
+        }
+        ElevatedRunOutcome::Completed(if got_code { exit_code as i32 } else { 1 })
+    }
+}
+
 pub struct WindowsStoreUpgradeDriver;
 
 #[cfg(windows)]
-fn resolve_powershell_exe() -> PathBuf {
+pub(crate) fn resolve_powershell_exe() -> PathBuf {
     if let Some(sys_root) = std::env::var_os("SystemRoot") {
         let candidate = PathBuf::from(sys_root)
             .join("System32")
@@ -226,9 +589,10 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
             install_location: String,
         }
 
-        let ps_cmd = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $p = Get-AppxPackage -Name 'OpenAI.Codex' | Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' } | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1; if ($p) { [pscustomobject]@{ name = $p.Name; packageFamilyName = $p.PackageFamilyName; version = [string]$p.Version; installLocation = $p.InstallLocation } | ConvertTo-Json -Compress }";
+        let ps_cmd = "$ErrorActionPreference = 'Stop'; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }; $appxMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; if (Test-Path -LiteralPath $appxMod) { Import-Module $appxMod -ErrorAction Stop }; $p = Get-AppxPackage -Name 'OpenAI.Codex' | Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' } | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1; if ($p) { [pscustomobject]@{ name = $p.Name; packageFamilyName = $p.PackageFamilyName; version = [string]$p.Version; installLocation = $p.InstallLocation } | ConvertTo-Json -Compress }";
         let output = Command::new(resolve_powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+            .env_remove("PSModulePath")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -272,17 +636,90 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const ELEVATED_APPX_TIMEOUT_MS: u32 = 300_000;
+
+        let ps_exe = resolve_powershell_exe();
+        let clean_msix = clean_windows_msix_path(msix_path);
+        let token = win32_appx::inspect_current_process_token();
+
+        let run_elevated =
+            |fallback_output: Option<(&str, Option<i32>)>| -> Result<(), WorkbenchError> {
+                let expected_sha = file_sha256_hex(msix_path)?;
+                let err_temp = tempfile::Builder::new()
+                    .prefix("cca-appx-elev-")
+                    .suffix(".log")
+                    .tempfile()?;
+                let encoded = build_elevated_add_appx_encoded_command(
+                    msix_path,
+                    &expected_sha,
+                    err_temp.path(),
+                )?;
+                match win32_appx::run_elevated_powershell(&ps_exe, &encoded, ELEVATED_APPX_TIMEOUT_MS) {
+                win32_appx::ElevatedRunOutcome::Completed(0) => Ok(()),
+                win32_appx::ElevatedRunOutcome::UserCancelled => Err(WorkbenchError::new(
+                    ErrorCode::Permission,
+                    "已取消管理员权限授权（UAC）。Codex 官方 MSIX 包含系统级沙盒服务，部署需要管理员权限；请重试并在系统 UAC 窗口点击「是」，或改选「便携安装」。",
+                )),
+                win32_appx::ElevatedRunOutcome::TimedOut => Err(WorkbenchError::new(
+                    ErrorCode::Timeout,
+                    "等待管理员 Add-AppxPackage 部署超时，请稍后点击「重新扫描」确认安装状态。",
+                )),
+                win32_appx::ElevatedRunOutcome::LaunchFailed(err_code) => {
+                    if let Some((raw, code)) = fallback_output {
+                        Err(classify_appx_install_failure(
+                            raw,
+                            code,
+                            token.is_builtin_administrator,
+                        ))
+                    } else {
+                        Err(WorkbenchError::new(
+                            ErrorCode::Permission,
+                            format!(
+                                "Add-AppxPackage 无法直接拉起管理员安装进程（系统错误 {err_code}），请在管理员 PowerShell 中运行 Add-AppxPackage，或改选「便携安装」。"
+                            ),
+                        ))
+                    }
+                }
+                win32_appx::ElevatedRunOutcome::Completed(code) => {
+                    let elev_err = fs::read_to_string(err_temp.path()).unwrap_or_default();
+                    let effective = if !elev_err.trim().is_empty() {
+                        elev_err.as_str()
+                    } else if let Some((raw, _)) = fallback_output {
+                        raw
+                    } else {
+                        ""
+                    };
+                    Err(classify_appx_install_failure(
+                        effective,
+                        Some(code),
+                        token.is_builtin_administrator,
+                    ))
+                }
+            }
+            };
+
+        // When the MSIX manifest explicitly declares machine-level service capabilities
+        // (such as Codex's `CodexSandboxService` / `packagedServices`) and the manager is
+        // not elevated, directly elevate without asking an extra in-app prompt or wasting
+        // a doomed non-elevated attempt.
+        let manifest_requires_admin = inspect_msix_manifest_identity(msix_path)
+            .map(|id| id.requires_admin_install)
+            .unwrap_or(false);
+        if !token.is_elevated && manifest_requires_admin {
+            return run_elevated(None);
+        }
 
         // An application can reopen after our process check. Let AppX report
         // the conflict so the user can close it without losing unsaved work.
-        let output = Command::new(resolve_powershell_exe())
+        let output = Command::new(&ps_exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-AppxPackage -Path $env:CCA_MSIX_PATH -ErrorAction Stop",
+                "$ErrorActionPreference = 'Stop'; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }; $appxMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; if (Test-Path -LiteralPath $appxMod) { Import-Module $appxMod -ErrorAction Stop }; Add-AppxPackage -Path $env:CCA_MSIX_PATH -ErrorAction Stop",
             ])
-            .env("CCA_MSIX_PATH", msix_path)
+            .env("CCA_MSIX_PATH", &clean_msix)
+            .env_remove("PSModulePath")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -296,24 +733,20 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let combined = format!("{stderr}\n{stdout}");
-        if is_in_use_appx_error(&combined) {
-            return Err(WorkbenchError::new(
-                ErrorCode::ProcessRunning,
-                "Windows AppX 提示 Codex 应用资源仍被占用（0x80073D02），可能是 Codex 窗口或后台沙盒服务（CodexSandboxService）仍在运行。",
-            ));
-        }
-        if combined.to_ascii_lowercase().contains("license")
-            || combined.contains("许可证")
-            || combined.contains("许可文件")
+
+        // Directly elevate on-demand whenever non-elevated AppX rejects with access denied.
+        if !token.is_elevated
+            && !is_in_use_appx_error(&combined)
+            && is_elevation_required_appx_error(&combined)
         {
-            return Err(WorkbenchError::precondition(
-                "Windows 提示需要离线许可证。请让管理员按 OpenAI 的 Windows 部署指南，使用同版 MSIX 和 ChatGPT-License.xml 预配，或改选便携安装。",
-            ));
+            return run_elevated(Some((&combined, output.status.code())));
         }
-        Err(WorkbenchError::precondition(format!(
-            "Add-AppxPackage 安装失败：{}",
-            summarize_command_error(&combined, output.status.code())
-        )))
+
+        Err(classify_appx_install_failure(
+            &combined,
+            output.status.code(),
+            token.is_builtin_administrator,
+        ))
     }
 }
 
@@ -586,10 +1019,8 @@ impl OperationCoordinator {
                 (CodexStoreUpgradeMethod::AlreadyUpToDate, installed)
             }
             (installed, _) => {
-                let report = check_app_processes_for_target_with_probe(
-                    "codex",
+                let report = check_codex_msix_processes_with_probe(
                     installed.as_ref().map(|p| p.install_location.as_path()),
-                    None,
                     probe,
                 );
                 if let Some(blocked) = report.into_blocking_error() {
@@ -968,5 +1399,137 @@ mod tests {
         );
         assert!(validate_store_product_id(Some("9PLM9XGG6VKS;calc")).is_err());
         assert!(validate_store_product_id(Some("short")).is_err());
+    }
+
+    #[test]
+    fn fresh_msix_install_ignores_standalone_cli_and_portable_copy_but_blocks_store_gui() {
+        use crate::process_guard::ActiveProcessInfo;
+
+        struct ScopedProbe(Vec<ActiveProcessInfo>);
+        impl ProcessProbe for ScopedProbe {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(self.0.iter().map(|p| p.name.clone()).collect())
+            }
+            fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let opts = options(tmp.path(), RELEASE);
+
+        // Standalone CLI `codex.exe`, separate portable `ChatGPT.exe`, and `CodexSandboxService`
+        // running under WindowsApps must NOT falsely block MSIX installation!
+        let non_conflicting = ScopedProbe(vec![
+            ActiveProcessInfo {
+                name: "codex.exe".into(),
+                executable_path: Some(PathBuf::from(
+                    r"C:\Users\Administrator\AppData\Roaming\npm\node_modules\@openai\codex\vendor\codex.exe",
+                )),
+            },
+            ActiveProcessInfo {
+                name: "ChatGPT.exe".into(),
+                executable_path: Some(PathBuf::from(
+                    r"C:\Users\Administrator\AppData\Local\CCA-App-Manager\Apps\codex\app\ChatGPT.exe",
+                )),
+            },
+            ActiveProcessInfo {
+                name: "codex-windows-sandbox-service.exe".into(),
+                executable_path: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1209.2770.0_x64__2p2nqsd0c76g0\app\resources\codex-windows-sandbox-service.exe",
+                )),
+            },
+        ]);
+        let driver = MockDriver {
+            installed: Mutex::new(None),
+            next: Some(installed(PACKAGE)),
+            ..Default::default()
+        };
+        let report = coord
+            .upgrade_codex_msix_store_with_driver(&opts, &driver, &non_conflicting)
+            .unwrap();
+        assert_eq!(report.method, CodexStoreUpgradeMethod::MirrorMsixAppx);
+        assert_eq!(*driver.appx_calls.lock().unwrap(), 1);
+
+        // Running WindowsApps `OpenAI.Codex_*` GUI process MUST still block MSIX deployment.
+        let conflicting_store = ScopedProbe(vec![ActiveProcessInfo {
+            name: "ChatGPT.exe".into(),
+            executable_path: Some(PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            )),
+        }]);
+        let blocked_driver = MockDriver {
+            installed: Mutex::new(None),
+            next: Some(installed(PACKAGE)),
+            ..Default::default()
+        };
+        let err = coord
+            .upgrade_codex_msix_store_with_driver(&opts, &blocked_driver, &conflicting_store)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProcessRunning);
+        assert_eq!(*blocked_driver.appx_calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn classifies_appx_privilege_builtin_admin_and_encoded_elevation_script() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let in_use = classify_appx_install_failure("HRESULT 0x80073D02", Some(1), false);
+        assert_eq!(in_use.code, ErrorCode::ProcessRunning);
+
+        let access_denied = classify_appx_install_failure(
+            "Add-AppxPackage : 拒绝访问。(0x80070005)",
+            Some(1),
+            false,
+        );
+        assert_eq!(access_denied.code, ErrorCode::Permission);
+        assert!(access_denied.message.contains("Add-AppxPackage"));
+        assert!(access_denied.message.contains("便携安装"));
+
+        let builtin_admin = classify_appx_install_failure(
+            "Add-AppxPackage : 部署失败，HRESULT: 0x80073CF9",
+            Some(1),
+            true,
+        );
+        assert_eq!(builtin_admin.code, ErrorCode::Permission);
+        assert!(builtin_admin.message.contains("内置 Administrator"));
+        assert!(builtin_admin.message.contains("secpol.msc"));
+
+        let sha = "a".repeat(64);
+        let encoded = build_elevated_add_appx_encoded_command(
+            Path::new(r"\\?\C:\Users\O'Brien‘Test\Downloads\ChatGPT.msix"),
+            &sha,
+            Path::new(r"C:\Temp\cca'err.log"),
+        )
+        .unwrap();
+        let bytes = STANDARD.decode(encoded).unwrap();
+        let utf16: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let script = String::from_utf16(&utf16).unwrap();
+        assert!(!script.contains(r"\\?\"));
+        assert!(script.contains(r"C:\Users\O''Brien‘‘Test\Downloads\ChatGPT.msix"));
+        assert!(script.contains("Get-FileHash -LiteralPath $msix -Algorithm SHA256"));
+        assert!(script.contains("Add-AppxPackage -Path $msix -ErrorAction Stop"));
+
+        assert!(build_elevated_add_appx_encoded_command(
+            Path::new("bad\npath.msix"),
+            &sha,
+            Path::new("err.log"),
+        )
+        .is_err());
+        assert!(build_elevated_add_appx_encoded_command(
+            Path::new("good.msix"),
+            "not-a-sha",
+            Path::new("err.log"),
+        )
+        .is_err());
+
+        #[cfg(windows)]
+        {
+            let _ = win32_appx::inspect_current_process_token();
+        }
     }
 }

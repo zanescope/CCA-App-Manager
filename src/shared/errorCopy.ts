@@ -239,6 +239,12 @@ export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSu
       : "系统拒绝了关闭进程的请求。请从客户端退出后重试。";
   } else if (code === "permission" && actionPrefix?.startsWith("关闭 ")) {
     baseMessage = "退出流程遇到访问限制，请核对技术详情后重试。";
+  } else if (code === "permission" && raw.includes("已取消管理员权限授权")) {
+    baseMessage = "已取消管理员权限授权（UAC），请允许提权后重试，或改选「便携安装」。";
+  } else if (code === "permission" && raw.includes("内置 Administrator")) {
+    baseMessage = "Windows 限制在内置 Administrator 账户下部署 MSIX 系统包，建议改选「便携安装」。";
+  } else if (code === "permission" && raw.includes("Add-AppxPackage")) {
+    baseMessage = "安装 MSIX 系统包需要管理员权限，请允许提权后重试，或改选「便携安装」。";
   }
   const message = actionPrefix ? `${actionPrefix}：${baseMessage}` : baseMessage;
   const detail = raw && raw !== baseMessage && raw !== message && !credentialStoreError(code) ? raw : null;

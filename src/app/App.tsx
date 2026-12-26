@@ -13,9 +13,11 @@ import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { RunningProcessDialog } from "../features/localization/RunningProcessDialog";
 import { UnverifiedVersionDialog } from "../features/localization/UnverifiedVersionDialog";
 import { SidebarAppManagementPage } from "../features/localization/SidebarAppManagementPage";
+import { VersionManagementPage } from "../features/updates/VersionManagementPage";
 import { VerificationPanel } from "../features/verification/VerificationPanel";
 import { ErrorBoundary } from "../shared/ErrorBoundary";
 import type { PortalClient } from "../shared/ipc";
+import { PackageIcon } from "../ui/Icons";
 import { useLayoutMode, useThemeMode } from "../ui/usePreferences";
 import { ToastStack, useToastProcessClose } from "./ToastStack";
 import { useDesktopShortcuts } from "./useDesktopShortcuts";
@@ -51,6 +53,7 @@ const SIDEBAR_PAGE_HEADINGS: Record<SidebarTabKey, [string, string]> = {
     "快速检查接口连通性与可用模型，按需验证协议真实性、Token 计量与长上下文（绝不保存 API Key）",
   ],
   audit: ["操作日志", "查看本地操作记录与 SHA-256 校验值，按需导出脱敏诊断包"],
+  updates: ["版本管理", "切换下载源、检查并更新桌面管理器，查看发布说明"],
   portal: ["客户端快捷入口", "管理当前发行版提供的客户端快捷入口、账户余额查看与线路切换"],
 };
 
@@ -93,6 +96,7 @@ function Workbench() {
     lifecycle,
     localization,
     verification,
+    managerUpdate,
   } = workbench;
   const extraSecrets = verification.apiKey.trim() ? [verification.apiKey.trim()] : [];
 
@@ -236,6 +240,23 @@ function Workbench() {
             </div>
 
             <div className="sidebar-bottom">
+              <button
+                type="button"
+                className={`sidebar-tab sidebar-version-btn ${nav.sidebarTab === "updates" ? "active" : ""}`}
+                aria-current={nav.sidebarTab === "updates" ? "page" : undefined}
+                title="版本管理与下载源设置"
+                onClick={() => nav.handleSelectSidebarTab("updates")}
+              >
+                <span className="tab-main">
+                  <PackageIcon size={15} />
+                  <span>版本管理</span>
+                </span>
+                {managerUpdate?.report?.hasUpdate && (
+                  <span className="nav-badge nav-badge-warn" title="发现管理器新版本">
+                    新
+                  </span>
+                )}
+              </button>
               <SidebarUtilityBar
                 onSwitchToDock={nav.handleToggleLayout}
                 theme={theme}
@@ -309,6 +330,15 @@ function Workbench() {
                     exportPreview={audit.exportPreview}
                     onExportAuditLogs={audit.handleExportAuditLogs}
                     onCollectDiagnostics={audit.handleCollectDiagnostics}
+                    onClearAuditLogs={audit.handleClearAuditLogs}
+                  />
+                )}
+
+                {nav.sidebarTab === "updates" && managerUpdate && (
+                  <VersionManagementPage
+                    privacyMode={privacyMode}
+                    lifecycle={lifecycle}
+                    managerUpdate={managerUpdate}
                   />
                 )}
               </div>
@@ -327,6 +357,7 @@ function Workbench() {
               tab={nav.tab}
               setTab={nav.navigate}
               updateCount={lifecycle.clientUpdates?.availableCount ?? 0}
+              managerUpdateAvailable={Boolean(managerUpdate?.report?.hasUpdate)}
               layout={layout}
               onToggleLayout={nav.handleToggleLayout}
               theme={theme}
@@ -355,6 +386,7 @@ function Workbench() {
                     localization={localization}
                     verification={verification}
                     audit={audit}
+                    managerUpdate={managerUpdate}
                     section={nav.advancedSection}
                     onSectionChange={nav.setAdvancedSection}
                     portalTab={

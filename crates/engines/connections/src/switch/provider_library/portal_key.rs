@@ -3,7 +3,7 @@ use super::*;
 // Bind edits to the selected credential and routing fields, while using the
 // newest file bytes as the actual transaction preimage.
 impl ConnectionEngine<'_> {
-    fn portal_binding(
+    pub(in crate::switch) fn portal_binding(
         &self,
         scope: &Scope,
         active: &Active,
@@ -19,6 +19,9 @@ impl ConnectionEngine<'_> {
                 files.get("auth.json"),
                 library,
             ))
+        } else if scope.client == Client::Antigravity {
+            let identity = profiles::antigravity_portal_identity(files)?;
+            digest(&(&scope.id, active, identity, library))
         } else {
             digest(&(&scope.id, active, files, library))
         }
@@ -28,7 +31,7 @@ impl ConnectionEngine<'_> {
 /// Bind the panel to one configuration revision without exposing a credential.
 pub struct PortalKeyTarget {
     binding: String,
-    row: Option<(String, String, ProviderProfile)>,
+    row: Option<StoredProvider>,
     live: bool,
 }
 impl PortalKeyTarget {
@@ -39,7 +42,11 @@ impl PortalKeyTarget {
         self.live
     }
     pub fn profile(&self) -> Option<&ProviderProfile> {
-        self.row.as_ref().map(|r| &r.2)
+        self.row.as_ref().map(|r| &r.profile)
+    }
+    /// For native verification only. Never serialize the target or return the key to the panel.
+    pub fn saved_key(&self) -> Option<&str> {
+        self.row.as_ref().map(|r| r.key.as_str())
     }
 }
 
@@ -58,10 +65,7 @@ impl ConnectionEngine<'_> {
         scope.require_other_idle()?;
         self.require_settled_library(scope)?;
         let active = scope.active()?;
-        if scope.client == Client::ClaudeCode
-            || scope.has_pending()?
-            || active.staged_provider.is_some()
-        {
+        if scope.client == Client::ClaudeCode || scope.has_pending()? {
             return Err(Error::Conflict);
         }
         let files = scope.read_profiles()?;
@@ -74,7 +78,10 @@ impl ConnectionEngine<'_> {
                 &files,
                 applied.as_deref().map(Vec::as_slice),
             )?;
-            if !library.entries.is_empty() || active.slot != Slot::Official {
+            if !library.entries.is_empty()
+                || active.slot != Slot::Official
+                || active.staged_provider.is_some()
+            {
                 return Err(Error::Conflict);
             }
             return Ok(PortalKeyTarget {
@@ -85,12 +92,6 @@ impl ConnectionEngine<'_> {
         };
         let saved: Saved = scope.secret(self.vault, revision, "slot")?;
         self.endpoints.check(&saved.profile)?;
-        let id = library.active_id(&saved).ok_or(Error::Conflict)?;
-        let row = library
-            .entries
-            .iter()
-            .find(|row| row.id == id)
-            .ok_or(Error::Conflict)?;
         // Antigravity may select a dormant profile inside its language server.
         let live = if scope.client == Client::ClaudeDesktop {
             let applied = scope.read_desktop_applied_entry(&files)?;
@@ -98,11 +99,31 @@ impl ConnectionEngine<'_> {
         } else {
             active.slot == Slot::Provider
         };
+        let row = if let Some(id) = &active.staged_provider {
+            // Claude can switch back to 1P without updating the transaction slot.
+            // Resolve the explicitly saved next profile, not the old live key.
+            if live || scope.client != Client::ClaudeDesktop {
+                return Err(Error::Conflict);
+            }
+            let staged: StagedProvider = scope.secret(self.vault, id, "staged")?;
+            let mut matches = library
+                .entries
+                .iter()
+                .filter(|r| r.profile == staged.profile && r.key == staged.key);
+            let row = matches.next().ok_or(Error::Conflict)?;
+            if matches.next().is_some() || row.profile.base_url != saved.profile.base_url {
+                return Err(Error::Conflict);
+            }
+            row
+        } else {
+            library.portal_row(&saved).ok_or(Error::Conflict)?
+        };
+        self.endpoints.check(&row.profile)?;
         if live {
             let mut preview = files;
             profiles::replace_portal_key(scope.client, &mut preview, &saved.profile, &saved.key)?;
         } else {
-            if active.slot != Slot::Official {
+            if active.slot != Slot::Official && scope.client != Client::ClaudeDesktop {
                 return Err(Error::Conflict);
             }
             let applied = scope.read_desktop_applied_entry(&files)?;
@@ -112,9 +133,10 @@ impl ConnectionEngine<'_> {
                 applied.as_deref().map(Vec::as_slice),
             )?;
         }
+        let id = row.id.clone();
         Ok(PortalKeyTarget {
             binding,
-            row: Some((row.id.clone(), row.name.clone(), row.profile.clone())),
+            row: library.entries.into_iter().find(|entry| entry.id == id),
             live,
         })
     }
@@ -139,19 +161,21 @@ impl ConnectionEngine<'_> {
         key: &str,
     ) -> Result<()> {
         self.stage_provider(profile, key)?;
-        if target.profile().is_some_and(|p| p != profile) {
+        if target.profile().is_some_and(|p| {
+            p.base_url != profile.base_url || p.wire_protocol != profile.wire_protocol
+        }) {
             return Err(Error::Conflict);
         }
         let entry = Some(ProfileEntry {
-            id: target.row.as_ref().map(|r| r.0.as_str()),
-            name: target.row.as_ref().map(|r| r.1.as_str()),
+            id: target.row.as_ref().map(|r| r.id.as_str()),
+            name: target.row.as_ref().map(|r| r.name.as_str()),
         });
         if !target.live {
             self.save_checked(home, client, profile, key, entry, Some(target))?;
             return Ok(());
         }
         // No general route switch while the client is running. Only the
-        // credential field is editable, under the same lock, WAL and preimage checks.
+        // key and model fields are editable, under the same lock, WAL and preimage checks.
         self.commit_checked(
             home,
             client,
@@ -167,10 +191,11 @@ impl ConnectionEngine<'_> {
         Ok(())
     }
 
-    pub(in crate::switch) fn key_only_plan(
+    pub(in crate::switch) fn portal_edit_plan(
         &self,
         scope: &Scope,
         target: &PortalKeyTarget,
+        profile: &ProviderProfile,
         key: &str,
     ) -> Result<Planned> {
         self.check_key_target(scope, target)?;
@@ -183,6 +208,10 @@ impl ConnectionEngine<'_> {
         }
         let mut desired = current.clone();
         profiles::replace_portal_key(scope.client, &mut desired, &saved.profile, key)?;
+        if &saved.profile != profile {
+            profiles::replace_portal_models(scope.client, &mut desired, profile)?;
+            saved.profile = profile.clone();
+        }
         let origin = if scope.client == Client::Codex && !saved.origin_hash.is_empty() {
             scope.read_origin(self.vault, revision, &saved.origin_hash)?
         } else {

@@ -1,7 +1,11 @@
 import { memo, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
+import { Select } from "../../ui/Select";
 import {
   DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
+  buildVersionDownloadSources,
+  downloadSourceLabel,
+  isGitHubHostedUrl,
   resolveI18nPackRoute,
   type DownloadSourceProfile,
 } from "../lifecycle/catalogSources";
@@ -12,6 +16,9 @@ import type { LocalizationController } from "./useLocalization";
 export interface PackUpdaterCardProps {
   privacyMode: boolean;
   activeSource?: DownloadSourceProfile | null;
+  autoRoute?: boolean;
+  allSources?: DownloadSourceProfile[];
+  onSelectSource?: (id: string) => void;
   actions: Pick<
     LocalizationController,
     "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
@@ -23,6 +30,9 @@ export interface PackUpdaterCardProps {
 export const PackUpdaterCard = memo(function PackUpdaterCard({
   privacyMode,
   activeSource,
+  autoRoute,
+  allSources,
+  onSelectSource,
   actions,
   defaultExpanded = false,
   embedded = false,
@@ -33,7 +43,17 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
   const { activePacks, handleRefreshActivePacks, handleSyncRemotePacks, handleClearOverridePacks } = actions;
   const sources = describePackSources(activePacks);
   const trimmedUrl = manifestUrlInput.trim();
-  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode);
+  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode, {
+    autoRoute,
+    allSources,
+  });
+  const selectableRoutes = allSources ? buildVersionDownloadSources(allSources) : [];
+  const selectedRouteId =
+    activeSource && selectableRoutes.some((src) => src.id === activeSource.id)
+      ? activeSource.id
+      : selectableRoutes.find((src) => (src.mirrorPrefix ?? null) === mirrorPrefix)?.id ??
+        selectableRoutes[0]?.id ??
+        "";
   return (
     <section
       className={embedded ? "pack-updater-embedded" : "card card-compact"}
@@ -48,6 +68,19 @@ export const PackUpdaterCard = memo(function PackUpdaterCard({
           {routeLabel && <span className="inline-tip">线路：{routeLabel}</span>}
         </div>
         <div className="card-actions mt-0">
+          {onSelectSource && selectableRoutes.length > 1 && isGitHubHostedUrl(trimmedUrl) && (
+            <Select
+              ariaLabel="选择词库下载线路"
+              size="sm"
+              className="catalog-platform-select"
+              value={selectedRouteId}
+              options={selectableRoutes.map((src, index) => ({
+                value: src.id,
+                label: downloadSourceLabel(src, privacyMode, index),
+              }))}
+              onChange={(next) => onSelectSource(next)}
+            />
+          )}
           <BusyButton
             busyKey="packs:Refresh"
             className="btn btn-sm"

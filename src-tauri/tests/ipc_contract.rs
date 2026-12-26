@@ -331,6 +331,12 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         "recover_connection_switch",
         "apply_claude_code_statusline",
         "remove_claude_code_statusline",
+        "get_manager_version",
+        "check_manager_update",
+        "download_manager_update",
+        "launch_manager_installer",
+        "open_manager_release_url",
+        "clear_audit_logs",
     ];
     let legacy_names = LEGACY
         .iter()

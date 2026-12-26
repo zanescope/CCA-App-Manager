@@ -9,10 +9,11 @@ import { claudeRuntimeMenu } from "../lifecycle/useClaudeRuntime";
 import { ClientConnections } from "../connections/ClientConnections";
 import { downloadSourceLabel } from "../lifecycle/catalogSources";
 import { clientInstallView } from "../lifecycle/clientInstallView";
-import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
+import { hasNoClientUpdate, isCurrentHostPlatform, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { SourceRouteMenu } from "../lifecycle/SourceRouteMenu";
 import { useInstallerVersionDialog } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
+import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import { ClientLocalizationCard } from "./ClientLocalizationCard";
@@ -338,7 +339,9 @@ export function LocalizationPage({
                   disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                   onOpenChange={setStep1MenuOpen}
                   items={[
-                    ...(focusedClient === "claude" && scan?.claude.appAsarPath ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime) : []),
+                    ...(focusedClient === "claude" && scan?.claude.appAsarPath
+                      ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime, lifecycle.openClaudeRuntimeDialog)
+                      : []),
                     ...(storeOriginalRootForMenu && actions.handleLaunchApp
                       ? [
                           {
@@ -391,7 +394,9 @@ export function LocalizationPage({
                     disabled={lifecycle.busyByClient?.[focusedClient] ?? lifecycle.busyAction}
                     onOpenChange={setStep1MenuOpen}
                     items={[
-                      ...(focusedClient === "claude" && scan?.claude.appAsarPath ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime) : []),
+                      ...(focusedClient === "claude" && scan?.claude.appAsarPath
+                      ? claudeRuntimeMenu(lifecycle.handleClaudeRuntime, lifecycle.openClaudeRuntimeDialog)
+                      : []),
                       {
                         id: "check-updates",
                         label: "检查更新",
@@ -485,9 +490,27 @@ export function LocalizationPage({
         isLocalized={isLocalized}
         privacyMode={privacyMode}
         activeSource={activeSource}
+        autoRoute={lifecycle?.autoRoute}
+        allSources={lifecycle?.allDownloadSources}
         actions={actions}
         onClose={() => setPackDialogOpen(false)}
       />
+      {lifecycle && (
+        <ClaudeRuntimeDialog
+          open={Boolean(lifecycle.claudeRuntimeDialogOpen)}
+          busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
+          activeCopyLabel={formatClientInstallKind("claude", scan)}
+          activeVersion={scan?.claude.appVersion ?? scan?.claudeMsixPackageVersion}
+          catalogDesktopVersion={
+            lifecycle.fetchedCatalog?.apps.find(
+              (item) => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
+            )?.version ?? null
+          }
+          lastNotice={lifecycle.claudeRuntimeNotice}
+          onRun={(mode) => lifecycle.handleClaudeRuntime(mode)}
+          onClose={() => lifecycle.closeClaudeRuntimeDialog?.()}
+        />
+      )}
 
       {renderDialogs && (
         <UnverifiedVersionDialog

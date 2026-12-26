@@ -5,7 +5,8 @@ import { formatFailureBanner } from "../../shared/errorCopy";
 import type { InstallerCatalogState } from "./useInstallerCatalog";
 import { compareVersions } from "./clientUpdates";
 
-type Mode = "prepare" | "offline" | "export";
+export type ClaudeRuntimeMode = "prepare" | "offline" | "export";
+type Mode = ClaudeRuntimeMode;
 type TrackedInstall = { expected?: string; prepared?: string };
 const key = "cca.claudeDesktop.runtime.v1";
 
@@ -28,6 +29,8 @@ export function useClaudeRuntime({
   setStatusMessage: (message: string, options?: StatusNoticeOptions) => void;
 }) {
   const [tracked, setTracked] = useState(storedInstall);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [lastNotice, setLastNotice] = useState<string | null>(null);
   const waitingForScan = useRef<AllAppsScanReport | null>(null);
   const busy = useRef(false);
   const version = scan?.claude?.appVersion ?? scan?.claudeMsixPackageVersion;
@@ -68,14 +71,22 @@ export function useClaudeRuntime({
         mirrorPrefix: source?.mirrorPrefix ?? null,
       });
       if (result.exported) {
-        setStatusMessage(`已导出到下载目录的 ${result.folder} 文件夹。将整个文件夹复制到目标电脑的下载目录，再选择「离线安装 Claude Code 组件」。`, scope);
+        const msg = `已导出到下载目录的 ${result.folder} 文件夹。将该文件夹复制到目标电脑的下载目录后，点击「从本地离线包安装」即可。`;
+        setLastNotice(msg);
+        setStatusMessage(msg, scope);
       } else {
         if (version) remember({ prepared: version });
-        setStatusMessage(`Claude Code 运行组件 v${result.version}（${result.platform}）${result.alreadyReady ? "已就绪" : "已准备好，请重新打开 Claude"}。`, scope);
+        const msg = result.alreadyReady
+          ? `Claude Code 组件 v${result.version}（${result.platform}）已安装到位（无需重复安装），打开 Claude 后在顶部切换到「Code」模式即可使用。`
+          : `Claude Code 组件 v${result.version}（${result.platform}）已安装完成（无需再手动安装）。若 Claude 已在运行请先从右下角托盘退出再重开，在顶部切换到「Code」模式即可直接使用。`;
+        setLastNotice(msg);
+        setStatusMessage(msg, scope);
       }
     } catch (err) {
       const action = mode === "export" ? "导出 Claude Code 离线包失败" : "Claude 桌面端已检测到，运行组件准备失败";
-      setStatusMessage(formatFailureBanner(action, err), { ...scope, level: "warning" });
+      const msg = formatFailureBanner(action, err);
+      setLastNotice(msg);
+      setStatusMessage(msg, { ...scope, level: "warning" });
     } finally {
       endBusy("claude");
       busy.current = false;
@@ -93,10 +104,37 @@ export function useClaudeRuntime({
     void handleClaudeRuntime();
   }, [scan, asarPath, version, tracked]);
 
-  return { afterInstall, handleClaudeRuntime };
+  function openDialog() {
+    setLastNotice(null);
+    setDialogOpen(true);
+  }
+
+  function closeDialog() {
+    if (!busy.current) setDialogOpen(false);
+  }
+
+  return {
+    afterInstall,
+    handleClaudeRuntime,
+    claudeRuntimeDialogOpen: dialogOpen,
+    claudeRuntimeNotice: lastNotice,
+    openClaudeRuntimeDialog: openDialog,
+    closeClaudeRuntimeDialog: closeDialog,
+  };
 }
 
-export function claudeRuntimeMenu(run: (mode: Mode) => Promise<void>) {
+export function claudeRuntimeMenu(run: (mode: Mode) => Promise<void>, openDialog?: () => void) {
+  if (openDialog) {
+    return [
+      {
+        id: "claude-runtime-dialog",
+        group: "runtime",
+        label: "Claude Code 组件",
+        opensDialog: true,
+        onSelect: openDialog,
+      },
+    ];
+  }
   return [
     { id: "claude-runtime", label: "检测并准备 Claude Code 组件", onSelect: () => run("prepare") },
     { id: "claude-runtime-offline", label: "离线安装 Claude Code 组件", onSelect: () => run("offline") },

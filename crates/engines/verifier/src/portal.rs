@@ -60,6 +60,35 @@ async fn probe(
     pool: &PinnedClients,
     timeout: Duration,
 ) -> PortalProbeResult {
+    request(endpoint, key, kind, policy, pool, timeout, None).await
+}
+
+/// Same pinned, non-redirecting endpoint as key validation. The caller must
+/// filter names for its own client before exposing them to a renderer.
+pub async fn portal_models(endpoint: &str, key: &str) -> (PortalProbeResult, Vec<String>) {
+    let mut names = Vec::new();
+    let result = request(
+        endpoint,
+        key,
+        PortalProbeKind::KeyValidation,
+        AddressPolicy::PublicHttps,
+        PinnedClients::shared(),
+        PROBE_TIMEOUT,
+        Some(&mut names),
+    )
+    .await;
+    (result, names)
+}
+
+async fn request(
+    endpoint: &str,
+    key: &str,
+    kind: PortalProbeKind,
+    policy: AddressPolicy,
+    pool: &PinnedClients,
+    timeout: Duration,
+    models: Option<&mut Vec<String>>,
+) -> PortalProbeResult {
     let Ok(url) = Url::parse(endpoint) else {
         return PortalProbeResult::Unavailable;
     };
@@ -104,13 +133,44 @@ async fn probe(
             return PortalProbeResult::Unavailable;
         };
         if status == 200 {
-            parse_payload(&bytes, key, kind)
+            let result = parse_payload(&bytes, key, kind);
+            if let (PortalProbeResult::KeyAccepted, Some(names)) = (result, models) {
+                if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {
+                    collect_models(&json, key, names);
+                }
+            }
+            result
         } else {
             parse_key_rejection(&bytes, status)
         }
     })
     .await
     .unwrap_or(PortalProbeResult::Unavailable)
+}
+
+fn collect_models(json: &Value, key: &str, names: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    for row in json["data"].as_array().into_iter().flatten() {
+        let Some(id) = row["id"].as_str().map(str::trim) else {
+            continue;
+        };
+        if id.is_empty()
+            || id.len() > 256
+            || id.contains(key)
+            || id.to_ascii_lowercase().starts_with("sk-")
+            || id.contains("://")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:/+@[]".contains(&b))
+            || !seen.insert(id)
+        {
+            continue;
+        }
+        names.push(id.to_owned());
+        if names.len() == 2048 {
+            break;
+        }
+    }
 }
 
 fn parse_key_rejection(bytes: &[u8], status: u16) -> PortalProbeResult {

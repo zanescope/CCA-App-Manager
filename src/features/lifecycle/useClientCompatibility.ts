@@ -8,7 +8,12 @@ const FOCUS_COOLDOWN_MS = 60_000;
 
 type Options = Parameters<typeof reconcileClientCompatibility>[0];
 
-export function useClientCompatibility(generation: number, busy: boolean, refresh: () => Promise<void>) {
+export function useClientCompatibility(
+  generation: number,
+  busy: boolean,
+  refresh: () => Promise<void>,
+  getMirrorPrefix?: () => string | null,
+) {
   const [report, setReport] = useState<CompatibilityReport | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -18,8 +23,8 @@ export function useClientCompatibility(generation: number, busy: boolean, refres
   const refreshDue = useRef(0);
   const lastFinished = useRef(0);
   const ready = generation > 0 && !busy && isTauriRuntime();
-  const latest = useRef({ generation, ready, refresh });
-  latest.current = { generation, ready, refresh };
+  const latest = useRef({ generation, ready, refresh, getMirrorPrefix });
+  latest.current = { generation, ready, refresh, getMirrorPrefix };
   const waitingForFirstSync = report?.configured === true && report.syncEnabled && report.revision === 0;
 
   const check = useCallback(async (options?: Options) => {
@@ -29,7 +34,14 @@ export function useClientCompatibility(generation: number, busy: boolean, refres
     running.current = true;
     setPending(true);
     try {
-      const next = await reconcileClientCompatibility(options);
+      const mirrorPrefix =
+        options && "mirrorPrefix" in options
+          ? options.mirrorPrefix
+          : latest.current.getMirrorPrefix?.() ?? null;
+      const effectiveOptions = mirrorPrefix
+        ? { ...(options ?? {}), mirrorPrefix }
+        : options;
+      const next = await reconcileClientCompatibility(effectiveOptions);
       if (!mounted.current || latest.current.generation !== requested || !next) return;
       setReport(next);
       setError("");

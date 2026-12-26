@@ -315,7 +315,7 @@ impl OperationCoordinator {
             .portal_key_target(&self.connection_home(client)?, client)?;
         if client == Client::Antigravity && self.antigravity_route_mirror {
             if let Some(profile) = target.profile() {
-                self.rotate_antigravity_portal_secret(profile, None)?;
+                self.rotate_antigravity_portal_secret(profile, None, None)?;
             }
         }
         Ok(target)
@@ -339,7 +339,7 @@ impl OperationCoordinator {
         let engine = self.connection_engine(policy, vault);
         let mirror = client == Client::Antigravity && self.antigravity_route_mirror;
         if mirror && target.profile().is_some() {
-            self.rotate_antigravity_portal_secret(profile, None)?;
+            self.rotate_antigravity_portal_secret(profile, None, None)?;
         }
         engine.apply_portal_key(&home, client, target, profile, key)?;
         if !mirror {
@@ -361,6 +361,7 @@ impl OperationCoordinator {
                 self.rotate_antigravity_portal_secret(
                     saved,
                     vault.is_system_vault().then_some(secret),
+                    target.profile().map(|p| p.model.as_str()),
                 )
                 .is_ok()
             }

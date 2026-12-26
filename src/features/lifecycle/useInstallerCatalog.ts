@@ -94,23 +94,29 @@ export function useInstallerCatalog(deps: {
   >({});
 
   const { flavor } = useFlavor();
+  const [customSources, setCustomSources] = useState<DownloadSourceProfile[]>(() =>
+    loadCustomDownloadSources(),
+  );
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(() =>
+    loadSelectedDownloadSourceId(),
+  );
+  const signedMirrorPrefix = useMemo(() => {
+    if (selectedSourceId === "github-official") return null;
+    const customSelected = customSources.find((src) => src.id === selectedSourceId);
+    if (customSelected) return customSelected.mirrorPrefix ?? null;
+    return undefined;
+  }, [customSources, selectedSourceId]);
   const signedSource = useMemo(
-    () => signedCatalogSource(catalogUrl, catalogSha256),
-    [catalogUrl, catalogSha256],
+    () => signedCatalogSource(catalogUrl, catalogSha256, signedMirrorPrefix),
+    [catalogUrl, catalogSha256, signedMirrorPrefix],
   );
   const defaultSources = useMemo(() => {
     const defaults = buildDefaultDownloadSources(flavor);
     return signedSource ? [signedSource, ...defaults] : defaults;
   }, [flavor, signedSource]);
-  const [customSources, setCustomSources] = useState<DownloadSourceProfile[]>(() =>
-    loadCustomDownloadSources(),
-  );
   const allDownloadSources = useMemo(
     () => [...defaultSources, ...customSources],
     [defaultSources, customSources],
-  );
-  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(() =>
-    loadSelectedDownloadSourceId(),
   );
   const activeDownloadSource = useMemo(
     () => {

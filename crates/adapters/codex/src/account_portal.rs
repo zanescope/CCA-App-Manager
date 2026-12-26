@@ -45,6 +45,7 @@ const BUILDS: [SidebarBuild; 2] = [
 
 const PRELOAD: &str = ".vite/build/preload.js";
 const MODULE: &str = ".vite/build/cca-account-portal.cjs";
+const APP_SERVER_HOST: &str = ".vite/build/app-server-host.js";
 const ROUTE_MODULE: &str = ".vite/build/cca-route-switch.cjs";
 const ROUTE_ADDON: &str = ".vite/build/cca-route-switch.node";
 const MARKER: &str = ".vite/build/cca-account-portal-install-v1.json";
@@ -1162,6 +1163,50 @@ fn preload_block(
     ))
 }
 
+// Recent Desktop builds own the request queue in the existing host utility.
+// Keep the original factory intact so removal also works after localization.
+fn model_host_patch(source: &str) -> Option<String> {
+    let pattern = regex::Regex::new(
+        r"(?P<host>[\w$]+)=new [\w$]+\(this\.lease,[\w$]+,(?P<options>[\w$]+),[\w$]+,\([\w$,]+\)=>this\.#[\w$]+\((?P<desktop>[\w$]+)\.windowMessage\([\w$,]+\)\),[\w$]+\),",
+    )
+    .expect("static utility connection pattern");
+    let mut matches = pattern.captures_iter(source);
+    let m = matches.next()?;
+    if matches.next().is_some()
+        || !source.contains("threadStartPreparation.prepare(")
+        || !source.contains("this.clientRequestQueue=")
+    {
+        return None;
+    }
+    let patch = format!(
+        r#"{CCA_CODEX_PORTAL_BEGIN}ccaModelHost=(()=>{{try{{if({}.hostId==="local")require("./cca-account-portal.cjs").installModelHost({}.connection,{})}}catch{{}}}})(),{CCA_CODEX_PORTAL_END}"#,
+        &m["options"], &m["host"], &m["desktop"]
+    );
+    let mut out = source.to_owned();
+    out.insert_str(m.get(0)?.end(), &patch);
+    Some(out)
+}
+
+fn plan_model_host(
+    parsed: &ParsedAsar,
+    spec: &mut AsarPatchSpec,
+    enabled: bool,
+) -> Result<(), SidebarError> {
+    if parsed.entry(APP_SERVER_HOST).is_some() {
+        let raw = parsed.read_entry_utf8(APP_SERVER_HOST)?;
+        let clean = strip_codex_portal_inline_sentinels(&raw)?;
+        let next = if enabled {
+            model_host_patch(&clean).unwrap_or(clean)
+        } else {
+            clean
+        };
+        if next != raw {
+            spec.replace(APP_SERVER_HOST, next.into_bytes());
+        }
+    }
+    Ok(())
+}
+
 fn put_entry(parsed: &ParsedAsar, spec: &mut AsarPatchSpec, path: &str, bytes: Vec<u8>) {
     if parsed.entry(path).is_some() {
         spec.replace(path, bytes);
@@ -1215,6 +1260,16 @@ pub fn plan_account_sidebar(
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
     spec.replace(&layout.main_chunk, main.into_bytes());
+    plan_model_host(
+        &parsed,
+        &mut spec,
+        policy.balance_helper.is_some()
+            && policy
+                .brand_name
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("lampapi"))
+            && policy.validation.starts_with("https://lampapi.com/"),
+    )?;
 
     let raw_preload = parsed.read_entry_utf8(PRELOAD)?;
     let clean_preload = strip_codex_portal_preload_sentinels(&raw_preload)?;
@@ -1279,6 +1334,7 @@ pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, Sideb
         spec.replace(PRELOAD, clean_preload.into_bytes());
     }
     spec.replace(MODULE, STUB_CJS_MODULE.to_vec());
+    plan_model_host(&parsed, &mut spec, false)?;
     if parsed.entry(ROUTE_MODULE).is_some() {
         spec.replace(ROUTE_MODULE, STUB_CJS_MODULE.to_vec());
     }
@@ -1381,6 +1437,19 @@ pub fn preserve_active_codex_sidebar_in_plan(
         spec.replace_output(main_chunk, planned_main.into_bytes(), sink)?;
     }
 
+    if let Some(host) = spec.replacements.get(APP_SERVER_HOST) {
+        if live.entry(APP_SERVER_HOST).is_some()
+            && live
+                .read_entry_utf8(APP_SERVER_HOST)?
+                .contains("ccaModelHost=")
+        {
+            let source =
+                String::from_utf8(host.read_bytes()?).map_err(|_| SidebarError::InvalidLayout)?;
+            let clean = strip_codex_portal_inline_sentinels(&source)?;
+            let next = model_host_patch(&clean).ok_or(SidebarError::InvalidLayout)?;
+            spec.replace_output(APP_SERVER_HOST, next.into_bytes(), sink)?;
+        }
+    }
     if let Some(planned_preload_payload) = spec.replacements.get(PRELOAD) {
         let live_preload = live.read_entry_utf8(PRELOAD)?;
         if let Some(block) = extract_preload_sentinel_block(&live_preload)? {
@@ -1399,6 +1468,23 @@ pub fn preserve_active_codex_sidebar_in_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_host_is_local_unambiguous_and_reversible() {
+        let factory =
+            "let h=new A(this.lease,e,d,a,(e,t,r,n)=>this.#ec(i.windowMessage(e,t,r,n)),l),p=1;";
+        let source =
+            format!("this.clientRequestQueue=q;this.threadStartPreparation.prepare(e);{factory}");
+        let patched = model_host_patch(&source).unwrap();
+        assert!(patched.contains(r#"if(d.hostId==="local")require("./cca-account-portal.cjs").installModelHost(h.connection,i)"#));
+        assert_eq!(
+            strip_codex_portal_inline_sentinels(&patched).unwrap(),
+            source
+        );
+        assert!(model_host_patch(&source.replace("prepare(", "changed(")).is_none());
+        assert!(model_host_patch(&format!("{source}{factory}")).is_none());
+        assert!(model_host_patch(factory).is_none());
+    }
 
     #[test]
     fn stock_sidebar_gate_binds_archive_launcher_and_renderer_to_the_same_build() {

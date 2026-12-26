@@ -18,7 +18,7 @@
   const invokeSwitch = (action, id) => ipcRenderer.invoke(routeChannel, action, id);
 
   const scopeLabels = {
-    accountAvailable: "账户余额",
+    accountAvailable: "剩余额度",
     wallet: "钱包余额",
     subscription: "订阅剩余额度",
     rebate: "可用返佣余额",
@@ -45,7 +45,6 @@
   let groupName = "";
   const hasDetails = () => Boolean(balanceDisplay || usageDisplay || groupName);
   let balanceHidden = false;
-  let homepageVisible = false;
   let routeState = "unconfigured";
   let routeSlotFromSwitch = null;
   let offerSignInReload = false;
@@ -310,7 +309,6 @@
   function clearSensitiveDisplay() {
     clearDisplayTimers();
     balanceDisplay = usageDisplay = groupName = "";
-    homepageVisible = false;
   }
 
   let watchedCreditVersion = 0;
@@ -394,7 +392,7 @@
     for (const entry of webActions) {
       if (!Array.isArray(entry) || entry.length < 2) continue;
       const [id, label] = entry;
-      if (id === "homepage" && !homepageVisible) continue;
+      if (id === "homepage") continue;
       out.push({ id, label });
     }
     return out;
@@ -448,9 +446,9 @@
       ? Boolean(savedCredit) && routeState !== "pending" && routeState !== "reconnect"
       : balanceEnabled && isProvider;
     const scope = meta.savedBalanceEnabled ? null : accountInfo?.balanceScope;
-    const balanceLabel = scope && Object.hasOwn(scopeLabels, scope) ? scopeLabels[scope] : "账户余额";
+    const balanceLabel = scope && Object.hasOwn(scopeLabels, scope) ? scopeLabels[scope] : "剩余额度";
     const balText = amount ? balanceLabel + "：" + amount
-      : (balanceHidden ? "账户余额：****" : "账户余额：暂未读取");
+      : (balanceHidden ? "剩余额度：****" : "剩余额度：暂未读取");
 
     const confirmPending = Boolean(pendingTicket);
     const recoverPending = routeState === "pending" || routeState === "reconnect";
@@ -509,7 +507,7 @@
 
   function monitorDisplay(id) {
     clearDisplayTimers();
-    if (hasDetails() || homepageVisible) {
+    if (hasDetails()) {
       expiryTimer = setTimeout(() => {
         if (id !== seq) return;
         clearSensitiveDisplay();
@@ -586,10 +584,9 @@
       balanceHidden = Boolean(info?.hidden);
       if (info?.mode === "provider") {
         const balance = balanceEnabled && !info.hidden ? formattedBalance(info) : "";
-        const showHomepage = info.homepageAvailable === true && webActions.some((a) => a[0] === "homepage");
         const usage = !info.hidden && typeof info.usageDisplay === "string" ? info.usageDisplay : "";
         const group = !info.hidden && typeof info.groupName === "string" ? info.groupName : "";
-        if (balance || usage || group || showHomepage) {
+        if (balance || usage || group) {
           const view = await invoke("display").catch(() => null);
           if (id !== seq || document.hidden) return;
           if (view?.active !== true) return "unverified-display";
@@ -602,7 +599,6 @@
           } else if (balanceEnabled) {
             balanceHidden = true;
           }
-          homepageVisible = showHomepage;
           monitorDisplay(id);
         }
       }
@@ -1042,6 +1038,8 @@
       void refreshAll(hasDetails() && Date.now() - balanceReadAt < 60000, "open");
     },
     keyClient: "codex",
+    onGroups: input => invoke("groups",input),
+    onPending: () => invoke("edit-key", "status", {op:"status"}),
     onEditKey: async (mode, input) => {
       const result = await invoke("edit-key", mode, input);
       if (result === "saved" || result === "replaced" || result === "reload") {

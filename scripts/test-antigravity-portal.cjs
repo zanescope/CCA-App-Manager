@@ -8,6 +8,376 @@ const { runPortalPreload } = require("./portal-preload-fixture.cjs");
 const { loadPortalMainSource, routeWindow } = require("./portal-main-fixture.cjs");
 const portalMain = require('../crates/adapters/antigravity/src/portal/main.cjs');
 
+test('Antigravity routes at LS launch, restores model metadata and never persists secondary credentials', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-groups-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
+  const primary='mock-primary',secondary='mock-secondary',gatewayUrl='https://lampapi.com/v1';
+  const route={slot:'provider',gatewayUrl,wireProtocol:'openai',models:['gpt-6.3-astra'],
+    secretRef:'cca-ag-portal:gateway-api-key'};
+  fs.writeFileSync(routeStatePath,JSON.stringify(route));
+  const config={gateway:{url:gatewayUrl,enabled:true,apiKey:primary},
+    models:{defaultModelId:route.models[0]},plugins:{demo:true}};
+  fs.writeFileSync(userConfigPath,JSON.stringify(config));
+  const read=()=>JSON.parse(fs.readFileSync(userConfigPath,'utf8'));
+  let key=primary,hidden=false,denied=false;
+  function boot(bridge={}){
+    const handlers=new Map();
+    const frame={url:'http://127.0.0.1:4321/'};
+    const electron={app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,
+      encryptString:s=>Buffer.from([...s].reverse().join('')),decryptString:b=>[...b.toString()].reverse().join('')},
+      ipcMain:{handle:(k,fn)=>handlers.set(k,fn)}};
+    const runtime=portalMain.createRuntime({electron,...bridge,config:{routeStatePath,userConfigPath,brandName:'LampAPI'},
+      isPrivacyHidden:()=>hidden,readSecret:()=>key,fetchModels:async (_,init)=>{
+        const first=init.headers.Authorization==='Bearer '+primary;
+        if (!first && denied) return new Response(null,{status:403});
+        return Response.json({data:first?[{id:route.models[0],context_window:bridge.hub?1000000:undefined}]:[
+          {id:route.models[0]},{id:'gemini-4-pro',context_window:256000,max_output_tokens:8192,
+            reasoning_efforts:['low','high'],thinking_budget:2048},
+          {id:'gemini-4.1-pro',context_length:128000},{id:'gemini-4-image'}]});
+      }});
+    runtime.install();
+    return {runtime,group:input=>handlers.get('cca:ag-portal:groups')({senderFrame:frame,sender:{mainFrame:frame}},input)};
+  }
+  const old=boot();
+  await old.runtime.prepareModels();
+  const status=await old.group({op:'status'});
+  const added=await old.group({op:'add',revision:status.revision,key:secondary});
+  assert.equal(added.choices.length,3);
+  assert.equal(added.choices[0].index,0);
+  assert.equal(added.choices[2].context,128000);
+  const selected=await old.group({op:'select',revision:added.revision,model:'gemini-4-pro'});
+  assert.equal(selected.preferred,'gemini-4-pro');
+  assert.ok(!JSON.stringify(selected).includes(secondary));
+  const env={};
+  old.runtime.applyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,primary);
+  const {runtime}=boot();
+  const restore=await runtime.prepareModels();
+  runtime.applyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,secondary);
+  assert.equal(env.AGY_LLM_GATEWAY_MODELS,'gemini-4-pro,gemini-4.1-pro');
+  const staged=read();
+  assert.equal(staged.models.defaultModelId,'gemini-4-pro');
+  assert.equal(staged.models.list[0].maxTokens,256000);
+  assert.equal(staged.models.list[0].maxOutputTokens,8192);
+  assert.equal(staged.models.list[0].supportsThinking,true);
+  assert.equal(staged.models.list[0].thinkingBudget,2048);
+  assert.equal(staged.models.list[1].maxTokens,128000);
+  assert.ok(!fs.readdirSync(dir).some(name=>fs.readFileSync(path.join(dir,name),'utf8').includes(secondary)));
+  staged.plugins.new=true;
+  fs.writeFileSync(userConfigPath,JSON.stringify(staged));
+  restore();
+  assert.deepEqual(read().models,config.models);
+  assert.equal(read().plugins.new,true);
+  await t.test('same trajectory across native restarts, busy/size guards, credential rollback and relaunch',async t=>{
+    const history=[],methods=[],id='cascade-fixture',stamp='trajectory';
+    const compactHint='上下文过长，请输入 / 选「压缩对话」';
+    const newChatHint='上下文过长，请新建会话。';
+    const compact=type=>({commands:[{info:{name:'compact',type}}]});
+    let slashList=compact('SLASH_COMMAND_TYPE_SYSTEM');
+    let mode='ok',active,app,steps=13,used=45000,checkpoints=[12];
+    const start=async()=>{
+      const done=await app.runtime.prepareModels();
+      const env={};
+      try {
+        if (mode==='profile-race' && active===route.models[0]) {
+          hidden=true;
+          try { assert.throws(()=>app.runtime.applyLsEnv(env),/credential/); }
+          finally { hidden=false; }
+          assert.equal(env.AGY_LLM_GATEWAY_API_KEY,undefined);
+          mode='ok';
+          throw Error('blocked before launch');
+        }
+        app.runtime.applyLsEnv(env);
+        active=read().models.defaultModelId;
+        history.push([active,env.AGY_LLM_GATEWAY_API_KEY]);
+        if (mode==='fail' && active==='gemini-4-pro') throw Error('startup');
+      } finally { done?.(); }
+    };
+    const bridge={languageServer:{ccaRestartForRoute:start},hub:{
+      onlyWindow:()=>mode!=='windows',
+      singleWindow:()=>mode!=='windows',
+      view:async(_sender,conversation,previous,expected)=>{
+        assert.equal(conversation,id);
+        if (mode==='new-draft' && !previous && active==='gemini-4-pro') throw Error('busy');
+        const after=expected==='gemini-4-pro';
+        return {page:after&&mode==='old-page'?previous:'page-'+history.length,
+          model:after&&mode==='stale-picker'?route.models[0]:active};
+      },
+      call:async(method,payload)=>{
+        methods.push(method);
+        if (method==='GetSlashCommands') {
+          assert.deepEqual(payload,{cascadeId:id});
+          if (slashList instanceof Error) throw slashList;
+          return slashList;
+        }
+        if (method==='GetAllCascadeTrajectories') return {trajectorySummaries:{
+          [id]:{trajectoryId:stamp,stepCount:mode==='missing'&&active==='gemini-4-pro'?8:steps,status:'CASCADE_RUN_STATUS_IDLE'},
+          another:{status:'CASCADE_RUN_STATUS_IDLE',hasActiveChildren:mode==='busy'||(mode==='new-task'&&active==='gemini-4-pro'),
+            backgroundTaskCount:mode==='terminal'?1:0,hasRunningSubagents:mode==='subagent'},
+        }};
+        if (method==='StreamAgentStateUpdates') {
+          assert.equal(payload.conversationId,id);
+          assert.equal(payload.initialGeneratorMetadatasPageBounds.endIndexExclusive,0);
+          const lost=['lost-checkpoint','new-draft'].includes(mode)&&active==='gemini-4-pro';
+          if (mode==='timeout') throw Error('timeout');
+          return {conversationId:mode==='other'?'unrelated':id,trajectoryId:stamp,
+            status:'CASCADE_RUN_STATUS_IDLE',fullyIdle:mode!=='running',openElsewhere:mode==='elsewhere',
+            mainTrajectoryUpdate:{stepsUpdate:{totalLength:steps,indices:[steps-1],steps:lost?[]:mode==='long-chat'?
+              [{type:'CORTEX_STEP_TYPE_PLANNER_RESPONSE',status:'CORTEX_STEP_STATUS_DONE'}]:[{
+              type:'CORTEX_STEP_TYPE_CHECKPOINT',
+              status:({cancel:'CORTEX_STEP_STATUS_CANCELED',interrupted:'CORTEX_STEP_STATUS_INTERRUPTED',
+                error:'CORTEX_STEP_STATUS_ERROR'})[mode]??'CORTEX_STEP_STATUS_DONE',
+              checkpoint:{modelSummarizationFailed:mode==='failed',usedFallbackSummary:mode==='fallback'},
+            }]}},
+            compactionInfo:{compactedAtStepIndices:lost?[4]:checkpoints},
+            contextWindowUsage:mode==='unknown'?undefined:{estimatedTokensUsed:mode==='large'?300000:used,
+              maxContextTokens:1000000,lastStepIndex:mode==='long-chat'?steps-1:steps-2,
+              estimatedAfterCompaction:mode!=='stale' && mode!=='long-chat'}};
+        }
+        if (method==='LoadTrajectory') {assert.equal(payload.cascadeId,id);return {};}
+        if (method==='GetCascadeModelConfigData') return {clientModelConfigs:[{modelId:active,modelOrAlias:{model:'NEO'}}],
+          defaultOverrideModelConfig:{modelOrAlias:{model:mode==='wrong'&&active==='gemini-4-pro'?'OTHER':'NEO'}}};
+        assert.fail(method);
+      },
+    }};
+    app=boot(bridge);
+    await start();
+    let revision=selected.revision;
+    const change=model=>app.group({op:'switch',model,revision,cascadeId:id});
+    const back=await change(route.models[0]);
+    assert.equal(back.switched,true,back.error);
+    revision=back.revision;
+    assert.deepEqual(history, [['gemini-4-pro',secondary],[route.models[0],primary]]);
+    for (mode of ['busy','windows','large','stale','cancel','failed','fallback','terminal','subagent','running',
+      'unknown','timeout','other','elsewhere']) {
+      await t.test('refuse before reload: '+mode,async()=>{
+        const before=methods.length;
+        const result=await change('gemini-4-pro');
+        assert.ok(result.error);
+        assert.equal(methods.slice(before).includes('GetSlashCommands'),mode==='large');
+        if (mode==='unknown') assert.match(result.error,/无法确认上下文用量/);
+        if (mode==='stale') assert.match(result.error,/等待原生/);
+        assert.equal(history.length,2);
+      });
+    }
+    for (mode of ['wrong','missing','fail','old-page','stale-picker','lost-checkpoint']) {
+      await t.test('restore original group: '+mode,async()=>{
+        assert.match((await change('gemini-4-pro')).error,/已恢复/);
+        assert.deepEqual(history.slice(-2),[['gemini-4-pro',secondary],[route.models[0],primary]]);
+      });
+    }
+    mode='profile-race';
+    const attempts=history.length;
+    assert.match((await change('gemini-4-pro')).error,/已恢复/);
+    assert.deepEqual(history.slice(attempts),[[route.models[0],primary]]);
+    for (const activity of ['new-task','new-draft']) {
+      await t.test('avoid second reload during '+activity,async()=>{
+        mode=activity;
+        const before=history.length;
+        assert.match((await change('gemini-4-pro')).error,/未确认/);
+        assert.deepEqual(history.slice(before),[['gemini-4-pro',secondary]]);
+        mode='ok';
+        app=boot(bridge);
+        await start();
+        assert.deepEqual(history.at(-1),[route.models[0],primary]);
+      });
+    }
+    const forward=await change('gemini-4-pro');
+    assert.ok(forward.switched,forward.error);
+    app=boot(bridge);
+    await start();
+    assert.deepEqual(history.at(-1),['gemini-4-pro',secondary]);
+    assert.deepEqual(read().models,config.models);
+    await t.test('native checkpoints across repeated key changes and cold starts',async()=>{
+      revision=forward.revision;
+      for (const [model,expected] of [[route.models[0],primary],['gemini-4.1-pro',secondary],
+        [route.models[0],primary],['gemini-4-pro',secondary]]) {
+        steps+=6;
+        checkpoints=[...checkpoints,steps-1];
+        const n=history.length;
+        mode='stale';
+        assert.match((await change(model)).error,/等待原生/);
+        assert.equal(history.length,n);
+        mode='ok';
+        used=model==='gemini-4.1-pro'?115201:54000;
+        if (used===115201) {
+          assert.equal((await change(model)).error,compactHint);
+          assert.equal(history.length,n);
+          used=115200;
+        }
+        const before=methods.length;
+        const switched=await change(model);
+        assert.ok(switched.switched,switched.error);
+        assert.ok(!methods.slice(before).includes('GetSlashCommands'));
+        revision=switched.revision;
+        app=boot(bridge);
+        await start();
+        assert.deepEqual(history.slice(n),[[model,expected],[model,expected]]);
+        assert.deepEqual(read().models,config.models);
+      }
+    });
+    for (const [model,limit] of [['gemini-4-pro',256000],['gemini-4.1-pro',128000]]) {
+      await t.test('1M to '+limit+' with 300K history waits for a native checkpoint before rebinding',async t=>{
+        const source=await change(route.models[0]);
+        assert.ok(source.switched,source.error);
+        revision=source.revision;
+        const starts=history.length;
+        methods.length=0;
+        steps+=8;
+        mode='long-chat';
+        used=300000;
+        const original=await app.group({op:'status'});
+        assert.equal(original.preferred,route.models[0]);
+        for (const [name,list,hint] of [
+          ['native',compact('SLASH_COMMAND_TYPE_SYSTEM'),compactHint],
+          ['same-name skill',compact('SLASH_COMMAND_TYPE_SKILL'),newChatHint],
+          ['no commands',{},newChatHint],
+          ['lookup timeout',Error('timeout'),newChatHint],
+          ['native numeric enum',compact(1),compactHint],
+        ]) {
+          await t.test('over limit: '+name,async()=>{
+            slashList=list;
+            const before=methods.length;
+            assert.equal((await change(model)).error,hint);
+            assert.deepEqual(methods.slice(before),['GetAllCascadeTrajectories','StreamAgentStateUpdates','GetSlashCommands']);
+            assert.equal(history.length,starts);
+            assert.deepEqual(history.at(-1),[route.models[0],primary]);
+            assert.deepEqual(await app.group({op:'status'}),original);
+          });
+        }
+        // Even a plausible low estimate must not authorize a handoff when the
+        // client's latest checkpoint failed, was interrupted or was canceled.
+        for (const outcome of ['cancel','interrupted','error','failed','fallback']) {
+          await t.test('retain original session and key after compact: '+outcome,async()=>{
+            mode=outcome;
+            used=45000;
+            steps++;
+            const before=methods.length;
+            assert.match((await change(model)).error,/压缩未成功/);
+            assert.deepEqual(methods.slice(before),['GetAllCascadeTrajectories','StreamAgentStateUpdates']);
+            assert.equal(history.length,starts);
+            assert.deepEqual(history.at(-1),[route.models[0],primary]);
+            assert.deepEqual(await app.group({op:'status'}),original);
+            assert.deepEqual(read().models,config.models);
+          });
+        }
+        used=300000;
+        // A checkpoint is supplied by the simulated client, never by a portal message.
+        checkpoints=[...checkpoints,steps];
+        steps++;
+        mode='stale';
+        assert.match((await change(model)).error,/等待原生/);
+        mode='ok';
+        used=limit+1;
+        assert.equal((await change(model)).error,compactHint);
+        assert.equal(history.length,starts);
+        assert.deepEqual(history.at(-1),[route.models[0],primary]);
+        assert.ok(!methods.includes('LoadTrajectory'));
+        steps+=2;
+        checkpoints=[...checkpoints,steps-1];
+        used=45000;
+        const result=await change(model);
+        assert.ok(result.switched,result.error);
+        revision=result.revision;
+        assert.deepEqual(history.slice(starts),[[model,secondary]]);
+        assert.equal(methods.filter(m=>m==='LoadTrajectory').length,1);
+        assert.ok(!methods.includes('SendUserCascadeMessage'));
+        app=boot(bridge);
+        await start();
+        assert.deepEqual(history.at(-1),[model,secondary]);
+      });
+    }
+  });
+  // A crash skips finally. The next launch restores the previous default,
+  // including when discovery is no longer permitted.
+  await runtime.prepareModels();
+  runtime.applyLsEnv(env);
+  hidden=true;
+  await boot().runtime.prepareModels();
+  assert.deepEqual(read().models,config.models);
+  hidden=false;
+  denied=true;
+  const offline=boot();
+  await offline.runtime.prepareModels();
+  offline.runtime.applyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,undefined);
+  assert.equal(env.AGY_LLM_GATEWAY_MODELS,undefined);
+  const paused=await offline.group({op:'status'});
+  assert.match(paused.notice,/原模型不可用/);
+  assert.match(paused.groups[0],/无访问权限/);
+  assert.deepEqual(paused.choices.map(r=>r.id),[route.models[0]]);
+  denied=false;
+  const recovered=boot();
+  const restoreRecovered=await recovered.runtime.prepareModels();
+  recovered.runtime.applyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,secondary);
+  restoreRecovered();
+  key='rotated';
+  runtime.applyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,key);
+  assert.equal(env.AGY_LLM_GATEWAY_MODELS,route.models[0]);
+  key=primary;
+  const done=await runtime.prepareModels();
+  runtime.applyLsEnv(env);
+  const custom=read();
+  custom.models={defaultModelId:'custom',list:[{modelId:'custom'}]};
+  fs.writeFileSync(userConfigPath,JSON.stringify(custom));
+  done();
+  assert.deepEqual(read(),custom);
+});
+
+test('Antigravity discovers only the active key’s chat models at native service start', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-catalog-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const routeStatePath = path.join(dir, 'route.json');
+  let key = 'fixture-one', hidden = false;
+  const calls = [];
+  const start = async (patch = {}) => {
+    fs.writeFileSync(routeStatePath, JSON.stringify({
+      slot:'provider', gatewayUrl:'https://lampapi.com/v1', wireProtocol:'openai',
+      models:['claude-sonnet-5-6'], secretRef:'cca-ag-portal:gateway-api-key', ...patch,
+    }));
+    const runtime = portalMain.createRuntime({
+      config:{routeStatePath,brandName:'LampAPI'}, readSecret:()=>key, isPrivacyHidden:()=>hidden,
+      fetchModels:async (url,init)=>{
+        calls.push([url,init.headers.Authorization,init.redirect]);
+        if (key === 'offline') throw Error('offline');
+        const data = ['gpt-6.4-astra','gemini-4-carbon','gemini-4-image','claude-sonnet-5-6',
+          'gpt-6.4-astra','untrusted,model'].map(id=>({id}));
+        return Response.json({data});
+      },
+    });
+    await runtime.prepareModels();
+    return () => {
+      const env = {};
+      runtime.applyLsEnv(env);
+      return env.AGY_LLM_GATEWAY_MODELS;
+    };
+  };
+  const current = await start();
+  assert.equal(current(), 'claude-sonnet-5-6,gpt-6.4-astra,gemini-4-carbon');
+  assert.deepEqual(calls,[['https://lampapi.com/v1/models','Bearer fixture-one','error']]);
+  key = 'fixture-two';
+  assert.equal(current(), 'claude-sonnet-5-6');
+  assert.equal((await start({wireProtocol:'genai',models:[]}))(), 'gemini-4-carbon');
+  assert.equal((await start({models:['gpt-5']}))(), 'gpt-5');
+  key = 'offline';
+  assert.equal((await start())(), 'claude-sonnet-5-6');
+  const count = calls.length;
+  await start({tierFlash:'gemini-4-carbon'});
+  await start({models:['gpt-5','gpt-6']});
+  await start({gatewayUrl:'https://lampapi.com.example/v1'});
+  await start({slot:'official'});
+  key = '';
+  await start();
+  key = 'private';
+  hidden = true;
+  await start();
+  assert.equal(calls.length,count);
+});
+
 test('Antigravity portal main runtime injects/clears AGY_LLM_GATEWAY_* cleanly without touching OAuth', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-portal-test-'));
   const routeFile = path.join(tmpDir, 'route.json');
@@ -510,7 +880,74 @@ test('Antigravity keeps failures and untrusted amount strings out of the rendere
   assert.equal((await reveal()).lastError, 'invalid_key');
 });
 
-async function preloadFixture(t, invoke, clipboard, clock) {
+function fakeHub(ipc,sender,fetch) {
+  const source=loadPortalMainSource('../crates/adapters/antigravity/src/portal/main.cjs');
+  const auth={getActiveLsBaseUrl:()=>'http://127.0.0.1:52345',getActiveLsCsrfToken:()=>'test-only'};
+  const utils={getLocalHubWindows:()=>[{}],getHubWebContents:()=>sender};
+  const create=new Function('require','module','fetch',source+';return localHub;')(
+    name=>name==='./authBootstrap.js'?auth:name==='./utils.js'?utils:require(name),{},fetch);
+  return create(ipc);
+}
+
+test('AGY Hub snapshot decodes split Connect frames, aborts oversized/error frames and closes subscription',async()=>{
+  let canceled=0,flag=0,size;
+  const hub=fakeHub(null,null,async (url,opts)=>{
+    assert.equal(url,'http://127.0.0.1:52345/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates');
+    assert.equal(opts.headers['content-type'],'application/connect+json');
+    assert.equal(opts.body.readUInt32BE(1),opts.body.length-5);
+    assert.deepEqual(JSON.parse(opts.body.subarray(5)),{conversationId:'test'});
+    const payload=Buffer.from(JSON.stringify({update:{trajectoryId:'mock'}}));
+    const frame=Buffer.alloc(5);
+    frame[0]=flag;
+    frame.writeUInt32BE(size??payload.length,1);
+    return {ok:true,body:new ReadableStream({
+      start(controller) {
+        controller.enqueue(frame.subarray(0,3));
+        controller.enqueue(Buffer.concat([frame.subarray(3),payload.subarray(0,1)]));
+        controller.enqueue(Buffer.concat([payload.subarray(1),frame]));
+      },
+      cancel(){canceled++},
+    })};
+  });
+  const read=()=>hub.call('StreamAgentStateUpdates',{conversationId:'test'});
+  assert.deepEqual(await read(),{trajectoryId:'mock'});
+  flag=2;
+  await assert.rejects(read(),/snapshot/);
+  flag=0;size=4194305;
+  await assert.rejects(read(),/snapshot/);
+  assert.equal(canceled,3);
+});
+
+test('AGY native picker confirmation ignores previous page, checks the visible conversation during reload and protects drafts',async t=>{
+  const ipc=new (require('node:events').EventEmitter)();
+  const frame={url:'http://127.0.0.1:52345/'};
+  let current;
+  const sender={mainFrame:frame,send:(channel,nonce)=>current.listeners.get(channel)({},nonce)};
+  const hub=fakeHub(ipc,sender,()=>assert.fail('unexpected request'));
+  const page=async(model,loading)=>{
+    const fixture=await preloadFixture(t,async()=>loading?{stale:true,switchProgress:{targetSlot:'provider'}}:
+      {ok:true,activeSlot:'provider'},null,null,(channel,data)=>ipc.emit(channel,{sender,senderFrame:frame},data));
+    const doc=fixture.window.document;
+    doc.body.innerHTML='<section data-testid="conversation-view" data-cascade-id="thread"><div data-testid="agent-input-box"><textarea></textarea>'+
+      '<span data-testid="model-selector-trigger-label">'+model+'<span> High</span></span></div></section>';
+    for(const el of doc.querySelectorAll('[data-testid]')) el.getClientRects=()=>[{}];
+    return fixture;
+  };
+  current=await page('gpt-5',false);
+  const original=await hub.view(sender,'thread');
+  assert.equal(original.model,'gpt-5');
+  const next=hub.view(sender,'thread',original.page,'gemini-4-pro');
+  current=await page('gemini-4-pro',true);
+  const result=await next;
+  assert.notEqual(result.page,original.page);
+  assert.equal(result.model,'gemini-4-pro');
+  await assert.rejects(hub.view(sender,'other'),/busy/);
+  current.window.document.querySelector('textarea').value='private draft';
+  await assert.rejects(hub.view(sender,'thread'),/busy/);
+  assert.equal(ipc.listenerCount('cca:ag-portal:view-result'),0);
+});
+
+async function preloadFixture(t, invoke, clipboard, clock, send) {
   const { Window } = await import('happy-dom');
   const window = new Window({ url: 'http://127.0.0.1:52345/' });
   t.after(() => window.happyDOM.close());
@@ -520,7 +957,7 @@ async function preloadFixture(t, invoke, clipboard, clock) {
   const source = fs.readFileSync(path.join(__dirname, '../crates/adapters/antigravity/src/portal/preload.js'), 'utf8');
   runPortalPreload(source, {
     window, document: window.document, navigator: { clipboard }, Date: clock || Date,
-    ipcRenderer: { invoke, on: (channel, listener) => listeners.set(channel, listener) },
+    ipcRenderer: { invoke, send, on: (channel, listener) => listeners.set(channel, listener) },
     createCcaUnifiedPortalWidget: (options) => { adapter = options; },
   });
   adapter.onMounted({ render: (next) => { state = next; } });

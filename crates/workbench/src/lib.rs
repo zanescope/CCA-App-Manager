@@ -34,6 +34,7 @@ mod download;
 pub mod error;
 pub mod host_integration;
 mod installer_trust;
+pub mod manager_update;
 pub mod operation_guard;
 pub mod pack_updates;
 pub mod path_guard;
@@ -121,6 +122,11 @@ pub use installer::{
     ManagedInstallRecord, ManifestProvenance, UninstallExecutionReport, UninstallFault,
     UninstallPlan, UninstallSelection, UninstallTier, OWNED_FILES_MANIFEST_NAME,
 };
+pub use manager_update::{
+    manager_version_info, validate_manager_release_page_url, ManagerUpdateAsset,
+    ManagerUpdateCheckReport, ManagerUpdateDownloadResult, ManagerVersionInfo,
+    DEFAULT_MANAGER_RELEASE_PAGE_URL, DEFAULT_MANAGER_UPDATE_URL,
+};
 pub use operation_guard::{
     ActiveOperationSnapshot, CancelOutcome, OperationPhase, OperationProgress,
     OperationStateTracker, QuitPolicy,
@@ -140,6 +146,6 @@ pub use tx_engine::{
 };
 pub use verifier::evidence::{VerificationEstimate, VerificationEvidence, VerificationSelection};
 pub use verifier::{
-    probe_portal_account, ApiProtocol, AuthEvidence, ModelsCheckReport, PortalProbeKind,
-    PortalProbeResult,
+    portal_models, probe_portal_account, ApiProtocol, AuthEvidence, ModelsCheckReport,
+    PortalProbeKind, PortalProbeResult,
 };

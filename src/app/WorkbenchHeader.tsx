@@ -30,6 +30,7 @@ interface WorkbenchHeaderProps {
   tab?: TabKey;
   setTab?: (tab: TabKey) => void;
   updateCount?: number;
+  managerUpdateAvailable?: boolean;
   layout?: LayoutMode;
   onToggleLayout?: () => void;
   theme?: ThemeMode;
@@ -167,6 +168,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
   tab,
   setTab,
   updateCount = 0,
+  managerUpdateAvailable = false,
   layout = "dock",
   onToggleLayout,
   theme = "light",
@@ -182,6 +184,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
             tab={tab}
             setTab={setTab}
             updateCount={updateCount}
+            managerUpdateAvailable={managerUpdateAvailable}
           />
         )}
 

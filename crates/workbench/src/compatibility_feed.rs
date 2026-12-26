@@ -9,7 +9,9 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use installer::{fetch_bounded_bytes_with_policy, AddressPolicy};
+use installer::{
+    fetch_bounded_bytes_with_policy, fetch_bounded_bytes_with_redirects, AddressPolicy,
+};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -427,10 +429,20 @@ impl Source {
             .map_or_else(CompatibilityFeed::empty, |(_, release)| release.active()))
     }
 
+    #[cfg(test)]
     async fn sync(
         &self,
         coord: &OperationCoordinator,
         force: bool,
+    ) -> Result<CompatibilityFeed, WorkbenchError> {
+        self.sync_with_mirror(coord, force, None).await
+    }
+
+    async fn sync_with_mirror(
+        &self,
+        coord: &OperationCoordinator,
+        force: bool,
+        mirror_prefix: Option<&str>,
     ) -> Result<CompatibilityFeed, WorkbenchError> {
         let dir = self.directory(coord)?;
         let tx = next_tx_id("compat");
@@ -481,14 +493,36 @@ impl Source {
         }
         checked_path(&attempt)?;
         write_atomic_json(&attempt, &now.timestamp(), &tx)?;
-        let (bytes, _) = fetch_bounded_bytes_with_policy(
+        let active_mirror = mirror_prefix.map(str::trim).filter(|s| !s.is_empty());
+        let feed_mirror =
+            active_mirror.filter(|_| crate::download::is_github_hosted_url(&self.url));
+        let feed_url = crate::download::resolve_with_mirror_prefix_with_policy(
             &self.url,
-            MAX_BYTES,
-            TIMEOUT_SECONDS,
+            feed_mirror,
             self.policy,
-            &CancellationToken::new(),
-        )
-        .await?;
+        )?;
+        let (bytes, _) = if let Some(prefix) = feed_mirror {
+            let redirect_hosts = crate::download::mirror_allowed_redirect_hosts(prefix);
+            fetch_bounded_bytes_with_redirects(
+                &feed_url,
+                MAX_BYTES,
+                TIMEOUT_SECONDS,
+                self.policy,
+                &redirect_hosts,
+                None,
+                &CancellationToken::new(),
+            )
+            .await?
+        } else {
+            fetch_bounded_bytes_with_policy(
+                &feed_url,
+                MAX_BYTES,
+                TIMEOUT_SECONDS,
+                self.policy,
+                &CancellationToken::new(),
+            )
+            .await?
+        };
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let release = self.verify(&envelope, &coord.flavor_id)?;
         if release.expires_at <= Utc::now() {
@@ -513,8 +547,16 @@ impl Source {
         if let (Some(url), Some(hash)) = (&release.manifest_url, &release.manifest_sha256) {
             let packs = checked_path(&dir.join(format!("packs-{hash}")))?;
             if force || !packs_intact(&packs, hash) {
+                let pack_mirror =
+                    active_mirror.filter(|_| crate::download::is_github_hosted_url(url));
                 coord
-                    .sync_remote_i18n_packs_into(url, Some(hash), None, self.policy, Some(&packs))
+                    .sync_remote_i18n_packs_into(
+                        url,
+                        Some(hash),
+                        pack_mirror,
+                        self.policy,
+                        Some(&packs),
+                    )
                     .await?;
             }
         }
@@ -656,8 +698,16 @@ pub async fn sync(
     coord: &OperationCoordinator,
     force: bool,
 ) -> Result<CompatibilityFeed, WorkbenchError> {
+    sync_with_mirror(coord, force, None).await
+}
+
+pub async fn sync_with_mirror(
+    coord: &OperationCoordinator,
+    force: bool,
+    mirror_prefix: Option<&str>,
+) -> Result<CompatibilityFeed, WorkbenchError> {
     match Source::for_coordinator(coord)? {
-        Some(source) => source.sync(coord, force).await,
+        Some(source) => source.sync_with_mirror(coord, force, mirror_prefix).await,
         None => Ok(CompatibilityFeed::default()),
     }
 }

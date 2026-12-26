@@ -1,7 +1,6 @@
 import { useFlavor } from "../../app/FlavorContext";
 import type { AllAppsScanReport, ClientCompatibility } from "../../shared/ipc";
-import { maskSensitive, maskUrlOrPathField } from "../../shared/privacy";
-import { useCopyFeedback } from "../../shared/useCopyFeedback";
+import { maskSensitive } from "../../shared/privacy";
 import { ClientBrandLogo, RefreshIcon, ShieldIcon } from "../../ui/Icons";
 import { resolveConfigPluginOption, useAutoInstallPlugin } from "../connections/configPlugin";
 import { toConnectionClient } from "../connections/clientIdentity";
@@ -75,10 +74,12 @@ function PluginSwitch({ app, reason, disabled }: { app: ClientKey; reason?: stri
   const [enabled, remember] = useAutoInstallPlugin(toConnectionClient(app));
   const name = CLIENT_DISPLAY_NAMES[app];
   return (
-    <div>
+    <div className="compatibility-plugin-card">
       <label className="compatibility-plugin-label">
-        <ClientBrandLogo client={app} size={15} />
-        {name}
+        <span className="compatibility-plugin-identity">
+          <ClientBrandLogo client={app} size={16} />
+          <span>{name}</span>
+        </span>
         <input
           type="checkbox"
           role="switch"
@@ -95,11 +96,9 @@ function PluginSwitch({ app, reason, disabled }: { app: ClientKey; reason?: stri
 
 export function ClientCompatibilityPanel({ controller, scan, privacyMode, embedded }: Props) {
   const { flavor } = useFlavor();
-  const { copy, copiedKey } = useCopyFeedback();
   const { report, pending, error, check, disabled } = controller;
   const warning = error || report?.warning;
   const expiry = report?.expiresAt && new Date(report.expiresAt);
-  const managerUrl = report?.managerUrl;
   const card = embedded ? "compatibility-embedded" : "card card-compact";
   const pluginControls = CLIENT_ORDER.flatMap(app => {
     const plugin = resolveConfigPluginOption(toConnectionClient(app), scan, flavor, {});
@@ -132,16 +131,6 @@ export function ClientCompatibilityPanel({ controller, scan, privacyMode, embedd
         {warning && <p className="compatibility-warning" role="status">{maskSensitive(warning, privacyMode)}</p>}
         {!report && !pending && !error && disabled && (
           <p className="inline-tip m-0">请在桌面管理器完成扫描后检查版本兼容性。</p>
-        )}
-        {managerUrl && (
-          <div className="row-wrap inline-tip">
-            管理器更新地址 <span className="mono">{maskUrlOrPathField(managerUrl, privacyMode)}</span>
-            {!privacyMode && (
-              <button className="btn btn-sm" type="button" onClick={() => void copy(managerUrl, managerUrl)}>
-                {copiedKey === managerUrl ? "已复制" : "复制更新地址"}
-              </button>
-            )}
-          </div>
         )}
       </section>
 

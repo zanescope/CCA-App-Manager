@@ -46,8 +46,11 @@ use portal_compat::{embedded, parsed_js, unique};
 const PORTAL_MAIN_CJS: &str = concat!(
     include_str!("../../shared/portal-main-helpers.cjs"),
     "\n",
+    include_str!("portal/models.cjs"),
+    "\n",
     include_str!("portal/main.cjs"),
 );
+mod model_hooks;
 const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
 const MAIN_STUB: &[u8] = b"\"use strict\";\nmodule.exports = {};\n";
@@ -392,7 +395,8 @@ fn probe_archive(
         outdated: expected.as_ref().is_some_and(|wanted| wanted != &config)
             || launcher != next_launcher
             || preload != next_preload
-            || main != PORTAL_MAIN_CJS.as_bytes(),
+            || main != PORTAL_MAIN_CJS.as_bytes()
+            || !model_hooks::changes(parsed, model_hooks::enabled(&config))?.is_empty(),
     })
 }
 
@@ -507,7 +511,9 @@ fn plan_claude_portal_with(
         None
     };
 
-    let already_up_to_date = launcher_next == launcher_orig
+    let hooks = model_hooks::changes(&parsed, model_hooks::enabled(&validated))?;
+    let already_up_to_date = hooks.is_empty()
+        && launcher_next == launcher_orig
         && preload_next == preload_orig
         && existing_main_mod.as_deref() == Some(PORTAL_MAIN_CJS.as_bytes())
         && existing_config.as_deref() == Some(config_bytes.as_slice());
@@ -536,16 +542,21 @@ fn plan_claude_portal_with(
         }
     }
 
+    let mut touched_entries = vec![
+        CLAUDE_LAUNCHER_ENTRY.into(),
+        CLAUDE_MAIN_VIEW_PRELOAD.into(),
+        CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(),
+        CLAUDE_PORTAL_CONFIG_ENTRY.into(),
+    ];
+    for (name, data) in hooks {
+        spec.replace_output(&name, data, sink)?;
+        touched_entries.push(name);
+    }
     Ok(ClaudePortalPatchPlan {
         spec,
         report,
         already_up_to_date,
-        touched_entries: vec![
-            CLAUDE_LAUNCHER_ENTRY.into(),
-            CLAUDE_MAIN_VIEW_PRELOAD.into(),
-            CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(),
-            CLAUDE_PORTAL_CONFIG_ENTRY.into(),
-        ],
+        touched_entries,
     })
 }
 
@@ -611,13 +622,19 @@ pub fn plan_claude_portal_strip_file(
             .as_deref()
             == Some(EMPTY_CONFIG);
 
-    let already_up_to_date = launcher_next == launcher_orig
+    let hooks = model_hooks::changes(&parsed, false)?;
+    let already_up_to_date = hooks.is_empty()
+        && launcher_next == launcher_orig
         && preload_next == preload_orig
         && (!main_mod_exists || main_mod_is_stub)
         && (!cfg_exists || cfg_is_empty);
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
     let mut touched = Vec::new();
+    for (name, data) in hooks {
+        spec.replace_output(&name, data, sink)?;
+        touched.push(name);
+    }
     if launcher_next != launcher_orig {
         spec.replace_output(CLAUDE_LAUNCHER_ENTRY, launcher_next.into_bytes(), sink)?;
         touched.push(CLAUDE_LAUNCHER_ENTRY.into());

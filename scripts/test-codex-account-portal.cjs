@@ -106,7 +106,7 @@ test('Codex account portal masks native results before and after probes and rech
 
 // Run the installed-policy branch without touching the real privacy preference,
 // an executable, a live client, or any network endpoint.
-async function savedBalanceMainFixture(home, fileSystem) {
+async function savedBalanceMainFixture(home, fileSystem, catalog) {
   const source = loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
   const bytes = Buffer.from('fixture native addon');
   const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
@@ -118,6 +118,7 @@ async function savedBalanceMainFixture(home, fileSystem) {
   let handler;
   const mocks = {
     electron: {
+      ...catalog?.electron,
       BrowserWindow: { fromWebContents: () => ({}) },
       ipcMain: { handle: (_, fn) => { handler = fn; } },
     },
@@ -157,19 +158,292 @@ async function savedBalanceMainFixture(home, fileSystem) {
     'node:http': {}, 'node:https': {}, 'node:dns': {},
   };
   const module = { exports: {} };
+  if (catalog?.windows) {
+    mocks[path.join('resources','native','windows-account.node')] = catalog.windows;
+    Object.defineProperty(mocks.electron,'safeStorage',{get(){throw Error('Electron binding not linked');}});
+  }
   vm.runInNewContext(source, {
     module, Buffer, TextDecoder, URL, AbortSignal, Date: { now: () => state.now }, performance: { now: () => state.now },
-    setTimeout, clearTimeout,
-    process: { platform: 'win32', env: { LOCALAPPDATA: home ? path.dirname(home) : 'C:\\fixture', CODEX_HOME: home } },
+    setTimeout, clearTimeout, fetch:catalog?.request,
+    process: { platform: 'win32', resourcesPath:catalog?.windows && 'resources', env: { LOCALAPPDATA: home ? path.dirname(home) : 'C:\\fixture', CODEX_HOME: home } },
     require: id => mocks[id] ?? (['node:crypto', 'node:path', 'node:net'].includes(id) ? require(id) : assert.fail(id)),
   });
+  state.local = catalog?.local;
   module.exports.install(() => state.local ?? null, {
     validation: 'https://api.fixture.test/v1/models', balance: 'https://api.fixture.test/balance',
+    ...(catalog && {brandName:'LampAPI', validation:'https://lampapi.com/v1/models', balance:'https://lampapi.com/balance'}),
     balanceHelper: [exe, digest],
   });
   const read = (...extra) => handler(event, 'saved-balance', ...extra);
-  return { calls, exe, state, read, handler, event };
+  return { calls, exe, state, read, handler, event, installModelHost:module.exports.installModelHost };
 }
+
+test('split Codex uses the local host queue and encrypted user storage across partial outages',async t=>{
+  const fs=require('node:fs');
+  const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cca-split-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const keys=['test-primary','test-second','test-third'];
+  const ids=['gpt-6.3-astra','gemini-4-neon','claude-fable-5-2'];
+  const config={model_provider:'cca_managed',model:ids[0],model_providers:{cca_managed:{
+    base_url:'https://lampapi.com/v1',wire_api:'responses',requires_openai_auth:false,experimental_bearer_token:keys[0]}}};
+  let failed=-1;
+  async function boot(){
+    class Desktop { prepareRequest() {} }
+    const desktop=new Desktop(), foreign=new Desktop();
+    const local={desktop,isLocal:true,getConnectionState:()=> 'connected',sendAppServerRequest:async()=>({config})};
+    const windows={protectUserData: async b=>Buffer.from(b).reverse(),unprotectUserData: async b=>Buffer.from(b).reverse()};
+    const request=async(_,init)=>{
+      const index=keys.indexOf(init.headers.Authorization.slice(7));
+      if(index===failed)return new Response(null,{status:403});
+      return Response.json({data:[{id:ids[index]},{id:ids[0]}]});
+    };
+    const {handler,event,installModelHost}=await savedBalanceMainFixture(null,fs,{
+      local,windows,electron:{app:{getPath:()=>dir},safeStorage:{}},request});
+    assert.equal(foreign.ccaModelReady,undefined);
+    assert.equal(Object.hasOwn(desktop,'ccaModelReady'),false);
+    const host={threadStartPreparation:{prepare:r=>r},clientRequestQueue:{options:{}},routeIncomingMessage:r=>r,
+      sendInternalRequest:async req=>req.method==='model/list'?{result:{data:[]}}:host.threadStartPreparation.prepare(req)};
+    installModelHost(host,{ccaModelReady:async()=>desktop.ccaModelReady(),ccaModelCatalog:async listOnly=>{
+      const data=await desktop.ccaModelCatalog(listOnly);
+      if(listOnly)for(const key of keys)assert.ok(!JSON.stringify(data).includes(key));
+      return structuredClone(data);
+    }});
+    const list=async()=>(await host.sendInternalRequest({method:'model/list',params:{}})).result.data.map(r=>r.model);
+    const start=model=>host.sendInternalRequest({method:'thread/start',id:model,params:{model}});
+    return {list,start,groups:input=>handler(event,'groups',input)};
+  }
+  let app=await boot();
+  let state=await app.groups({op:'status'});
+  for(const key of keys.slice(1)){
+    state=await app.groups({op:'add',key,revision:state.revision});
+    assert.equal(state.changed,true);
+  }
+  assert.deepEqual(Array.from(await app.list()),[ids[0]]);
+  for(const f of fs.readdirSync(dir))for(const key of keys)assert.ok(!fs.readFileSync(path.join(dir,f)).includes(key));
+  for(failed of [1,0,-1]){
+    app=await boot();
+    assert.deepEqual(Array.from(await app.list()),ids.filter((_,i)=>i!==failed));
+    if(failed>=0)await assert.rejects(app.start(ids[failed]),/密钥/);
+    const selected=await app.start(ids[2]);
+    assert.equal(selected.params.config.model_providers.cca_managed.experimental_bearer_token,keys[2]);
+  }
+});
+
+test('Codex native thread preparation binds grouped keys, limits and effort per session',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'cca-cx-groups-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const primary='mock-primary',secondary='mock-secondary';
+  const config={model:'gpt-6.3-astra',model_provider:'cca_managed',model_reasoning_effort:'xhigh',
+    model_providers:{cca_managed:{base_url:'https://lampapi.com/v1',wire_api:'responses',
+      requires_openai_auth:false,experimental_bearer_token:primary}}};
+  const electron={app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,
+    encryptString:s=>Buffer.from([...s].reverse().join('')),decryptString:b=>[...b.toString()].reverse().join('')}};
+  const requests=[];
+  async function request(url,init){
+    requests.push(init.headers.Authorization);
+    return Response.json({data:init.headers.Authorization==='Bearer '+primary
+      ? [{id:config.model,context_window:1000000,reasoning_efforts:['low','xhigh']}]
+      : [{id:'gemini-4-pro',context_window:128000,reasoning_efforts:['low','medium']},
+          {id:'gemini-4.1-pro'},{id:'gemini-4-mini',context_window:64000},{id:config.model,context_window:8000}]});
+  }
+  async function boot(){
+    const local={
+      getConnectionState:()=> 'connected',
+      sendAppServerRequest:async method=>method==='thread/read' ?
+        {thread:{modelProvider:'cca_managed',model:'gemini-4-pro'}} : {config:structuredClone(config)},
+      threadStartPreparation:{prepare:r=>r},
+      clientRequestQueue:{options:{prepareDesktopRequest:r=>r}},
+      routeIncomingMessage:r=>r,
+      sendInternalRequest:async req=>req.method==='model/list'?{result:{data:[]}}:local.threadStartPreparation.prepare(req),
+    };
+    const {handler,event,state}=await savedBalanceMainFixture(null,require('node:fs'),{local,electron,request});
+    return {local,state,groups:input=>handler(event,'groups',input)};
+  }
+  const first=await boot();
+  const list=async local=>(await local.sendInternalRequest({method:'model/list',params:{}})).result.data;
+  assert.equal((await list(first.local)).length,1);
+  const {revision}=await first.groups({op:'status'});
+  assert.match((await first.groups({op:'add',key:primary,revision})).error,/已添加/);
+  const saved=await first.groups({op:'add',key:secondary,revision});
+  assert.ok(saved.changed);
+  assert.match((await first.groups({op:'remove',index:0,revision})).error,/变化/);
+  assert.equal((await list(first.local)).length,1);
+  assert.ok(!JSON.stringify(saved).includes(secondary));
+  const {local,state,groups}=await boot();
+  const rows=await list(local);
+  assert.equal(rows.length,4);
+  assert.ok(!JSON.stringify(rows).includes(secondary));
+  const req=(id,model)=>({method:'thread/start',id,params:{model,config:{test_flag:true}}});
+  await assert.rejects(local.clientRequestQueue.options.prepareDesktopRequest(req(11,null),true),/选定模型/);
+  const foreign = {...req(12,'gemini-4-pro'),params:{modelProvider:'openai',model:'gemini-4-pro'}};
+  assert.equal(await local.sendInternalRequest(foreign),foreign);
+  const limited=req(13,'gemini-4-pro');
+  limited.params.config.model_context_window=64000;
+  assert.equal((await local.sendInternalRequest(limited)).params.config.model_context_window,64000);
+  const a=req(1,config.model), b=req(2,'gemini-4.1-pro');
+  const [one,two]=await Promise.all([local.sendInternalRequest(a),
+    local.clientRequestQueue.options.prepareDesktopRequest(b).then(r=>local.threadStartPreparation.prepare(r))]);
+  assert.equal(one.params.config.model_context_window,1000000);
+  assert.equal(one.params.config.model_providers,undefined);
+  assert.equal(two.params.config.model_providers.cca_managed.experimental_bearer_token,secondary);
+  assert.equal(two.params.config.model_context_window,128000);
+  assert.equal(two.params.config.model_reasoning_effort,'medium');
+  assert.equal(two.params.config.test_flag,true);
+  assert.deepEqual(b,req(2,'gemini-4.1-pro'));
+  assert.equal(config.model_providers.cca_managed.experimental_bearer_token,primary);
+  for (const id of [2,1]) local.routeIncomingMessage({id,result:{thread:{id:'thread-'+id}}});
+  const turn=(id,model)=>local.sendInternalRequest({id:10+id,method:'turn/start',params:{threadId:'thread-'+id,model,effort:'xhigh'}});
+  assert.equal((await turn(2,'gemini-4-pro')).params.effort,'medium');
+  await assert.rejects(turn(2,config.model),/请等待/);
+  await assert.rejects(turn(2,'gemini-4-mini'),/请等待/);
+  assert.equal((await turn(1,config.model)).params.effort,'xhigh');
+  const resume={method:'thread/resume',id:9,params:{threadId:'thread-2',model:'gemini-4-pro'}};
+  assert.equal((await local.sendInternalRequest(resume)).params.config.model_providers.cca_managed.experimental_bearer_token,secondary);
+  assert.equal(requests.length,4);
+  const reopened=await boot();
+  const resumed=await reopened.local.sendInternalRequest({...resume,params:{threadId:'thread-2'}});
+  assert.equal(resumed.params.model,'gemini-4-pro');
+  assert.equal(resumed.params.config.model_providers.cca_managed.experimental_bearer_token,secondary);
+  assert.equal(resumed.params.config.model_context_window,128000);
+  state.hidden=true;
+  assert.equal(await groups({op:'status'}),undefined);
+  state.hidden=false;
+  assert.ok((await groups({op:'remove',index:0,revision:saved.revision})).changed);
+  assert.equal((await list((await boot()).local)).length,1);
+});
+
+test('Codex handoff compacts on the old credential before resuming the same thread',async t=>{
+  const src=loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
+  const create=new Function('require','module',src+';return createThreadHandoff;')(id=>id==='electron'?{}:require(id),{});
+  const prior={model:'gpt-5',context:1000000,key:'alpha'},target={model:'gemini-4-pro',context:128000,key:'beta'};
+  const catalog={complete:true,revision:'revision',routes:new Map([prior,target].map(r=>[r.model,r]))};
+  const threadId='native-thread';
+  for (const mode of ['ok','error','cancel','timeout','still-large','wrong-turn','active','pending','changed',
+    'wrong-id','wrong-model','missing-unload','failed-resume','failed-recovery','concurrent',
+    'other-usage','no-usage','overlap']) {
+    await t.test(mode,async()=>{
+      const steps=[];
+      let bound=prior;
+      const thread=()=>({id:threadId,model:bound.model,modelProvider:'cca_managed',path:'same.jsonl',ephemeral:false,
+        status:{type:mode==='active'?'active':'idle'}});
+      const notify=(method,fields)=>handoff.observe({method,params:{threadId,...fields}});
+      const usage=(n,turnId='before')=>notify('thread/tokenUsage/updated',{turnId,tokenUsage:{last:{totalTokens:n}}});
+      const handoff=create({
+        timeout:40,fingerprint:v=>v,readCatalog:async()=>mode==='changed'?{...catalog,revision:'new'}:catalog,
+        rpc:async(method,{threadId:id})=>{
+          assert.equal(id,threadId);
+          if (method==='thread/read') return {thread:thread()};
+          if (method==='thread/unsubscribe') {steps.push('release');return {status:'unsubscribed'};}
+          if (method==='thread/compact/start') {
+            steps.push('compact-'+bound.key);
+            notify('turn/started',{turn:{id:'compact'}});
+            if (mode==='timeout') return {};
+            if (mode==='error') throw Error();
+            if (mode==='overlap') notify('turn/started',{turn:{id:'other'}});
+            if (mode!=='no-usage') usage(mode==='still-large'?200000:32000,mode==='other-usage'?'other':'compact');
+            notify('item/completed',{turnId:mode==='wrong-turn'?'other':'compact',item:{type:'contextCompaction'}});
+            notify('turn/completed',{turn:{id:'compact',status:mode==='cancel'?'interrupted':'completed'}});
+            return {};
+          }
+          return {data:mode==='pending'?[{}]:[]};
+        },
+        resume:async(id,binding,route)=>{
+          steps.push('resume-'+route.key);
+          if (mode==='failed-recovery' || (mode==='failed-resume' && binding===target)) throw Error();
+          bound=binding;
+          if (mode!=='missing-unload') notify('thread/status/changed',{status:{type:'notLoaded'}});
+          const result={thread:thread(),model:route.model,modelProvider:'cca_managed'};
+          if (mode==='wrong-id' && bound===target) result.thread.id='wrong';
+          if (mode==='wrong-model' && bound===target) result.model='wrong';
+          return result;
+        },
+      });
+      usage(287000);
+      const run=()=>handoff.switchTo(threadId,prior,target,catalog);
+      const first=run();
+      if(mode==='concurrent') await assert.rejects(run(),/等待/);
+      if (mode==='ok'||mode==='concurrent') {
+        await first;
+        assert.deepEqual(steps,['compact-alpha','release','resume-beta']);
+      } else {
+        const uncertain=['failed-recovery','missing-unload'].includes(mode);
+        await assert.rejects(first,uncertain?/未确认/:/压缩|请等待|变化|已恢复/);
+        assert.equal(handoff.uncertain.has(threadId),uncertain);
+        assert.equal(bound,prior);
+        if (!['failed-recovery','failed-resume','wrong-id','wrong-model','missing-unload'].includes(mode))
+          assert.ok(!steps.includes('release'));
+        else assert.equal(steps.at(-1),'resume-alpha');
+      }
+      assert.equal(handoff.busy(threadId),false);
+    });
+  }
+});
+
+test('Codex native model/list scopes both request paths to the current managed credential',async()=>{
+  const native = {id:7,result:{data:[{model:'gpt-5',displayName:'Native GPT',isDefault:true}],nextCursor:null}};
+  const provider = {base_url:'https://lampapi.com/v1',wire_api:'responses',requires_openai_auth:false,
+    experimental_bearer_token:'fixture-A'};
+  const config = {model:'gemini-4-carbon',model_provider:'cca_managed',model_providers:{cca_managed:provider}};
+  const calls = [], pending = new Map();
+  let response = native, duringRead;
+  const local = {
+    getConnectionState:()=> 'connected',
+    sendAppServerRequest:async method=>{assert.equal(method,'config/read');return {config:structuredClone(config)};},
+    sendInternalRequest:async()=>response,
+    clientRequestQueue:{
+      enqueueDestination(dest,request,prewarm,schedule,options){
+        pending.set(String(request.id),{request,method:request.method,...options});
+      },
+      get:id=>pending.get(id),
+    },
+    routeIncomingMessage:msg=>msg,
+  };
+  const request = async (url,init)=>{
+    calls.push([url,init.headers.Authorization,init.redirect]);
+    duringRead?.();
+    const ids = ['gpt-5','gemini-4-carbon','claude-opus-5-6','gpt-5','gpt-5-image','codex-auto-review',
+      'gpt-5-realtime','gpt-6.3-astra','gpt-5/invalid','gemini-4-embedding'];
+    return Response.json({data:ids.map(id=>({id,reasoning_efforts:['high','bad','low']}))});
+  };
+  const {state} = await savedBalanceMainFixture(null,null,{local,request});
+  const req = {method:'model/list',id:7,params:{}};
+  const list = (params={})=>local.sendInternalRequest({...req,params});
+  const rows = structuredClone((await list()).result.data);
+  assert.deepEqual(rows.map(row=>row.model),['gpt-5','gemini-4-carbon','claude-opus-5-6','gpt-6.3-astra']);
+  assert.deepEqual(rows.filter(row=>row.isDefault).map(row=>row.model),[config.model]);
+  assert.equal(rows[0].displayName,'Native GPT');
+  assert.deepEqual(rows[1].supportedReasoningEfforts.map(v=>v.reasoningEffort),['low','high']);
+  assert.equal(native.result.data[0].isDefault,true);
+  let release;
+  const barrier = new Promise(resolve=>{release=resolve;});
+  local.clientRequestQueue.enqueueDestination({},req,false,{}, {dispatchBarrier:barrier});
+  assert.equal(pending.get('7').request,req);
+  assert.equal(local.routeIncomingMessage(native),native);
+  release();
+  await pending.get('7').dispatchBarrier;
+  assert.deepEqual(structuredClone(local.routeIncomingMessage(native).result.data),rows);
+  pending.get('7').request = {...req};
+  assert.equal(local.routeIncomingMessage(native),native);
+  assert.equal(await list({limit:1}),native);
+  assert.deepEqual(calls,[['https://lampapi.com/v1/models','Bearer fixture-A','error']]);
+  state.now += 300001;
+  assert.equal(await list({cursor:'p2'}),native);
+  assert.equal(await list({modelProvider:'openai'}),native);
+  response = {id:7,error:{message:'offline'}};
+  assert.equal(await list(),response);
+  response = native;
+  state.hidden = true;
+  assert.equal(await list(),native);
+  state.hidden = false;
+  config.model_provider = 'openai';
+  assert.equal(await list(),native);
+  config.model_provider = 'cca_managed';
+  assert.equal(calls.length,1);
+  duringRead = ()=>{provider.experimental_bearer_token='fixture-B';};
+  assert.equal(await list(),native);
+  assert.equal((await list()).result.data.length,4);
+  assert.equal(calls.at(-1)[1],'Bearer fixture-B');
+});
 
 test('Codex tags only the first real attempt and keeps the native operation fixed', async () => {
   const { state, read, calls, exe } = await savedBalanceMainFixture();
@@ -1254,29 +1528,32 @@ test('Codex can confirm the return to Official with a missing or invalid gateway
   }
 });
 
-test('Codex fails closed on rejected details without claiming missing credentials or losing fallback links', async t => {
+test('Codex omits the legacy homepage and keeps all three links when credentials are missing or invalid', async t => {
   const { find, open, click, replies } = await codexMenuFixture(t, {
     initial: {
       status: { status: 'ready', from: 'Provider' },
       account: { mode: 'provider', keyStatus: 'missing', homepageAvailable: true, hidden: true },
       display: { active: false, hidden: true },
     },
-    webActions: [['homepage', '首页'], ['balance', '充值']],
+    webActions: [['homepage', '首页'], ['balance', '充值'], ['usage', '使用记录对账'], ['keys', 'API 密钥与分组']],
   });
   open();
   await wait(10);
   const homepage = '[data-cca-codex-action="homepage"]';
   assert.equal(find(homepage), null);
   assert.ok(find('[data-cca-codex-action="balance"]'));
-  assert.match(find('.error-line').textContent, /账户详情.*已隐藏/);
-  assert.doesNotMatch(find('.row .val').textContent, /密钥未配置/);
+  assert.equal(find('.row .val').textContent, 'Fixture 网关（不可用）');
+  replies.account = { ...replies.account, keyStatus: 'invalid' };
   replies.display = { active: true, hidden: true };
   click('.actions .refresh');
   await wait(10);
   assert.equal(find('.row .val').textContent, 'Fixture 网关（不可用）');
   assert.equal(find('.badge').textContent, '密钥无效');
   assert.equal(find('.actions button:first-child').disabled, false);
-  assert.ok(find(homepage));
+  assert.equal(find(homepage), null);
+  assert.ok(find('[data-cca-codex-action="usage"]'));
+  assert.ok(find('[data-cca-codex-action="keys"]'));
+  assert.equal(find('.panel').style.height, '233px');
   assert.equal(find('.error-line').textContent, '');
 });
 

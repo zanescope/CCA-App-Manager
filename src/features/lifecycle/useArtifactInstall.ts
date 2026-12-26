@@ -35,10 +35,12 @@ import {
   evaluateCatalogEntry,
   type CatalogInstallMode,
   findCatalogEntry,
+  findCachedCatalogArtifact,
   hasNoClientUpdate,
   isCurrentHostPlatform,
   matchesCatalogDownload,
   mismatchedCodexVersion,
+  verifiedActualCodexInstall,
   VERSION_MISMATCH_LABEL,
   NO_UPDATE_LABEL,
   normalizePathForCompare,
@@ -642,6 +644,137 @@ export function useArtifactInstall(deps: {
     }
   }
 
+  async function handleInstallActualCodexArtifact(params: {
+    catalog: string;
+    manifestSha256: string;
+    entry: CatalogArtifactSummary;
+    actualVersion: string;
+    installMode?: "portable" | "system";
+    selectedSourceUrl?: string | null;
+    mirrorPrefix?: string | null;
+    manualNode?: boolean;
+  }) {
+    if (!catalog.activeDownloadSource || !catalog.isCurrentCatalog(params, params.entry)) return;
+    const sourceGen = catalog.sourceGeneration.current;
+    const stillCurrent = () =>
+      sourceGen === catalog.sourceGeneration.current &&
+      unchanged("codex") &&
+      catalog.isCurrentCatalog(params, params.entry);
+    const scopeOpt = { scope: "codex" as const };
+    setAcceptUnverifiedUpgrade(false);
+    beginBusy("codex");
+    try {
+      const mode = params.installMode ?? defaultInstallMode(params.entry);
+      if (!stillCurrent()) return;
+      const restriction = isCurrentHostPlatform(scan, params.entry.platform) &&
+        installRestriction(scan, "codex", mode);
+      if (restriction) {
+        setStatusMessage(restriction, scopeOpt);
+        return;
+      }
+      const result = await tasks.track(
+        {
+          sourceId: catalog.activeDownloadSource.id,
+          manualNode: params.manualNode,
+          mode,
+          installation: installationKey(scan, "codex"),
+        },
+        params.entry,
+        {
+          catalog: params.catalog,
+          manifestSha256: params.manifestSha256,
+          appId: params.entry.id,
+          version: params.entry.version,
+          platform: params.entry.platform,
+          selectedSourceUrl: params.selectedSourceUrl ?? null,
+          mirrorPrefix: params.mirrorPrefix ?? null,
+          exportToDownloads: true,
+        },
+        catalog.autoRoute && !params.manualNode,
+        catalog.allDownloadSources,
+        stillCurrent,
+        (message) => setStatusMessage(message, scopeOpt),
+      );
+      if (!result || !stillCurrent()) return;
+      if (!matchesCatalogDownload(params.entry, result)) {
+        throw new Error("下载结果与所选清单条目不一致，请重新拉取清单。");
+      }
+      const key = catalogItemKey(result.appId, result.version, result.platform);
+      catalog.setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
+      void catalog.refreshCachedArtifacts();
+
+      const cached = findCachedCatalogArtifact(params.entry, latest.current.catalog.cacheSnapshot.current);
+      const actual = verifiedActualCodexInstall(params.entry, latest.current.scan, mode, cached, result);
+      if (!actual || actual.targetVersion !== params.actualVersion) {
+        setStatusMessage("包内实测版本已变化或不高于本机版本，已停止安装。", {
+          ...scopeOpt,
+          level: "warning",
+        });
+        return;
+      }
+      const installStillAllowed = () => {
+        if (!stillCurrent()) return false;
+        const latestCached = findCachedCatalogArtifact(
+          params.entry,
+          latest.current.catalog.cacheSnapshot.current,
+        );
+        const rechecked = verifiedActualCodexInstall(
+          params.entry,
+          latest.current.scan,
+          mode,
+          latestCached,
+          result,
+        );
+        return Boolean(rechecked && rechecked.targetVersion === params.actualVersion);
+      };
+      if (mode !== "portable") {
+        await installCodexOffline(
+          installStillAllowed,
+          { ...params.entry, version: actual.targetVersion },
+          result,
+        );
+        return;
+      }
+      const expectedInstallRoot = selectedRoot("codex", "portable");
+      const destination =
+        expectedInstallRoot ?? (params.installMode === "portable" ? undefined : catalogPortableDestination());
+      if (destination === null) return;
+      const applyCodexArchive = async () => {
+        if (!installStillAllowed()) return;
+        await applyPortableArchive({
+          archivePath: result.verifiedPath,
+          destRoot: destination,
+          expectedInstallRoot,
+          expectedSha256: result.sha256,
+          catalogVersion: actual.targetVersion,
+        });
+      };
+      try {
+        await applyCodexArchive();
+      } catch (err) {
+        if (
+          maybePromptProcessClose(err, {
+            client: "codex",
+            installRoot: destination ?? null,
+            actionLabel: scan?.codex.detected ? "更新" : "安装",
+            failurePrefix: "按实测版本安装 Codex 失败",
+            busyKey: "step1:Install:codex",
+            isCurrent: installStillAllowed,
+            retry: applyCodexArchive,
+          })
+        ) {
+          return;
+        }
+        throw err;
+      }
+    } catch (err) {
+      if (!stillCurrent()) return;
+      setStatusMessage(formatFailureBanner("按实测版本安装 Codex 失败", err), scopeOpt);
+    } finally {
+      endBusy("codex");
+    }
+  }
+
   /**
    * One-click serial flow for Step 1:
    * fetch_catalog_manifest -> match host platform entry -> download_and_stage_catalog_artifact
@@ -901,12 +1034,17 @@ export function useArtifactInstall(deps: {
     },
     lastInstallResult,
     handleClaudeRuntime: runtime.handleClaudeRuntime,
+    claudeRuntimeDialogOpen: runtime.claudeRuntimeDialogOpen,
+    claudeRuntimeNotice: runtime.claudeRuntimeNotice,
+    openClaudeRuntimeDialog: runtime.openClaudeRuntimeDialog,
+    closeClaudeRuntimeDialog: runtime.closeClaudeRuntimeDialog,
     handleCodexPortableClone: (root: string | null) => preparePortable("codex", root),
     handleClaudePortableUpdate,
     handleClaudePortableClone: (root: string | null) => preparePortable("claude", root),
     handleImportCodexArchive,
     handleDownloadCatalogArtifact,
     handleInstallOrUpdateCatalogArtifact,
+    handleInstallActualCodexArtifact,
     handleOneClickInstallClient,
     downloadTasks: { paused: tasks.paused, discard: tasks.discard, refresh: tasks.refresh, resumeRestriction, resumeDownload },
     handleUpdateClient: handleOneClickInstallClient,

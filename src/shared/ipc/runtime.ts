@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { IpcCommands } from "./generated";
 
 export const REPOSITORY_URL = "https://github.com/zanescope/CCA-App-Manager";
+export const MANAGER_RELEASES_URL = `${REPOSITORY_URL}/releases`;
 
 const previewPrivacyKey = "cca.browser-preview.privacy";
 
@@ -27,9 +28,66 @@ export function reconcileClientCompatibility(
     forceSync?: boolean;
     autoRestore?: boolean;
     syncEnabled?: boolean;
+    mirrorPrefix?: string | null;
   } = {},
 ) {
   return invokeCommand("reconcile_client_compatibility", options);
+}
+
+export async function getManagerVersion() {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: "1.0.0",
+      platform: "windows-x64",
+      defaultReleasePageUrl: MANAGER_RELEASES_URL,
+      defaultUpdateUrl: MANAGER_RELEASES_URL,
+    };
+  }
+  return invokeCommand("get_manager_version");
+}
+
+export async function checkManagerUpdate(
+  updateUrl?: string | null,
+  mirrorPrefix?: string | null,
+) {
+  return invokeCommand("check_manager_update", {
+    updateUrl: updateUrl?.trim() ? updateUrl.trim() : null,
+    mirrorPrefix: mirrorPrefix?.trim() ? mirrorPrefix.trim() : null,
+  });
+}
+
+export async function downloadManagerUpdate(params: {
+  downloadUrl: string;
+  fileName: string;
+  expectedSizeBytes: number;
+  expectedSha256: string;
+  mirrorPrefix?: string | null;
+}) {
+  return invokeCommand("download_manager_update", {
+    downloadUrl: params.downloadUrl,
+    fileName: params.fileName,
+    expectedSizeBytes: params.expectedSizeBytes,
+    expectedSha256: params.expectedSha256,
+    mirrorPrefix: params.mirrorPrefix?.trim() ? params.mirrorPrefix.trim() : null,
+  });
+}
+
+export async function launchManagerInstaller(fileName: string, expectedSha256: string) {
+  return invokeCommand("launch_manager_installer", {
+    fileName,
+    expectedSha256,
+  });
+}
+
+export async function openManagerReleaseUrl(url?: string | null): Promise<void> {
+  const target = url?.trim() || MANAGER_RELEASES_URL;
+  if (!isTauriRuntime()) {
+    if (typeof window !== "undefined") {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+    return;
+  }
+  await invokeCommand("open_manager_release_url", { url: target });
 }
 
 export async function openBrandSupportLink(id: string): Promise<void> {

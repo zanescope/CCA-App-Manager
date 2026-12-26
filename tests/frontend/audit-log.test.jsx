@@ -95,3 +95,39 @@ test("the dock only constrains the workspace while the mounted logs tab is activ
   await render(true);
   expect(container.querySelector(".advanced-logs .audit-records")).toBe(records);
 });
+
+test("audit log panel supports two-step clear confirmation and disables clear when empty", async () => {
+  const onClearAuditLogs = vi.fn().mockResolvedValue(undefined);
+  const renderPanel = (rows) =>
+    act(async () =>
+      root.render(
+        <BusyProvider>
+          <AuditLogPanel
+            auditLogs={rows}
+            privacyMode={false}
+            onExportAuditLogs={vi.fn()}
+            onCollectDiagnostics={vi.fn()}
+            onClearAuditLogs={onClearAuditLogs}
+          />
+        </BusyProvider>,
+      ),
+    );
+
+  await renderPanel(auditLogs.slice(0, 2));
+  const findBtn = (label) =>
+    [...container.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+
+  expect(findBtn("清理记录").disabled).toBe(false);
+  await act(async () => findBtn("清理记录").click());
+  expect(findBtn("确认清理")).toBeTruthy();
+  expect(findBtn("取消")).toBeTruthy();
+  await act(async () => findBtn("取消").click());
+  expect(onClearAuditLogs).not.toHaveBeenCalled();
+
+  await act(async () => findBtn("清理记录").click());
+  await act(async () => findBtn("确认清理").click());
+  expect(onClearAuditLogs).toHaveBeenCalledTimes(1);
+
+  await renderPanel([]);
+  expect(findBtn("清理记录").disabled).toBe(true);
+});

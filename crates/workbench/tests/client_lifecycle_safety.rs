@@ -782,3 +782,86 @@ fn fresh_traditional_menu_control() {
         .unwrap()
         .contains("新增對話"));
 }
+
+#[test]
+fn codex_msix_install_and_store_clone_ignore_sandbox_service_and_external_cli() {
+    use std::path::PathBuf;
+    use workbench::process_guard::{
+        check_codex_msix_processes_with_probe, is_windowsapps_packaged_service_process,
+        is_windowsapps_store_client_process, ActiveProcessInfo, ProcessProbe,
+    };
+
+    struct PathProbe(Vec<ActiveProcessInfo>);
+    impl ProcessProbe for PathProbe {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(self.0.iter().map(|p| p.name.clone()).collect())
+        }
+        fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (c, src, dest) = fixture(dir.path());
+    let store_root = PathBuf::from(
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0",
+    );
+    let sandbox_svc = ActiveProcessInfo {
+        name: "codex-windows-sandbox-service.exe".into(),
+        executable_path: Some(store_root.join(r"app\resources\codex-windows-sandbox-service.exe")),
+    };
+    let cli = ActiveProcessInfo {
+        name: "codex.exe".into(),
+        executable_path: Some(PathBuf::from(
+            r"C:\Users\Administrator\AppData\Roaming\npm\node_modules\@openai\codex\vendor\codex.exe",
+        )),
+    };
+    let portable_gui = ActiveProcessInfo {
+        name: "ChatGPT.exe".into(),
+        executable_path: Some(dest.join("ChatGPT.exe")),
+    };
+    let store_gui = ActiveProcessInfo {
+        name: "ChatGPT.exe".into(),
+        executable_path: Some(store_root.join(r"app\ChatGPT.exe")),
+    };
+
+    assert!(is_windowsapps_packaged_service_process(
+        "codex",
+        &sandbox_svc
+    ));
+    assert!(is_windowsapps_store_client_process(
+        "codex",
+        store_gui.executable_path.as_deref().unwrap()
+    ));
+    assert!(!is_windowsapps_store_client_process(
+        "codex",
+        cli.executable_path.as_deref().unwrap()
+    ));
+
+    let non_conflicting = PathProbe(vec![sandbox_svc.clone(), cli, portable_gui]);
+    assert!(!check_codex_msix_processes_with_probe(None, &non_conflicting).blocking);
+
+    build_synthetic_codex_install(&src.join("app"), "4.0.0", CODEX_SYNTHETIC_MAIN_JS);
+    let d = drv(None, Some(pkg(&src, "4.0.0")));
+    let res = c
+        .upgrade_codex_msix_store_with_driver(
+            &offline_package(dir.path(), "4.0.0.0"),
+            &d,
+            &non_conflicting,
+        )
+        .unwrap();
+    assert_eq!(res.method, CodexStoreUpgradeMethod::MirrorMsixAppx);
+    assert_eq!(*d.appx_calls.lock().unwrap(), 1);
+
+    let conflicting = PathProbe(vec![sandbox_svc, store_gui]);
+    let blocked_drv = drv(None, Some(pkg(&src, "4.0.0")));
+    let err = c
+        .upgrade_codex_msix_store_with_driver(
+            &offline_package(dir.path(), "4.0.0.0"),
+            &blocked_drv,
+            &conflicting,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, workbench::ErrorCode::ProcessRunning);
+    assert_eq!(*blocked_drv.appx_calls.lock().unwrap(), 0);
+}

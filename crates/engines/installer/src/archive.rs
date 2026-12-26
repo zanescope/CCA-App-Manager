@@ -52,6 +52,7 @@ pub struct MsixManifestIdentity {
     pub publisher: Option<String>,
     pub has_blockmap: bool,
     pub has_signature: bool,
+    pub requires_admin_install: bool,
 }
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -60,6 +61,7 @@ struct AppxIdentity {
     name: Option<String>,
     version: String,
     publisher: Option<String>,
+    requires_admin_install: bool,
 }
 
 fn parse_appx_manifest_identity(xml: &str) -> Result<AppxIdentity> {
@@ -85,11 +87,26 @@ fn parse_appx_manifest_identity(xml: &str) -> Result<AppxIdentity> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let requires_admin_install = doc.descendants().any(|node| {
+        (node.has_tag_name("Capability")
+            && node.attribute("Name").is_some_and(|n| {
+                let n = n.trim();
+                n.eq_ignore_ascii_case("packagedServices")
+                    || n.eq_ignore_ascii_case("localSystemServices")
+            }))
+            || (node.has_tag_name("Extension")
+                && node.attribute("Category").is_some_and(|c| {
+                    let c = c.trim();
+                    c.eq_ignore_ascii_case("windows.service")
+                        || c.eq_ignore_ascii_case("windows.driver")
+                }))
+    });
     Ok(AppxIdentity {
         name: attr("Name"),
         version: attr("Version")
             .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Version 属性"))?,
         publisher: attr("Publisher"),
+        requires_admin_install,
     })
 }
 
@@ -228,6 +245,7 @@ fn inspect_msix(
         publisher: identity.publisher,
         has_blockmap,
         has_signature,
+        requires_admin_install: identity.requires_admin_install,
     })
 }
 
@@ -1138,6 +1156,35 @@ mod tests {
         );
         assert!(id.has_blockmap);
         assert!(id.has_signature);
+        assert!(!id.requires_admin_install);
+
+        let mut elevated_files = files.clone();
+        elevated_files.insert(
+            "AppxManifest.xml".into(),
+            br#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6">
+  <Identity Name="OpenAI.Codex" Version="26.1212.5555.0" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" />
+  <Applications>
+    <Application Id="App" Executable="app\ChatGPT.exe">
+      <Extensions>
+        <desktop6:Extension Category="windows.service" Executable="app\resources\codex-windows-sandbox-service.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop6:Service Name="CodexSandboxService.OpenAI.Codex" StartupType="auto" StartAccount="localSystem" />
+        </desktop6:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="packagedServices" />
+  </Capabilities>
+</Package>"#
+                .to_vec(),
+        );
+        fs::write(&msix_path, build_zip_from_files(&elevated_files).unwrap()).unwrap();
+        let elevated_id = inspect_msix_manifest_identity(&msix_path).unwrap();
+        assert!(elevated_id.requires_admin_install);
 
         files.insert("appxmanifest.xml".into(), files["AppxManifest.xml"].clone());
         fs::write(&msix_path, build_zip_from_files(&files).unwrap()).unwrap();

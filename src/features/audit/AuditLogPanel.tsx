@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
 import { cleanDisplayPath } from "../../shared/format";
@@ -12,6 +12,7 @@ interface AuditLogPanelProps {
   exportPreview?: { label: string; content: string } | null;
   onExportAuditLogs?: (privacyMode: boolean) => Promise<void>;
   onCollectDiagnostics?: () => Promise<void>;
+  onClearAuditLogs?: () => Promise<void>;
 }
 
 const APP_FILTERS = ["all", "claude", "codex", "antigravity"] as const;
@@ -42,6 +43,8 @@ const ACTION_LABELS: Record<string, string> = {
   codex_archive_install: "导入 Codex 离线包",
   i18n_pack_sync: "同步远程词库",
   i18n_pack_clear: "清除手动词库覆盖",
+  manager_update_download: "下载管理器安装包",
+  launch_manager_installer: "启动管理器安装程序",
 };
 
 const PAGE_SIZE = 100;
@@ -65,12 +68,18 @@ export const AuditLogPanel = memo(function AuditLogPanel({
   exportPreview,
   onExportAuditLogs,
   onCollectDiagnostics,
+  onClearAuditLogs,
 }: AuditLogPanelProps) {
   const [filter, setFilter] = useState<AppFilter>("all");
   const [query, setQuery] = useState("");
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const recordsRef = useRef<HTMLDivElement>(null);
   const { copiedKey: copiedHash, copy: handleCopySha } = useCopyFeedback();
+
+  useEffect(() => {
+    if (auditLogs.length === 0) setConfirmingClear(false);
+  }, [auditLogs.length]);
 
   function resetResults() {
     setVisibleLimit(PAGE_SIZE);
@@ -130,6 +139,42 @@ export const AuditLogPanel = memo(function AuditLogPanel({
             <BusyButton busyKey="CollectDiagnostics" className="btn btn-sm" onAction={() => onCollectDiagnostics()}>
               复制脱敏诊断包
             </BusyButton>
+          )}
+          {onClearAuditLogs && (
+            confirmingClear ? (
+              <>
+                <BusyButton
+                  busyKey="ClearAuditLogs"
+                  className="btn btn-danger btn-sm"
+                  disabled={auditLogs.length === 0}
+                  onAction={async () => {
+                    await onClearAuditLogs();
+                    setConfirmingClear(false);
+                    setFilter("all");
+                    setQuery("");
+                    resetResults();
+                  }}
+                >
+                  确认清理
+                </BusyButton>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setConfirmingClear(false)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={auditLogs.length === 0}
+                onClick={() => setConfirmingClear(true)}
+              >
+                清理记录
+              </button>
+            )
           )}
         </div>
       </div>

@@ -165,6 +165,99 @@ fn catalog_must_match_the_client_even_if_a_newer_runtime_is_available() {
     }
 }
 
+#[test]
+fn windows_runtime_homes_scope_store_and_unpackaged_profiles_without_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("Local");
+    let roaming = tmp.path().join("Roaming");
+    let pkg = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache");
+    for dir in [
+        local.join("Claude-3p"),
+        roaming.join("Claude-3p"),
+        local.join("Claude-Data"),
+        roaming.join("Claude"),
+        pkg.join("Local/Claude-3p"),
+        pkg.join("Roaming/Claude-3p"),
+        pkg.join("Roaming/Claude"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let unpackaged = collect_windows_scoped_runtime_homes(&local, &roaming, false).unwrap();
+    assert!(unpackaged.contains(&local.join("Claude-3p")));
+    assert!(unpackaged.contains(&roaming.join("Claude-3p")));
+    assert!(unpackaged.contains(&local.join("Claude-Data")));
+    assert!(unpackaged.contains(&roaming.join("Claude")));
+    assert!(!unpackaged.iter().any(|p| p.starts_with(&pkg)));
+
+    let store = collect_windows_scoped_runtime_homes(&local, &roaming, true).unwrap();
+    assert!(store.contains(&pkg.join("Local/Claude-3p")));
+    assert!(store.contains(&pkg.join("Roaming/Claude-3p")));
+    assert!(store.contains(&pkg.join("Roaming/Claude")));
+    assert!(store.iter().all(|p| p.starts_with(&pkg)));
+}
+
+#[test]
+fn runtime_source_prioritizes_mirror_prefixed_github_and_tracks_catalog_version() {
+    let (pin, _) = test_payload();
+    let root = tempfile::tempdir().unwrap();
+    let coord = OperationCoordinator::new(
+        tx_engine::SharedStateRoot::with_base_dir(root.path().join("state")),
+        crate::path_guard::PathGuard::empty(),
+        crate::audit_store::AuditStore::open(root.path().join("audit.jsonl")),
+        crate::default_flavor_id(),
+    );
+    let mut matching = serde_json::to_value(Source::official(&pin).entry).unwrap();
+    matching["sources"] = serde_json::json!([
+        {"kind": "official", "priority": 1, "url": "https://storage.googleapis.com/example/claude.zst"},
+        {"kind": "mirror", "priority": 2, "url": "https://github.com/zanescope/cca-app-mirror/releases/download/runtime/claude.zst"}
+    ]);
+    let raw = serde_json::json!({
+        "schemaVersion": 1,
+        "publishedAt": "2026-01-01T00:00:00Z",
+        "apps": [matching]
+    })
+    .to_string();
+    let sha = tx_engine::sha256_hex(raw.as_bytes());
+    coord
+        .catalog_evidence
+        .verify_and_record(
+            &raw,
+            crate::installer_trust::CatalogSourceTrust::PinnedSha256(&sha),
+        )
+        .unwrap();
+
+    let req = ClaudeRuntimeRequest {
+        asar_path: String::new(),
+        offline_only: false,
+        export: false,
+        catalog: Some(raw.clone()),
+        manifest_sha256: Some(sha.clone()),
+        mirror_prefix: Some("https://gh-proxy.com/".into()),
+    };
+    let source = coord.runtime_source(&req, &pin).unwrap();
+    assert_eq!(source.catalog_runtime_version.as_deref(), Some("6.2.19"));
+    assert!(
+        source.entry.sources[0]
+            .url
+            .starts_with("https://gh-proxy.com/https://github.com/"),
+        "mirror-prefixed GitHub URL should rank ahead of unproxied official source: {:?}",
+        source.entry.sources
+    );
+    assert_eq!(
+        source.entry.sources[1].url,
+        "https://storage.googleapis.com/example/claude.zst"
+    );
+
+    let mut older_pin = pin;
+    older_pin.version = "6.1.0".into();
+    let mismatched = coord.runtime_source(&req, &older_pin).unwrap();
+    assert_eq!(
+        mismatched.catalog_runtime_version.as_deref(),
+        Some("6.2.19")
+    );
+}
+
 // Disabled unless the caller explicitly supplies a stock desktop ASAR and official archives.
 // No network, no actual profile writes, no invocation of the downloaded executables.
 #[test]

@@ -23,7 +23,9 @@ use i18n_pack::{
     lint_pack, resolve_pack, verify_pack_file_sha256, LocalizationPack, PackLocale, PackManifest,
     PackSummary, TargetApp,
 };
-use installer::{fetch_bounded_bytes_with_policy, AddressPolicy};
+use installer::{
+    fetch_bounded_bytes_with_policy, fetch_bounded_bytes_with_redirects, AddressPolicy,
+};
 use serde::{Deserialize, Serialize};
 use tx_engine::{
     atomic_replace_file_with_tx_id, create_synced_directories, is_sha256_hex, next_tx_id,
@@ -403,14 +405,32 @@ impl OperationCoordinator {
                 .enter("i18n-pack-sync", &tx_id, OperationPhase::Preparing);
         guard.transition(OperationPhase::Downloading)?;
 
-        let (manifest_bytes, clean_manifest_url) = fetch_bounded_bytes_with_policy(
-            parsed_manifest_url.as_str(),
-            MAX_MANIFEST_BYTES,
-            REMOTE_PACK_TIMEOUT_SECS,
-            address_policy,
-            guard.token(),
-        )
-        .await?;
+        let active_mirror = mirror_prefix.map(str::trim).filter(|s| !s.is_empty());
+        let mirror_redirect_hosts: Vec<String> = active_mirror
+            .map(crate::download::mirror_allowed_redirect_hosts)
+            .unwrap_or_default();
+
+        let (manifest_bytes, clean_manifest_url) = if active_mirror.is_some() {
+            fetch_bounded_bytes_with_redirects(
+                parsed_manifest_url.as_str(),
+                MAX_MANIFEST_BYTES,
+                REMOTE_PACK_TIMEOUT_SECS,
+                address_policy,
+                &mirror_redirect_hosts,
+                None,
+                guard.token(),
+            )
+            .await?
+        } else {
+            fetch_bounded_bytes_with_policy(
+                parsed_manifest_url.as_str(),
+                MAX_MANIFEST_BYTES,
+                REMOTE_PACK_TIMEOUT_SECS,
+                address_policy,
+                guard.token(),
+            )
+            .await?
+        };
 
         let actual_manifest_sha = sha256_hex(&manifest_bytes);
         if let Some(expected_sha) = &pinned_sha {
@@ -450,14 +470,27 @@ impl OperationCoordinator {
                 ));
             }
 
-            let (pack_bytes, _) = fetch_bounded_bytes_with_policy(
-                pack_url.as_str(),
-                MAX_PACK_FILE_BYTES,
-                REMOTE_PACK_TIMEOUT_SECS,
-                address_policy,
-                guard.token(),
-            )
-            .await?;
+            let (pack_bytes, _) = if active_mirror.is_some() {
+                fetch_bounded_bytes_with_redirects(
+                    pack_url.as_str(),
+                    MAX_PACK_FILE_BYTES,
+                    REMOTE_PACK_TIMEOUT_SECS,
+                    address_policy,
+                    &mirror_redirect_hosts,
+                    None,
+                    guard.token(),
+                )
+                .await?
+            } else {
+                fetch_bounded_bytes_with_policy(
+                    pack_url.as_str(),
+                    MAX_PACK_FILE_BYTES,
+                    REMOTE_PACK_TIMEOUT_SECS,
+                    address_policy,
+                    guard.token(),
+                )
+                .await?
+            };
 
             verify_pack_file_sha256(&entry.filename, &pack_bytes, &entry.sha256)?;
             let pack: LocalizationPack = serde_json::from_slice(&pack_bytes).map_err(|e| {

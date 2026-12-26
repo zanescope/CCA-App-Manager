@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useAuditLogs } from "../features/audit/useAuditLogs";
 import { useLifecycle } from "../features/lifecycle/useLifecycle";
 import { useLocalization } from "../features/localization/useLocalization";
+import { useManagerUpdate } from "../features/updates/useManagerUpdate";
 import { useVerification } from "../features/verification/useVerification";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { isTauriRuntime, listenQuitBlocked } from "../shared/ipc";
@@ -101,6 +102,15 @@ export function useWorkbench(privacyMode = false) {
     clearOwnedStatus: (expected) => clearOwnedStatus("verification", expected),
     refreshAuditLogs: (isCurrent) => audit.refreshAuditLogs(undefined, isCurrent),
   });
+  const managerUpdate = useManagerUpdate({
+    activeSource: lifecycle.activeDownloadSource,
+    autoRoute: lifecycle.autoRoute,
+    allSources: lifecycle.allDownloadSources,
+    compatibilityManagerUrl: lifecycle.compatibility?.report?.managerUrl,
+    privacyMode,
+    onStatus: (msg, options) => publishStatus("manager-update", msg, options),
+    refreshAuditLogs: () => audit.refreshAuditLogs(undefined, false),
+  });
 
   useEffect(() => {
     let active = true;
@@ -155,5 +165,6 @@ export function useWorkbench(privacyMode = false) {
     lifecycle,
     localization,
     verification,
+    managerUpdate,
   };
 }

@@ -467,15 +467,48 @@ pub fn evaluate_running_processes_for_targets(
     }
 }
 
+fn is_codex_packaged_service_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("codex-windows-sandbox-service.exe")
+        || name.eq_ignore_ascii_case("CodexSandboxService.exe")
+}
+
+fn windowsapps_package_dir_name(exe: &Path) -> Option<String> {
+    let norm = normalize_path_cmp(exe).to_ascii_lowercase();
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    for pair in segments.windows(2) {
+        if pair[0] == "windowsapps" && segments.last() != Some(&pair[1]) {
+            return Some(pair[1].to_string());
+        }
+    }
+    None
+}
+
+/// Positively identify an executable residing inside the official WindowsApps Store/MSIX
+/// package directory of `app` (`OpenAI.Codex_*` or `Claude_*`), excluding auxiliary runtime
+/// packages and unrelated apps.
+pub fn is_windowsapps_store_client_process(app: &str, exe: &Path) -> bool {
+    let Some(pkg_dir) = windowsapps_package_dir_name(exe) else {
+        return false;
+    };
+    if app.eq_ignore_ascii_case("codex") {
+        pkg_dir.starts_with("openai.codex_") && !pkg_dir.starts_with("openai.codexprimaryruntime")
+    } else if app.eq_ignore_ascii_case("claude") {
+        pkg_dir.starts_with("claude_")
+    } else {
+        false
+    }
+}
+
 /// Identify Windows Store / MSIX packaged LocalSystem services (such as Claude's
-/// `CoworkVMService` -> `WindowsApps\Claude_*\app\resources\cowork-svc.exe`) that run
-/// automatically under `LocalSystem`, cannot be terminated by a standard user, and are
+/// `CoworkVMService` -> `WindowsApps\Claude_*\app\resources\cowork-svc.exe` and Codex's
+/// `CodexSandboxService` -> `WindowsApps\OpenAI.Codex_*\...\codex-windows-sandbox-service.exe`)
+/// that run automatically under `LocalSystem`, cannot be terminated by a standard user, and are
 /// managed directly by the official MSIX installer / do not lock unrelated portable copies.
 pub fn is_windowsapps_packaged_service_process(app: &str, process: &ActiveProcessInfo) -> bool {
-    if !app.eq_ignore_ascii_case("claude") {
-        return false;
-    }
-    if !process.name.eq_ignore_ascii_case("cowork-svc.exe") {
+    let matches_service = (app.eq_ignore_ascii_case("claude")
+        && process.name.eq_ignore_ascii_case("cowork-svc.exe"))
+        || (app.eq_ignore_ascii_case("codex") && is_codex_packaged_service_name(&process.name));
+    if !matches_service {
         return false;
     }
     process.executable_path.as_deref().is_some_and(|exe| {
@@ -624,8 +657,14 @@ fn matching_target_process_entries(
             && macos_codex_chatgpt_process(&entry.as_active(), None);
         #[cfg(not(any(target_os = "macos", test)))]
         let by_macos_bundle = false;
+        let by_windows_store = entry
+            .executable_path
+            .as_deref()
+            .is_some_and(|exe| is_windowsapps_store_client_process(app, exe));
 
-        if by_path || (roots.is_empty() && target_exes.is_empty() && by_macos_bundle) {
+        if by_path
+            || (roots.is_empty() && target_exes.is_empty() && (by_macos_bundle || by_windows_store))
+        {
             seen_pids.insert(entry.pid);
             matched.push(entry.clone());
         }
@@ -791,16 +830,29 @@ fn enumerate_windows_process_entries_win32() -> Result<Vec<RunningProcessEntry>,
             None
         };
 
-        // `CoworkVMService` (`cowork-svc.exe`) runs as `LocalSystem` from `WindowsApps`, so
-        // non-elevated `OpenProcess` gets `ACCESS_DENIED` (`executable_path == None`). Resolve
-        // its world-readable SCM `ImagePath` so portable Claude operations never confuse the
-        // Store packaged service with a process inside `~/.claude/portable-app`.
+        // Packaged `LocalSystem` services (`CoworkVMService` / `CodexSandboxService`) run from
+        // `WindowsApps`, so non-elevated `OpenProcess` gets `ACCESS_DENIED` (`executable_path == None`).
+        // Resolve their world-readable SCM `ImagePath` so portable operations and MSIX deployment
+        // never confuse a Store packaged service with a user desktop process.
         if executable_path.is_none() && name.eq_ignore_ascii_case("cowork-svc.exe") {
             if let Some(svc_path) = query_windows_service_image_path("CoworkVMService") {
                 if svc_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case("cowork-svc.exe"))
+                {
+                    executable_path = Some(svc_path);
+                }
+            }
+        } else if executable_path.is_none() && is_codex_packaged_service_name(&name) {
+            if let Some(svc_path) =
+                query_windows_service_image_path("CodexSandboxService.OpenAI.Codex")
+                    .or_else(|| query_windows_service_image_path("CodexSandboxService"))
+            {
+                if svc_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_codex_packaged_service_name)
                 {
                     executable_path = Some(svc_path);
                 }
@@ -948,6 +1000,62 @@ mod win32_close {
         }
         access_denied
     }
+
+    pub(super) fn is_current_process_elevated() -> bool {
+        crate::store_upgrade::win32_appx::inspect_current_process_token().is_elevated
+    }
+
+    pub(super) fn terminate_pids_elevated(targets: &[(u32, std::path::PathBuf)]) -> bool {
+        use crate::store_upgrade::{
+            resolve_powershell_exe,
+            win32_appx::{run_elevated_powershell, ElevatedRunOutcome},
+        };
+
+        let Some(encoded) = super::build_elevated_stop_process_encoded_command(targets) else {
+            return false;
+        };
+        let ps_exe = resolve_powershell_exe();
+        matches!(
+            run_elevated_powershell(&ps_exe, &encoded, 30_000),
+            ElevatedRunOutcome::Completed(_)
+        )
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_elevated_stop_process_encoded_command(targets: &[(u32, PathBuf)]) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    if targets.is_empty() {
+        return None;
+    }
+    let mut statements = Vec::with_capacity(targets.len());
+    for (pid, path) in targets {
+        if *pid == 0 || *pid == 4 {
+            return None;
+        }
+        let raw = path.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if clean.is_empty() || clean.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            return None;
+        }
+        let mut escaped = String::with_capacity(clean.len());
+        for ch in clean.chars() {
+            if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                escaped.push(ch);
+            }
+            escaped.push(ch);
+        }
+        statements.push(format!(
+            "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
+             if ($p -and $p.Path -and ($p.Path -ieq '{escaped}')) {{ \
+               Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue \
+             }}"
+        ));
+    }
+    let script = statements.join("; ");
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Some(STANDARD.encode(utf16le))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1111,6 +1219,28 @@ fn close_system_processes_for_targets(
         }
     }
 
+    // Stage 3: When target client processes ran elevated (`ERROR_ACCESS_DENIED`) while the
+    // manager runs non-elevated, directly elevate a path-bound `Stop-Process` helper without
+    // prompting a second in-app confirmation.
+    if !denied.is_empty() && !win32_close::is_current_process_elevated() {
+        let now = list_entries()?;
+        let remaining_now = matching_target_process_entries(
+            app,
+            install_roots,
+            target_exe_paths,
+            &now,
+            current_pid,
+        );
+        let to_elevate: Vec<(u32, PathBuf)> = remaining_now
+            .iter()
+            .filter(|entry| denied.contains(&entry.pid) && attempted.contains(entry))
+            .filter_map(|entry| Some((entry.pid, entry.executable_path.clone()?)))
+            .collect();
+        if !to_elevate.is_empty() && win32_close::terminate_pids_elevated(&to_elevate) {
+            denied.clear();
+        }
+    }
+
     let recheck = || {
         let entries = list_entries()?;
         let check = check_entries(&entries);
@@ -1150,10 +1280,11 @@ fn close_system_processes_for_targets(
 
     let describe = |entry: &RunningProcessEntry| format!("{} (PID {})", entry.name, entry.pid);
     if remaining.is_empty() {
-        let unknown = final_entries
+        let mut unknown = final_entries
             .iter()
             .filter(|entry| {
-                entry.executable_path.is_none()
+                !is_protected_system_pid(entry.pid, current_pid)
+                    && !is_windowsapps_packaged_service_process(app, &entry.as_active())
                     && final_check
                         .running_processes
                         .iter()
@@ -1161,6 +1292,9 @@ fn close_system_processes_for_targets(
             })
             .map(describe)
             .collect::<Vec<_>>();
+        if unknown.is_empty() {
+            unknown = final_check.running_processes.clone();
+        }
         return Err(crate::WorkbenchError::new(
             crate::ErrorCode::ProcessRunning,
             format!(
@@ -1339,6 +1473,28 @@ fn close_system_processes_for_targets(
         }
     }
 
+    // Stage 3: When target client processes ran elevated (`ERROR_ACCESS_DENIED`) while the
+    // manager runs non-elevated, directly elevate a path-bound `Stop-Process` helper without
+    // prompting a second in-app confirmation.
+    if !denied.is_empty() && !win32_close::is_current_process_elevated() {
+        let now = list_entries()?;
+        let remaining_now = matching_target_process_entries(
+            app,
+            install_roots,
+            target_exe_paths,
+            &now,
+            current_pid,
+        );
+        let to_elevate: Vec<(u32, PathBuf)> = remaining_now
+            .iter()
+            .filter(|entry| denied.contains(&entry.pid) && attempted.contains(entry))
+            .filter_map(|entry| Some((entry.pid, entry.executable_path.clone()?)))
+            .collect();
+        if !to_elevate.is_empty() && win32_close::terminate_pids_elevated(&to_elevate) {
+            denied.clear();
+        }
+    }
+
     std::thread::sleep(Duration::from_millis(150));
 
     let final_entries = list_entries()?;
@@ -1451,6 +1607,122 @@ pub fn check_app_processes_for_installer_launch(
     probe: &dyn ProcessProbe,
 ) -> ProcessCheckReport {
     check_before_operation(app, install_root, None, probe, true)
+}
+
+/// Evaluate running processes that could conflict with deploying `OpenAI.Codex` via MSIX/AppX:
+/// - When an existing MSIX `install_root` is known, checks processes inside that root (excluding
+///   the `LocalSystem` `CodexSandboxService`).
+/// - When no MSIX package is currently installed (`install_root == None`), blocks ONLY on
+///   processes inside `WindowsApps\OpenAI.Codex_*` or unknown-path `Codex.exe`/`Codex` entries,
+///   never falsely blocking on standalone `codex.exe` CLI or separate portable Codex copies.
+pub fn evaluate_codex_msix_deployment_processes(
+    install_root: Option<&Path>,
+    active: &[ActiveProcessInfo],
+) -> ProcessCheckReport {
+    let filtered: Vec<ActiveProcessInfo> = active
+        .iter()
+        .filter(|p| !is_windowsapps_packaged_service_process("codex", p))
+        .cloned()
+        .collect();
+    if let Some(root) = install_root {
+        return evaluate_running_processes_for_target("codex", Some(root), None, &filtered);
+    }
+
+    let targets = expected_process_names("codex");
+    let mut running: Vec<String> = Vec::new();
+    let mut push_unique = |label: String| {
+        if !running
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&label))
+        {
+            running.push(label);
+        }
+    };
+
+    for process in &filtered {
+        match process.executable_path.as_deref() {
+            Some(exe) if is_windowsapps_store_client_process("codex", exe) => {
+                push_unique(process.name.clone());
+            }
+            Some(_) => {}
+            None => {
+                for target in targets {
+                    if process.name.eq_ignore_ascii_case(target) {
+                        push_unique((*target).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let blocking = targets.is_empty() || !running.is_empty();
+    let guidance = if targets.is_empty() {
+        "未知目标应用，无法确认进程状态。".into()
+    } else if blocking {
+        format!(
+            "检测到目标进程正在运行（{}），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
+            running.join("、")
+        )
+    } else {
+        "未检测到冲突进程，可安全执行文件操作。".into()
+    };
+
+    ProcessCheckReport {
+        app: "codex".into(),
+        running_processes: running,
+        blocking,
+        guidance,
+    }
+}
+
+pub fn check_codex_msix_processes_with_probe(
+    install_root: Option<&Path>,
+    probe: &dyn ProcessProbe,
+) -> ProcessCheckReport {
+    if let Some(root) = install_root {
+        return check_app_processes_for_installer_launch("codex", Some(root), probe);
+    }
+    let read = || {
+        let active = probe.list_active_processes()?;
+        Ok::<_, String>(evaluate_codex_msix_deployment_processes(None, &active))
+    };
+    let unavailable = |err| ProcessCheckReport {
+        app: "codex".into(),
+        running_processes: vec![],
+        blocking: true,
+        guidance: format!("无法检查目标进程，已暂停文件操作。{err}"),
+    };
+    let mut report = match read() {
+        Ok(report) => report,
+        Err(err) => return unavailable(err),
+    };
+    if !report.blocking || report.running_processes.is_empty() {
+        return report;
+    }
+    let mut visible = probe.has_visible_window_for_target("codex", None, None);
+    if visible != Some(true) && probe.can_refresh_processes() {
+        report = match wait_for_clear(
+            report,
+            read,
+            |r| r.blocking,
+            6,
+            || {
+                std::thread::sleep(Duration::from_millis(150));
+            },
+        ) {
+            Ok(report) if !report.blocking => return report,
+            Ok(report) => report,
+            Err(err) => return unavailable(err),
+        };
+        visible = probe.has_visible_window_for_target("codex", None, None);
+    }
+    if visible == Some(false) {
+        report.guidance = format!(
+            "检测到目标进程正在运行（{}），当前均为后台无窗口进程（可能驻留在系统托盘或后台服务），为防止文件锁冲突与补丁损坏，请先完全退出应用后再执行操作。",
+            report.running_processes.join("、")
+        );
+    }
+    report
 }
 
 fn check_before_operation(
@@ -2027,5 +2299,126 @@ mod tests {
             .guidance
             .contains("检测到目标进程正在运行（Antigravity.exe）"));
         assert!(report.guidance.contains("后台无窗口进程"));
+    }
+
+    #[test]
+    fn codex_packaged_sandbox_service_and_msix_scoping_handle_store_and_cli_cleanly() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        struct MixedProbe(Vec<ActiveProcessInfo>);
+        impl ProcessProbe for MixedProbe {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(self.0.iter().map(|p| p.name.clone()).collect())
+            }
+            fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let store_root = PathBuf::from(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0",
+        );
+        let sandbox_svc = ActiveProcessInfo {
+            name: "codex-windows-sandbox-service.exe".into(),
+            executable_path: Some(
+                store_root.join(r"app\resources\codex-windows-sandbox-service.exe"),
+            ),
+        };
+        let store_gui = ActiveProcessInfo {
+            name: "ChatGPT.exe".into(),
+            executable_path: Some(store_root.join(r"app\ChatGPT.exe")),
+        };
+        let standalone_cli = ActiveProcessInfo {
+            name: "codex.exe".into(),
+            executable_path: Some(PathBuf::from(
+                r"C:\Users\Administrator\AppData\Roaming\npm\node_modules\@openai\codex\vendor\codex.exe",
+            )),
+        };
+
+        assert!(is_windowsapps_packaged_service_process(
+            "codex",
+            &sandbox_svc
+        ));
+        assert!(!is_windowsapps_packaged_service_process(
+            "claude",
+            &sandbox_svc
+        ));
+
+        // Store `CodexSandboxService` alone must not block installer launch or fresh MSIX deploy.
+        assert!(
+            !check_app_processes_for_installer_launch(
+                "codex",
+                Some(&store_root),
+                &MixedProbe(vec![sandbox_svc.clone(), standalone_cli.clone()]),
+            )
+            .blocking
+        );
+        assert!(
+            !check_codex_msix_processes_with_probe(
+                None,
+                &MixedProbe(vec![sandbox_svc.clone(), standalone_cli.clone()]),
+            )
+            .blocking
+        );
+
+        // Store GUI process blocks both update and unscanned fresh MSIX deploy.
+        let rep = check_codex_msix_processes_with_probe(
+            None,
+            &MixedProbe(vec![sandbox_svc.clone(), store_gui.clone()]),
+        );
+        assert!(rep.blocking);
+        assert_eq!(rep.running_processes, vec!["ChatGPT.exe"]);
+
+        // When `install_roots` is empty (e.g. before first scan), `matching_target_process_entries`
+        // closes only verified `WindowsApps\OpenAI.Codex_*` user processes — never `CodexSandboxService`,
+        // standalone CLI, or auxiliary `OpenAI.CodexPrimaryRuntime_*`.
+        let entries = vec![
+            RunningProcessEntry {
+                pid: 4101,
+                name: sandbox_svc.name.clone(),
+                executable_path: sandbox_svc.executable_path.clone(),
+            },
+            RunningProcessEntry {
+                pid: 4102,
+                name: standalone_cli.name.clone(),
+                executable_path: standalone_cli.executable_path.clone(),
+            },
+            RunningProcessEntry {
+                pid: 4103,
+                name: "helper.exe".into(),
+                executable_path: Some(PathBuf::from(
+                    r"C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime_1.0.0.0_x64__2p2nqsd0c76g0\helper.exe",
+                )),
+            },
+            RunningProcessEntry {
+                pid: 4104,
+                name: store_gui.name.clone(),
+                executable_path: store_gui.executable_path.clone(),
+            },
+        ];
+        let matched = matching_target_process_entries("codex", &[], &[], &entries, 999);
+        assert_eq!(
+            matched.iter().map(|e| e.pid).collect::<Vec<_>>(),
+            vec![4104]
+        );
+
+        // Elevated `Stop-Process` script binds PID to exact expected executable path.
+        let encoded = build_elevated_stop_process_encoded_command(&[(
+            4104,
+            PathBuf::from(r"\\?\C:\Apps\O'Neil\ChatGPT.exe"),
+        )])
+        .unwrap();
+        let bytes = STANDARD.decode(encoded).unwrap();
+        let utf16: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let script = String::from_utf16(&utf16).unwrap();
+        assert!(script.contains("Get-Process -Id 4104"));
+        assert!(script.contains(r"$p.Path -ieq 'C:\Apps\O''Neil\ChatGPT.exe'"));
+        assert!(script.contains("Stop-Process -Id 4104 -Force"));
+        assert!(
+            build_elevated_stop_process_encoded_command(&[(0, PathBuf::from("a.exe"))]).is_none()
+        );
     }
 }

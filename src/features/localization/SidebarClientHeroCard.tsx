@@ -117,7 +117,7 @@ export function SidebarClientHeroCard({
 
   const moreItems: StepMoreMenuItem[] = [];
   if (isClaude && lifecycle && scan?.claude.appAsarPath) {
-    moreItems.push(...claudeRuntimeMenu(lifecycle.handleClaudeRuntime));
+    moreItems.push(...claudeRuntimeMenu(lifecycle.handleClaudeRuntime, lifecycle.openClaudeRuntimeDialog));
   }
   if (isLocalized && canRestore) {
     moreItems.push({

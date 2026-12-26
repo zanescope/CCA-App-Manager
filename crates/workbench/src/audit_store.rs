@@ -288,6 +288,80 @@ impl AuditStore {
         serde_json::to_string_pretty(&self.project(None, privacy_mode)?).map_err(Into::into)
     }
 
+    pub fn clear(&self) -> Result<usize, crate::WorkbenchError> {
+        self.clear_inner()
+            .map_err(|e| crate::WorkbenchError::from(e).context("clear audit log failed"))
+    }
+
+    fn clear_inner(&self) -> io::Result<usize> {
+        let parent = segments::parent(&self.log_path);
+        if !parent.exists() {
+            return Ok(0);
+        }
+        let lock_path = self.lock_path();
+        if fs_guard::is_symlink_or_reparse(&lock_path).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlinked audit lock file",
+            ));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock()?;
+
+        let mut cleared = 0usize;
+        for path in self.paths()? {
+            if let Ok(file) = segments::open_file(&path) {
+                let _ = scan(&file, path == self.log_path, |_| {
+                    cleared += 1;
+                    Ok(())
+                });
+            }
+        }
+        for (_, _, archive) in segments::archives(&self.log_path)? {
+            if fs_guard::is_symlink_or_reparse(&archive).unwrap_or(false) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing symlinked audit archive file",
+                ));
+            }
+            match fs::remove_file(&archive) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let upgrade = self.upgrade_path();
+        if fs_guard::is_symlink_or_reparse(&upgrade).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlinked audit upgrade file",
+            ));
+        }
+        match fs::remove_file(&upgrade) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if fs_guard::is_symlink_or_reparse(&self.log_path).unwrap_or(false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlinked audit log file",
+            ));
+        }
+        match fs::remove_file(&self.log_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        sync_parent(&self.log_path)?;
+        Ok(cleared)
+    }
+
     fn active_writer(&self) -> io::Result<File> {
         match segments::open_file(&self.log_path) {
             Ok(_) => {}
@@ -666,6 +740,35 @@ mod tests {
         assert_eq!(records[2].target_path, "https://example.org/v1/models");
         assert!(!store.export_json(false).unwrap().contains("private_value"));
         assert!(!store.export_json(true).unwrap().contains("name:pw"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn clear_removes_active_and_rotated_segments_and_allows_subsequent_writes() {
+        let path = temp_log("clear");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let rotating = AuditStore {
+            log_path: path.clone(),
+            rotate_bytes: 1,
+        };
+        assert_eq!(rotating.clear().unwrap(), 0);
+        for i in 0..3 {
+            let mut rec = event();
+            rec.tx_id = Some(format!("clear-tx-{i}"));
+            rotating.try_push(rec).unwrap();
+        }
+        assert_eq!(rotating.list().unwrap().len(), 3);
+        assert!(!segments::archives(&path).unwrap().is_empty());
+
+        let removed = rotating.clear().unwrap();
+        assert_eq!(removed, 3);
+        assert!(rotating.list().unwrap().is_empty());
+        assert!(segments::archives(&path).unwrap().is_empty());
+
+        let mut after = event();
+        after.tx_id = Some("after-clear".into());
+        rotating.try_push(after).unwrap();
+        assert_eq!(rotating.list().unwrap().len(), 1);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

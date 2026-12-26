@@ -326,7 +326,7 @@ impl ConnectionEngine<'_> {
         let before = active.clone();
         if let Some(target) = target {
             self.check_key_target(&scope, target)?;
-            if active.slot != Slot::Official {
+            if target.live() || (active.slot != Slot::Official && client != Client::ClaudeDesktop) {
                 return Err(Error::Conflict);
             }
         }
@@ -341,7 +341,8 @@ impl ConnectionEngine<'_> {
             })
         };
         // A label-only save must not stage a redundant switch.
-        let unchanged = active.slot == Slot::Provider
+        let unchanged = target.is_none()
+            && active.slot == Slot::Provider
             && active
                 .provider
                 .as_deref()
@@ -358,7 +359,7 @@ impl ConnectionEngine<'_> {
                 staged_provider: None,
                 ..active
             }
-        } else if active.slot == Slot::Official {
+        } else if active.slot == Slot::Official || target.is_some() {
             let old_saved_opt: Option<Saved> = active
                 .provider
                 .as_deref()
@@ -392,8 +393,15 @@ impl ConnectionEngine<'_> {
                         None,
                     )
                 };
+            let mut dormant_written = false;
             if client == Client::ClaudeDesktop {
                 if let Ok(live) = scope.read_profiles() {
+                    if target.is_some_and(|t| {
+                        self.portal_binding(&scope, &active, &live).as_deref().ok()
+                            != Some(t.revision())
+                    }) {
+                        return Err(Error::Conflict);
+                    }
                     let applied_entry = scope.read_desktop_applied_entry(&live).ok().flatten();
                     let prev_ref = old_saved_opt
                         .as_ref()
@@ -421,11 +429,15 @@ impl ConnectionEngine<'_> {
                                     }
                                     applied = dormant_files;
                                     next_format = Format::DesktopOfficialV3;
+                                    dormant_written = true;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if client == Client::ClaudeDesktop && target.is_some() && !dormant_written {
+                return Err(Error::Conflict);
             }
             let saved = Saved {
                 profile: profile.clone(),
@@ -872,6 +884,7 @@ impl ConnectionEngine<'_> {
             None
         };
         let desired = if to == Slot::Provider {
+            let current_key;
             let (profile, key) = match selection {
                 Selection::Provider(p, k) => (p, k),
                 Selection::SavedProvider => {
@@ -879,7 +892,12 @@ impl ConnectionEngine<'_> {
                         (&staged.profile, staged.key.as_str())
                     } else {
                         let v = saved.as_ref().ok_or(Error::Invalid)?;
-                        (&v.profile, v.key.as_str())
+                        if live && scope.client == Client::Codex && active.slot == Slot::Official {
+                            current_key = self.codex_portal_key(scope, v)?;
+                            (&v.profile, current_key.as_str())
+                        } else {
+                            (&v.profile, v.key.as_str())
+                        }
                     }
                 }
                 Selection::Official(_) => unreachable!(),
@@ -1069,8 +1087,8 @@ impl ConnectionEngine<'_> {
         }
         let ProfileChoice { selection, entry } = choice;
         let mut planned = match (repair, selection) {
-            (Some(target), Selection::Provider(_, key)) => {
-                self.key_only_plan(&scope, target, key)?
+            (Some(target), Selection::Provider(profile, key)) => {
+                self.portal_edit_plan(&scope, target, profile, key)?
             }
             (None, _) => {
                 let plan = self.plan(&scope, selection, false)?;

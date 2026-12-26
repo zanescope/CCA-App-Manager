@@ -15,6 +15,8 @@ export interface PackUpdaterDialogProps {
   isLocalized: boolean;
   privacyMode: boolean;
   activeSource?: DownloadSourceProfile | null;
+  autoRoute?: boolean;
+  allSources?: DownloadSourceProfile[];
   actions: Pick<
     LocalizationController,
     "activePacks" | "handleRefreshActivePacks" | "handleSyncRemotePacks" | "handleClearOverridePacks"
@@ -29,6 +31,8 @@ export function PackUpdaterDialog({
   isLocalized,
   privacyMode,
   activeSource,
+  autoRoute,
+  allSources,
   actions,
   onClose,
 }: PackUpdaterDialogProps) {
@@ -63,7 +67,10 @@ export function PackUpdaterDialog({
 
   const trimmedUrl = manifestUrlInput.trim();
   const isDefaultUrl = trimmedUrl === DEFAULT_REPO_I18N_PACKS_MANIFEST_URL;
-  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode);
+  const { mirrorPrefix, routeLabel } = resolveI18nPackRoute(trimmedUrl, activeSource, privacyMode, {
+    autoRoute,
+    allSources,
+  });
   const isCustomRoute = Boolean(activeSource && activeSource.kind === "custom");
   const maskUrl = privacyMode && (!isDefaultUrl || isCustomRoute);
 

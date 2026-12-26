@@ -1,7 +1,8 @@
 //! The trusted preload submits a replacement only after an explicit confirmation.
 //! The native module owns the destination, validation and guarded commit.
 use connections::{
-    vault::SystemVault, Client as ConnectionClient, EndpointPolicy, ProviderProfile,
+    vault::{CredentialVault, SystemVault},
+    Client as ConnectionClient, EndpointPolicy, ProviderProfile,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,6 +24,14 @@ pub(super) struct Command {
     reason: Option<String>,
     submission: Option<Submission>,
     route: Option<LiveRoute>,
+    operation: Option<Operation>,
+}
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Operation {
+    Models,
+    Apply,
+    Discard,
 }
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +42,7 @@ enum Action {
     Balance,
     Verification,
     Policy,
+    Resume,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +50,123 @@ enum Action {
 struct Submission {
     revision: String,
     key: String,
+    models: Option<ModelSettings>,
+    #[serde(default)]
+    keep: bool,
+}
+
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ModelSettings {
+    model: String,
+    sonnet: Option<String>,
+    opus: Option<String>,
+    haiku: Option<String>,
+    subagent: Option<String>,
+}
+
+// Only the encrypted credential store holds a pending key. Never stage the
+// endpoint, auth protocol or client files supplied by a renderer.
+#[derive(serde::Serialize, Deserialize)]
+struct Pending {
+    binding: String,
+    id: String,
+    owner: u32,
+    key: String,
+    models: Option<ModelSettings>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+impl Pending {
+    fn read(vault: &dyn CredentialVault, slot: &str) -> Option<Option<Self>> {
+        match vault.get(slot).ok()? {
+            None => Some(None),
+            Some(bytes) => serde_json::from_slice(bytes.as_slice()).ok().map(Some),
+        }
+    }
+    fn revision(binding: &str, pending: Option<&Self>) -> String {
+        match pending {
+            Some(p) => tx_engine::sha256_hex(format!("{binding}/{}", p.id).as_bytes()),
+            None => binding.to_owned(),
+        }
+    }
+    fn owner_running(&self) -> bool {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER},
+            System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        };
+        // A second launcher can run before the host takes its single-instance
+        // lock. Do not apply a draft while its original process is still alive.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.owner);
+            if handle.is_null() {
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            let mut code = 0;
+            let running = GetExitCodeProcess(handle, &mut code) == 0 || code == 259;
+            CloseHandle(handle);
+            running
+        }
+    }
+}
+
+impl ModelSettings {
+    fn valid(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 256
+            && !name.starts_with("sk-")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:/+@[]".contains(&b))
+    }
+
+    fn apply(self, client: PortalClient, profile: &mut ProviderProfile) -> bool {
+        let optional = [&self.sonnet, &self.opus, &self.haiku, &self.subagent];
+        if !Self::valid(&self.model)
+            || optional
+                .into_iter()
+                .flatten()
+                .any(|m| !matches!(client, PortalClient::Claude) || !Self::valid(m))
+        {
+            return false;
+        }
+        profile.model = self.model;
+        if matches!(client, PortalClient::Claude) {
+            profile.sonnet_model = self.sonnet;
+            profile.opus_model = self.opus;
+            profile.haiku_model = self.haiku;
+            profile.subagent_model = self.subagent;
+        }
+        true
+    }
+
+    fn display(
+        client: PortalClient,
+        profile: &ProviderProfile,
+        key: Option<&str>,
+    ) -> Option<Value> {
+        let mut fields = json!({"model":profile.model});
+        if matches!(client, PortalClient::Claude) {
+            fields["sonnet"] = json!(profile.sonnet_model);
+            fields["opus"] = json!(profile.opus_model);
+            fields["haiku"] = json!(profile.haiku_model);
+            fields["subagent"] = json!(profile.subagent_model);
+        }
+        if fields
+            .as_object()?
+            .values()
+            .filter_map(Value::as_str)
+            .any(|m| !Self::valid(m) || key.is_some_and(|k| !k.is_empty() && m.contains(k)))
+        {
+            return None;
+        }
+        Some(fields)
+    }
 }
 
 #[derive(Deserialize)]
@@ -81,6 +208,8 @@ struct Preset {
 struct Account {
     balance: Option<Balance>,
     validation: Option<Endpoint>,
+    #[serde(default)]
+    available_models: bool,
 }
 #[derive(Deserialize)]
 struct Balance {
@@ -210,6 +339,7 @@ fn run(cmd: Command) -> Option<Value> {
     };
     let shared = tx_engine::SharedStateRoot::default_persistent().ok()?;
     let privacy = workbench::PrivacyMode::new(shared.base_dir());
+    let lock_file = shared.base_dir().join(format!("portal-edit-{name}.lock"));
     let state = OperationCoordinator::new(
         shared,
         workbench::path_guard::PathGuard::new(),
@@ -345,14 +475,81 @@ fn run(cmd: Command) -> Option<Value> {
         };
         return Some(json!({"identity":credential.identity(),"amountCny":amount}));
     }
+    let pending_slot = format!("{}-pending", proof.slot);
+    let pending = Pending::read(&SystemVault, &pending_slot)?;
+    let draft = pending.as_ref();
+    let resume = cmd.action == Action::Resume;
+    if resume && draft.is_none_or(Pending::owner_running) {
+        return Some(json!(if draft.is_some() { "deferred" } else { "none" }));
+    }
+    let applying = resume || cmd.operation == Some(Operation::Apply);
+    let discard = cmd.operation == Some(Operation::Discard);
+    let listing = cmd.operation == Some(Operation::Models);
     let setup = cmd.action == Action::Setup;
+    let active = cmd.action == Action::Replace || resume;
+    let picker = account.available_models && validation.is_some();
+    let lock = || {
+        let path = tx_engine::checked_path(&lock_file).ok()?;
+        let guard = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        guard.try_lock().ok()?;
+        let latest = Pending::read(&SystemVault, &pending_slot)?;
+        (latest.as_ref().map(|p| &p.id) == draft.map(|p| &p.id)).then_some(guard)
+    };
+    if discard {
+        if cmd.submission.as_ref()?.revision != draft?.id {
+            return Some(json!("changed"));
+        }
+        let _guard = lock()?;
+        SystemVault.remove(&pending_slot).ok()?;
+        return Some(json!("discarded"));
+    }
+    if !resume && cmd.reason.as_deref() == Some("review") {
+        let draft = draft?;
+        let target = state.portal_key_target(app, &policy, &SystemVault).ok();
+        let visible = !privacy.read().unwrap_or(true);
+        let safe = |model: &&str| {
+            visible
+                && ModelSettings::valid(model)
+                && [
+                    target.as_ref().and_then(|t| t.saved_key()),
+                    Some(draft.key.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .all(|key| key.is_empty() || !model.contains(key))
+        };
+        let old = target
+            .as_ref()
+            .and_then(|t| t.profile())
+            .map(|p| p.model.as_str())
+            .filter(safe);
+        let new = draft
+            .models
+            .as_ref()
+            .map(|m| m.model.as_str())
+            .or(old)
+            .filter(safe);
+        return Some(json!({"revision":draft.id,"current":old,"next":new,
+            "changed":target.as_ref().is_none_or(|t|t.revision()!=draft.binding),
+            "keyChanged":target.as_ref().and_then(|t|t.saved_key())!=Some(draft.key.as_str())}));
+    }
     let Ok(target) = state.portal_key_target(app, &policy, &SystemVault) else {
-        return Some(json!("changed"));
+        return Some(json!(if cmd.submission.is_some() {
+            "changed"
+        } else {
+            "conflict"
+        }));
     };
     if setup != target.profile().is_none() {
         return Some(json!("changed"));
     }
-    let profile = target
+    let mut profile = target
         .profile()
         .cloned()
         .or_else(|| preset(&flavor, client))?;
@@ -366,26 +563,95 @@ fn run(cmd: Command) -> Option<Value> {
     }
     // Antigravity selects a saved route in the language server, independently
     // of the file slot. Its main process checks the effective slot.
-    if !setup
-        && !matches!(app, ConnectionClient::Antigravity)
-        && target.live() != (cmd.action == Action::Replace)
-    {
+    if !setup && !matches!(app, ConnectionClient::Antigravity) && target.live() != active {
         return Some(json!("changed"));
     }
+    if applying {
+        let draft = draft?;
+        if !active
+            || draft.binding != target.revision()
+            || (!resume && cmd.submission.as_ref()?.revision != draft.id)
+        {
+            return Some(json!("changed"));
+        }
+        if let Some(models) = draft.models.clone() {
+            if !models.apply(client, &mut profile) {
+                return Some(json!("invalid-model"));
+            }
+        }
+        let _guard = lock()?;
+        return Some(json!(match state.apply_portal_key(
+            app,
+            &target,
+            &profile,
+            &draft.key,
+            &policy,
+            &SystemVault
+        ) {
+            Ok(synced) => {
+                if let Some(url) = effective_gateway(client, &profile) {
+                    proof.remember(&url, &draft.key);
+                }
+                SystemVault.remove(&pending_slot).ok()?;
+                if synced {
+                    "replaced"
+                } else {
+                    "reload"
+                }
+            }
+            Err(_) => "changed",
+        }));
+    }
+    if draft.is_some_and(|d| !active || d.binding != target.revision()) {
+        return Some(json!("changed"));
+    }
+    let revision = Pending::revision(target.revision(), draft);
+    let saved_models = draft.and_then(|p| p.models.clone());
+    if let Some(models) = saved_models.clone() {
+        if !models.apply(client, &mut profile) {
+            return None;
+        }
+    }
+    let saved_key = draft.map(|p| p.key.as_str()).or_else(|| target.saved_key());
     let Some(submission) = cmd.submission else {
-        return Some(json!({"revision": target.revision()}));
+        let models = if privacy.read().unwrap_or(true) {
+            None
+        } else {
+            ModelSettings::display(client, &profile, saved_key)
+        };
+        return Some(json!({"revision": revision, "models": models, "picker": picker}));
     };
-    let key = Zeroizing::new(submission.key);
-    if submission.revision != target.revision() {
+    if submission.revision != revision {
         return Some(json!("changed"));
     }
+    let key = Zeroizing::new(submission.key);
+    let model_edit = submission.models.is_some();
+    let changes = submission.models.or(saved_models);
+    if let Some(models) = changes.clone() {
+        if privacy.read().unwrap_or(true) || !models.apply(client, &mut profile) {
+            return Some(json!("invalid-model"));
+        }
+    }
+    let key = if key.is_empty() && (model_edit || listing) && !setup {
+        saved_key?
+    } else {
+        key.as_str()
+    };
     if key.is_empty() || key.len() > 2048 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Some(json!("invalid"));
     }
-    let key = key.as_str();
     let rt = runtime()?;
+    let mut available = Vec::new();
+    if listing && (!picker || privacy.read().unwrap_or(true)) {
+        return None;
+    }
     let accepted = rt.block_on(async {
         if let Some(url) = &validation {
+            if picker && !privacy.read().unwrap_or(true) {
+                let (status, names) = workbench::portal_models(url, key).await;
+                available = names;
+                return status;
+            }
             return workbench::probe_portal_account(url, key, PortalProbeKind::KeyValidation).await;
         }
         let protocol = match app {
@@ -414,11 +680,57 @@ fn run(cmd: Command) -> Option<Value> {
     match accepted {
         PortalProbeResult::KeyAccepted => {}
         PortalProbeResult::AuthRejected => {
-            proof.revoke(key);
+            if target.saved_key() == Some(key) {
+                proof.revoke(key);
+            }
             return Some(json!("invalid"));
         }
         PortalProbeResult::PermissionDenied => return Some(json!("denied")),
         _ => return Some(json!("unverified")),
+    }
+    if listing {
+        if privacy.read().unwrap_or(true) {
+            return None;
+        }
+        return Some(json!({"available":available}));
+    }
+    if picker && !privacy.read().unwrap_or(true) {
+        let missing = std::iter::once(&profile.model)
+            .chain(
+                [
+                    &profile.sonnet_model,
+                    &profile.opus_model,
+                    &profile.haiku_model,
+                    &profile.subagent_model,
+                ]
+                .into_iter()
+                .filter_map(Option::as_ref),
+            )
+            .any(|id| !available.contains(id));
+        if missing && (model_edit || !submission.keep) {
+            return Some(json!("not-listed"));
+        }
+    }
+    let _guard = lock()?;
+    if active {
+        if state
+            .portal_key_target(app, &policy, &SystemVault)
+            .ok()?
+            .revision()
+            != target.revision()
+        {
+            return Some(json!("changed"));
+        }
+        let new = Pending {
+            binding: target.revision().into(),
+            id: tx_engine::sha256_hex(tx_engine::next_tx_id("draft").as_bytes()),
+            owner: std::process::id(),
+            key: key.to_string(),
+            models: changes,
+        };
+        let bytes = Zeroizing::new(serde_json::to_vec(&new).ok()?);
+        SystemVault.put(&pending_slot, &bytes).ok()?;
+        return Some(json!("deferred"));
     }
     let result = state.apply_portal_key(app, &target, &profile, key, &policy, &SystemVault);
     if result.is_ok() {
@@ -430,7 +742,10 @@ fn run(cmd: Command) -> Option<Value> {
         Ok(true) if setup => "saved",
         Ok(true) => "replaced",
         Ok(false) => "reload",
-        Err(_) => "changed",
+        Err(_) => match state.portal_key_target(app, &policy, &SystemVault) {
+            Ok(current) if current.revision() != target.revision() => "changed",
+            _ => "unavailable",
+        },
     }))
 }
 
@@ -488,6 +803,32 @@ mod tests {
 
     #[derive(Default)]
     struct TestVault(std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>);
+
+    #[test]
+    fn pending_edits_bind_to_both_revisions_and_wait_for_the_owner_to_exit() {
+        let vault = TestVault::default();
+        let mut staged = Pending {
+            binding: "active".into(),
+            id: "first".into(),
+            owner: std::process::id(),
+            key: "synthetic".into(),
+            models: None,
+        };
+        assert!(Pending::read(&vault, "draft").unwrap().is_none());
+        vault
+            .put("draft", &serde_json::to_vec(&staged).unwrap())
+            .unwrap();
+        let saved = Pending::read(&vault, "draft").unwrap().unwrap();
+        assert!(saved.owner_running());
+        let rev = Pending::revision("active", Some(&saved));
+        assert_ne!(rev, Pending::revision("active", None));
+        assert_ne!(rev, Pending::revision("external", Some(&saved)));
+        staged.id = "newer".into();
+        assert_ne!(rev, Pending::revision("active", Some(&staged)));
+        vault.put("draft", b"malformed").unwrap();
+        assert!(Pending::read(&vault, "draft").is_none());
+    }
+
     impl connections::vault::CredentialVault for TestVault {
         fn get(
             &self,
@@ -564,6 +905,40 @@ mod tests {
         assert!(!same_origin(&origin, "https://example.org:444/models"));
         assert!(!same_origin(&origin, "https://user@example.org/models"));
         assert!(same_origin(&origin, "https://example.org/models"));
+    }
+
+    #[test]
+    fn model_settings_never_accept_route_fields_or_publish_credentials() {
+        let mut profile = ProviderProfile {
+            base_url: "https://example.org/v1".into(),
+            model: "demo".into(),
+            sonnet_model: None,
+            opus_model: None,
+            haiku_model: None,
+            subagent_model: None,
+            wire_protocol: None,
+        };
+        for field in ["baseUrl", "url", "key", "wireProtocol"] {
+            assert!(serde_json::from_value::<ModelSettings>(
+                json!({"model":"new", (field):"other"})
+            )
+            .is_err());
+        }
+        for model in ["", "a,b", "a\nb", "sk-secret", "a b"] {
+            assert!(!ModelSettings::valid(model));
+        }
+        let settings = || {
+            serde_json::from_value::<ModelSettings>(json!({"model":"new","opus":"test[1m]"}))
+                .unwrap()
+        };
+        assert!(!settings().apply(PortalClient::Codex, &mut profile));
+        assert!(settings().apply(PortalClient::Claude, &mut profile));
+        assert_eq!(profile.base_url, "https://example.org/v1");
+        assert!(ModelSettings::display(PortalClient::Claude, &profile, Some("test[1m]")).is_none());
+        let fields = ModelSettings::display(PortalClient::Claude, &profile, None).unwrap();
+        assert_eq!(fields["opus"], "test[1m]");
+        assert_eq!(fields["model"], "new");
+        assert_eq!(fields.as_object().unwrap().len(), 5);
     }
 
     #[test]

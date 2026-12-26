@@ -33,6 +33,69 @@ export function mismatchedCodexVersion(entry: CatalogArtifactSummary, pkg?: stri
   return actual && actual !== entry.version ? actual : undefined;
 }
 
+export interface VerifiedActualCodexInstall {
+  targetVersion: string;
+  status: "not-installed" | "update-available";
+}
+
+/**
+ * Evaluates whether an already-inspected (cached or downloaded) Codex Windows MSIX whose
+ * manifest label differs from its actual signed payload version can be explicitly installed
+ * by user confirmation under its real inspected version (`targetVersion`).
+ *
+ * Automatic one-click install and catalog target pinning remain blocked (`version-mismatch`),
+ * and packages that are equal to or older than the installed copy are never offered.
+ */
+export function verifiedActualCodexInstall(
+  entry: CatalogArtifactSummary,
+  scan: AllAppsScanReport | null,
+  mode: CatalogInstallMode,
+  cached?: CachedCatalogArtifact,
+  downloaded?: CatalogDownloadResult,
+): VerifiedActualCodexInstall | null {
+  if (!scan || !isCodexStoreCatalogEntry(entry) || !isCurrentHostPlatform(scan, entry.platform)) {
+    return null;
+  }
+  const matchedDownload = matchesCatalogDownload(entry, downloaded) ? downloaded : undefined;
+  const pkgVer =
+    matchedDownload?.msixPackageVersion ?? cached?.codexStoreVersions?.cachedPackageVersion ?? null;
+  const appVer =
+    matchedDownload?.msixAppVersion ?? cached?.codexStoreVersions?.cachedAppVersion ?? null;
+  const mismatched = mismatchedCodexVersion(entry, pkgVer ?? undefined, appVer ?? undefined);
+  if (!mismatched) return null;
+  const actions = matchedDownload ? matchedDownload.actions : entry.actions;
+
+  if (mode === "portable") {
+    if (!entry.actions?.portable || !actions?.portable || !appVer) return null;
+    const local = clientInstallations("codex", scan, cached).portable;
+    if (!local) {
+      return { targetVersion: appVer, status: "not-installed" };
+    }
+    if (!local.version || compareVersions(local.version, appVer) !== -1) {
+      return null;
+    }
+    return { targetVersion: appVer, status: "update-available" };
+  }
+
+  if (!entry.actions?.store || !actions?.store || !pkgVer) return null;
+  const targetVersion = isPackageVersion(entry.version) ? pkgVer : (appVer ?? pkgVer);
+  const local = clientInstallations("codex", scan, cached).system;
+  if (!local) {
+    return { targetVersion, status: "not-installed" };
+  }
+  if (local.packageVersion && compareVersions(local.packageVersion, pkgVer) !== -1) {
+    return null;
+  }
+  if (local.version && appVer && compareVersions(local.version, appVer) !== -1) {
+    return null;
+  }
+  const confirmedNewer =
+    (Boolean(local.packageVersion) && compareVersions(local.packageVersion, pkgVer) === -1) ||
+    (Boolean(local.version && appVer) && compareVersions(local.version, appVer) === -1);
+  if (!confirmedNewer) return null;
+  return { targetVersion, status: "update-available" };
+}
+
 export function hasNoClientUpdate(status?: ClientUpdateStatus | null): boolean {
   return status === "up-to-date" || status === "ahead" || status === "no-newer-mirror-package";
 }

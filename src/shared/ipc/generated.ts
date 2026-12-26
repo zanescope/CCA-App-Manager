@@ -249,6 +249,14 @@ export type LaunchDesktopAppReport = { app: string, installRoot: string, launche
 
 export type ManagedInstallRecord = { installId: string, appId: string, kind: CatalogAppKind, scope: string, installMethod: InstallerKind, version: string, artifactSha256: string, installRoot: string, binaryPath?: string, systemProductId?: string, ownedShortcuts: Array<string>, ownedPathEntries: Array<OwnedPathEntry>, provenance: ManifestProvenance, installedAt: string, updatedAt: string, };
 
+export type ManagerUpdateAsset = { fileName: string, downloadUrl: string, sizeBytes: number, sha256?: string, };
+
+export type ManagerUpdateCheckReport = { currentVersion: string, latestVersion: string, hasUpdate: boolean, platform: string, releaseUrl: string, releaseName?: string, publishedAt?: string, releaseNotes?: string, checkedSourceUrl: string, asset?: ManagerUpdateAsset, };
+
+export type ManagerUpdateDownloadResult = { fileName: string, verifiedPath: string, exportedPath: string, sourceUrl: string, sizeBytes: number, sha256: string, };
+
+export type ManagerVersionInfo = { currentVersion: string, platform: string, defaultReleasePageUrl: string, defaultUpdateUrl: string, };
+
 export type ManifestProvenance = { "trustedPinnedDigest": { source_label: string, manifest_sha256: string, } } | { "userSuppliedLocal": { source_path: string, manifest_sha256: string, } } | { "unverifiedRemote": { source_label: string, manifest_sha256: string, } };
 
 export type ModelsCheckReport = { ok: boolean, statusCode: number, latencyMs: number, endpointChecked: string, requestedUrl: string, finalUrl: string, redirectLocation?: string, contentType?: string, networkReachable: boolean, responseSchemaValid: boolean, authEvidence: AuthEvidence, modelCount: number, sampleModels: Array<string>, message: string, };
@@ -403,6 +411,8 @@ export interface IpcCommands {
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
   catalog_partial_bytes: { args: { sha256: string; clearAt?: number | null }; result: number };
   check_app_processes: { args: { app: string }; result: ProcessCheckReport };
+  check_manager_update: { args: { updateUrl?: string | null; mirrorPrefix?: string | null }; result: ManagerUpdateCheckReport };
+  clear_audit_logs: { args: Record<string, never>; result: number };
   clear_override_i18n_packs: { args: Record<string, never>; result: ClearOverridePacksReport };
   close_app_processes: { args: { app: string; installRoot?: string | null }; result: CloseAppProcessesReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
@@ -417,6 +427,7 @@ export interface IpcCommands {
   discover_pending_transactions: { args: { installRoot: string }; result: Array<TxJournal> };
   download_and_stage_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string; selectedSourceUrl?: string | null; mirrorPrefix?: string | null; exportToDownloads?: boolean | null; automaticRoutes?: boolean | null; resumeMirrors?: Array<string> | null }; result: CatalogDownloadResult };
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
+  download_manager_update: { args: { downloadUrl: string; fileName: string; expectedSizeBytes: number; expectedSha256: string; mirrorPrefix?: string | null }; result: ManagerUpdateDownloadResult };
   estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
   evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
   execute_deep_clean: { args: { app: TargetApp; expectedPlanDigest: string; cleanSelection: DeepCleanSelection }; result: DeepCleanExecutionReport };
@@ -433,6 +444,7 @@ export interface IpcCommands {
   get_client_portal_status: { args: { client: PortalClient; refresh: boolean }; result: PortalAccountStatus };
   get_config_health: { args: Record<string, never>; result: ConfigHealthReport };
   get_connection_status: { args: { client: ConnectionClient }; result: ConnectionStatus };
+  get_manager_version: { args: Record<string, never>; result: ManagerVersionInfo };
   get_operation_snapshot: { args: Record<string, never>; result: ActiveOperationSnapshot };
   get_pending_connection_import: { args: Record<string, never>; result: PendingConnectionImport | null };
   get_privacy_mode: { args: Record<string, never>; result: boolean };
@@ -444,6 +456,7 @@ export interface IpcCommands {
   install_codex_native_mcp_plugin: { args: Record<string, never>; result: CodexNativeMcpInstallReport };
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   launch_desktop_app: { args: { app: string; installRoot: string }; result: LaunchDesktopAppReport };
+  launch_manager_installer: { args: { fileName: string; expectedSha256: string }; result: string };
   launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string; expectedInstallRoot?: string | null }; result: VerifiedInstallerLaunchResult };
   list_cached_catalog_artifacts: { args: { codexStoreCandidateSha256?: string | null }; result: Array<CachedCatalogArtifact> };
   list_connection_profiles: { args: { client: ConnectionClient }; result: Array<SavedConnectionProfile> };
@@ -453,6 +466,7 @@ export interface IpcCommands {
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
   open_brand_support_link: { args: { id: string }; result: null };
   open_cc_switch_default_apps: { args: Record<string, never>; result: null };
+  open_manager_release_url: { args: { url?: string | null }; result: null };
   open_repository_url: { args: Record<string, never>; result: null };
   plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
@@ -465,7 +479,7 @@ export interface IpcCommands {
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
   query_profile_balance: { args: { client: PortalClient; profileId: string; forceRefresh?: boolean | null }; result: number | null };
   queue_cc_switch_import: { args: { provider: CcSwitchProvider }; result: null };
-  reconcile_client_compatibility: { args: { forceSync?: boolean | null; autoRestore?: boolean | null; syncEnabled?: boolean | null }; result: CompatibilityReport };
+  reconcile_client_compatibility: { args: { forceSync?: boolean | null; autoRestore?: boolean | null; syncEnabled?: boolean | null; mirrorPrefix?: string | null }; result: CompatibilityReport };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
   remove_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalRemoveResult };

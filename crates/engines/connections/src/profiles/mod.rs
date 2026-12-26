@@ -85,7 +85,9 @@ impl ProbeRoute {
     }
 }
 
-pub(crate) use antigravity::antigravity_probe_route;
+pub(crate) use antigravity::{
+    antigravity_probe_route, portal_config_identity as antigravity_portal_identity,
+};
 pub(crate) use claude::desktop_probe_route;
 pub(crate) use codex::codex_probe_route;
 
@@ -129,6 +131,36 @@ pub(crate) fn replace_portal_key(
             Some(serde_json::to_vec_pretty(&config).map_err(|_| invalid())?),
         );
     }
+    Ok(())
+}
+
+// The caller already verified the live gateway with replace_portal_key.
+pub(crate) fn replace_portal_models(
+    client: Client,
+    files: &mut ProfileFiles,
+    profile: &ProviderProfile,
+) -> Result<(), ProfileError> {
+    let path = match client {
+        Client::Codex => return codex::replace_portal_model(files, &profile.model),
+        Client::ClaudeDesktop => claude::GATEWAY,
+        Client::Antigravity => antigravity::CONFIG,
+        Client::ClaudeCode => return Err(ProfileError::Invalid("client")),
+    };
+    let invalid = || ProfileError::Invalid(path);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(file(files, path)?.ok_or_else(invalid)?).map_err(|_| invalid())?;
+    if client == Client::ClaudeDesktop {
+        config["inferenceModels"] = claude::models(profile)?.into();
+    } else {
+        if !config["models"].is_null() && !config["models"].is_object() {
+            return Err(invalid());
+        }
+        config["models"]["defaultModelId"] = profile.model.clone().into();
+    }
+    files.insert(
+        path.into(),
+        Some(serde_json::to_vec_pretty(&config).map_err(|_| invalid())?),
+    );
     Ok(())
 }
 

@@ -208,6 +208,203 @@ test("Regular menu preserves both buttons and only permits settled routes to swi
   }
 });
 
+for (const client of ["codex", "claude", "antigravity"]) {
+  test(client + " edits models from the key page without exposing or requiring the saved key", async t => {
+    const calls = [];
+    const { api, panel, win } = await mountWidget(t, {
+      keyClient: client,
+      onEditKey: async (mode, data) => {
+        if (!data) return { ticket: "fixture", models: { model: "old" } };
+        calls.push(JSON.parse(JSON.stringify(data)));
+        return "replaced";
+      },
+      onRefresh: () => {},
+    });
+    win.happyDOM.setViewport({ width: 1200, height: 800 });
+    api.openPopover();
+    api.render({ brandName:"LampAPI", activeSlot:"official", gatewayState:"standby", canEditKey:true, actions:regularActions() });
+    const click = selector => trustedClick(win, panel.querySelector(selector));
+    click(".gear");
+    await new Promise(resolve => setImmediate(resolve));
+    const key = win.__testField.querySelector("input");
+    key.value = "fixture-draft";
+    click(".edit-models");
+    assert.equal(panel.querySelector(".model-footer small").textContent, "同时保存密钥");
+    assert.equal(panel.querySelectorAll(".model-form input").length, client === "claude" ? 5 : 1);
+    const model = () => panel.querySelector(".model-form input");
+    assert.equal(model().value, "old");
+    model().value = "unsaved";
+    click(".model-footer button:last-child");
+    assert.equal(key.value, "fixture-draft");
+    key.value = "";
+    click(".edit-models");
+    assert.equal(model().value, "old");
+    const save = panel.querySelector(".model-footer button");
+    assert.equal(save.textContent, "保存");
+    assert.doesNotMatch(panel.textContent, /返回后保存/);
+    assert.equal(save.disabled, true);
+    model().value = "";
+    model().dispatchEvent(new win.Event("input", {bubbles:true}));
+    assert.equal(panel.querySelector(".model-footer button").disabled,true);
+    model().value = "new-model";
+    model().dispatchEvent(new win.Event("input", {bubbles:true}));
+    if (client === "claude") panel.querySelector('[name="opus"]').value = "opus-1[1m]";
+    assert.equal(calls.length,0);
+    assert.equal(panel.style.height,"233px");
+    click(".model-footer button");
+    assert.equal(save.textContent, "保存中…");
+    assert.equal(save.disabled, true);
+    assert.equal(model().disabled, true);
+    click(".model-footer button");
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].key,"");
+    assert.equal(calls[0].models.model,"new-model");
+    assert.equal(calls[0].models.opus, client === "claude" ? "opus-1[1m]" : undefined);
+    assert.deepEqual(Object.keys(calls[0]).sort(),["key","models","ticket"]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(panel.classList.contains("editing"), false);
+  });
+
+  test(client + " available models retry, deferred save and separate review", async t => {
+    const calls = [];
+    let refresh = 0, lists = 0;
+    const { api, panel, win } = await mountWidget(t, {
+      keyClient: client,
+      onEditKey: async (mode, data) => {
+        if (!data) return { ticket:"fixture", picker:true, models:{model:"old"} };
+        calls.push(data.op || "save");
+        if (data.op === "models") return ++lists === 1 ? "unavailable" : ["old","new"];
+        if (data.op === "review") return {ticket:"review",current:"old",next:"new"};
+        if (data.op === "apply") return "replaced";
+        assert.equal(data.models.model, "new");
+        return "deferred";
+      },
+      onRefresh: () => { refresh++; },
+    });
+    const click = async selector => {
+      const button = panel.querySelector(selector);
+      button.focus();
+      trustedClick(win, button);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    api.openPopover();
+    api.render({brandName:"LampAPI",activeSlot:"provider",gatewayState:"active",canEditKey:true,actions:regularActions()});
+    await click(".gear");
+    await click(".edit-models");
+    assert.equal(panel.querySelector(".model-form select"), null);
+    assert.equal(panel.querySelector(".model-footer button").textContent, "重试");
+    await click(".model-footer button");
+    const fields = panel.querySelectorAll(".model-form select");
+    assert.equal(fields.length, client === "claude" ? 5 : 1);
+    fields[0].value = "new";
+    fields[0].dispatchEvent(new win.Event("change",{bubbles:true}));
+    await click(".model-footer button");
+    const pending = panel.querySelector(".pending-config");
+    assert.equal(pending.hidden, false);
+    assert.equal(refresh, 0);
+    await click(".pending-config");
+    await click(".review-form button:last-child.pill");
+    assert.equal(pending.hidden, false);
+    assert.deepEqual(calls, ["models","models","save","review"]);
+    await click(".pending-config");
+    await click(".review-form .primary");
+    assert.equal(pending.hidden, true);
+    assert.equal(calls.at(-1), "apply");
+    assert.equal(refresh, 1);
+  });
+
+  test(client + " model save retains edits when setup needs a key or verification fails", async t => {
+    const calls = [];
+    const { api, panel, win } = await mountWidget(t, {
+      keyClient: client,
+      onEditKey: async (mode, data) => {
+        if (!data) return { ticket: "fixture", models: { model: "old" } };
+        calls.push([mode, data.key, data.models.model]);
+        return calls.length === 1 ? "invalid" : "saved";
+      },
+      onRefresh: () => {},
+    });
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const click = selector => trustedClick(win, panel.querySelector(selector));
+    api.openPopover();
+    api.render({ brandName:"LampAPI", activeSlot:"official", gatewayState:"unconfigured", canEditKey:true, actions:regularActions() });
+    click(".gear");
+    await tick();
+    click(".edit-models");
+    const model = panel.querySelector(".model-form input");
+    model.value = "new-model";
+    model.dispatchEvent(new win.Event("input", { bubbles:true }));
+    click(".model-footer button");
+    assert.equal(calls.length, 0);
+    assert.match(panel.querySelector(".key-tip").textContent, /请填写 API 密钥/);
+    const key = win.__testField.querySelector("input");
+    for (const value of ["bad-key", "new-key"]) {
+      key.value = value;
+      key.dispatchEvent(new win.Event("input", { bubbles:true }));
+      click(".edit-models");
+      assert.equal(panel.querySelector(".model-form input").value, "new-model");
+      click(".model-footer button");
+      await tick();
+      if (value === "bad-key") {
+        assert.match(panel.querySelector(".key-tip").textContent, /密钥无效/);
+        assert.equal(key.value, "");
+      }
+    }
+    assert.deepEqual(calls, [["setup","bad-key","new-model"], ["setup","new-key","new-model"]]);
+    assert.equal(panel.classList.contains("editing"), false);
+  });
+}
+
+test("Antigravity group picker saves a launch model without changing a live key", async t => {
+  const calls=[];
+  let hint;
+  const {win,panel,api}=await mountWidget(t,{
+    keyClient:"antigravity",
+    onEditKey:async()=>({ticket:"mock"}),
+    onGroups:async input=>{
+      calls.push(input);
+      if (input.op==="switch") return {error:hint};
+      return {revision:"one",groups:["分组 1"],activeGroup:0,changed:input.op==="select",preferred:input.model || "",
+        choices:[{index:1,id:"gemini-4-pro",context:128000,efforts:["low","high"]}]};
+    },
+  });
+  const route=vm.runInNewContext(widgetSrc+"\nccaPortalRoute");
+  win.happyDOM.setViewport({width:1200,height:800});
+  api.render({...route({slot:"provider",configured:true,keyStatus:"valid",brand:"LampAPI"}),
+    canEditKey:true,actions:regularActions()});
+  api.openPopover();
+  trustedClick(win,panel.querySelector(".gear"));
+  await new Promise(resolve=>setImmediate(resolve));
+  trustedClick(win,[...panel.querySelectorAll("button")].find(b=>b.textContent==="分组"));
+  const select=panel.querySelector('[aria-label="下次启动模型"]');
+  assert.equal(select.hidden,false);
+  select.value="gemini-4-pro";
+  select.dispatchEvent(new win.Event("change"));
+  assert.match(panel.querySelector(".key-tip").textContent,/low\/high/);
+  trustedClick(win,panel.querySelector(".key-page .primary"));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(structuredClone(calls),[{op:"status"},{op:"select",revision:"one",model:"gemini-4-pro"}]);
+  assert.match(panel.querySelector(".key-tip").textContent,/重启后生效/);
+  const operation=panel.querySelector('[aria-label="选择密钥分组"]');
+  operation.value="-2";
+  operation.dispatchEvent(new win.Event("change"));
+  assert.equal(panel.querySelector(".key-page .primary").disabled,true);
+  select.value="gemini-4-pro";
+  select.dispatchEvent(new win.Event("change"));
+  assert.match(panel.querySelector(".key-tip").textContent,/重启语言服务/);
+  for (hint of ["上下文过长，请输入 / 选「压缩对话」","上下文过长，请新建会话。"]) {
+    trustedClick(win,panel.querySelector(".key-page .primary"));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(structuredClone(calls.at(-1)),{op:"switch",revision:"one",model:"gemini-4-pro"});
+    assert.equal(panel.querySelector(".key-tip.error").textContent,hint);
+    assert.equal(select.value,"gemini-4-pro");
+    assert.equal(panel.querySelector(".key-page .primary").disabled,false);
+  }
+  trustedClick(win,panel.querySelector(".key-page .compact"));
+  assert.equal(select.hidden,true);
+  assert.notEqual(panel.querySelector(".key-field").style.display,"none");
+});
+
 test("settings use the same inline editor in each state and never submit on badge or cancel", async t => {
   const calls = [];
   let refreshes = 0;
@@ -426,6 +623,16 @@ test("native key submissions require the same window, mode and revision and do n
       assert.equal(await edit(mode,yes,apply,owner,data),output);
       assert.equal(await edit(mode,yes,apply,owner,data),"changed");
     }
+    output = { revision, models:{model:"old", key:"not-for-renderer", baseUrl:"https://not-for-renderer.test"} };
+    const opened = await edit("standby",yes,apply,owner);
+    assert.equal(opened.models.model,"old");
+    assert.doesNotMatch(JSON.stringify(opened),/not-for-renderer/);
+    const models = {...opened.models,model:"new-model"};
+    const submission = {ticket:opened.ticket,key:"",models};
+    assert.equal(await edit("standby",yes,apply,owner,{...submission,models:{...models,url:"other"}}),"invalid-model");
+    output = "replaced";
+    assert.equal(await edit("standby",yes,apply,owner,submission),"replaced");
+    assert.equal(calls.at(-1).submission.models.model,"new-model");
     output = {key:"fixture-key"};
     assert.equal(await edit("setup",yes,apply,owner),"unavailable");
   }
@@ -497,14 +704,14 @@ test("A broken gateway hides cached credit, late replies, tooltips and reveal co
       const render = (status, amount) => api.render({
         ...layout, ...route({ slot: "provider", configured: true, brand: "LampAPI", keyStatus: status }),
         showBalance: true, savedBalance: true, amountMasked: false, canToggleMask: true,
-        remainingText: amount, balanceText: "账户余额：" + amount, balanceUpdatedAt: Date.now(),
+        remainingText: amount, balanceText: "剩余额度：" + amount, balanceUpdatedAt: Date.now(),
         usageDisplay: "今日 ¥3.20", keyName: "团队 A",
       });
       render("valid", "¥12.34");
       assert.match(panel.textContent, /¥12\.34/);
       for (const amount of ["¥12.34", "¥56.78"]) {
         render(keyStatus, amount);
-        assert.doesNotMatch(panel.innerHTML, /¥|上次更新|团队 A|账户余额/);
+        assert.doesNotMatch(panel.innerHTML, /¥|上次更新|团队 A|剩余额度/);
         assert.equal(panel.querySelector(".balance-action"), null);
         assert.equal(panel.querySelector(".actions button").disabled, false);
         assert.deepEqual(Array.from(panel.querySelectorAll(".link-btn"), b => b.textContent),
@@ -1360,9 +1567,9 @@ test("Claude Chat relays visible turns in both directions without submitting the
 });
 
 for (const [scenario, account, expected] of [
-  ["balance only", 12.34, [["账户余额：¥12.34", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
+  ["balance only", 12.34, [["剩余额度：¥12.34", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
   ["all", {amountCny:0, usageDisplay:"今日 ¥0.00", groupName:"团队 A"},
-    [["账户余额：¥0.00", "充值", "↗"], ["今日消耗：¥0.00", "记录", "↗"], ["密钥分组：团队 A", "密钥", "↗"]]],
+    [["剩余额度：¥0.00", "充值", "↗"], ["今日消耗：¥0.00", "记录", "↗"], ["密钥分组：团队 A", "密钥", "↗"]]],
   ["group only", {groupName:"团队 A", usageDisplay:"  "},
     [["查余额 · 充值", "↗"], ["使用记录对账", "↗"], ["密钥分组：团队 A", "密钥", "↗"]]],
   ["usage only", {usageDisplay:"今日 120 tokens", groupName:"sk-private"},

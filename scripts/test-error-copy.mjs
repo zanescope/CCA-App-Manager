@@ -275,3 +275,37 @@ test("all clients separate shutdown, residual processes and ordinary file permis
     assert.match(resolveFailure({code:"permission",message:"写入被拒绝"}, "汉化 " + name + " 失败").message, /读写目标目录/);
   }
 });
+
+test("MSIX deployment permission failures surface UAC, built-in Administrator, and portable fallback guidance", async () => {
+  const { formatFailureBanner, parseStatusBanner } = await loadTsModule("src/shared/errorCopy.ts");
+
+  const uac = parseStatusBanner(
+    formatFailureBanner("离线安装 Codex 失败", {
+      code: "permission",
+      message: "已取消管理员权限授权（UAC）。Codex 官方 MSIX 包含系统级沙盒服务，部署需要管理员权限。",
+    }),
+  );
+  assert.equal(uac.code, "permission");
+  assert.match(uac.primary, /已取消管理员权限授权/);
+  assert.match(uac.primary, /便携安装/);
+
+  const builtinAdmin = parseStatusBanner(
+    formatFailureBanner("离线安装 Codex 失败", {
+      code: "permission",
+      message: "Windows 拒绝在内置 Administrator 账户下部署 MSIX 系统包：0x80073CF9。",
+    }),
+  );
+  assert.equal(builtinAdmin.code, "permission");
+  assert.match(builtinAdmin.primary, /内置 Administrator/);
+  assert.match(builtinAdmin.primary, /便携安装/);
+
+  const appxPerm = parseStatusBanner(
+    formatFailureBanner("离线安装 Codex 失败", {
+      code: "permission",
+      message: "Add-AppxPackage 安装失败（权限不足）：0x80070005。",
+    }),
+  );
+  assert.equal(appxPerm.code, "permission");
+  assert.match(appxPerm.primary, /安装 MSIX 系统包需要管理员权限/);
+  assert.match(appxPerm.primary, /便携安装/);
+});

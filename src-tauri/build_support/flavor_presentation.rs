@@ -138,6 +138,8 @@ pub(super) struct PortalSource {
     antigravity_app_oauth: Option<AntigravityAppOAuth>,
     live_balance: Option<BalanceSource>,
     key_validation: Option<KeySource>,
+    #[serde(default)]
+    model_picker: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -301,6 +303,10 @@ pub(super) fn portal(
             .then_some(url)
             .ok_or("unlisted portal host")
     };
+    account.available_models = p.model_picker;
+    if account.available_models && !p.key_validation.as_ref().is_some_and(|key| key.enabled) {
+        return Err("modelPicker requires keyValidation");
+    }
     if let Some(key) = p.key_validation {
         if (key.enabled && key.endpoint_url.is_none())
             || key.auth_header.as_deref().is_some_and(|v| v != "bearer")

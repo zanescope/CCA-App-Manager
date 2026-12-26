@@ -388,37 +388,88 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return { check, reset, trackSave };
   }
 
+  // Run once before the host reads the gateway. This path performs local
+  // work only. Key validation and model discovery stay on the worker.
+  function resumePending(client, helper, load, platform) {
+    if (platform !== "win32" || !validBalanceHelper(helper)) return false;
+    const [file, digest] = helper;
+    try {
+      const fs = load("node:fs");
+      if (!fs.lstatSync(file).isFile() ||
+          load("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== digest) return false;
+      const result = JSON.parse(load(file).exchange(JSON.stringify({portalClient: client, action:"resume"})));
+      return ["deferred", "changed", "conflict", "invalid-model"].includes(result);
+    } catch { return false; }
+  }
+
   // Keep the native revision in the main process, scoped to the trusted window.
-  // The panel receives only a short-lived ticket. It cannot choose an endpoint.
-  function createKeyEditor(client, helper, load, platform, verification) {
+  // The panel receives a short-lived ticket and model names, never an endpoint or saved key.
+  function createKeyEditor(client, helper, load, platform, verification, modelProtocol) {
     const editors = new WeakMap();
+    let staged = resumePending(client, helper, load, platform);
     let pending = false;
     return async function edit(mode, trusted, apply, owner, input) {
+      if (input?.op === "status") return Boolean(owner && trusted() && staged);
       if (pending || !owner || !trusted() || !["setup", "standby", "replace"].includes(mode) ||
           !["codex", "claude", "antigravity"].includes(client)) return "unavailable";
       pending = true;
       try {
         const request = { portalClient: client, action: mode };
-        if (input == null) {
+        const review = input?.op === "review";
+        if (input == null || review) {
           editors.delete(owner);
+          if (review) request.reason = "review";
           const info = await invokePlugin(helper, load, platform, request);
-          if (info === "changed") return info;
+          if (info === "changed" || info === "conflict") return info;
           if (!trusted() || typeof info?.revision !== "string" || !/^[a-f0-9]{64}$/.test(info.revision)) return "unavailable";
           const ticket = load("node:crypto").randomUUID();
-          editors.set(owner, { mode, ticket, revision: info.revision, opened: Date.now() });
-          return { ticket };
+          const fields = client === "claude" ? ["model","sonnet","opus","haiku","subagent"] : ["model"];
+          const models = typeof info.models?.model === "string"
+            ? Object.fromEntries(fields.map(k => [k, typeof info.models[k] === "string" ? info.models[k] : ""])) : null;
+          editors.set(owner, { mode, ticket, revision: info.revision, opened: Date.now(), models, fields, review, picker: info.picker === true });
+          if (review) return {ticket, current:info.current, next:info.next, keyChanged:!!info.keyChanged, changed:!!info.changed};
+          return models ? {ticket, models, ...(info.picker ? {picker:true} : {})} : {ticket};
         }
         const editor = editors.get(owner);
         if (!editor || editor.mode !== mode || editor.ticket !== input.ticket ||
             Date.now() - editor.opened > 300000) return "changed";
-        if (typeof input.key !== "string" || !/^[!-~]{1,2048}$/.test(input.key)) return "invalid";
-        request.submission = { key: input.key, revision: editor.revision };
+        const models = input.models;
+        if (input.op === "models") {
+          if (!editor.picker || editor.review || !editor.models || typeof input.key !== "string" ||
+              (input.key && !/^[!-~]{1,2048}$/.test(input.key))) return "invalid";
+          const result = await invokePlugin(helper, load, platform, {...request,operation:"models",
+            submission:{revision:editor.revision,key:input.key}});
+          if (!trusted() || editors.get(owner) !== editor) return "changed";
+          if (!Array.isArray(result?.available)) return result || "unavailable";
+          const protocol = modelProtocol?.();
+          return protocol ? result.available.filter(id => chatModel(id, protocol)) : result.available;
+        }
+        if (editor.review) {
+          if (!["apply","discard"].includes(input.op) || (input.op==="apply" && mode!=="replace")) return "changed";
+          request.operation = input.op;
+          request.submission = { revision: editor.revision, key:"" };
+        } else {
+          if (input.op != null) return "invalid";
+          if (models != null && (!editor.models || !models.model ||
+              Object.keys(models).some(k => !editor.fields.includes(k)) ||
+              editor.fields.some(k => typeof models[k] !== "string" ||
+                !/^[a-zA-Z0-9._:/+@\[\]-]{0,256}$/.test(models[k]) || models[k].startsWith("sk-")))) return "invalid-model";
+          const reuse = mode !== "setup" && input.key === "" && models &&
+            editor.fields.some(k => models[k] !== editor.models[k]);
+          if (!reuse && (typeof input.key !== "string" || !/^[!-~]{1,2048}$/.test(input.key))) return "invalid";
+          request.submission = { key: input.key, revision: editor.revision };
+          if (input.keep === true && models == null) request.submission.keep = true;
+          if (models) request.submission.models = Object.fromEntries(editor.fields.map(k => [k,models[k] || null]));
+        }
         const operation = invokePlugin(helper, load, platform, request);
         const result = await (verification ? verification.trackSave(operation) : operation);
-        if (result === "invalid" || result === "denied" || result === "unverified") return result;
+        if (["invalid","denied","unverified","invalid-model","not-listed"].includes(result)) return result;
         editors.delete(owner);
+        if (result === "deferred") { staged = true; return result; }
+        if (result === "discarded") { staged = false; return result; }
         if (result === "changed") return result;
         if (result !== "reload" && result !== (mode === "setup" ? "saved" : "replaced")) return "unavailable";
+        staged = false;
         if (!trusted()) return "reload";
         try { return await apply(result); } catch { return "reload"; }
       } catch { return "unavailable"; }
@@ -431,7 +482,263 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return invokePlugin(helper, load, platform, { portalClient: client, action: "balance", reason });
   }
 
+  const extraKeyLimit = 5;
+  const validModelKey = key => typeof key === "string" && /^[!-~]{1,2048}$/.test(key);
+  const effortLevels = Object.freeze(["none","minimal","low","medium","high","xhigh","max"]);
+  // Margin for a plugin-initiated handoff, not a native auto-compact threshold.
+  const fitsTargetWindow = (used,limit) => Number.isSafeInteger(used) && used>0 &&
+    Number.isSafeInteger(limit) && used<=limit*0.9;
+
+  function chatModel(id, protocol) {
+    return typeof id === "string" && id.length <= 120 &&
+      /^(?:gpt-\d|claude-(?:fable|opus|sonnet|haiku|\d)|gemini-\d)[a-z0-9]*(?:[.-][a-z0-9]+)*$/.test(id) &&
+      !/(?:^|[-.])(?:image|audio|tts|realtime|embedding|moderation|review|vision-only|video|transcribe|live|search-preview)(?:$|[-.])/.test(id) &&
+      (protocol !== "genai" || id.startsWith("gemini-"));
+  }
+
+  // Bound the decoded stream as well as Content-Length (chunking, gzip).
+  async function fetchModelRows(request, token, protocol) {
+    const response = await request("https://lampapi.com/v1/models", {
+      headers: { Authorization: "Bearer " + token }, redirect: "error",
+      signal: AbortSignal.timeout(protocol === "messages" ? 8000 : 4500),
+    });
+    const maxBytes = 1048576;
+    if (!response.ok || Number(response.headers?.get("content-length")) > maxBytes) {
+      await response.body?.cancel();
+      throw Error([401,403].includes(response.status) ? "denied" : "discovery");
+    }
+    let total = 0;
+    const chunks = [];
+    for await (const chunk of response.body) {
+      total += chunk.byteLength;
+      if (total > maxBytes) throw Error("discovery");
+      chunks.push(chunk);
+    }
+    const {data} = JSON.parse(Buffer.concat(chunks,total).toString("utf8"));
+    if (!Array.isArray(data) || data.length > 2048) throw Error("discovery");
+    return modelRows(data, token, protocol);
+  }
+
+  function modelRows(rows, token, protocol) {
+    const size = (value, min=1) => Number.isSafeInteger(value) && value >= min && value <= 2000000 ? value : undefined;
+    const models = new Map(), lines = new Map();
+    for (const raw of rows) {
+      const id = raw?.id;
+      if (!chatModel(id,protocol) || id.includes(token) || models.has(id)) continue;
+      const efforts = (raw.supports_thinking===false ? ["none"] : effortLevels)
+        .filter(level => Array.isArray(raw.reasoning_efforts) && raw.reasoning_efforts.includes(level));
+      const row = {id,efforts,
+        context:size(raw.context_window ?? raw.context_length ?? raw.input_token_limit,4096),
+        output:size(raw.max_output_tokens ?? raw.output_token_limit),
+        budget:size(raw.thinking_budget), thinking:typeof raw.supports_thinking === "boolean" ? raw.supports_thinking : undefined,
+      };
+      models.set(id,row);
+      const m = /^(gpt|gemini|claude-(?:opus|sonnet|fable|haiku))-(\d{1,4})(?:[.-](\d{1,4}))?(-.*)?$/.exec(id);
+      if (!m) continue;
+      const line = m[1]+(m[4] || "");
+      if (!lines.has(line)) lines.set(line,[]);
+      lines.get(line).push({row,version:Number(m[2])*10000+Number(m[3] || 0)});
+    }
+    // Find the nearest explicit value for each field separately. A model
+    // with only effort metadata must not mask a known window on another row.
+    for (const entries of lines.values()) {
+      const windows = entries.filter(e=>e.row.context);
+      const levels = entries.filter(e=>e.row.efforts.length);
+      for (const {row,version} of entries) {
+        const distance = e => Math.abs(e.version-version);
+        const nearest = known => known.reduce((best,e)=> !best || distance(e)<distance(best) ||
+          (distance(e)===distance(best) && e.version<best.version) ? e : best,null)?.row;
+        row.context ??= nearest(windows)?.context;
+        if (!row.efforts.length && row.thinking!==false) row.efforts = nearest(levels)?.efforts ?? [];
+      }
+    }
+    return [...models.values()];
+  }
+
+  function createModelDiscovery(loadModule, request = globalThis.fetch) {
+    const cache = new Map();
+    return function discover(baseUrl, token, protocol) {
+      if (!/^https:\/\/lampapi\.com(?:\/v1)?\/?$/.test(baseUrl) ||
+          !validModelKey(token) ||
+          !["responses","openai","genai","messages"].includes(protocol)) return Promise.resolve([]);
+      const id = protocol + ":" + loadModule("node:crypto").createHash("sha256").update(token).digest("hex");
+      const previous = cache.get(id);
+      if (previous && Date.now() < previous.expires) return previous.promise;
+      const entry = { id, expires: Date.now() + 300000 };
+      entry.promise = fetchModelRows(request,token,protocol).catch(error =>
+        Object.assign([],{reason:error?.message==="denied" ? "无访问权限" : "暂不可用"})).then(rows => {
+        if (!rows.length) entry.expires = Date.now() + 15000;
+        return rows;
+      });
+      cache.delete(id);
+      if (cache.size >= 12) cache.delete(cache.keys().next().value);
+      cache.set(id,entry);
+      return entry.promise;
+    };
+  }
+
+  // Keep ownership of overlapping IDs during an outage. The last successful
+  // directory is an exclusion list only, never a source of usable models.
+  function mergeModelGroups(keys, groups, known=[]) {
+    const complete = groups.every(rows=>rows.length>0);
+    const routes = new Map();
+    const reserved = new Set();
+    groups.forEach((rows,index)=>{
+      if (!rows.length) {
+        for (const id of known[index] || []) reserved.add(id);
+        return;
+      }
+      known[index] = rows.map(row=>row.id);
+      for (const row of rows) if (!reserved.has(row.id) && !routes.has(row.id))
+        routes.set(row.id,{...row,key:keys[index],index});
+    });
+    return {routes, complete};
+  }
+
+  function groupLabel(rows, i) {
+    const names = [...new Set(rows.map(row=>row.id.split("-")[0]))];
+    return "分组 "+(i+1)+" · "+(names.join("/") || rows.reason || "暂不可用");
+  }
+
+  // On Windows, newer Codex ships its own user-scoped protection API
+  // instead of Electron's synchronous safeStorage. No plaintext fallback.
+  function modelStorage(load, client, electron) {
+    let safe;
+    // Some split builds expose a lazy getter but omit the Electron binding.
+    // Reading the property itself can throw on first access.
+    try { safe = electron.safeStorage; }
+    catch (error) { if (client!=="codex") throw error; }
+    if (safe?.isEncryptionAvailable?.() && safe.getSelectedStorageBackend?.() !== "basic_text") return safe;
+    if (client==="codex" && process.platform==="win32" && process.resourcesPath) {
+      const native = load(load("node:path").join(process.resourcesPath,"native","windows-account.node"));
+      if (native?.protectUserData && native.unprotectUserData) return {
+        encryptString: text=>native.protectUserData(Buffer.from(text,"utf8")),
+        decryptString: async bytes=>(await native.unprotectUserData(bytes)).toString("utf8"),
+      };
+    }
+    throw Error("storage");
+  }
+
+  // Electron main only. Bind the encrypted group file to this client and
+  // primary credential. Renderer IPC receives labels and IDs, never routes.
+  function createModelRouter(load, client, electron, request) {
+    const discover = createModelDiscovery(load, request);
+    const digest = value => load("node:crypto").createHash("sha256").update(value).digest("hex");
+    const valid = validModelKey;
+    // Keep each existing installation's file name and credential binding.
+    const owner = route => client==="claude" ? digest(route.token) : digest(JSON.stringify([client,route.protocol,route.token]));
+    const file = () => load("node:path").join(electron.app.getPath("userData"),
+      client==="claude" ? "cca-lampapi-groups.bin" : "cca-lampapi-"+client+"-groups.bin");
+    const storage = () => modelStorage(load,client,electron);
+    async function read(route) {
+      const fs = load("node:fs");
+      const empty = {owner:owner(route),keys:[],preferred:""};
+      if (!electron?.app?.getPath || !fs.existsSync(file())) return empty;
+      const st = fs.lstatSync(file());
+      if (!st.isFile() || st.size>65536) throw Error("storage");
+      const state = JSON.parse(await storage().decryptString(fs.readFileSync(file())));
+      if (state.owner !== empty.owner) return empty;
+      if (!Array.isArray(state.keys) || state.keys.length>extraKeyLimit || !state.keys.every(valid) ||
+          (state.preferred && !chatModel(state.preferred,route.protocol))) throw Error("storage");
+      if (!Array.isArray(state.known) || state.known.length!==1+state.keys.length ||
+          !state.known.every(ids=>Array.isArray(ids) && ids.every(id=>chatModel(id,route.protocol)))) delete state.known;
+      return state;
+    }
+    async function write(state, expected) {
+      const fs = load("node:fs"), path = file(), tmp = path+"."+load("node:crypto").randomUUID();
+      let blob = await storage().encryptString(JSON.stringify(state));
+      if (blob?.length>65536 && state.known) blob = await storage().encryptString(JSON.stringify({...state,known:undefined}));
+      if (!blob?.length || blob.length>65536) throw Error("storage");
+      if (expected!==undefined && expected!==stamp()) throw Error("changed");
+      fs.writeFileSync(tmp,blob,{flag:"wx",mode:0o600});
+      try { fs.renameSync(tmp,path); } finally { try { fs.unlinkSync(tmp); } catch {} }
+    }
+    const stamp = () => {
+      const fs=load("node:fs"), path=file();
+      if (!fs.existsSync(path)) return "";
+      const st=fs.lstatSync(path);
+      if (!st.isFile() || st.size>65536) throw Error("storage");
+      return digest(fs.readFileSync(path));
+    };
+    const version = state => digest(JSON.stringify([state.owner,state.keys,state.preferred||""]));
+    let locked = false, running;
+    async function catalog(route, state) {
+      const keys = [route.token,...state.keys];
+      const groups = await Promise.all(keys.map(key=>discover(route.baseUrl,key,route.protocol)));
+      const known = keys.map((_,i)=>state.known?.[i] || []);
+      const merged = mergeModelGroups(keys,groups,known);
+      state.known = known;
+      return {...merged,groups,preferred:state.preferred || "",revision:version(state)};
+    }
+    async function active(route) {
+      if (!valid(route.token)) return;
+      if (running?.owner !== owner(route)) {
+        const state = await read(route);
+        running = state;
+      }
+      const state=running, before=JSON.stringify(state.known);
+      const result=await catalog(route,state);
+      if (state.keys.length && !locked && before!==JSON.stringify(state.known)) {
+        // Remember ownership across cold starts without affecting the editor
+        // revision or overwriting a different instance's staged edits.
+        try {
+          const expected=stamp();
+          if (version(await read(route))===result.revision && !locked) await write(state,expected);
+        } catch { /* Discovery never depends on persisting metadata. */ }
+      }
+      return result;
+    }
+    async function groups(input, current, activate=false) {
+      if (locked) return;
+      locked = true;
+      try {
+        const route = await current();
+        if (!route || !valid(route.token) || !electron?.app?.getPath) return;
+        const expected=stamp(), state = await read(route), revision = version(state);
+        // Opening the editor may be the first operation after launch. Keep
+        // this launch's credentials independent of subsequent staged edits.
+        if (running?.owner !== state.owner) running = {...state,keys:[...state.keys]};
+        const op = input?.op;
+        if (op !== "status" && input?.revision !== revision) return {error:"配置已变化，请重新打开。"};
+        if (op === "add") {
+          if (!valid(input.key) || state.keys.length>=extraKeyLimit) return {error:"请检查密钥或分组数量。"};
+          if ([route.token,...state.keys].includes(input.key)) return {error:"这把密钥已添加。"};
+          state.keys.push(input.key);
+        } else if (op === "remove") {
+          if (!Number.isInteger(input.index) || input.index<0 || input.index>=state.keys.length) return;
+          state.keys.splice(input.index,1);
+          state.known?.splice(input.index+1,1);
+          state.preferred = "";
+        } else if (op !== "status" && !(op === "select" && client === "antigravity")) return;
+        const next = await catalog(route,state);
+        if (op === "add" && !next.groups.at(-1).length) return {error:next.groups.at(-1).reason==="无访问权限" ?
+          "密钥无访问权限，请检查分组。" : "未发现兼容模型，请检查密钥。"};
+        if (op === "select") {
+          if (input.model !== "" && !next.routes.has(input.model)) return {error:"模型列表已变化，请重新打开。"};
+          state.preferred = input.model;
+        }
+        const latest = await current();
+        if (!latest || owner(latest)!==state.owner || latest.baseUrl!==route.baseUrl ||
+            version(await read(latest))!==revision) return {error:"配置已变化，请重新打开。"};
+        if (op !== "status") await write(state,expected);
+        if (activate && op==="select") running=state;
+        return {changed:op!=="status",revision:version(state),
+          groups:next.groups.slice(1).map(groupLabel),
+          ...(!next.groups[0].length && {notice:"主分组"+(next.groups[0].reason || "暂不可用")+"，请另选模型。"}),
+          ...(state.preferred && !next.routes.has(state.preferred) && {notice:"原模型不可用，请另选模型。"}),
+          ...(client === "antigravity" && {preferred:state.preferred,
+            choices:[...next.routes.values()].map(({id,index,context,efforts})=>({id,index,context,efforts}))}),
+        };
+      } catch { return {error:"请检查密钥、网络或本机加密服务。"}; }
+      finally { locked = false; }
+    }
+    return {active,groups};
+  }
+
   return Object.freeze({
+    fetchModelRows, mergeModelGroups, groupLabel, validModelKey, extraKeyLimit, effortLevels, fitsTargetWindow,
+    createModelDiscovery,
+    createModelRouter,
     BALANCE_INTERVALS,
     isAutomaticBalanceReason,
     isBalanceReason,

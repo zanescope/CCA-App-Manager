@@ -177,6 +177,9 @@ function buildCcaPortalWidgetStyles(panelWidth, compactButtonWidth) {
     ".gear:disabled{opacity:.45;cursor:default;}",
     ".gear svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;}",
     ".key-notice{font-size:11px;white-space:nowrap;color:var(--cca-ok-text);font-weight:600;}",
+    ".panel .pending-config{flex:none;border:0;border-radius:5px;background:var(--cca-subtle);color:var(--cca-warn-text,var(--cca-fg));padding:2px 5px;font-size:11px;cursor:pointer;}",
+    ".panel .pending-config[hidden],.panel.editing .pending-config,.key-page.review>:not(.review-form),.key-page:not(.review)>.review-form{display:none!important;}",
+    ".review-form{display:contents;}.review-values{display:grid;gap:5px;margin-block:auto;}.review-values div{display:flex;justify-content:space-between;gap:8px;}.review-values span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}",
     ".key-page,.panel .gear[hidden],.panel.editing>.panel-head>:is(.gear,.key-notice),.panel.editing>:not(.panel-head,.key-page){display:none!important;}",
     ".panel.editing{gap:7px;}",
     ".panel.editing>.key-page{display:contents!important;}",
@@ -184,6 +187,18 @@ function buildCcaPortalWidgetStyles(panelWidth, compactButtonWidth) {
     ".key-title button{font:inherit;font-size:11.5px;padding:0;min-height:20px;border:none;background:none;color:var(--cca-fg-muted);cursor:pointer;}",
     ".key-title button:enabled:hover{text-decoration:underline;}",
     ".key-title button:disabled{opacity:.5;cursor:default;}",
+    ".key-title .edit-models{font-size:11px;padding:0 6px;border:1px solid var(--cca-border);border-radius:5px;background:var(--cca-subtle);color:var(--cca-fg);}",
+    ".key-page.models>:not(.model-form,.model-footer),.key-page:not(.models)>:is(.model-form,.model-footer){display:none!important;}",
+    ".model-form{display:grid;gap:3px;margin-block:auto;}",
+    ".model-form label{display:flex;gap:5px;align-items:center;font-size:11.5px;}",
+    ".model-form span{width:50px;flex:none;color:var(--cca-fg-muted);}",
+    ".model-form :is(input,select){width:100%;min-width:0;box-sizing:border-box;height:22px;border:1px solid var(--cca-border-strong);border-radius:5px;background:transparent;color:inherit;font:inherit;padding:0 5px;}",
+    ".model-form select{cursor:pointer;}.model-form option{color:CanvasText;background:Canvas;}.model-form select[aria-invalid=true]{border-color:var(--cca-err);}",
+    ".model-form input:focus{outline:1px solid var(--cca-accent);}",
+    ".model-form input[aria-invalid=true]{border-color:var(--cca-err);}",
+    ".model-form:has(label:only-of-type){gap:9px;}.model-form:has(label:only-of-type) :is(input,select){height:30px;}",
+    ".model-footer{align-items:center;}.model-footer small{color:var(--cca-fg-muted);margin-right:auto;font-size:11px;}",
+    ".model-footer small:empty{display:none;}",
     ".key-effect,.key-tip{font-size:11.5px;line-height:16.5px;white-space:pre-line;color:var(--cca-fg-muted);}",
     ".key-tip.error{color:var(--cca-err);}",
     ".key-field{display:block;border:1px solid var(--cca-border-strong);border-radius:7px;}",
@@ -544,8 +559,8 @@ function createCcaUnifiedPortalWidget(adapter) {
     const settings = document.createElement("button");
     settings.className = "gear";
     settings.type = "button";
-    settings.title = "设置";
-    settings.setAttribute("aria-label", "设置");
+    settings.title = "设置密钥和模型";
+    settings.setAttribute("aria-label", settings.title);
     settings.disabled = true;
     const svgNs = "http://www.w3.org/2000/svg";
     const gear = document.createElementNS(svgNs, "svg");
@@ -563,7 +578,13 @@ function createCcaUnifiedPortalWidget(adapter) {
     notice.className = "key-notice";
     notice.setAttribute("role", "status");
     notice.hidden = true;
-    panelHead.append(panelBrand, notice, settings, slotBadge);
+    const pendingButton = document.createElement("button");
+    pendingButton.className = "pending-config";
+    pendingButton.type = "button";
+    pendingButton.hidden = true;
+    pendingButton.textContent = "待应用";
+    pendingButton.title = "查看已保存配置，重启时自动应用";
+    panelHead.append(panelBrand, notice, pendingButton, settings, slotBadge);
 
     const routeRow = document.createElement("div");
     routeRow.className = "row";
@@ -589,7 +610,7 @@ function createCcaUnifiedPortalWidget(adapter) {
     balanceRow.className = "row balance-row";
     balanceRow.style.display = "none";
     const balanceText = document.createElement("span");
-    balanceText.textContent = "账户余额：****";
+    balanceText.textContent = "剩余额度：****";
     const revealBtn = document.createElement("button");
     revealBtn.type = "button";
     revealBtn.className = "pill compact";
@@ -743,6 +764,12 @@ function createCcaUnifiedPortalWidget(adapter) {
       panel.scrollTop = 0;
       panel.focus({ preventScroll: true });
       if (typeof adapter.onOpen === "function") void adapter.onOpen();
+      if (typeof adapter.onPending === "function") {
+        const rev = pendingRevision;
+        Promise.resolve(adapter.onPending()).then(value => {
+          if (!destroyed && rev === pendingRevision && typeof value === "boolean") pendingButton.hidden = !value;
+        }).catch(() => {});
+      }
     }
 
     function applyLayoutAttr(layout) {
@@ -1285,8 +1312,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       button.style.display = label ? "" : "none";
     }
 
-    // The brand destination is fixed by the distribution, independent of the
-    // conditional account "homepage" action. Never pass a URL from the DOM.
+    // The brand destination is fixed by the distribution. Never pass a URL from the DOM.
     let hasWebsite = false;
     function bindWebAction(button, id) {
       let opening = false;
@@ -1308,6 +1334,7 @@ function createCcaUnifiedPortalWidget(adapter) {
     // The input is isolated from the host page's DOM and never populated
     // from a saved credential. Only an explicit, trusted submit sends a value.
     let editingKey = null;
+    let pendingRevision = 0;
     let latestView;
     let keyMessage;
     let keyNoticeTimer;
@@ -1320,7 +1347,16 @@ function createCcaUnifiedPortalWidget(adapter) {
     const getKey = document.createElement("button");
     getKey.type = "button";
     getKey.textContent = "获取密钥 ↗";
-    keyTitle.append(keyHeading, getKey);
+    const editModels = document.createElement("button");
+    editModels.type = "button";
+    editModels.className = "edit-models";
+    editModels.textContent = "修改配置";
+    const groups = document.createElement("button");
+    groups.type = "button";
+    groups.className = "edit-models";
+    groups.textContent = "分组";
+    groups.hidden = true;
+    keyTitle.append(keyHeading, editModels, groups, getKey);
     const effect = document.createElement("div");
     effect.className = "key-effect";
     const field = document.createElement("span");
@@ -1348,6 +1384,250 @@ function createCcaUnifiedPortalWidget(adapter) {
     back.textContent = "取消";
     keyFooter.append(submit, back);
     keyPage.append(keyTitle, effect, field, tip, keyFooter);
+    const groupSelect = document.createElement("select");
+    groupSelect.setAttribute("aria-label","选择密钥分组");
+    groupSelect.style.cssText = "width:100%;height:26px;font:inherit;color:inherit;background:var(--cca-subtle);border:1px solid var(--cca-border);border-radius:5px;";
+    const launchModel = document.createElement("select");
+    launchModel.style.cssText = groupSelect.style.cssText;
+    launchModel.setAttribute("aria-label","下次启动模型");
+    launchModel.hidden = true;
+    keyPage.insertBefore(launchModel,field);
+    function refreshGroups(edit) {
+      groupSelect.replaceChildren();
+      launchModel.replaceChildren();
+      if (edit.groups.choices?.length) {
+        if (Number.isInteger(edit.groups.activeGroup) && edit.groups.choices.some(r=>r.index!==edit.groups.activeGroup)) {
+          const now = document.createElement("option");
+          now.value = "-2";
+          now.textContent = "切换当前会话 · 跨密钥";
+          groupSelect.append(now);
+        }
+        const option = document.createElement("option");
+        option.value = "-1";
+        option.textContent = "下次启动模型 · 自动匹配密钥";
+        groupSelect.append(option);
+        for (const choice of [{id:""},...edit.groups.choices]) {
+          const model = document.createElement("option");
+          model.value = choice.id;
+          model.textContent = choice.id ? (choice.index ? "分组 "+choice.index : "主密钥")+" · "+choice.id : "沿用网关默认模型";
+          launchModel.append(model);
+        }
+        launchModel.value = edit.groups.preferred || "";
+      }
+      ["添加附加密钥",...edit.groups.groups].forEach((name,i)=>{
+        const option = document.createElement("option");
+        option.value = String(i);
+        option.textContent = name;
+        groupSelect.append(option);
+      });
+      groupSelect.value = edit.groups.choices?.length && edit.groups.groups.length ? "-1" : "0";
+      edit.confirmRemoval = false;
+    }
+    groups.addEventListener("click", event => {
+      const edit = editingKey;
+      if (!event.isTrusted || !edit?.groups || edit.saving || edit.groupPage || input.value || edit.modelChanged) return;
+      edit.groupPage = true;
+      edit.primaryError = edit.error;
+      edit.error = "";
+      refreshGroups(edit);
+      updateKeyPage();
+      if (groupSelect.value === "-1") launchModel.focus();
+      else input.focus();
+    });
+    groupSelect.addEventListener("change", () => {
+      if (!editingKey?.groupPage) return;
+      if (groupSelect.value==="-2") launchModel.value="";
+      else launchModel.value=editingKey.groups.preferred || "";
+      input.value = "";
+      editingKey.confirmRemoval = false;
+      editingKey.error = "";
+      updateKeyPage();
+    });
+    launchModel.addEventListener("change", () => {
+      if (!editingKey?.groupPage) return;
+      editingKey.error = "";
+      updateKeyPage();
+    });
+    async function saveGroup(edit) {
+      if (edit.saving || submit.disabled || edit.mode !== keyMode(latestView)) return;
+      const index = Number(groupSelect.value)-1;
+      if (index >= 0 && !edit.confirmRemoval) {
+        edit.confirmRemoval = true;
+        updateKeyPage();
+        return;
+      }
+      edit.saving = true;
+      updateKeyPage();
+      let result;
+      try {
+        result = await adapter.onGroups({revision:edit.groups.revision,
+          ...(index === -3 ? {op:"switch",model:launchModel.value}
+            : index === -2 ? {op:"select",model:launchModel.value}
+            : index < 0 ? {op:"add",key:input.value} : {op:"remove",index})});
+      } catch {}
+      input.value = "";
+      if (editingKey !== edit) return;
+      edit.saving = false;
+      if (result?.changed) {
+        edit.groups = result;
+        refreshGroups(edit);
+        edit.error = "";
+      } else edit.error = result?.error || "请重新打开设置。";
+      updateKeyPage();
+    }
+    const modelForm = document.createElement("div");
+    modelForm.className = "model-form";
+    const modelFooter = document.createElement("div");
+    modelFooter.className = "model-footer actions";
+    const modelHint = document.createElement("small");
+    const saveModels = document.createElement("button");
+    saveModels.type = "button";
+    saveModels.className = "pill";
+    const cancelModels = document.createElement("button");
+    cancelModels.type = "button";
+    cancelModels.className = "pill";
+    cancelModels.textContent = "取消";
+    modelFooter.append(modelHint, saveModels, cancelModels);
+    keyPage.append(modelForm, modelFooter);
+    function validateModels() {
+      const edit = editingKey;
+      if (!edit?.models || !keyPage.classList.contains("models")) return null;
+      if (edit.loading || edit.listError) {
+        saveModels.disabled = edit.loading || edit.listError !== "retry";
+        saveModels.textContent = edit.loading ? "读取中…" : edit.listError === "retry" ? "重试" : "保存";
+        modelHint.textContent = "";
+        cancelModels.disabled = false;
+        return null;
+      }
+      const values = {};
+      let valid = true;
+      for (const item of modelForm.querySelectorAll("input,select")) {
+        item.disabled = edit.saving;
+        const value = item.value.trim();
+        const ok = (!value && item.name !== "model") ||
+          (/^[a-zA-Z0-9._:/+@\[\]-]{1,256}$/.test(value) && !value.startsWith("sk-") &&
+            (!edit.picker || edit.available.includes(value)));
+        item.setAttribute("aria-invalid", String(!ok));
+        if (!ok) valid = false;
+        values[item.name] = value;
+      }
+      const changed = Object.keys(values).some(k => values[k] !== (edit.original[k] || ""));
+      saveModels.textContent = edit.saving ? "保存中…" : "保存";
+      cancelModels.disabled = edit.saving;
+      saveModels.disabled = !valid || !edit.ticket || edit.saving || latestView.routeChecking || (!changed && !input.value);
+      modelHint.textContent = edit.saving ? "" : !valid ? (edit.picker ? "请重选模型" : "请检查模型 ID") : input.value ? "同时保存密钥"
+        : adapter.keyClient === "claude" ? "留空沿用默认" : "";
+      return saveModels.disabled ? null : { values, changed };
+    }
+    function closeModels() {
+      if (editingKey) editingKey.lookup = null;
+      keyPage.classList.remove("models");
+      modelForm.replaceChildren();
+      editModels.focus({ preventScroll: true });
+    }
+    editModels.addEventListener("click", event => {
+      const edit = editingKey;
+      if (!event.isTrusted || !edit?.models || editModels.disabled || keyPage.classList.contains("models")) return;
+      if (edit.picker && !input.value && (edit.mode === "setup" || edit.requireKey)) {
+        edit.error = "请先填写密钥，再选择模型。";
+        updateKeyPage();
+        input.focus({ preventScroll:true });
+        return;
+      }
+      void openModels(edit);
+    });
+    async function openModels(edit) {
+      keyPage.classList.add("models");
+      modelForm.replaceChildren();
+      if (edit.picker) {
+        const lookup = edit.lookup = {};
+        edit.loading = true;
+        edit.listError = "";
+        modelForm.textContent = "正在获取可用模型…";
+        validateModels();
+        let result;
+        try { result = await adapter.onEditKey(edit.mode, {ticket:edit.ticket, op:"models", key:input.value}); } catch {}
+        if (destroyed || edit !== editingKey || edit.lookup !== lookup) return;
+        edit.loading = false;
+        if (!Array.isArray(result) || !result.length) {
+          edit.listError = "retry";
+          modelForm.textContent = result === "denied" ? "无分组权限，请返回更换密钥。" :
+            result === "invalid" ? "密钥无效，请返回更换密钥。" :
+            result === "changed" ? "配置已变化，请重新打开设置。" : "未获取到可用模型，请重试。";
+          validateModels();
+          return;
+        }
+        edit.available = result;
+        modelForm.replaceChildren();
+      }
+      const fields = [["model","默认模型"]];
+      if (adapter.keyClient === "claude") {
+        fields.push(["sonnet","Sonnet"], ["opus","Opus"], ["haiku","Haiku"], ["subagent","子代理"]);
+      } else {
+        const title = document.createElement("strong");
+        title.textContent = "模型配置";
+        modelForm.append(title);
+      }
+      for (const [name, caption] of fields) {
+        const label = document.createElement("label");
+        const text = document.createElement("span");
+        text.textContent = caption;
+        const item = document.createElement(edit.picker ? "select" : "input");
+        if (edit.picker) {
+          const value = edit.models[name] || "";
+          const add = (id, title, disabled = false) => {
+            const option = document.createElement("option");
+            option.value = id;
+            option.textContent = title;
+            option.disabled = disabled;
+            item.append(option);
+          };
+          if (name !== "model") add("", "沿用默认模型");
+          if ((value || name === "model") && !edit.available.includes(value)) {
+            add(value, value ? "不可用 · " + value : "请选择模型", true);
+          }
+          for (const id of edit.available) add(id, id);
+        } else item.type = "text";
+        item.name = name;
+        item.autocomplete = "off";
+        item.spellcheck = false;
+        item.placeholder = name === "model" ? "填写模型 ID" : "沿用默认模型";
+        item.value = edit.models[name] || "";
+        if (edit.picker) {
+          const showSelection = () => { item.title = item.selectedOptions[0]?.textContent || ""; };
+          showSelection();
+          item.addEventListener("change", showSelection);
+        }
+        label.append(text, item);
+        modelForm.append(label);
+      }
+      validateModels();
+      modelForm.querySelector("input,select").focus({ preventScroll: true });
+    }
+    modelForm.addEventListener("input", validateModels);
+    modelForm.addEventListener("change", validateModels);
+    for (const name of ["keydown","keyup","keypress","beforeinput","input","paste","drop"]) {
+      modelForm.addEventListener(name, event => event.stopPropagation());
+    }
+    cancelModels.addEventListener("click", event => { if (event.isTrusted && !cancelModels.disabled) closeModels(); });
+    saveModels.addEventListener("click", event => {
+      if (!event.isTrusted || !popoverOpen || !editingKey || keyMode(latestView) !== editingKey.mode) return;
+      if (editingKey.listError === "retry" && !editingKey.loading) return void openModels(editingKey);
+      const models = validateModels();
+      if (!models) return;
+      editingKey.models = models.values;
+      editingKey.modelChanged = models.changed;
+      editingKey.error = "";
+      updateKeyPage();
+      if (submit.disabled) {
+        closeModels();
+        if (!input.value) editingKey.error = "请填写 API 密钥，模型尚未保存。";
+        updateKeyPage();
+        input.focus({ preventScroll: true });
+        return;
+      }
+      void saveKey(true);
+    });
 
     function keyMode(state) {
       if (!state?.canEditKey || state.busy || state.confirmPending || state.recoverPending) return null;
@@ -1360,15 +1640,59 @@ function createCcaUnifiedPortalWidget(adapter) {
     }
     function updateKeyPage() {
       const edit = editingKey;
+      if (edit.review) return;
+      groups.hidden = !edit.groups || !!edit.groupPage;
+      groups.disabled = edit.saving || !!input.value || !!edit.modelChanged;
+      editModels.hidden = !!edit.groupPage;
+      keyHeading.textContent = edit.groupPage ? "密钥分组" : "网关配置";
+      const live = groupSelect.value==="-2";
+      const selecting = !!edit.groupPage && (live || groupSelect.value === "-1");
+      launchModel.hidden = !selecting;
+      field.style.display = selecting ? "none" : "";
+      if (edit.groupPage) {
+        const remove = Number(groupSelect.value)>0;
+        effect.replaceChildren(groupSelect);
+        groupSelect.disabled = back.disabled = getKey.disabled = edit.saving;
+        if (selecting) {
+          launchModel.disabled = edit.saving;
+          const choice = edit.groups.choices.find(row=>row.id===launchModel.value);
+          launchModel.setAttribute("aria-label",live ? "切换当前会话模型" : "下次启动模型");
+          for (const option of launchModel.options) {
+            if (!option.value) option.textContent=live ? "选择其他分组的模型" : "沿用网关默认模型";
+            option.hidden=live && !!option.value && edit.groups.choices.some(row=>row.id===option.value && row.index===edit.groups.activeGroup);
+          }
+          const info = [choice?.context && choice.context.toLocaleString()+" tokens",choice?.efforts?.join("/")].filter(Boolean).join(" · ");
+          launchModel.title = info;
+          tip.textContent = edit.error || (!choice && edit.groups.notice) || (live ? "重启语言服务并更新默认模型。" : edit.groups.switched ? "已切换并恢复原会话。" : edit.groups.changed && launchModel.value===edit.groups.preferred
+            ? "已保存，重启后生效。" : info || "重启后自动匹配密钥。");
+          tip.classList.toggle("error",Boolean(edit.error));
+          submit.disabled = edit.saving || (live ? !choice || choice.index===edit.groups.activeGroup : launchModel.value===edit.groups.preferred);
+          submit.textContent = edit.saving ? "处理中…" : live ? "确认切换" : "保存";
+          back.textContent = "返回";
+          return;
+        }
+        input.disabled = edit.saving || remove;
+        input.placeholder = remove ? "仅移除所选附加密钥" : "粘贴附加密钥";
+        submit.disabled = edit.saving || (!remove && !/^[!-~]{1,2048}$/.test(input.value));
+        submit.textContent = edit.saving ? "处理中…" : remove ? edit.confirmRemoval ? "确认移除" : "移除分组" : "验证并添加";
+        back.textContent = "返回";
+        tip.textContent = edit.error || (edit.groups.changed ? "已保存，重启后生效。" : edit.groups.notice || "同名模型优先使用主密钥。");
+        tip.classList.toggle("error",Boolean(edit.error));
+        return;
+      }
+      back.textContent = "取消";
       const setup = edit.mode === "setup";
       const saving = edit.saving;
       const ready = Boolean(edit.ticket) && !saving;
-      const valid = /^[!-~]{1,2048}$/.test(input.value);
+      const reuse = edit.modelChanged && !setup && !edit.requireKey && !input.value;
+      const valid = reuse || /^[!-~]{1,2048}$/.test(input.value);
       const invalid = input.value && !valid;
       input.disabled = !ready;
-      input.placeholder = saving ? "••••••••••••" : edit.error ? "请重新粘贴密钥"
-        : setup ? "粘贴 API 密钥" : "粘贴新的 API 密钥";
-      submit.textContent = saving ? "验证中…" : setup ? "验证并保存" : "验证并更换";
+      input.placeholder = saving ? "••••••••••••" : !ready ? (edit.error ? "暂时无法编辑" : "正在读取配置…") : edit.error ? "请重新粘贴密钥"
+        : reuse ? "留空沿用已保存的密钥" : setup ? "粘贴 API 密钥" : "粘贴新的 API 密钥";
+      editModels.disabled = !ready || !edit.models;
+      editModels.title = edit.models ? "修改模型配置" : "模型配置不可用或已被隐私模式隐藏";
+      submit.textContent = saving ? "验证中…" : edit.keep ? "仍保留原模型并保存" : setup || edit.modelChanged || edit.mode === "replace" ? "验证并保存" : "验证并更换";
       submit.classList.toggle("switching", saving);
       submit.disabled = !ready || !valid || Boolean(latestView.routeChecking);
       submit.setAttribute("aria-busy", String(saving));
@@ -1377,13 +1701,16 @@ function createCcaUnifiedPortalWidget(adapter) {
       getKey.hidden = !latestView.actions?.some(a => a.id === "keys");
       const error = invalid ? "请输入完整密钥，不要包含空格。" : edit.error;
       tip.textContent = error || (saving ? "请勿关闭客户端。" : !ready ? "正在读取网关配置…"
-        : setup ? "验证通过后才会保存。" : "验证通过后才会替换原密钥。");
+        : edit.modelChanged ? "模型已修改，验证后保存。" : edit.mode === "replace" ? "保存后可手动应用，或重启生效。" : setup ? "验证通过后才会保存。" : "验证通过后才会替换原密钥。");
       tip.classList.toggle("error", Boolean(error));
       field.classList.toggle("error", Boolean(error && ready));
       input.setAttribute("aria-invalid", String(Boolean(error && ready)));
+      if (keyPage.classList.contains("models")) validateModels();
     }
     function leaveKeyPage(focus) {
       input.value = "";
+      keyPage.classList.remove("review", "models");
+      modelForm.replaceChildren();
       editingKey = null;
       render(latestView);
       if (focus && popoverOpen) settings.focus({ preventScroll: true });
@@ -1391,6 +1718,87 @@ function createCcaUnifiedPortalWidget(adapter) {
     function cancelEdit() {
       if (editingKey && !editingKey.saving) leaveKeyPage(true);
     }
+    const reviewForm = document.createElement("div");
+    reviewForm.className = "review-form";
+    keyPage.append(reviewForm);
+    pendingButton.addEventListener("click", async event => {
+      const mode = keyMode(latestView);
+      if (!event.isTrusted || !popoverOpen || !mode || editingKey || pendingButton.hidden) return;
+      const edit = editingKey = {mode, review:true, saving:false};
+      keyPage.classList.add("review");
+      const title = document.createElement("div");
+      title.className = "key-title";
+      const heading = document.createElement("strong");
+      heading.textContent = "应用新配置？";
+      const discard = document.createElement("button");
+      discard.textContent = "撤销修改";
+      discard.disabled = true;
+      title.append(heading, discard);
+      const summary = document.createElement("div");
+      summary.className = "review-values";
+      const message = document.createElement("div");
+      message.className = "key-effect";
+      message.textContent = "正在核对配置…";
+      const footer = document.createElement("div");
+      footer.className = "actions";
+      const apply = document.createElement("button");
+      apply.className = "pill primary";
+      apply.textContent = "立即应用";
+      apply.disabled = true;
+      const later = document.createElement("button");
+      later.className = "pill";
+      later.textContent = "稍后";
+      later.addEventListener("click", e => { if (e.isTrusted) cancelEdit(); });
+      footer.append(apply, later);
+      reviewForm.replaceChildren(title, summary, message, footer);
+      render(latestView);
+      later.focus({ preventScroll:true });
+      let info;
+      try { info = await adapter.onEditKey(mode,{op:"review"}); } catch {}
+      if (destroyed || editingKey !== edit) return;
+      if (!info?.ticket) { message.textContent = "配置已变化，请重新打开面板。"; return; }
+      if (info.current && info.next) {
+        for (const [label, value] of [["当前模型",info.current],["待用模型",info.next]]) {
+          const row = document.createElement("div");
+          row.textContent = label;
+          const text = document.createElement("span");
+          text.textContent = text.title = value;
+          row.append(text);
+          summary.append(row);
+        }
+      }
+      const stale = info.changed || mode !== "replace";
+      discard.disabled = false;
+      apply.disabled = stale;
+      message.textContent = stale ? "线路或配置已变化，请撤销后重新设置。" :
+        (info.keyChanged ? "同时更换密钥。" : "") +
+        (adapter.keyClient === "claude" ? "将重启 Claude，请先结束对话并保存草稿。"
+        : adapter.keyClient === "antigravity" ? "将重启语言服务，请先结束对话。"
+        : "请先结束对话，应用后请新建对话。");
+      async function commit(e, op) {
+        if (!e.isTrusted || !popoverOpen || editingKey !== edit || edit.saving || e.currentTarget.disabled ||
+            latestView.routeChecking || keyMode(latestView)!==mode) return;
+        edit.saving = apply.disabled = discard.disabled = later.disabled = true;
+        message.textContent = op === "apply" ? "正在应用…" : "正在撤销…";
+        let result;
+        try { result = await adapter.onEditKey(mode,{op,ticket:info.ticket}); } catch {}
+        if (destroyed || editingKey !== edit) return;
+        edit.saving = false;
+        later.disabled = false;
+        if (!["discarded","replaced","reload"].includes(result)) {
+          message.textContent = "未能应用更改，请返回后重新核对。";
+          if (!popoverOpen) leaveKeyPage(false);
+          return;
+        }
+        pendingRevision++;
+        pendingButton.hidden = true;
+        if (result === "reload") keyMessage = {errorText:"配置已写入，请重启客户端并核对线路"};
+        leaveKeyPage(true);
+        if (result !== "discarded") try { await adapter.onRefresh(); } catch {}
+      }
+      apply.addEventListener("click", e => void commit(e,"apply"));
+      discard.addEventListener("click", e => void commit(e,"discard"));
+    });
     settings.addEventListener("click", async event => {
       const mode = keyMode(latestView);
       if (!event.isTrusted || !popoverOpen || !mode || settings.disabled || editingKey || refreshingLocal) return;
@@ -1398,28 +1806,51 @@ function createCcaUnifiedPortalWidget(adapter) {
       keyMessage = null;
       notice.hidden = true;
       input.value = "";
-      effect.textContent = mode !== "replace"
-        ? (mode === "setup" ? "仅为当前客户端配置网关。" : "仅更换当前客户端的密钥。") + "\n保存后仍使用官方订阅。"
-        : adapter.keyClient === "claude" ? "仅更换 Claude 的密钥。\n将重启 Claude，请先保存草稿。"
-        : adapter.keyClient === "antigravity" ? "仅更换 Antigravity 的密钥。\n保存后将重启语言服务。"
-        : "仅更换 Codex 的密钥。\n保存后请新建对话。";
+      keyPage.classList.remove("models");
+      modelForm.replaceChildren();
+      effect.textContent = "仅修改当前客户端，接口地址已锁定。\n" +
+        (mode !== "replace" ? "保存后仍使用官方订阅。"
+        : "保存不会打断当前对话。");
       render(latestView);
       panel.scrollTop = 0;
       let info;
+      if (mode === "replace" && adapter.onGroups) {
+        adapter.onGroups({op:"status"}).then(result => {
+          if (edit === editingKey && Array.isArray(result?.groups)) {
+            edit.groups = result;
+            updateKeyPage();
+          }
+        }).catch(()=>{});
+      }
       try { info = await adapter.onEditKey(mode); } catch {}
       if (destroyed || editingKey !== edit) return;
-      if (typeof info?.ticket === "string") edit.ticket = info.ticket;
-      else edit.error = info === "changed" ? "配置已变化，请返回并刷新。" : "暂时无法读取配置，请返回后重试。";
+      if (typeof info?.ticket === "string") {
+        edit.ticket = info.ticket;
+        edit.original = edit.models = info.models;
+        edit.picker = info.picker === true;
+      }
+      else edit.error = info === "changed" ? "线路与配置不一致，请刷新线路。"
+        : info === "conflict" ? "无法确定要修改的网关，请核对配置。"
+        : "暂时无法读取配置，请返回后重试。";
       updateKeyPage();
       if (edit.ticket) input.focus({ preventScroll: true });
     });
     getKey.addEventListener("click", event => {
       if (event.isTrusted && !getKey.disabled && editingKey && !getKey.hidden) void adapter.onOpenAction?.("keys");
     });
-    back.addEventListener("click", event => { if (event.isTrusted) cancelEdit(); });
+    back.addEventListener("click", event => {
+      if (!event.isTrusted) return;
+      if (!editingKey?.groupPage) return cancelEdit();
+      input.value = "";
+      editingKey.groupPage = false;
+      editingKey.error = editingKey.primaryError;
+      effect.textContent = "仅修改当前客户端，接口地址已锁定。\n保存不会打断当前对话。";
+      updateKeyPage();
+    });
     input.addEventListener("input", () => {
       if (!editingKey || editingKey.saving) return;
       editingKey.error = "";
+      editingKey.keep = false;
       updateKeyPage();
     });
     for (const name of ["keydown", "keyup", "keypress", "beforeinput", "input", "paste", "drop"]) {
@@ -1432,34 +1863,56 @@ function createCcaUnifiedPortalWidget(adapter) {
       }
     });
     submit.addEventListener("click", event => { if (event.isTrusted) void saveKey(); });
-    async function saveKey() {
+    async function saveKey(fromModels = false) {
       const edit = editingKey;
-      if (!edit || edit.saving || !edit.ticket || submit.disabled || keyMode(latestView) !== edit.mode) return;
+      if (edit?.groupPage) return saveGroup(edit);
+      if (!edit || edit.review || edit.saving || !edit.ticket || submit.disabled || keyPage.classList.contains("models") !== fromModels || keyMode(latestView) !== edit.mode) return;
+      edit.error = "";
       edit.saving = true;
       let result;
       try {
-        const pending = adapter.onEditKey(edit.mode, { ticket: edit.ticket, key: input.value });
-        input.value = "";
+        const pending = adapter.onEditKey(edit.mode, { ticket: edit.ticket, key: input.value,
+          ...(edit.keep && !edit.modelChanged ? {keep:true} : {}),
+          ...(edit.modelChanged ? { models: edit.models } : {}) });
+        if (!edit.picker) input.value = "";
         updateKeyPage();
         result = await pending;
       } catch {}
-      input.value = "";
       if (destroyed || edit !== editingKey) return;
       edit.saving = false;
+      if (result === "not-listed") {
+        if (fromModels) closeModels();
+        edit.keep = !edit.modelChanged && Boolean(input.value);
+        edit.error = edit.keep ? "原模型不可用，请修改配置或确认保留。" : "模型列表已变化，请重新选择。";
+        updateKeyPage();
+        if (!popoverOpen) leaveKeyPage(false);
+        else editModels.focus({preventScroll:true});
+        return;
+      }
+      input.value = "";
+      if (result === "deferred") {
+        pendingRevision++;
+        pendingButton.hidden = false;
+        leaveKeyPage(true);
+        return;
+      }
       if (!["saved","replaced","reload"].includes(result)) {
-        edit.error = result === "invalid" ? "新密钥无效，请重新输入。"
+        if (fromModels) closeModels();
+        if (result === "invalid") edit.requireKey = true;
+        edit.error = result === "invalid-model" ? "请核对模型或隐私设置。"
+          : result === "invalid" ? "密钥无效，请重新输入。"
           : result === "denied" ? "无分组权限，请核对分组或更换密钥。"
           : result === "unverified" ? "暂时无法验证，请稍后重试。"
           : result === "changed" ? "配置已变化，请返回并刷新。" : "未能确认结果，请返回并刷新。";
-        if (!["invalid", "denied", "unverified"].includes(result)) edit.ticket = null;
+        if (!["invalid", "denied", "unverified", "invalid-model"].includes(result)) edit.ticket = null;
         updateKeyPage();
         if (!popoverOpen) leaveKeyPage(false);
         else if (edit.ticket) input.focus({ preventScroll: true });
         return;
       }
-      if (result === "reload") keyMessage = { errorText: "密钥已保存，请重启客户端并核对线路" };
+      if (result === "reload") keyMessage = { errorText: "配置已保存，请重启客户端并核对线路" };
       else {
-        notice.textContent = result === "saved" ? "已保存" : "已更换";
+        notice.textContent = result === "saved" || edit.modelChanged ? "已保存" : "已更换";
         notice.hidden = false;
         clearTimeout(keyNoticeTimer);
         keyNoticeTimer = setTimeout(() => { notice.hidden = true; }, 2200);
@@ -1471,8 +1924,8 @@ function createCcaUnifiedPortalWidget(adapter) {
       if (destroyed || !state) return;
       latestView = state;
       const actions = Array.isArray(state.actions) ? state.actions : [];
-      const list = actions.filter(item => item.id !== "website");
-      hasWebsite = actions.length !== list.length && typeof adapter.onOpenAction === "function";
+      const list = actions.filter(item => item.id !== "website" && item.id !== "homepage");
+      hasWebsite = actions.some(item => item.id === "website") && typeof adapter.onOpenAction === "function";
       if (editingKey && !editingKey.saving && !state.routeChecking && keyMode(state) !== editingKey.mode) {
         input.value = "";
         editingKey = null;
@@ -1543,7 +1996,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       const keyName = typeof state.keyName === "string" ? state.keyName.trim() : "";
       const details = new Map([
         ["balance", [showBalance && !state.separateBalance && state.remainingText,
-          "充值", "账户余额"]],
+          "充值", "剩余额度"]],
         ["usage", today ? [today[1], "记录", "今日消耗"] : [usage, "记录", "用量"]],
         ["keys", keyName ? [keyName, "密钥", "密钥名称"] : [state.groupName, "密钥", "密钥分组"]],
       ]);
@@ -1557,7 +2010,8 @@ function createCcaUnifiedPortalWidget(adapter) {
       slotBadge.textContent = badgeText;
       settings.hidden = typeof adapter.onEditKey !== "function" || inConfirm || inRecover || switching;
       settings.disabled = !keyMode(state) || busy || refreshingLocal;
-      settings.title = settings.disabled ? "暂时无法修改配置" : "设置";
+      pendingButton.disabled = settings.disabled;
+      settings.title = settings.disabled ? "暂时无法修改配置" : "设置密钥和模型";
       slotBadge.setAttribute("aria-label", badgeText);
       showFeedback(inConfirm || switching ? null : (state.errorText ? state : keyMessage || state), inRecover);
       slotBadge.setAttribute("data-slot", slot);
@@ -1579,7 +2033,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       const inlineBalance = list.some(item => item.id === "balance") && !state.separateBalance;
       if (showBalance && !inlineBalance) {
         if (revealBtn.parentNode !== balanceRow) balanceRow.appendChild(revealBtn);
-        balanceText.textContent = state.balanceText || "账户余额：****";
+        balanceText.textContent = state.balanceText || "剩余额度：****";
         balanceText.title = updated;
         if (state.canToggleMask) {
           revealBtn.textContent = state.amountMasked ? "显示" : "隐藏";

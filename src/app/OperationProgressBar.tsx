@@ -60,6 +60,8 @@ const kinds: Record<string, string> = {
   "claude-statusline-remove": "移除 Claude Code 状态栏",
   "i18n-pack-sync": "同步远程词库",
   "i18n-pack-clear": "清除手动词库覆盖",
+  "manager-update-check": "检查管理器更新",
+  "manager-update-download": "下载管理器安装包",
   "connection-save": "保存接口配置",
   "connection-switch": "应用接口配置",
   "connection-recovery": "恢复接口配置",

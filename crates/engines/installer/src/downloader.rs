@@ -90,6 +90,23 @@ struct DownloadPolicy<'a> {
     redirect_hosts: &'a [String],
 }
 
+fn host_matches_allowed_redirect(host: &str, pattern: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let pattern = pattern.trim().trim_end_matches('.');
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        // Require at least one dot in the base domain (e.g. `*.gh-proxy.com`).
+        if !suffix.contains('.') || suffix.starts_with('.') {
+            return false;
+        }
+        host.eq_ignore_ascii_case(suffix)
+            || host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+    } else {
+        host.eq_ignore_ascii_case(pattern)
+    }
+}
+
 impl DownloadPolicy<'_> {
     fn production(options: &DownloadOptions) -> DownloadPolicy<'_> {
         DownloadPolicy {
@@ -114,7 +131,7 @@ impl DownloadPolicy<'_> {
                     && to.host_str().is_some_and(|host| {
                         self.redirect_hosts
                             .iter()
-                            .any(|h| h.eq_ignore_ascii_case(host))
+                            .any(|h| host_matches_allowed_redirect(host, h))
                     })))
     }
 
@@ -816,21 +833,101 @@ pub async fn fetch_bounded_bytes_with_policy(
     address_policy: AddressPolicy,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, String)> {
+    fetch_bounded_bytes_with_options(
+        raw_url,
+        max_bytes,
+        timeout_secs,
+        address_policy,
+        &[],
+        false,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// Fetch a bounded response body allowing up to `MAX_REDIRECTS` redirects within the same origin
+/// or explicitly allowlisted HTTPS hosts (including `*.domain` proxy subdomains).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_bounded_bytes_with_redirects(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    address_policy: AddressPolicy,
+    allowed_redirect_hosts: &[String],
+    accept_header: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, String)> {
+    fetch_bounded_bytes_with_options(
+        raw_url,
+        max_bytes,
+        timeout_secs,
+        address_policy,
+        allowed_redirect_hosts,
+        true,
+        accept_header,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_bounded_bytes_with_options(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    address_policy: AddressPolicy,
+    allowed_redirect_hosts: &[String],
+    allow_redirects: bool,
+    accept_header: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, String)> {
     check_cancelled(cancel)?;
-    let url = Url::parse(raw_url.trim()).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
+    let mut url =
+        Url::parse(raw_url.trim()).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
     address_policy
         .validate(&url)
         .map_err(|e| InstallerError::InvalidUrl(e.into()))?;
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    let request = PinnedClients::shared().get(address_policy, &url, HeaderMap::new(), timeout);
-    let mut response = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
-        res = request => res.map_err(|e| match e {
-            http_transport::TransportError::Http(e) => InstallerError::Http(e.without_url()),
-            http_transport::TransportError::Policy(msg) => InstallerError::InvalidUrl(msg.into()),
-            http_transport::TransportError::Dns => InstallerError::Dns,
-        })?,
+    let mut headers = HeaderMap::new();
+    if let Some(accept) = accept_header {
+        if let Ok(val) = HeaderValue::from_str(accept) {
+            headers.insert(reqwest::header::ACCEPT, val);
+        }
+    }
+    let mut response = {
+        let mut hops = 0usize;
+        loop {
+            let request =
+                PinnedClients::shared().get(address_policy, &url, headers.clone(), timeout);
+            let resp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
+                res = request => res.map_err(|e| match e {
+                    http_transport::TransportError::Http(e) => InstallerError::Http(e.without_url()),
+                    http_transport::TransportError::Policy(msg) => InstallerError::InvalidUrl(msg.into()),
+                    http_transport::TransportError::Dns => InstallerError::Dns,
+                })?,
+            };
+            if allow_redirects && hops < MAX_REDIRECTS {
+                if let Some(next) = http_transport::redirect_target(&resp) {
+                    let allowed = address_policy.validate(&next).is_ok()
+                        && (url.origin() == next.origin()
+                            || (next.scheme() == "https"
+                                && next.host_str().is_some_and(|host| {
+                                    allowed_redirect_hosts
+                                        .iter()
+                                        .any(|h| host_matches_allowed_redirect(host, h))
+                                })));
+                    if allowed {
+                        url = next;
+                        hops += 1;
+                        continue;
+                    }
+                }
+            }
+            break resp;
+        }
     };
     let status = response.status();
     if status.is_redirection() {

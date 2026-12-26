@@ -10,16 +10,26 @@ import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientPathInspector } from "../localization/ClientPathInspector";
 import { PackUpdaterCard } from "../localization/PackUpdaterCard";
 import type { LocalizationController } from "../localization/useLocalization";
+import type { ManagerUpdateController } from "../updates/useManagerUpdate";
+import { VersionManagementPage } from "../updates/VersionManagementPage";
 import type { VerificationController } from "../verification/useVerification";
 import { VerificationPanel } from "../verification/VerificationPanel";
 
-export type AdvancedSectionKey = "verify" | "sources" | "packs" | "compatibility" | "logs" | "portal";
+export type AdvancedSectionKey =
+  | "verify"
+  | "sources"
+  | "packs"
+  | "compatibility"
+  | "updates"
+  | "logs"
+  | "portal";
 
 const BASE_SECTIONS: Array<{ id: AdvancedSectionKey; label: string }> = [
   { id: "verify", label: "模型核验" },
   { id: "sources", label: "下载与导入" },
   { id: "packs", label: "词库与路径" },
   { id: "compatibility", label: "版本兼容性" },
+  { id: "updates", label: "版本管理" },
   { id: "logs", label: "日志与隐私" },
 ];
 
@@ -31,6 +41,7 @@ interface AdvancedToolsPageProps {
   localization: LocalizationController;
   verification: VerificationController;
   audit: AuditController;
+  managerUpdate?: ManagerUpdateController;
   section: AdvancedSectionKey;
   onSectionChange: (next: AdvancedSectionKey) => void;
   portalTab?: { label: string; content: ReactNode } | null;
@@ -44,6 +55,7 @@ export function AdvancedToolsPage({
   localization,
   verification,
   audit,
+  managerUpdate,
   section,
   onSectionChange,
   portalTab = null,
@@ -60,8 +72,15 @@ export function AdvancedToolsPage({
 
   const sectionOrder = sections.map((item) => item.id);
 
+  const containerClass =
+    active && section === "logs"
+      ? "stack-sm advanced-logs"
+      : active && section === "updates"
+        ? "stack-sm advanced-updates"
+        : "stack-sm";
+
   return (
-    <div className={active && section === "logs" ? "stack-sm advanced-logs" : "stack-sm"}>
+    <div className={containerClass}>
       <div
         className="subtab-bar"
         role="tablist"
@@ -116,6 +135,9 @@ export function AdvancedToolsPage({
             privacyMode={privacyMode}
             actions={localization}
             activeSource={lifecycle.activeDownloadSource}
+            autoRoute={lifecycle.autoRoute}
+            allSources={lifecycle.allDownloadSources}
+            onSelectSource={lifecycle.selectDownloadSource}
             defaultExpanded
           />
         </div>
@@ -126,6 +148,14 @@ export function AdvancedToolsPage({
           controller={lifecycle.compatibility}
           scan={lifecycle.scan}
           privacyMode={privacyMode}
+        />
+      )}
+
+      {section === "updates" && managerUpdate && (
+        <VersionManagementPage
+          privacyMode={privacyMode}
+          lifecycle={lifecycle}
+          managerUpdate={managerUpdate}
         />
       )}
 
@@ -157,6 +187,7 @@ export function AdvancedToolsPage({
             exportPreview={audit.exportPreview}
             onExportAuditLogs={audit.handleExportAuditLogs}
             onCollectDiagnostics={audit.handleCollectDiagnostics}
+            onClearAuditLogs={audit.handleClearAuditLogs}
           />
         </div>
       )}

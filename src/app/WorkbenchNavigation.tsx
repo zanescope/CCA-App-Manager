@@ -10,18 +10,20 @@ import {
 } from "../ui/Icons";
 
 export type TabKey = "start" | "clean" | "portal" | "advanced";
-export type SidebarTabKey = "localize" | "connect" | "verify" | "audit" | "portal";
+export type SidebarTabKey = "localize" | "connect" | "verify" | "audit" | "updates" | "portal";
 
 interface WorkbenchNavigationProps {
   tab: TabKey;
   setTab: (tab: TabKey) => void;
   updateCount?: number;
+  managerUpdateAvailable?: boolean;
 }
 
 export const WorkbenchNavigation = memo(function WorkbenchNavigation({
   tab,
   setTab,
   updateCount = 0,
+  managerUpdateAvailable = false,
 }: WorkbenchNavigationProps) {
   return (
     <nav className="tabs" aria-label="主导航">
@@ -65,6 +67,9 @@ export const WorkbenchNavigation = memo(function WorkbenchNavigation({
           <SlidersIcon size={14} />
           <span>高级工具</span>
         </span>
+        {managerUpdateAvailable && (
+          <span className="nav-count-dot" title="发现管理器新版本" aria-hidden="true" />
+        )}
       </button>
     </nav>
   );

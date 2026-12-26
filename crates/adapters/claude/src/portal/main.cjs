@@ -809,6 +809,30 @@ function installClaudePortalMain(electron, options = {}) {
   const { app, ipcMain, dialog, shell } = electron;
 
   const getRootDir = () => options.rootDir || resolve3pConfigRoot(app, env, platform);
+  let models;
+  if (platform === "win32" && config.allowModeRelaunch && config.brandName?.toLowerCase() === "lampapi" &&
+      typeof __ccaCreateClaudeModels === "function") {
+    const profile = () => {
+      try {
+        const root = getRootDir();
+        if (readCurrentClaudeMode(root) !== "3p") return;
+        const dir = path.join(root,"configLibrary");
+        if (readJsonSnapshot(path.join(dir,"_meta.json")).value.appliedId !== CCA_MANAGED_PROFILE_ID) return;
+        const p = read3pProfileById(dir,CCA_MANAGED_PROFILE_ID);
+        if (p?.inferenceProvider === "gateway" && /^https:\/\/lampapi\.com\/?$/.test(p.inferenceGatewayBaseUrl) &&
+            p.inferenceCredentialKind === "static" && p.deploymentMode !== "1p") return p;
+      } catch {}
+    };
+    const matchesPrimary = async key => {
+      const p = profile();
+      if (!p) return false;
+      return true === await verifyManagedGateway({
+        check: (_,v,sealed) => v === (sealed ? require("node:crypto").createHash("sha256").update(key).digest("hex") : key)
+      },p.inferenceGatewayBaseUrl,p.inferenceGatewayApiKey);
+    };
+    models = __ccaCreateClaudeModels({root:getRootDir,profile,matchesPrimary,storage:electron.safeStorage});
+    globalThis.__ccaClaudeModels = models;
+  }
   const get1pRootDir = () => options.firstPartyRootDir || resolve1pConfigRoot(app, env, platform);
   const getClaudeHome = () => options.claudeHome || path.join(os.homedir(), ".claude");
   const routes = __ccaShared.createRouteEvents({
@@ -910,10 +934,14 @@ function installClaudePortalMain(electron, options = {}) {
     let lastRoute = null;
     let rejected = false;
     const verification = __ccaShared.createRouteVerifier("claude", config.balanceHelper, require, process.platform);
-    const editKey = __ccaShared.createKeyEditor("claude", config.balanceHelper, require, process.platform, verification);
+    const editKey = __ccaShared.createKeyEditor("claude", config.balanceHelper, require, process.platform, verification,
+      () => config.brandName?.toLowerCase() === "lampapi" && "messages");
+    if (models) safeRegister("cca-claude-portal:groups", (event,input) =>
+      models.groups(input, () => isTrustedPortalIpcEvent(event) &&
+        event.senderFrame.url.startsWith("app://localhost/") && detectModeFromEvent(event,getRootDir()) === "3p"));
     safeRegister("cca-claude-portal:edit-key", (event, mode, input) => {
       if (!isTrustedPortalIpcEvent(event)) return "unavailable";
-      if (detectModeFromEvent(event, getRootDir()) !== (mode === "replace" ? "3p" : "1p")) return "changed";
+      if (mode !== "status" && detectModeFromEvent(event, getRootDir()) !== (mode === "replace" ? "3p" : "1p")) return "changed";
       if (!config.balanceHelper || !config.allowModeRelaunch) return "unavailable";
       return editKey(mode, () => isTrustedPortalIpcEvent(event), async result => {
         balanceRequest = lastCredit = null;

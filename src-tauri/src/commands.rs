@@ -127,14 +127,16 @@ pub async fn reconcile_client_compatibility<R: tauri::Runtime>(
     force_sync: Option<bool>,
     auto_restore: Option<bool>,
     sync_enabled: Option<bool>,
+    mirror_prefix: Option<String>,
 ) -> IpcResult<workbench::CompatibilityReport> {
     use tauri::Manager;
     use workbench::compatibility::{self, CompatibilityRuntime};
-    let snapshot = compatibility::refresh(
+    let snapshot = compatibility::refresh_with_mirror(
         &state.coordinator,
         force_sync.unwrap_or(false),
         auto_restore,
         sync_enabled,
+        mirror_prefix.as_deref(),
     )
     .await?;
     let handle = webview.app_handle().clone();
@@ -766,6 +768,16 @@ pub fn export_audit_logs(privacy_mode: bool, state: State<'_, AppState>) -> IpcR
 }
 
 #[tauri::command(async)]
+pub fn clear_audit_logs(state: State<'_, AppState>) -> IpcResult<u64> {
+    state
+        .coordinator
+        .audit_store
+        .clear()
+        .map(|count| count as u64)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
 pub fn check_app_processes(app: String) -> ProcessCheckReport {
     run_process_check(&app)
 }
@@ -1365,6 +1377,78 @@ pub fn open_repository_url(desktop: State<'_, PortalDesktop>) -> IpcResult<()> {
     let url = url::Url::parse(env!("CARGO_PKG_REPOSITORY"))
         .map_err(|_| WorkbenchError::precondition("仓库地址配置无效。"))?;
     desktop.open_website(&url)
+}
+
+#[tauri::command(async)]
+pub fn get_manager_version() -> IpcResult<workbench::ManagerVersionInfo> {
+    Ok(workbench::manager_version_info(env!("CARGO_PKG_VERSION")))
+}
+
+#[tauri::command]
+pub async fn check_manager_update(
+    update_url: Option<String>,
+    mirror_prefix: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<workbench::ManagerUpdateCheckReport> {
+    state
+        .coordinator
+        .check_manager_update(
+            env!("CARGO_PKG_VERSION"),
+            update_url.as_deref(),
+            mirror_prefix.as_deref(),
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn download_manager_update(
+    download_url: String,
+    file_name: String,
+    expected_size_bytes: u64,
+    expected_sha256: String,
+    mirror_prefix: Option<String>,
+    state: State<'_, AppState>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<workbench::ManagerUpdateDownloadResult> {
+    let downloads_dir = desktop
+        .downloads_dir()
+        .ok_or_else(|| WorkbenchError::precondition("无法定位系统下载目录。"))?;
+    state
+        .coordinator
+        .download_manager_update(
+            &download_url,
+            &file_name,
+            expected_size_bytes,
+            &expected_sha256,
+            mirror_prefix.as_deref(),
+            downloads_dir,
+        )
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn launch_manager_installer(
+    file_name: String,
+    expected_sha256: String,
+    state: State<'_, AppState>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<String> {
+    let mode = desktop.launch_manager_installer(&file_name, &expected_sha256)?;
+    let _ = state
+        .coordinator
+        .record_manager_installer_launch(&file_name, &expected_sha256, &mode);
+    Ok(mode)
+}
+
+#[tauri::command(async)]
+pub fn open_manager_release_url(
+    url: Option<String>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<()> {
+    let parsed = workbench::validate_manager_release_page_url(url.as_deref())?;
+    desktop.open_website(&parsed)
 }
 
 pub(crate) async fn read_portal_account<R: tauri::Runtime>(

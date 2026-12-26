@@ -6,9 +6,236 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { runPortalPreload } = require("./portal-preload-fixture.cjs");
-const { routeWindow } = require("./portal-main-fixture.cjs");
+const { loadPortalMainSource, routeWindow } = require("./portal-main-fixture.cjs");
 
 const portal = require("../crates/adapters/claude/src/portal/main.cjs");
+const {fetchModelRows,mergeModelGroups} = require("../crates/adapters/shared/portal-main-helpers.cjs");
+
+test("shared discovery uses the nearest explicit window and effort independently within one product and key",async()=>{
+  const data=[
+    {id:"gpt-6.1-astra",context_length:1000000},
+    {id:"gpt-6.9-astra",input_token_limit:128000},
+    {id:"gpt-6.10-astra"},
+    {id:"gpt-6.11-astra",reasoning_efforts:["high","invalid","low"]},
+    {id:"gpt-6.12-astra",context_window:32000,supports_thinking:false},
+    {id:"gpt-6.10-mini"},{id:"gpt-6.10-astra",context_window:900000},
+    {id:"claude-opus-5-9",context_window:256000},{id:"claude-opus-5-10"},
+    {id:"claude-sonnet-5-10"},{id:"gemini-4-pro"},{id:"gemini-4-video"},
+  ];
+  const list = (protocol,items=data)=>fetchModelRows(async()=>Response.json({data:items}),"fixture",protocol);
+  const rows=await list("responses");
+  for (const protocol of ["messages","openai"]) assert.deepEqual(await list(protocol),rows);
+  assert.deepEqual((await list("genai")).map(r=>r.id),["gemini-4-pro"]);
+  assert.deepEqual(rows.map(r=>r.id),["gpt-6.1-astra","gpt-6.9-astra","gpt-6.10-astra",
+    "gpt-6.11-astra","gpt-6.12-astra","gpt-6.10-mini","claude-opus-5-9","claude-opus-5-10",
+    "claude-sonnet-5-10","gemini-4-pro"]);
+  const byId=Object.fromEntries(rows.map(r=>[r.id,r]));
+  assert.equal(byId["gpt-6.10-astra"].context,128000);
+  assert.deepEqual(byId["gpt-6.10-astra"].efforts,["low","high"]);
+  assert.equal(byId["gpt-6.12-astra"].context,32000);
+  assert.deepEqual(byId["gpt-6.12-astra"].efforts,[]);
+  assert.equal(byId["gpt-6.10-mini"].context,undefined);
+  assert.equal(byId["claude-opus-5-10"].context,256000);
+  assert.equal(byId["claude-sonnet-5-10"].context,undefined);
+  const other=await list("responses",[{id:"gpt-6.10-astra"},{id:"gpt-6.13-astra"}]);
+  assert.equal(other[1].context,undefined);
+  assert.deepEqual(other[1].efforts,[]);
+  const keys=["main","second","third"];
+  const routes=groups=>mergeModelGroups(keys,groups).routes;
+  assert.equal(routes([rows,other,other]).get("gpt-6.10-astra").key,"main");
+  assert.equal(routes([rows,other,other]).get("gpt-6.13-astra").key,"second");
+  assert.equal(routes([rows,[],other]).get("gpt-6.13-astra").key,"third");
+  assert.equal(routes([[],other,other]).get("gpt-6.13-astra").key,"second");
+  const known=[];
+  mergeModelGroups(keys,[rows,other,other],known);
+  assert.equal(mergeModelGroups(keys,[rows,[],other],known).routes.has("gpt-6.13-astra"),false);
+  assert.equal(mergeModelGroups(keys,[[],other,other],known).routes.has("gpt-6.10-astra"),false);
+  assert.equal(mergeModelGroups(keys,[rows,other,other],known).routes.get("gpt-6.13-astra").key,"second");
+});
+
+test("shared discovery stops an oversized chunked response without reading the remainder", async()=>{
+  let cancelled=false,reads=0;
+  const body=new ReadableStream({
+    pull(c){ if (++reads>3) c.close(); else c.enqueue(new Uint8Array(600000)); },
+    cancel(){ cancelled=true; },
+  });
+  await assert.rejects(fetchModelRows(async()=>new Response(body),"fixture","messages"),/discovery/);
+  assert.equal(cancelled,true);
+});
+
+test("Claude managed picker discovers once, isolates group edits and switches idle sessions by credential", async t => {
+  const source = loadPortalMainSource("../crates/adapters/claude/src/portal/models.cjs");
+  const create = new Function("require", source + "\nreturn __ccaCreateClaudeModels;")(require);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"cca-picker-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const host = "https://lampapi.com";
+  const trusted = () => true;
+  const auth = [];
+  const creds = () => ({provider:"gateway",apiKey:"primary",baseUrl:host,models:[{name:"gpt-6.3-astra"}]});
+  const start = (unavailable, extra=[]) => create({
+    root:()=>root,profile:()=>({}),matchesPrimary:async key=>key==="primary",
+    storage:{isEncryptionAvailable:trusted,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},
+    request:async (url,options)=>{
+      assert.equal(url,host+"/v1/models");
+      assert.equal(options.redirect,"error");
+      const key=options.headers.Authorization;
+      auth.push(key);
+      if (key==="Bearer "+unavailable) return new Response(null,{status:503});
+      const data = [{id:"gpt-6.3-astra"},{id:"gpt-image-1"},{id:"not a model"},{id:"gemini-4-video"},
+        {id:"gpt-6.3-review"},{id:"gemini-4-live"},{id:"gpt-6.4-"+key.slice(7)}];
+      if(key==="Bearer secondary") data.push({id:"gemini-4-carbon",context_window:128000});
+      else data.push({id:"gpt-6.4-astra"},{id:"claude-opus-5-6"},...extra);
+      return Response.json({data});
+    }
+  });
+  const first = start(), c = creds();
+  await first.discover({...c,baseUrl:host+".example"});
+  await first.discover({...c,apiKey:"not-owned"});
+  assert.equal(auth.length,0);
+  await Promise.all([first.discover(c),first.discover(c)]);
+  assert.equal(auth.length,1);
+  assert.deepEqual(c.models.map(m=>m.name),["gpt-6.3-astra","gpt-6.4-astra","claude-opus-5-6"]);
+  assert.equal(c.models[2].behavesAs,undefined);
+  const {revision}=await first.groups({op:"status"},trusted);
+  const add = {op:"add",key:"secondary",revision};
+  assert.equal(await first.groups(add,()=>false),undefined);
+  assert.ok((await first.groups({...add,key:"primary"},trusted)).error);
+  const saved = await first.groups(add,trusted);
+  assert.ok(saved.changed);
+  assert.ok(!JSON.stringify(saved).includes("secondary"));
+  assert.ok((await first.groups(add,trusted)).error);
+  assert.equal(first.allows("gemini-4-carbon"),false);
+  const next = start(), d = creds(), config = {models:{list:d.models}};
+  await next.discover(d);
+  assert.equal(next.settings(config,{managesProviderRouting:true}).models.list.length,4);
+  assert.equal(config.models.list.length,1);
+  assert.equal(d.models[3].maxEffort,"high");
+  // Native health checks use the primary key, even after adding more groups.
+  assert.deepEqual(next.probeModels(d.models).map(row=>row.name),c.models.map(row=>row.name));
+  const other = [{name:"gemini-4-carbon"}];
+  assert.equal(next.probeModels(other),other);
+  const catalog = [
+    "gemini-4-carbon","claude-haiku-4-5","gpt-6.3-astra","claude-sonnet-5-6",
+    "claude-opus-5-6","claude-opus-5-10","claude-fable-5-1","claude-haiku-5-5",
+    "claude-opus-5-10[1m]","claude-fable-5-2","claude-opus-5-20251201",
+  ].map(id=>({id,name:id,thinking:{effort:"medium"}}));
+  const rows = next.picker(catalog);
+  assert.deepEqual(rows.filter(row=>row.section==="main").map(row=>row.id),
+    ["claude-fable-5-2","claude-opus-5-10","claude-sonnet-5-6","claude-haiku-5-5"]);
+  assert.deepEqual(rows.slice(-2).map(r=>r.id),["gpt-6.3-astra","gemini-4-carbon"]);
+  assert.ok(rows.slice(4).every(r=>r.section==="overflow"));
+  assert.equal(rows.length,catalog.length);
+  assert.equal(catalog[0].section,undefined);
+  assert.equal(rows.at(-1).thinking,catalog[0].thinking);
+  assert.equal(next.picker([catalog[0]])[0].section,"overflow");
+  const restricted = next.picker([
+    {id:"claude-opus-6",disabled:true},
+    {id:"claude-opus-5-11",section:"deprecated"},
+    {id:"claude-opus-5-6-20261201"},
+    {id:"claude-opus-5-6"},
+    {id:"claude-opus-5-6-20261210"},
+  ]);
+  assert.deepEqual(restricted.filter(row=>row.section==="main").map(row=>row.id),["claude-opus-5-6"]);
+  assert.equal(restricted.find(row=>row.disabled).section,"overflow");
+  assert.equal(restricted.find(row=>row.id==="claude-opus-5-11").section,"deprecated");
+  const unknown = [{id:"external-id"}];
+  assert.equal(next.picker(unknown),unknown);
+  const asset = Buffer.from("unrelated bundle");
+  assert.equal(next.pickerAsset("/assets/v1/c41507aab-test.js",asset),asset);
+  const file = "/assets/v1/c41507aab-test.js";
+  const bundled = Buffer.from('se?.models.filter(e=>e.section==="main"||e.section==="overflow"&&!Z);a.section==="overflow"&&i.id===ye&&!e?.unsupported');
+  const patched = next.pickerAsset(file,bundled);
+  assert.ok(patched.toString().includes('filter(e=>e.section==="main")'));
+  assert.ok(patched.toString().includes('!se.models.some(row=>row.section==="main")'));
+  assert.equal(next.pickerAsset(file,patched),patched);
+  assert.equal(next.pickerAsset("/assets/v1/unknown.js",bundled),bundled);
+  const duplicate = Buffer.concat([bundled,bundled]);
+  assert.equal(next.pickerAsset(file,duplicate),duplicate);
+  const env = {ANTHROPIC_BASE_URL:host,ANTHROPIC_AUTH_TOKEN:"primary"};
+  const sdk = model=>next.options({model,env}).env;
+  await t.test("small explicit windows and disabled thinking override Claude compatibility defaults",async()=>{
+    const model="gemini-4-small", initial=creds();
+    const small=start(null,[{id:model,context_length:32000,supports_thinking:false,reasoning_efforts:["high"]}]);
+    await small.discover(initial);
+    assert.equal(initial.models.find(m=>m.name===model).maxEffort,undefined);
+    assert.equal(small.options({model,env}).env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,"32000");
+    const user={...env,CLAUDE_CODE_MAX_CONTEXT_TOKENS:"16000"};
+    assert.equal(small.options({model,env:user}).env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,"16000");
+  });
+  for (const missing of ["primary","secondary"]) {
+    await t.test("incomplete catalog never reassigns a key when missing "+missing,async()=>{
+      const degraded=start(missing), initial=creds();
+      await degraded.discover(initial);
+      const lost=missing==="primary" ? "gpt-6.3-astra" : "gemini-4-carbon";
+      const kept=missing==="primary" ? "gemini-4-carbon" : "gpt-6.3-astra";
+      assert.ok(!initial.models.some(m=>m.name===lost));
+      assert.ok(initial.models.some(m=>m.name===kept));
+      assert.equal(degraded.options({model:kept,env}).env.ANTHROPIC_AUTH_TOKEN,missing==="primary" ? "secondary":"primary");
+      assert.throws(()=>degraded.options({model:lost,env}),/分组模型列表不完整/);
+      assert.equal(degraded.allows("gemini-4-carbon"),missing==="primary");
+      assert.equal(sdk("gemini-4-carbon").ANTHROPIC_AUTH_TOKEN,"secondary");
+    });
+  }
+  assert.equal(sdk("gemini-4-carbon").ANTHROPIC_AUTH_TOKEN,"secondary");
+  assert.equal(sdk("gemini-4-carbon").CLAUDE_CODE_MAX_CONTEXT_TOKENS,"128000");
+  assert.equal(sdk("gpt-6.3-astra").ANTHROPIC_AUTH_TOKEN,"primary");
+  assert.equal(sdk("gpt-6.3-astra").CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK,"1");
+  assert.equal(sdk("gemini-4-carbon").CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK,undefined);
+  const explicit = {...env,CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK:"0"};
+  assert.equal(next.options({model:"gpt-6.3-astra",env:explicit}).env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK,"0");
+  const startMode = {permissionModeSource:"auto_default",model:"gpt-6.3-astra"};
+  assert.equal(next.manualDefault(startMode),true);
+  assert.equal(next.manualDefault({...startMode,model:"gemini-4-carbon"}),false);
+  assert.equal(next.manualDefault({...startMode,model:"gpt-unknown"}),false);
+  assert.equal(next.manualDefault({...startMode,permissionModeFromParent:true}),false);
+  for(const source of ["global_pick","settings_default_mode","repo_settings_default_mode",undefined])
+    assert.equal(next.manualDefault({...startMode,permissionModeSource:source}),false);
+  assert.equal(env.ANTHROPIC_AUTH_TOKEN,"primary");
+  const session = {model:"gpt-6.3-astra",query:{}};
+  let paused=0;
+  const deps = {ccaPause:async()=>{paused++;session.query=null;}};
+  await next.switching(deps,"id",session,"gpt-6.4-astra");
+  assert.equal(paused,0);
+  await assert.rejects(next.switching(deps,"id",{...session,isRunning:true},"gemini-4-carbon"));
+  await next.switching(deps,"id",session,"gemini-4-carbon");
+  assert.equal(paused,1);
+  await t.test("tool round trip after switching and native error-card retry keep the session",async()=>{
+    const id = "mock-session", messages = [{role:"user",content:"read marker"}];
+    const sent = [];
+    const s = {model:"gpt-6.3-astra",query:{env:sdk("gpt-6.3-astra")}};
+    const change = async model=>{
+      await next.switching({ccaPause:async sid=>{
+        assert.equal(sid,id);
+        s.query=null;
+      }},id,s,model);
+      s.model=model;
+      s.query ??= next.options({model,env,resume:id,messages});
+    };
+    const request = (status=200)=>{
+      assert.equal(s.query.resume,id);
+      assert.equal(s.query.env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK,s.model.startsWith("gpt-")?"1":undefined);
+      sent.push([s.model,s.query.env.ANTHROPIC_AUTH_TOKEN,status,s.query.messages.length]);
+    };
+    await change("gemini-4-carbon");
+    request();
+    messages.push({role:"assistant",content:[{type:"tool_use",id:"read_1",name:"Read"}]});
+    messages.push({role:"user",content:[{type:"tool_result",tool_use_id:"read_1",content:"MARKER"}]});
+    request();
+    request(503);
+    const beforeRetry=structuredClone(messages);
+    await change("gpt-6.3-astra");
+    request();
+    assert.deepEqual(s.query.messages,beforeRetry);
+    assert.deepEqual(sent,[
+      ["gemini-4-carbon","secondary",200,1],["gemini-4-carbon","secondary",200,3],
+      ["gemini-4-carbon","secondary",503,3],["gpt-6.3-astra","primary",200,3],
+    ]);
+  });
+  assert.ok((await next.groups({op:"remove",index:0,revision:saved.revision},trusted)).changed);
+  const third=start();
+  await third.discover(creds());
+  assert.equal(third.allows("gemini-4-carbon"),false);
+});
 
 function createMockElectron({ confirmResponse = 1 } = {}) {
   const handlers = new Map();
@@ -1323,7 +1550,7 @@ test("Claude preload distinguishes five-minute panel refresh from a manual click
     display: () => true,
   }, clock);
   assert.deepEqual(calls, ["startup"]);
-  assert.equal(view().balanceText, "账户余额：¥9.00");
+  assert.equal(view().balanceText, "剩余额度：¥9.00");
   assert.equal(poll().delay, 300_000);
   now += 4_999;
   await adapter.onRefresh();

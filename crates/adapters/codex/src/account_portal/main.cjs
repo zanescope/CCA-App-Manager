@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 "use strict";
 
-const { BrowserWindow, ipcMain, shell } = require("electron");
+const { BrowserWindow, ipcMain, shell } = process.type === "utility" ? {} : require("electron");
 const openChannel = "cca:codex-account:open";
 const { createHmac, randomBytes } = require("node:crypto");
 const fs = require("node:fs/promises");
@@ -406,6 +406,394 @@ async function readSavedBalance(helper, reason) {
   });
 }
 
+// A loaded thread ignores provider overrides on resume. Release only our
+// subscription, then require evidence the native backend actually reloaded it.
+function createThreadHandoff({rpc, resume, readCatalog, fingerprint, timeout=90000}) {
+  const locks = new Map(), usage = new Map(), uncertain = new Set();
+  const sameFile = (a,b) => typeof a==="string" && typeof b==="string" &&
+    (a===b || (process.platform==="win32" && path.win32.toNamespacedPath(a)===path.win32.toNamespacedPath(b)));
+  const busy = () => { throw Error("请等待当前会话、队列和后台任务结束后再切换。"); };
+  function observe({method,params:p}={}) {
+    const id = p?.threadId;
+    if (!id) return;
+    const op = locks.get(id);
+    if (method==="thread/tokenUsage/updated") {
+      const count = p.tokenUsage?.last?.totalTokens;
+      if (op?.finish && (!op.turn || p.turnId!==op.turn)) return;
+      if (Number.isSafeInteger(count) && count>0) {
+        usage.set(id,count);
+        if (op?.finish) op.after=count;
+        if (usage.size>2048) usage.delete(usage.keys().next().value);
+      }
+    }
+    if (method==="thread/closed" && !op) usage.delete(id);
+    if (!op) return;
+    if (method==="thread/closed" || (method==="thread/status/changed" && p.status?.type==="notLoaded")) op.unloaded=true;
+    if (!op.finish) return;
+    if (method==="turn/started") {
+      if (op.turn && op.turn!==p.turn?.id) return op.finish(false);
+      op.turn=p.turn?.id;
+    }
+    if (method==="thread/compacted" || (method==="item/completed" && p.item?.type==="contextCompaction"))
+      op.compacted=p.turnId;
+    if (method==="turn/completed" && op.turn && p.turn?.id===op.turn)
+      op.finish(p.turn.status==="completed" && !p.turn.error && op.compacted===op.turn);
+  }
+  async function idle(threadId,expected) {
+    const {thread} = await rpc("thread/read",{threadId,includeTurns:false});
+    if (thread?.id!==threadId || thread.ephemeral!==false || !thread.path ||
+        thread.modelProvider!=="cca_managed" || thread.status?.type!=="idle" ||
+        thread.model!==expected || thread.attachedToThreadId) busy();
+    for (const method of ["thread/queue/list","thread/backgroundTerminals/list"]) {
+      const page = await rpc(method,{threadId,limit:1});
+      if (!Array.isArray(page?.data) || page.data.length || page.nextCursor!=null) busy();
+    }
+    return thread;
+  }
+  async function compact(threadId,op,limit) {
+    const before=usage.get(threadId);
+    if (__ccaShared.fitsTargetWindow(before,limit)) return;
+    if (!before) throw Error("无法确认当前上下文用量，请先用原模型压缩。");
+    let timer;
+    const completed = new Promise(resolve=>{
+      op.finish=resolve;
+    });
+    const deadline=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),timeout);});
+    try {
+      const ok = await Promise.race([
+        rpc("thread/compact/start",{threadId}).then(()=>completed),
+        deadline,
+      ]);
+      if (!ok || !__ccaShared.fitsTargetWindow(op.after,limit)) throw Error();
+    } catch {
+      usage.set(threadId,before);
+      throw Error("压缩未完成或上下文仍过长，已保留原模型。");
+    }
+    finally { clearTimeout(timer); op.finish=null; }
+  }
+  async function switchTo(threadId,prior,target,catalog) {
+    if (locks.has(threadId)) busy();
+    const op={};
+    locks.set(threadId,op);
+    try {
+      const old=catalog.routes.get(prior.model);
+      if (!old || fingerprint(old.key)!==prior.key)
+        throw Error("密钥分组已变化，请重新打开会话。");
+      const thread=await idle(threadId,prior.model);
+      if (target.context && (!prior.context || target.context<prior.context))
+        await compact(threadId,op,target.context);
+      const fresh=await readCatalog();
+      const row=fresh?.routes.get(target.model);
+      if (!row || fingerprint(row.key)!==target.key || fresh.routes.get(prior.model)?.key!==old.key ||
+          fresh.baseUrl!==catalog.baseUrl || fresh.revision!==catalog.revision || row.context!==catalog.routes.get(target.model).context)
+        throw Error("线路已变化，未切换模型。");
+      const latest=await idle(threadId,prior.model);
+      if (!sameFile(latest.path,thread.path)) busy();
+      async function reopen(binding,route) {
+        const r=await resume(threadId,binding,route,fresh);
+        if (r?.thread?.id!==threadId || !sameFile(r.thread.path,thread.path) || r.model!==binding.model ||
+            r.modelProvider!=="cca_managed" || r.thread.status?.type!=="idle") throw Error();
+      }
+      const release=()=>rpc("thread/unsubscribe",{threadId});
+      op.unloaded=false;
+      uncertain.add(threadId);
+      if ((await release())?.status!=="unsubscribed") busy();
+      try {
+        await reopen(target,row);
+        if (!op.unloaded) throw Error();
+        uncertain.delete(threadId);
+      } catch {
+        try {
+          const now=await rpc("thread/read",{threadId,includeTurns:false});
+          if (now.thread?.status?.type==="idle" && now.thread.model===target.model) {
+            await idle(threadId,target.model);
+            op.unloaded=false;
+            if ((await release())?.status!=="unsubscribed") busy();
+          } else if (now.thread?.status?.type==="notLoaded") op.unloaded=true;
+          else if (now.thread?.status?.type!=="idle" || now.thread.model!==prior.model) busy();
+          await reopen(prior,old);
+          if (!op.unloaded && now.thread.model!==prior.model) throw Error();
+          uncertain.delete(threadId);
+        } catch { throw Error("切换结果未确认，未发送消息。请重新打开原会话。"); }
+        throw Error("切换失败，已恢复原模型，未发送消息。");
+      }
+    } finally { locks.delete(threadId); }
+  }
+  return {observe,switchTo,busy:id=>locks.has(id),uncertain};
+}
+
+// Bind a provider only at a native thread boundary. Never mutate a queued
+// renderer request or the shared provider, even while two windows start.
+function installThreadRoutes(local, readCatalog) {
+  const finalizer = local?.threadStartPreparation;
+  const queue = local?.clientRequestQueue?.options;
+  if (!queue || typeof finalizer?.prepare !== "function" ||
+      typeof local.routeIncomingMessage !== "function" || typeof local.sendInternalRequest !== "function") return false;
+  const opening = new Set(["thread/start","thread/resume","thread/fork"]);
+  const updates = new Set(["turn/start","thread/settings/update","turn/settings/update"]);
+  const pending = new Map(), sessions = new Map();
+  const restart = () => { throw Error("无法确定当前会话的密钥，请重新打开会话。"); };
+  const modelOf = p => p.collaborationMode?.settings?.model || p.model || p.config?.model;
+  const fingerprint = key => require("node:crypto").createHash("sha256").update(key).digest("hex");
+  function remember(map,id,value) {
+    map.set(id,value);
+    if (map.size>2048) map.delete(map.keys().next().value);
+  }
+  async function stage(req, prewarm=false) {
+    const p = req?.params;
+    if (!p || req.id == null || (!opening.has(req.method) && !updates.has(req.method))) return req;
+    const id = String(req.id);
+    pending.delete(id);
+    if (p.modelProvider != null && p.modelProvider !== "cca_managed") return req;
+    if (handoff.uncertain.has(p.threadId) && req.method!=="thread/resume") restart();
+    const prior = handoff.uncertain.has(p.threadId) ? undefined : sessions.get(p.threadId);
+    if (handoff.busy(p.threadId)) throw Error("当前会话正在切换模型，请稍后重试。");
+    if (updates.has(req.method) && prior && (!modelOf(p) || modelOf(p)===prior.model)) {
+      remember(pending,id,{method:req.method,binding:prior,row:{id:prior.model,efforts:prior.efforts},threadId:p.threadId});
+      return req;
+    }
+    if (updates.has(req.method) && !modelOf(p)) return req;
+    let catalog;
+    try { catalog = await readCatalog(); } catch { /* handled below */ }
+    if (handoff.busy(p.threadId) || (prior && sessions.get(p.threadId)!==prior)) restart();
+    if (!catalog) {
+      if (prior && modelOf(p) && modelOf(p)!==prior.model) restart();
+      return req;
+    }
+    // A speculative blank thread would be bound to the primary provider
+    // before the user has picked a model. Let Desktop start it on demand.
+    if (prewarm && req.method==="thread/start" && catalog.groups.length>1)
+      throw Error("请在选定模型后创建会话。");
+    let model = modelOf(p) || prior?.model;
+    if (!prior && (req.method==="thread/resume" || req.method==="thread/fork") && p.threadId) {
+      // Resumes often omit the model. Do not silently use the current default
+      // for a thread created with a different group before a restart.
+      let thread;
+      try { thread = (await local.sendAppServerRequest("thread/read",{threadId:p.threadId,includeTurns:false}))?.thread; }
+      catch { /* Native resume can still diagnose incomplete history. */ }
+      if (thread?.modelProvider && thread.modelProvider!=="cca_managed") return req;
+      model ||= thread?.model;
+      if (!model) {
+        if (catalog.groups.length>1) throw Error("无法确认原会话模型，请先选择模型。");
+        return req;
+      }
+    }
+    model ||= catalog.selected;
+    const row = catalog.routes.get(model);
+    if (!row) {
+      if (prior?.secondary || catalog.groups.length>1) restart();
+      return req;
+    }
+    const context = [row.context,catalog.limit,p.config?.model_context_window]
+      .filter(n=>Number.isSafeInteger(n)&&n>0).sort((a,b)=>a-b)[0];
+    const binding = {model,key:fingerprint(row.key),context,secondary:row.index!==0,efforts:row.efforts,
+      options:prior?.options,effort:p.collaborationMode?.settings?.reasoning_effort ?? p.effort ?? prior?.effort};
+    if (prior && req.method !== "thread/fork") {
+      if (prior.key!==binding.key || (context && (!prior.context || context<prior.context))) {
+        if (!["turn/start","thread/settings/update"].includes(req.method) ||
+            [...pending.values()].some(v=>v.threadId===p.threadId)) restart();
+        await handoff.switchTo(p.threadId,prior,binding,catalog);
+        remember(sessions,p.threadId,binding);
+      } else if (updates.has(req.method)) binding.context = prior.context;
+    } else if (updates.has(req.method) && row.index) restart();
+    const {baseUrl,limit,effort} = catalog;
+    remember(pending,id,{method:req.method,binding,row,catalog:{baseUrl,limit,effort},threadId:p.threadId});
+    return req;
+  }
+  const prepare = finalizer.prepare;
+  finalizer.prepare = function(req,...args) {
+    const native = prepare.call(this,req,...args);
+    const entry = pending.get(String(native.id));
+    if (!entry || entry.method!==native.method) return native;
+    if (entry.sent) restart();
+    const {binding,row,catalog} = entry, p = {...native.params};
+    if (p.threadId!==entry.threadId || (modelOf(p) && modelOf(p)!==row.id) ||
+        (p.modelProvider!=null && p.modelProvider!=="cca_managed")) restart();
+    const effort = value => {
+      if (!row.efforts.length || row.efforts.includes(value)) return value;
+      const levels = __ccaShared.effortLevels;
+      const rank = levels.indexOf(value ?? "medium");
+      return row.efforts.filter(level=>levels.indexOf(level)<=rank).at(-1) ?? row.efforts[0];
+    };
+    if (opening.has(native.method)) {
+      binding.options = Object.fromEntries(["approvalPolicy","approvalsReviewer","cwd","permissions","sandbox",
+        "runtimeWorkspaceRoots","personality","serviceTier","developerInstructions","baseInstructions","environments"]
+        .filter(k=>p[k]!=null).map(k=>[k,p[k]]));
+      const config = {...p.config};
+      if (row.index || entry.private) {
+        if (Object.keys(config).some(k=>/^(?:model_provider|profile|model_providers)(?:\.|$)/.test(k))) restart();
+        config.model_providers = {cca_managed:{
+          name:"LampAPI",base_url:catalog.baseUrl,wire_api:"responses",requires_openai_auth:false,
+          experimental_bearer_token:row.key,
+        }};
+        p.modelProvider = "cca_managed";
+        if (native.method==="thread/start") p.allowProviderModelFallback = false;
+      }
+      p.model = row.id;
+      const limits = [row.context,config.model_context_window,catalog.limit].filter(n=>Number.isSafeInteger(n)&&n>0);
+      if (limits.length) binding.context = config.model_context_window = Math.min(...limits);
+      const level = effort(config.model_reasoning_effort ?? catalog.effort);
+      if (row.efforts.length && level) config.model_reasoning_effort = level;
+      binding.effort = config.model_reasoning_effort;
+      p.config = config;
+    } else {
+      if (p.effort != null) p.effort = effort(p.effort);
+      const settings = p.collaborationMode?.settings;
+      if (settings?.reasoning_effort != null) p.collaborationMode = {...p.collaborationMode,
+        settings:{...settings,reasoning_effort:effort(settings.reasoning_effort)}};
+    }
+    // Retain only the non-secret session binding while awaiting the reply.
+    entry.row = {id:row.id,efforts:row.efforts};
+    entry.sent = true;
+    return {...native,params:p};
+  };
+  const desktop = queue.prepareDesktopRequest;
+  queue.prepareDesktopRequest = async function(req,...args) {
+    return stage(desktop ? await desktop.call(this,req,...args) : req, args[0]===true);
+  };
+  const send = local.sendInternalRequest;
+  const handoff=createThreadHandoff({
+    rpc:(method,params)=>local.sendAppServerRequest(method,params),readCatalog,fingerprint,
+    async resume(threadId,binding,row,catalog) {
+      const id="cca-resume-"+require("node:crypto").randomUUID();
+      const config={};
+      if (binding.context) config.model_context_window=binding.context;
+      if (binding.effort) config.model_reasoning_effort=binding.effort;
+      remember(pending,id,{method:"thread/resume",binding,row,catalog,threadId,private:true});
+      try {
+        const reply=await send.call(local,{id,method:"thread/resume",params:{...binding.options,
+          threadId,model:binding.model,modelProvider:"cca_managed",excludeTurns:true,config}});
+        if (reply?.error) throw Error();
+        return reply?.result;
+      } finally { pending.delete(id); }
+    },
+  });
+  local.sendInternalRequest = function(req,...args) {
+    if (!opening.has(req?.method) && !updates.has(req?.method)) return send.call(this,req,...args);
+    return stage(req).then(()=>send.call(this,req,...args)).catch(error=>{
+      pending.delete(String(req.id));
+      throw error;
+    });
+  };
+  const incoming = local.routeIncomingMessage;
+  local.routeIncomingMessage = function(response,...args) {
+    handoff.observe(response);
+    const id = String(response?.id), entry = pending.get(id);
+    if (entry && response?.method==null) {
+      pending.delete(id);
+      const thread = response.result?.thread?.id;
+      if (!response.error && entry.sent && !entry.private) {
+        if (opening.has(entry.method) && thread) {
+          if (entry.method==="thread/resume" && handoff.uncertain.has(thread)) {
+            if (response.result.model!==entry.binding.model || response.result.modelProvider!=="cca_managed") return incoming.call(this,response,...args);
+            handoff.uncertain.delete(thread);
+          }
+          remember(sessions,thread,entry.binding);
+        }
+        else if (updates.has(entry.method) && entry.threadId) remember(sessions,entry.threadId,entry.binding);
+      }
+    }
+    if (response?.method==="thread/closed" && !handoff.busy(response.params?.threadId)) sessions.delete(response.params?.threadId);
+    return incoming.call(this,response,...args);
+  };
+  return true;
+}
+
+// Adapt only successful local model/list results. Keep the native request,
+// authorization, transport, errors and non-gateway providers untouched.
+const modelListConnections = new WeakSet();
+function installModelList(local, readCatalog) {
+  if (!local || typeof local.sendInternalRequest !== "function" || modelListConnections.has(local)) return;
+  modelListConnections.add(local);
+  const eligible = req => req?.method === "model/list" && req.params?.cursor == null &&
+    (req.params?.modelProvider == null || req.params.modelProvider === "cca_managed");
+  const prepare = async req => {
+    try {
+      const catalog = await readCatalog();
+      if (!catalog?.rows.length || catalog.rows.length > (req.params?.limit ?? Infinity)) return;
+      return catalog;
+    } catch { /* Use native models when the credential or network is unavailable. */ }
+  };
+  function project(response, catalog) {
+    const result = response?.result;
+    if (!catalog || response?.error || !Array.isArray(result?.data) || result.nextCursor != null) return response;
+    const current = catalog.selected || catalog.rows[0].id;
+    if (!catalog.rows.some(row => row.id === current) && !catalog.primaryMissing) return response;
+    const data = catalog.rows.map(({id, efforts}) => {
+      const original = result.data.find(m=>m?.model===id);
+      if (original) {
+        const allowed = original.supportedReasoningEfforts?.filter(item=>efforts.includes(item.reasoningEffort));
+        return {...original,isDefault:id===current,...(allowed?.length && {
+          supportedReasoningEfforts:allowed, defaultReasoningEffort:allowed.some(v=>v.reasoningEffort===original.defaultReasoningEffort)
+            ? original.defaultReasoningEffort : allowed[0].reasoningEffort,
+        })};
+      }
+      return {
+        id, model:id, displayName:id, description:"LampAPI", hidden:false,
+        isDefault:id===current, inputModalities:["text"],
+        defaultReasoningEffort:efforts.includes("medium") ? "medium" : efforts[0] ?? "medium",
+        supportedReasoningEfforts:efforts.map(level=>({reasoningEffort:level,description:level})),
+      };
+    });
+    return {...response,result:{...result,data}};
+  }
+  const internal = local.sendInternalRequest;
+  local.sendInternalRequest = function(req,...args) {
+    if (!eligible(req)) return internal.call(this,req,...args);
+    return internal.call(this,req,...args).then(async response =>
+      Array.isArray(response?.result?.data) && response.result.nextCursor == null
+        ? project(response,await prepare(req)) : response);
+  };
+  // Window and host requests use the native request queue rather than
+  // sendInternalRequest. Bind by request identity, never by a reusable RPC id.
+  const queue = local.clientRequestQueue;
+  const deliver = local.routeIncomingMessage;
+  if (typeof queue?.get !== "function" || typeof deliver !== "function" ||
+      typeof queue.enqueueDestination !== "function") return;
+  const catalogs = new WeakMap();
+  const enqueue = queue.enqueueDestination;
+  queue.enqueueDestination = function(destination,req,prewarm,schedule,options,...args) {
+    if (!eligible(req) || !options) return enqueue.apply(this,arguments);
+    // Register immediately so that cancellation and duplicate-ID handling
+    // still work while the catalog is loading.
+    const dispatchBarrier = Promise.resolve(options.dispatchBarrier).then(()=>prepare(req)).then(catalog=>{
+      if (catalog) catalogs.set(req,catalog);
+    });
+    return enqueue.call(this,destination,req,prewarm,schedule,{...options,dispatchBarrier},...args);
+  };
+  local.routeIncomingMessage = function(response,...args) {
+    if (response?.id != null && Array.isArray(response.result?.data)) {
+      const pending = queue.get(String(response.id));
+      if (pending?.method === "model/list") response = project(response,catalogs.get(pending.request));
+    }
+    return deliver.call(this,response,...args);
+  };
+}
+
+function modelListReader(readCatalog, enabled) {
+  return async () => {
+    const catalog = await readCatalog(true);
+    if (!catalog) return;
+    const rows = [...catalog.routes.values()].filter(r=>!r.index || enabled);
+    return {rows,selected:catalog.selected,primaryMissing:!catalog.groups[0]?.length};
+  };
+}
+
+// The split desktop keeps credential storage in main, while the local utility
+// owns both the renderer request queue and internal calls. Use its existing
+// private desktop RPC. Never send credentials in a model/list response.
+function installModelHost(local, desktop) {
+  const read = async listOnly => {
+    const data = await desktop.ccaModelCatalog(listOnly === true);
+    if (!data) return;
+    const {rows,keys,...meta} = data;
+    return {...meta,routes:new Map(rows.map(row=>[row.id,{...row,key:keys?.[row.index]}]))};
+  };
+  const enabled = installThreadRoutes(local,read);
+  installModelList(local,modelListReader(read,enabled));
+  if (enabled) desktop.ccaModelReady().catch(()=>{});
+}
+
 function install(getLocalConnection, rawPolicy) {
   if (rawPolicy.routeSwitch) {
     try {
@@ -427,7 +815,10 @@ function install(getLocalConnection, rawPolicy) {
   const balance = rawPolicy.balance === undefined ? null : allowedUrl(rawPolicy.balance, fixture);
   const savedBalanceEnabled = Boolean(!fixture && balance && rawPolicy.balanceHelper);
   const verification = __ccaShared.createRouteVerifier("codex", rawPolicy.balanceHelper, require, process.platform);
-  const editKey = __ccaShared.createKeyEditor("codex", rawPolicy.balanceHelper, require, process.platform, verification);
+  const validation = allowedUrl(rawPolicy.validation, fixture);
+  const lamp = brandName.toLowerCase() === "lampapi" && validation.origin === "https://lampapi.com";
+  const editKey = __ccaShared.createKeyEditor("codex", rawPolicy.balanceHelper, require, process.platform, verification,
+    () => lamp && "responses");
   let rejected = false;
   const displayedAccounts = new WeakMap();
   let credit = null;
@@ -457,7 +848,53 @@ function install(getLocalConnection, rawPolicy) {
       credit ? { amountCny: credit.amountCny, updatedAt: credit.updatedAt } : null;
     return withSchedule ? __ccaShared.balanceWithSchedule(display, performance.now() - attempted) : display;
   }
-  const validation = allowedUrl(rawPolicy.validation, fixture);
+  let editGroups;
+  if (savedBalanceEnabled && lamp) {
+    const router = __ccaShared.createModelRouter(require,"codex",require("electron"));
+    let local;
+    try { local = getLocalConnection(); } catch { /* Native picker remains available. */ }
+    async function current() {
+      if (await privacyHidden()) return;
+      const config = await snapshot(local, AbortSignal.timeout(2500));
+      const route = activeManagedRoute(config, validation.origin, false);
+      if (route?.token && /^https:\/\/lampapi\.com(?:\/v1)?\/?$/.test(route.baseUrl))
+        return {...route,protocol:"responses",selected:config.model,limit:config.model_context_window,effort:config.model_reasoning_effort};
+    }
+    async function readCatalog() {
+      const route = await current();
+      if (!route) return;
+      const catalog = await router.active(route);
+      if (!catalog) return;
+      const latest = await current();
+      if (latest?.token !== route.token || latest.baseUrl !== route.baseUrl) return;
+      return {...catalog,baseUrl:latest.baseUrl,selected:latest.selected,limit:latest.limit,effort:latest.effort};
+    }
+    const enabled = installThreadRoutes(local,readCatalog);
+    const edit = (event,input)=>router.groups(input,async()=>{
+      const route = await current();
+      if (trustedWindow(event)) return route;
+    });
+    if (enabled) editGroups = edit;
+    if (!enabled && local?.desktop && local.isLocal && typeof local.desktop.prepareRequest==="function") {
+      // Desktop's RpcTarget exports prototype methods. Keep this extension
+      // local to one desktop endpoint, never to the shared remote-host class.
+      const target = local.desktop;
+      const bridge = Object.create(Object.getPrototypeOf(target));
+      bridge.ccaModelReady = () => { editGroups = edit; };
+      bridge.ccaModelCatalog = async listOnly => {
+        const catalog = await readCatalog();
+        if (!catalog) return;
+        const {groups,routes,...meta} = catalog;
+        const keys = [];
+        const rows = [...routes.values()].map(({key,...row})=>{
+          if (!listOnly) keys[row.index]=key;
+          return row;
+        });
+        return {...meta,keys,rows,groups:groups.map(g=>({length:g.length}))};
+      };
+      Object.setPrototypeOf(target,bridge);
+    } else installModelList(local,modelListReader(readCatalog,enabled));
+  }
   const webActions = new Map();
   for (const { id, url } of rawPolicy.webActions ?? []) {
     if (!["website", "homepage", "balance", "recharge", "usage", "keys"].includes(id) || webActions.has(id)) {
@@ -585,6 +1022,7 @@ function install(getLocalConnection, rawPolicy) {
   ipcMain.handle(channel, async (event, action, ...extra) => {
     try {
       if (!trustedWindow(event)) return unavailable();
+      if (action === "groups" && editGroups) return editGroups(event,extra[0]);
       if (action === "edit-key" && savedBalanceEnabled && extra.length === 2) {
         return editKey(extra[0], () => trustedWindow(event), async result => {
           if (reading) await reading;
@@ -769,4 +1207,4 @@ function install(getLocalConnection, rawPolicy) {
   });
 }
 
-module.exports = { install, withWindowsMenu };
+module.exports = { install, installModelHost, withWindowsMenu };

@@ -724,3 +724,27 @@ test("a confirmed newer portable MSIX keeps its mode and digest across a one-cli
   }));
   expect(ipc.upgradeCodexMsixStore).not.toHaveBeenCalled();
 });
+
+test("surfaces actionable status copy for MSIX UAC cancellation and Windows 10 built-in Administrator limits", async () => {
+  const { parseStatusBanner, formatFailureBanner } = await import("../../src/shared/errorCopy");
+
+  const uacCancelled = parseStatusBanner(
+    formatFailureBanner("离线安装 Codex 失败", {
+      code: "permission",
+      message: "已取消管理员权限授权（UAC）。Codex 官方 MSIX 包含系统级沙盒服务，部署需要管理员权限。",
+    }),
+  );
+  expect(uacCancelled.isError).toBe(true);
+  expect(uacCancelled.primary).toContain("已取消管理员权限授权（UAC）");
+  expect(uacCancelled.primary).toContain("便携安装");
+
+  const builtinAdmin = parseStatusBanner(
+    formatFailureBanner("离线安装 Codex 失败", {
+      code: "permission",
+      message: "Windows 拒绝在内置 Administrator 账户下部署 MSIX 系统包：0x80073CF9。",
+    }),
+  );
+  expect(builtinAdmin.isError).toBe(true);
+  expect(builtinAdmin.primary).toContain("内置 Administrator");
+  expect(builtinAdmin.primary).toContain("便携安装");
+});

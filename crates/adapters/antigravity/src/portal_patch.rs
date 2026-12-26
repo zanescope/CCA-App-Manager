@@ -243,7 +243,7 @@ fn promise_executor<'a, 'b>(statement: &'a Statement<'b>) -> Option<&'a [Stateme
     Some(body.statements.as_slice())
 }
 
-fn language_hooks(source: &str) -> Result<(usize, usize)> {
+fn language_hooks(source: &str) -> Result<(usize, usize, usize, usize)> {
     let missing = || AntigravityError::PortalAnchorMissing(LANGUAGE_SERVER_ENTRY.into());
     let arena = Allocator::default();
     let script = parsed_js(&arena, source).ok_or_else(missing)?;
@@ -282,7 +282,12 @@ fn language_hooks(source: &str) -> Result<(usize, usize)> {
         .directives
         .last()
         .map_or(body.span.start + 1, |d| d.span.end) as usize;
-    let statements = &start.body.as_ref().ok_or_else(missing)?.statements;
+    let start_body = start.body.as_ref().ok_or_else(missing)?;
+    let prepare = start_body
+        .directives
+        .last()
+        .map_or(start_body.span.start + 1, |d| d.span.end) as usize;
+    let statements = &start_body.statements;
     let executors = statements.iter().filter_map(promise_executor).flatten();
     let env = unique(
         statements
@@ -291,14 +296,17 @@ fn language_hooks(source: &str) -> Result<(usize, usize)> {
             .filter_map(environment_declaration),
     )
     .ok_or_else(missing)?;
-    Ok((env, capture))
+    Ok((env, capture, prepare, start_body.span.end as usize - 1))
 }
 
 fn patch_language_server(source: &str) -> Result<String> {
     let mut out = strip_portal_sentinels(source)?;
-    let (env, capture) = language_hooks(&out)?;
+    let (env, capture, prepare, finish) = language_hooks(&out)?;
     let env_hook = "if (typeof globalThis.__ccaAgPortalApplyLsEnv === 'function') { globalThis.__ccaAgPortalApplyLsEnv(env); }";
     let mut hooks = [
+        // env may be declared inside a synchronous Promise executor.
+        (prepare, "const ccaFinishModels = typeof globalThis.__ccaAgPortalPrepareModels === 'function' ? await globalThis.__ccaAgPortalPrepareModels() : null; try { return await (async () => {"),
+        (finish, "})(); } finally { ccaFinishModels?.(); }"),
         (env, env_hook),
         (
             capture,
@@ -572,7 +580,16 @@ fn probe_archive(
     let damaged =
         || AntigravityError::CorruptSentinelBlock("Antigravity 配置插件文件或标记不完整。".into());
     let installed = main.contains(CCA_AG_PORTAL_BEGIN);
-    for (source, count) in [(&main, 1), (&ls, 3), (&preload, 1)] {
+    // Older installs have no asynchronous catalog preparation block. They
+    // should be offered an update, while partial blocks still fail inspection.
+    let ls_blocks = if ls.contains("ccaFinishModels") {
+        5
+    } else if ls.contains("__ccaAgPortalPrepareModels") {
+        4
+    } else {
+        3
+    };
+    for (source, count) in [(&main, 1), (&ls, ls_blocks), (&preload, 1)] {
         let expected = if installed { count } else { 0 };
         if source.matches(CCA_AG_PORTAL_BEGIN).count() != expected
             || source.matches(CCA_AG_PORTAL_END).count() != expected
@@ -779,6 +796,13 @@ mod tests {
             "return new Promise((resolve, reject) => {const env = {...process.env, ...loginShellEnv,};});",
         );
         let patched = patch_language_server(&promise).unwrap();
+        assert!(
+            patched
+                .find("await globalThis.__ccaAgPortalPrepareModels()")
+                .unwrap()
+                < patched.find("return new Promise").unwrap()
+        );
+        assert!(parsed_js(&Allocator::default(), &patched).is_some());
         assert_eq!(strip_portal_sentinels(&patched).unwrap(), promise);
         let decoy = ls.replace(
             declaration,
@@ -832,6 +856,26 @@ mod tests {
         let ls_after = parsed.read_entry_utf8(LANGUAGE_SERVER_ENTRY).unwrap();
         assert!(ls_after.contains("__ccaAgPortalApplyLsEnv"));
         assert!(ls_after.contains("exports.ccaRestartForRoute"));
+
+        let mut legacy = AsarPatchSpec::for_archive(&parsed);
+        let hook = ls_after.find("__ccaAgPortalPrepareModels").unwrap();
+        let begin = ls_after[..hook].rfind(CCA_AG_PORTAL_BEGIN).unwrap();
+        let end =
+            hook + ls_after[hook..].find(CCA_AG_PORTAL_END).unwrap() + CCA_AG_PORTAL_END.len();
+        let mut old_ls = ls_after.clone();
+        let finish = old_ls.find("finally { ccaFinishModels").unwrap();
+        let tail = old_ls[..finish].rfind(CCA_AG_PORTAL_BEGIN).unwrap();
+        let after =
+            finish + old_ls[finish..].find(CCA_AG_PORTAL_END).unwrap() + CCA_AG_PORTAL_END.len();
+        old_ls.replace_range(tail - 1..after, "");
+        old_ls.replace_range(begin - 1..end, "");
+        legacy.replace(LANGUAGE_SERVER_ENTRY, old_ls.into_bytes());
+        let old = asar_core::patch_asar_with_spec(patched_bytes.clone(), &legacy).unwrap();
+        assert!(
+            probe_archive(&asar_core::parse_asar_bytes(old.bytes).unwrap(), Some(&cfg))
+                .unwrap()
+                .outdated
+        );
 
         let main_after = parsed.read_entry_utf8(MAIN_ENTRY).unwrap();
         assert!(main_after.contains("require('./cca-ag-portal.cjs').install"));
@@ -953,6 +997,38 @@ mod tests {
         let broken = builder.build_bytes().unwrap().0;
         let err = build_antigravity_portal_patch_plan(&broken, &sample_config()).unwrap_err();
         assert!(matches!(err, AntigravityError::PortalAnchorMissing(_)));
+    }
+
+    #[test]
+    #[ignore = "Reads an installed (possibly patched) CCA_TEST_ANTIGRAVITY_ASAR in memory"]
+    fn real_language_server_model_hooks_roundtrip() {
+        let path = std::env::var("CCA_TEST_ANTIGRAVITY_ASAR").unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let cfg = sample_config();
+        let spec = build_antigravity_portal_patch_plan(&bytes, &cfg)
+            .unwrap()
+            .spec;
+        let patched = asar_core::patch_asar_with_spec(bytes, &spec).unwrap().bytes;
+        assert!(
+            build_antigravity_portal_patch_plan(&patched, &cfg)
+                .unwrap()
+                .already_up_to_date
+        );
+        let parsed = asar_core::parse_asar_bytes(patched).unwrap();
+        let source = parsed.read_entry_utf8(LANGUAGE_SERVER_ENTRY).unwrap();
+        assert!(parsed_js(&Allocator::default(), &source).is_some());
+        let start = source
+            .find("await globalThis.__ccaAgPortalPrepareModels()")
+            .unwrap();
+        let env = source
+            .find("globalThis.__ccaAgPortalApplyLsEnv(env)")
+            .unwrap();
+        let finish = source.find("finally { ccaFinishModels?.(); }").unwrap();
+        assert!(start < env && env < finish);
+        assert_eq!(
+            patch_language_server(&strip_portal_sentinels(&source).unwrap()).unwrap(),
+            source
+        );
     }
 
     #[test]

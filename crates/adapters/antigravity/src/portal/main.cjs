@@ -158,6 +158,167 @@ async function readPluginBalance(helper, reason) {
   });
 }
 
+// Read the Hub's first Connect JSON snapshot only. Never keep a background
+// subscriber, forward a prompt or pass conversation contents to the renderer.
+async function readAgentSnapshot(body) {
+  const reader=body.getReader();
+  let buffer=Buffer.alloc(5),offset=0;
+  try {
+    for (;;) {
+      const {done,value}=await reader.read();
+      if (done) throw Error('snapshot');
+      let pos=0;
+      while (pos<value.length) {
+        const length=Math.min(buffer.length-offset,value.length-pos);
+        buffer.set(value.subarray(pos,pos+length),offset);
+        offset+=length;
+        pos+=length;
+        if (offset!==buffer.length) continue;
+        if (buffer.length===5) {
+          const size=buffer.readUInt32BE(1);
+          if (buffer[0]!==0 || size<6 || size>4194304) throw Error('snapshot');
+          buffer=Buffer.alloc(size);
+          offset=0;
+        } else return JSON.parse(buffer.toString('utf8')).update;
+      }
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+}
+
+// The renderer never supplies a host, request path, credential or RPC body.
+function localHub(ipc) {
+  const auth = require('./authBootstrap.js');
+  const windows = require('./utils.js');
+  function onlyWindow(evt) {
+    const hubs = windows.getLocalHubWindows();
+    return hubs.length===1 && windows.getHubWebContents(hubs[0])===evt.sender &&
+      new URL(evt.senderFrame.url).origin===auth.getActiveLsBaseUrl();
+  }
+  return {
+    singleWindow:()=>windows.getLocalHubWindows().length===1,
+    onlyWindow,
+    // Reload is asynchronous. A default in the LS is not proof that the
+    // original conversation's own model picker has switched.
+    view(sender,id,previousPage,expected) {
+      return new Promise((resolve,reject)=>{
+        const nonce=require('node:crypto').randomUUID();
+        let timer,deadline,lastPage;
+        function finish(err,result) {
+          clearTimeout(deadline);
+          clearInterval(timer);
+          ipc.removeListener('cca:ag-portal:view-result',receive);
+          if (err) reject(Error(err));
+          else resolve(result);
+        }
+        function receive(evt,data) {
+          if (data?.nonce!==nonce || sender!==evt.sender || !isTrustedPortalEvent(evt) ||
+              !data.page || data.page===previousPage) return;
+          try { if (!onlyWindow(evt)) return; } catch { return; } // Frame detached mid-reload.
+          if (data.busy || (data.id && data.id!==id)) return finish('busy');
+          if (data.id!==id || !data.model || (expected && expected!==data.model)) {
+            lastPage=null;
+            return;
+          }
+          if (!previousPage || data.page===lastPage) finish(null,{page:data.page,model:data.model});
+          lastPage=data.page;
+        }
+        function poll() {
+          try { sender.send('cca:ag-portal:inspect-view',nonce); }
+          catch { finish('busy'); }
+        }
+        ipc.on('cca:ag-portal:view-result',receive);
+        deadline=setTimeout(()=>finish('view'),previousPage?12000:2000);
+        timer=setInterval(poll,200);
+        poll();
+      });
+    },
+    async call(method,body) {
+      const origin = auth.getActiveLsBaseUrl();
+      const token = auth.getActiveLsCsrfToken();
+      if (!isTrustedLoopbackHubUrl(origin) || !token) throw Error('server');
+      const stream=method==='StreamAgentStateUpdates';
+      const payload=Buffer.from(JSON.stringify(body));
+      const frame=Buffer.alloc(5);
+      frame.writeUInt32BE(payload.length,1);
+      const response = await fetch(origin+'/exa.language_server_pb.LanguageServerService/'+method,{
+        method:'POST',body:stream?Buffer.concat([frame,payload]):payload,redirect:'error',signal:AbortSignal.timeout(6000),
+        headers:{'content-type':stream?'application/connect+json':'application/json',
+          'connect-protocol-version':'1','x-codeium-csrf-token':token},
+      });
+      if (!response.ok) throw Error('server');
+      const result=stream?await readAgentSnapshot(response.body):await response.json();
+      if (auth.getActiveLsBaseUrl()!==origin || auth.getActiveLsCsrfToken()!==token) throw Error('server');
+      return result;
+    },
+  };
+}
+
+async function idleTrajectory(hub,id) {
+  const {trajectorySummaries:all} = await hub.call('GetAllCascadeTrajectories',{excludeSubtrajectories:false});
+  const current = all?.[id];
+  if (!current?.trajectoryId || !Number.isSafeInteger(current.stepCount) || current.stepCount<1 ||
+      current.cloud || current.offlineRemoteControlCache || current.killed ||
+      Object.values(all).some(t=>t.status!=='CASCADE_RUN_STATUS_IDLE' || t.notFullyIdle ||
+        t.hasActiveChildren || t.hasRunningSubagents || Number(t.backgroundTaskCount)>0 || t.waitingSteps?.length))
+    throw Error('busy');
+  return {trajectoryId:current.trajectoryId,count:current.stepCount,lastInput:current.lastUserInputTime};
+}
+
+async function unchangedTrajectory(hub,id,stamp) {
+  const now=await idleTrajectory(hub,id);
+  return now.trajectoryId===stamp.trajectoryId && now.count===stamp.count && now.lastInput===stamp.lastInput;
+}
+
+async function checkTargetWindow(hub,id,target,stamp) {
+  const empty={startIndex:0,endIndexExclusive:0};
+  const update=await hub.call('StreamAgentStateUpdates',{
+    conversationId:id,subscriberId:require('node:crypto').randomUUID(),
+    initialStepsPageBounds:{startIndex:-50},initialGeneratorMetadatasPageBounds:empty,
+    initialExecutorMetadatasPageBounds:empty,trajectoryVerbosity:'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI',
+  });
+  const slice=update?.mainTrajectoryUpdate?.stepsUpdate;
+  if (update?.conversationId!==id || update.trajectoryId!==stamp.trajectoryId ||
+      slice?.totalLength!==stamp.count) throw Error('trajectory');
+  if (!update.fullyIdle || update.status!=='CASCADE_RUN_STATUS_IDLE' || update.openElsewhere ||
+      update.activeHook || update.mainTrajectoryUpdate.lastStepError) throw Error('busy');
+  const usage=update.contextWindowUsage;
+  const used=usage?.estimatedTokensUsed;
+  const last=usage?.lastStepIndex??0;
+  if (!target.context || !Number.isSafeInteger(used) || used<=0 || !Number.isSafeInteger(last) ||
+      last<0 || last>=slice.totalLength || !(usage.maxContextTokens>0)) throw Error('size');
+  // A completed checkpoint can be newer than the displayed token count.
+  // estimatedAfterCompaction is a flag, never a number of tokens.
+  const checkpoints=update.compactionInfo?.compactedAtStepIndices??[];
+  if (!Array.isArray(checkpoints) || checkpoints.some((v,i)=>!Number.isSafeInteger(v) ||
+      v<0 || v>=slice.totalLength || (i>0 && v<=checkpoints[i-1]))) throw Error('trajectory');
+  const latest=checkpoints.at(-1)??-1;
+  let recent=latest>=last;
+  for (const [i,step] of (slice.steps??[]).entries()) {
+    if (step.type!=='CORTEX_STEP_TYPE_CHECKPOINT' || step.checkpoint?.intentOnly) continue;
+    const index=step.metadata?.sourceTrajectoryStepInfo?.stepIndex??slice.indices?.[i];
+    if (!Number.isSafeInteger(index) || index<0 || index>=slice.totalLength) throw Error('trajectory');
+    if (index<last) continue;
+    if (step.status!=='CORTEX_STEP_STATUS_DONE' || step.checkpoint?.modelSummarizationFailed ||
+        step.checkpoint?.usedFallbackSummary || step.error) throw Error('compression');
+    recent=true;
+  }
+  if (recent && usage.estimatedAfterCompaction!==true) throw Error('stale');
+  if (!__ccaShared.fitsTargetWindow(used,target.context)) throw Error('oversize');
+  return JSON.stringify(checkpoints);
+}
+
+async function contextLimitHint(hub,id) {
+  try {
+    const {commands}=await hub.call('GetSlashCommands',{cascadeId:id});
+    // A user skill can have the same name as the native command.
+    if (Array.isArray(commands) && commands.some(cmd=>cmd?.info?.name==='compact' &&
+        (cmd.info.type==='SLASH_COMMAND_TYPE_SYSTEM' || cmd.info.type===1))) {
+      return '上下文过长，请输入 / 选「压缩对话」';
+    }
+  } catch { /* Older clients may not expose the command list. */ }
+  return '上下文过长，请新建会话。';
+}
+
 function createRuntime(deps) {
   const electron = deps.electron;
   const config = Object.assign({}, DEFAULT_CONFIG, deps.config || {});
@@ -179,7 +340,9 @@ function createRuntime(deps) {
   const hasBalanceHelper = config.balanceHelper != null;
   const verification = __ccaShared.createRouteVerifier("antigravity", config.balanceHelper, require, process.platform);
   const liveChecks = new WeakMap();
-  const editKey = __ccaShared.createKeyEditor("antigravity", config.balanceHelper, require, process.platform, verification);
+  const lamp = config.brandName?.toLowerCase() === 'lampapi';
+  const editKey = __ccaShared.createKeyEditor("antigravity", config.balanceHelper, require, process.platform, verification,
+    () => lamp && loadRouteStateWithMeta(config.routeStatePath).state.wireProtocol);
   let rejected = false;
   const readBalance = deps.readBalance || readPluginBalance;
   let balanceRequest = null;
@@ -281,6 +444,108 @@ function createRuntime(deps) {
     });
   }
 
+  const router = __ccaShared.createModelRouter(require, 'antigravity', electron, deps.fetchModels);
+  const catalogs = new WeakMap();
+  const unavailable = new WeakSet();
+  let requestedModel, installedModel, modelNotice;
+  // Native ModelsConfig.List is read before the LS announces its port. The
+  // environment carries credentials, never put a secondary key in config.json.
+  // Only overlay a managed default, not a user catalog, tiers or listSource.
+  const configPath = config.userConfigPath || path.join(os.homedir(),'.gemini','config','config.json');
+  const hash = value => require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  let originalProfile;
+  function withNativeModels(catalog) {
+    if (!lamp || !electron?.app?.getPath || (!config.userConfigPath && !hasBalanceHelper)) return;
+    const journal = path.join(electron.app.getPath('userData'),'cca-ag-startup-models.json');
+    if (!catalog && !fs.existsSync(journal)) return;
+    const st = fs.lstatSync(configPath);
+    if (!st.isFile() || st.size>4194304) return;
+    const raw = fs.readFileSync(configPath,'utf8');
+    const data = JSON.parse(raw);
+    if (!catalog) {
+      const entry = fs.lstatSync(journal);
+      if (!entry.isFile() || entry.size>4096) return;
+      const {installed,previous,profile} = JSON.parse(fs.readFileSync(journal,'utf8'));
+      if (profile!==hash(configPath)) return;
+      if (hash(data.models ?? {})===installed && previous && typeof previous==='object' &&
+          Object.keys(previous).every(k=>k==='defaultModelId') &&
+          typeof previous.defaultModelId==='string') {
+        data.models = previous;
+        if (fs.readFileSync(configPath,'utf8')!==raw) return;
+        const restored = originalProfile && originalProfile.applied===hash(raw)
+          ? originalProfile.raw : JSON.stringify(data,null,2)+'\n';
+        replaceConfigFile(configPath,restored);
+      }
+      fs.unlinkSync(journal);
+      return;
+    }
+    const previous = data.models;
+    if (!previous || typeof previous.defaultModelId!=='string' ||
+        Object.keys(previous).some(k=>k!=='defaultModelId') ||
+        previous.defaultModelId!==(activeRoute.models[0] || '') ||
+        data.gateway?.url!==activeRoute.gatewayUrl || data.gateway.apiKey!==catalog.primary ||
+        (data.gateway.wireProtocol || 'openai')!==activeRoute.wireProtocol) return;
+    if (!catalog.selected.index && !catalog.rows.some(r=>r.context || r.output || r.efforts.length || r.thinking!=null) &&
+        previous.defaultModelId===catalog.selected.id) return;
+    const list = catalog.rows.map(row=>{
+      const model = {modelId:row.id,displayName:row.id};
+      if (row.context) model.maxTokens = row.context;
+      if (row.output && (!row.context || row.output<row.context)) model.maxOutputTokens = row.output;
+      if (row.thinking!=null || row.efforts.length)
+        model.supportsThinking = row.thinking ?? row.efforts.some(level=>level!=='none');
+      if (model.supportsThinking && row.budget && row.budget<model.maxOutputTokens) model.thinkingBudget = row.budget;
+      return model;
+    });
+    data.models = {defaultModelId:catalog.selected.id,list};
+    fs.writeFileSync(journal,JSON.stringify({installed:hash(data.models),previous,profile:hash(configPath)}),{flag:'wx',mode:0o600});
+    if (fs.readFileSync(configPath,'utf8')!==raw) return;
+    const applied = JSON.stringify(data,null,2)+'\n';
+    replaceConfigFile(configPath,applied);
+    originalProfile = {raw,applied:hash(applied)};
+    return true;
+  }
+  function restoreModels() {
+    try { withNativeModels(null); } catch { /* Never overwrite a changed or unreadable profile. */ }
+    finally { originalProfile = undefined; }
+  }
+  function managedRoute(route) {
+    if (!lamp || route.slot !== 'provider' || route.secretRef !== GATEWAY_CREDENTIAL ||
+        route.models.length > 1 || route.tierPro || route.tierFlash || route.tierFlashLite ||
+        !/^https:\/\/lampapi\.com(?:\/v1)?\/?$/.test(route.gatewayUrl) || isPrivacyHidden()) return;
+    const token = validSecret(readSecret(route.secretRef));
+    if (token) return {token,protocol:route.wireProtocol,baseUrl:route.gatewayUrl};
+  }
+  async function prepareModels() {
+    restoreModels();
+    const route = activeRoute;
+    catalogs.delete(route);
+    unavailable.delete(route);
+    try {
+      // A manager-created route carries just the default. Respect a custom
+      // allowlist and tier assignments supplied by an external installation.
+      const scope = managedRoute(route);
+      if (!scope) return;
+      const catalog = await router.active(scope);
+      if (route !== activeRoute || !catalog || managedRoute(route)?.token !== scope.token) return;
+      const preferred = requestedModel?.id || catalog.preferred || route.models[0] || catalog.groups[0][0]?.id;
+      const selected = catalog.routes.get(preferred);
+      if (!selected) {
+        if (!requestedModel && (catalog.preferred || catalog.groups.length>1)) {
+          unavailable.add(route);
+          modelNotice='原模型不可用，请在分组中另选模型。';
+        }
+        return;
+      }
+      // The native LS has one auth provider. Expose only the models which
+      // resolve to that exact key, including when two groups overlap.
+      const rows = [selected,...[...catalog.routes.values()].filter(r=>r.index===selected.index && r!==selected)];
+      const ids = rows.map(row=>row.id);
+      if (ids.join(',').length > 16000) return;
+      catalogs.set(route, {ids,rows,primary:scope.token,selected,revision:catalog.revision});
+      return restoreModels;
+    } catch { /* Native startup must still work with the saved configuration. */ }
+  }
+
   function applyLsEnv(envObj) {
     if (!envObj || typeof envObj !== 'object') return;
     for (const key of GATEWAY_ENV_KEYS) {
@@ -292,7 +557,26 @@ function createRuntime(deps) {
     if (!isSafeHttpsUrl(activeRoute.gatewayUrl)) {
       return;
     }
-    const apiKey = activeRoute.secretRef && validSecret(readSecret(activeRoute.secretRef));
+    const primary = activeRoute.secretRef && validSecret(readSecret(activeRoute.secretRef));
+    const prepared = catalogs.get(activeRoute);
+    let catalog = prepared && prepared.primary===primary && !isPrivacyHidden() ? prepared : null;
+    if (catalog) {
+      // If a user-maintained catalog wins over the env list, it must not
+      // accidentally receive the secondary group's credential.
+      let applied;
+      try { applied = withNativeModels(catalog); } catch { /* Keep the original profile. */ }
+      if ((catalog.selected.index || requestedModel) && !applied) catalog = null;
+    }
+    // During an explicit handoff, a lost group or profile race must not
+    // launch a target model with the primary key as a silent fallback.
+    if (requestedModel && (!catalog || catalog.selected.key!==requestedModel.key ||
+        catalog.selected.id!==requestedModel.id || catalog.selected.context!==requestedModel.context))
+      throw Error('credential');
+    // An unavailable saved choice must never inherit the primary credential.
+    // Keep the preference for recovery and leave the other groups selectable.
+    const blocked = unavailable.has(activeRoute);
+    const apiKey = blocked ? null : catalog?.selected.key || primary;
+    installedModel = catalog?.selected;
     routeSummary = null;
     // Keep the selected endpoint even when no key exists. Never inherit an old key.
     liveChecks.delete(activeRoute);
@@ -300,14 +584,15 @@ function createRuntime(deps) {
       missingCredential.delete(activeRoute);
       if (hasBalanceHelper) verifyRouteKey(activeRoute, apiKey);
       envObj.AGY_LLM_GATEWAY_API_KEY = apiKey;
-    } else {
+    } else if (!blocked) {
       missingCredential.add(activeRoute);
     }
     const wire = activeRoute.wireProtocol === 'genai' ? 'genai' : 'openai';
     envObj.AGY_LLM_GATEWAY_URL = activeRoute.gatewayUrl;
     envObj.AGY_LLM_GATEWAY_WIRE_PROTOCOL = wire;
-    if (Array.isArray(activeRoute.models) && activeRoute.models.length > 0) {
-      envObj.AGY_LLM_GATEWAY_MODELS = activeRoute.models.join(',');
+    const models = blocked ? [] : catalog?.ids ?? activeRoute.models;
+    if (Array.isArray(models) && models.length > 0) {
+      envObj.AGY_LLM_GATEWAY_MODELS = models.join(',');
     }
     if (activeRoute.tierPro) envObj.AGY_LLM_GATEWAY_TIER_PRO = activeRoute.tierPro;
     if (activeRoute.tierFlash) envObj.AGY_LLM_GATEWAY_TIER_FLASH = activeRoute.tierFlash;
@@ -582,13 +867,118 @@ function createRuntime(deps) {
     return openLink(matched.url);
   }
 
+  async function changeModel(evt,input) {
+    const {cascadeId:id,model,revision}=input;
+    if (switching || !isTrustedPortalEvent(evt) || typeof id!=='string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id) ||
+        typeof languageServer?.ccaRestartForRoute!=='function') return {error:'当前无法切换。'};
+    const route=activeRoute;
+    let original=installedModel;
+    const scope=managedRoute(route);
+    if (!original || !scope) return {error:'请先重启并确认网关配置。'};
+    switching={targetSlot:'provider',phase:'restart'};
+    const sender=evt.sender;
+    let attempted=false,restarted=false,hub,stamp,page,checkpoint;
+    const sameScope=()=>activeRoute===route && managedRoute(route)?.token===scope.token &&
+      JSON.stringify(loadRouteStateWithMeta(config.routeStatePath).state)===JSON.stringify(route);
+    async function reopen(row) {
+      requestedModel=row;
+      installedModel=undefined;
+      await languageServer.ccaRestartForRoute();
+      restarted=true;
+      ++routeRestartCount;
+      if (!sameScope() || installedModel?.key!==row.key || installedModel?.id!==row.id) throw Error('credential');
+      await hub.call('LoadTrajectory',{cascadeId:id});
+      // onPortChanged starts navigation but does not await the Hub. Let its
+      // new document settle before reading the restored history and model list.
+      const view=await hub.view(sender,id,page,row.id);
+      if (!view?.page || view.page===page || view.model!==row.id) throw Error('view');
+      page=view.page;
+      if (!await unchangedTrajectory(hub,id,stamp)) throw Error('trajectory');
+      const {clientModelConfigs,defaultOverrideModelConfig} = await hub.call('GetCascadeModelConfigData',{});
+      const mapped=clientModelConfigs?.filter(m=>!m.disabled && (m.modelId??m.label)===row.id);
+      if (mapped?.length!==1 || !mapped[0].modelOrAlias ||
+          (defaultOverrideModelConfig?.modelOrAlias && JSON.stringify(mapped[0].modelOrAlias)!==
+          JSON.stringify(defaultOverrideModelConfig.modelOrAlias))) throw Error('model');
+      if (await checkTargetWindow(hub,id,row,stamp)!==checkpoint || !await unchangedTrajectory(hub,id,stamp) ||
+          !sameScope() || installedModel?.key!==row.key || installedModel?.id!==row.id ||
+          !hub.singleWindow()) throw Error('trajectory');
+    }
+    try {
+      hub=deps.hub || localHub(electron.ipcMain);
+      if (!hub.onlyWindow(evt)) return {error:'请只保留一个本机窗口。'};
+      const catalog=await router.active(scope);
+      const target=catalog?.routes.get(model);
+      if (!target || catalog.revision!==revision ||
+          catalog.routes.get(original.id)?.key!==original.key) return {error:'分组已变化，请重启后再试。'};
+      if (target.key===original.key) return {error:'同组模型请使用原生菜单切换。'};
+      stamp=await idleTrajectory(hub,id);
+      checkpoint=await checkTargetWindow(hub,id,target,stamp);
+      const view=await hub.view(sender,id);
+      page=view?.page;
+      original=catalogs.get(route).rows.find(row=>row.id===view?.model && row.key===installedModel?.key);
+      if (!original || !page) throw Error('unknownModel');
+      if (!await unchangedTrajectory(hub,id,stamp) || !hub.onlyWindow(evt) || !isTrustedPortalEvent(evt) || !sameScope())
+        return {error:'会话或配置已变化，请重试。'};
+      attempted=true;
+      await reopen(target);
+      const saved=await router.groups({op:'select',model,revision},()=>sameScope()?scope:null,true);
+      if (!saved?.changed) throw Error('changed');
+      catalogs.get(route).revision=saved.revision;
+      saved.activeGroup=target.index;
+      modelNotice='已切换模型并恢复原会话。';
+      return {...saved,switched:true};
+    } catch (err) {
+      if (!attempted && err.message==='oversize') return {error:await contextLimitHint(hub,id)};
+      if (!attempted) return {error:err.message==='size'?'无法确认上下文用量，未切换。':
+        err.message==='stale'?'已压缩，等待原生用量更新。':
+        err.message==='compression'?'压缩未成功，已保留原模型。':
+        err.message==='unknownModel'?'无法确认原会话模型，未切换。':'请确认所有会话空闲后重试。'};
+      modelNotice='未确认恢复结果，请检查原会话。';
+      try {
+        // A reloaded Hub can already accept work. Never interrupt a new
+        // task to roll back a model or a preference write.
+        if (restarted) {
+          const current=await hub.view(sender,id);
+          if (!current?.page || !current.model) throw Error('busy');
+          page=current.page;
+          await idleTrajectory(hub,id);
+        }
+        if (err.message!=='busy' && sameScope() && hub.singleWindow()) {
+          await reopen(original);
+          modelNotice='切换失败，已恢复原模型和会话。';
+        }
+      } catch { /* Never submit a prompt to verify a recovery. */ }
+      return {error:modelNotice};
+    } finally {
+      requestedModel=undefined;
+      switching=null;
+      routeSummary=null;
+      if (attempted) routes.notify();
+    }
+  }
+
   function install() {
+    globalThis.__ccaAgPortalPrepareModels = prepareModels;
     globalThis.__ccaAgPortalApplyLsEnv = applyLsEnv;
     if (electron && electron.ipcMain && typeof electron.ipcMain.handle === 'function') {
+      if (lamp && config.allowRouteSwitch) electron.ipcMain.handle('cca:ag-portal:groups', async (evt,input) => {
+        if (input?.op==='switch') return changeModel(evt,input);
+        const route = activeRoute;
+        const result=await router.groups(input, () => {
+          if (route===activeRoute && !switching && isTrustedPortalEvent(evt)) return managedRoute(route);
+        });
+        if (result?.revision===catalogs.get(route)?.revision && installedModel && languageServer?.ccaRestartForRoute)
+          result.activeGroup=installedModel.index;
+        return result;
+      });
       electron.ipcMain.handle('cca:ag-portal:snapshot', async (evt, opts) => {
         if (!isTrustedPortalEvent(evt)) return { ok: false, error: 'untrusted_sender' };
         if (hasBalanceHelper && !routes.subscribe(evt)) routeSummary = null;
         const snap = await querySnapshot(opts, evt.sender);
+        if (modelNotice && !snap?.stale && snap && isTrustedPortalEvent(evt)) {
+          snap.modelNotice=modelNotice;
+          modelNotice=null;
+        }
         return isTrustedPortalEvent(evt) ? snap : { ok: false, error: 'untrusted_sender' };
       });
       electron.ipcMain.handle('cca:ag-portal:can-display', (evt, generation) => {
@@ -602,7 +992,7 @@ function createRuntime(deps) {
       });
       electron.ipcMain.handle('cca:ag-portal:edit-key', (evt, mode, input) => {
         if (!isTrustedPortalEvent(evt)) return 'unavailable';
-        if (activeRoute.slot !== (mode === 'replace' ? 'provider' : 'official')) return 'changed';
+        if (mode !== 'status' && activeRoute.slot !== (mode === 'replace' ? 'provider' : 'official')) return 'changed';
         if (!hasBalanceHelper || !config.allowRouteSwitch || switching) return 'unavailable';
         const slot = activeRoute.slot;
         return editKey(mode, () => isTrustedPortalEvent(evt) && !switching && activeRoute.slot === slot, async result => {
@@ -635,6 +1025,7 @@ function createRuntime(deps) {
   }
 
   return {
+    prepareModels,
     applyLsEnv,
     querySnapshot,
     switchRoute,

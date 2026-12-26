@@ -13,7 +13,7 @@ import {
   catalogInstallActions, catalogVersionForDisplay, clientKeyForAppId, clientInstallations, compareVersions,
   defaultInstallMode, supportsInstallMode, type CatalogInstallMode, type InstallationChannel,
   evaluateCatalogEntry, findCachedCatalogArtifact, findCatalogEntry, isCodexStoreCatalogEntry, isCurrentHostPlatform,
-  matchesCatalogDownload, mismatchedCodexVersion, selectClientCatalogEntry, catalogDelivery,
+  matchesCatalogDownload, mismatchedCodexVersion, selectClientCatalogEntry, catalogDelivery, verifiedActualCodexInstall,
 } from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
 
@@ -28,6 +28,7 @@ interface Props {
 }
 
 function packageLabel(entry: CatalogArtifactSummary) {
+  if (entry.id === "claude-code-runtime") return "桌面内置组件";
   if (isCodexStoreCatalogEntry(entry)) return "MSIX";
   if (entry.installerKind === "portable-zip") return "便携包";
   return entry.installerKind === "cli-binary" ? "独立 CLI" : "官方安装程序";
@@ -147,9 +148,10 @@ export function CatalogVersionCard(props: Props) {
   const { lifecycle, entries, catalog, onChooseVersion } = props;
   const { id, platform } = entries[0];
   const desktop = clientKeyForAppId(id);
-  const client = desktop ?? (id === "codex-cli" ? "codex" : id === "claude-code" ? "claude" : null);
+  const client = desktop ?? (id === "codex-cli" ? "codex" : id === "claude-code" || id === "claude-code-runtime" ? "claude" : null);
   const name = desktop ? CLIENT_DISPLAY_NAMES[desktop] + " Desktop"
-    : id === "codex-cli" ? "Codex CLI" : id === "claude-code" ? "Claude Code" : id;
+    : id === "codex-cli" ? "Codex CLI" : id === "claude-code" ? "Claude Code"
+    : id === "claude-code-runtime" ? "Claude Code 桌面运行组件" : id;
   const busy = (client ? lifecycle.busyByClient?.[client] : undefined) ?? lifecycle.busyAction;
   const localDesktop = desktop && isCurrentHostPlatform(lifecycle.scan, platform);
   const target = desktop && localDesktop ? lifecycle.catalogTargets?.[desktop] : undefined;
@@ -218,7 +220,7 @@ export function CatalogVersionCard(props: Props) {
       )}
       {showChannels && visible.length > 0 && (
         <div className="catalog-context inline-tip" role="status">
-          {mismatch ? "清单与实际版本不符的包仅可下载，请切换线路或选择其他版本。" :
+          {mismatch ? "清单标称版本与包内实测不一致，不能设为自动更新目标；高于本机的已下载包可按实测版本直接安装。" :
             allBlocked ? "当前来源没有更高版本，仅可下载" : installationHint(showChannels, channel)}
           {showChannels === "codex" && channel === "system" && local.system?.packageVersion &&
             " · 本机 MSIX v" + local.system.packageVersion}
@@ -252,7 +254,7 @@ export function CatalogVersionCard(props: Props) {
   );
 }
 
-function VersionList({ entries, lifecycle, catalog, source, name, selected, busy, mode }: Props & {
+function VersionList({ entries, lifecycle, catalog, source, name, selected, busy, mode, onInstall }: Props & {
   mode: CatalogInstallMode;
   name: string;
   selected?: CatalogArtifactSummary;
@@ -275,6 +277,13 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
           const itemKey = catalogItemKey(entry.id, entry.version, entry.platform);
           const delivery = catalogDelivery(entry, source.mirrorPrefix, lifecycle.preferDirectMsix);
           const downloaded = downloadFor(lifecycle, entry);
+          const cached = findCachedCatalogArtifact(entry, lifecycle.cachedArtifacts);
+          const actualCodex = blocked && !installRestriction(lifecycle.scan, "codex", mode)
+            ? verifiedActualCodexInstall(entry, lifecycle.scan, mode, cached, downloaded)
+            : null;
+          const actualLabel = actualCodex
+            ? `按实测 v${actualCodex.targetVersion} ${mode === "portable" ? "便携安装" : "安装"}`
+            : null;
           return (
             <div className="catalog-version" key={entry.version + ":" + entry.sha256}>
               <label>
@@ -291,20 +300,41 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                 </span>
                 <span className="inline-tip">{packageLabel(entry)} · {formatBytes(entry.sizeBytes)}</span>
               </label>
-              {blocked && (downloaded?.exportedPath && lifecycle.handleRevealDownloadedArtifact ? (
-                <BusyButton busyKey={"catalog:Reveal:" + itemKey} className="btn btn-text" disabled={busy}
-                  onAction={() => lifecycle.handleRevealDownloadedArtifact(downloaded.fileName, downloaded.sha256)}>
-                  打开所在目录
-                </BusyButton>
-              ) : (
-                <BusyButton busyKey={"catalog:Download:" + itemKey} className="btn btn-text"
-                  title={`仅下载 ${name} ${entry.version}`}
-                  disabled={busy || !delivery.selectedSourceUrl || !lifecycle.handleDownloadCatalogArtifact}
-                  onAction={() => lifecycle.handleDownloadCatalogArtifact({
-                    catalog: catalog.rawCatalog, manifestSha256: catalog.manifestSha256, ...delivery,
-                    appId: entry.id, version: entry.version, platform: entry.platform,
-                  })}>仅下载</BusyButton>
-              ))}
+              {blocked && (
+                <div className="row-wrap">
+                  {actualCodex && actualLabel && lifecycle.handleInstallActualCodexArtifact && (
+                    <BusyButton busyKey={"catalog:InstallActual:" + itemKey} className="btn btn-primary btn-sm"
+                      disabled={busy || !delivery.selectedSourceUrl}
+                      onAction={() => {
+                        onInstall?.();
+                        return lifecycle.handleInstallActualCodexArtifact({
+                          catalog: catalog.rawCatalog,
+                          manifestSha256: catalog.manifestSha256,
+                          entry,
+                          actualVersion: actualCodex.targetVersion,
+                          installMode: mode,
+                          ...delivery,
+                        });
+                      }}>
+                      {actualLabel}
+                    </BusyButton>
+                  )}
+                  {downloaded?.exportedPath && lifecycle.handleRevealDownloadedArtifact ? (
+                    <BusyButton busyKey={"catalog:Reveal:" + itemKey} className="btn btn-text" disabled={busy}
+                      onAction={() => lifecycle.handleRevealDownloadedArtifact(downloaded.fileName, downloaded.sha256)}>
+                      打开所在目录
+                    </BusyButton>
+                  ) : !actualCodex && (
+                    <BusyButton busyKey={"catalog:Download:" + itemKey} className="btn btn-text"
+                      title={`仅下载 ${name} ${entry.version}`}
+                      disabled={busy || !delivery.selectedSourceUrl || !lifecycle.handleDownloadCatalogArtifact}
+                      onAction={() => lifecycle.handleDownloadCatalogArtifact({
+                        catalog: catalog.rawCatalog, manifestSha256: catalog.manifestSha256, ...delivery,
+                        appId: entry.id, version: entry.version, platform: entry.platform,
+                      })}>仅下载</BusyButton>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
@@ -358,6 +388,13 @@ function PackageActions({
   const active = client && activeInstallation(scan, client);
   const restriction = client && installRestriction(scan, client, installMode);
   const installable = !restriction && (installMode === "portable" ? actions.portable : msix ? actions.store : actions.native);
+  const cached = findCachedCatalogArtifact(app, lifecycle.cachedArtifacts);
+  const actualCodex = !installable && !restriction
+    ? verifiedActualCodexInstall(app, scan, installMode, cached, downloaded)
+    : null;
+  const actualLabel = actualCodex
+    ? `按实测 v${actualCodex.targetVersion} ${installMode === "portable" ? "便携安装" : "安装"}`
+    : null;
   const payload = { catalog: catalog.rawCatalog, manifestSha256: catalog.manifestSha256, selectedSourceUrl, mirrorPrefix, ...(node ? { manualNode: true } : {}) };
   const label = downloaded && actions.native ? (isMacOs(scan?.os) ? "打开安装包" : "直接运行安装程序")
     : downloaded && installMode === "portable" ? "安装便携副本"
@@ -365,10 +402,17 @@ function PackageActions({
     : status === "update-available" ? "下载并更新" : "下载并安装";
   return (
     <>
+      {hostMatches && app.id === "claude-code-runtime" && (
+        <span className="inline-tip" role="status">
+          用于 Claude 桌面版内置组件；下载后可在「开始使用 → Claude → ⋯ → Claude Code 组件」离线部署。
+        </span>
+      )}
       {hostMatches && update && !installable && (
         <span className="inline-tip" role="status">
-          {status === "version-mismatch" ? update.versionNote : restriction || (status === "ahead" ? "已安装更高版本，此版本仅可下载。" : status === "up-to-date" ? "当前版本已安装。" :
-            status === "no-newer-mirror-package" ? "该安装包未高于已安装版本。" : "此版本仅支持下载。")}
+          {status === "version-mismatch"
+            ? (actualCodex ? `${update.versionNote}（包内实测 v${actualCodex.targetVersion}，可按实测版本安装）` : update.versionNote)
+            : restriction || (status === "ahead" ? "已安装更高版本，此版本仅可下载。" : status === "up-to-date" ? "当前版本已安装。" :
+              status === "no-newer-mirror-package" ? "该安装包未高于已安装版本。" : "此版本仅支持下载。")}
         </span>
       )}
       <div className="catalog-version-actions">
@@ -397,13 +441,29 @@ function PackageActions({
               }}>设为目标版本</button>
           )}
           <BusyButton busyKey={"catalog:Download:" + itemKey}
-            className={installable ? "btn btn-sm" : "btn btn-primary btn-sm"}
+            className={installable || actualCodex ? "btn btn-sm" : "btn btn-primary btn-sm"}
             disabled={busy || !selectedSourceUrl || !lifecycle.handleDownloadCatalogArtifact}
             onAction={() => lifecycle.handleDownloadCatalogArtifact({
               ...payload, appId: app.id, version: app.version, platform: app.platform,
             })}>
             {downloaded ? "重新下载" : installable ? "仅下载" : "下载安装包"}
           </BusyButton>
+          {!installable && actualCodex && actualLabel && lifecycle.handleInstallActualCodexArtifact && (
+            <BusyButton busyKey={"catalog:InstallActual:" + itemKey} className="btn btn-primary btn-sm"
+              disabled={busy || !selectedSourceUrl}
+              title={actualLabel + " " + name}
+              onAction={() => {
+                onInstall?.();
+                return lifecycle.handleInstallActualCodexArtifact({
+                  ...payload,
+                  entry: app,
+                  actualVersion: actualCodex.targetVersion,
+                  installMode,
+                });
+              }}>
+              {actualLabel}
+            </BusyButton>
+          )}
           {installable && (
             <BusyButton busyKey={"catalog:InstallOrUpdate:" + itemKey} className="btn btn-primary btn-sm"
               disabled={busy || !selectedSourceUrl}
@@ -432,9 +492,13 @@ function PackageActions({
             {!hostMatches && <div className="inline-tip">该安装包属于其他操作系统或架构，可打开所在目录复制到目标设备。</div>}
             {hostMatches && !downloaded.actions?.native && !downloaded.actions?.portable && !downloaded.actions?.store && (
               <div className="inline-tip">
-                {isMacOs(scan?.os) && app.kind === "desktop" && /\.zip$/i.test(downloaded.fileName)
-                  ? "请核对发布者，在访达中解压并将 .app 拖入「应用程序」手动安装，然后重新扫描。"
-                  : "当前平台或来源仅支持下载，请核对发布者后再手动安装。"}
+                {app.id === "claude-code-runtime"
+                  ? "已下载到本地缓存。请前往「开始使用 → Claude → ⋯ → Claude Code 组件」完成部署。"
+                  : isMacOs(scan?.os) && app.kind === "desktop" && /\.zip$/i.test(downloaded.fileName)
+                    ? "请核对发布者，在访达中解压并将 .app 拖入「应用程序」手动安装，然后重新扫描。"
+                    : /\.msix(?:bundle)?$/i.test(downloaded.fileName)
+                      ? "请核对发布者；Windows 下若双击提示权限不足，请在管理员 PowerShell 运行 Add-AppxPackage 安装，或改为便携安装。"
+                      : "当前平台或来源仅支持下载，请核对发布者后再手动安装。"}
               </div>
             )}
           </div>

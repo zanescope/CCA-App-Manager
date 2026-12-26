@@ -5,12 +5,13 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import { routeOptions } from "../lifecycle/catalogSources";
-import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
+import { hasNoClientUpdate, isCurrentHostPlatform, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
 import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
 import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
+import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
 import { ClaudeTrackNotice } from "./ClaudeTrackNotice";
 import {
@@ -466,6 +467,9 @@ export function SidebarAppManagementPage({
                     privacyMode={privacyMode}
                     actions={actions}
                     activeSource={lifecycle.activeDownloadSource}
+                    autoRoute={lifecycle.autoRoute}
+                    allSources={lifecycle.allDownloadSources}
+                    onSelectSource={lifecycle.selectDownloadSource}
                     embedded
                   />
                 </div>
@@ -568,9 +572,27 @@ export function SidebarAppManagementPage({
         isLocalized={isClientLocalized(focusedClient, scan)}
         privacyMode={privacyMode}
         activeSource={lifecycle?.activeDownloadSource}
+        autoRoute={lifecycle?.autoRoute}
+        allSources={lifecycle?.allDownloadSources}
         actions={actions}
         onClose={() => setPackDialogOpen(false)}
       />
+      {lifecycle && (
+        <ClaudeRuntimeDialog
+          open={Boolean(lifecycle.claudeRuntimeDialogOpen)}
+          busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
+          activeCopyLabel={formatClientInstallKind("claude", scan)}
+          activeVersion={scan?.claude.appVersion ?? scan?.claudeMsixPackageVersion}
+          catalogDesktopVersion={
+            lifecycle.fetchedCatalog?.apps.find(
+              (item) => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
+            )?.version ?? null
+          }
+          lastNotice={lifecycle.claudeRuntimeNotice}
+          onRun={(mode) => lifecycle.handleClaudeRuntime(mode)}
+          onClose={() => lifecycle.closeClaudeRuntimeDialog?.()}
+        />
+      )}
 
       {renderDialogs && (
         <UnverifiedVersionDialog

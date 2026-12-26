@@ -123,6 +123,8 @@ export function useWorkbenchNavigation(deps: {
           setSidebarTab("portal");
         } else if (advancedSection === "logs") {
           setSidebarTab("audit");
+        } else if (advancedSection === "updates") {
+          setSidebarTab("updates");
         } else if (advancedSection === "compatibility") {
           setRequestedSidebarSubTab("compatibility");
           setSidebarTab("localize");
@@ -145,6 +147,10 @@ export function useWorkbenchNavigation(deps: {
     if (sidebarTab === "portal" && portalClients.length > 0) {
       setAdvancedMounted(true);
       setAdvancedSection("portal");
+      setTab("advanced");
+    } else if (sidebarTab === "updates") {
+      setAdvancedMounted(true);
+      setAdvancedSection("updates");
       setTab("advanced");
     } else if (sidebarTab === "verify" || sidebarTab === "audit") {
       setAdvancedMounted(true);

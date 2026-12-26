@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { prepareClaudeRuntime } from "../../src/shared/ipc";
 import { useClaudeRuntime, claudeRuntimeMenu } from "../../src/features/lifecycle/useClaudeRuntime";
+import { ClaudeRuntimeDialog } from "../../src/features/localization/ClaudeRuntimeDialog";
 import { DEFAULT_GITHUB_CATALOG_URL, runtimeCatalogUrl } from "../../src/features/lifecycle/catalogSources";
 
 vi.mock("../../src/shared/ipc", () => ({ prepareClaudeRuntime: vi.fn() }));
@@ -10,16 +11,30 @@ vi.mock("../../src/shared/ipc", () => ({ prepareClaudeRuntime: vi.fn() }));
 const detected = version => ({
   claude: { detected: true, appVersion: version, appAsarPath: "C:/Claude/resources/app.asar" },
 });
-let root, runtime, deps;
-function Harness({ scan }) {
+let container, root, runtime, deps;
+function Harness({ scan, dialog = false, catalogDesktopVersion = null }) {
   runtime = useClaudeRuntime({ scan, ...deps });
-  return null;
+  if (!dialog) return null;
+  return (
+    <ClaudeRuntimeDialog
+      open={runtime.claudeRuntimeDialogOpen}
+      busy={false}
+      activeCopyLabel="便携版"
+      activeVersion={scan?.claude?.appVersion}
+      catalogDesktopVersion={catalogDesktopVersion}
+      lastNotice={runtime.claudeRuntimeNotice}
+      onRun={runtime.handleClaudeRuntime}
+      onClose={runtime.closeClaudeRuntimeDialog}
+    />
+  );
 }
-const render = async scan => act(async () => { root.render(<Harness scan={scan} />); });
+const render = async (scan, props = {}) => act(async () => { root.render(<Harness scan={scan} {...props} />); });
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
-  root = createRoot(document.createElement("div"));
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
   deps = {
     catalog: {
       fetchedCatalogRef: { current: { rawCatalog: "catalog", manifestSha256: "digest", apps: [
@@ -34,6 +49,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  container.remove();
   localStorage.clear();
 });
 
@@ -102,4 +118,41 @@ test("runtime refresh bypasses the stale public catalog only for the unpinned de
   expect(runtimeCatalogUrl({ ...source, expectedManifestSha256: "f".repeat(64) })).toBe(source.manifestUrl);
   const custom = "https://mirror.example/catalog.json?token=original";
   expect(runtimeCatalogUrl({ manifestUrl: custom })).toBe(custom);
+});
+
+test("single menu entry opens self-explanatory ClaudeRuntimeDialog with primary prepare CTA and collapsible 2-step offline flow", async () => {
+  await render(detected("19.9903.1"), { dialog: true, catalogDesktopVersion: "20.3155.1" });
+  const items = claudeRuntimeMenu(runtime.handleClaudeRuntime, runtime.openClaudeRuntimeDialog);
+  expect(items).toHaveLength(1);
+  expect(items[0].label).toBe("Claude Code 组件");
+  expect(items[0].opensDialog).toBe(true);
+
+  await act(async () => items[0].onSelect());
+  const modal = document.querySelector('[role="dialog"]');
+  expect(modal).toBeTruthy();
+  expect(modal.textContent).toContain("便携版 · v19.9903.1");
+  expect(modal.textContent).toContain("下载源最新清单为 v20.3155.1");
+
+  const findBtn = label => [...modal.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+  await act(async () => findBtn("一键检测并安装").click());
+  expect(prepareClaudeRuntime).toHaveBeenLastCalledWith(expect.objectContaining({
+    offlineOnly: false,
+    export: false,
+  }));
+  expect(modal.textContent).toContain("Claude Code 组件 v9.1.2");
+  expect(modal.textContent).toContain("已安装完成");
+
+  prepareClaudeRuntime.mockResolvedValueOnce({ exported: true, folder: "Claude-Code-9.1.2-win32-x64" });
+  await act(async () => findBtn("导出离线包").click());
+  expect(prepareClaudeRuntime).toHaveBeenLastCalledWith(expect.objectContaining({
+    offlineOnly: false,
+    export: true,
+  }));
+  expect(modal.textContent).toContain("Claude-Code-9.1.2-win32-x64");
+
+  await act(async () => findBtn("从本地离线包安装").click());
+  expect(prepareClaudeRuntime).toHaveBeenLastCalledWith(expect.objectContaining({
+    offlineOnly: true,
+    export: false,
+  }));
 });

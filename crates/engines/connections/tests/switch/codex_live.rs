@@ -245,7 +245,7 @@ pub(super) fn prepare(
         .unwrap()
 }
 
-fn app_server_write(home: &Path, commit: &connections::CodexLiveCommit) {
+pub(super) fn app_server_write(home: &Path, commit: &connections::CodexLiveCommit) {
     let file = home.join("config.toml");
     let mut config: toml_edit::DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
     let edits = serde_json::to_value(&commit.edits).unwrap();

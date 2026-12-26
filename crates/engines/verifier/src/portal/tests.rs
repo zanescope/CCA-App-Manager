@@ -5,6 +5,31 @@ use std::net::TcpListener;
 
 const FAKE_KEY: &str = "local-synthetic-private-value";
 
+#[test]
+fn picker_filters_untrusted_ids_and_preserves_order_beyond_probe_sample() {
+    let mut rows: Vec<_> = (0..20)
+        .map(|i| serde_json::json!({"id":format!("vendor/model-{i}")}))
+        .collect();
+    for id in [
+        "vendor/model-2",
+        "sk-private",
+        FAKE_KEY,
+        "https://bad",
+        "unsafe\nname",
+        "",
+    ] {
+        rows.push(serde_json::json!({"id": id}));
+    }
+    let mut names = Vec::new();
+    collect_models(&serde_json::json!({"data":rows}), FAKE_KEY, &mut names);
+    assert_eq!(
+        names,
+        (0..20)
+            .map(|i| format!("vendor/model-{i}"))
+            .collect::<Vec<_>>()
+    );
+}
+
 fn json_response(body: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

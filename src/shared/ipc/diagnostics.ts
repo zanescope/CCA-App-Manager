@@ -27,6 +27,13 @@ export async function exportAuditLogs(privacyMode: boolean): Promise<string> {
   return invokeCommand("export_audit_logs", { privacyMode });
 }
 
+export async function clearAuditLogs(): Promise<number> {
+  if (!isTauriRuntime()) {
+    return 0;
+  }
+  return invokeCommand("clear_audit_logs");
+}
+
 export async function recoverPendingTransaction(
   app: string,
   installRoot: string,

@@ -5,12 +5,20 @@ interface CustomSourceFormProps {
   open: boolean;
   busy: boolean;
   baseSource: DownloadSourceProfile | undefined;
+  defaultMode?: "custom-manifest" | "mirror-proxy";
   onSave: (profile: DownloadSourceProfile) => void;
   onCancel: () => void;
 }
 
-export function CustomSourceForm({ open, busy, baseSource, onSave, onCancel }: CustomSourceFormProps) {
-  const [customMode, setCustomMode] = useState<"custom-manifest" | "mirror-proxy">("custom-manifest");
+export function CustomSourceForm({
+  open,
+  busy,
+  baseSource,
+  defaultMode = "custom-manifest",
+  onSave,
+  onCancel,
+}: CustomSourceFormProps) {
+  const [customMode, setCustomMode] = useState<"custom-manifest" | "mirror-proxy">(defaultMode);
   const [customLabel, setCustomLabel] = useState("");
   const [customUrl, setCustomUrl] = useState("");
   const [customSha, setCustomSha] = useState("");

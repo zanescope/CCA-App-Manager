@@ -17,6 +17,7 @@
   let resumeTimer;
   let watchingTurns = false;
   let noteText = '';
+  let pendingModelNotice = '';
   let saveWarning = null;
   let errorText = '';
   const portalMenu = { brandName: "CCA", actions: [] };
@@ -45,6 +46,34 @@
     const style = window.getComputedStyle(el);
     return style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0';
   }
+
+  function inspectConversation() {
+    const visible=el=>el.getClientRects().length && !hiddenByStyle(el);
+    const views=[...document.querySelectorAll('[data-testid="conversation-view"][data-cascade-id]')].filter(visible);
+    const id=views.length===1 && views[0].dataset.cascadeId;
+    if (!id || id==="conversation") return {};
+    const box=views[0].querySelector('[data-testid="agent-input-box"]');
+    if (!box) return {id};
+    const fields=[...box.querySelectorAll('textarea,[contenteditable="true"]')];
+    if (!fields.length) return {id};
+    // The new page displays plugin progress until this check succeeds.
+    // Inspect native work independently from the plugin's own busy flag.
+    if (pendingSwitch || fields.some(el=>(el.value || el.textContent || "").trim()) ||
+        [...box.querySelectorAll('input[type="file"]')].some(el=>el.files?.length) ||
+        box.querySelector('[data-testid*="attachment"]') ||
+        [...document.querySelectorAll('[data-testid="input-cancel-button"],[data-testid="send-button-loading"],[data-testid="send-button-pending"],[data-testid="status-task-running"]')].some(visible))
+      return {id,busy:true};
+    const labels=[...views[0].querySelectorAll('[data-testid="model-selector-trigger-label"]')].filter(visible);
+    // Effort and context suffixes are separate child elements.
+    const model=labels.length===1 && [...labels[0].childNodes].filter(n=>n.nodeType===3)
+      .map(n=>n.textContent).join('').trim();
+    return {id,model};
+  }
+  let viewPage;
+  ipc.on?.('cca:ag-portal:inspect-view',(_evt,nonce)=>{
+    viewPage??=window.crypto.randomUUID();
+    ipc.send('cca:ag-portal:view-result',{nonce,page:viewPage,...inspectConversation()});
+  });
 
   function isVisibleTurn(el, ancestors) {
     if (el.closest(EXCLUDED_SELECTOR)) return false;
@@ -226,7 +255,7 @@
       showBalance: !snapshotUnavailable && (managerAmount || (isProvider && !keyInvalid && Boolean(snap.hasBalanceEndpoint))),
       savedBalance: managerAmount,
       balanceUpdatedAt: managerAmount ? snap.balanceUpdatedAt : null,
-      balanceText: `账户余额：${amtLabel}`,
+      balanceText: `剩余额度：${amtLabel}`,
       remainingText: snap.amountDisplay,
       amountMasked: snap.amountMasked !== false,
       canToggleMask: !snap.hasBalanceHelper && !snap.privacyLocked && !busy,
@@ -390,6 +419,10 @@
     const revealFailure = balanceFailure && includeAmount && authorized && !snap.privacyLocked && !pendingSwitch && !busy;
     snapshotError = snap.lastError && !balanceFailure ? formatError(snap.lastError) : '';
     if (revealFailure) errorText = formatError(snap.lastError);
+    if (snap.modelNotice) {
+      noteText = snap.modelNotice;
+      pendingModelNotice = panelOpen ? '' : noteText;
+    }
     revealRequested = Boolean(authorized && snap.amountMasked === false && snap.amountDisplay && !snap.privacyLocked && !snap.lastError);
     lastSnap = revealRequested ? snap : maskedSnapshot(snap);
     if (snap.hasBalanceHelper && !watchingTurns) {
@@ -579,12 +612,21 @@
       if (busy) return;
       if (!lastSnap?.hasBalanceHelper) concealBalance();
       pendingSwitch = null;
-      noteText = '';
+      noteText = pendingModelNotice;
+      pendingModelNotice = '';
       errorText = '';
       if (lastSnap) renderSnapshot(lastSnap);
       return refresh(false, true, 'open');
     },
     keyClient: "antigravity",
+    onGroups: async input => {
+      if (input.op!=="switch") return ipc.invoke("cca:ag-portal:groups",input);
+      const {id,busy:blocked,model}=inspectConversation();
+      if (busy || blocked || !id) return {error:"请等待空闲并清空草稿和附件。"};
+      if (!model) return {error:"无法确认当前选择的模型。"};
+      return ipc.invoke("cca:ag-portal:groups",{...input,cascadeId:id});
+    },
+    onPending: () => ipc.invoke("cca:ag-portal:edit-key", "status", {op:"status"}),
     onEditKey: async (mode, input) => {
       const result = await ipc.invoke('cca:ag-portal:edit-key', mode, input);
       if (result === 'saved' || result === 'replaced' || result === 'reload') {

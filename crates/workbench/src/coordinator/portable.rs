@@ -1222,8 +1222,15 @@ impl OperationCoordinator {
                 .map_err(|_| installer::InstallerError::Cancelled)
         })?;
 
-        let proc_report_src =
-            check_app_processes_for_target_with_probe("codex", Some(&detected.path), None, probe);
+        let proc_report_src = if detected.read_only {
+            crate::process_guard::check_app_processes_for_installer_launch(
+                "codex",
+                Some(&detected.path),
+                probe,
+            )
+        } else {
+            check_app_processes_for_target_with_probe("codex", Some(&detected.path), None, probe)
+        };
         if let Some(blocked) = proc_report_src.into_blocking_error() {
             return Err(blocked);
         }

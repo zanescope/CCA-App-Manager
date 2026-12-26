@@ -278,7 +278,7 @@ test("first launch offline retries with backoff and resumes once online without 
   ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, changed: true });
   await act(async () => { reconnect(); reconnect(); });
   expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
-  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith(undefined);
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ mirrorPrefix: "https://gh-proxy.com/" });
   expect(ipc.scanAllApps).toHaveBeenCalledTimes(2);
   await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); reconnect(); });
   expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
@@ -321,13 +321,17 @@ test("a user may disable both automatic behaviors and still explicitly sync", as
   await render();
   const [autoRestore, sync] = container.querySelectorAll("input");
   await act(async () => autoRestore.click());
-  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ autoRestore: false });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ autoRestore: false, mirrorPrefix: "https://gh-proxy.com/" });
   await act(async () => sync.click());
-  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ syncEnabled: false });
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ syncEnabled: false, mirrorPrefix: "https://gh-proxy.com/" });
   await act(async () => lifecycle.refreshAll(true));
-  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith(undefined);
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ mirrorPrefix: "https://gh-proxy.com/" });
   expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
   expect(ipc.syncRemoteI18nPacks).not.toHaveBeenCalled();
+  await act(async () => button("立即同步").click());
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ forceSync: true, mirrorPrefix: "https://gh-proxy.com/" });
+  // Explicit GitHub direct clears mirrorPrefix for compatibility sync
+  await act(async () => lifecycle.selectDownloadSource("github-official"));
   await act(async () => button("立即同步").click());
   expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({ forceSync: true });
   expect(autoRestore.checked).toBe(false);
@@ -355,22 +359,15 @@ test("privacy mode masks upgrade addresses and diagnostic paths", async () => {
   expect(button("复制更新地址")).toBeUndefined();
 });
 
-test("dynamic detection leaves localization validation to the planner and exposes a manual update link", async () => {
+test("dynamic detection leaves localization validation to the planner without duplicating manager update links", async () => {
   const managerUrl = "https://manager.invalid/new";
   ipc.reconcileClientCompatibility.mockResolvedValue({
     ...report, managerUrl, clients: [{ ...client, localization: "available" }],
   });
   await render();
   expect(container.textContent).toContain("汉化 · 应用时校验");
-  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
-  try {
-    expect(write).not.toHaveBeenCalled();
-    await act(async () => button("复制更新地址").click());
-    expect(write).toHaveBeenCalledWith(managerUrl);
-    expect(button("已复制")).toBeDefined();
-  } finally {
-    write.mockRestore();
-  }
+  expect(container.textContent).not.toContain("管理器更新地址");
+  expect(button("复制更新地址")).toBeUndefined();
 });
 
 test("only a complete HTTPS catalog pin is used, and a pin rotation invalidates the old cache", async () => {

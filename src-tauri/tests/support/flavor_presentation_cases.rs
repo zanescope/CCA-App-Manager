@@ -72,6 +72,37 @@ fn codex_in_process_sidebar_requires_explicit_opt_in_and_approved_same_origin_pr
 }
 
 #[test]
+fn available_model_picker_requires_the_native_key_probe_and_defaults_to_input() {
+    let mut source = configured();
+    source["allowedEndpointHosts"] = json!(["portal.example"]);
+    let compile = |source: &Value| {
+        flavor_config::compile(Some(&serde_json::to_vec(source).unwrap()), None, |_| {
+            Err("fixture has no image")
+        })
+    };
+    let default = compile(&source).unwrap();
+    assert!(!default.account.available_models);
+    for invalid in [
+        json!("available"),
+        json!("input"),
+        json!("true"),
+        json!(1),
+        json!(null),
+    ] {
+        source["clientPortal"]["modelPicker"] = invalid;
+        assert!(compile(&source).is_err());
+    }
+    source["clientPortal"]["modelPicker"] = json!(false);
+    assert!(!compile(&source).unwrap().account.available_models);
+    source["clientPortal"]["modelPicker"] = json!(true);
+    let picker = compile(&source).unwrap();
+    assert!(picker.account.available_models);
+    assert_eq!(picker.public, default.public);
+    source["clientPortal"]["keyValidation"]["enabled"] = json!(false);
+    assert!(compile(&source).is_err());
+}
+
+#[test]
 fn codex_native_sidebar_can_use_only_an_authorized_key_probe() {
     let mut source = configured();
     source["allowedEndpointHosts"] = json!(["portal.example"]);

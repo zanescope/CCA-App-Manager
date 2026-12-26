@@ -92,7 +92,7 @@ fn exercise_roundtrip(lab: &Path, app_root: &Path, stock: &str, phase: &str) {
     };
     let launcher = app_root.join("Antigravity.exe");
     for path in [&target.primary_asar, &launcher] {
-        assert!(path.canonicalize().unwrap().starts_with(&app_root));
+        assert!(path.canonicalize().unwrap().starts_with(app_root));
         assert!(!fs_guard::is_symlink_or_reparse(path).unwrap());
     }
     let original_launcher = asar_core::file_sha256_hex(&launcher).unwrap();

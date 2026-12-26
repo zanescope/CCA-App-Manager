@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useFlavor } from "../../app/FlavorContext";
 import { activeInstallation } from "./activeInstallation";
+import {
+  DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
+  resolveGitHubRoute,
+  resolveInitialGitHubMirrorPrefix,
+} from "./catalogSources";
 import { evaluateAllClientUpdates } from "./clientUpdates";
 import type { ClientKey } from "../localization/clientMetadata";
 import type { StatusNoticeOptions } from "../../app/useWorkbench";
@@ -120,6 +126,8 @@ export function useLifecycle({
     refreshAuditLogs,
   });
 
+  const { flavor } = useFlavor();
+  const compatibilityMirrorRef = useRef<string | null>(resolveInitialGitHubMirrorPrefix(flavor));
   const lastRefreshError = useRef<string | null>(null);
   const scanGeneration = useRef(0);
   const [compatibilityGeneration, setCompatibilityGeneration] = useState(0);
@@ -129,6 +137,7 @@ export function useLifecycle({
     async () => {
       await refreshAndRead(false, false);
     },
+    () => compatibilityMirrorRef.current,
   );
 
   const onCatalogInvalidated = useCallback(() => setAcceptUnverifiedUpgrade(false), []);
@@ -142,6 +151,12 @@ export function useLifecycle({
     setStatusMessage,
     refreshAuditLogs,
   });
+  compatibilityMirrorRef.current = resolveGitHubRoute(
+    DEFAULT_REPO_I18N_PACKS_MANIFEST_URL,
+    catalog.activeDownloadSource,
+    false,
+    { autoRoute: catalog.autoRoute, allSources: catalog.allDownloadSources },
+  ).mirrorPrefix;
 
   async function refreshAll(manual = false) {
     await refreshAndRead(manual);

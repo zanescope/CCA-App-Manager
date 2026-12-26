@@ -10,8 +10,9 @@ use chrono::Utc;
 use fs_guard::{is_symlink_or_reparse, metadata_is_link};
 use installer::{
     download_verified_artifact_controlled, fetch_bounded_bytes_with_policy,
-    verify_and_parse_manifest, AddressPolicy, CatalogAppEntry, CatalogAppKind, CatalogSource,
-    CatalogTrustPolicy, DownloadOptions, DownloadedArtifact, InstallerKind,
+    fetch_bounded_bytes_with_redirects, verify_and_parse_manifest, AddressPolicy, CatalogAppEntry,
+    CatalogAppKind, CatalogSource, CatalogTrustPolicy, DownloadOptions, DownloadedArtifact,
+    InstallerKind,
 };
 use serde::{Deserialize, Serialize};
 use tx_engine::{file_sha256_hex, is_sha256_hex, next_tx_id, AuditRecord, TargetLockGuard};
@@ -355,6 +356,45 @@ pub(crate) fn resolve_with_mirror_prefix_with_policy(
     Ok(combined)
 }
 
+pub(crate) fn is_github_hosted_url(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|u| {
+        u.scheme() == "https"
+            && matches!(
+                u.host_str().map(str::to_ascii_lowercase).as_deref(),
+                Some(
+                    "github.com"
+                        | "api.github.com"
+                        | "raw.githubusercontent.com"
+                        | "objects.githubusercontent.com"
+                        | "release-assets.githubusercontent.com"
+                        | "github-releases.githubusercontent.com"
+                )
+            )
+    })
+}
+
+pub(crate) fn mirror_allowed_redirect_hosts(mirror_prefix: &str) -> Vec<String> {
+    let mut hosts = vec![
+        "github.com".to_string(),
+        "raw.githubusercontent.com".to_string(),
+        "objects.githubusercontent.com".to_string(),
+        "release-assets.githubusercontent.com".to_string(),
+        "github-releases.githubusercontent.com".to_string(),
+    ];
+    if let Ok(parsed) = Url::parse(mirror_prefix.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let clean = host.trim_end_matches('.');
+            if !clean.is_empty() {
+                hosts.push(clean.to_string());
+                if clean.contains('.') {
+                    hosts.push(format!("*.{clean}"));
+                }
+            }
+        }
+    }
+    hosts
+}
+
 pub(crate) fn resolve_with_mirror_prefix(
     target_url: &str,
     mirror_prefix: Option<&str>,
@@ -462,7 +502,7 @@ fn split_stem_ext(filename: &str) -> (&str, &str) {
     (filename, "")
 }
 
-fn export_verified_to_downloads(
+pub(crate) fn export_verified_to_downloads(
     verified_src: &Path,
     downloads_dir: &Path,
     preferred_name: &str,
@@ -616,16 +656,31 @@ impl OperationCoordinator {
                 ));
             }
         }
-        let effective_url = resolve_with_mirror_prefix(manifest_url, mirror_prefix)?;
+        let active_mirror = mirror_prefix.map(str::trim).filter(|s| !s.is_empty());
+        let effective_url = resolve_with_mirror_prefix(manifest_url, active_mirror)?;
         guard.transition(OperationPhase::Downloading)?;
-        let (bytes, provenance_url) = fetch_bounded_bytes_with_policy(
-            &effective_url,
-            MAX_CATALOG_MANIFEST_BYTES,
-            CATALOG_FETCH_TIMEOUT_SECS,
-            AddressPolicy::PublicHttps,
-            guard.token(),
-        )
-        .await?;
+        let (bytes, provenance_url) = if let Some(prefix) = active_mirror {
+            let redirect_hosts = mirror_allowed_redirect_hosts(prefix);
+            fetch_bounded_bytes_with_redirects(
+                &effective_url,
+                MAX_CATALOG_MANIFEST_BYTES,
+                CATALOG_FETCH_TIMEOUT_SECS,
+                AddressPolicy::PublicHttps,
+                &redirect_hosts,
+                None,
+                guard.token(),
+            )
+            .await?
+        } else {
+            fetch_bounded_bytes_with_policy(
+                &effective_url,
+                MAX_CATALOG_MANIFEST_BYTES,
+                CATALOG_FETCH_TIMEOUT_SECS,
+                AddressPolicy::PublicHttps,
+                guard.token(),
+            )
+            .await?
+        };
         guard.transition(OperationPhase::Verifying)?;
         let mut raw_catalog = String::from_utf8(bytes)
             .map_err(|_| WorkbenchError::precondition("远程软件清单不是有效的 UTF-8 JSON。"))?;

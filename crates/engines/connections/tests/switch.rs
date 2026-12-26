@@ -214,6 +214,174 @@ fn portal_key_setup_rotation_and_stale_panel_on_three_clients() {
 }
 
 #[test]
+fn codex_portal_uses_only_a_unique_matching_library_profile_after_key_rotation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Codex;
+    let initial = e.portal_key_target(&f.home, client).unwrap();
+    e.apply_portal_key(&f.home, client, &initial, &profile(), KEY)
+        .unwrap();
+    let id = e.list_provider_profiles(&f.home, client).unwrap()[0]
+        .id
+        .clone();
+    let stale = e.preview_codex_live(&f.home, Slot::Provider).unwrap();
+    e.save_provider_profile(&f.home, client, Some(&id), None, &profile(), ROTATED_KEY)
+        .unwrap();
+    let other = ProviderProfile {
+        model: "other-model".into(),
+        ..profile()
+    };
+    e.save_provider_profile(&f.home, client, None, None, &other, "other-key")
+        .unwrap();
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    assert!(!target.live());
+    assert!(target.saved_key() == Some(ROTATED_KEY));
+    assert!(e
+        .prepare_codex_live(&f.home, Slot::Provider, &stale.confirmation)
+        .is_err());
+    let pending = codex_live::prepare(&e, &f.home, Slot::Provider);
+    assert!(serde_json::to_string(&pending.edits)
+        .unwrap()
+        .contains(ROTATED_KEY));
+    codex_live::app_server_write(&f.home, &pending);
+    assert_eq!(e.recover_codex_live(&f.home, None).unwrap(), Slot::Provider);
+    let back = codex_live::prepare(&e, &f.home, Slot::Official);
+    codex_live::app_server_write(&f.home, &back);
+    assert_eq!(e.recover_codex_live(&f.home, None).unwrap(), Slot::Official);
+    e.save_provider_profile(
+        &f.home,
+        client,
+        Some(&id),
+        None,
+        &profile(),
+        "another-rotation",
+    )
+    .unwrap();
+    e.save_provider_profile(&f.home, client, None, None, &profile(), "ambiguous-key")
+        .unwrap();
+    assert!(e.portal_key_target(&f.home, client).is_err());
+    assert!(e.preview_codex_live(&f.home, Slot::Provider).is_err());
+}
+
+#[test]
+fn claude_portal_edits_the_staged_gateway_after_native_return_to_official() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::ClaudeDesktop;
+    let id = switch_with_entry(&e, &f.home, client, &profile());
+    let mut next = ProviderProfile {
+        model: "second-model".into(),
+        ..profile()
+    };
+    let entry = connections::ProfileEntry {
+        id: None,
+        name: Some("B"),
+    };
+    e.save_provider_with_entry(&f.home, client, &next, ROTATED_KEY, Some(entry))
+        .unwrap();
+    let meta = f.home.join("configLibrary/_meta.json");
+    let mut data = json_file(&meta);
+    data.as_object_mut().unwrap().remove("appliedId");
+    fs::write(meta, serde_json::to_vec(&data).unwrap()).unwrap();
+    let config = f.home.join("claude_desktop_config.json");
+    fs::write(&config, br#"{"deploymentMode":"1p"}"#).unwrap();
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    assert!(!target.live());
+    assert!(target.profile() == Some(&next));
+    next.opus_model = Some("long-context[1m]".into());
+    e.apply_portal_key(&f.home, client, &target, &next, ROTATED_KEY)
+        .unwrap();
+    assert_eq!(json_file(&config)["deploymentMode"], "1p");
+    let gateway = json_file(&f.home.join(DESKTOP_GATEWAY));
+    assert_eq!(gateway["inferenceModels"][1]["name"], "long-context");
+    assert_eq!(gateway["inferenceModels"][1]["supports1m"], true);
+    let rows = e.list_provider_profiles(&f.home, client).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r.id == id && r.profile == profile()));
+    assert!(e.portal_key_target(&f.home, client).unwrap().profile() == Some(&next));
+}
+
+#[test]
+fn portal_updates_live_models_without_changing_endpoint_or_losing_the_key() {
+    for client in [Client::Codex, Client::ClaudeDesktop, Client::Antigravity] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let e = f.engine();
+        switch_with_entry(&e, &f.home, client, &profile());
+        let target = e.portal_key_target(&f.home, client).unwrap();
+        let mut edited = profile();
+        edited.base_url.push_str("/other");
+        assert!(e
+            .apply_portal_key(&f.home, client, &target, &edited, KEY)
+            .is_err());
+        edited = profile();
+        edited.model = "updated-model".into();
+        if client == Client::ClaudeDesktop {
+            edited.sonnet_model = Some("custom-sonnet".into());
+        }
+        e.apply_portal_key(
+            &f.home,
+            client,
+            &target,
+            &edited,
+            target.saved_key().unwrap(),
+        )
+        .unwrap();
+        let path = match client {
+            Client::ClaudeDesktop => DESKTOP_GATEWAY,
+            Client::Codex => "config.toml",
+            _ => "config.json",
+        };
+        let raw = fs::read_to_string(f.home.join(path)).unwrap();
+        assert!(raw.contains("updated-model") && raw.contains(KEY));
+        if client == Client::ClaudeDesktop {
+            assert!(raw.contains("custom-sonnet"));
+        }
+        let latest = e.portal_key_target(&f.home, client).unwrap();
+        assert!(latest.live() && latest.profile() == Some(&edited));
+        assert!(e
+            .apply_portal_key(&f.home, client, &target, &profile(), KEY)
+            .is_err());
+        let preview = e.preview(&f.home, client, official()).unwrap();
+        e.confirm(&f.home, client, official(), &preview.confirmation, CLOSED)
+            .unwrap();
+    }
+}
+
+#[test]
+fn antigravity_portal_ignores_plugin_discovery_but_checks_models_and_gateway() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Antigravity;
+    let path = f.home.join("config.json");
+    fs::write(&path, r#"{"plugins":{}}"#).unwrap();
+    let target = e.portal_key_target(&f.home, client).unwrap();
+    let discovered = r#"{"plugins":{"gslides":{"enabled":true}}}"#;
+    fs::write(&path, discovered).unwrap();
+    e.apply_portal_key(&f.home, client, &target, &profile(), KEY)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), discovered);
+    let saved = e.portal_key_target(&f.home, client).unwrap();
+    for change in [
+        r#"{"models":{"defaultModelId":"other"}}"#,
+        r#"{"gateway":{"enabled":false,"url":"https://example.org"}}"#,
+    ] {
+        fs::write(&path, change).unwrap();
+        assert!(e
+            .apply_portal_key(&f.home, client, &saved, &profile(), ROTATED_KEY)
+            .is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), change);
+    }
+}
+
+#[test]
 fn codex_portal_key_preserves_background_edits_and_checks_route() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

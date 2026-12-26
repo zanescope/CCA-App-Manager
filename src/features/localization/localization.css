@@ -169,39 +169,65 @@
 
 .compatibility-plugins {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
-  gap: 10px 24px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 10px;
+}
+
+.compatibility-plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.compatibility-plugin-card:hover {
+  border-color: var(--border-strong);
 }
 
 .compatibility-plugin-label {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 30px;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 24px;
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
+  cursor: pointer;
+}
+
+.compatibility-plugin-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .compatibility-plugin-label input {
   appearance: none;
   flex: none;
-  width: 32px;
-  height: 18px;
-  margin: 0 0 0 auto;
-  border-radius: 9px;
+  width: 34px;
+  height: 19px;
+  margin: 0;
+  border-radius: 999px;
   background: var(--text-muted);
   cursor: pointer;
+  transition: background-color 140ms ease;
 }
 
 .compatibility-plugin-label input::before {
   content: "";
   display: block;
-  margin: 2px;
+  margin: 2.5px;
   width: 14px;
   height: 14px;
   border-radius: 50%;
   background: var(--bg-surface);
+  transition: transform 140ms ease;
 }
 
 .compatibility-plugin-label input:checked {
@@ -209,7 +235,7 @@
 }
 
 .compatibility-plugin-label input:checked::before {
-  transform: translateX(14px);
+  transform: translateX(15px);
 }
 
 .compatibility-plugin-label input:disabled {

@@ -17,6 +17,14 @@ use serde_json::Value;
 
 pub(super) const CONFIG: &str = "config.json";
 
+pub(crate) fn portal_config_identity(files: &ProfileFiles) -> Result<Value, ProfileError> {
+    // Startup plugin discovery rewrites config.json even while the key editor
+    // is open. Keep all other fields, including the full gateway and models.
+    let mut config = object(file(files, CONFIG)?, CONFIG)?;
+    config.remove("plugins");
+    Ok(Value::Object(config))
+}
+
 pub(super) fn normalize_wire_protocol(raw: Option<&str>) -> Result<&'static str, ProfileError> {
     match raw.map(str::trim) {
         None | Some("") | Some("openai") => Ok("openai"),

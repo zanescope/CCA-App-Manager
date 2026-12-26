@@ -63,6 +63,20 @@ struct ProviderLibrary {
 }
 
 impl ProviderLibrary {
+    // Older saved slots can still point at a key that was edited in the library.
+    // Only reconcile an identical profile, never guess by host or list order.
+    fn portal_row(&self, saved: &Saved) -> Option<&StoredProvider> {
+        if let Some(id) = self.active_id(saved) {
+            return self.entries.iter().find(|entry| entry.id == id);
+        }
+        let mut matches = self
+            .entries
+            .iter()
+            .filter(|entry| entry.profile == saved.profile);
+        let row = matches.next()?;
+        matches.next().is_none().then_some(row)
+    }
+
     fn pending_id(&self, revision: Option<&str>) -> Option<&str> {
         self.pending_edit.as_ref().and_then(|(id, saved_revision)| {
             (revision == Some(saved_revision.as_str())).then_some(id.as_str())
@@ -111,6 +125,16 @@ impl Scope {
 }
 
 impl<'a> ConnectionEngine<'a> {
+    pub(super) fn codex_portal_key(
+        &self,
+        scope: &Scope,
+        saved: &Saved,
+    ) -> Result<Zeroizing<String>> {
+        let library = self.provider_library(scope)?;
+        let row = library.portal_row(saved).ok_or(Error::Conflict)?;
+        Ok(Zeroizing::new(row.key.clone()))
+    }
+
     fn provider_library(&self, scope: &Scope) -> Result<ProviderLibrary> {
         let key = scope.library_key();
         if let Some(bytes) = self.vault.get(&key)? {

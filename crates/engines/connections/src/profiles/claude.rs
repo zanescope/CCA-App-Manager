@@ -145,7 +145,7 @@ fn code_official(
     Ok(())
 }
 
-fn models(profile: &ProviderProfile) -> Result<Vec<Value>, ProfileError> {
+pub(super) fn models(profile: &ProviderProfile) -> Result<Vec<Value>, ProfileError> {
     let mut result = Vec::<Value>::new();
     for model in std::iter::once(Some(&profile.model))
         .chain([
