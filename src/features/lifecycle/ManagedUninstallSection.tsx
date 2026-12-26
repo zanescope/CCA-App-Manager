@@ -67,12 +67,12 @@ export function ManagedUninstallSection({
         : rec.appId.toLowerCase() === filterAppId.toLowerCase();
       if (!matches) return false;
     }
-    return !mac || (rec.installMethod !== "native-installer" && !/\.app(?:\/|$)/i.test(rec.installRoot));
+    return rec.installMethod !== "native-installer" && (!mac || !/\.app(?:\/|$)/i.test(rec.installRoot));
   });
 
   const showActivePreview = Boolean(
     selectedUninstallId &&
-      ((!filterAppId && !mac) || visibleInstalls.some((rec) => rec.installId === selectedUninstallId)),
+      ((!filterAppId && !mac && !selectedInstallRecord) || visibleInstalls.some((rec) => rec.installId === selectedUninstallId)),
   );
 
   if (hideWhenEmpty && visibleInstalls.length === 0 && !showActivePreview) {
@@ -100,7 +100,7 @@ export function ManagedUninstallSection({
       )}
 
       {visibleInstalls.length === 0 ? (
-        <p className="inline-tip m-0">{mac ? "请在“卸载与清理”中按应用副本移到废纸篓。无法核实的应用请在 Finder 中处理。" : "当前没有由本工具管理的便携副本安装记录。"}</p>
+        <p className="inline-tip m-0">{mac ? "请在“卸载与清理”中按应用副本移到废纸篓。无法核实的应用请在 Finder 中处理。" : "当前没有由本工具管理的便携副本安装记录。系统安装版请在“卸载与清理”中选择对应的安装目录。"}</p>
       ) : (
         <div className="stack-xs">
           {visibleInstalls.map((rec) => {

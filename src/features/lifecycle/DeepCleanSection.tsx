@@ -403,7 +403,7 @@ export function DeepCleanSection({
                 <span className="clean-section-label">选择要卸载的本体</span>
                 <span className="clean-section-hint">
                   {selectedBodyCount > 0
-                    ? `已选 ${selectedBodyCount} / ${detectedBodies.length} 项 · 清理共享数据也会影响保留版本`
+                    ? `已选 ${selectedBodyCount} / ${detectedBodies.length} 项 · 保留其他桌面副本时，共享数据将一并保留`
                     : "请至少勾选一个要卸载的应用本体"}
                 </span>
               </div>

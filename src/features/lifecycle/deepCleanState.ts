@@ -21,7 +21,13 @@ export interface DetectedAppBody {
 
 // Keep body IDs identical to Rust's to_ascii_lowercase, including non-ASCII profile names.
 export function normalizeBodyGroupId(id: string): string {
+  if (/^native:\/(?!\/)/.test(id)) return id;
   return id.trim().replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+function nativeBodyGroupId(rawPath: string): string {
+  const norm = cleanDisplayPath(rawPath).replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalizeBodyGroupId(`native:${norm}`);
 }
 
 export function portableBodyGroupId(rawPath: string): string {
@@ -141,7 +147,35 @@ export function discoverClientBodies(
     }
   }
 
-  if (app !== "claude" && info?.detected && info.installKind !== "portable" && info.installKind !== "msix-store") {
+  if (app === "antigravity") {
+    const activeRoot = info?.detected && info.installKind !== "portable" ? info.installRoot : null;
+    const activeId = activeRoot && nativeBodyGroupId(activeRoot);
+    const known = new Set<string>();
+    for (const option of scan?.antigravityInstallOptions ?? []) {
+      if (!option.installRoot || option.installKind === "portable") continue;
+      const groupId = nativeBodyGroupId(option.installRoot);
+      if (known.has(groupId)) continue;
+      known.add(groupId);
+      bodies.push({
+        groupId,
+        label: option.label,
+        path: option.installRoot,
+        version: option.appVersion ?? null,
+        isActive: activeId === groupId,
+        isCli: false,
+      });
+    }
+    if (activeId && activeRoot && !known.has(activeId)) {
+      bodies.push({
+        groupId: activeId,
+        label: "桌面端本体",
+        path: activeRoot,
+        version: info?.appVersion ?? null,
+        isActive: true,
+        isCli: false,
+      });
+    }
+  } else if (app === "codex" && info?.detected && info.installKind !== "portable" && info.installKind !== "msix-store") {
     bodies.push({
       groupId: "official",
       label: "桌面端本体",

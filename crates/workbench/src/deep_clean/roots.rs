@@ -57,6 +57,9 @@ pub(crate) fn detect_claude_json_account_keys(path: &Path) -> Vec<&'static str> 
 
 #[derive(Debug, Clone)]
 pub struct HostDirs {
+    /// Repeat platform discovery after an interactive OS uninstall. A caller
+    /// supplying an isolated directory set must never scan the real machine.
+    pub(super) from_system: bool,
     pub home_dir: Option<PathBuf>,
     pub roaming_app_data: Option<PathBuf>,
     pub local_app_data: Option<PathBuf>,
@@ -136,6 +139,7 @@ impl HostDirs {
         }
 
         Self {
+            from_system: true,
             home_dir,
             roaming_app_data,
             local_app_data,
@@ -1155,30 +1159,47 @@ fn collect_antigravity(dirs: &HostDirs, out: &mut Collector) {
             Some(portable_body_group_id(root)),
         );
     }
-    if let Some(ref local) = dirs.local_app_data {
-        let prog_dir = local.join("Programs").join("Antigravity");
-        let uninstaller = prog_dir.join("Uninstall Antigravity.exe");
-        if uninstaller.is_file() {
+    // Include the legacy Programs path even for an interrupted installation.
+    // Every other path comes exclusively from the platform scanner.
+    let legacy = dirs
+        .local_app_data
+        .as_ref()
+        .filter(|_| cfg!(any(windows, test)))
+        .map(|local| local.join("Programs/Antigravity"));
+    for root in dirs.detected_install_roots.iter().chain(legacy.iter()) {
+        if dirs.is_macos()
+            || dirs
+                .managed_install_roots
+                .iter()
+                .any(|managed| path_dedup_key(managed) == path_dedup_key(root))
+        {
+            continue;
+        }
+        let group = Some(format!("native:{}", path_dedup_key(root)));
+        let uninstaller = root.join("Uninstall Antigravity.exe");
+        if cfg!(any(windows, test)) && uninstaller.is_file() {
             out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 Some(DeepCleanItemKind::NativeUninstaller),
                 uninstaller,
                 "Antigravity 官方卸载程序（Uninstall Antigravity.exe）",
-                "执行官方签名卸载向导移除 Antigravity Desktop 本体",
+                "运行所选目录的卸载向导，确认本体离场后再清理",
                 Vec::new(),
-                Some("official".into()),
+                group,
             );
         } else {
             out.push_existing_grouped(
                 DeepCleanCategory::L1AppBody,
                 None,
-                prog_dir,
-                "Programs\\Antigravity 残余程序目录",
-                "Antigravity 残余安装目录",
+                root.clone(),
+                "Antigravity 桌面应用目录",
+                "按所选物理安装目录处理，系统安装包由系统包管理器卸载",
                 Vec::new(),
-                Some("official".into()),
+                group,
             );
         }
+    }
+    if let Some(ref local) = dirs.local_app_data {
         out.push_existing(
             DeepCleanCategory::L3CachesAndVm,
             None,

@@ -295,7 +295,7 @@ pub fn detect_antigravity_installation() -> AntigravityInstallation {
     detect_antigravity_installations().0
 }
 
-/// Keep the historical default along with other installed Windows copies.
+/// Keep the historical default along with every other physical installation.
 pub fn detect_antigravity_installations() -> (AntigravityInstallation, Vec<AntigravityInstallation>)
 {
     let count = discover_cache_dirs(&default_antigravity_userdata_roots()).len();
@@ -306,10 +306,6 @@ pub fn detect_antigravity_installations() -> (AntigravityInstallation, Vec<Antig
             return (first, copies.collect());
         }
     }
-    (detect_other_installation(count), Vec::new())
-}
-
-fn detect_other_installation(cache_dirs_found: usize) -> AntigravityInstallation {
     #[cfg(target_os = "linux")]
     {
         let mut candidates = vec![
@@ -320,13 +316,12 @@ fn detect_other_installation(cache_dirs_found: usize) -> AntigravityInstallation
             candidates.push(home.join(".local/share/Antigravity"));
             candidates.push(home.join(".local/opt/Antigravity"));
         }
-        for root in candidates {
+        let mut copies = candidates.into_iter().filter_map(|root| {
             if !is_real_non_link_dir(&root) {
-                continue;
+                return None;
             }
             let asar = root.join("resources").join("app.asar");
-            if asar.is_file() {
-                return AntigravityInstallation {
+            (is_real_non_link_dir(&root.join("resources")) && fs::symlink_metadata(&asar).is_ok_and(|meta| meta.is_file())).then(|| AntigravityInstallation {
                     detected: true,
                     install_kind: "linux-portable".into(),
                     install_root: Some(root.display().to_string()),
@@ -335,13 +330,18 @@ fn detect_other_installation(cache_dirs_found: usize) -> AntigravityInstallation
                     has_backup: false,
                     localized: false,
                     portal_installed: false,
-                    cache_dirs_found,
+                    cache_dirs_found: count,
                     notes: vec!["检测到 Linux 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记。".into()],
-                };
-            }
+            })
+        });
+        if let Some(first) = copies.next() {
+            return (first, copies.collect());
         }
     }
+    (detect_other_installation(count), Vec::new())
+}
 
+fn detect_other_installation(cache_dirs_found: usize) -> AntigravityInstallation {
     #[cfg(target_os = "macos")]
     if let Some(app) = select_macos_antigravity_app(
         std::iter::once(PathBuf::from("/Applications"))

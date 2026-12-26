@@ -518,6 +518,149 @@ fn lock_and_last_process_check_block_before_any_deletion() {
 }
 
 #[test]
+fn zero_exit_cancellation_preserves_program_and_all_follow_up_data() {
+    for (app, relative, cache) in [
+        (
+            TargetApp::Claude,
+            "AnthropicClaude/Update.exe",
+            "Claude/logs/old.log",
+        ),
+        (
+            TargetApp::Antigravity,
+            "Programs/Antigravity/Uninstall Antigravity.exe",
+            "antigravity-updater/old.zip",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let dirs = make_host_dirs(&base);
+        let coord = coordinator(&base);
+        let backend = FakeBackend {
+            cancel_with_success: true,
+            ..Default::default()
+        };
+        let probe = StaticProbe(vec![]);
+        let local = dirs.local_app_data.as_ref().unwrap();
+        let binary = local.join(relative);
+        let cache = local.join(cache);
+        seed(&binary, b"MZ");
+        seed(&cache, b"retain");
+        let sel = uninstall();
+        let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+        let report = coord
+            .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+            .unwrap();
+        assert_eq!(report.failed_items.len(), 1);
+        assert_eq!(report.freed_bytes, 0);
+        assert!(report.removed_items.is_empty());
+        assert!(binary.is_file() && cache.is_file());
+    }
+}
+
+#[test]
+fn antigravity_native_selection_binds_one_physical_root_and_preserves_shared_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let local = dirs.local_app_data.as_ref().unwrap();
+    let user = local.join("Programs/Antigravity");
+    let system = base.join("Program Files/Antigravity");
+    let cache = local.join("antigravity-updater/old.zip");
+    seed(&cache, b"retain");
+    for root in [&user, &system] {
+        seed(&root.join("Uninstall Antigravity.exe"), b"MZ");
+        dirs.detected_install_roots.push(root.clone());
+        let (_, state) = coord.shared_state.install_dir_for(root).unwrap();
+        seed(&state.join("backups/stock"), b"backup");
+        dirs.l2_state_dirs.push(state);
+    }
+    let app = TargetApp::Antigravity;
+    let all = coord.preview_deep_clean_with_deps(app, &uninstall(), &dirs, &backend, &probe);
+    let groups: Vec<_> = all
+        .items
+        .iter()
+        .filter(|i| i.kind == DeepCleanItemKind::NativeUninstaller)
+        .collect();
+    assert_eq!(groups.len(), 2);
+    assert_ne!(groups[0].body_group, groups[1].body_group);
+    let selected = groups
+        .iter()
+        .find(|i| Path::new(&i.target).starts_with(&system))
+        .unwrap();
+    let sel = DeepCleanSelection {
+        selected_l1_targets: Some(vec![selected.body_group.clone().unwrap()]),
+        ..uninstall()
+    };
+    let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+    assert!(plan
+        .items
+        .iter()
+        .all(|i| !i.will_remove || i.category <= DeepCleanCategory::L2ToolState));
+    let result = coord
+        .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+        .unwrap();
+    assert!(result.failed_items.is_empty(), "{:?}", result.failed_items);
+    assert!(!system.exists() && user.is_dir() && cache.is_file());
+    assert!(dirs.l2_state_dirs[0].join("backups/stock").is_file());
+    assert!(!dirs.l2_state_dirs[1].join("backups/stock").exists());
+}
+
+#[test]
+fn running_survivor_does_not_block_an_unrelated_native_uninstall() {
+    struct Survivor(PathBuf);
+    impl ProcessProbe for Survivor {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            Ok(vec!["Antigravity.exe".into()])
+        }
+        fn list_active_processes(
+            &self,
+        ) -> Result<Vec<crate::process_guard::ActiveProcessInfo>, String> {
+            Ok(vec![crate::process_guard::ActiveProcessInfo {
+                name: "Antigravity.exe".into(),
+                executable_path: Some(self.0.clone()),
+            }])
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let backend = FakeBackend::default();
+    let user = dirs
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("Programs/Antigravity");
+    let system = base.join("Program Files/Antigravity");
+    for root in [&user, &system] {
+        seed(&root.join("Uninstall Antigravity.exe"), b"MZ");
+        dirs.detected_install_roots.push(root.clone());
+    }
+    let probe = Survivor(user.join("Antigravity.exe"));
+    let app = TargetApp::Antigravity;
+    let all = coord.preview_deep_clean_with_deps(app, &uninstall(), &dirs, &backend, &probe);
+    let selected = all
+        .items
+        .iter()
+        .find(|i| Path::new(&i.target).starts_with(&system))
+        .unwrap();
+    let sel = DeepCleanSelection {
+        selected_l1_targets: Some(vec![selected.body_group.clone().unwrap()]),
+        ..uninstall()
+    };
+    let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+    assert!(plan.running_processes.is_empty());
+    let report = coord
+        .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+        .unwrap();
+    assert!(report.failed_items.is_empty(), "{:?}", report.failed_items);
+    assert!(user.is_dir() && !system.exists());
+}
+
+#[test]
 fn failed_native_uninstall_keeps_app_and_all_follow_up_data() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = make_host_dirs(tmp.path());

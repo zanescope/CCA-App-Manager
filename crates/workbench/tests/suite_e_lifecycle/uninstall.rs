@@ -196,6 +196,62 @@ fn interrupted_deletion_must_still_be_authorized_for_the_current_home() {
 }
 
 #[test]
+fn non_l4_codex_home_is_already_locked_at_the_last_pre_delete_check() {
+    struct CompetingWriter<'a> {
+        shared: &'a SharedStateRoot,
+        home: &'a Path,
+        checks: std::cell::Cell<u32>,
+    }
+    impl ProcessProbe for CompetingWriter<'_> {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            let previous = self.checks.get();
+            self.checks.set(previous + 1);
+            if previous > 0 {
+                assert!(
+                    matches!(
+                        self.shared
+                            .try_acquire_lock(self.home, "other", "race", "config-edit"),
+                        Err(tx_engine::TxError::TargetLocked { .. })
+                    ),
+                    "a concurrent profile writer could acquire CODEX_HOME during deletion"
+                );
+            }
+            Ok(Vec::new())
+        }
+    }
+    for include_l2_tool_state in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (coord, id, profile, dest) = uninstall_fixture(&base, "app");
+        let selection = UninstallSelection {
+            include_l2_tool_state,
+            ..Default::default()
+        };
+        let plan = coord
+            .preview_managed_uninstall(&id, &selection, &[], &[])
+            .unwrap();
+        let competitor = CompetingWriter {
+            shared: &coord.shared_state,
+            home: &profile,
+            checks: 0.into(),
+        };
+        coord
+            .execute_managed_uninstall(&id, &plan, &selection, &[], &[], &competitor)
+            .unwrap();
+        assert!(competitor.checks.get() >= 2);
+        assert!(!dest.exists());
+        assert_eq!(
+            fs::read(profile.join("config.toml")).unwrap(),
+            b"# preserved\n"
+        );
+        assert!(coord
+            .shared_state
+            .try_acquire_lock(&profile, "other", "after", "config-edit")
+            .is_ok());
+    }
+}
+
+#[test]
 fn client_restarted_after_preflight_blocks_locked_uninstall() {
     struct Restarting(std::cell::Cell<bool>);
     impl ProcessProbe for Restarting {

@@ -697,7 +697,7 @@ fn finalize_uninstall_tx(
     path_store: Option<&dyn PathEnvStore>,
     path_lock: Option<&TargetLockGuard>,
     audit_sink: &dyn AuditSink,
-    post_audit_hook: Option<&dyn Fn() -> Result<()>>,
+    post_audit_hook: impl FnOnce() -> Result<()>,
     fault: UninstallFault,
 ) -> Result<UninstallExecutionReport> {
     if fault == UninstallFault::BeforeDeleteAfterJournal {
@@ -792,9 +792,7 @@ fn finalize_uninstall_tx(
     // P1-C: Execute workbench post-audit finalization (portable unregistration + conditional
     // shared Codex `localeOverride` revert) BEFORE removing `ManagedInstallRecord` and marker!
     if !jrn.post_hook_completed {
-        if let Some(hook) = post_audit_hook {
-            hook()?;
-        }
+        post_audit_hook()?;
         jrn.post_hook_completed = true;
         write_atomic_json(marker, &jrn, &format!("uninst-{}", jrn.tx_id))?;
     }
@@ -818,10 +816,11 @@ fn finalize_uninstall_tx(
     })
 }
 
-fn acquire_l4_deletion_locks(
+fn acquire_uninstall_locks(
     shared: &SharedStateRoot,
     plan: &UninstallPlan,
     include_path: bool,
+    hook_root: Option<&Path>,
     tx_id: &str,
     flavor_id: &str,
 ) -> Result<(TargetLockGuard, Vec<TargetLockGuard>)> {
@@ -834,6 +833,9 @@ fn acquire_l4_deletion_locks(
     );
     if include_path {
         resources.push(crate::cli_manager::path_lock_resource(shared));
+    }
+    if let Some(root) = hook_root {
+        resources.push(root.to_owned());
     }
     let mut guards = shared.acquire_ordered_locks(&resources, flavor_id, tx_id, "uninstall")?;
     let (_, target) = tx_engine::canonical_install_root_id(&plan.install_root)?;
@@ -936,6 +938,40 @@ pub fn execute_uninstall_plan_with_hooks(
     post_audit_hook: Option<&dyn Fn() -> Result<()>>,
     fault: UninstallFault,
 ) -> Result<UninstallExecutionReport> {
+    execute_uninstall_plan_with_shared_hook(
+        shared,
+        plan,
+        selection,
+        path_store,
+        native_driver,
+        tx_id,
+        flavor_id,
+        audit_sink,
+        pre_delete_guard,
+        None,
+        |_| post_audit_hook.map_or(Ok(()), |hook| hook()),
+        fault,
+    )
+}
+
+/// A finalizer can also need a preserved resource, e.g. the profile holding
+/// a locale field. Include it in the initial ordered lock set on fresh and
+/// resumed uninstalls. The hook never acquires a second copy of a held lock.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_uninstall_plan_with_shared_hook(
+    shared: &SharedStateRoot,
+    plan: &UninstallPlan,
+    selection: &UninstallSelection,
+    path_store: Option<&dyn PathEnvStore>,
+    native_driver: Option<&dyn NativeInstallerDriver>,
+    tx_id: &str,
+    flavor_id: &str,
+    audit_sink: &dyn AuditSink,
+    pre_delete_guard: Option<&dyn Fn() -> Result<()>>,
+    hook_root: Option<&Path>,
+    post_audit_hook: impl FnOnce(Option<&mut TargetLockGuard>) -> Result<()>,
+    fault: UninstallFault,
+) -> Result<UninstallExecutionReport> {
     validate_id(tx_id)?;
     if selection.include_l4_user_data && !selection.confirm_l4_data_loss {
         return Err(InstallerError::L4ConfirmationRequired);
@@ -943,8 +979,31 @@ pub fn execute_uninstall_plan_with_hooks(
 
     // Acquire the complete preview set, then recheck the plan digest and
     // ownership under these guards for both replay and a fresh operation.
-    let (lock, resources) =
-        acquire_l4_deletion_locks(shared, plan, path_store.is_some(), tx_id, flavor_id)?;
+    let (lock, mut resources) = acquire_uninstall_locks(
+        shared,
+        plan,
+        path_store.is_some(),
+        hook_root,
+        tx_id,
+        flavor_id,
+    )?;
+    let mut hook_lock = if let Some(root) = hook_root {
+        let (_, id) = tx_engine::canonical_install_root_id(root)?;
+        if lock.root_id() == id {
+            // The installation lock owns this resource. The hook only
+            // receives a distinct guard when there is a separate profile.
+            None
+        } else {
+            let index = resources
+                .iter()
+                .position(|held| held.root_id() == id)
+                .ok_or_else(|| InstallerError::UnsafePath("共享目录在加锁期间发生变化。".into()))?;
+            Some(resources.remove(index))
+        }
+    } else {
+        None
+    };
+    let post_audit_hook = || post_audit_hook(hook_lock.as_mut());
     let path_lock = if path_store.is_some() {
         let (_, key) =
             tx_engine::canonical_install_root_id(&crate::cli_manager::path_lock_resource(shared))?;

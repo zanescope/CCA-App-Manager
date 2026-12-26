@@ -731,7 +731,10 @@ impl SystemTraceBackend for RealSystemTraceBackend {
             use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let script = format!("Remove-AppxPackage -Package '{full_name}' -ErrorAction Stop");
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; Remove-AppxPackage -Package '{full_name}' -ErrorAction Stop; \
+                 if (Get-AppxPackage -ErrorAction Stop | Where-Object {{ $_.PackageFullName -eq '{full_name}' }}) {{ exit 1 }}"
+            );
             let output = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -767,6 +770,7 @@ impl SystemTraceBackend for RealSystemTraceBackend {
 
     fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError> {
         use std::process::{Command, Stdio};
+        tx_engine::checked_path(path)?;
         if !path.is_file() || fs_guard::is_symlink_or_reparse(path).unwrap_or(true) {
             return Err(WorkbenchError::precondition(format!(
                 "官方卸载程序不存在或为符号链接：{}",

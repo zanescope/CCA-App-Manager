@@ -333,6 +333,30 @@ test("DeepCleanSection renders dual modes, protected summary, json scrub badge, 
   assert.equal(maskedHtml.includes("C:\\Users\\demo"), false);
 });
 
+test("Antigravity active system and user copies remain distinct on Windows and Linux", () => {
+  for (const [os, system, user] of [
+    ["windows", "C:/Program Files/Antigravity", "C:/Users/DEMO/Programs/Antigravity"],
+    ["linux", "/opt/Antigravity", "/home/DEMO/.local/opt/Antigravity"],
+  ]) {
+    const scan = {
+      os,
+      antigravity: { detected: true, installRoot: system, appVersion: "2.42",
+        installKind: os === "windows" ? "windows-system" : "linux-portable" },
+      antigravityInstallOptions: [
+        { installRoot: user, label: "用户版", appVersion: "2.42", active: false },
+        { installRoot: system, label: "系统版", appVersion: "2.42", active: true },
+      ],
+    };
+    const bodies = discoverClientBodies("antigravity", scan, [], true);
+    assert.equal(bodies.length, 2);
+    assert.ok(bodies.every(b => b.groupId !== "official" && !b.label.includes("DEMO")));
+    assert.equal(defaultSelectedL1Targets(bodies, "all-desktop").length, 2);
+    assert.deepEqual(defaultSelectedL1Targets(bodies, "active-only"),
+      [`native:${os === "windows" ? system.toLowerCase() : system}`]);
+    assert.equal(bodies.find(b => !b.isActive).path, user);
+  }
+});
+
 test("discoverClientBodies and defaultSelectedL1Targets pick active body for toggle and all desktop bodies excluding CLI for full uninstall", () => {
   const scan = {
     os: "windows",

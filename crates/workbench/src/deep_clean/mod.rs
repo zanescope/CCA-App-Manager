@@ -99,9 +99,8 @@ pub struct DeepCleanSelection {
     /// Mandatory explicit second-confirmation flag whenever `include_l4_user_data == true`.
     pub confirm_l4_data_loss: bool,
     /// Optional explicit allowlist of L1 app-body group IDs (e.g. `"official"`, `"store-msix"`,
-    /// `"portable:<norm-path>"`, `"cli"`). When omitted (`None`), all discovered L1 bodies are
-    /// selected when `mode == UninstallAndClean && include_l1_app_body`, except on
-    /// macOS which always requires explicit per-installation identities.
+    /// `"native:<path>"`, `"portable:<norm-path>"`, `"cli"`). Legacy clients may omit it for
+    /// a single desktop installation. CLI and macOS always require explicit identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub selected_l1_targets: Option<Vec<String>>,
@@ -117,7 +116,7 @@ impl DeepCleanSelection {
             self.selected_l1_targets.as_ref().map(|items| {
                 let mut cleaned: Vec<String> = items
                     .iter()
-                    .map(|s| s.trim().to_ascii_lowercase())
+                    .map(|s| body_group_key(s))
                     .filter(|s| !s.is_empty())
                     .collect();
                 cleaned.sort();
@@ -153,9 +152,9 @@ impl DeepCleanSelection {
                     return false;
                 }
                 match &self.selected_l1_targets {
-                    None => true,
+                    None => body_group != Some("cli"),
                     Some(allowed) => body_group.is_some_and(|group| {
-                        let needle = group.trim().to_ascii_lowercase();
+                        let needle = body_group_key(group);
                         allowed.iter().any(|entry| entry == &needle)
                     }),
                 }
@@ -244,6 +243,14 @@ fn app_name(app: TargetApp) -> &'static str {
     }
 }
 
+fn body_group_key(group: &str) -> String {
+    if cfg!(unix) && group.starts_with("native:/") {
+        group.to_owned()
+    } else {
+        group.trim().to_ascii_lowercase()
+    }
+}
+
 fn normalized_key(target: &str) -> String {
     let stripped = if let Some(unc) = target.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
@@ -309,16 +316,19 @@ struct PlanDigestInput<'a> {
     app: TargetApp,
     selection: &'a DeepCleanSelection,
     items: Vec<(DeepCleanCategory, DeepCleanItemKind, String, bool, u64)>,
+    uninstallers: &'a std::collections::BTreeMap<String, String>,
 }
 
 fn compute_plan_digest(
     app: TargetApp,
     selection: &DeepCleanSelection,
     items: &[DeepCleanPlanItem],
+    uninstallers: &std::collections::BTreeMap<String, String>,
 ) -> String {
     let input = PlanDigestInput {
         app,
         selection,
+        uninstallers,
         items: items
             .iter()
             .map(|i| {
@@ -340,12 +350,26 @@ struct PlannedInternal {
     plan: DeepCleanPlan,
     fs_candidates: Vec<DiscoveredFsCandidate>,
     process_error: Option<WorkbenchError>,
+    uninstallers: std::collections::BTreeMap<String, String>,
+}
+
+fn desktop_root(item: &DeepCleanPlanItem) -> Option<&Path> {
+    if item.category != DeepCleanCategory::L1AppBody || item.body_group.as_deref() == Some("cli") {
+        return None;
+    }
+    let path = Path::new(&item.target);
+    match item.kind {
+        DeepCleanItemKind::NativeUninstaller => path.parent(),
+        DeepCleanItemKind::Directory => Some(path),
+        _ => None,
+    }
 }
 
 fn check_processes(
     app: TargetApp,
     dirs: &HostDirs,
     probe: &dyn ProcessProbe,
+    items: &[DeepCleanPlanItem],
 ) -> ProcessCheckReport {
     let name = app_name(app);
     let active = match probe.list_active_processes() {
@@ -359,6 +383,23 @@ fn check_processes(
             }
         }
     };
+    let scoped = items.iter().filter(|item| item.will_remove).all(|item| {
+        item.category == DeepCleanCategory::L2ToolState || desktop_root(item).is_some()
+    });
+    if scoped && !dirs.is_macos() {
+        let mut selected = items
+            .iter()
+            .filter(|item| item.will_remove)
+            .filter_map(desktop_root)
+            .map(|root| evaluate_running_processes_for_target(name, Some(root), None, &active));
+        if let Some(first) = selected.next() {
+            return if first.blocking {
+                first
+            } else {
+                selected.find(|report| report.blocking).unwrap_or(first)
+            };
+        }
+    }
     let global = evaluate_running_processes_for_target(name, None, None, &active);
     if global.blocking {
         return global;
@@ -380,8 +421,6 @@ fn build_deep_clean_plan_internal(
     probe: &dyn ProcessProbe,
 ) -> PlannedInternal {
     let effective = selection.normalized_for_preview();
-    let proc_report = check_processes(app, dirs, probe);
-
     let fs_candidates = discover_filesystem_candidates(app, dirs);
     let (msix_pkgs, hkcu_keys, credentials) = if dirs.is_macos() {
         (Vec::new(), Vec::new(), Vec::new())
@@ -504,8 +543,8 @@ fn build_deep_clean_plan_internal(
                 items.iter().any(|item| {
                     item.will_remove
                         && item.category == DeepCleanCategory::L1AppBody
-                        && item.kind == DeepCleanItemKind::Directory
-                        && path_contains_or_equals(Path::new(&item.target), root)
+                        && desktop_root(item)
+                            .is_some_and(|physical| path_contains_or_equals(physical, root))
                 })
             })
             .filter_map(|root| shared.install_dir_for(root).ok().map(|(_, state)| state))
@@ -538,6 +577,10 @@ fn build_deep_clean_plan_internal(
                 item.will_remove = false;
                 protected_shared_bindings = true;
             }
+            if item.category > DeepCleanCategory::L2ToolState && item.will_remove {
+                item.will_remove = false;
+                item.detail = "保留其他桌面副本共用的缓存、登录状态和个人配置。".into();
+            }
         }
         if !has_removing_desktop_body {
             advisories.insert(
@@ -564,12 +607,45 @@ fn build_deep_clean_plan_internal(
         {
             advisories.insert(
                 1,
-                "当前仅卸载部分版本，但同时勾选了缓存、登录态、凭据或个人数据；这些目录由同客户端各版本共享，清理后保留版本也会受影响。"
+                "本次仅卸载部分版本。共用的缓存、登录态、凭据和个人数据已保留，如需清理请单独预览。"
                     .into(),
             );
         }
     }
 
+    if effective.include_l1_app_body && !dirs.is_macos() {
+        let remove_cli = items
+            .iter()
+            .any(|i| i.will_remove && i.body_group.as_deref() == Some("cli"));
+        for item in items
+            .iter_mut()
+            .filter(|item| item.will_remove && item.category > DeepCleanCategory::L2ToolState)
+        {
+            let path = Path::new(&item.target);
+            let independent = match app {
+                TargetApp::Antigravity => dirs
+                    .roaming_app_data
+                    .as_ref()
+                    .is_some_and(|dir| path.starts_with(dir.join("Antigravity IDE"))),
+                TargetApp::Claude if !remove_cli => dirs.home_dir.as_ref().is_some_and(|home| {
+                    path.starts_with(home.join(".claude"))
+                        || path.starts_with(home.join(".cache/claude"))
+                        || path.starts_with(home.join(".local/state/claude"))
+                        || path
+                            .strip_prefix(home)
+                            .ok()
+                            .and_then(|relative| relative.to_str())
+                            .is_some_and(|name| name.starts_with(".claude.json"))
+                }),
+                _ => false,
+            };
+            if independent {
+                item.will_remove = false;
+                item.detail = "保留独立 CLI 或 IDE 的配置与用户数据。".into();
+            }
+        }
+    }
+    let proc_report = check_processes(app, dirs, probe, &items);
     items.sort_by(|a, b| {
         a.category
             .cmp(&b.category)
@@ -586,9 +662,61 @@ fn build_deep_clean_plan_internal(
     let total_discovered_bytes = compute_deduped_bytes(&items, false);
     let total_remove_bytes = compute_deduped_bytes(&items, true);
     let remove_item_count = items.iter().filter(|i| i.will_remove).count();
-    let plan_digest = compute_plan_digest(app, &effective, &items);
+    let mut uninstallers = std::collections::BTreeMap::new();
+    for item in items
+        .iter()
+        .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::NativeUninstaller)
+    {
+        let hash = tx_engine::file_sha256_hex(Path::new(&item.target)).unwrap_or_default();
+        uninstallers.insert(item.target.clone(), hash);
+    }
+    let plan_digest = compute_plan_digest(app, &effective, &items, &uninstallers);
     let protected_items = collect_protected_summaries(app, dirs, &effective);
     let mut blockers = safety::conflicts(app, dirs, &effective, &items);
+    if uninstallers.values().any(String::is_empty) {
+        blockers.push("无法核验卸载程序，请确认文件可读后重新扫描。".into());
+    }
+    if effective.include_l1_app_body && !dirs.is_macos() {
+        let desktop_groups: HashSet<_> = items
+            .iter()
+            .filter(|item| item.category == DeepCleanCategory::L1AppBody)
+            .filter_map(|item| item.body_group.as_deref())
+            .filter(|id| *id != "cli")
+            .collect();
+        if effective
+            .selected_l1_targets
+            .as_ref()
+            .is_some_and(|selected| {
+                selected.is_empty()
+                    || selected.iter().any(|id| {
+                        !items.iter().any(|item| {
+                            item.category == DeepCleanCategory::L1AppBody
+                                && item.will_remove
+                                && item.body_group.as_deref() == Some(id.as_str())
+                        })
+                    })
+            })
+            || (effective.selected_l1_targets.is_none() && desktop_groups.len() > 1)
+        {
+            blockers.push("请按当前扫描结果逐项选择要卸载的应用副本。".into());
+        }
+        for item in items
+            .iter()
+            .filter(|item| item.will_remove && item.category == DeepCleanCategory::L1AppBody)
+        {
+            if item.kind == DeepCleanItemKind::Directory
+                && item
+                    .body_group
+                    .as_deref()
+                    .is_some_and(|group| group.starts_with("native:"))
+            {
+                let path = Path::new(&item.target);
+                if path.starts_with("/opt") || path.starts_with("/usr") || cfg!(windows) {
+                    blockers.push("该安装目录没有可核对的卸载程序，请通过系统应用设置或包管理器卸载后重新扫描。".into());
+                }
+            }
+        }
+    }
     // An interrupted managed uninstall must be resumed through its original
     // plan, even after the app directory itself has already disappeared.
     let mut interrupted_install_id = None;
@@ -638,6 +766,7 @@ fn build_deep_clean_plan_internal(
     };
 
     PlannedInternal {
+        uninstallers,
         plan,
         fs_candidates,
         process_error: proc_report.into_blocking_error(),
@@ -962,10 +1091,12 @@ impl OperationCoordinator {
                 }
             }
             TargetApp::Antigravity => {
-                let det = adapter_antigravity::detect_antigravity_installation();
-                if let Some(root) = det.install_root {
-                    detected_roots.push(PathBuf::from(root));
-                }
+                let (first, others) = adapter_antigravity::detect_antigravity_installations();
+                detected_roots.extend(
+                    std::iter::once(first)
+                        .chain(others)
+                        .filter_map(|copy| copy.install_root.map(PathBuf::from)),
+                );
             }
         }
 
@@ -1070,7 +1201,7 @@ impl OperationCoordinator {
         let tx_id = next_tx_id("deep-clean");
         let phase_guard =
             self.operation_tracker
-                .enter("deep-clean", &tx_id, OperationPhase::Preparing);
+                .try_enter("deep-clean", &tx_id, OperationPhase::Preparing)?;
         phase_guard.checkpoint()?;
 
         if selection.include_l4_user_data && !selection.confirm_l4_data_loss {
@@ -1080,8 +1211,8 @@ impl OperationCoordinator {
             ));
         }
 
-        let proc_report = check_processes(app, dirs, probe);
-        if let Some(blocked) = proc_report.into_blocking_error() {
+        let preflight = build_deep_clean_plan_internal(app, selection, dirs, backend, probe);
+        if let Some(blocked) = preflight.process_error {
             return Err(blocked);
         }
 
@@ -1089,12 +1220,15 @@ impl OperationCoordinator {
             .shared_state
             .base_dir()
             .join(format!("deep-clean-{}", app_name(app)));
-        let _lock = self.shared_state.try_acquire_lock(
-            &lock_key_path,
-            &self.flavor_id,
-            &tx_id,
-            "deep-clean",
-        )?;
+        let lock_app = || {
+            self.shared_state.try_acquire_lock(
+                &lock_key_path,
+                &self.flavor_id,
+                &tx_id,
+                "deep-clean",
+            )
+        };
+        let lock = lock_app()?;
 
         let live = build_deep_clean_plan_internal(app, selection, dirs, backend, probe);
         if let Some(err) = live.process_error {
@@ -1115,8 +1249,10 @@ impl OperationCoordinator {
             ));
         }
 
-        let _target_locks = safety::lock_targets(self, dirs, &live.plan, &tx_id)?;
-        if let Some(err) = check_processes(app, dirs, probe).into_blocking_error() {
+        let lock_targets = || safety::lock_targets(self, dirs, &live.plan, &tx_id);
+        let mut held_locks = Some((lock, lock_targets()?));
+        if let Some(err) = check_processes(app, dirs, probe, &live.plan.items).into_blocking_error()
+        {
             return Err(err);
         }
         phase_guard.transition(OperationPhase::Committing)?;
@@ -1143,7 +1279,9 @@ impl OperationCoordinator {
                 .iter()
                 .filter(|i| i.will_remove && i.category == DeepCleanCategory::L1AppBody)
             {
-                let result = match check_processes(app, dirs, probe).into_blocking_error() {
+                let result = match check_processes(app, dirs, probe, &live.plan.items)
+                    .into_blocking_error()
+                {
                     Some(err) => Err(err),
                     None => macos::move_to_trash(app, dirs, item, backend),
                 };
@@ -1206,7 +1344,30 @@ impl OperationCoordinator {
             if !failed_items.is_empty() {
                 break;
             }
-            match backend.run_native_uninstaller(Path::new(&item.target), &args) {
+            let path = Path::new(&item.target);
+            let root = path
+                .parent()
+                .ok_or_else(|| WorkbenchError::precondition("卸载程序目录无效。"))?;
+            tx_engine::checked_path(path)?;
+            if !live.uninstallers.get(&item.target).is_some_and(|digest| {
+                tx_engine::file_sha256_hex(path).is_ok_and(|hash| &hash == digest)
+            }) {
+                return Err(WorkbenchError::precondition("卸载程序已变更，请重新预览。"));
+            }
+            // UAC and interactive vendor wizards must never run while a local
+            // filesystem lock is held. Re-enter the same guarded set afterwards.
+            drop(held_locks.take());
+            let result = backend.run_native_uninstaller(path, &args);
+            held_locks = Some((lock_app()?, lock_targets()?));
+            match result.and_then(|()| {
+                tx_engine::checked_path(root)?;
+                match fs::symlink_metadata(root) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(WorkbenchError::precondition(
+                        "卸载向导已退出，但程序目录仍存在或无法确认。可能已取消，已保留备份和用户数据。",
+                    )),
+                }
+            }) {
                 Ok(()) => {
                     launched_uninstallers.push(item.target.clone());
                     if let Some(ref g) = item.body_group {
@@ -1232,7 +1393,22 @@ impl OperationCoordinator {
             if !failed_items.is_empty() {
                 break;
             }
-            match backend.remove_msix_package(app, &item.target) {
+            drop(held_locks.take());
+            let result = backend.remove_msix_package(app, &item.target);
+            held_locks = Some((lock_app()?, lock_targets()?));
+            match result.and_then(|()| {
+                if backend
+                    .list_msix_packages(app)
+                    .iter()
+                    .any(|pkg| pkg.target.eq_ignore_ascii_case(&item.target))
+                {
+                    Err(WorkbenchError::precondition(
+                        "系统仍登记该安装包，已停止后续清理。",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }) {
                 Ok(()) => {
                     launched_uninstallers.push(format!("msix:{}", item.target));
                     if let Some(ref g) = item.body_group {
@@ -1252,11 +1428,53 @@ impl OperationCoordinator {
         // Never fall back to recursive deletion after a cancelled/failed uninstaller.
         // An external uninstaller can also start the app again while we wait for it.
         if failed_items.is_empty() && !launched_uninstallers.is_empty() {
-            if let Some(err) = check_processes(app, dirs, probe).into_blocking_error() {
+            if let Some(err) =
+                check_processes(app, dirs, probe, &live.plan.items).into_blocking_error()
+            {
                 failed_items.push(DeepCleanFailure {
                     target: app_name(app).into(),
                     kind: DeepCleanItemKind::NativeUninstaller,
                     reason: err.message,
+                });
+            }
+        }
+        if failed_items.is_empty() && !launched_uninstallers.is_empty() {
+            // An OS wizard runs outside our file locks. A newly installed copy
+            // or a changed cleanup target must never inherit an earlier consent.
+            let refreshed;
+            let current = if dirs.from_system {
+                refreshed = self.collect_host_dirs_for_app(app)?;
+                &refreshed
+            } else {
+                dirs
+            };
+            let after = build_deep_clean_plan_internal(app, selection, current, backend, probe);
+            let changed = after.plan.items.iter().any(|now| {
+                (now.category == DeepCleanCategory::L1AppBody || now.will_remove)
+                    && !live.plan.items.iter().any(|before| {
+                        now.target == before.target
+                            && now.kind == before.kind
+                            && now.body_group == before.body_group
+                            && (!now.will_remove
+                                || (before.will_remove && before.bytes == now.bytes))
+                    })
+            });
+            // A vanished selected root is no reason to broaden the process
+            // guard to the surviving copy. Keep the reviewed physical scope.
+            if changed
+                || check_processes(app, current, probe, &live.plan.items).blocking
+                || !safety::conflicts(
+                    app,
+                    current,
+                    &live.plan.effective_selection,
+                    &live.plan.items,
+                )
+                .is_empty()
+            {
+                failed_items.push(DeepCleanFailure {
+                    target: app_name(app).into(),
+                    kind: DeepCleanItemKind::NativeUninstaller,
+                    reason: "卸载期间安装副本、运行状态或清理范围已变更，请重新预览。".into(),
                 });
             }
         }
@@ -1313,6 +1531,15 @@ impl OperationCoordinator {
             .iter()
             .filter(|i| i.will_remove && is_filesystem_kind(i.kind))
             .filter(|i| !(dirs.is_macos() && i.category == DeepCleanCategory::L1AppBody))
+            // A vendor-owned root was already confirmed absent. Never
+            // recursively remove a replacement that appears after that check.
+            .filter(|i| {
+                !(i.category == DeepCleanCategory::L1AppBody
+                    && live
+                        .uninstallers
+                        .keys()
+                        .any(|exe| Path::new(exe).parent() == Some(Path::new(&i.target))))
+            })
             .collect();
         fs_items.sort_by_key(|a| std::cmp::Reverse(a.target.len()));
 
@@ -1519,6 +1746,7 @@ impl OperationCoordinator {
             }
         }
 
+        drop(held_locks);
         let preserved_l4_count = live
             .plan
             .items
@@ -1620,6 +1848,7 @@ mod tests {
         msix: Mutex<Vec<SystemTraceEntry>>,
         ran_uninstallers: Mutex<Vec<(PathBuf, Vec<String>)>>,
         reject_uninstaller: bool,
+        cancel_with_success: bool,
     }
 
     impl SystemTraceBackend for FakeBackend {
@@ -1664,6 +1893,12 @@ mod tests {
                 path.to_path_buf(),
                 args.iter().map(|s| (*s).to_string()).collect(),
             ));
+            if !self.cancel_with_success {
+                // Simulate the official uninstaller removing this fixture.
+                // Never run a host binary or recursively delete a supplied path.
+                fs::remove_file(path)?;
+                fs::remove_dir(path.parent().unwrap())?;
+            }
             Ok(())
         }
         fn inspect_advisories(&self, _: TargetApp) -> Vec<String> {
@@ -1683,6 +1918,7 @@ mod tests {
         fs::create_dir_all(&desktop).unwrap();
         fs::create_dir_all(&start_menu).unwrap();
         HostDirs {
+            from_system: false,
             home_dir: Some(home),
             roaming_app_data: Some(roaming),
             local_app_data: Some(local),

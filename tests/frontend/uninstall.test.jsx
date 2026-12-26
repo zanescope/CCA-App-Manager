@@ -15,6 +15,22 @@ import {
 import { InstallationPage } from "../../src/features/lifecycle/InstallationPage";
 import { ManagedUninstallSection } from "../../src/features/lifecycle/ManagedUninstallSection";
 
+test("system installer records cannot enter the managed portable uninstall flow", () => {
+  for (const os of ["windows", "linux"]) {
+    const lifecycle = {
+      scan: { os },
+      managedInstalls: [
+        { appId: "antigravity", installId: "native", installMethod: "native-installer", installRoot: "/opt/Antigravity" },
+      ],
+      selectedUninstallId: "native",
+      uninstallSelection: DEFAULT_UNINSTALL_SELECTION,
+    };
+    const html = renderToStaticMarkup(<ManagedUninstallSection lifecycle={lifecycle} privacyMode />);
+    assert.match(html, /卸载与清理/);
+    assert.doesNotMatch(html, /预览卸载清单|确认卸载|native-installer/);
+  }
+});
+
 test("macOS never sends native or bundle records to the managed recursive uninstaller", () => {
   const lifecycle = {
     scan: { os: "macos" },

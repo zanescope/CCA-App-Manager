@@ -6,10 +6,11 @@
 use std::path::{Path, PathBuf};
 
 use installer::{
-    build_uninstall_plan, execute_uninstall_plan_with_hooks, get_managed_install,
-    import_local_package_controlled, list_managed_installs, path_contains_or_equals,
-    upsert_managed_install, verify_managed_install_binding, CatalogAppKind, DirPublishFault,
-    DirPublishOutcome, InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
+    build_uninstall_plan, get_managed_install, import_local_package_controlled,
+    list_managed_installs, path_contains_or_equals,
+    uninstall::execute_uninstall_plan_with_shared_hook, upsert_managed_install,
+    verify_managed_install_binding, CatalogAppKind, DirPublishFault, DirPublishOutcome,
+    InstallerError, InstallerKind, ManagedInstallRecord, ManifestProvenance,
     UninstallExecutionReport, UninstallFault, UninstallPlan, UninstallSelection, UninstallTier,
 };
 
@@ -177,13 +178,15 @@ impl OperationCoordinator {
                 .join("portable-staging.json")
                 .is_file())
             || lock.install_state_dir().join("dir-publish.json").is_file();
-        let _recovery_phase_guard = has_pending_marker.then(|| {
-            self.operation_tracker.enter(
-                format!("{app}-publish-recovery"),
-                lock.owner().tx_id.clone(),
-                OperationPhase::Committing,
-            )
-        });
+        let _recovery_phase_guard = has_pending_marker
+            .then(|| {
+                self.operation_tracker.try_enter(
+                    format!("{app}-publish-recovery"),
+                    lock.owner().tx_id.clone(),
+                    OperationPhase::Committing,
+                )
+            })
+            .transpose()?;
         let mut recovered_any = false;
         let mut refreshed_target: Option<InstallTargetFiles> = None;
         let codex_sig_verifier = (app == "codex").then(|| self.signature_verifier_for("codex"));
@@ -358,6 +361,17 @@ impl OperationCoordinator {
             {
                 return Err(WorkbenchError::precondition(
                     "请在“卸载与清理”中按应用副本移到废纸篓。无法识别的应用请在 Finder 中处理。",
+                ));
+            }
+            if rec.install_method == InstallerKind::NativeInstaller
+                && !installer::inspect_pending_uninstall_plan(
+                    &self.shared_state,
+                    &rec.install_root,
+                )?
+                .is_some_and(|(plan, _)| plan.install_id == rec.install_id)
+            {
+                return Err(WorkbenchError::precondition(
+                    "系统安装版请在“卸载与清理”中选择对应的安装目录，再核对官方卸载结果。",
                 ));
             }
             return Ok(Some((rec.clone(), false)));
@@ -794,7 +808,7 @@ impl OperationCoordinator {
             return Err(WorkbenchError::new(ErrorCode::PreconditionFailed, "目标安装状态、版本或所选层级自上次预览以来已发生变化（或与尚未完成的历史卸载事务不一致），请重新预览卸载清单后再确认。"));
         }
         // P2-3: Only block on coexisting installations under L1/L3/L4 when files have NOT already
-        // been deleted (`!live_plan.files_already_deleted`); inside `execute_uninstall_plan_with_hooks`,
+        // been deleted (`!live_plan.files_already_deleted`); inside `execute_uninstall_plan_with_shared_hook`,
         // `pre_delete_guard` is likewise invoked strictly when `!existing.files_deleted`!
         if !live_plan.files_already_deleted {
             self.validate_uninstall_targets(&record, &live_plan, &caches, &user_data)?;
@@ -838,7 +852,19 @@ impl OperationCoordinator {
         // revert strictly inside the `post_audit_hook` (AFTER audit commits and BEFORE
         // `ManagedInstallRecord` and `uninstall-tx.json` are deleted), so crashes here remain
         // 100% retryable with exact single `app-uninstall` audit!
-        let post_audit_hook = || -> installer::Result<()> {
+        // A non-L4 uninstall may still need to replay the shared locale WAL
+        // even when another copy exists or L2 is disabled. Resolve the actual
+        // profile before deleting anything, not during the post-audit hook.
+        let shared_home = if record.app_id == "codex" && !selection.include_l4_user_data {
+            self.codex_config_path
+                .as_deref()
+                .map(|cfg| self.path_guard.validate_allowed(cfg))
+                .transpose()?
+                .and_then(|path| path.parent().map(Path::to_owned))
+        } else {
+            None
+        };
+        let post_audit_hook = |cfg_lock: Option<&mut TargetLockGuard>| -> installer::Result<()> {
             self.remove_registered_portable_installation(&record.app_id, &record.install_root)
                 .map_err(|e| InstallerError::Hook(Box::new(e)))?;
             self.path_guard
@@ -865,7 +891,7 @@ impl OperationCoordinator {
                     tx_engine::fault_injection::with(locale_revert_crash_point, || {
                         self.try_revert_codex_locale_on_l2_uninstall(
                             &record.install_root,
-                            &tx_id,
+                            cfg_lock,
                             probe,
                         )
                     })
@@ -876,7 +902,7 @@ impl OperationCoordinator {
                     // `uninstall-locale-revert` WAL under shared `CODEX_HOME`!
                     self.reconcile_interrupted_uninstall_locale_revert(
                         &record.install_root,
-                        &tx_id,
+                        cfg_lock,
                         probe,
                     )
                     .map_err(|e| InstallerError::Hook(Box::new(e)))?;
@@ -890,7 +916,7 @@ impl OperationCoordinator {
         }
 
         phase_guard.transition(OperationPhase::Committing)?;
-        let report = execute_uninstall_plan_with_hooks(
+        let report = execute_uninstall_plan_with_shared_hook(
             &self.shared_state,
             expected_plan,
             selection,
@@ -900,7 +926,8 @@ impl OperationCoordinator {
             &self.flavor_id,
             &self.audit_store,
             Some(&pre_delete_guard),
-            Some(&post_audit_hook),
+            shared_home.as_deref(),
+            post_audit_hook,
             fault,
         )?;
         phase_guard.transition(OperationPhase::Finishing)?;
@@ -921,7 +948,7 @@ impl OperationCoordinator {
     fn reconcile_interrupted_uninstall_locale_revert(
         &self,
         uninstall_root: &Path,
-        tx_id: &str,
+        cfg_lock: Option<&mut TargetLockGuard>,
         probe: &dyn ProcessProbe,
     ) -> Result<(), WorkbenchError> {
         let Some(raw_cfg) = self.codex_config_path.as_ref() else {
@@ -936,24 +963,28 @@ impl OperationCoordinator {
         if self.same_lock_bucket(cfg_parent, uninstall_root) {
             return Ok(());
         }
-        let mut cfg_lock = self.shared_state.try_acquire_lock(
-            cfg_parent,
-            &self.flavor_id,
-            tx_id,
-            "uninstall-locale-reconcile",
-        )?;
+        let cfg_lock = Self::held_uninstall_profile(cfg_parent, cfg_lock)?;
         cfg_lock.allow_external_file(&cfg_path)?;
         cfg_lock.allow_external_file(&patch_path)?;
         let _ =
-            self.reconcile_shared_codex_config_wal_under_lock(&cfg_lock, None, true, Some(probe))?;
-        drop(cfg_lock);
+            self.reconcile_shared_codex_config_wal_under_lock(cfg_lock, None, true, Some(probe))?;
         Ok(())
+    }
+
+    fn held_uninstall_profile<'a>(
+        parent: &Path,
+        guard: Option<&'a mut TargetLockGuard>,
+    ) -> Result<&'a mut TargetLockGuard, WorkbenchError> {
+        let (_, id) = tx_engine::canonical_install_root_id(parent)?;
+        guard
+            .filter(|held| held.root_id() == id)
+            .ok_or_else(|| WorkbenchError::precondition("共享配置目录与卸载锁不一致，请重新预览。"))
     }
 
     fn try_revert_codex_locale_on_l2_uninstall(
         &self,
         uninstall_root: &Path,
-        tx_id: &str,
+        cfg_lock: Option<&mut TargetLockGuard>,
         probe: &dyn ProcessProbe,
     ) -> Result<(), WorkbenchError> {
         let Some(raw_cfg) = self.codex_config_path.as_ref() else {
@@ -968,17 +999,12 @@ impl OperationCoordinator {
         if self.same_lock_bucket(cfg_parent, uninstall_root) {
             return Ok(());
         }
-        let mut cfg_lock = self.shared_state.try_acquire_lock(
-            cfg_parent,
-            &self.flavor_id,
-            tx_id,
-            "uninstall-locale-revert",
-        )?;
+        let cfg_lock = Self::held_uninstall_profile(cfg_parent, cfg_lock)?;
         cfg_lock.allow_external_file(&cfg_path)?;
         cfg_lock.allow_external_file(&patch_path)?;
 
         let _ =
-            self.reconcile_shared_codex_config_wal_under_lock(&cfg_lock, None, true, Some(probe))?;
+            self.reconcile_shared_codex_config_wal_under_lock(cfg_lock, None, true, Some(probe))?;
 
         if cfg_lock
             .install_state_dir()
@@ -1043,9 +1069,8 @@ impl OperationCoordinator {
                 &writes,
             )
             .note("卸载最后一个 Codex 副本时原子撤销 config.toml 语言设置并清理首次基线记录")
-            .execute(&cfg_lock, &self.audit_store)?;
+            .execute(cfg_lock, &self.audit_store)?;
         }
-        drop(cfg_lock);
         Ok(())
     }
 

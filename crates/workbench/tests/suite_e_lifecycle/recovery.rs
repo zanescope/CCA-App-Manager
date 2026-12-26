@@ -809,6 +809,36 @@ fn p1_reverse_order_publish_recovery_rejects_install_id_rebind_and_preserves_a_a
         b_marker_bytes_before = fs::read(&b_marker_path).unwrap();
         b_asar_bytes_before = fs::read(dest_b.join("resources").join("app.asar")).unwrap();
 
+        // A new manager must refuse this second installation before it writes a byte.
+        let attempt = || {
+            coord.install_or_update_codex_portable_from_archive(
+                &zip_a,
+                &dest_a,
+                &CodexArchiveInstallOptions {
+                    install_id: Some("shared-id".into()),
+                    auto_relocalize: false,
+                    ..CodexArchiveInstallOptions::default()
+                },
+                &ConservativeDefaultSignatureVerifier,
+                &probe,
+            )
+        };
+        assert_eq!(
+            attempt().unwrap_err().code,
+            workbench::ErrorCode::InstallIdConflict
+        );
+        assert!(!dest_a.exists());
+        assert!(coord.list_managed_installations().unwrap().is_empty());
+        assert_eq!(fs::read(&b_marker_path).unwrap(), b_marker_bytes_before);
+
+        // Model an upgrade from the historical format by keeping the original
+        // journal and setting the new index aside in this isolated fixture only.
+        let reservation = shared_dir.join(format!(
+            "publish-{}.json",
+            tx_engine::sha256_hex(b"shared-id")
+        ));
+        fs::rename(reservation, base.join("post-upgrade-reservation.json")).unwrap();
+
         // 2. A 1.0 installs at a DIFFERENT root `dest_a` using the SAME explicit `install_id = "shared-id"`.
         coord
             .install_or_update_codex_portable_from_archive(
