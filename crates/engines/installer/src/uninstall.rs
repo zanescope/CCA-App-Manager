@@ -351,15 +351,21 @@ fn measure_path_bytes_no_follow(path: &Path) -> u64 {
 }
 
 fn verify_removal_target(path: &Path) -> Result<()> {
-    // Keep the transaction path error for invalid roots and the installer error for linked members.
-    if tx_engine::checked_path(path)?.parent().is_none() {
+    // Traversal is a malformed transaction target. A link anywhere along an
+    // otherwise valid absolute path is an unsafe installer removal candidate.
+    let physical = tx_engine::checked_path(path).map_err(|err| {
+        if path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            tree_error(err)
+        } else {
+            InstallerError::Tx(err)
+        }
+    })?;
+    if physical.parent().is_none() {
         return Err(InstallerError::UnsafePath(path.display().to_string()));
-    }
-    // checked_path only inspects the nearest existing ancestor. An existing
-    // cache directory can still be reached through an NTFS junction above it.
-    #[cfg(windows)]
-    if let Some(volume) = path.ancestors().last() {
-        crate::paths::reject_symlink_chain_within(volume, path)?;
     }
     tx_engine::ensure_tree_has_no_links(path).map_err(tree_error)
 }
