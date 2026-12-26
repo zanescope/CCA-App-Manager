@@ -346,6 +346,8 @@ fn desktop_handoff_rechecks_only_the_pinned_product_and_never_relaunches() {
         .unwrap();
     let journal = state.join("native-intent.json");
     let original = fs::read(&journal).unwrap();
+    assert!(installer::native_installer::pending_desktop_handoff(&shared, "codex").unwrap());
+    assert_eq!(fs::read(&journal).unwrap(), original);
     let mut foreign: serde_json::Value = serde_json::from_slice(&original).unwrap();
     foreign["productId"] = "claude".into();
     fs::write(&journal, serde_json::to_vec(&foreign).unwrap()).unwrap();
@@ -355,6 +357,26 @@ fn desktop_handoff_rechecks_only_the_pinned_product_and_never_relaunches() {
         })
     };
     assert!(recheck(Some("2.0")).is_err());
+    let mut bound: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    bound["targetRootId"] = sha256_hex(b"selected-bundle").into();
+    let scoped = serde_json::to_vec(&bound).unwrap();
+    fs::write(&journal, &scoped).unwrap();
+    assert_eq!(recheck(Some("2.0")).unwrap(), None);
+    assert_eq!(fs::read(&journal).unwrap(), scoped);
+    let different = sha256_hex(b"a-different-bundle");
+    assert_eq!(
+        installer::native_installer::reconcile_desktop_handoff_for_root(
+            &shared,
+            "codex",
+            "unlocked",
+            &audit,
+            Some(&different),
+            || panic!("wrong root must not be queried")
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(fs::read(&journal).unwrap(), scoped);
     fs::write(&journal, &original).unwrap();
     for observed in [None, Some("1.0"), Some("3.0")] {
         assert_eq!(recheck(observed).unwrap(), None);
@@ -536,6 +558,7 @@ fn p2_a_sync_rollback_leftover_marker_and_p2_b_completed_native_intent_reconcile
         schema_version: 1,
         tx_id: "native-done-1".into(),
         previous_version: None,
+        target_root_id: None,
         install_id: "claude-p2b".into(),
         app_id: "claude".into(),
         product_id: product_id.into(),

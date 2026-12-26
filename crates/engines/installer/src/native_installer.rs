@@ -44,6 +44,11 @@ pub trait NativeInstallerDriver {
     fn interactive_handoff(&self) -> bool {
         false
     }
+    /// Only the Mac driver can identify the physical bundle before an upgrade.
+    /// First installs and product-wide installers have no prior bundle.
+    fn target_root_id(&self) -> Option<&str> {
+        None
+    }
     fn query_installed_version(&self, product_id: &str) -> Result<Option<String>>;
     fn run_installer(
         &self,
@@ -75,6 +80,8 @@ pub struct NativeInstallerIntent {
     /// no such evidence, so they keep their conservative recovery behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root_id: Option<String>,
     pub installer_sha256: String,
     pub provenance: ManifestProvenance,
     pub state: NativeIntentState,
@@ -100,6 +107,15 @@ fn intent_file_path(lock: &TargetLockGuard) -> PathBuf {
 
 fn product_lock_anchor(shared: &SharedStateRoot, product_id: &str) -> PathBuf {
     shared.base_dir().join("native-products").join(product_id)
+}
+
+/// Scan-only projection. A pending handoff never creates a product lock or
+/// completes a registration until the user confirms the selected copy.
+pub fn pending_desktop_handoff(shared: &SharedStateRoot, client: &str) -> Result<bool> {
+    validate_id(client)?;
+    let (_, state) = shared.install_dir_for(&product_lock_anchor(shared, client))?;
+    let path = tx_engine::checked_path(&state.join("native-intent.json"))?;
+    Ok(path.try_exists()?)
 }
 
 /// A desktop handoff tracks a product, not a particular copy of its bundle.
@@ -149,6 +165,17 @@ pub fn reconcile_desktop_handoff(
     audit: &dyn AuditSink,
     observe: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<Option<String>> {
+    reconcile_desktop_handoff_for_root(shared, client, flavor_id, audit, None, observe)
+}
+
+pub fn reconcile_desktop_handoff_for_root(
+    shared: &SharedStateRoot,
+    client: &str,
+    flavor_id: &str,
+    audit: &dyn AuditSink,
+    target_root_id: Option<&str>,
+    observe: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
     validate_id(client)?;
     let anchor = product_lock_anchor(shared, client);
     let (_, state) = shared.install_dir_for(&anchor)?;
@@ -167,6 +194,13 @@ pub fn reconcile_desktop_handoff(
         return Ok(None);
     }
     let mut intent = read_intent(&path, &format!("{client}-native"), client, client)?;
+    if intent
+        .target_root_id
+        .as_deref()
+        .is_some_and(|expected| Some(expected) != target_root_id)
+    {
+        return Ok(None);
+    }
     if !matches!(&intent.provenance, ManifestProvenance::TrustedPinnedDigest { manifest_sha256, .. }
         if tx_engine::is_sha256_hex(manifest_sha256))
     {
@@ -218,6 +252,10 @@ fn read_intent(
         || prev.app_id != app_id
         || prev.install_id != install_id
         || !tx_engine::is_sha256_hex(&prev.installer_sha256)
+        || prev
+            .target_root_id
+            .as_deref()
+            .is_some_and(|id| !tx_engine::is_sha256_hex(id))
         || compare_dotted_versions(&prev.expected_version, &prev.expected_version).is_none()
     {
         return Err(InstallerError::ManualReviewRequired(
@@ -311,6 +349,15 @@ pub fn run_or_reconcile_native_installer(
     //    already deleted after a crash, query the OS version before touching `installer_path`!
     if intent_path.try_exists()? {
         let mut prev = read_intent(&intent_path, install_id, app_id, product_id)?;
+        if prev
+            .target_root_id
+            .as_deref()
+            .is_some_and(|id| Some(id) != driver.target_root_id())
+        {
+            return Err(InstallerError::ManualReviewRequired(
+                "上次安装针对另一份应用包，请先切换回该副本并核对安装结果。".into(),
+            ));
+        }
         if matches!(
             prev.state,
             NativeIntentState::Pending | NativeIntentState::NeedsManualReview
@@ -449,6 +496,7 @@ pub fn run_or_reconcile_native_installer(
         app_id: app_id.to_string(),
         product_id: product_id.to_string(),
         expected_version: expected_version.to_string(),
+        target_root_id: driver.target_root_id().map(str::to_owned),
         previous_version: if driver.interactive_handoff() {
             before.clone()
         } else {
