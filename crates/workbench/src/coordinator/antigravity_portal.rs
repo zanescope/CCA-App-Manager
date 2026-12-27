@@ -852,6 +852,7 @@ mod tests {
             haiku_model: None,
             subagent_model: None,
             wire_protocol: Some("openai".into()),
+            context_window: None,
         };
 
         if !cfg!(windows) {

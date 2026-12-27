@@ -84,6 +84,104 @@ test('legacy Antigravity gateway balance pins only a verified HTTPS TUN pair', a
   assert.equal(selected.length, valid);
 });
 
+test('managed catalogs rank generations before vendors without changing identities or key order',()=>{
+  const {modelSections,orderedModels}=require('../crates/adapters/shared/portal-main-helpers.cjs');
+  const vendors={
+    codex:['gpt','claude','gemini'],
+    claude:['claude','gpt','gemini'],
+    antigravity:['gemini','claude','gpt'],
+  };
+  const latest={
+    gpt:['gpt-6.10-astra','gpt-6.2-sol'],
+    claude:['claude-fable-5-2','claude-opus-5-6','claude-haiku-4-5'],
+    gemini:['gemini-4-carbon','gemini-4-hydrogen'],
+  };
+  const history={
+    gpt:['gpt-6.9-astra','gpt-5-mini'],
+    claude:['claude-opus-5-6[1m]','claude-opus-5-6-20261212','claude-opus-4-7'],
+    gemini:['gemini-3.1-pro'],
+  };
+  const ids=[...Object.values(latest).flat(),...Object.values(history).flat()].reverse();
+  for (const mixed of [false,true]) {
+    const rows=Object.freeze(ids.map(id=>Object.freeze({id,key:mixed?'single':id.split('-')[0]})));
+    for (const [client,order] of Object.entries(vendors)) {
+      const sections=modelSections(rows,client);
+      for (const [name,expected] of Object.entries({latest,history})) {
+        assert.deepEqual(sections[name].map(r=>r.id),order.flatMap(v=>expected[v]));
+      }
+      const sorted=orderedModels(rows,client);
+      assert.equal(new Set(sorted).size,rows.length);
+      assert.ok(sorted.every(r=>rows.includes(r)));
+    }
+    assert.deepEqual(rows.map(r=>r.id),ids);
+  }
+  const added=ids.concat('gpt-6.11-astra','claude-opus-5-7','gemini-4.1-carbon').map(id=>({id}));
+  const next=modelSections(added,'codex');
+  assert.equal(next.latest[0].id,'gpt-6.11-astra');
+  for (const id of ['gpt-6.10-astra','claude-opus-5-6','gemini-4-carbon'])
+    assert.ok(next.history.some(r=>r.id===id));
+});
+
+test('AGY keeps effort tiers on their own credential after selecting another group and reopening',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-tier-groups-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const gatewayUrl='https://models.example.test/v1',keys=['fixture-gpt','fixture-gemini','fixture-claude'];
+  const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
+  const variants=base=>['medium','low','high'].map(level=>base+'-'+level);
+  const gpt=variants('gpt-6.3-astra'),claude=variants('claude-opus-5-5'),gemini='gemini-4-hydrogen';
+  // Overlap one exact ID, plus two distinct tiers of a model on different keys.
+  // Neither case may manufacture a cross-key submenu.
+  const data=[[...gpt,'gpt-6.2-sol-low'],[gemini,gpt[0]],['gpt-6.2-sol-high',...claude]];
+  const route={slot:'provider',gatewayUrl,wireProtocol:'openai',models:[gpt[0]],secretRef:'cca-ag-portal:gateway-api-key'};
+  const saved={gateway:{url:gatewayUrl,enabled:true,apiKey:keys[0]},models:{defaultModelId:gpt[0]}};
+  fs.writeFileSync(routeStatePath,JSON.stringify(route));
+  fs.writeFileSync(userConfigPath,JSON.stringify(saved));
+  const read=()=>JSON.parse(fs.readFileSync(userConfigPath,'utf8'));
+  function open() {
+    const frame={url:'http://127.0.0.1:4321/'}, handlers=new Map();
+    const electron={app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,
+      encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},ipcMain:{handle:(k,fn)=>handlers.set(k,fn)}};
+    const runtime=portalMain.createRuntime({electron,readSecret:()=>keys[0],isPrivacyHidden:()=>false,
+      config:{routeStatePath,userConfigPath,brandName:'Fixture',modelEndpoint:gatewayUrl+'/models'},
+      fetchModels:async (_,init)=>{
+        const index=keys.findIndex(k=>init.headers.Authorization==='Bearer '+k);
+        assert.notEqual(index,-1);
+        return Response.json({data:data[index].map(id=>({id}))});
+      }});
+    runtime.install();
+    const group=input=>handlers.get('cca:ag-portal:groups')({senderFrame:frame,sender:{mainFrame:frame}},input);
+    return {runtime,group};
+  }
+  let app=open();
+  await app.runtime.prepareModels();
+  let status=await app.group({op:'status'});
+  for (const key of keys.slice(1)) status=await app.group({op:'add',revision:status.revision,key});
+  assert.equal(status.choices.filter(m=>m.id===gpt[0]).length,1);
+  for (const [index,model,expected] of [
+    [2,claude[1],[...claude,'gpt-6.2-sol-high']],
+    [1,gemini,variants(gemini)],
+    [0,gpt[2],data[0]],
+  ]) {
+    const selected=await app.group({op:'select',revision:status.revision,model});
+    assert.equal(selected.preferred,model);
+    app=open();
+    const release=await app.runtime.prepareModels();
+    const env={};
+    app.runtime.applyLsEnv(env);
+    assert.equal(env.AGY_LLM_GATEWAY_API_KEY,keys[index]);
+    const {list,defaultModelId}=read().models;
+    assert.equal(defaultModelId,index===1?gemini+'-medium':model);
+    assert.deepEqual(list.map(r=>r.modelId),expected);
+    if (index!==1) {
+      assert.deepEqual(list.slice(0,3).map(r=>r.thinkingBudget),[8192,1024,24576]);
+      assert.doesNotMatch(list[3].displayName,/\((Low|High)\)$/);
+    }
+    await release();
+    assert.deepEqual(read(),saved);
+    status=await app.group({op:'status'});
+  }
+});
+
 test('Antigravity routes at LS launch, restores model metadata and never persists secondary credentials', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-groups-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -113,15 +211,16 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
           {id:'gemini-4.1-pro',context_length:128000},{id:'gemini-4-image'}]});
       }});
     runtime.install();
-    return {runtime,group:input=>handlers.get('cca:ag-portal:groups')({senderFrame:frame,sender:{mainFrame:frame}},input)};
+    return {runtime,frame,group:input=>handlers.get('cca:ag-portal:groups')({senderFrame:frame,sender:{mainFrame:frame}},input)};
   }
   const old=boot();
   await old.runtime.prepareModels();
   const status=await old.group({op:'status'});
   const added=await old.group({op:'add',revision:status.revision,key:secondary});
   assert.equal(added.choices.length,3);
-  assert.equal(added.choices[0].index,0);
-  assert.equal(added.choices[2].context,128000);
+  assert.deepEqual(added.choices.map(r=>r.id),['gemini-4.1-pro','gpt-6.3-astra','gemini-4-pro']);
+  assert.equal(added.choices.find(r=>r.id===route.models[0]).index,0);
+  assert.equal(added.choices[0].context,128000);
   const selected=await old.group({op:'select',revision:added.revision,model:'gemini-4-pro'});
   assert.equal(selected.preferred,'gemini-4-pro');
   assert.ok(!JSON.stringify(selected).includes(secondary));
@@ -132,55 +231,43 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
   const restore=await runtime.prepareModels();
   runtime.applyLsEnv(env);
   assert.equal(env.AGY_LLM_GATEWAY_API_KEY,secondary);
-  assert.equal(env.AGY_LLM_GATEWAY_MODELS,'gemini-4-pro,gemini-4.1-pro');
+  assert.equal(env.AGY_LLM_GATEWAY_MODELS,undefined);
   const staged=read();
+  assert.deepEqual(staged.models.list.map(r=>r.modelId),['gemini-4.1-pro','gemini-4-pro']);
+  assert.deepEqual(staged.models.list.map(r=>r.displayName),['Gemini 4.1 Pro','Gemini 4 Pro']);
   assert.equal(staged.models.defaultModelId,'gemini-4-pro');
-  assert.equal(staged.models.list[0].maxTokens,256000);
-  assert.equal(staged.models.list[0].maxOutputTokens,8192);
-  assert.equal(staged.models.list[0].supportsThinking,true);
-  assert.equal(staged.models.list[0].thinkingBudget,2048);
-  assert.equal(staged.models.list[1].maxTokens,128000);
+  assert.equal(staged.models.list[1].maxTokens,256000);
+  assert.equal(staged.models.list[1].maxOutputTokens,8192);
+  assert.equal(staged.models.list[1].supportsThinking,true);
+  assert.equal(staged.models.list[1].thinkingBudget,2048);
+  assert.equal(staged.models.list[0].maxTokens,128000);
   assert.ok(!fs.readdirSync(dir).some(name=>fs.readFileSync(path.join(dir,name),'utf8').includes(secondary)));
   staged.plugins.new=true;
-  fs.writeFileSync(userConfigPath,JSON.stringify(staged));
+  // The native service sorts object keys when writing unrelated settings.
+  fs.writeFileSync(userConfigPath,JSON.stringify(staged,(_,v)=>
+    v && typeof v==='object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
   restore();
   assert.deepEqual(read().models,config.models);
   assert.equal(read().plugins.new,true);
-  await t.test('same trajectory across native restarts, busy/size guards, credential rollback and relaunch',async t=>{
-    const history=[],methods=[],id='cascade-fixture',stamp='trajectory';
+  for(const change of [list=>list.reverse(),list=>{list[0].maxTokens=150000;},list=>{list[0].extra=true;}]){
+    const revert=await runtime.prepareModels();
+    runtime.applyLsEnv({});
+    const edited=read();
+    change(edited.models.list);
+    fs.writeFileSync(userConfigPath,JSON.stringify(edited));
+    revert();
+    assert.deepEqual(read(),edited);
+    fs.writeFileSync(userConfigPath,JSON.stringify({...config,plugins:{demo:true,new:true}}));
+  }
+  await t.test('AGY only reads context on a native model change, even without a host bridge',async t=>{
+    const methods=[],id='cascade-fixture',stamp='trajectory';
     const compactHint='上下文过长，请输入 / 选「压缩对话」';
     const newChatHint='上下文过长，请新建会话。';
     const compact=type=>({commands:[{info:{name:'compact',type}}]});
     let slashList=compact('SLASH_COMMAND_TYPE_SYSTEM');
-    let mode='ok',active,app,steps=13,used=45000,checkpoints=[12];
-    const start=async()=>{
-      const done=await app.runtime.prepareModels();
-      const env={};
-      try {
-        if (mode==='profile-race' && active===route.models[0]) {
-          hidden=true;
-          try { assert.throws(()=>app.runtime.applyLsEnv(env),/credential/); }
-          finally { hidden=false; }
-          assert.equal(env.AGY_LLM_GATEWAY_API_KEY,undefined);
-          mode='ok';
-          throw Error('blocked before launch');
-        }
-        app.runtime.applyLsEnv(env);
-        active=read().models.defaultModelId;
-        history.push([active,env.AGY_LLM_GATEWAY_API_KEY]);
-        if (mode==='fail' && active==='gemini-4-pro') throw Error('startup');
-      } finally { done?.(); }
-    };
-    const bridge={languageServer:{ccaRestartForRoute:start},hub:{
+    let mode='ok',steps=13,used=300000,checkpoints=[12],restarts=0;
+    const bridge={languageServer:{ccaRestartForRoute:()=>{restarts++;}},hub:{
       onlyWindow:()=>mode!=='windows',
-      singleWindow:()=>mode!=='windows',
-      view:async(_sender,conversation,previous,expected)=>{
-        assert.equal(conversation,id);
-        if (mode==='new-draft' && !previous && active==='gemini-4-pro') throw Error('busy');
-        const after=expected==='gemini-4-pro';
-        return {page:after&&mode==='old-page'?previous:'page-'+history.length,
-          model:after&&mode==='stale-picker'?route.models[0]:active};
-      },
       call:async(method,payload)=>{
         methods.push(method);
         if (method==='GetSlashCommands') {
@@ -188,183 +275,68 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
           if (slashList instanceof Error) throw slashList;
           return slashList;
         }
-        if (method==='GetAllCascadeTrajectories') return {trajectorySummaries:{
-          [id]:{trajectoryId:stamp,stepCount:mode==='missing'&&active==='gemini-4-pro'?8:steps,status:'CASCADE_RUN_STATUS_IDLE'},
-          another:{status:'CASCADE_RUN_STATUS_IDLE',hasActiveChildren:mode==='busy'||(mode==='new-task'&&active==='gemini-4-pro'),
-            backgroundTaskCount:mode==='terminal'?1:0,hasRunningSubagents:mode==='subagent'},
-        }};
         if (method==='StreamAgentStateUpdates') {
           assert.equal(payload.conversationId,id);
           assert.equal(payload.initialGeneratorMetadatasPageBounds.endIndexExclusive,0);
-          const lost=['lost-checkpoint','new-draft'].includes(mode)&&active==='gemini-4-pro';
           if (mode==='timeout') throw Error('timeout');
           return {conversationId:mode==='other'?'unrelated':id,trajectoryId:stamp,
             status:'CASCADE_RUN_STATUS_IDLE',fullyIdle:mode!=='running',openElsewhere:mode==='elsewhere',
-            mainTrajectoryUpdate:{stepsUpdate:{totalLength:steps,indices:[steps-1],steps:lost?[]:mode==='long-chat'?
+            mainTrajectoryUpdate:{stepsUpdate:{totalLength:steps,indices:[steps-1],steps:mode==='long-chat'?
               [{type:'CORTEX_STEP_TYPE_PLANNER_RESPONSE',status:'CORTEX_STEP_STATUS_DONE'}]:[{
               type:'CORTEX_STEP_TYPE_CHECKPOINT',
               status:({cancel:'CORTEX_STEP_STATUS_CANCELED',interrupted:'CORTEX_STEP_STATUS_INTERRUPTED',
                 error:'CORTEX_STEP_STATUS_ERROR'})[mode]??'CORTEX_STEP_STATUS_DONE',
               checkpoint:{modelSummarizationFailed:mode==='failed',usedFallbackSummary:mode==='fallback'},
             }]}},
-            compactionInfo:{compactedAtStepIndices:lost?[4]:checkpoints},
-            contextWindowUsage:mode==='unknown'?undefined:{estimatedTokensUsed:mode==='large'?300000:used,
+            compactionInfo:{compactedAtStepIndices:checkpoints},
+            contextWindowUsage:mode==='unknown'?undefined:{estimatedTokensUsed:used,
               maxContextTokens:1000000,lastStepIndex:mode==='long-chat'?steps-1:steps-2,
               estimatedAfterCompaction:mode!=='stale' && mode!=='long-chat'}};
         }
-        if (method==='LoadTrajectory') {assert.equal(payload.cascadeId,id);return {};}
-        if (method==='GetCascadeModelConfigData') return {clientModelConfigs:[{modelId:active,modelOrAlias:{model:'NEO'}}],
-          defaultOverrideModelConfig:{modelOrAlias:{model:mode==='wrong'&&active==='gemini-4-pro'?'OTHER':'NEO'}}};
         assert.fail(method);
       },
     }};
-    app=boot(bridge);
-    await start();
-    let revision=selected.revision;
-    const change=model=>app.group({op:'switch',model,revision,cascadeId:id});
-    const back=await change(route.models[0]);
-    assert.equal(back.switched,true,back.error);
-    revision=back.revision;
-    assert.deepEqual(history, [['gemini-4-pro',secondary],[route.models[0],primary]]);
-    for (mode of ['busy','windows','large','stale','cancel','failed','fallback','terminal','subagent','running',
-      'unknown','timeout','other','elsewhere']) {
-      await t.test('refuse before reload: '+mode,async()=>{
-        const before=methods.length;
-        const result=await change('gemini-4-pro');
-        assert.ok(result.error);
-        assert.equal(methods.slice(before).includes('GetSlashCommands'),mode==='large');
-        if (mode==='unknown') assert.match(result.error,/无法确认上下文用量/);
-        if (mode==='stale') assert.match(result.error,/等待原生/);
-        assert.equal(history.length,2);
-      });
-    }
-    for (mode of ['wrong','missing','fail','old-page','stale-picker','lost-checkpoint']) {
-      await t.test('restore original group: '+mode,async()=>{
-        assert.match((await change('gemini-4-pro')).error,/已恢复/);
-        assert.deepEqual(history.slice(-2),[['gemini-4-pro',secondary],[route.models[0],primary]]);
-      });
-    }
-    mode='profile-race';
-    const attempts=history.length;
-    assert.match((await change('gemini-4-pro')).error,/已恢复/);
-    assert.deepEqual(history.slice(attempts),[[route.models[0],primary]]);
-    for (const activity of ['new-task','new-draft']) {
-      await t.test('avoid second reload during '+activity,async()=>{
-        mode=activity;
-        const before=history.length;
-        assert.match((await change('gemini-4-pro')).error,/未确认/);
-        assert.deepEqual(history.slice(before),[['gemini-4-pro',secondary]]);
-        mode='ok';
-        app=boot(bridge);
-        await start();
-        assert.deepEqual(history.at(-1),[route.models[0],primary]);
-      });
-    }
-    const forward=await change('gemini-4-pro');
-    assert.ok(forward.switched,forward.error);
-    app=boot(bridge);
-    await start();
-    assert.deepEqual(history.at(-1),['gemini-4-pro',secondary]);
-    assert.deepEqual(read().models,config.models);
-    await t.test('native checkpoints across repeated key changes and cold starts',async()=>{
-      revision=forward.revision;
-      for (const [model,expected] of [[route.models[0],primary],['gemini-4.1-pro',secondary],
-        [route.models[0],primary],['gemini-4-pro',secondary]]) {
-        steps+=6;
-        checkpoints=[...checkpoints,steps-1];
-        const n=history.length;
-        mode='stale';
-        assert.match((await change(model)).error,/等待原生/);
-        assert.equal(history.length,n);
-        mode='ok';
-        used=model==='gemini-4.1-pro'?115201:54000;
-        if (used===115201) {
-          assert.equal((await change(model)).error,compactHint);
-          assert.equal(history.length,n);
-          used=115200;
-        }
-        const before=methods.length;
-        const switched=await change(model);
-        assert.ok(switched.switched,switched.error);
-        assert.ok(!methods.slice(before).includes('GetSlashCommands'));
-        revision=switched.revision;
-        app=boot(bridge);
-        await start();
-        assert.deepEqual(history.slice(n),[[model,expected],[model,expected]]);
-        assert.deepEqual(read().models,config.models);
-      }
-    });
-    for (const [model,limit] of [['gemini-4-pro',256000],['gemini-4.1-pro',128000]]) {
-      await t.test('1M to '+limit+' with 300K history waits for a native checkpoint before rebinding',async t=>{
-        const source=await change(route.models[0]);
-        assert.ok(source.switched,source.error);
-        revision=source.revision;
-        const starts=history.length;
-        methods.length=0;
-        steps+=8;
-        mode='long-chat';
+    const app=boot(bridge);
+    app.frame.url+='c/'+id;
+    const restore=await app.runtime.prepareModels();
+    const launch={};
+    app.runtime.applyLsEnv(launch);
+    const before=read();
+    const context=(model,extra={})=>app.group({op:'context',model,cascadeId:id,...extra});
+    assert.equal((await app.group({op:'status'})).activeGroup,undefined);
+    assert.match((await app.group({op:'switch',model:route.models[0],cascadeId:id,revision:selected.revision})).error,/原生模型/);
+    assert.equal(await context('unknown'),undefined);
+    assert.equal(await context('gemini-4-pro',{cascadeId:'another'}),undefined);
+    assert.deepEqual(methods,[]);
+    for (const [model,limit] of [['Gemini 4 Pro',256000],['gemini-4.1-pro',128000]]) {
+      await t.test('1M → '+limit+' with and without native compact',async()=>{
         used=300000;
-        const original=await app.group({op:'status'});
-        assert.equal(original.preferred,route.models[0]);
-        for (const [name,list,hint] of [
-          ['native',compact('SLASH_COMMAND_TYPE_SYSTEM'),compactHint],
-          ['same-name skill',compact('SLASH_COMMAND_TYPE_SKILL'),newChatHint],
-          ['no commands',{},newChatHint],
-          ['lookup timeout',Error('timeout'),newChatHint],
-          ['native numeric enum',compact(1),compactHint],
+        for (const [commands,expected] of [
+          [compact('SLASH_COMMAND_TYPE_SYSTEM'),compactHint],[compact(1),compactHint],
+          [compact('SLASH_COMMAND_TYPE_SKILL'),newChatHint],[{},newChatHint],[Error('timeout'),newChatHint],
         ]) {
-          await t.test('over limit: '+name,async()=>{
-            slashList=list;
-            const before=methods.length;
-            assert.equal((await change(model)).error,hint);
-            assert.deepEqual(methods.slice(before),['GetAllCascadeTrajectories','StreamAgentStateUpdates','GetSlashCommands']);
-            assert.equal(history.length,starts);
-            assert.deepEqual(history.at(-1),[route.models[0],primary]);
-            assert.deepEqual(await app.group({op:'status'}),original);
-          });
+          slashList=commands;
+          assert.equal(await context(model),expected);
         }
-        // Even a plausible low estimate must not authorize a handoff when the
-        // client's latest checkpoint failed, was interrupted or was canceled.
-        for (const outcome of ['cancel','interrupted','error','failed','fallback']) {
-          await t.test('retain original session and key after compact: '+outcome,async()=>{
-            mode=outcome;
-            used=45000;
-            steps++;
-            const before=methods.length;
-            assert.match((await change(model)).error,/压缩未成功/);
-            assert.deepEqual(methods.slice(before),['GetAllCascadeTrajectories','StreamAgentStateUpdates']);
-            assert.equal(history.length,starts);
-            assert.deepEqual(history.at(-1),[route.models[0],primary]);
-            assert.deepEqual(await app.group({op:'status'}),original);
-            assert.deepEqual(read().models,config.models);
-          });
-        }
-        used=300000;
-        // A checkpoint is supplied by the simulated client, never by a portal message.
-        checkpoints=[...checkpoints,steps];
-        steps++;
-        mode='stale';
-        assert.match((await change(model)).error,/等待原生/);
+        slashList=compact(1);
+        for (mode of ['timeout','windows','unknown','other','elsewhere','running','failed','fallback',
+          'stale','cancel','interrupted','error']) assert.equal(await context(model),undefined,mode);
+        mode='long-chat';
+        checkpoints=[];
+        assert.equal(await context(model),compactHint);
         mode='ok';
-        used=limit+1;
-        assert.equal((await change(model)).error,compactHint);
-        assert.equal(history.length,starts);
-        assert.deepEqual(history.at(-1),[route.models[0],primary]);
-        assert.ok(!methods.includes('LoadTrajectory'));
-        steps+=2;
-        checkpoints=[...checkpoints,steps-1];
-        used=45000;
-        const result=await change(model);
-        assert.ok(result.switched,result.error);
-        revision=result.revision;
-        assert.deepEqual(history.slice(starts),[[model,secondary]]);
-        assert.equal(methods.filter(m=>m==='LoadTrajectory').length,1);
-        assert.ok(!methods.includes('SendUserCascadeMessage'));
-        app=boot(bridge);
-        await start();
-        assert.deepEqual(history.at(-1),[model,secondary]);
+        checkpoints=[12];
+        used=limit*0.9;
+        assert.equal(await context(model),undefined);
+        used++;
+        assert.equal(await context(model),compactHint);
       });
     }
+    assert.deepEqual([...new Set(methods)],['StreamAgentStateUpdates','GetSlashCommands']);
+    assert.equal(restarts,0);
+    assert.equal(launch.AGY_LLM_GATEWAY_API_KEY,secondary);
+    assert.deepEqual(read(),before);
+    restore();
   });
   // A crash skips finally. The next launch restores the previous default,
   // including when discovery is no longer permitted.
@@ -378,7 +350,8 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
   const offline=boot();
   await offline.runtime.prepareModels();
   offline.runtime.applyLsEnv(env);
-  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,undefined);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,'blocked');
+  assert.equal(env.AGY_LLM_GATEWAY_URL,'http://127.0.0.1:0');
   assert.equal(env.AGY_LLM_GATEWAY_MODELS,undefined);
   const paused=await offline.group({op:'status'});
   assert.match(paused.notice,/原模型不可用/);
@@ -392,8 +365,8 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
   restoreRecovered();
   key='rotated';
   runtime.applyLsEnv(env);
-  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,key);
-  assert.equal(env.AGY_LLM_GATEWAY_MODELS,route.models[0]);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,'blocked');
+  assert.equal(env.AGY_LLM_GATEWAY_MODELS,undefined);
   key=primary;
   const done=await runtime.prepareModels();
   runtime.applyLsEnv(env);
@@ -402,6 +375,113 @@ test('Antigravity routes at LS launch, restores model metadata and never persist
   fs.writeFileSync(userConfigPath,JSON.stringify(custom));
   done();
   assert.deepEqual(read(),custom);
+  const conflict=boot();
+  const release=await conflict.runtime.prepareModels();
+  conflict.runtime.applyLsEnv(env);
+  assert.equal(env.AGY_LLM_GATEWAY_API_KEY,'blocked');
+  assert.equal(env.AGY_LLM_GATEWAY_URL,'http://127.0.0.1:0');
+  assert.equal(env.AGY_LLM_GATEWAY_MODELS,undefined);
+  await release({});
+  assert.deepEqual(read(),custom);
+});
+
+test('AGY keeps the overlay through native readiness, filters stale groups and derives only supported IDs',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-ready-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
+  const gatewayUrl='https://models.example.test/v1',token='mock-primary',model='gemini-4-hydrogen';
+  const read=()=>JSON.parse(fs.readFileSync(userConfigPath,'utf8'));
+  async function launch(protocol,rows,mode='ok') {
+    const saved={gateway:{url:gatewayUrl,enabled:true,apiKey:token,wireProtocol:protocol},models:{defaultModelId:model}};
+    fs.writeFileSync(userConfigPath,JSON.stringify(saved));
+    fs.writeFileSync(routeStatePath,JSON.stringify({slot:'provider',gatewayUrl,wireProtocol:protocol,
+      models:[model],secretRef:'cca-ag-portal:gateway-api-key'}));
+    let calls=0,stops=0;
+    const seen=[],handle={process:{}};
+    const app=portalMain.createRuntime({
+      config:{routeStatePath,userConfigPath,modelEndpoint:gatewayUrl+'/models'},
+      electron:{app:{getPath:()=>dir}},readSecret:()=>token,isPrivacyHidden:()=>false,
+      languageServer:{getLsProcess:()=>handle.process,killLanguageServer:async()=>{stops++;}},
+      fetchModels:async()=>Response.json({data:rows}),
+      hub:{async call(method){
+        assert.equal(method,'GetCascadeModelConfigData');
+        const list=read().models.list.map(r=>r.modelId);
+        seen.push(list);
+        if (++calls===1 && mode==='delayed') throw Error('starting');
+        const ids=[...list,'gemini-pro-orchestrator'];
+        if (mode==='stale' || (mode==='delayed' && calls===2)) ids.push('gpt-6.3-astra');
+        if (mode==='duplicate') ids[ids.length-2]=list[0];
+        return {clientModelConfigs:ids.map(modelId=>({modelId,modelOrAlias:{model:modelId}})),
+          defaultOverrideModelConfig:{modelOrAlias:{model:mode==='wrong'?list[1]:read().models.defaultModelId}}};
+      }},
+    });
+    const release=await app.prepareModels(),env={};
+    app.applyLsEnv(env);
+    assert.equal(env.AGY_LLM_GATEWAY_MODELS,undefined);
+    const ids=read().models.list.map(r=>r.modelId);
+    assert.equal(env.AGY_LLM_GATEWAY_API_KEY,token);
+    assert.equal(read().models.defaultModelId,ids.includes(model)?model:ids.includes(model+'-medium')?model+'-medium':model+'-high');
+    const names=new Map(read().models.list.map(r=>[r.modelId,r.displayName]));
+    if (mode==='one-key') {
+      for (const family of ['gpt-6.3-astra','claude-opus-5-5']) {
+        const tiers=read().models.list.filter(row=>row.modelId.startsWith(family+'-'));
+        assert.deepEqual(tiers.map(row=>row.thinkingBudget),[8192,1024,24576]);
+        assert.ok(tiers.every(row=>row.supportsThinking));
+        assert.ok(!names.has(family));
+      }
+      assert.equal(names.get('claude-sonnet-5-5'),'Claude Sonnet 5.5');
+      assert.equal(names.get('gpt-6.2-sol'),'GPT-6.2 Sol');
+      assert.equal(names.get('claude-opus-4-6-high'),'Claude Opus 4.6 High');
+      assert.equal(names.get('claude-opus-4-6-low'),'Claude Opus 4.6 Low');
+    }
+    if (names.has(model+'-medium')) assert.equal(names.get(model+'-medium'),'Gemini 4 Hydrogen (Medium)');
+    if (names.has('gpt-6.3-astra')) assert.equal(names.get('gpt-6.3-astra'),'GPT-6.3 Astra');
+    if (names.has('claude-opus-5-6')) {
+      assert.equal(names.get('claude-opus-5-6'),'Claude Opus 5.6');
+      assert.equal(names.get('claude-sonnet-5-5-low'),'Claude Sonnet 5.5 (Low)');
+      assert.equal(names.get('gpt-6.2-sol-high'),'GPT-6.2 Sol (High)');
+      const budgets=read().models.list.filter(r=>r.modelId.startsWith('gpt-6.2-sol-')).map(r=>r.thinkingBudget);
+      assert.deepEqual(budgets,[24576,1024,8192]);
+      assert.equal(names.get('gpt-6.1-sol-high'),'GPT-6.1 Sol High');
+      assert.equal(names.get('gpt-6.1-sol-low'),'GPT-6.1 Sol Low');
+      assert.equal(names.get('gpt-5-pro-high'),'GPT-5 Pro High');
+      assert.equal(names.get('gpt-5-pro-low'),'GPT-5 Pro Low');
+      for (const variant of read().models.list.filter(r=>/ \((Low|High)\)$/.test(r.displayName)))
+        assert.equal(variant.supportsThinking,true);
+    }
+    const failure=['stale','wrong','duplicate'].includes(mode);
+    if (failure) await assert.rejects(release(handle),/model/);
+    else await release(mode==='abort'?undefined:handle);
+    assert.equal(stops,Number(failure));
+    assert.equal(calls,failure?4:mode==='delayed'?3:mode==='abort'?0:1);
+    for (const list of seen) assert.deepEqual(list,ids);
+    assert.deepEqual(read(),saved);
+    assert.equal(fs.existsSync(path.join(dir,'cca-ag-startup-models.json')),false);
+    return ids;
+  }
+  const rows=[{id:model},{id:model+'-low'},{id:'gemini-4-carbon-high'},{id:'gemini-4-carbon'},
+    {id:'gemini-4-helium'},{id:'gemini-4-future'},{id:'gpt-6.3-astra'}];
+  const base=[model+'-medium',model+'-low',model+'-high'];
+  const extra=['gemini-4-carbon-medium','gemini-4-carbon-low','gemini-4-carbon-high','gemini-4-helium','gemini-4-future'];
+  assert.deepEqual(await launch('openai',rows,'delayed'),[...extra.slice(0,4),...base,extra[4],'gpt-6.3-astra']);
+  assert.deepEqual(await launch('genai',rows),[...extra.slice(0,4),...base,model+'-xhigh',extra[4]]);
+  assert.deepEqual(await launch('openai',[{id:model,reasoning_efforts:['high','xhigh']}]),[model+'-high']);
+  assert.deepEqual(await launch('genai',[{id:model,supports_thinking:false}]),[model]);
+  const advertised=['claude-opus-5-6','claude-sonnet-5-5-low','claude-sonnet-5-5-high',
+    'gpt-6.2-sol-high','gpt-6.2-sol-low','gpt-6.2-sol-medium','gpt-5-pro-high','gpt-5-pro-low',
+    'gpt-6.1-sol-high','gpt-6.1-sol-low'];
+  const mixed=advertised.map(id=>id==='gpt-5-pro-low'?{id,supports_thinking:false}:
+    id==='gpt-6.1-sol-high'?{id,max_output_tokens:8192}:{id});
+  assert.deepEqual(await launch('openai',[{id:model},...mixed]),[...base,...advertised.slice(0,6),
+    ...advertised.slice(8),...advertised.slice(6,8)]);
+  const singleKey=['gpt-6.3-astra','claude-opus-5-5'].flatMap(id=>
+    ['medium','low','high'].map(level=>({id:id+'-'+level})));
+  singleKey.push({id:'gpt-6.2-sol'},{id:'claude-sonnet-5-5',reasoning_efforts:['low','medium','high']},
+    {id:'claude-opus-4-6-high',max_output_tokens:8192},{id:'claude-opus-4-6-low'});
+  assert.deepEqual(await launch('openai',[{id:model},...singleKey],'one-key'),[...base,
+    ...[3,4,5,7,0,1,2,6,8,9].map(i=>singleKey[i].id)]);
+  for (const mode of ['stale','wrong','duplicate','abort'])
+    assert.deepEqual(await launch('openai',[{id:model}],mode),base);
 });
 
 test('Antigravity discovers only the active key’s chat models at native service start', async t => {
@@ -433,11 +513,12 @@ test('Antigravity discovers only the active key’s chat models at native servic
     };
   };
   const current = await start();
-  assert.equal(current(), 'claude-sonnet-5-6,gpt-6.4-astra,gemini-4-carbon');
+  const carbon='gemini-4-carbon-medium,gemini-4-carbon-low,gemini-4-carbon-high';
+  assert.equal(current(), 'claude-sonnet-5-6,'+carbon+',gpt-6.4-astra');
   assert.deepEqual(calls,[['https://models.example.test/v1/models','Bearer fixture-one','error']]);
   key = 'fixture-two';
   assert.equal(current(), 'claude-sonnet-5-6');
-  assert.equal((await start({wireProtocol:'genai',models:[]}))(), 'gemini-4-carbon');
+  assert.equal((await start({wireProtocol:'genai',models:[]}))(),carbon);
   assert.equal((await start({models:['gpt-5']}))(), 'gpt-5');
   key = 'offline';
   assert.equal((await start())(), 'claude-sonnet-5-6');
@@ -1021,7 +1102,7 @@ function fakeHub(ipc,sender,fetch) {
   const utils={getLocalHubWindows:()=>[{}],getHubWebContents:()=>sender};
   const create=new Function('require','module','fetch',source+';return localHub;')(
     name=>name==='./authBootstrap.js'?auth:name==='./utils.js'?utils:require(name),{},fetch);
-  return create(ipc);
+  return create();
 }
 
 test('AGY Hub snapshot decodes split Connect frames, aborts oversized/error frames and closes subscription',async()=>{
@@ -1053,33 +1134,37 @@ test('AGY Hub snapshot decodes split Connect frames, aborts oversized/error fram
   assert.equal(canceled,3);
 });
 
-test('AGY native picker confirmation ignores previous page, checks the visible conversation during reload and protects drafts',async t=>{
-  const ipc=new (require('node:events').EventEmitter)();
-  const frame={url:'http://127.0.0.1:52345/'};
-  let current;
-  const sender={mainFrame:frame,send:(channel,nonce)=>current.listeners.get(channel)({},nonce)};
-  const hub=fakeHub(ipc,sender,()=>assert.fail('unexpected request'));
-  const page=async(model,loading)=>{
-    const fixture=await preloadFixture(t,async()=>loading?{stale:true,switchProgress:{targetSlot:'provider'}}:
-      {ok:true,activeSlot:'provider'},null,null,(channel,data)=>ipc.emit(channel,{sender,senderFrame:frame},data));
-    const doc=fixture.window.document;
-    doc.body.innerHTML='<section data-testid="conversation-view" data-cascade-id="thread"><div data-testid="agent-input-box"><textarea></textarea>'+
-      '<span data-testid="model-selector-trigger-label">'+model+'<span> High</span></span></div></section>';
-    for(const el of doc.querySelectorAll('[data-testid]')) el.getClientRects=()=>[{}];
-    return fixture;
-  };
-  current=await page('gpt-5',false);
-  const original=await hub.view(sender,'thread');
-  assert.equal(original.model,'gpt-5');
-  const next=hub.view(sender,'thread',original.page,'gemini-4-pro');
-  current=await page('gemini-4-pro',true);
-  const result=await next;
-  assert.notEqual(result.page,original.page);
-  assert.equal(result.model,'gemini-4-pro');
-  await assert.rejects(hub.view(sender,'other'),/busy/);
-  current.window.document.querySelector('textarea').value='private draft';
-  await assert.rejects(hub.view(sender,'thread'),/busy/);
-  assert.equal(ipc.listenerCount('cca:ag-portal:view-result'),0);
+test('AGY observes native picker changes without drafts, messages or stale notices crossing conversations',async t=>{
+  const seen=[];
+  const hint='上下文过长，请新建会话。';
+  const {window,state}=await preloadFixture(t,async(channel,body)=>{
+    if (channel.endsWith('groups')) {seen.push(body);return hint;}
+    return {ok:true,managedModels:true,contextHints:true,activeSlot:'provider'};
+  });
+  const doc=window.document;
+  doc.body.innerHTML='<section data-testid="conversation-view" data-cascade-id="thread"><div data-testid="agent-input-box"><textarea>draft</textarea>'+
+    '<span data-testid="model-selector-trigger-label">GPT-6.2 Astra<span> High</span></span></div></section>';
+  for (const el of doc.querySelectorAll('[data-testid]')) el.getClientRects=()=>[{}];
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,250));
+  await settle();
+  assert.equal(seen.length,0);
+  const picker=doc.querySelector('[data-testid="model-selector-trigger-label"]');
+  picker.innerHTML='Gemini 4 Hydrogen<span> 中</span>';
+  await settle();
+  assert.deepEqual(structuredClone(seen),[{op:'context',cascadeId:'thread',model:'Gemini 4 Hydrogen',effort:'medium'}]);
+  assert.equal(state().noteText,hint);
+  assert.equal(doc.querySelector('textarea').value,'draft');
+  picker.innerHTML='Gemini 4 Hydrogen<span> 高</span>';
+  await settle();
+  assert.equal(seen.length,1);
+  picker.firstChild.data='Claude Opus 5.5';
+  await settle();
+  assert.equal(seen[1].model,'Claude Opus 5.5');
+  assert.equal(seen[1].effort,'high');
+  doc.querySelector('section').dataset.cascadeId='second';
+  await settle();
+  assert.notEqual(state().noteText,hint);
+  assert.equal(seen.length,2);
 });
 
 async function preloadFixture(t, invoke, clipboard, clock, send) {
@@ -1089,7 +1174,8 @@ async function preloadFixture(t, invoke, clipboard, clock, send) {
   clock?.install(window);
   let adapter, state;
   const listeners = new Map();
-  const source = fs.readFileSync(path.join(__dirname, '../crates/adapters/antigravity/src/portal/preload.js'), 'utf8');
+  const source = ['model-icons.js','preload.js'].map(file=>
+    fs.readFileSync(path.join(__dirname, '../crates/adapters/antigravity/src/portal',file), 'utf8')).join('\n');
   runPortalPreload(source, {
     window, document: window.document, navigator: { clipboard }, Date: clock || Date,
     ipcRenderer: { invoke, send, on: (channel, listener) => listeners.set(channel, listener) },
@@ -1099,6 +1185,29 @@ async function preloadFixture(t, invoke, clipboard, clock, send) {
   await new Promise(resolve => setImmediate(resolve));
   return { adapter, window, state: () => state, listeners };
 }
+
+test('AGY decorates only managed model labels and defers to native icons', async t=>{
+  for (const [activeSlot,managedModels] of [['provider',true],['official',false],['provider',false]]) {
+    const {window}=await preloadFixture(t,async()=>({ok:true,activeSlot,managedModels}));
+    const doc=window.document;
+    doc.body.innerHTML='<button><span data-testid="model-selector-trigger-label">GPT-6.2 Astra</span></button>'+
+      '<div role="menuitem"><span data-testid="model-selector-row-label">Claude Opus 5.5</span></div>'+
+      '<div role="menuitem"><img data-icon><span data-testid="model-selector-row-label">Gemini 4 Carbon</span></div>'+
+      '<p>GPT-6.2 Astra</p>';
+    const tagged=()=>[...doc.querySelectorAll('[data-cca-ag-icon]')].map(el=>el.dataset.ccaAgIcon);
+    await new Promise(resolve=>setTimeout(resolve,30));
+    assert.deepEqual(tagged(),managedModels?['gpt','claude']:[]);
+    if (!managedModels) continue;
+    const style=doc.head.querySelector('style').textContent;
+    assert.equal(style.match(/url\("data:image\//g).length,3);
+    assert.ok(!style.includes('https://'));
+    const trigger=doc.querySelector('button span');
+    trigger.textContent='Gemini 4 Hydrogen';
+    await new Promise(resolve=>setTimeout(resolve,30));
+    assert.deepEqual(tagged(),['gemini','claude']);
+    assert.equal(trigger.textContent,'Gemini 4 Hydrogen');
+  }
+});
 
 test('Antigravity can select a saved endpoint with a missing or rejected key and return to Official', async t => {
   for (const secret of [undefined, '', 'rejected-fixture']) {

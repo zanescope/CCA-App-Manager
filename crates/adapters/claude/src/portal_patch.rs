@@ -49,6 +49,20 @@ const PORTAL_MAIN_CJS: &str = concat!(
     include_str!("portal/main.cjs"),
 );
 mod model_hooks;
+// Keep the endpoint in the saved config for the key editor and future upgrades.
+// Never expose model routing or group management without all native hooks.
+fn portal_main(models: &model_hooks::ModelPlan) -> &'static [u8] {
+    if models.active {
+        PORTAL_MAIN_CJS.as_bytes()
+    } else {
+        concat!(
+            include_str!("../../shared/portal-main-helpers.cjs"),
+            "\n",
+            include_str!("portal/main.cjs"),
+        )
+        .as_bytes()
+    }
+}
 const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
 const MAIN_STUB: &[u8] = b"\"use strict\";\nmodule.exports = {};\n";
@@ -380,13 +394,14 @@ fn probe_archive(
     if main.is_empty() || main == MAIN_STUB || !launcher.contains("./cca-claude-portal-main.cjs") {
         return Err(damaged());
     }
+    let models = model_hooks::plan(parsed, model_hooks::enabled(&config))?;
     Ok(PluginProbe {
         installed,
         outdated: expected.as_ref().is_some_and(|wanted| wanted != &config)
             || launcher != next_launcher
             || preload != next_preload
-            || main != PORTAL_MAIN_CJS.as_bytes()
-            || !model_hooks::changes(parsed, model_hooks::enabled(&config))?.is_empty(),
+            || main != portal_main(&models)
+            || !models.edits.is_empty(),
     })
 }
 
@@ -525,11 +540,12 @@ fn plan_claude_portal_with(
         None
     };
 
-    let hooks = model_hooks::changes(&parsed, model_hooks::enabled(&validated))?;
-    let already_up_to_date = hooks.is_empty()
+    let hooks = model_hooks::plan(&parsed, model_hooks::enabled(&validated))?;
+    let main = portal_main(&hooks);
+    let already_up_to_date = hooks.edits.is_empty()
         && launcher_next == launcher_orig
         && preload_next == preload_orig
-        && existing_main_mod.as_deref() == Some(PORTAL_MAIN_CJS.as_bytes())
+        && existing_main_mod.as_deref() == Some(main)
         && existing_config.as_deref() == Some(config_bytes.as_slice());
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
@@ -537,7 +553,7 @@ fn plan_claude_portal_with(
         spec.replace_output(CLAUDE_LAUNCHER_ENTRY, launcher_next.into_bytes(), sink)?;
         spec.replace_output(CLAUDE_MAIN_VIEW_PRELOAD, preload_next.into_bytes(), sink)?;
 
-        let main_mod_payload = sink(PORTAL_MAIN_CJS.as_bytes().to_vec())?;
+        let main_mod_payload = sink(main.to_vec())?;
         if main_mod_exists {
             spec.replacements
                 .insert(CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(), main_mod_payload);
@@ -562,7 +578,7 @@ fn plan_claude_portal_with(
         CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(),
         CLAUDE_PORTAL_CONFIG_ENTRY.into(),
     ];
-    for (name, data) in hooks {
+    for (name, data) in hooks.edits {
         spec.replace_output(&name, data, sink)?;
         touched_entries.push(name);
     }
@@ -636,7 +652,7 @@ pub fn plan_claude_portal_strip_file(
             .as_deref()
             == Some(EMPTY_CONFIG);
 
-    let hooks = model_hooks::changes(&parsed, false)?;
+    let hooks = model_hooks::plan(&parsed, false)?.edits;
     let already_up_to_date = hooks.is_empty()
         && launcher_next == launcher_orig
         && preload_next == preload_orig
@@ -766,6 +782,45 @@ mod tests {
         assert_eq!(serde_json::to_value(config).unwrap(), json);
         json["validationProtocol"] = "unknown".into();
         assert!(validate_config(&read(json)).is_err());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn partial_host_keeps_panel_and_endpoint_without_model_runtime() {
+        let cfg: ClaudePortalConfig = serde_json::from_value(serde_json::json!({
+            "brandName":"Fixture", "allowModeRelaunch":true,
+            "modelEndpoint":"https://api.example.com/v1/models"
+        }))
+        .unwrap();
+        let original = mock_claude_18_asar();
+        let plan = build_claude_portal_patch_plan(&original, &cfg).unwrap();
+        let out = asar_core::patch_asar_with_spec(original, &plan.spec).unwrap();
+        let archive = asar_core::parse_asar_bytes(out.bytes).unwrap();
+        let main = archive
+            .read_entry_utf8(CLAUDE_PORTAL_MAIN_MODULE_ENTRY)
+            .unwrap();
+        assert!(!main.contains("const __ccaCreateClaudeModels ="));
+        assert!(main.contains("cca-claude-portal:edit-key"));
+        assert_eq!(
+            probe_archive(&archive, Some(&cfg)).unwrap(),
+            PluginProbe {
+                installed: true,
+                outdated: false
+            }
+        );
+        // Preserve the original discovery preference for a future supported host.
+        let saved: ClaudePortalConfig = serde_json::from_slice(
+            &archive
+                .read_entry_bytes(CLAUDE_PORTAL_CONFIG_ENTRY)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.model_endpoint, cfg.model_endpoint);
+        assert!(
+            plan_on_view(&archive, &cfg, &asar_core::memory_replacement)
+                .unwrap()
+                .already_up_to_date
+        );
     }
 
     #[test]
@@ -936,8 +991,13 @@ mod tests {
         let original_asar = std::fs::read(&asar_path).expect("read stock Claude app.asar");
         let original_exe = std::fs::read(&exe_path).expect("read stock Claude.exe");
 
+        // CI can exercise a stock build with discovery requested, even when
+        // that particular build should only receive the basic panel.
+        let expected_models = std::env::var("CCA_TEST_CLAUDE_MODEL_RUNTIME").ok();
         let cfg = ClaudePortalConfig {
-            model_endpoint: None,
+            model_endpoint: expected_models
+                .as_ref()
+                .map(|_| "https://api.example.com/v1/models".into()),
             validation_protocol: None,
             allow_custom_endpoints: false,
             balance_helper: None,
@@ -990,6 +1050,25 @@ mod tests {
         assert!(plan2.already_up_to_date);
 
         let parsed = asar_core::parse_asar_bytes(outcome.bytes).unwrap();
+        if let Some(expected) = expected_models {
+            let full = match expected.as_str() {
+                "full" => true,
+                "panel" => false,
+                _ => panic!("CCA_TEST_CLAUDE_MODEL_RUNTIME must be full or panel"),
+            };
+            assert_eq!(model_hooks::plan(&parsed, true).unwrap().active, full);
+            let main = parsed
+                .read_entry_utf8(CLAUDE_PORTAL_MAIN_MODULE_ENTRY)
+                .unwrap();
+            assert_eq!(main.contains("const __ccaCreateClaudeModels ="), full);
+            assert!(!probe_archive(&parsed, Some(&cfg)).unwrap().outdated);
+            let restored = model_hooks::plan(&parsed, false).unwrap();
+            assert_eq!(!restored.edits.is_empty(), full);
+            let clean = asar_core::parse_asar_bytes(original_asar.clone()).unwrap();
+            for (name, bytes) in restored.edits {
+                assert_eq!(bytes, clean.read_entry_bytes(&name).unwrap(), "{name}");
+            }
+        }
         let orig_parsed = asar_core::parse_asar_bytes(original_asar).unwrap();
         assert_eq!(
             strip_claude_portal_from_launcher(

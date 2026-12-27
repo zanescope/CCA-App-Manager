@@ -4,6 +4,10 @@
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(any(windows, test))]
+mod codex_restart;
+#[cfg(windows)]
+pub use codex_restart::wait_for_codex_release;
 mod ticket;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

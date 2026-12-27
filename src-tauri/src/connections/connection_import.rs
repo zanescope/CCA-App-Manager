@@ -321,6 +321,7 @@ impl ImportDraft {
                 haiku_model: provider.haiku_model,
                 subagent_model: None,
                 wire_protocol: None,
+                context_window: None,
             }),
             from_portal: false,
             library_key: None,
@@ -437,6 +438,7 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
                 haiku_model: preset.haiku_model.clone(),
                 subagent_model: preset.subagent_model.clone(),
                 wire_protocol: None,
+                context_window: None,
             }
         }
         ("import", 2) => {
@@ -456,6 +458,7 @@ fn parse(raw: &str, flavor: &BuildFlavor) -> Option<ParsedImport> {
                 haiku_model: None,
                 subagent_model: None,
                 wire_protocol: None,
+                context_window: None,
             }
         }
         _ => return None,
@@ -506,6 +509,10 @@ pub(crate) fn allow_discovered_profile(
     let protocol = profile.wire_protocol.as_deref().unwrap_or("openai");
     if !matches!(protocol, "openai" | "genai")
         || (client != ConnectionClient::Antigravity && protocol != "openai")
+        || (client != ConnectionClient::Codex && profile.context_window.is_some())
+        || profile
+            .context_window
+            .is_some_and(|w| !(4_096..=10_000_000).contains(&w))
         || cc_switch_endpoint(&profile.base_url, flavor).is_none()
         || !public_model(&profile.model)
         || [

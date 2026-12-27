@@ -1402,12 +1402,6 @@ function createCcaUnifiedPortalWidget(adapter) {
       groupSelect.replaceChildren();
       launchModel.replaceChildren();
       if (edit.groups.choices?.length) {
-        if (Number.isInteger(edit.groups.activeGroup) && edit.groups.choices.some(r=>r.index!==edit.groups.activeGroup)) {
-          const now = document.createElement("option");
-          now.value = "-2";
-          now.textContent = "切换当前会话 · 跨密钥";
-          groupSelect.append(now);
-        }
         const option = document.createElement("option");
         option.value = "-1";
         option.textContent = "下次启动模型 · 自动匹配密钥";
@@ -1442,8 +1436,7 @@ function createCcaUnifiedPortalWidget(adapter) {
     });
     groupSelect.addEventListener("change", () => {
       if (!editingKey?.groupPage) return;
-      if (groupSelect.value==="-2") launchModel.value="";
-      else launchModel.value=editingKey.groups.preferred || "";
+      launchModel.value=editingKey.groups.preferred || "";
       input.value = "";
       editingKey.confirmRemoval = false;
       editingKey.error = "";
@@ -1467,8 +1460,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       let result;
       try {
         result = await adapter.onGroups({revision:edit.groups.revision,
-          ...(index === -3 ? {op:"switch",model:launchModel.value}
-            : index === -2 ? {op:"select",model:launchModel.value}
+          ...(index === -2 ? {op:"select",model:launchModel.value}
             : index < 0 ? {op:"add",key:input.value} : {op:"remove",index})});
       } catch {}
       input.value = "";
@@ -1652,8 +1644,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       groups.disabled = edit.saving || !!input.value || !!edit.modelChanged;
       editModels.hidden = !!edit.groupPage;
       keyHeading.textContent = edit.groupPage ? "密钥分组" : "网关配置";
-      const live = groupSelect.value==="-2";
-      const selecting = !!edit.groupPage && (live || groupSelect.value === "-1");
+      const selecting = !!edit.groupPage && groupSelect.value === "-1";
       launchModel.hidden = !selecting;
       field.style.display = selecting ? "none" : "";
       if (edit.groupPage) {
@@ -1663,18 +1654,13 @@ function createCcaUnifiedPortalWidget(adapter) {
         if (selecting) {
           launchModel.disabled = edit.saving;
           const choice = edit.groups.choices.find(row=>row.id===launchModel.value);
-          launchModel.setAttribute("aria-label",live ? "切换当前会话模型" : "下次启动模型");
-          for (const option of launchModel.options) {
-            if (!option.value) option.textContent=live ? "选择其他分组的模型" : "沿用网关默认模型";
-            option.hidden=live && !!option.value && edit.groups.choices.some(row=>row.id===option.value && row.index===edit.groups.activeGroup);
-          }
           const info = [choice?.context && choice.context.toLocaleString()+" tokens",choice?.efforts?.join("/")].filter(Boolean).join(" · ");
           launchModel.title = info;
-          tip.textContent = edit.error || (!choice && edit.groups.notice) || (live ? "重启语言服务并更新默认模型。" : edit.groups.switched ? "已切换并恢复原会话。" : edit.groups.changed && launchModel.value===edit.groups.preferred
+          tip.textContent = edit.error || (!choice && edit.groups.notice) || (edit.groups.changed && launchModel.value===edit.groups.preferred
             ? "已保存，重启后生效。" : info || "重启后自动匹配密钥。");
           tip.classList.toggle("error",Boolean(edit.error));
-          submit.disabled = edit.saving || (live ? !choice || choice.index===edit.groups.activeGroup : launchModel.value===edit.groups.preferred);
-          submit.textContent = edit.saving ? "处理中…" : live ? "确认切换" : "保存";
+          submit.disabled = edit.saving || launchModel.value===edit.groups.preferred;
+          submit.textContent = edit.saving ? "处理中…" : "保存";
           back.textContent = "返回";
           return;
         }

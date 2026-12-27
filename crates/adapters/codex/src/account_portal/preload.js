@@ -95,6 +95,44 @@
     if (id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return id;
   }
 
+  // Only relabel the native error after the host has confirmed this local
+  // thread is active. Do not install a second toast or watch the whole session.
+  function installBusyHint() {
+    const titles = new Map([
+      ["无法更新模型设置", "正在回复，请在本轮结束后再切换模型。"],
+      ["無法更新模型設定", "正在回覆，請在本輪結束後再切換模型。"],
+      ["Couldn't update model settings", "Wait for this reply to finish before switching models."],
+    ]);
+    let stop;
+    ipcRenderer.on("cca:codex-account:model-busy", (_event, id) => {
+      const active = () => (blockedThreadId() || currentThreadId()) === id;
+      if (!id || !active()) return;
+      stop?.();
+      const observer = new MutationObserver(update);
+      const timer = setTimeout(dispose, 1800);
+      function dispose() {
+        observer.disconnect();
+        clearTimeout(timer);
+      }
+      function update() {
+        if (!active()) return dispose();
+        for (const toast of document.querySelectorAll('[data-sonner-toast]:not([data-removed="true"]), [role="alert"], [role="status"]')) {
+          const nodes = document.createTreeWalker(toast, NodeFilter.SHOW_TEXT);
+          for (let node; (node = nodes.nextNode());) {
+            const hint = titles.get(node.data.trim().replace("’", "'"));
+            if (!hint) continue;
+            dispose();
+            node.data = hint;
+            return;
+          }
+        }
+      }
+      stop = dispose;
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      update();
+    });
+  }
+
   function installMismatchAction() {
     const alertSelector = 'aside[role="alert"]';
     // Returning to the official route removes the managed provider. Codex
@@ -993,6 +1031,7 @@
     findAnchor: findCodexSidebarAnchor,
     onMounted: async (api) => {
       widgetApi = api;
+      if (typeof ipcRenderer.on === "function") installBusyHint();
       if (routeSwitchEnabled) installMismatchAction();
       if (windowsEntrypoints) {
         ipcRenderer.on("cca:codex-account:open", () => api.openPopover());

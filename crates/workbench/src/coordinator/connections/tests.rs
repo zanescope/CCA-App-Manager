@@ -329,6 +329,7 @@ fn pending_provider_commit_recovers_only_under_an_authorizing_current_flavor_pol
         haiku_model: None,
         subagent_model: None,
         wire_protocol: None,
+        context_window: None,
     };
     let provider = Selection::Provider(&profile, "test-provider-fixture");
     let engine = c.connection_engine(&allow, &vault);

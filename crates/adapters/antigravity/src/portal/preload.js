@@ -56,24 +56,40 @@
     if (!box) return {id};
     const fields=[...box.querySelectorAll('textarea,[contenteditable="true"]')];
     if (!fields.length) return {id};
-    // The new page displays plugin progress until this check succeeds.
-    // Inspect native work independently from the plugin's own busy flag.
-    if (pendingSwitch || fields.some(el=>(el.value || el.textContent || "").trim()) ||
-        [...box.querySelectorAll('input[type="file"]')].some(el=>el.files?.length) ||
-        box.querySelector('[data-testid*="attachment"]') ||
-        [...document.querySelectorAll('[data-testid="input-cancel-button"],[data-testid="send-button-loading"],[data-testid="send-button-pending"],[data-testid="status-task-running"]')].some(visible))
-      return {id,busy:true};
+    // Only the native picker label is needed. The snapshot supplies usage.
+    if (pendingSwitch || busy) return {id,busy:true};
+    if ([...document.querySelectorAll('[data-testid="input-cancel-button"],[data-testid="send-button-loading"],[data-testid="send-button-pending"],[data-testid="status-task-running"]')].some(visible))
+      return {id,busy:true,running:true};
     const labels=[...views[0].querySelectorAll('[data-testid="model-selector-trigger-label"]')].filter(visible);
     // Effort and context suffixes are separate child elements.
     const model=labels.length===1 && [...labels[0].childNodes].filter(n=>n.nodeType===3)
       .map(n=>n.textContent).join('').trim();
-    return {id,model};
+    const detail=labels.length===1 && labels[0].querySelector(':scope > span')?.textContent.trim();
+    const effort=({低:'low',中:'medium',高:'high',超高:'xhigh',极致:'max',極致:'max',
+      Low:'low',Medium:'medium',High:'high',XHigh:'xhigh',Max:'max'})[detail];
+    return {id,model,effort};
   }
-  let viewPage;
-  ipc.on?.('cca:ag-portal:inspect-view',(_evt,nonce)=>{
-    viewPage??=window.crypto.randomUUID();
-    ipc.send('cca:ag-portal:view-result',{nonce,page:viewPage,...inspectConversation()});
-  });
+  let selection, contextNote='';
+  async function checkSelection() {
+    const {id,model,effort}=inspectConversation();
+    const previous=selection;
+    if (previous?.id===id && previous?.model===model) return;
+    const current=selection={id,model};
+    if (contextNote) {
+      contextNote='';
+      renderSnapshot(lastSnap);
+    }
+    if (!id || !model || previous?.id!==id || !previous.model ||
+        !lastSnap?.contextHints || lastSnap.activeSlot!=='provider' || lastSnap.privacyLocked) return;
+    try {
+      const hint=await ipc.invoke('cca:ag-portal:groups',{op:'context',cascadeId:id,model,effort});
+      if (!hint || selection!==current || lastSnap?.activeSlot!=='provider' || lastSnap.privacyLocked) return;
+      const visible=inspectConversation();
+      if (visible.id!==id || visible.model!==model) return;
+      contextNote=hint;
+      renderSnapshot(lastSnap);
+    } catch { /* A missing snapshot must not disturb the native picker. */ }
+  }
 
   function isVisibleTurn(el, ancestors) {
     if (el.closest(EXCLUDED_SELECTOR)) return false;
@@ -267,7 +283,8 @@
       confirmSecondaryLabel: pendingSwitch?.canCopy ? '仅切换线路' : '',
       confirmSecondaryHint: '不修改剪贴板，切换后继续原对话',
       noteText: switchProgress ? ''
-        : warning?.message || noteText || (isProvider && snap.hasBalanceEndpoint && snap.privacyLocked ? '隐私模式已开启，余额已隐藏' : ''),
+        : warning?.message || (isProvider && !snap.privacyLocked && contextNote) || noteText ||
+          (isProvider && snap.hasBalanceEndpoint && snap.privacyLocked ? '隐私模式已开启，余额已隐藏' : ''),
       ...(warning && !visibleError && { feedbackTitle: '线路未保存', feedbackWarning: true }),
       busy,
       errorText: visibleError,
@@ -427,7 +444,8 @@
     }
     revealRequested = Boolean(authorized && snap.amountMasked === false && snap.amountDisplay && !snap.privacyLocked && !snap.lastError);
     lastSnap = revealRequested ? snap : maskedSnapshot(snap);
-    if (snap.hasBalanceHelper && !watchingTurns) {
+    updateModelIcons();
+    if ((snap.hasBalanceHelper || snap.managedModels) && !watchingTurns) {
       watchingTurns = true;
       watchTurnEnd();
     }
@@ -454,10 +472,36 @@
     else resumeManager();
   });
 
+  // Decorate only managed gateway labels. Native images take precedence.
+  // Pseudo-elements keep React's text, accessible names and click targets intact.
+  const modelLabels='[data-testid="model-selector-trigger-label"],[data-testid="model-selector-row-label"],[data-testid="model-selector-effort-group-row"]';
+  let iconStyle;
+  function updateModelIcons() {
+    const enabled=lastSnap?.activeSlot==='provider' && lastSnap.managedModels;
+    if (!enabled && !iconStyle) return;
+    if (!iconStyle) {
+      iconStyle=document.createElement('style');
+      iconStyle.textContent=
+        '[data-cca-ag-icon]::before{content:"";display:inline-block;flex:0 0 14px;width:14px;height:14px;vertical-align:-2px;pointer-events:none}'+
+        '[data-testid="model-selector-trigger-label"][data-cca-ag-icon]::before{margin-inline-end:6px}'+
+        ccaAgModelIconCss();
+    }
+    if (!iconStyle.isConnected) document.head?.append(iconStyle);
+    iconStyle.disabled=!enabled;
+    if (!enabled) return;
+    for (const item of document.querySelectorAll(modelLabels)) {
+      const family=/^(GPT|Gemini|Claude)(?:-| )/i.exec(item.textContent.trim())?.[1].toLowerCase();
+      const container=item.matches('[role="menuitem"]')?item:item.parentElement;
+      if (family && !container.querySelector('img[data-icon],[data-testid="model-selector-icon"]')) {
+        if (item.dataset.ccaAgIcon!==family) item.dataset.ccaAgIcon=family;
+      } else if (item.dataset.ccaAgIcon) delete item.dataset.ccaAgIcon;
+    }
+  }
+
   // Follow only the main composer of a single visible conversation. The
   // observer looks at control states and never reads message text.
   function watchTurnEnd() {
-    if (!window.MutationObserver || !document.body) return;
+    if (!window.MutationObserver) return;
     const visible = selector => [...document.querySelectorAll(selector)].filter(el =>
       !el.closest('[hidden],[inert],[aria-hidden="true"],[role="dialog"]') && el.getClientRects().length);
     const stop = '[data-testid="input-cancel-button"]';
@@ -506,10 +550,42 @@
         if (!managerRequest && !balanceSchedule.remaining('turn')) void refresh(false, true, 'turn');
       }, balanceSchedule.turnDelay());
     }
-    const observer = new window.MutationObserver(() => {
+    let selectionTimer,trigger;
+    // React may change only the text node in the current button. Observe
+    // that label alone, never character data across the conversation.
+    const labelObserver=new window.MutationObserver(()=>{
+      updateModelIcons();
+      if (lastSnap?.contextHints) sampleSelection();
+    });
+    function followTrigger() {
+      const next=lastSnap?.managedModels && document.querySelector('[data-testid="model-selector-trigger-label"]');
+      if (trigger===next) return;
+      labelObserver.disconnect();
+      trigger=next;
+      if (trigger) labelObserver.observe(trigger,{characterData:true,subtree:true});
+    }
+    const sampleSelection=()=>{
+      window.clearTimeout(selectionTimer);
+      selectionTimer=window.setTimeout(checkSelection,150);
+    };
+    followTrigger();
+    if (lastSnap?.contextHints) sampleSelection();
+    const observer = new window.MutationObserver(records => {
+      if (trigger && !trigger.isConnected) {
+        followTrigger();
+        if (contextNote || lastSnap?.contextHints) sampleSelection();
+      }
+      if (lastSnap?.managedModels && records.some(r=>r.type==='childList' &&
+          (r.target.closest?.(modelLabels) || [...r.addedNodes].some(n=>n.matches?.(modelLabels) || n.querySelector?.(modelLabels))))) {
+        updateModelIcons();
+        followTrigger();
+        if (lastSnap.contextHints) sampleSelection();
+      }
+      if ((lastSnap?.contextHints || contextNote) && records.some(r=>r.attributeName==='data-cascade-id' ||
+          r.target.matches?.(stop) || [...r.addedNodes].some(n=>n.matches?.(stop)))) sampleSelection();
       if (!sample) sample = window.setTimeout(inspect, 200);
     });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+    observer.observe(document, { childList: true, subtree: true, attributes: true,
       attributeFilter: ['data-testid', 'data-cascade-id', 'disabled'] });
     document.addEventListener('click', e => {
       if (e.target?.closest?.(stop)) {
@@ -621,13 +697,7 @@
       return refresh(false, true, 'open');
     },
     keyClient: "antigravity",
-    onGroups: async input => {
-      if (input.op!=="switch") return ipc.invoke("cca:ag-portal:groups",input);
-      const {id,busy:blocked,model}=inspectConversation();
-      if (busy || blocked || !id) return {error:"请等待空闲并清空草稿和附件。"};
-      if (!model) return {error:"无法确认当前选择的模型。"};
-      return ipc.invoke("cca:ag-portal:groups",{...input,cascadeId:id});
-    },
+    onGroups: input => ipc.invoke("cca:ag-portal:groups",input),
     onPending: () => ipc.invoke("cca:ag-portal:edit-key", "status", {op:"status"}),
     onEditKey: async (mode, input) => {
       const result = await ipc.invoke('cca:ag-portal:edit-key', mode, input);

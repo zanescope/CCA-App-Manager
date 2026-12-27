@@ -260,6 +260,13 @@ pub(super) fn app_server_write(home: &Path, commit: &connections::CodexLiveCommi
                     config[name] = toml_edit::value(val.as_str().unwrap());
                 }
             }
+            name @ ("model_context_window" | "model_auto_compact_token_limit") => {
+                if val.is_null() {
+                    config.remove(name);
+                } else {
+                    config[name] = toml_edit::value(val.as_i64().unwrap());
+                }
+            }
             "model_providers.cca_managed" => {
                 if val.is_null() {
                     config["model_providers"]

@@ -21,16 +21,46 @@ const roles = {
 
 export type WireProtocol = "openai" | "genai";
 
+export const MIN_CODEX_CONTEXT_WINDOW = 4096;
+export const MAX_CODEX_CONTEXT_WINDOW = 10_000_000;
+export const CODEX_CONTEXT_PRESETS = ["1000000", "500000", "272000", "128000"] as const;
+
+function parsePositiveWindow(trimmed: string): number | "invalid" {
+  if (!/^\d+$/.test(trimmed)) return "invalid";
+  const parsed = Number(trimmed);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_CODEX_CONTEXT_WINDOW ||
+    parsed > MAX_CODEX_CONTEXT_WINDOW
+  ) {
+    return "invalid";
+  }
+  return parsed;
+}
+
+export function parseCodexContextWindow(raw: string): number | null | "invalid" {
+  if (raw.startsWith("custom:")) {
+    const custom = raw.slice("custom:".length).trim();
+    if (!custom) return "invalid";
+    return parsePositiveWindow(custom);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return parsePositiveWindow(trimmed);
+}
+
 export type RouteFields = {
   baseUrl: string;
   model: string;
   wireProtocol: WireProtocol;
+  contextWindow: string;
 } & Record<keyof typeof roles, string>;
 
 export const blankRoute: RouteFields = {
   baseUrl: "",
   model: "",
   wireProtocol: "openai",
+  contextWindow: "",
   sonnetModel: "",
   opusModel: "",
   haikuModel: "",
@@ -42,6 +72,7 @@ export function routeFromPreset(preset: Flavor["presets"][number]): RouteFields 
     baseUrl: preset.baseUrl ?? "",
     model: preset.model ?? "",
     wireProtocol: preset.wireProtocol === "genai" ? "genai" : "openai",
+    contextWindow: "",
     sonnetModel: preset.sonnetModel ?? "",
     opusModel: preset.opusModel ?? "",
     haikuModel: preset.haikuModel ?? "",
@@ -59,6 +90,15 @@ const rolePlaceholders: Record<keyof typeof roles, string> = {
 const protocolOptions: SelectOption[] = [
   { value: "openai", label: "OpenAI 兼容" },
   { value: "genai", label: "Gemini 原生" },
+];
+
+const codexContextOptions: SelectOption[] = [
+  { value: "", label: "保持默认（不修改，默认约 258K）" },
+  { value: "1000000", label: "1M（1,000,000，压缩阈值 900K）" },
+  { value: "500000", label: "500K（500,000，压缩阈值 450K）" },
+  { value: "272000", label: "272K（272,000，常规档上限）" },
+  { value: "128000", label: "128K（128,000，提前压缩省费）" },
+  { value: "custom", label: "自定义 Token 数…" },
 ];
 
 type Props = {
@@ -182,7 +222,19 @@ export function ProviderFields({
     ),
   ];
   const isClaude = client === "claude-code" || client === "claude-desktop";
+  const isCodex = client === "codex";
   const isAntigravity = client === "antigravity";
+  const isPresetContext =
+    !route.contextWindow.startsWith("custom:") &&
+    (route.contextWindow === "" ||
+      (CODEX_CONTEXT_PRESETS as readonly string[]).includes(route.contextWindow));
+  const isCustomContext = isCodex && !isPresetContext;
+  const customContextDigits = route.contextWindow.startsWith("custom:")
+    ? route.contextWindow.slice("custom:".length)
+    : isCustomContext
+      ? route.contextWindow
+      : "";
+  const parsedContextWindow = isCodex ? parseCodexContextWindow(route.contextWindow) : null;
   const antigravityProtocolPresets =
     !flavor.allowCustomEndpoints &&
     isAntigravity &&
@@ -304,6 +356,56 @@ export function ProviderFields({
             {isAntigravity && preset?.wireProtocol && !showProtocolSelector && !privacyMode && (
               <div className="inline-tip connection-preset-summary">
                 <span>接入协议：{preset.wireProtocol === "genai" ? "Gemini 原生" : "OpenAI 兼容"}</span>
+              </div>
+            )}
+            {isCodex && (
+              <div className="connection-model-options">
+                <div
+                  className={`connection-codex-context-grid ${isCustomContext ? "connection-codex-context-grid--custom" : ""}`}
+                >
+                  <div className="field">
+                    <label htmlFor="connection-context-window">上下文窗口（可选）</label>
+                    <Select
+                      id="connection-context-window"
+                      ariaLabel="上下文窗口（可选）"
+                      value={privacyMode ? "" : isCustomContext ? "custom" : route.contextWindow}
+                      disabled={disabled || privacyMode}
+                      options={codexContextOptions}
+                      onChange={(value) =>
+                        onField(
+                          "contextWindow",
+                          value === "custom" ? `custom:${customContextDigits}` : value,
+                        )
+                      }
+                    />
+                  </div>
+                  {isCustomContext && (
+                    <div className="field">
+                      <label htmlFor="connection-context-window-custom">自定义窗口（Token）</label>
+                      <input
+                        id="connection-context-window-custom"
+                        inputMode="numeric"
+                        value={privacyMode ? "" : customContextDigits}
+                        disabled={privacyMode}
+                        placeholder={
+                          privacyMode ? "隐私模式已隐藏配置" : "4096 – 10000000（如 1048576）"
+                        }
+                        spellCheck={false}
+                        autoComplete="off"
+                        onChange={(e) => onField("contextWindow", `custom:${e.target.value}`)}
+                      />
+                    </div>
+                  )}
+                </div>
+                {!privacyMode &&
+                  parsedContextWindow !== null &&
+                  parsedContextWindow !== "invalid" && (
+                    <span className="hint">
+                      应用后写入 config.toml 顶层 model_context_window = {parsedContextWindow}
+                      （自动压缩阈值 {Math.floor((parsedContextWindow * 9) / 10)}
+                      ）；无损还原时恢复原值。
+                    </span>
+                  )}
               </div>
             )}
             {isClaude && (

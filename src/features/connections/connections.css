@@ -378,6 +378,16 @@
   gap: 10px;
 }
 
+.connection-codex-context-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 320px);
+  gap: 10px;
+}
+
+.connection-codex-context-grid--custom {
+  grid-template-columns: minmax(0, 320px) minmax(0, 240px);
+}
+
 @container workspace (max-width: 720px) {
   .layout-sidebar .connection-status-actions {
     width: 100%;

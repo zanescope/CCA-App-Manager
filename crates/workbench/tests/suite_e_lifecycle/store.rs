@@ -68,6 +68,21 @@ fn m2_2h_portable_clone_writes_owned_files_and_launch_spawner_enforces_isolation
     assert!(owned_manifest.contains("resources/codex.exe"));
     assert!(owned_manifest.contains(workbench::OWNED_FILES_MANIFEST_NAME));
 
+    #[cfg(windows)]
+    {
+        // Both launch paths must fail closed on an uncheckable resource.
+        // A directory is a deterministic fixture, never a real SQLite file.
+        let index = codex_home.join("sqlite/codex.db-shm");
+        fs::create_dir_all(&index).unwrap();
+        for root in [&msix_src, &portable_dest] {
+            let error = coord
+                .launch_desktop_app_with_spawner("codex", root, |_| panic!("unexpected launch"))
+                .unwrap_err();
+            assert!(error.message.contains("会话文件"), "{error:?}");
+        }
+        fs::remove_dir(index).unwrap();
+    }
+
     // 2. Safe portable launch enforces child-only env isolation & logs `launch-portable` audit!
     let mut captured_program: Option<PathBuf> = None;
     let mut captured_sparkle: Option<String> = None;
@@ -76,6 +91,13 @@ fn m2_2h_portable_clone_writes_owned_files_and_launch_spawner_enforces_isolation
 
     let spec = coord
         .launch_codex_portable_with_spawner(&portable_dest, |cmd| {
+            #[cfg(windows)]
+            {
+                let error = coord
+                    .launch_desktop_app_with_spawner("codex", &msix_src, |_| panic!("duplicate"))
+                    .unwrap_err();
+                assert_eq!(error.code, workbench::ErrorCode::OperationBusy);
+            }
             captured_program = Some(PathBuf::from(cmd.get_program()));
             for (k, v) in cmd.get_envs() {
                 if k == "CODEX_SPARKLE_ENABLED" {

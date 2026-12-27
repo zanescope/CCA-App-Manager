@@ -3,7 +3,7 @@
 // Windows managed profiles only. This bridge lives in the main process.
 // The native picker owns the selected model, transcript, compaction and retries.
 const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,modelEndpoint,validationProtocol,brandName,schema}) => {
-  const {createModelRouter,validModelKey:valid,modelOrigin,isManagedBase} = __CCA_PORTAL_MAIN_HELPERS__;
+  const {createModelRouter,validModelKey:valid,modelOrigin,isManagedBase,modelWindow} = __CCA_PORTAL_MAIN_HELPERS__;
   const origin = modelOrigin(modelEndpoint);
   const pinned = url => isManagedBase(url,origin);
   const family = id => typeof id === "string" && id.length <= 120 &&
@@ -15,13 +15,19 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   const scope = token => ({token,baseUrl:origin,protocol:"messages"});
   let active, loading, generation=0;
   function schemaBase() {
-    // Only consider explicit choices declared for behavesAs in the native
-    // schema. A model advertised by a gateway may not be accepted by Desktop.
+    // Inspect the field, independent of the Desktop version. Prefer declared
+    // aliases. For free text, accept only the known example on behavesAs
+    // itself, never a gateway ID or a placeholder from another field.
     if (typeof schema !== "string") return;
     const names=[];
+    let declarations=0;
     for (const [,list] of schema.matchAll(/\bbehavesAs["']?\s*:\s*(?:[\w$.]+\.enum\(\s*|\{\s*["']?enum["']?\s*:\s*)\[([^\]]{1,4096})\]/g)) {
+      if (++declarations>1) return;
       for (const [,name] of list.matchAll(/["'](claude-(?:sonnet|opus|haiku|fable)-\d+(?:[.-]\d+)?)["']/g)) names.push(name);
     }
+    const fields = [...schema.matchAll(/\bbehavesAs:[\w$]+\([\w$]+\(\)\.trim\(\)[^{}]{0,240},\{label:[\w$]+\(\{[^{}]{0,180}\}\),mono:!0,placeholder:[\w$]+\(\{defaultMessage:"([^"]{1,100})"/g)];
+    if (fields.length) return !declarations && fields.length===1 && fields[0][1]==="claude-sonnet-5" ? fields[0][1] : undefined;
+    if (!names.length) return;
     const version = id => id.match(/\d+/g).map(Number);
     return names.sort((a,b)=>{
       const [major,minor=0]=version(a), [other,patch=0]=version(b);
@@ -29,6 +35,40 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     })[0];
   }
   const base = schemaBase();
+  const levels = ["low","medium","high","xhigh","max"];
+  // Read the enum referenced by maxEffort, never an unrelated list in the
+  // bundle. No eval, no version cutoffs and no extrapolation across gaps.
+  function effortLevels() {
+    if (!base) return [];
+    const refs = [...schema.matchAll(/\bmaxEffort:[\w$]+\([\w$]+\(([\w$]+)\)\.optional\(\)\.catch\("low"\)/g)];
+    const inline = [...schema.matchAll(/\bmaxEffort["']?\s*:\s*(?:[\w$.]+\.enum\(\s*|\{\s*["']?enum["']?\s*:\s*)\[([^\]]{1,256})\]/g)];
+    if (refs.length+inline.length!==1) return [];
+    let values=inline[0]?.[1];
+    if (refs.length) {
+      for (const [,name,list] of schema.matchAll(/(?:^|[^\w$.])([\w$]+)\s*=\s*\[([^\]]{1,256})\]/g)) {
+        if (name!==refs[0][1]) continue;
+        if (values!==undefined) return [];
+        values=list;
+      }
+    }
+    if (!values) return [];
+    const items=values.split(",").map(s=>/^["']([a-z0-9_-]+)["']$/.exec(s.trim())?.[1]);
+    return items.every((s,i)=>s && (i>=levels.length || s===levels[i])) ? items.slice(0,levels.length) : [];
+  }
+  const supported=effortLevels();
+  const hasLabel=typeof schema==="string" && /\blabelOverride:[\w$]+\([\w$]+\(\)\.trim\(\)/.test(schema);
+  const has1m=typeof schema==="string" && /\bsupports1m:[\w$]+\([\w$]+\(\)\.optional\(\)\.catch\(void 0\)/.test(schema);
+  function nativeEffort(row, kind) {
+    if (row.thinking===false || !supported.length) return;
+    // Desktop synthesizes a continuous menu up to maxEffort. Do not fill
+    // gaps, including when a group explicitly advertises no thinking levels.
+    if (row.declaredEfforts || row.efforts.length) {
+      const gap = supported.findIndex(level=>!row.efforts.includes(level));
+      return gap<0 ? supported.at(-1) : supported[gap-1];
+    }
+    if (kind==="gemini") return supported[Math.min(supported.length-1,/^gemini-4-(hydrogen|helium|neon)$/.test(row.id) ? 3 : 2)];
+    if (/^gpt-[5-9](?:[.-]|$)/.test(row.id)) return supported.at(-1);
+  }
   function capabilities(row) {
     const name = row.id, kind = family(name);
     // Keep Desktop-specific defaults out of the shared catalog. A declared
@@ -37,13 +77,14 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       /^gpt-[6-9](?:\.\d+)?-astra/.test(name) ? 1050000 : undefined);
     const model = {name};
     if (kind !== "claude") {
-      model.labelOverride = label(name);
-      if (base) model.behavesAs = base;
-      const max = ["max","xhigh","high","medium","low"].find(x => row.efforts.includes(x));
-      if (max) model.maxEffort = max;
-      else if (!row.efforts.length && row.thinking!==false) model.maxEffort = kind === "gemini" ? "high" : "max";
+      if (hasLabel) model.labelOverride = label(name);
+      const max = nativeEffort(row,kind);
+      if (max) {
+        model.behavesAs = base;
+        model.maxEffort = max;
+      }
     }
-    if (limit && kind === "claude") model.supports1m = limit >= 1000000;
+    if (has1m && limit && kind === "claude") model.supports1m = limit >= 1000000;
     return {model, limit, key:row.key};
   }
   async function groups(input, trusted) {
@@ -56,7 +97,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   async function load(creds) {
     const primary = creds.apiKey;
     if (!await matchesPrimary(primary)) return;
-    const {routes,complete} = await router.active(scope(primary));
+    const {routes,complete,groups} = await router.active(scope(primary));
     for (const [id,row] of routes) routes.set(id,capabilities(row));
     if (!await matchesPrimary(primary)) return;
     const preferred = creds.models || [];
@@ -64,10 +105,10 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     for (const entry of preferred) {
       const match = routes.get(entry.name);
       if (match) { models.push({...match.model,...entry}); added.add(entry.name); }
-      else if (!routes.size) models.push(entry);
+      else if (!routes.size && groups.length===1) models.push(entry);
     }
     for (const {model} of routes.values()) if (!added.has(model.name)) models.push(model);
-    return {primary,routes,models,complete,original:creds.models};
+    return {primary,routes,models,complete,grouped:groups.length>1,original:creds.models};
   }
   async function discover(creds) {
     if (creds?.provider !== "gateway" || !pinned(creds.baseUrl) || !valid(creds.apiKey) || !profile()) {
@@ -75,110 +116,138 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       loading = active = undefined;
       return;
     }
+    // A different host may store a model map or alias objects here. Never
+    // overwrite a shape we cannot restore, or keep the previous route alive.
+    if (creds.models != null && (!Array.isArray(creds.models) ||
+        creds.models.some(entry=>typeof entry?.name!=="string" || !entry.name.trim()))) {
+      generation++;
+      loading = active = undefined;
+      return;
+    }
     try {
-      if (!await matchesPrimary(creds.apiKey)) return;
-      if (active?.primary !== creds.apiKey) active = undefined;
-      if (!active?.complete) {
-        if (loading?.primary !== creds.apiKey) {
-          const id=++generation;
-          const snapshot = {...creds, models:active?.original ?? creds.models};
-          loading={id,primary:creds.apiKey,promise:load(snapshot).finally(()=>{
-            if (id===generation) loading=undefined;
-          })};
+      const before=generation;
+      const primary=creds.apiKey;
+      if (!await matchesPrimary(primary)) {
+        if (generation===before && active?.primary===primary) {
+          generation++;
+          loading = active = undefined;
         }
-        const {id,promise}=loading;
-        const result=await promise;
-        if (id!==generation || result?.primary!==creds.apiKey) return;
-        active=result;
+        return;
       }
-      if (active?.primary === creds.apiKey && active.models.length) creds.models = active.models;
+      if (creds.apiKey!==primary || (generation!==before && loading?.primary!==primary)) return;
+      if (active?.primary !== creds.apiKey) active = undefined;
+      // The router owns both success and failure TTLs. A second, permanent
+      // cache here hid new models and kept revoked groups alive indefinitely.
+      const original = active && creds.models===active.models ? active.original : creds.models;
+      if (loading?.primary !== creds.apiKey) {
+        const id=++generation;
+        const snapshot = {...creds, models:original};
+        loading={id,primary:creds.apiKey,promise:load(snapshot).finally(()=>{
+          if (id===generation) loading=undefined;
+        })};
+      }
+      const {id,promise}=loading;
+      const result=await promise;
+      if (id!==generation || result?.primary!==creds.apiKey) return;
+      // Desktop may rediscover a fresh copy while the SDK still holds the
+      // first list. Only bind objects actually seen for this same profile.
+      if (!result.sources) {
+        result.sources = active && sameList(active.original,result.original)
+          ? active.sources : new WeakSet();
+      }
+      if (Array.isArray(original) && sameList(original,result.original)) result.sources.add(original);
+      active=result;
+      if (active.models.length || active.grouped) creds.models = active.models;
     } catch { /* preserve native discovery on failure */ }
   }
   function allows(id) {
     if (!family(id) || family(id) === "claude") return false;
-    return active?.routes.has(id) || !!profile()?.inferenceModels?.some(m=>m?.name===id);
+    if (active) return active.routes.has(id);
+    const saved=profile()?.inferenceModels;
+    return Array.isArray(saved) && saved.some(m=>m?.name===id);
   }
   // Auto's safety classifier may not be available on an OpenAI-only key.
   // Use Desktop's manual approval path for its implicit default only. Never
   // replace an explicit selection, a policy setting or a resumed session.
   function manualDefault(start) {
-    if (!active || start.permissionModeSource !== "auto_default" ||
+    if (!active || start?.permissionModeSource !== "auto_default" ||
         start.permissionModeFromSettings || start.permissionModeFromParent) return false;
     const id = bare(start.model || active.models[0]?.name);
     return active.routes.has(id) && family(id) === "gpt";
   }
+  function target(id) {
+    const route=active.routes.get(id);
+    // A resumed conversation can refer to a missing or delisted group
+    // even when all remaining directories answered successfully.
+    if (!route && family(id) && (!active.complete || active.grouped))
+      throw Error(active.complete ? "该模型已不可用，请重新选择。" : "分组模型列表不完整，请稍后重试。");
+    return route;
+  }
   function options(r) {
-    if (!active || !pinned(r.env?.ANTHROPIC_BASE_URL)) return r;
+    if (!active || !pinned(r?.env?.ANTHROPIC_BASE_URL)) return r;
     const env = {...r.env};
     const fields = ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY"].filter(field=>env[field]);
-    if (!fields.length || !fields.every(field=>env[field] === active.primary)) return r;
-    const id = bare(r.model);
-    const route = active.routes.get(id);
-    if (!route) {
-      // A resumed conversation can reference a group missing from the menu.
-      if (!active.complete && family(id))
-        throw Error("分组模型列表不完整，请重启后重试。");
+    if (!fields.some(field=>env[field]===active.primary)) return r;
+    if (!fields.every(field=>env[field] === active.primary) || (r.model!=null && !bare(r.model))) {
+      if (active.grouped) throw Error("无法确认当前模型或密钥分组，请检查客户端兼容性。");
       return r;
     }
+    const id = bare(r.model);
+    const route = target(id);
+    if (!route) return r;
     for (const field of fields) env[field] = route.key;
     // Let the SDK deliver the child result directly. The separate handback
     // can leave the GPT parent waiting after the child has already finished.
     if (family(route.model.name) === "gpt") env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK ??= "1";
-    if (typeof env.ANTHROPIC_CUSTOM_HEADERS === "string") {
+    if (route.key!==active.primary && env.ANTHROPIC_CUSTOM_HEADERS!=null) {
+      if (typeof env.ANTHROPIC_CUSTOM_HEADERS!=="string")
+        throw Error("无法确认自定义请求头中的密钥分组。");
       env.ANTHROPIC_CUSTOM_HEADERS = env.ANTHROPIC_CUSTOM_HEADERS.replace(
-        /^([ \t]*(?:authorization:[ \t]*bearer[ \t]+|x-api-key:[ \t]*))([^\s]+)([ \t]*)$/gim,
-        (line,prefix,value,spaces)=>value===active.primary ? prefix+route.key+spaces : line);
+        /^([ \t]*(?:authorization|x-api-key)[ \t]*:[ \t]*(?:bearer[ \t]+)?)(.*?)([ \t]*)$/gim,
+        (_,prefix,value,spaces)=>{
+          if (value!==active.primary) throw Error("无法确认自定义请求头中的密钥分组。");
+          return prefix+route.key+spaces;
+        });
     }
     if (route.limit) {
       const userLimit = Number(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
-      env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(userLimit>0 ? Math.min(userLimit,route.limit) : route.limit);
+      env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(modelWindow(userLimit,route.limit));
     }
     return {...r,env};
   }
   async function switching(deps,id,s,to) {
-    if (!active || s.model === to || !s.query) return;
-    const a = active.routes.get(bare(s.model)), b = active.routes.get(bare(to));
+    if (!active) return;
+    if (!s || !bare(to) || (s.query && !bare(s.model))) throw Error("无法确认会话模型，请保留当前会话。");
+    if (s.model === to) return;
+    const a = active.routes.get(bare(s.model)), b = target(bare(to));
+    if (!s.query) return;
     const usesHandbackOverride = route => family(route?.model.name) === "gpt";
-    if ((a?.key ?? active.primary) === (b?.key ?? active.primary) && a?.limit === b?.limit &&
+    if ((a || !active.grouped) && (a?.key ?? active.primary) === (b?.key ?? active.primary) && a?.limit === b?.limit &&
         usesHandbackOverride(a) === usesHandbackOverride(b)) return;
     if (s.isRunning || s.modelInFlight || s.startLock || s.sendMutex?.pending) throw Error("请等当前回复结束后再切换模型。");
+    if (typeof deps?.ccaPause!=="function") throw Error("当前客户端不支持安全切换，请新建会话。");
     await deps.ccaPause(id);
     if (s.query) throw Error("当前会话仍在运行。");
   }
+  function sameList(a,b) {
+    return a===b || (Array.isArray(a) && Array.isArray(b) && require("node:util").isDeepStrictEqual(a,b));
+  }
   function settings(config, target) {
-    if (!active || !target.managesProviderRouting || !active.models.length ||
-        config.models?.list !== active.original) return config;
+    const list = config?.models?.list;
+    if (!active || !config || target?.managesProviderRouting!==true || !active.models.length ||
+        (config.models!=null && (typeof config.models!=="object" || Array.isArray(config.models))) ||
+        (list !== active.original && !(active.sources.has(list) && sameList(list,active.original)))) return config;
     return {...config,models:{...config.models,list:active.models}};
   }
   // Change the display catalog only. Preserve the configured default, model IDs,
   // native restrictions, effort controls and the order used to select a key.
   function picker(rows) {
-    if (!active || !Array.isArray(rows) || !rows.some(row => active.routes.has(bare(row.id)))) return rows;
-    const families = ["fable","opus","sonnet","haiku"];
-    const classify = row => {
-      const id = bare(row.id).toLowerCase();
-      const match = /^claude-(fable|opus|sonnet|haiku)-(\d+(?:[.-]\d+)*)(.*)$/.exec(id);
-      const rank = match ? families.indexOf(match[1]) : id.startsWith("gpt-") ? 5 : id.startsWith("gemini-") ? 6 : 4;
-      const version = (match?.[2] || id.match(/\d+(?:\.\d+)*/)?.[0] || "0").split(/[.-]/).map(Number);
-      // A release date on a snapshot is not a minor version.
-      const date = version.length > 1 && version.at(-1) >= 20000101 ? version.pop() : 0;
-      return {row,rank,version,date,variant:bare(row.id)!==row.id || !!match?.[3]};
-    };
-    const sorted = rows.map(classify).sort((a,b)=>{
-      if (a.rank !== b.rank) return a.rank-b.rank;
-      for (let i=0; i<Math.max(a.version.length,b.version.length); i++) {
-        const delta = (b.version[i]??0)-(a.version[i]??0);
-        if (delta) return delta;
-      }
-      return Number(a.variant)-Number(b.variant) || Number(!!a.date)-Number(!!b.date) || b.date-a.date;
-    });
-    const main = [], more = [], seen = new Set();
-    for (const {row,rank} of sorted) {
-      if (rank < families.length && !seen.has(rank) && !row.disabled && row.section !== "deprecated") {
-        seen.add(rank);
-        main.push({...row,section:"main"});
-      } else more.push(row.section === "deprecated" ? row : {...row,section:"overflow"});
-    }
+    if (!active || !Array.isArray(rows) || rows.some(row=>!bare(row?.id) ||
+        (row.section!=null && !["main","overflow","deprecated"].includes(row.section))) ||
+        !rows.some(row => active.routes.has(bare(row.id)))) return rows;
+    const {latest,history}=__CCA_PORTAL_MAIN_HELPERS__.modelSections(rows,"claude");
+    const main=latest.map(row=>({...row,section:"main"}));
+    const more=history.map(row=>row.section==="deprecated"?row:{...row,section:"overflow"});
     return main.concat(more);
   }
   // Desktop probes with the primary credential, preferring Haiku if present.
@@ -191,7 +260,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   // the current model. Keep the native submenu, including search and keyboard
   // navigation. Only adapt the known bundled 3P picker, never remote content.
   function pickerAsset(name, bytes) {
-    if (!/^\/assets\/v1\/c41507aab-[\w-]+\.js$/.test(name) || !profile()) return bytes;
+    if (!Buffer.isBuffer(bytes) || !/^\/assets\/v1\/c41507aab-[\w-]+\.js$/.test(name) || !profile()) return bytes;
     const source = bytes.toString("utf8");
     const count = 'se?.models.filter(e=>e.section==="main"||e.section==="overflow"&&!Z)';
     const current = 'a.section==="overflow"&&i.id===ye&&!e?.unsupported';

@@ -1011,6 +1011,7 @@ fn preset(flavor: &BuildFlavor, client: PortalClient) -> Option<ProviderProfile>
         haiku_model: p.haiku_model.clone(),
         subagent_model: p.subagent_model.clone(),
         wire_protocol: p.wire_protocol.clone(),
+        context_window: None,
     })
 }
 
@@ -1213,6 +1214,7 @@ mod tests {
             haiku_model: None,
             subagent_model: None,
             wire_protocol: None,
+            context_window: None,
         };
         for field in ["baseUrl", "url", "key", "wireProtocol"] {
             assert!(serde_json::from_value::<ModelSettings>(

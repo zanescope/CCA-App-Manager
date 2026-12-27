@@ -1917,3 +1917,59 @@ test("the native foreground check conceals accessible values on minimize, missed
     vi.useRealTimers();
   }
 });
+
+test("Codex optional context window supports presets, custom token entry, validation, and privacy concealment", async () => {
+  const savedRow = {
+    id: "codex-1m",
+    name: "长上下文",
+    keyHint: "sk-12...3456",
+    verificationRevision: "rev-1",
+    isActive: false,
+    hasPendingChanges: false,
+    profile: { base_url: preset.baseUrl, model: "gpt-6.3-astra", context_window: 1048576 },
+  };
+  ipc.listConnectionProfiles.mockResolvedValue([savedRow]);
+  await render();
+
+  // Default "新建" leaves contextWindow omitted from payload
+  await customForm();
+  expect(byId("connection-context-window")).toBeTruthy();
+  expect(byId("connection-context-window-custom")).toBeNull();
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenLastCalledWith(
+    "codex",
+    expect.not.objectContaining({ contextWindow: expect.anything() }),
+  );
+
+  // Selecting 1M preset sends contextWindow: 1000000
+  await input("connection-api-key", fakeKey);
+  await select("connection-context-window", "1000000");
+  expect(container.textContent).toContain("model_context_window = 1000000");
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenLastCalledWith(
+    "codex",
+    expect.objectContaining({ contextWindow: 1000000 }),
+  );
+
+  // Selecting custom mode validates range and keeps custom input mounted while typing preset prefixes
+  await input("connection-api-key", fakeKey);
+  await select("connection-context-window", "custom");
+  await input("connection-context-window-custom", "");
+  expect(button("保存配置").disabled).toBe(true);
+  await input("connection-context-window-custom", "128000");
+  expect(byId("connection-context-window-custom")).toBeTruthy();
+  await input("connection-context-window-custom", "1280000");
+  expect(button("保存配置").disabled).toBe(false);
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenLastCalledWith(
+    "codex",
+    expect.objectContaining({ contextWindow: 1280000 }),
+  );
+
+  // Loading saved profile with non-preset 1048576 populates custom input and conceals in privacy mode
+  await select("connection-mode", "codex-1m");
+  expect(byId("connection-context-window-custom")?.value).toBe("1048576");
+  await render(true);
+  expect(byId("connection-context-window-custom")?.value).toBe("");
+  expect(container.textContent).not.toContain("model_context_window = 1048576");
+});

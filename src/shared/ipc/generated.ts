@@ -190,7 +190,7 @@ export type ConnectionImportKind = "official" | "savedProvider" | "provider" | "
 
 export type ConnectionPreset = { id: string, name: string, group: string | null, clients?: Array<string>, baseUrl: string, model: string, sonnetModel: string | null, opusModel: string | null, haikuModel: string | null, subagentModel: string | null, wireProtocol?: string, };
 
-export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, profileId?: string | null, profileName?: string | null, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, wireProtocol?: string | null, };
+export type ConnectionRequest = { "kind": "official" } | { "kind": "savedProvider" } | { "kind": "provider", baseUrl: string, model: string, apiKey: string, profileId?: string | null, profileName?: string | null, sonnetModel?: string | null, opusModel?: string | null, haikuModel?: string | null, subagentModel?: string | null, wireProtocol?: string | null, contextWindow?: number | null, };
 
 export type ConnectionSlot = "Official" | "Provider";
 
@@ -333,7 +333,7 @@ export type ProcessCheckReport = { app: string, runningProcesses: Array<string>,
 
 export type ProfileAmount = number | { amountUsd: number, };
 
-export type ProviderProfile = { base_url: string, model: string, sonnet_model: string | null, opus_model: string | null, haiku_model: string | null, subagent_model: string | null, wire_protocol?: string | null, };
+export type ProviderProfile = { base_url: string, model: string, sonnet_model: string | null, opus_model: string | null, haiku_model: string | null, subagent_model: string | null, wire_protocol?: string | null, context_window?: number | null, };
 
 export type QuitPolicy = { "decision": "allow" } | { "decision": "confirm" } | { "decision": "block", phase: OperationPhase, reasonCode: string, reason: string, operationKind?: string, };
 

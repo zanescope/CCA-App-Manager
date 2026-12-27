@@ -47,7 +47,8 @@ export function ClientLaunchButton({ client, actions, switching, launch, title, 
 }) {
   if (sidebar && !launch.canLaunchClient) return null;
   return (
-    <BusyButton busyKey={launch.canLaunchCodexPortable ? "codex:LaunchCodexPortable" : `${client}:LaunchApp`}
+    <BusyButton busyKey={`${client}:LaunchApp`}
+      pendingLabel={client === "codex" ? <span title="如果刚关闭 Codex，管理器会等待会话文件释放后自动打开。">正在启动</span> : undefined}
       className={sidebar ? "btn btn-sm" : "btn client-launch-btn"}
       disabled={switching || !launch.canLaunchClient} title={title}
       onAction={() => launch.canLaunchCodexPortable

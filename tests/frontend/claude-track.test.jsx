@@ -152,8 +152,13 @@ test.each(["codex", "antigravity"])("%s switches launch, localization and restor
   expect(action("一键汉化").disabled).toBe(true);
   await act(async () => apply.resolve({ guidance: "已切换" }));
   expect(action("系统版 v2.3.0").getAttribute("aria-pressed")).toBe("true");
+  const launch = Promise.withResolvers();
+  ipc.launchDesktopApp.mockReturnValueOnce(launch.promise);
   await click(action("打开应用"));
   expect(ipc.launchDesktopApp).toHaveBeenCalledWith(client, "C:/System");
+  expect(action(codex ? "正在启动" : "打开应用").disabled).toBe(true);
+  await act(async () => launch.resolve());
+  expect(action("打开应用").disabled).toBe(false);
   if (codex) {
     expect(clientInstallations(client, workbench.lifecycle.scan).portable).toMatchObject({ version: "2.1.0", root: "D:/User" });
     expect(action("一键汉化")).toBeUndefined();

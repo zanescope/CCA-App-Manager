@@ -7,6 +7,7 @@ export function sameRoute(left: ProviderProfile, right: ProviderProfile): boolea
     left.base_url === right.base_url &&
     left.model === right.model &&
     (left.wire_protocol ?? "openai") === (right.wire_protocol ?? "openai") &&
+    (left.context_window ?? null) === (right.context_window ?? null) &&
     (left.sonnet_model ?? "") === (right.sonnet_model ?? "") &&
     (left.opus_model ?? "") === (right.opus_model ?? "") &&
     (left.haiku_model ?? "") === (right.haiku_model ?? "") &&
@@ -20,6 +21,7 @@ export function normalizedProfileKey(profile: ProviderProfile): string {
     profile.base_url.replace(/\/+$/, ""),
     profile.model,
     profile.wire_protocol ?? "openai",
+    profile.context_window ?? null,
     profile.sonnet_model,
     profile.opus_model,
     profile.haiku_model,
@@ -74,6 +76,11 @@ export function isLocalGateway(value: string): boolean {
 }
 
 export function publicFieldContainsKey(field: keyof RouteFields, value: string, key: string): boolean {
+  if (field === "wireProtocol") return false;
+  if (field === "contextWindow") {
+    const raw = value.startsWith("custom:") ? value.slice("custom:".length).trim() : value.trim();
+    if (/^\d*$/.test(raw)) return false;
+  }
   const secret = key.trim();
   if (!secret) return false;
   // Only the three fixed loopback authorities can collide with a placeholder.
@@ -98,6 +105,11 @@ export function publicFieldContainsKey(field: keyof RouteFields, value: string, 
 
 export function unsafePublicField(field: keyof RouteFields, value: string, key: string): boolean {
   if (field === "wireProtocol") return false;
+  if (field === "contextWindow") {
+    const raw = value.startsWith("custom:") ? value.slice("custom:".length).trim() : value.trim();
+    if (/^\d*$/.test(raw)) return false;
+    return publicFieldContainsKey(field, raw, key) || hasEmbeddedCredential(raw);
+  }
   if (publicFieldContainsKey(field, value, key)) return true;
   if (hasEmbeddedCredential(value)) return true;
   if (field !== "baseUrl" || !value) return false;

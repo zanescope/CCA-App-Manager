@@ -12,7 +12,10 @@ pub(crate) use claude::{
     desktop_applied_entry_rel_path, desktop_gateway_matches, desktop_is_official,
     displaced_gateway, interrupted_desktop_official, reselected_desktop_baseline, DormantGateway,
 };
-pub(crate) use codex::{codex_live_route, is_official_auth, portal_config_identity, CodexRoute};
+pub(crate) use codex::{
+    codex_live_route, is_official_auth, portal_config_identity, CodexRoute,
+    MAX_CODEX_CONTEXT_WINDOW, MIN_CODEX_CONTEXT_WINDOW,
+};
 pub use codex::{official_history_provider, CODEX_PROVIDER_ID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, ts_rs::TS)]
@@ -51,6 +54,8 @@ pub struct ProviderProfile {
     pub subagent_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 /// Paths relative to the selected client root. A missing file is represented by None.
@@ -290,6 +295,11 @@ pub fn validate_provider_inputs(
     }
     if let Some(protocol) = profile.wire_protocol.as_deref() {
         antigravity::normalize_wire_protocol(Some(protocol))?;
+    }
+    if let Some(window) = profile.context_window {
+        if !(codex::MIN_CODEX_CONTEXT_WINDOW..=codex::MAX_CODEX_CONTEXT_WINDOW).contains(&window) {
+            return Err(ProfileError::Invalid("context_window"));
+        }
     }
     Ok(())
 }

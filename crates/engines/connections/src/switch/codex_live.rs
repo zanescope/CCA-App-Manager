@@ -91,6 +91,18 @@ fn edits(before: &CodexRoute, after: &CodexRoute) -> Result<Vec<CodexLiveEdit>> 
     if before.model != after.model {
         replace("model", to_value(&after.model).map_err(|_| Error::Invalid)?);
     }
+    if before.model_context_window != after.model_context_window {
+        replace(
+            "model_context_window",
+            to_value(after.model_context_window).map_err(|_| Error::Invalid)?,
+        );
+    }
+    if before.model_auto_compact_token_limit != after.model_auto_compact_token_limit {
+        replace(
+            "model_auto_compact_token_limit",
+            to_value(after.model_auto_compact_token_limit).map_err(|_| Error::Invalid)?,
+        );
+    }
     if before.gateway != after.gateway {
         replace(
             "model_providers.cca_managed",

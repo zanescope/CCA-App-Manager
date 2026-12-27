@@ -60,6 +60,9 @@ pub enum ConnectionRequestWire {
         #[serde(rename = "wireProtocol")]
         #[ts(optional = nullable)]
         wire_protocol: Option<String>,
+        #[serde(rename = "contextWindow")]
+        #[ts(optional = nullable)]
+        context_window: Option<u32>,
     },
 }
 
@@ -87,6 +90,7 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                 haiku_model,
                 subagent_model,
                 wire_protocol,
+                context_window,
             } => OwnedSelection::Provider(
                 Box::new(ProviderProfile {
                     base_url: if base_url
@@ -104,6 +108,7 @@ impl<'de> Deserialize<'de> for ConnectionRequest {
                     haiku_model,
                     subagent_model,
                     wire_protocol,
+                    context_window,
                 }),
                 api_key,
                 ProfileIdentity {

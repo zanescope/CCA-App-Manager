@@ -40,11 +40,17 @@ const MAIN_ENTRY: &str = "dist/main.js";
 pub const PORTAL_MAIN_JS: &str = concat!(
     include_str!("../../shared/portal-main-helpers.cjs"),
     "\n",
+    include_str!("portal/model-gateway.cjs"),
+    "\n",
     include_str!("portal/main.cjs"),
 );
 const MAIN_STUB: &[u8] = b"'use strict';\nmodule.exports = { install() {} };\n";
 const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
-const PORTAL_PRELOAD_JS: &str = include_str!("portal/preload.js");
+const PORTAL_PRELOAD_JS: &str = concat!(
+    include_str!("portal/model-icons.js"),
+    "\n",
+    include_str!("portal/preload.js"),
+);
 
 /// Allowlisted web action opened via Electron `shell.openExternal` by action ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +117,7 @@ fn inject(source: &mut String, pos: usize, payload: &str) {
 // Resolve the actual CommonJS binding instead of assuming the bundler's "_1"
 // suffix. Preserve the startup compatibility check, but install immediately
 // after the import. The updater runs after the first language server starts.
-fn startup(source: &str) -> Result<(usize, String)> {
+fn startup(source: &str) -> Result<(usize, String, bool)> {
     let missing = || AntigravityError::PortalAnchorMissing(MAIN_ENTRY.into());
     let arena = Allocator::default();
     let script = parsed_js(&arena, source).ok_or_else(missing)?;
@@ -179,7 +185,13 @@ fn startup(source: &str) -> Result<(usize, String)> {
     if pos >= startup_end {
         return Err(missing());
     }
-    Ok((pos, binding))
+    let bridge = unique(script.program.body.iter().filter(|stmt| {
+        let Statement::VariableDeclaration(decl) = stmt else { return false };
+        matches!(decl.declarations.as_slice(), [var] if decl.kind == VariableDeclarationKind::Let &&
+            var.init.is_none() && matches!(&var.id, BindingPattern::BindingIdentifier(id) if id.name == "hostBridgeServer"))
+    })).is_some() && portal_compat::has_tokens(tokens,source,
+        &["hostBridgeUrl",":","hostBridgeServer","?.","url"]);
+    Ok((pos, binding, bridge))
 }
 
 // Match the actual declaration, including the spread order, not a substring
@@ -291,20 +303,60 @@ fn language_hooks(source: &str) -> Result<(usize, usize, usize, usize)> {
     Ok((env, capture, prepare, start_body.span.end as usize - 1))
 }
 
+// Only extend the known 60 s port timer on the first local launch. Keep
+// AGY's original timer handle so success, exit and shutdown cancel it too.
+fn cold_timer_hook(body: &str) -> Option<(usize, usize)> {
+    const START: &str = "const timer = setTimeout(() => {";
+    const GUARD: &str = "if (!resolved) {";
+    let start = unique(body.match_indices(START).map(|(i, _)| i))?;
+    let callback = body[start + START.len()..].trim_start();
+    let inner = callback.strip_prefix(GUARD)?;
+    let (failure, _) = inner.split_once("}, LS_STARTUP_TIMEOUT_MS);")?;
+    (failure.trim_start().starts_with("resolved = true;")
+        && failure.contains("reject(new Error(`Timeout: language server did not report its port within ${LS_STARTUP_TIMEOUT_MS / 1000}s`))")
+        && body[..start].contains("_lsProcess = ")
+        && body[..start].contains("_intentionalTermination")
+        && body.contains("clearTimeout(timer)"))
+    .then_some((start, body.len() - inner.len()))
+}
+
 fn patch_language_server(source: &str) -> Result<String> {
     let mut out = strip_portal_sentinels(source)?;
     let (env, capture, prepare, finish) = language_hooks(&out)?;
     let env_hook = "if (typeof globalThis.__ccaAgPortalApplyLsEnv === 'function') { globalThis.__ccaAgPortalApplyLsEnv(env); }";
-    let mut hooks = [
+    let mut hooks = vec![
         // env may be declared inside a synchronous Promise executor.
-        (prepare, "const ccaFinishModels = typeof globalThis.__ccaAgPortalPrepareModels === 'function' ? await globalThis.__ccaAgPortalPrepareModels() : null; try { return await (async () => {"),
-        (finish, "})(); } finally { ccaFinishModels?.(); }"),
+        (
+            prepare,
+            "const ccaOptions = typeof options === 'object' ? options : null; const ccaFinishModels = typeof globalThis.__ccaAgPortalPrepareModels === 'function' ? await globalThis.__ccaAgPortalPrepareModels(ccaOptions?.wsl || ccaOptions?.headless ? undefined : ccaOptions?.hostBridgeUrl) : null; let ccaHandle; try { ccaHandle = await (async () => {",
+        ),
+        (
+            finish,
+            "})(); return ccaHandle; } finally { await ccaFinishModels?.(ccaHandle); }",
+        ),
         (env, env_hook),
         (
             capture,
             "globalThis.__ccaAgPortalLastLsArgs = { port, csrf, options };",
         ),
     ];
+    if let Some((start, guard)) = cold_timer_hook(&out[prepare..finish])
+        .filter(|_| out.contains("const LS_STARTUP_TIMEOUT_MS = 60000;"))
+    {
+        hooks.push((prepare+start, "const ccaColdChild = !startLanguageServer.ccaStarted && !ccaOptions?.wsl && !ccaOptions?.headless ? _lsProcess : null; startLanguageServer.ccaStarted = true; let ccaExtended = false;"));
+        hooks.push((prepare+guard, r#"if (ccaExtended) {
+                resolved = true;
+                reject(new Error('Timeout: language server did not report its port within 120s'));
+                return;
+            }
+            if (ccaColdChild?.pid && _lsProcess === ccaColdChild && !_intentionalTermination &&
+                !ccaColdChild.killed && ccaColdChild.exitCode === null && ccaColdChild.signalCode === null &&
+                typeof timer.refresh === 'function') {
+                ccaExtended = true;
+                timer.refresh();
+                return;
+            }"#));
+    }
     hooks.sort_unstable_by_key(|(pos, _)| std::cmp::Reverse(*pos));
     for (pos, payload) in hooks {
         inject(&mut out, pos, payload);
@@ -346,7 +398,7 @@ pub(super) fn preserve_portal(entry: &str, original: &str, live: &str) -> Result
         .ok_or_else(|| AntigravityError::CorruptSentinelBlock(entry.into()))?;
     if entry == MAIN_ENTRY {
         let mut clean = strip_portal_sentinels(original)?;
-        let (pos, _) = startup(&clean)?;
+        let (pos, _, _) = startup(&clean)?;
         inject(&mut clean, pos, payload.trim_matches('\n'));
         Ok(clean)
     } else {
@@ -359,12 +411,17 @@ pub(super) fn preserve_portal(entry: &str, original: &str, live: &str) -> Result
 
 fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> {
     let mut clean = strip_portal_sentinels(source)?;
-    let (pos, binding) = startup(&clean)?;
+    let (pos, binding, has_bridge) = startup(&clean)?;
+    let bridge = if has_bridge {
+        ", getHostServer: () => hostBridgeServer?.server"
+    } else {
+        ""
+    };
     let cfg_json = serde_json::to_string(config)
         .map_err(|e| AntigravityError::InvalidGatewayConfig(e.to_string()))?
         .replace('/', r"\u002f");
     let hook = format!(
-        "require('./cca-ag-portal.cjs').install({{ languageServer: {binding}, config: {cfg_json} }});"
+        "require('./cca-ag-portal.cjs').install({{ languageServer: {binding}{bridge}, config: {cfg_json} }});"
     );
     inject(&mut clean, pos, &hook);
     Ok(clean)
@@ -579,7 +636,9 @@ fn probe_archive(
     let installed = main.contains(CCA_AG_PORTAL_BEGIN);
     // Older installs have no asynchronous catalog preparation block. They
     // should be offered an update, while partial blocks still fail inspection.
-    let ls_blocks = if ls.contains("ccaFinishModels") {
+    let ls_blocks = if ls.contains("const ccaColdChild =") {
+        7
+    } else if ls.contains("ccaFinishModels") {
         5
     } else if ls.contains("__ccaAgPortalPrepareModels") {
         4
@@ -763,8 +822,7 @@ mod tests {
     const LS_ENV_ANCHOR: &str = "const env = { ...process.env, ...loginShellEnv };";
     const LS_START_MONITOR_ANCHOR: &str =
         "async function startAndMonitorLanguageServer(port, csrf, options = {}) {";
-    const MAIN_BOOT_ANCHOR: &str =
-        "(0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;";
+    const MAIN_BOOT_ANCHOR: &str = "(0, updater_1.initAutoUpdater)(HEADLESS, settingsService);\n    hasStartedMainApplication = true;";
 
     #[test]
     fn custom_preload_needs_no_portal_layout_but_damaged_hooks_are_not_discarded() {
@@ -787,6 +845,43 @@ mod tests {
             let partial = fixture(Some(fragment));
             assert!(has_portal_layer(&partial).unwrap());
             assert!(reapply_on_view(&partial, &stock, &asar_core::memory_replacement).is_err());
+        }
+    }
+
+    #[test]
+    fn extends_only_the_known_port_deadline_and_strips_cleanly() {
+        let ls = r#"const LS_STARTUP_TIMEOUT_MS = 60000;
+        async function startLanguageServer(port, csrf, options = {}) {
+          if (_intentionalTermination) return;
+          return new Promise((resolve, reject) => {
+            const env = { ...process.env, ...loginShellEnv };
+            _lsProcess = spawn(env);
+            let resolved = false;
+            const timer = setTimeout(() => {
+              if (!resolved) {
+                resolved = true;
+                reject(new Error(`Timeout: language server did not report its port within ${LS_STARTUP_TIMEOUT_MS / 1000}s`));
+              }
+            }, LS_STARTUP_TIMEOUT_MS);
+            _lsProcess.on('exit', () => clearTimeout(timer));
+          });
+        }
+        async function startAndMonitorLanguageServer(port, csrf, options = {}) {}
+        async function killLanguageServer() {}"#;
+        let patched = patch_language_server(ls).unwrap();
+        assert!(parsed_js(&Allocator::default(), &patched).is_some());
+        assert!(patched.contains("ccaOptions?.hostBridgeUrl"));
+        assert_eq!(patched.matches("timer.refresh();").count(), 1);
+        assert_eq!(patch_language_server(&patched).unwrap(), patched);
+        assert_eq!(strip_portal_sentinels(&patched).unwrap(), ls);
+        for changed in [
+            ls.replace("60000", "90000"),
+            ls.replace("clearTimeout(timer)", "noop()"),
+            ls.replace("did not report its port", "failed to connect"),
+        ] {
+            assert!(!patch_language_server(&changed)
+                .unwrap()
+                .contains("ccaExtended"));
         }
     }
 
@@ -844,7 +939,9 @@ mod tests {
     fn startup_and_language_server_survive_formatting_but_reject_decoys() {
         let cfg = sample_config();
         let boot = "(0, updater_42.initAutoUpdater)(HEADLESS,settingsService);\r\nhasStartedMainApplication=true;";
-        let main = format!("const server_2 = require('./languageServer.js');\r\nserver_2.startAndMonitorLanguageServer();\r\n{boot}");
+        let main = format!(
+            "const server_2 = require('./languageServer.js');\r\nserver_2.startAndMonitorLanguageServer();\r\n{boot}"
+        );
         let patched = patch_main(&main, &cfg).unwrap();
         assert!(patched.contains("languageServer: server_2, config:"));
         let install = patched.find(CCA_AG_PORTAL_BEGIN).unwrap();
@@ -857,6 +954,17 @@ mod tests {
         );
         assert_eq!(strip_portal_sentinels(&patched).unwrap(), main);
         assert_eq!(patch_main(&patched, &cfg).unwrap(), patched);
+        for (host, supported) in [
+            ("let /* local */ hostBridgeServer; start({hostBridgeUrl :\n hostBridgeServer ?. url});",true),
+            ("/* let hostBridgeServer; hostBridgeUrl: hostBridgeServer?.url */",false),
+            ("let hostBridgeServer; start({hostBridgeUrl: future?.url});",false),
+            ("function inner(){let hostBridgeServer; start({hostBridgeUrl: hostBridgeServer?.url});}",false),
+        ] {
+            let source = format!("{main}\n{host}");
+            let output = patch_main(&source, &cfg).unwrap();
+            assert_eq!(output.contains("getHostServer:"),supported);
+            assert_eq!(strip_portal_sentinels(&output).unwrap(),source);
+        }
         assert!(patch_main(&format!("{main}{boot}"), &cfg).is_err());
         assert!(patch_main(&main.replace(boot, &format!("/*{boot}*/")), &cfg).is_err());
         assert!(patch_main(&main.replace("'./languageServer.js'", "runtime()"), &cfg).is_err());
@@ -876,7 +984,7 @@ mod tests {
         let patched = patch_language_server(&promise).unwrap();
         assert!(
             patched
-                .find("await globalThis.__ccaAgPortalPrepareModels()")
+                .find("await globalThis.__ccaAgPortalPrepareModels(")
                 .unwrap()
                 < patched.find("return new Promise").unwrap()
         );
@@ -941,7 +1049,7 @@ mod tests {
         let end =
             hook + ls_after[hook..].find(CCA_AG_PORTAL_END).unwrap() + CCA_AG_PORTAL_END.len();
         let mut old_ls = ls_after.clone();
-        let finish = old_ls.find("finally { ccaFinishModels").unwrap();
+        let finish = old_ls.find("finally { await ccaFinishModels").unwrap();
         let tail = old_ls[..finish].rfind(CCA_AG_PORTAL_BEGIN).unwrap();
         let after =
             finish + old_ls[finish..].find(CCA_AG_PORTAL_END).unwrap() + CCA_AG_PORTAL_END.len();
@@ -1082,6 +1190,17 @@ mod tests {
     fn real_language_server_model_hooks_roundtrip() {
         let path = std::env::var("CCA_TEST_ANTIGRAVITY_ASAR").unwrap();
         let bytes = std::fs::read(path).unwrap();
+        // Backups from an earlier installation can contain a different
+        // generation of the plugin. Compare the host code on both sides.
+        let host_sources = |archive: &ParsedAsar| {
+            strip_antigravity_portal_from_sources(
+                &archive.read_entry_utf8(PRELOAD_ENTRY).unwrap(),
+                &archive.read_entry_utf8(LANGUAGE_SERVER_ENTRY).unwrap(),
+                &archive.read_entry_utf8(MAIN_ENTRY).unwrap(),
+            )
+            .unwrap()
+        };
+        let before = host_sources(&asar_core::parse_asar_bytes(bytes.clone()).unwrap());
         let cfg = sample_config();
         let spec = build_antigravity_portal_patch_plan(&bytes, &cfg)
             .unwrap()
@@ -1093,15 +1212,21 @@ mod tests {
                 .already_up_to_date
         );
         let parsed = asar_core::parse_asar_bytes(patched).unwrap();
+        assert!(
+            host_sources(&parsed) == before,
+            "reapplication changed native code"
+        );
         let source = parsed.read_entry_utf8(LANGUAGE_SERVER_ENTRY).unwrap();
         assert!(parsed_js(&Allocator::default(), &source).is_some());
         let start = source
-            .find("await globalThis.__ccaAgPortalPrepareModels()")
+            .find("await globalThis.__ccaAgPortalPrepareModels(")
             .unwrap();
         let env = source
             .find("globalThis.__ccaAgPortalApplyLsEnv(env)")
             .unwrap();
-        let finish = source.find("finally { ccaFinishModels?.(); }").unwrap();
+        let finish = source
+            .find("finally { await ccaFinishModels?.(ccaHandle); }")
+            .unwrap();
         assert!(start < env && env < finish);
         assert_eq!(
             patch_language_server(&strip_portal_sentinels(&source).unwrap()).unwrap(),
@@ -1115,6 +1240,8 @@ mod tests {
         let path = std::env::var("CCA_TEST_ANTIGRAVITY_ASAR")
             .expect("set CCA_TEST_ANTIGRAVITY_ASAR to a local Antigravity app.asar");
         let original = std::fs::read(&path).expect("read stock app.asar");
+        assert!(!original.windows(CCA_AG_PORTAL_BEGIN.len()).any(|w|w==CCA_AG_PORTAL_BEGIN.as_bytes()),
+            "This test requires an unmodified archive. Use real_language_server_model_hooks_roundtrip for installed backups.");
         let cfg = sample_config();
 
         let plan1 = build_antigravity_portal_patch_plan(&original, &cfg)

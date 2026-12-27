@@ -84,6 +84,52 @@ test("shared discovery stops an oversized chunked response without reading the r
   assert.equal(cancelled,true);
 });
 
+test("managed directories use the same pinned HTTPS lookup for all desktop clients", async t=>{
+  const shared=require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const {Readable}=require("node:stream"),{EventEmitter}=require("node:events");
+  const endpoint="https://gateway.example.test/v1/models";
+  const addresses=[{family:4,address:"198.18.0.28"},{family:4,address:"198.19.1.10"}];
+  let lookups=0;
+  const load=id=>{
+    if(id==="node:dns") return {lookup(host,opts,cb){
+      assert.equal(host,"gateway.example.test");
+      assert.equal(opts.all,true);
+      lookups++;
+      cb(null,addresses);
+    }};
+    if(id==="node:https") return {request(url,opts,cb){
+      assert.equal(String(url),endpoint);
+      assert.equal(opts.rejectUnauthorized,true);
+      assert.equal(opts.method,"GET");
+      assert.equal(opts.agent,false);
+      const req=new EventEmitter();
+      req.end=()=>opts.lookup(new URL(url).hostname,{all:true},(error,rows)=>{
+        if(error) return req.emit("error",error);
+        assert.deepEqual(rows,addresses);
+        const res=Readable.from([Buffer.from(JSON.stringify({data:[{id:"gemini-4-hydrogen"}]}))]);
+        cb(Object.assign(res,{headers:{},statusCode:200}));
+      });
+      return req;
+    }};
+    return require(id);
+  };
+  const deadlines=[];
+  t.mock.method(AbortSignal,"timeout",ms=>{ deadlines.push(ms);return new AbortController().signal; });
+  const read=protocol=>shared.fetchModelRows(undefined,"fixture-group",protocol,endpoint,load);
+  for(const protocol of ["openai","genai","messages","responses"])
+    assert.equal((await read(protocol))[0].id,"gemini-4-hydrogen");
+  assert.deepEqual(deadlines,[16000,16000,8000,8000]);
+  assert.equal(lookups,4);
+  // A proxy DNS answer does not authorize an IP literal or a private peer.
+  assert.equal(shared.modelOrigin("https://198.18.0.28/v1/models"),null);
+  await assert.rejects(shared.pinnedJsonRequest(load,endpoint,{}),/address/);
+  for(const item of [{family:4,address:"10.0.0.1"},{family:4,address:"127.0.0.1"},
+    {family:6,address:"::1"},{family:6,address:"198.18.1.3"}]){
+    addresses[1]=item;
+    await assert.rejects(read("openai"),/address/);
+  }
+});
+
 test("model discovery pins DNS and reads the actual decoded byte count", async () => {
   const { pinnedJsonRequest, localGatewayUrl } = require("../crates/adapters/shared/portal-main-helpers.cjs");
   for (const url of ["http://2130706433:82", "http://127.0.0.2", "http://[::ffff:127.0.0.1]",
@@ -131,7 +177,7 @@ test("managed model ownership survives offline launch, key rotation, unsafe stor
   let primary="first-key", calls=0, now=Date.now();
   t.mock.method(Date,"now",()=>now);
   const start=()=>create({root:()=>root, profile:()=>({}), matchesPrimary:async key=>key===primary,
-    modelEndpoint, schema:'behavesAs:z.enum(["claude-sonnet-8-1","claude-sonnet-8-11","claude-sonnet-8-2"])',
+    modelEndpoint, schema:'behavesAs:z.enum(["claude-sonnet-8-1","claude-sonnet-8-11","claude-sonnet-8-2"]),maxEffort:z.enum(["low","medium","high"])',
     storage:{isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},
     request:async(url,{headers})=>{
       assert.equal(url,modelEndpoint);
@@ -241,6 +287,28 @@ test("legacy groups migrate only for their owner and never authorize unknown fal
   assert.deepEqual(fs.readdirSync(other),[]);
 });
 
+test("all desktop adapters keep primary discovery when secure storage is incomplete", async t => {
+  const {createModelRouter}=require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"cca-optional-storage-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const baseUrl="https://synthetic.example";
+  for(const [client,protocol] of [["claude","messages"],["codex","responses"],["antigravity","openai"]]) {
+    const route={baseUrl,protocol,token:"test-primary"};
+    for(const safeStorage of [
+      {isEncryptionAvailable:()=>true,encryptString:()=>assert.fail()},
+      {isEncryptionAvailable:()=>true, get decryptString(){throw Error("unavailable")}},
+      {isEncryptionAvailable:()=>Promise.resolve(true),encryptString:()=>assert.fail(),decryptString:()=>assert.fail()},
+    ]) {
+      const load=id=>{if (id.endsWith(".node"))throw Error("no optional native binding");return require(id)};
+      const router=createModelRouter(load,client,{app:{getPath:()=>root},safeStorage},
+        async()=>Response.json({data:[{id:"gpt-6-sol"}]}),baseUrl+"/v1/models","Synthetic");
+      assert.equal((await router.active(route)).routes.get("gpt-6-sol").index,0);
+      assert.match((await router.groups({op:"status"},async()=>route)).error,/加密/);
+      assert.deepEqual(fs.readdirSync(root),[]);
+    }
+  }
+});
+
 test("Claude managed picker discovers once, isolates group edits and switches idle sessions by credential", async t => {
   const source = loadPortalMainSource("../crates/adapters/claude/src/portal/models.cjs");
   const create = new Function("require", source + "\nreturn __ccaCreateClaudeModels;")(require);
@@ -250,8 +318,8 @@ test("Claude managed picker discovers once, isolates group edits and switches id
   const trusted = () => true;
   const auth = [];
   const creds = () => ({provider:"gateway",apiKey:"primary",baseUrl:host,models:[{name:"gpt-6.3-astra"}]});
-  const start = (unavailable, extra=[]) => create({
-    modelEndpoint:host+"/v1/models",
+  const start = (unavailable, extra=[], schema) => create({
+    modelEndpoint:host+"/v1/models",schema,
     root:()=>root,profile:()=>({}),matchesPrimary:async key=>key==="primary",
     storage:{isEncryptionAvailable:trusted,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()},
     request:async (url,options)=>{
@@ -259,10 +327,11 @@ test("Claude managed picker discovers once, isolates group edits and switches id
       assert.equal(options.redirect,"error");
       const key=options.headers.Authorization;
       auth.push(key);
-      if (key==="Bearer "+unavailable) return new Response(null,{status:503});
+      const failure=typeof unavailable==="function" ? unavailable() : unavailable;
+      if (key==="Bearer "+failure) return new Response(null,{status:503});
       const data = [{id:"gpt-6.3-astra"},{id:"gpt-image-1"},{id:"not a model"},{id:"gemini-4-video"},
         {id:"gpt-6.3-review"},{id:"gemini-4-live"},{id:"gpt-6.4-"+key.slice(7)}];
-      if(key==="Bearer secondary") data.push({id:"gemini-4-carbon",context_window:128000});
+      if(key==="Bearer secondary") data.push({id:failure==="delisted"?"gemini-4-hydrogen":"gemini-4-carbon",context_window:128000});
       else data.push({id:"gpt-6.4-astra"},{id:"claude-opus-5-6"},...extra);
       return Response.json({data});
     }
@@ -288,7 +357,27 @@ test("Claude managed picker discovers once, isolates group edits and switches id
   await next.discover(d);
   assert.equal(next.settings(config,{managesProviderRouting:true}).models.list.length,4);
   assert.equal(config.models.list.length,1);
-  assert.equal(d.models[3].maxEffort,"high");
+  assert.equal(d.models[3].maxEffort,undefined);
+  await t.test("repeated discovery keeps the native SDK list bound to the same managed profile",async()=>{
+    const app=start(), a=creds(), b=creds();
+    const original=a.models, second=b.models, target={managesProviderRouting:true};
+    const view=list=>app.settings({models:{list}},target).models.list;
+    await app.discover(a);
+    await app.discover(b);
+    assert.equal(view(original),b.models);
+    assert.equal(view(second),b.models);
+    const unseen=creds().models;
+    assert.equal(view(unseen),unseen);
+    assert.equal(app.settings({models:{list:original}},{}).models.list,original);
+    original.push({name:"unrelated"});
+    assert.equal(view(original),original);
+    const other={...creds(),models:[{name:"claude-opus-5-6"}]};
+    await app.discover(other);
+    assert.equal(view(second),second);
+    await app.discover({provider:"subscription"});
+    await app.discover(creds());
+    assert.equal(view(second),second);
+  });
   // Native health checks use the primary key, even after adding more groups.
   assert.deepEqual(next.probeModels(d.models).map(row=>row.name),c.models.map(row=>row.name));
   const other = [{name:"gemini-4-carbon"}];
@@ -300,13 +389,12 @@ test("Claude managed picker discovers once, isolates group edits and switches id
   ].map(id=>({id,name:id,thinking:{effort:"medium"}}));
   const rows = next.picker(catalog);
   assert.deepEqual(rows.filter(row=>row.section==="main").map(row=>row.id),
-    ["claude-fable-5-2","claude-opus-5-10","claude-sonnet-5-6","claude-haiku-5-5"]);
-  assert.deepEqual(rows.slice(-2).map(r=>r.id),["gpt-6.3-astra","gemini-4-carbon"]);
-  assert.ok(rows.slice(4).every(r=>r.section==="overflow"));
+    ["claude-fable-5-2","claude-opus-5-10","claude-sonnet-5-6","claude-haiku-5-5","gpt-6.3-astra","gemini-4-carbon"]);
+  assert.ok(rows.slice(6).every(r=>r.section==="overflow"));
   assert.equal(rows.length,catalog.length);
   assert.equal(catalog[0].section,undefined);
-  assert.equal(rows.at(-1).thinking,catalog[0].thinking);
-  assert.equal(next.picker([catalog[0]])[0].section,"overflow");
+  assert.equal(rows[5].thinking,catalog[0].thinking);
+  assert.equal(next.picker([catalog[0]])[0].section,"main");
   const restricted = next.picker([
     {id:"claude-opus-6",disabled:true},
     {id:"claude-opus-5-11",section:"deprecated"},
@@ -332,6 +420,113 @@ test("Claude managed picker discovers once, isolates group edits and switches id
   assert.equal(next.pickerAsset(file,duplicate),duplicate);
   const env = {ANTHROPIC_BASE_URL:host,ANTHROPIC_AUTH_TOKEN:"primary"};
   const sdk = model=>next.options({model,env}).env;
+  const effortSchema='maxEffort:z.enum(["low","medium","high","xhigh","max"])';
+  await t.test("capability detection follows the field schema independently of Desktop hook compatibility",async()=>{
+    // Representative minified field signatures only. The installer separately
+    // requires a complete set of hooks before enabling model integration.
+    const field=(wrap,string,label,check)=>
+      `behavesAs:${wrap}(${string}().trim().refine((e=>!${check}.test(e))).transform((e=>e||void 0)).optional().catch(void 0),{label:${label}({defaultMessage:"Claude model behind this ID",id:"label"}),mono:!0,placeholder:${label}({defaultMessage:"claude-sonnet-5",id:"example"})})`;
+    for (const [shape,schema,expected] of [
+      ["19.9903.1",field("L","S","H","Tx"),"claude-sonnet-5"],
+      ["20.3155.1",field("F","x","B","Qy"),"claude-sonnet-5"],
+      ["JSON enum",'{"behavesAs":{"enum":["claude-sonnet-4-6","claude-sonnet-4-7"]}}',"claude-sonnet-4-7"],
+      ["unknown field with unrelated example",'behavesAs:custom(),'+field("F","x","B","Qy").replace("behavesAs","alias"),undefined],
+    ]) {
+      const app=start(null,[],schema+","+effortSchema), input=creds();
+      await app.discover(input);
+      for (const [id,max,key] of [["gpt-6.3-astra","max","primary"],["gemini-4-carbon","high","secondary"]]) {
+        const row=input.models.find(m=>m.name===id);
+        assert.equal(row.behavesAs,expected,shape);
+        assert.equal(row.maxEffort,expected ? max : undefined,shape);
+        const options=app.options({env,model:id,effort:max});
+        assert.equal(options.model,id,shape);
+        assert.equal(options.env.ANTHROPIC_AUTH_TOKEN,key,shape);
+      }
+    }
+  });
+  await t.test("Desktop's free text capability field enables native effort without renaming the model",async()=>{
+    const schema='behavesAs:F(x().trim().refine((e=>!Qy.test(e))).transform((e=>e||void 0)).optional().catch(void 0),{label:B({defaultMessage:"Claude model behind this ID"}),mono:!0,placeholder:B({defaultMessage:"claude-sonnet-5",id:"example"})})';
+    const extra=[
+      {id:"gemini-4-hydrogen"},{id:"gemini-4-neon"},{id:"gemini-4-helium"},
+      {id:"gpt-6-empty",reasoning_efforts:[]},{id:"gpt-6-disabled",supports_thinking:false},
+      {id:"gpt-6-limited",reasoning_efforts:["medium","low"]},
+      {id:"gpt-6-gaps",reasoning_efforts:["low","high"]},
+      {id:"gpt-6-unavailable",reasoning_efforts:["none","minimal"]},
+    ];
+    const app=start(null,extra,schema+","+effortSchema), input=creds();
+    await app.discover(input);
+    const row=id=>input.models.find(m=>m.name===id);
+    for (const [id,max] of Object.entries({
+      "gpt-6.3-astra":"max","gemini-4-hydrogen":"xhigh","gemini-4-helium":"xhigh",
+      "gemini-4-neon":"xhigh","gemini-4-carbon":"high","gpt-6-limited":"medium","gpt-6-gaps":"low",
+    })) {
+      assert.equal(row(id).behavesAs,"claude-sonnet-5",id);
+      assert.equal(row(id).maxEffort,max,id);
+      const options=app.options({env,model:id,effort:max});
+      assert.equal(options.model,id);
+      assert.equal(options.effort,max);
+      assert.equal(options.env.ANTHROPIC_AUTH_TOKEN,id==="gemini-4-carbon"?"secondary":"primary");
+    }
+    for (const id of ["gpt-6-disabled","gpt-6-empty","gpt-6-unavailable","claude-opus-5-6"]) {
+      assert.equal(row(id).behavesAs,undefined,id);
+      assert.equal(row(id).maxEffort,undefined,id);
+    }
+    for (const other of [undefined,schema.replace("behavesAs","other"),schema.replace("claude-sonnet-5","arbitrary")]) {
+      const unknown=creds();
+      await start(null,[],other).discover(unknown);
+      assert.equal(unknown.models[0].behavesAs,undefined);
+    }
+  });
+  await t.test("host enums cap the native effort menu independently from labels and 1M variants",async()=>{
+    const alias='behavesAs:z.enum(["claude-sonnet-5"])';
+    const fields='labelOverride:F(x().trim().optional()),supports1m:F(C().optional().catch(void 0))';
+    const linked='const $v=["low","medium","high","xhigh"],other=["low","medium","high","xhigh","max"];maxEffort:F(f2($v).optional().catch("low"),{label:foo})';
+    for (const [definition,want] of [
+      [linked,"xhigh"],[linked.replaceAll("$v","Tb"),"xhigh"],
+      ['"maxEffort":{"enum":["low","medium"]}',"medium"],
+      [linked.replace("xhigh","unknown"),undefined],[linked.replace("f2($v)","f2(missing)"),undefined],
+      [linked+';$v=["low"]',undefined],[effortSchema+","+effortSchema,undefined],
+      [effortSchema+","+alias,undefined],["",undefined],
+    ]) {
+      const app=start(null,[{id:"claude-opus-6",context_window:1000000}],alias+","+fields+","+definition);
+      const input=creds();
+      await app.discover(input);
+      const gpt=input.models[0];
+      assert.equal(gpt.maxEffort,want,definition);
+      assert.equal(gpt.behavesAs,want ? "claude-sonnet-5" : undefined,definition);
+      assert.equal(gpt.labelOverride,"GPT 6.3 Astra");
+      assert.equal(input.models.find(m=>m.name==="claude-opus-6").supports1m,true);
+      assert.equal(app.options({model:"gemini-4-carbon",env}).env.ANTHROPIC_AUTH_TOKEN,"secondary");
+    }
+  });
+  await t.test("unknown picker, SDK or session shapes never reroute a known secondary model to the primary",async()=>{
+    const model="gemini-4-carbon";
+    const item={id:model};
+    for (const rows of [[item,null],[item,{name:model}],[{...item,section:"pinned"}]])
+      assert.equal(next.picker(rows),rows);
+    const options={env,model,resume:"id"};
+    assert.equal(next.settings(null,{}),null);
+    assert.equal(next.options(undefined),undefined);
+    assert.equal(next.manualDefault(null),false);
+    assert.throws(()=>next.options({...options,model:{id:model}}),/密钥分组/);
+    for (const headers of [{"x-api-key":"primary"},"Authorization: Bearer other","X-Api-Key: "])
+      assert.throws(()=>next.options({...options,env:{...env,ANTHROPIC_CUSTOM_HEADERS:headers}}),/自定义请求头/);
+    const env2={...env,ANTHROPIC_CUSTOM_HEADERS:"X-Api-Key : primary\r\nOther: keep"};
+    assert.equal(next.options({...options,env:env2}).env.ANTHROPIC_CUSTOM_HEADERS,"X-Api-Key : secondary\r\nOther: keep");
+    assert.equal(env2.ANTHROPIC_CUSTOM_HEADERS,"X-Api-Key : primary\r\nOther: keep");
+    const prior={model:"gpt-6.3-astra",query:{}};
+    await assert.rejects(next.switching({},"id",prior,model),/安全切换/);
+    await assert.rejects(next.switching({},"id",prior,{id:model}),/会话模型/);
+    assert.deepEqual(prior,{model:"gpt-6.3-astra",query:{}});
+    const app=start(), future={...creds(),models:{list:[item]}};
+    await app.discover(creds());
+    assert.equal(app.allows(model),true);
+    await app.discover(future);
+    assert.deepEqual(future.models,{list:[item]});
+    assert.equal(app.allows(model),false);
+    await app.discover(creds());
+    assert.equal(app.options(options).env.ANTHROPIC_AUTH_TOKEN,"secondary");
+  });
   await t.test("small explicit windows and disabled thinking override Claude compatibility defaults",async()=>{
     const model="gemini-4-small", initial=creds();
     const small=start(null,[{id:model,context_length:32000,supports_thinking:false,reasoning_efforts:["high"]}]);
@@ -340,6 +535,47 @@ test("Claude managed picker discovers once, isolates group edits and switches id
     assert.equal(small.options({model,env}).env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,"32000");
     const user={...env,CLAUDE_CODE_MAX_CONTEXT_TOKENS:"16000"};
     assert.equal(small.options({model,env:user}).env.CLAUDE_CODE_MAX_CONTEXT_TOKENS,"16000");
+  });
+  await t.test("Claude native rediscovery uses shared TTLs and never falls through to the primary on a delisted model",async t=>{
+    let now=Date.now(), fault;
+    t.mock.method(Date,"now",()=>now);
+    const app=start(()=>fault), initial=creds(), model="gemini-4-carbon";
+    await app.discover(initial);
+    const before=auth.length;
+    const key=()=>app.options({model,env}).env.ANTHROPIC_AUTH_TOKEN;
+    fault="secondary";
+    now+=299999;
+    await app.discover(initial);
+    assert.equal(auth.length,before);
+    assert.equal(key(),"secondary");
+    now++;
+    await Promise.all([app.discover(initial),app.discover(initial)]);
+    assert.equal(auth.length,before+2);
+    assert.throws(key,/不完整/);
+    assert.equal(initial.models.some(m=>m.name===model),false);
+    fault=undefined;
+    now+=15000;
+    await app.discover(initial);
+    assert.equal(auth.length,before+3);
+    assert.equal(key(),"secondary");
+    now+=300000;
+    fault="delisted";
+    await app.discover(initial);
+    assert.throws(key,/已不可用/);
+    assert.ok(initial.models.some(m=>m.name==="gemini-4-hydrogen"));
+    assert.equal(initial.models.some(m=>m.name===model),false);
+    await assert.rejects(app.switching({ccaPause:()=>assert.fail("paused")}, "id",
+      {model:"gpt-6.3-astra",query:{}},model),/已不可用/);
+    // With the primary offline, an unconfirmed secondary ID is excluded.
+    // The original native preference must not reappear as a usable route.
+    const isolated=start("primary"), stale=creds();
+    await isolated.discover(stale);
+    assert.deepEqual(stale.models,[]);
+    assert.throws(()=>isolated.options({model:"gpt-6.3-astra",env}),/不完整/);
+    fault=undefined;
+    now+=300000;
+    await app.discover(initial);
+    assert.equal(key(),"secondary");
   });
   for (const missing of ["primary","secondary"]) {
     await t.test("incomplete catalog never reassigns a key when missing "+missing,async()=>{
@@ -569,6 +805,8 @@ test("Claude portal exposes footer IPC and preserves native tray and application
     const state = await inspect().handlers.get("cca-claude-portal:get-state")(event, { footerMounted: true });
     assert.equal(state.mode, "3p");
     assert.equal(state.maskedBalance, "****");
+    assert.equal(state.modelGroupsEnabled, false);
+    assert.equal(inspect().handlers.has("cca-claude-portal:groups"),false);
     assert.equal(state.hasAppMenuEntry, false);
     assert.equal(state.hasTrayEntry, false);
     assert.equal(JSON.stringify(state).includes("sk-test-fixture"), false);
@@ -706,6 +944,20 @@ test("Claude mode switch protects the profile index on parse and write failures"
     inferenceGatewayBaseUrl: "https://gateway.example.com", inferenceGatewayApiKey: "fixture",
   }));
   const switchMode = () => portal.switchClaudeModeAndRelaunch({ rootDir, targetMode: "3p", skipRelaunch: true });
+  for (const future of [{appliedId:{id:"managed"}},{entries:{next:[]}}]) {
+    fs.writeFileSync(meta,JSON.stringify(future));
+    assert.throws(switchMode,/无法识别/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(meta,"utf8")),future);
+    assert.equal(fs.readFileSync(config,"utf8"),original);
+  }
+  fs.writeFileSync(meta,'{}');
+  fs.writeFileSync(config,'{"deploymentMode":"future"}');
+  assert.throws(switchMode,/无法识别/);
+  assert.equal(fs.readFileSync(config,"utf8"),'{"deploymentMode":"future"}');
+  fs.writeFileSync(config,original);
+  assert.throws(()=>portal.switchClaudeModeAndRelaunch({rootDir,targetMode:"3p",app:{}}),/原生重启/);
+  assert.equal(fs.readFileSync(meta,"utf8"),'{}');
+  assert.equal(fs.readFileSync(config,"utf8"),original);
   const corrupt = '{"entries":[';
   fs.writeFileSync(meta, corrupt);
   assert.throws(switchMode);
@@ -1152,6 +1404,18 @@ async function mountClaudePreload(t, handlers = {}, clock = {}, isOpen = () => t
   await new Promise(resolve => setImmediate(resolve));
   return { adapter, state, document, view: () => view, listeners };
 }
+
+test("Claude preload requests groups only when the main process confirms the model integration",async t=>{
+  let calls=0;
+  const {adapter,state}=await mountClaudePreload(t,{groups:()=>{calls++;return {revision:"fixture"};}});
+  for (const enabled of [undefined,false,"true",true,false]) {
+    state.modelGroupsEnabled=enabled;
+    await adapter.onRefresh();
+    const groups=await adapter.onGroups({op:"status"});
+    assert.equal(groups?.revision,enabled===true ? "fixture" : undefined);
+  }
+  assert.equal(calls,1);
+});
 
 test("Claude compares a sealed managed key by fingerprint only and fails closed on a different field", async () => {
   const source = fs.readFileSync(path.join(__dirname, "../crates/adapters/claude/src/portal/main.cjs"), "utf8");

@@ -28,6 +28,17 @@ pub(super) fn parsed_js<'a>(arena: &'a Allocator, source: &'a str) -> Option<Par
     (!parsed.fatal_error && parsed.diagnostics.is_empty()).then_some(parsed)
 }
 
+/// Match executable tokens across formatting changes. Do not count text in a
+/// comment, string, template literal or another identifier as a host feature.
+pub(super) fn has_tokens(tokens: &[oxc_parser::Token], source: &str, expected: &[&str]) -> bool {
+    tokens.windows(expected.len()).any(|window| {
+        window
+            .iter()
+            .map(|t| t.span().source_text(source))
+            .eq(expected.iter().copied())
+    })
+}
+
 /// Some builds export a bundled CommonJS preload instead of exposing the
 /// bridge directly. Require the bridge only when it identifies the renderer.
 pub(super) fn valid_preload(source: &str, require_bridge: bool) -> bool {
@@ -38,14 +49,11 @@ pub(super) fn valid_preload(source: &str, require_bridge: bool) -> bool {
     if !require_bridge {
         return !js.program.body.is_empty();
     }
-    js.tokens.windows(4).any(|window| {
-        window.iter().map(|t| t.span().source_text(source)).eq([
-            "contextBridge",
-            ".",
-            "exposeInMainWorld",
-            "(",
-        ])
-    })
+    has_tokens(
+        &js.tokens,
+        source,
+        &["contextBridge", ".", "exposeInMainWorld", "("],
+    )
 }
 
 pub(super) fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {

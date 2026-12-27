@@ -17,6 +17,7 @@ fn profile() -> ProviderProfile {
         haiku_model: None,
         subagent_model: None,
         wire_protocol: None,
+        context_window: None,
     }
 }
 
@@ -244,6 +245,128 @@ fn codex_supports_existing_inline_provider_tables() {
         official(Client::Codex, &active, &saved, &active).unwrap(),
         saved
     );
+}
+
+#[test]
+fn codex_official_restores_only_managed_context_after_a_live_window_change() {
+    let mut saved = empty(Client::Codex);
+    put(
+        &mut saved,
+        "config.toml",
+        b"model_context_window = 272000 # original\n",
+    );
+    let mut route = profile();
+    route.context_window = Some(1_000_000);
+    let active = provider(Client::Codex, &saved, &route, TOKEN).unwrap();
+    let original = std::str::from_utf8(active["config.toml"].as_ref().unwrap()).unwrap();
+    let mut live = active.clone();
+    let changed = original
+        .replace("1000000", "512000")
+        .replace("900000", "480000");
+    assert!(changed.contains("512000") && changed.contains("480000"));
+    let changed = format!("{changed}\n[mcp_servers.user]\ncommand = 'preserved'\n");
+    put(&mut live, "config.toml", changed.as_bytes());
+    let result = official(Client::Codex, &live, &saved, &active).unwrap();
+    let restored = std::str::from_utf8(result["config.toml"].as_ref().unwrap()).unwrap();
+    assert!(restored.contains("272000 # original"));
+    assert!(!restored.contains("model_auto_compact_token_limit"));
+    assert!(restored.contains("command = 'preserved'"));
+    for invalid in [
+        changed.replace("512000", "'invalid'"),
+        changed.replace("512000", "-1"),
+        changed.replace("512000", "4294967296"),
+        changed.replace("cca_managed", "unmanaged"),
+    ] {
+        put(&mut live, "config.toml", invalid.as_bytes());
+        assert!(official(Client::Codex, &live, &saved, &active).is_err());
+    }
+}
+
+#[test]
+fn codex_context_window_writes_top_level_keys_restores_baseline_and_preserves_manual_edits() {
+    // 1. Writing 1M context window places root keys before any section headers and restores cleanly
+    let mut saved = empty(Client::Codex);
+    put(
+        &mut saved,
+        "config.toml",
+        b"[desktop]\nlocaleOverride = \"zh-CN\"\n",
+    );
+    let mut p_1m = profile();
+    p_1m.context_window = Some(1_000_000);
+    let active = provider(Client::Codex, &saved, &p_1m, TOKEN).unwrap();
+    let config = std::str::from_utf8(active["config.toml"].as_ref().unwrap()).unwrap();
+    let desktop_pos = config.find("[desktop]").unwrap();
+    let window_pos = config.find("model_context_window").unwrap();
+    let compact_pos = config.find("model_auto_compact_token_limit").unwrap();
+    assert!(window_pos < desktop_pos && compact_pos < desktop_pos);
+    let parsed = config.parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(parsed["model_context_window"].as_integer(), Some(1_000_000));
+    assert_eq!(
+        parsed["model_auto_compact_token_limit"].as_integer(),
+        Some(900_000)
+    );
+
+    // Live edit to unrelated table while on 1M provider still removes our context keys on restore
+    let mut live = active.clone();
+    put(
+        &mut live,
+        "config.toml",
+        format!("{config}\n[features]\nvoice = true\n").as_bytes(),
+    );
+    let restored = official(Client::Codex, &live, &saved, &active).unwrap();
+    let restored_str = std::str::from_utf8(restored["config.toml"].as_ref().unwrap()).unwrap();
+    let restored_doc = restored_str.parse::<toml_edit::DocumentMut>().unwrap();
+    assert!(restored_doc.get("model_context_window").is_none());
+    assert!(restored_doc.get("model_auto_compact_token_limit").is_none());
+    assert_eq!(
+        restored_doc["desktop"]["localeOverride"].as_str(),
+        Some("zh-CN")
+    );
+    assert_eq!(restored_doc["features"]["voice"].as_bool(), Some(true));
+
+    // 2. Existing official context window with comment is restored verbatim
+    let mut saved_with_ctx = empty(Client::Codex);
+    put(
+        &mut saved_with_ctx,
+        "config.toml",
+        b"model_context_window = 272000 # user baseline\n",
+    );
+    let active_ctx = provider(Client::Codex, &saved_with_ctx, &p_1m, TOKEN).unwrap();
+    let mut live_ctx = active_ctx.clone();
+    let edited_model = std::str::from_utf8(active_ctx["config.toml"].as_ref().unwrap())
+        .unwrap()
+        .replace("model = \"primary\"", "model = \"gpt-6.3-astra\"");
+    put(&mut live_ctx, "config.toml", edited_model.as_bytes());
+    let restored_ctx = official(Client::Codex, &live_ctx, &saved_with_ctx, &active_ctx).unwrap();
+    let restored_ctx_str =
+        std::str::from_utf8(restored_ctx["config.toml"].as_ref().unwrap()).unwrap();
+    assert!(restored_ctx_str.contains("model_context_window = 272000 # user baseline"));
+    assert!(!restored_ctx_str.contains("model_auto_compact_token_limit"));
+
+    // 3. When profile leaves context_window unset (None), manual user edit on live config is preserved
+    let default_active = provider(Client::Codex, &saved, &profile(), TOKEN).unwrap();
+    let mut manual_live = default_active.clone();
+    let manual_cfg = format!(
+        "model_context_window = 500000\n{}",
+        std::str::from_utf8(default_active["config.toml"].as_ref().unwrap()).unwrap()
+    );
+    put(&mut manual_live, "config.toml", manual_cfg.as_bytes());
+    let manual_restored = official(Client::Codex, &manual_live, &saved, &default_active).unwrap();
+    let manual_doc = std::str::from_utf8(manual_restored["config.toml"].as_ref().unwrap())
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(
+        manual_doc["model_context_window"].as_integer(),
+        Some(500_000)
+    );
+
+    // 4. Out-of-range context_window values are rejected
+    for bad in [0, 4095, 10_000_001] {
+        let mut invalid = profile();
+        invalid.context_window = Some(bad);
+        assert!(provider(Client::Codex, &saved, &invalid, TOKEN).is_err());
+    }
 }
 
 #[test]

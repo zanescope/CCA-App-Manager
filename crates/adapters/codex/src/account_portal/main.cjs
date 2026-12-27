@@ -6,7 +6,6 @@ const openChannel = "cca:codex-account:open";
 const { createHmac, randomBytes } = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { lookup } = require("node:dns");
 const { isIP } = require("node:net");
 
 const __ccaShared =
@@ -18,9 +17,6 @@ const {
   PRIVACY_STATE,
   execPinnedBalanceHelper,
   isPrivacyPreferenceHidden,
-  isTunFakeIpV4,
-  isPublicIpv4,
-  isPublicIpv6,
   sanitizeBadgeIcon,
   sanitizeThemeAccent,
 } = __ccaShared;
@@ -82,31 +78,7 @@ function allowedUrl(raw, fixture) {
   return url;
 }
 
-function publicAddress({ address, family }) {
-  if (family !== isIP(address)) return false;
-  if (family === 4) return isPublicIpv4(address);
-  return family === 6 && isPublicIpv6(address);
-}
-
-function allowedDnsAnswer(entry) {
-  // Permit desktop TUN Fake-IP DNS answers (198.18.0.0/15, matching http-transport) only for
-  // validated public HTTPS domain names whose TLS certificate is still verified end-to-end.
-  return publicAddress(entry) || (entry.family === 4 && isIP(entry.address) === 4 && isTunFakeIpV4(entry.address));
-}
-
-function pinLookup(host, options, done) {
-  lookup(host, { all: true }, (error, answers) => {
-    answers = __ccaShared.gatewayAnswers(answers,isIP);
-    if (error || !answers?.length || !answers.every(allowedDnsAnswer)) {
-      done(new Error("portal address unavailable"));
-      return;
-    }
-    const selected = options.family ? answers.filter(item => item.family === options.family) : answers;
-    if (!selected.length) done(new Error("portal address unavailable"));
-    else if (options.all) done(null, selected);
-    else done(null, selected[0].address, selected[0].family);
-  });
-}
+const pinLookup = __ccaShared.gatewayLookup(require);
 
 function errorEnvelope(value, successStatuses = successCodes, allowedCodes = successCodes) {
   return !value || typeof value !== "object" || Array.isArray(value) ||
@@ -274,8 +246,12 @@ function trustedWindow({sender: contents, senderFrame: frame}) {
 
 const routeChanged = "cca:codex-account:route-changed";
 
+function codexHome() {
+  return process.env.CODEX_HOME?.trim() || path.join(require("node:os").homedir(), ".codex");
+}
+
 function routeWatchTargets() {
-  const home = process.env.CODEX_HOME?.trim() || path.join(require("node:os").homedir(), ".codex");
+  const home = codexHome();
   const targets = [[home, name => name === "config.toml" || name === "auth.json"]];
   // The manager can save a gateway without changing the active config.toml.
   // Match tx_engine::canonical_install_root_id for the Windows home scope.
@@ -384,7 +360,7 @@ async function readSavedBalance(helper, reason) {
 
 // A loaded thread ignores provider overrides on resume. Release only our
 // subscription, then require evidence the native backend actually reloaded it.
-function createThreadHandoff({rpc, resume, readCatalog, fingerprint, timeout=90000}) {
+function createThreadHandoff({rpc, resume, readCatalog, fingerprint, onGenerating, timeout=90000}) {
   const locks = new Map(), usage = new Map(), uncertain = new Set();
   const sameFile = (a,b) => typeof a==="string" && typeof b==="string" &&
     (a===b || (process.platform==="win32" && path.win32.toNamespacedPath(a)===path.win32.toNamespacedPath(b)));
@@ -417,6 +393,12 @@ function createThreadHandoff({rpc, resume, readCatalog, fingerprint, timeout=900
   }
   async function idle(threadId,expected) {
     const {thread} = await rpc("thread/read",{threadId,includeTurns:false});
+    if (thread?.id===threadId && thread.modelProvider==="cca_managed" && thread.status?.type==="active") {
+      // Desktop collapses RPC errors into a generic model-settings toast.
+      // A missing bridge must never unblock the switch or cancel the turn.
+      try { Promise.resolve(onGenerating?.(threadId)).catch(()=>{}); } catch {}
+      throw Error("正在回复，请等待本轮结束后再切换模型。");
+    }
     if (thread?.id!==threadId || thread.ephemeral!==false || !thread.path ||
         thread.modelProvider!=="cca_managed" || thread.status?.type!=="idle" ||
         thread.model!==expected || thread.attachedToThreadId) busy();
@@ -498,16 +480,82 @@ function createThreadHandoff({rpc, resume, readCatalog, fingerprint, timeout=900
   return {observe,switchTo,busy:id=>locks.has(id),uncertain};
 }
 
+// Probe every write before wrapping the first method. A sealed host or a
+// getter-only shim must not leave a half-installed thread route.
+function canWrap(target,name,optional=false) {
+  try {
+    for (let owner=target;owner;owner=Object.getPrototypeOf(owner)) {
+      const descriptor=Object.getOwnPropertyDescriptor(owner,name);
+      if (!descriptor) continue;
+      return descriptor.writable===true && (owner===target || Object.isExtensible(target)) &&
+        (typeof descriptor.value==="function" || (optional && descriptor.value==null));
+    }
+    return optional && Object.isExtensible(target);
+  } catch { return false; }
+}
+
+// An older host can persist its global default just by opening a newer
+// thread. Keep a bounded, one-use hint for that exact downgrade. The file
+// contains only hashes, never thread IDs, messages, paths or credentials.
+function nativeEffortHints(home) {
+  const hash=value=>require("node:crypto").createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const special=["ultra","persistent"];
+  let queue=Promise.resolve();
+  async function change(id, state) {
+    const file=path.join(home ?? codexHome(),".cca-native-efforts.json");
+    const key=hash(id);
+    let entries=[];
+    try {
+      entries=JSON.parse(await tinyFile(file,20000));
+      if (!Array.isArray(entries) || entries.some(s=>typeof s!=="string" || !/^[a-f0-9]{128}$/.test(s))) return;
+    } catch (e) { if (e.code!=="ENOENT") return; }
+    const previous=entries.find(s=>s.startsWith(key));
+    let next,restore;
+    if (state && Number.isSafeInteger(state.recency)) {
+      const {model,recency,saved,fallback,levels}=state;
+      const stamp=(level,applied)=>key+hash([id,model,recency,fallback,level,applied]);
+      if (special.includes(saved) && !levels?.has(saved)) {
+        next=stamp(saved,levels?.size ? fallback : "medium");
+      } else if (previous) {
+        const original=special.find(level=>stamp(level,saved)===previous);
+        if (original && levels?.has(original)) restore=original;
+        else if (original) next=previous;
+      }
+    }
+    if (next===previous) return next ? {downgraded:true} : undefined;
+    entries=entries.filter(s=>!s.startsWith(key));
+    if (next) entries.push(next);
+    const tmp=file+"."+randomBytes(8).toString("hex");
+    await fs.writeFile(tmp,JSON.stringify(entries.slice(-128)),{flag:"wx",mode:0o600});
+    try { await fs.rename(tmp,file); }
+    finally { await fs.unlink(tmp).catch(()=>{}); }
+    return {restore,downgraded:!!next};
+  }
+  return (id,state)=>{
+    queue=queue.then(()=>change(id,state)).catch(()=>undefined);
+    return queue;
+  };
+}
+
 // Bind a provider only at a native thread boundary. Never mutate a queued
 // renderer request or the shared provider, even while two windows start.
-function installThreadRoutes(local, readCatalog) {
-  const finalizer = local?.threadStartPreparation;
-  const queue = local?.clientRequestQueue?.options;
-  if (!queue || typeof finalizer?.prepare !== "function" ||
-      typeof local.routeIncomingMessage !== "function" || typeof local.sendInternalRequest !== "function") return false;
+function installThreadRoutes(local, readCatalog, onGenerating) {
+  let finalizer, queue;
+  try {
+    finalizer = local?.threadStartPreparation;
+    queue = local?.clientRequestQueue?.options;
+  } catch { return false; }
+  if (!queue || !canWrap(finalizer,"prepare") || !canWrap(queue,"prepareDesktopRequest",true) ||
+      !canWrap(local,"routeIncomingMessage") || !canWrap(local,"sendInternalRequest") ||
+      !__ccaShared.supportsMethods(local,["sendAppServerRequest"]) || modelListConnections.has(local)) return false;
   const opening = new Set(["thread/start","thread/resume","thread/fork"]);
   const updates = new Set(["turn/start","thread/settings/update","turn/settings/update"]);
   const pending = new Map(), sessions = new Map();
+  const hint=nativeEffortHints();
+  const delegation=createCodexDelegation(async cwd=>{
+    const result=await local.sendAppServerRequest("config/read",{cwd,includeLayers:false});
+    return result?.config && delegationPreferences(result.config);
+  });
   const restart = () => { throw Error("无法确定当前会话的密钥，请重新打开会话。"); };
   const modelOf = p => p.collaborationMode?.settings?.model || p.model || p.config?.model;
   const fingerprint = key => require("node:crypto").createHash("sha256").update(key).digest("hex");
@@ -524,14 +572,27 @@ function installThreadRoutes(local, readCatalog) {
     if (handoff.uncertain.has(p.threadId) && req.method!=="thread/resume") restart();
     const prior = handoff.uncertain.has(p.threadId) ? undefined : sessions.get(p.threadId);
     if (handoff.busy(p.threadId)) throw Error("当前会话正在切换模型，请稍后重试。");
-    if (updates.has(req.method) && prior && (!modelOf(p) || modelOf(p)===prior.model)) {
+    if (updates.has(req.method) && prior?.downgraded) {
+      await hint(p.threadId);
+      if (handoff.busy(p.threadId) || sessions.get(p.threadId)!==prior) restart();
+      delete prior.downgraded;
+    }
+    const same=prior && (!modelOf(p) || modelOf(p)===prior.model);
+    if (updates.has(req.method) && same && req.method!=="turn/start") {
       remember(pending,id,{method:req.method,binding:prior,row:{id:prior.model,efforts:prior.efforts},threadId:p.threadId});
       return req;
     }
-    if (updates.has(req.method) && !modelOf(p)) return req;
+    if (updates.has(req.method) && !prior && !modelOf(p)) return req;
     let catalog;
     try { catalog = await readCatalog(); } catch { /* handled below */ }
     if (handoff.busy(p.threadId) || (prior && sessions.get(p.threadId)!==prior)) restart();
+    if (same && req.method==="turn/start") {
+      // Revalidate both single and grouped sessions against discovery's
+      // existing cache. Revocation must not migrate a live thread to a new key.
+      const current=catalog?.routes.get(prior.model);
+      if (!current || fingerprint(current.key)!==prior.key || catalog.baseUrl!==prior.baseUrl)
+        throw Error("原模型的密钥分组不可用，请稍后重试。");
+    }
     if (!catalog) {
       if (prior && modelOf(p) && modelOf(p)!==prior.model) restart();
       return req;
@@ -541,14 +602,25 @@ function installThreadRoutes(local, readCatalog) {
     if (prewarm && req.method==="thread/start" && catalog.groups.length>1)
       throw Error("请在选定模型后创建会话。");
     let model = modelOf(p) || prior?.model;
-    if (!prior && (req.method==="thread/resume" || req.method==="thread/fork") && p.threadId) {
+    let savedEffort,recency,cwd=p.cwd ?? prior?.cwd;
+    if (p.threadId && (req.method==="thread/resume" || (!prior && req.method==="thread/fork"))) {
       // Resumes often omit the model. Do not silently use the current default
-      // for a thread created with a different group before a restart.
+      // for a thread created with a different group before a restart. Desktop
+      // may resume twice, and the saved effort can change between requests.
       let thread;
       try { thread = (await local.sendAppServerRequest("thread/read",{threadId:p.threadId,includeTurns:false}))?.thread; }
       catch { /* Native resume can still diagnose incomplete history. */ }
+      if (handoff.busy(p.threadId) || (prior && sessions.get(p.threadId)!==prior)) restart();
       if (thread?.modelProvider && thread.modelProvider!=="cca_managed") return req;
       model ||= thread?.model;
+      cwd ??= thread?.cwd;
+      // Native resume otherwise applies the global effort, even for a thread
+      // whose last model and effort were both persisted by the app-server.
+      if (req.method==="thread/resume" && thread?.id===p.threadId && thread.modelProvider==="cca_managed" &&
+          !p.history && (!p.path || p.path===thread.path) && model===thread.model) {
+        savedEffort=thread.reasoningEffort;
+        recency=thread.recencyAt;
+      }
       if (!model) {
         if (catalog.groups.length>1) throw Error("无法确认原会话模型，请先选择模型。");
         return req;
@@ -557,23 +629,57 @@ function installThreadRoutes(local, readCatalog) {
     model ||= catalog.selected;
     const row = catalog.routes.get(model);
     if (!row) {
-      if (prior?.secondary || catalog.groups.length>1) restart();
+      if (prior || catalog.groups.length>1) restart();
       return req;
     }
-    const context = [row.context,catalog.limit,p.config?.model_context_window]
-      .filter(n=>Number.isSafeInteger(n)&&n>0).sort((a,b)=>a-b)[0];
-    const binding = {model,key:fingerprint(row.key),context,secondary:row.index!==0,efforts:row.efforts,
-      options:prior?.options,effort:p.collaborationMode?.settings?.reasoning_effort ?? p.effort ?? prior?.effort};
+    // Native GPT levels such as Persistent are session preferences, not
+    // Responses wire values. Let this host translate only levels it offers
+    // for this exact model. Before the first list, retain legacy Ultra support.
+    const nativeLevels = modelListConnections.get(local);
+    const unrestricted = /^gpt-\d/.test(row.id) && !row.declaredEfforts && !row.efforts.length && row.thinking!==false;
+    const levels=nativeLevels?.get(row.id);
+    let downgraded=false;
+    if (unrestricted && nativeLevels && Number.isSafeInteger(recency)) {
+      const explicit=p.config?.model_reasoning_effort ?? p.effort ?? p.collaborationMode?.settings?.reasoning_effort;
+      const result=await hint(p.threadId,explicit==null
+        ? {model,recency,saved:savedEffort,fallback:catalog.effort,levels} : undefined);
+      if (handoff.busy(p.threadId) || (prior && sessions.get(p.threadId)!==prior)) restart();
+      if (result?.restore) savedEffort=result.restore;
+      downgraded=result?.downgraded;
+      // A gateway-only row has no native levels on older builds. Match its
+      // picker default instead of silently using a different global level.
+      if (downgraded && !levels?.size) savedEffort="medium";
+    }
+    const nativeEffort = typeof savedEffort==="string" && /^[a-z][a-z0-9_-]{0,31}$/.test(savedEffort) && unrestricted &&
+      (nativeLevels ? levels?.has(savedEffort) : savedEffort==="ultra");
+    const restoredEffort = nativeEffort || __ccaShared.effortLevels.includes(savedEffort) ? savedEffort : undefined;
+    const context = __ccaShared.modelWindow(row.context,catalog.limit,p.config?.model_context_window);
+    const binding = {model,key:fingerprint(row.key),context,secondary:row.index!==0,grouped:catalog.groups.length>1,efforts:row.efforts,
+      options:prior?.options,effort:__ccaShared.compatibleEffort(row.efforts,
+        p.collaborationMode?.settings?.reasoning_effort ?? p.effort ?? prior?.effort ?? catalog.effort)};
+    if (downgraded) binding.downgraded=true;
+    binding.baseUrl=catalog.baseUrl;
+    binding.cwd=cwd;
+    // Carry only the user's delegation overrides across a private re-open.
+    // In particular, never retain provider credentials or a past turn's effort.
+    binding.overrides=updates.has(req.method) ? prior?.overrides :
+      Object.fromEntries(Object.entries(p.config ?? {}).filter(([key])=>
+        /^(?:model_catalog_json|model_instructions_file|agents|features|profile)(?:\.|$)/.test(key)));
+    binding.scope=await delegation.plan(catalog,row,cwd,binding.overrides,p.threadId);
+    if (handoff.busy(p.threadId) || (prior && sessions.get(p.threadId)!==prior)) restart();
     if (prior && req.method !== "thread/fork") {
-      if (prior.key!==binding.key || (context && (!prior.context || context<prior.context))) {
+      const changed=binding.scope.id!==prior.scope.id;
+      if (prior.key!==binding.key || (context && (!prior.context || context<prior.context)) ||
+          (changed && updates.has(req.method))) {
         if (!["turn/start","thread/settings/update"].includes(req.method) ||
             [...pending.values()].some(v=>v.threadId===p.threadId)) restart();
         await handoff.switchTo(p.threadId,prior,binding,catalog);
         remember(sessions,p.threadId,binding);
       } else if (updates.has(req.method)) binding.context = prior.context;
+      else if (changed) binding.scope=prior.scope; // Loaded resumes ignore overrides. Rebind on next turn.
     } else if (updates.has(req.method) && row.index) restart();
     const {baseUrl,limit,effort} = catalog;
-    remember(pending,id,{method:req.method,binding,row,catalog:{baseUrl,limit,effort},threadId:p.threadId});
+    remember(pending,id,{method:req.method,binding,row,catalog:{baseUrl,limit,effort},restoredEffort,threadId:p.threadId});
     return req;
   }
   const prepare = finalizer.prepare;
@@ -585,17 +691,14 @@ function installThreadRoutes(local, readCatalog) {
     const {binding,row,catalog} = entry, p = {...native.params};
     if (p.threadId!==entry.threadId || (modelOf(p) && modelOf(p)!==row.id) ||
         (p.modelProvider!=null && p.modelProvider!=="cca_managed")) restart();
-    const effort = value => {
-      if (!row.efforts.length || row.efforts.includes(value)) return value;
-      const levels = __ccaShared.effortLevels;
-      const rank = levels.indexOf(value ?? "medium");
-      return row.efforts.filter(level=>levels.indexOf(level)<=rank).at(-1) ?? row.efforts[0];
-    };
+    const effort = value => __ccaShared.compatibleEffort(row.efforts,value);
     if (opening.has(native.method)) {
       binding.options = Object.fromEntries(["approvalPolicy","approvalsReviewer","cwd","permissions","sandbox",
         "runtimeWorkspaceRoots","personality","serviceTier","developerInstructions","baseInstructions","environments"]
         .filter(k=>p[k]!=null).map(k=>[k,p[k]]));
-      const config = {...p.config};
+      const config = {...(entry.private && binding.overrides),...p.config};
+      if (binding.scope.config.model_catalog_json && config.model_catalog_json!=null) restart();
+      Object.assign(config,binding.scope.config);
       if (row.index || entry.private) {
         if (Object.keys(config).some(k=>/^(?:model_provider|profile|model_providers)(?:\.|$)/.test(k))) restart();
         config.model_providers = {cca_managed:{
@@ -608,8 +711,8 @@ function installThreadRoutes(local, readCatalog) {
       p.model = row.id;
       const limits = [row.context,config.model_context_window,catalog.limit].filter(n=>Number.isSafeInteger(n)&&n>0);
       if (limits.length) binding.context = config.model_context_window = Math.min(...limits);
-      const level = effort(config.model_reasoning_effort ?? catalog.effort);
-      if (row.efforts.length && level) config.model_reasoning_effort = level;
+      const level = effort(config.model_reasoning_effort ?? entry.restoredEffort ?? catalog.effort);
+      if ((row.efforts.length || entry.restoredEffort) && level) config.model_reasoning_effort = level;
       binding.effort = config.model_reasoning_effort;
       p.config = config;
     } else {
@@ -617,6 +720,8 @@ function installThreadRoutes(local, readCatalog) {
       const settings = p.collaborationMode?.settings;
       if (settings?.reasoning_effort != null) p.collaborationMode = {...p.collaborationMode,
         settings:{...settings,reasoning_effort:effort(settings.reasoning_effort)}};
+      const applied = p.collaborationMode?.settings?.reasoning_effort ?? p.effort;
+      if (applied!=null && applied!==binding.effort) entry.binding={...binding,effort:applied};
     }
     // Retain only the non-secret session binding while awaiting the reply.
     entry.row = {id:row.id,efforts:row.efforts};
@@ -624,13 +729,20 @@ function installThreadRoutes(local, readCatalog) {
     return {...native,params:p};
   };
   const desktop = queue.prepareDesktopRequest;
-  queue.prepareDesktopRequest = async function(req,...args) {
-    return stage(desktop ? await desktop.call(this,req,...args) : req, args[0]===true);
+  queue.prepareDesktopRequest = function(req,...args) {
+    const prepared=desktop?.call(this,req,...args);
+    // The host tests for a synchronous nullish return *before* awaiting.
+    // Promise<undefined> would replace account/read and other RPCs with
+    // undefined instead of leaving the original request in the queue.
+    if (!opening.has(req?.method) && !updates.has(req?.method)) return prepared;
+    return Promise.resolve(prepared ?? req).then(value=>stage(value,args[0]===true));
   };
   const send = local.sendInternalRequest;
   const handoff=createThreadHandoff({
-    rpc:(method,params)=>local.sendAppServerRequest(method,params),readCatalog,fingerprint,
+    rpc:(method,params)=>local.sendAppServerRequest(method,params),readCatalog,fingerprint,onGenerating,
     async resume(threadId,binding,row,catalog) {
+      const scope=await delegation.plan(catalog,row,binding.cwd,binding.overrides,threadId);
+      if (scope.id!==binding.scope.id) throw Error("可用模型或角色已变化，请重试。");
       const id="cca-resume-"+require("node:crypto").randomUUID();
       const config={};
       if (binding.context) config.model_context_window=binding.context;
@@ -640,6 +752,7 @@ function installThreadRoutes(local, readCatalog) {
         const reply=await send.call(local,{id,method:"thread/resume",params:{...binding.options,
           threadId,model:binding.model,modelProvider:"cca_managed",excludeTurns:true,config}});
         if (reply?.error) throw Error();
+        if (reply?.result?.thread?.id===threadId) delegation.applied(threadId,binding.scope);
         return reply?.result;
       } finally { pending.delete(id); }
     },
@@ -664,6 +777,8 @@ function installThreadRoutes(local, readCatalog) {
             if (response.result.model!==entry.binding.model || response.result.modelProvider!=="cca_managed") return incoming.call(this,response,...args);
             handoff.uncertain.delete(thread);
           }
+          entry.binding.cwd ??= response.result.thread.cwd;
+          delegation.applied(thread,entry.binding.scope);
           remember(sessions,thread,entry.binding);
         }
         else if (updates.has(entry.method) && entry.threadId) remember(sessions,entry.threadId,entry.binding);
@@ -675,23 +790,56 @@ function installThreadRoutes(local, readCatalog) {
   return true;
 }
 
+// Only fill missing Responses metadata for known model families. Apply it
+// before grouping so the picker, handoff, resume and turns see the same list.
+function codexModel(row) {
+  if (row.thinking===false) return {...row,efforts:["none"]};
+  if (row.declaredEfforts) return row;
+  const standard = ["low","medium","high"];
+  const match = /^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[.-](\d{1,2}))?(?:-\d{8})?$/.exec(row.id);
+  let levels;
+  if (match) {
+    // https://platform.claude.com/docs/en/build-with-claude/effort
+    const [,family,major,minor] = match;
+    if (+major>=5 || (+major===4 && +minor>=7)) levels=[...standard,"xhigh","max"];
+    else if (+major===4 && +minor===6 && ["opus","sonnet"].includes(family)) levels=[...standard,"max"];
+    else if (+major===4 && +minor===5 && family==="opus") levels=standard;
+    else if (+major<=4) levels=[];
+  } else if (row.id==="gemini-4-carbon") levels=standard;
+  else if (/^gemini-4-(?:hydrogen|helium|neon)$/.test(row.id)) levels=[...standard,"xhigh"];
+  if (!levels) return row;
+  return {...row,efforts:row.efforts.length ? levels.filter(level=>row.efforts.includes(level)) : levels};
+}
+
+function codexModelName(id, nativeName) {
+  const name = nativeName && nativeName!==id ? nativeName : __ccaShared.modelDisplayName(id);
+  if (!/^gpt-\d/.test(id) || typeof name!=="string") return name;
+  // Gateway mode strips an ASCII "GPT-" from both picker and composer.
+  // Keep the brand joined to the version with a nonbreaking hyphen in
+  // display text only. Do not change the slug or replace custom names.
+  const label = name.toLowerCase()===id ? __ccaShared.modelDisplayName(id) : name;
+  return label.replace(/^(?:gpt[ -])?(?=\d)/i,"GPT\u2011");
+}
+
 // Only successful local results can be projected. Authentication, transport,
 // errors and non-gateway providers stay with the host.
-const modelListConnections = new WeakSet();
+// Only the unmodified host list can vouch for client-specific levels. Scope
+// the snapshot to the connection so a downgrade cannot inherit newer levels.
+const modelListConnections = new WeakMap();
 // Delivery is synchronous in both the browser and utility hosts. Bind a
 // queued projection to the physical files observed at dispatch, including
 // the privacy guard. No credential value is read into this generation.
 function modelDeliveryStamp() {
   try {
     const host=require("node:fs");
-    if (typeof host.lstatSync !== "function") return modelDeliveryEpoch;
+    if (typeof host.lstatSync !== "function") return {scope:modelDeliveryEpoch};
     const root=path.join(process.env.LOCALAPPDATA,PRIVACY_STATE.dirName);
     const targets=routeWatchTargets();
     const names=[path.join(root,PRIVACY_STATE.modeFile),path.join(root,PRIVACY_STATE.guardFile),
-      path.join(targets[0][0],"config.toml"),path.join(targets[0][0],"auth.json")];
+      path.join(targets[0][0],"auth.json")];
     if (targets[1]) for (const file of ["current.json","pending.json","library-publish.json"])
       names.push(path.join(targets[1][0],file));
-    return modelDeliveryEpoch+":"+names.map(name=>{
+    function stamp(name) {
       try {
         const info=host.lstatSync(name,{bigint:true});
         if (!info.isFile()) throw Error("route changed");
@@ -700,43 +848,70 @@ function modelDeliveryStamp() {
         if (error.code==="ENOENT") return "-";
         throw error;
       }
-    }).join("/");
+    }
+    return {scope:modelDeliveryEpoch+":"+names.map(stamp).join("/"),
+      config:stamp(path.join(targets[0][0],"config.toml"))};
   } catch { return null; }
 }
 
 function installModelList(local, readCatalog) {
-  if (!local || typeof local.sendInternalRequest !== "function" || modelListConnections.has(local)) return;
-  modelListConnections.add(local);
+  if (!canWrap(local,"sendInternalRequest") || modelListConnections.has(local)) return;
+  modelListConnections.set(local,null);
   const eligible = req => req?.method === "model/list" && req.params?.cursor == null &&
     (req.params?.modelProvider == null || req.params.modelProvider === "cca_managed");
   const prepare = async req => {
     try {
-      const catalog = await readCatalog();
-      if (!catalog?.rows.length || catalog.rows.length > (req.params?.limit ?? Infinity)) return;
-      return catalog;
+      // Two startup writes to config.toml can straddle successive reads.
+      // Allow one stable read after both, but never retag stale rows or
+      // retry across an auth, privacy or account change.
+      let generation=modelDeliveryStamp();
+      for (let attempt=0; generation && attempt<3; attempt++) {
+        const catalog=await readCatalog();
+        if (!catalog?.rows.length || catalog.rows.length > (req.params?.limit ?? Infinity)) return;
+        const latest=modelDeliveryStamp();
+        if (generation.scope!==latest?.scope) return;
+        if (generation.config===latest.config) return {catalog,generation};
+        generation=latest;
+      }
     } catch { /* Use native models when the credential or network is unavailable. */ }
   };
   function project(response, catalog) {
     const result = response?.result;
+    modelListConnections.set(local,new Map());
     if (!catalog || response?.error || !Array.isArray(result?.data) || result.nextCursor != null) return response;
+    // A new native row or effort schema may carry required fields that we
+    // cannot recreate. Leave the entire page intact, including future fields.
+    if (result.data.some(row=>typeof row?.model!=="string" ||
+        (row.supportedReasoningEfforts!=null && (!Array.isArray(row.supportedReasoningEfforts) ||
+          row.supportedReasoningEfforts.some(item=>typeof item?.reasoningEffort!=="string"))))) return response;
     const current = catalog.selected || catalog.rows[0].id;
     if (!catalog.rows.some(row => row.id === current) && !catalog.primaryMissing) return response;
-    const data = catalog.rows.map(({id, efforts}) => {
+    const nativeLevels=new Map();
+    const data = __ccaShared.orderedModels(catalog.rows,"codex").map(({id, efforts, thinking, declaredEfforts}) => {
       const original = result.data.find(m=>m?.model===id);
       if (original) {
-        const allowed = original.supportedReasoningEfforts?.filter(item=>efforts.includes(item.reasoningEffort));
-        return {...original,isDefault:id===current,...(allowed?.length && {
-          supportedReasoningEfforts:allowed, defaultReasoningEffort:allowed.some(v=>v.reasoningEffort===original.defaultReasoningEffort)
-            ? original.defaultReasoningEffort : allowed[0].reasoningEffort,
-        })};
+        if (Array.isArray(original.supportedReasoningEfforts))
+          nativeLevels.set(id,new Set(original.supportedReasoningEfforts.map(item=>item.reasoningEffort)));
+        const projected={...original,isDefault:id===current,displayName:codexModelName(id,original.displayName)};
+        // Missing metadata does not revoke native capabilities. Conversely,
+        // an empty intersection must not reinstate every native effort.
+        if (thinking===false || ((declaredEfforts || efforts.length) && Array.isArray(original.supportedReasoningEfforts))) {
+          const allowed=(original.supportedReasoningEfforts || []).filter(item=>efforts.includes(item.reasoningEffort));
+          projected.supportedReasoningEfforts=allowed;
+          const levels=efforts.filter(level=>allowed.some(item=>item.reasoningEffort===level));
+          projected.defaultReasoningEffort=__ccaShared.compatibleEffort(levels.length ? levels : efforts,
+            original.defaultReasoningEffort) ?? "medium";
+        }
+        return projected;
       }
       return {
-        id, model:id, displayName:id, description:"CCA-App-Manager", hidden:false,
+        id, model:id, displayName:codexModelName(id), description:"CCA-App-Manager", hidden:false,
         isDefault:id===current, inputModalities:["text"],
         defaultReasoningEffort:efforts.includes("medium") ? "medium" : efforts[0] ?? "medium",
         supportedReasoningEfforts:efforts.map(level=>({reasoningEffort:level,description:level})),
       };
     });
+    modelListConnections.set(local,nativeLevels);
     return {...response,result:{...result,data}};
   }
   const internal = local.sendInternalRequest;
@@ -744,14 +919,15 @@ function installModelList(local, readCatalog) {
     if (!eligible(req)) return internal.call(this,req,...args);
     return internal.call(this,req,...args).then(async response =>
       Array.isArray(response?.result?.data) && response.result.nextCursor == null
-        ? project(response,await prepare(req)) : response);
+        ? project(response,(await prepare(req))?.catalog) : response);
   };
   // Window and host requests use the native request queue rather than
   // sendInternalRequest. Bind by request identity, never by a reusable RPC id.
-  const queue = local.clientRequestQueue;
+  let queue;
+  try { queue=local.clientRequestQueue; } catch { return; }
+  if (!__ccaShared.supportsMethods(queue,["get"]) || !canWrap(local,"routeIncomingMessage") ||
+      !canWrap(queue,"enqueueDestination")) return;
   const deliver = local.routeIncomingMessage;
-  if (typeof queue?.get !== "function" || typeof deliver !== "function" ||
-      typeof queue.enqueueDestination !== "function") return;
   const catalogs = new WeakMap();
   const enqueue = queue.enqueueDestination;
   queue.enqueueDestination = function(destination,req,prewarm,schedule,options,...args) {
@@ -759,10 +935,8 @@ function installModelList(local, readCatalog) {
     // Register immediately so that cancellation and duplicate-ID handling
     // still work while the catalog is loading.
     const dispatchBarrier = Promise.resolve(options.dispatchBarrier).then(async()=>{
-      const generation=modelDeliveryStamp();
-      if (generation===null) return;
-      const catalog=await prepare(req);
-      if (catalog && generation===modelDeliveryStamp()) catalogs.set(req,{catalog,generation});
+      const prepared=await prepare(req);
+      if (prepared) catalogs.set(req,prepared);
     });
     return enqueue.call(this,destination,req,prewarm,schedule,{...options,dispatchBarrier},...args);
   };
@@ -772,7 +946,9 @@ function installModelList(local, readCatalog) {
       if (pending?.method === "model/list") {
         const queued=catalogs.get(pending.request);
         catalogs.delete(pending.request);
-        if (queued && queued.generation===modelDeliveryStamp()) response=project(response,queued.catalog);
+        const latest=queued && modelDeliveryStamp();
+        if (latest && queued.generation.scope===latest.scope && queued.generation.config===latest.config)
+          response=project(response,queued.catalog);
       }
     }
     return deliver.call(this,response,...args);
@@ -792,18 +968,47 @@ function modelListReader(readCatalog, enabled) {
 // owns both the renderer request queue and internal calls. Use its existing
 // private desktop RPC. Never send credentials in a model/list response.
 function installModelHost(local, desktop) {
+  if (!__ccaShared.supportsMethods(desktop,["ccaModelCatalog","ccaModelReady"]) ||
+      modelListConnections.has(local)) return;
   const read = async listOnly => {
     const data = await desktop.ccaModelCatalog(listOnly === true);
     if (!data) return;
     const {rows,keys,...meta} = data;
     return {...meta,routes:new Map(rows.map(row=>[row.id,{...row,key:keys?.[row.index]}]))};
   };
-  const enabled = installThreadRoutes(local,read);
+  const enabled = installThreadRoutes(local,read,id=>desktop.ccaModelBusy(id));
   installModelList(local,modelListReader(read,enabled));
   if (enabled) desktop.ccaModelReady().catch(()=>{});
 }
 
-function install(getLocalConnection, rawPolicy, modelRequest) {
+// Supply a default to the native picker, never a persisted user preference.
+// Its own settings UI still owns all writes, including an explicit opt-out.
+function installEffortDefault(store) {
+  const key="enabled-reasoning-efforts";
+  if (!__ccaShared.supportsMethods(store,["get","getEffective","notifyChangeListeners"]) ||
+      !canWrap(store,"getEffective")) return;
+  let available=false;
+  const read=store.getEffective;
+  try {
+    store.getEffective=function(name,...args) {
+      const value=read.call(this,name,...args);
+      if (name!==key || !available || this.configClient?.config?.model_provider!=="cca_managed" ||
+          this.get(key)!==undefined || !this.desktopConfig || Object.hasOwn(this.desktopConfig,key) ||
+          !Array.isArray(value) || value.includes("max")) return value;
+      return [...value,"max"];
+    };
+  } catch { return; }
+  return (catalog,grouped)=>{
+    const show=!!catalog && [...catalog.routes.values()].some(row=>(!row.index || grouped) && row.efforts.includes("max"));
+    if (available===show) return;
+    available=show;
+    try {
+      if (store.get(key)===undefined) store.notifyChangeListeners(key);
+    } catch { /* Optional native settings integration. */ }
+  };
+}
+
+function install(getLocalConnection, rawPolicy, modelRequest, settingsStore) {
   if (rawPolicy.routeSwitch) {
     try {
       require("./cca-route-switch.cjs").install({
@@ -902,40 +1107,69 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
   }
   let editGroups;
   if (!fixture && modelOrigin) {
+    const updateEffortDefault=installEffortDefault(settingsStore);
     const router = __ccaShared.createModelRouter(require,"codex",require("electron"),modelRequest,
-      {url:validation.href,validationProtocol},brandName);
+      {url:validation.href,validationProtocol},brandName,
+      rows=>rows.map(codexModel));
     let local;
     try { local = getLocalConnection(); } catch { /* Native picker remains available. */ }
-    async function current() {
+    let pickerStartupDeadline;
+    async function current(forPicker = false) {
       if (await privacyHidden()) return;
-      const config = await snapshot(local, AbortSignal.timeout(2500));
+      // The first successful config/read can still precede startup writes.
+      // Two slow reads may consume the first 15s before the config settles.
+      // Bound each read to 15s and share a single 30s startup window across
+      // re-projections. Never renew it on a retry or for a chat request.
+      let timeout = 2500;
+      if (forPicker) {
+        const now = performance.now();
+        pickerStartupDeadline ??= now + 30000;
+        timeout = Math.max(timeout, Math.min(15000, Math.ceil(pickerStartupDeadline - now)));
+      }
+      const config = await snapshot(local, AbortSignal.timeout(timeout));
       const route = activeManagedRoute(config, validation.origin, false);
       if (route?.token && __ccaShared.isManagedBase(route.baseUrl,modelOrigin))
-        return {...route,protocol:"responses",selected:config.model,limit:config.model_context_window,effort:config.model_reasoning_effort};
+        return {...route,protocol:"responses",selected:config.model,limit:config.model_context_window,effort:config.model_reasoning_effort,
+          delegation:delegationPreferences(config)};
     }
-    async function readCatalog() {
-      const route = await current();
+    async function currentCatalog(listOnly) {
+      const route = await current(listOnly === true);
       if (!route) return;
       const catalog = await router.active(route);
       if (!catalog) return;
-      const latest = await current();
+      const latest = await current(listOnly === true);
       if (latest?.token !== route.token || latest.baseUrl !== route.baseUrl) return;
-      return {...catalog,baseUrl:latest.baseUrl,selected:latest.selected,limit:latest.limit,effort:latest.effort};
+      return {...catalog,baseUrl:latest.baseUrl,selected:latest.selected,limit:latest.limit,effort:latest.effort,
+        delegation:latest.delegation};
     }
-    const enabled = installThreadRoutes(local,readCatalog);
+    async function readCatalog(listOnly) {
+      const catalog=await currentCatalog(listOnly);
+      if (listOnly===true) updateEffortDefault?.(catalog,!!editGroups);
+      return catalog;
+    }
+    function modelBusy(threadId) {
+      if (typeof threadId!=="string" || !/^[a-zA-Z0-9_-]{8,128}$/.test(threadId) ||
+          local!==getLocalConnection()) return;
+      const sender = BrowserWindow.getFocusedWindow()?.webContents;
+      if (sender && trustedWindow({sender,senderFrame:sender.mainFrame}))
+        sender.send("cca:codex-account:model-busy",threadId);
+    }
+    const enabled = installThreadRoutes(local,readCatalog,modelBusy);
     const edit = (event,input)=>router.groups(input,async()=>{
       const route = await current();
       if (trustedWindow(event)) return route;
     });
     if (enabled) editGroups = edit;
-    if (!enabled && local?.desktop && local.isLocal && typeof local.desktop.prepareRequest==="function") {
+    let target;
+    try { if (!enabled && local?.isLocal) target=local.desktop; } catch { /* Optional desktop endpoint. */ }
+    if (__ccaShared.supportsMethods(target,["prepareRequest"]) && Object.isExtensible(target)) {
       // Desktop's RpcTarget exports prototype methods. Keep this extension
       // local to one desktop endpoint, never to the shared remote-host class.
-      const target = local.desktop;
       const bridge = Object.create(Object.getPrototypeOf(target));
       bridge.ccaModelReady = () => { editGroups = edit; };
+      bridge.ccaModelBusy = modelBusy;
       bridge.ccaModelCatalog = async listOnly => {
-        const catalog = await readCatalog();
+        const catalog = await readCatalog(listOnly);
         if (!catalog) return;
         const {groups,routes,...meta} = catalog;
         const keys = [];
@@ -945,7 +1179,7 @@ function install(getLocalConnection, rawPolicy, modelRequest) {
         });
         return {...meta,keys,rows,groups:groups.map(g=>({length:g.length}))};
       };
-      Object.setPrototypeOf(target,bridge);
+      try { Object.setPrototypeOf(target,bridge); } catch { /* No private model RPC on this host. */ }
     } else installModelList(local,modelListReader(readCatalog,enabled));
   }
   const webActions = new Map();

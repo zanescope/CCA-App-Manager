@@ -656,11 +656,19 @@ function switchClaudeModeAndRelaunch({
   if (!rootDir) {
     throw new Error("Unable to locate Claude-3p configuration directory.");
   }
+  if (!skipRelaunch && (typeof app?.relaunch !== "function" || typeof app.quit !== "function")) {
+    throw new Error("当前客户端不支持原生重启，已保留原线路。");
+  }
   const cfgPath = configFilePath(rootDir);
   const existing = readJsonObjectStrictForMutation(cfgPath);
   const libDir = path.join(rootDir, "configLibrary");
   const metaPath = path.join(libDir, "_meta.json");
   const { value: meta, raw: previousIndex } = readJsonSnapshot(metaPath);
+  if ((existing.deploymentMode != null && !["1p", "3p"].includes(existing.deploymentMode)) ||
+      (meta.appliedId != null && typeof meta.appliedId !== "string") ||
+      (meta.entries != null && !Array.isArray(meta.entries))) {
+    throw new Error("无法识别客户端线路配置，已保留原设置。");
+  }
   let nextMeta = null;
   if (targetMode === "3p") {
     const profileId = findConfigured3pProfileId(libDir, meta);
@@ -668,9 +676,6 @@ function switchClaudeModeAndRelaunch({
       throw new Error("未检测到已保存的网关配置，请先在 CCA 管理器中配置并确认线路。");
     }
     if (meta.appliedId !== profileId) {
-      if (meta.entries != null && !Array.isArray(meta.entries)) {
-        throw new Error("配置库索引格式无效，已中止切换。");
-      }
       const entries = Array.isArray(meta.entries) ? meta.entries.slice() : [];
       if (!entries.some((entry) => entry && entry.id === profileId)) {
         entries.push({ id: profileId, name: "CCA" });
@@ -732,11 +737,9 @@ function switchClaudeModeAndRelaunch({
   }
 
   const relaunchArgs = buildRelaunchArgs(argv, targetMode);
-  if (!skipRelaunch && app && typeof app.relaunch === "function") {
+  if (!skipRelaunch) {
     app.relaunch({ args: relaunchArgs });
-    if (typeof app.quit === "function") {
-      app.quit();
-    }
+    app.quit();
   }
   return {
     targetMode,
@@ -1073,6 +1076,7 @@ function installClaudePortalMain(electron, options = {}) {
         handoffExpiresAt: handoff ? handoff.createdAt + HANDOFF_TTL_MS : null,
         pendingHandoffFrom: handoff ? handoff.fromMode : null,
         allowModeRelaunch: config.allowModeRelaunch,
+        modelGroupsEnabled: Boolean(models),
         actions: publicActions,
         hasWebsiteUrl: Boolean(websiteUrl),
         maskedBalance: "****",

@@ -71,6 +71,7 @@ export function useOptionalBusyStore(): BusyStore | null {
 
 type Props = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick"> & {
   busyKey: string;
+  pendingLabel?: ReactNode;
   onAction: () => Promise<unknown>;
 };
 
@@ -91,7 +92,7 @@ export function useBusyAction(busyKey: string) {
   return { pending, run: (action: Props["onAction"]) => store.run(busyKey, action) };
 }
 
-export function BusyButton({ busyKey, onAction, disabled, children, ...props }: Props) {
+export function BusyButton({ busyKey, onAction, disabled, children, pendingLabel, ...props }: Props) {
   const { pending, run } = useBusyAction(busyKey);
   return (
     <button
@@ -102,7 +103,7 @@ export function BusyButton({ busyKey, onAction, disabled, children, ...props }: 
       onClick={() => void run(onAction)}
     >
       {pending && <span className="btn-spinner" aria-hidden="true" />}
-      {children}
+      {pending ? pendingLabel ?? children : children}
     </button>
   );
 }

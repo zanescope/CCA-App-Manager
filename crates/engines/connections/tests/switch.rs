@@ -112,6 +112,7 @@ fn profile() -> ProviderProfile {
         haiku_model: None,
         subagent_model: None,
         wire_protocol: None,
+        context_window: None,
     }
 }
 fn official() -> Selection<'static> {

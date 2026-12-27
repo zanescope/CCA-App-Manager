@@ -104,6 +104,13 @@ pub(super) fn changes(before: &ProfileFiles, after: &ProfileFiles) -> Result<Vec
                         add(key);
                     }
                 }
+                for key in ["model_context_window", "model_auto_compact_token_limit"] {
+                    if a.get(key).and_then(|v| v.as_integer())
+                        != b.get(key).and_then(|v| v.as_integer())
+                    {
+                        add(key);
+                    }
+                }
                 let managed = |doc: &toml_edit::DocumentMut| {
                     doc.get("model_providers")
                         .and_then(|p| p.get(profiles::CODEX_PROVIDER_ID))

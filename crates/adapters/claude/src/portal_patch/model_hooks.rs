@@ -8,7 +8,10 @@ pub(super) fn enabled(config: &ClaudePortalConfig) -> bool {
 
 const BRIDGE: &str = "globalThis.__ccaClaudeModels";
 fn schema_anchor(anchor: &str) -> bool {
-    matches!(anchor, "function u2(e,t){" | "function Fb(e,t){")
+    matches!(
+        anchor,
+        "function u2(e,t){" | "function Fb(e,t){" | "function Lx(e,t){" | "function rE(e,t){"
+    )
 }
 const HOOKS: &[(&str, &str)] = &[
     (",Bn=Nn;if(zn===t.Akn.Auto&&(rn.c(Bn)||Sn.byCopyAlone)", ",Bn=Nn;if(!i&&zn===t.Akn.Auto&&@?.manualDefault(r))zn=t.Akn.Default;if(zn===t.Akn.Auto&&(rn.c(Bn)||Sn.byCopyAlone)"),
@@ -28,31 +31,64 @@ const HOOKS: &[(&str, &str)] = &[
     ("function Fb(e,t){", "function Fb(e,t){if(e===\"gateway\"&&@?.allows(t))return {ok:true,unverified:false};"),
 ];
 
-pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String, Vec<u8>)>> {
-    let hooks: Vec<_> = HOOKS
-        .iter()
-        .enumerate()
-        .map(|(index, (a, b))| {
-            let legacy = b.replace('@', BRIDGE);
-            let current = format!(
-                "/*CCA_MODEL_HOOK_V1_{index}_BEGIN*/{legacy}/*CCA_MODEL_HOOK_V1_{index}_END*/"
-            );
-            (*a, legacy, current)
-        })
-        .collect();
+// Desktop 19.9903 has the same provider and session lifecycle, but the CLI
+// probe and model picker have different call sites. Never mix individual
+// fragments from the two builds. A partial match must leave the host native.
+const CLASSIC_HOOKS: &[(&str, &str)] = &[
+    ("let yn=sn;if(vn===t.Nun.Auto&&($n.d(yn)||Ht.byCopyAlone)", "let yn=sn;if(!a&&vn===t.Nun.Auto&&@?.manualDefault(i))vn=t.Nun.Default;if(vn===t.Nun.Auto&&($n.d(yn)||Ht.byCopyAlone)"),
+    ("function oY(e){if(e?.length){for(let t of[\"haiku\",\"sonnet\",\"opus\"])", "function oY(e){e=@?.probeModels(e)??e;if(e?.length){for(let t of[\"haiku\",\"sonnet\",\"opus\"])"),
+    ("let e=R4o[n.default.extname(l)];return f(e?new Response(await(0,m.readFile)(l),", "let e=R4o[n.default.extname(l)];return f(e?new Response((@?.pickerAsset??((_,bytes)=>bytes))(c,await(0,m.readFile)(l)),"),
+    ("id:t,models:aGo(e,t)", "id:t,models:(@?.picker??(rows=>rows))(aGo(e,t))"),
+    ("Z=kr({prompt:Dr?Bf(Fe,Er,(()=>m?.initGen!==s)):Fe,options:K})", "Z=kr({prompt:Dr?Bf(Fe,Er,(()=>m?.initGen!==s)):Fe,options:(@?.options(K)??K)})"),
+    ("c=await p(g,[\"-p\",\".\",\"--model\",S,\"--tools\",\"\"],{env:o,cwd:E,", "c=await p(g,[\"-p\",\".\",\"--model\",S,\"--tools\",\"\"],{env:(@?.options({env:o,model:S})?.env??o),cwd:E,"),
+    ("let r=WNr(e,t),i=t.thirdParty", "e=@?.settings(e,t)??e;let r=WNr(e,t),i=t.thirdParty"),
+    HOOKS[7],
+    HOOKS[8],
+    HOOKS[9],
+    ("ie({prompt:re,options:r})", "ie({prompt:re,options:(@?.options(r)??r)})"),
+    ("this.sessionModelSettings=new Vbe({getSession:(...e)=>this.sessions.get(...e),", "this.sessionModelSettings=new Vbe({ccaPause:id=>this.pauseSession(id),getSession:(...e)=>this.sessions.get(...e),"),
+    ("await this.applyModelChange(i,a,r?.codeMarker", "await @?.switching(this.deps,e,i,a);await this.applyModelChange(i,a,r?.codeMarker"),
+    ("function Lx(e,t){", "function Lx(e,t){if(e===\"gateway\"&&@?.allows(t))return {ok:true,unverified:false};"),
+    ("function rE(e,t){", "function rE(e,t){if(e===\"gateway\"&&@?.allows(t))return {ok:true,unverified:false};"),
+];
+
+pub(super) struct ModelPlan {
+    pub active: bool,
+    pub edits: Vec<(String, Vec<u8>)>,
+}
+
+// A fully patched host and an unsupported host can both need zero edits.
+// Keep the capability decision separate from the list of pending changes.
+pub(super) fn plan(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
+    let profiles = [("V1", HOOKS), ("V19", CLASSIC_HOOKS)].map(|(tag, hooks)| {
+        hooks
+            .iter()
+            .enumerate()
+            .map(|(index, (a, b))| {
+                let legacy = b.replace('@', BRIDGE);
+                let marker = format!("CCA_MODEL_HOOK_{tag}_{index}");
+                let current = format!("/*{marker}_BEGIN*/{legacy}/*{marker}_END*/");
+                (*a, legacy, current)
+            })
+            .collect::<Vec<_>>()
+    });
     let mut files = Vec::new();
-    let mut counts = vec![0; hooks.len()];
+    let mut counts = profiles.each_ref().map(|hooks| vec![0; hooks.len()]);
+    let mut complete = true;
     for entry in parsed.entries() {
         let name = &entry.relative_path;
-        if entry.is_symlink
-            || entry.unpacked
-            || !name.ends_with(".js")
+        if !name.ends_with(".js")
             || !(name.starts_with(".vite/build/index.chunk-")
                 || name == ".vite/build/managedConfigSchemas.js")
         {
             continue;
         }
+        if entry.is_symlink || entry.unpacked {
+            complete = false;
+            continue;
+        }
         let Ok(src) = parsed.read_entry_utf8(name) else {
+            complete = false;
             continue;
         };
         let tagged = src.contains("CCA_MODEL_HOOK_");
@@ -61,10 +97,12 @@ pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String,
         }
         let mut clean = src.clone();
         if tagged || src.contains(BRIDGE) || src.contains("ccaPause:") {
-            for (a, legacy, current) in &hooks {
-                // Old releases did not delimit the injected expression. Match
-                // their full expansion only, after removing known v1 pairs.
-                clean = clean.replace(current, a).replace(legacy, a);
+            for (a, _, current) in profiles.iter().flatten() {
+                clean = clean.replace(current, a);
+            }
+            // Only the original profile was ever shipped without markers.
+            for (a, legacy, _) in &profiles[0] {
+                clean = clean.replace(legacy, a);
             }
             if clean.contains("CCA_MODEL_HOOK_") {
                 return Err(crate::ClaudeError::InvalidPack(
@@ -73,22 +111,47 @@ pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String,
             }
         }
         let mut relevant = src != clean;
-        for (k, (a, _, _)) in hooks.iter().enumerate() {
-            if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") {
-                let n = clean.matches(a).count();
-                counts[k] += n;
-                relevant |= n > 0;
+        let mut positions = Vec::new();
+        for (hooks, totals) in profiles.iter().zip(&mut counts) {
+            for (k, (a, _, _)) in hooks.iter().enumerate() {
+                if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") {
+                    for (offset, _) in clean.match_indices(a) {
+                        totals[k] += 1;
+                        relevant = true;
+                        positions.push(offset);
+                    }
+                }
             }
+        }
+        // A new bundle can retain the old snippets in diagnostics or
+        // comments. A textual hit alone must never enable credential routing.
+        if install && complete && !positions.is_empty() {
+            let arena = oxc_allocator::Allocator::default();
+            complete = super::parsed_js(&arena, &clean).is_some_and(|script| {
+                positions.iter().all(|&offset| {
+                    script
+                        .tokens
+                        .binary_search_by_key(&offset, |t| t.start() as usize)
+                        .is_ok()
+                })
+            });
         }
         if relevant {
             files.push((name.clone(), src, clean));
         }
     }
-    let enable = install && counts.iter().all(|&n| n == 1);
+    let mut matched = profiles
+        .iter()
+        .zip(counts)
+        .filter(|(_, totals)| install && complete && totals.iter().all(|&n| n == 1));
+    let selected = matched
+        .next()
+        .filter(|_| matched.next().is_none())
+        .map(|p| p.0);
     let mut result = Vec::new();
     for (name, src, mut next) in files {
-        if enable {
-            for (a, _, b) in &hooks {
+        if let Some(hooks) = selected {
+            for (a, _, b) in hooks {
                 if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") && next.contains(a)
                 {
                     next = next.replace(a, b);
@@ -99,13 +162,20 @@ pub(super) fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String,
             result.push((name, next.into_bytes()));
         }
     }
-    Ok(result)
+    Ok(ModelPlan {
+        active: selected.is_some(),
+        edits: result,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(plan(parsed, install)?.edits)
+    }
 
     #[test]
     fn only_the_build_selected_model_endpoint_activates_the_bridge() {
@@ -118,6 +188,88 @@ mod tests {
         assert!(enabled(&read(raw.clone())));
         raw["allowModeRelaunch"] = false.into();
         assert!(!enabled(&read(raw)));
+    }
+
+    // The hooks match fragments inside minified functions. Keep their
+    // surrounding code syntactically valid for executable-token checks.
+    fn fixture(index: usize, fragment: &str) -> String {
+        let (before, after) = match index {
+            0 => ("let x=1", "){}"),
+            1 => ("", "{}}}"),
+            2 => ("", "{}):null);"),
+            3 => ("const obj={", "};"),
+            5 => ("", "=result;"),
+            7 => ("", "??[]){}"),
+            11 => ("", "});"),
+            12 => ("", ");"),
+            13 | 14 => ("", "}"),
+            _ => ("", ";"),
+        };
+        format!("async function f{index}(){{{before}{fragment}{after}}}\n")
+    }
+
+    #[test]
+    fn classic_profile_must_match_as_a_unit_and_round_trip() {
+        let chunk = ".vite/build/index.chunk-classic.js";
+        let schema = ".vite/build/managedConfigSchemas.js";
+        let mut original = BTreeMap::<String, Vec<u8>>::new();
+        for (index, &(anchor, _)) in CLASSIC_HOOKS.iter().enumerate() {
+            let file = if schema_anchor(anchor) { schema } else { chunk };
+            let js = match index {
+                0 => format!("function start(){{{anchor}){{}}}}\n"),
+                3 => format!("function pick(){{return {{{anchor}}}}}\n"),
+                5 => format!("async function probe(){{let {anchor}timeoutMs:r}})}}\n"),
+                _ => fixture(index, anchor),
+            };
+            original
+                .entry(file.to_string())
+                .or_default()
+                .extend(js.bytes());
+        }
+        let parse = |files: &BTreeMap<String, Vec<u8>>| {
+            let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+            for (name, bytes) in files {
+                builder.add_file(name, bytes.clone());
+            }
+            asar_core::parse_asar_bytes(builder.build_bytes().unwrap().0).unwrap()
+        };
+        let mut installed = original.clone();
+        let result = plan(&parse(&original), true).unwrap();
+        assert!(result.active);
+        installed.extend(result.edits);
+        assert!(changes(&parse(&installed), true).unwrap().is_empty());
+        installed.extend(changes(&parse(&installed), false).unwrap());
+        assert_eq!(installed, original);
+        for (idx, &(anchor, _)) in CLASSIC_HOOKS.iter().enumerate() {
+            let path = if schema_anchor(anchor) { schema } else { chunk };
+            let js = std::str::from_utf8(&original[path]).unwrap();
+            for replacement in ["", HOOKS[idx].0] {
+                if replacement == anchor {
+                    continue;
+                }
+                let mut mixed = original.clone();
+                mixed.insert(
+                    path.to_string(),
+                    js.replace(anchor, replacement).into_bytes(),
+                );
+                let result = plan(&parse(&mixed), true).unwrap();
+                assert!(!result.active && result.edits.is_empty(), "hook {idx}");
+            }
+        }
+        // Two otherwise valid profiles in one bundle leave the active
+        // call sites ambiguous. Do not guess which path owns the session.
+        let mut ambiguous = original;
+        for (idx, &(anchor, _)) in HOOKS.iter().enumerate() {
+            if CLASSIC_HOOKS[idx].0 != anchor {
+                let path = if schema_anchor(anchor) { schema } else { chunk };
+                ambiguous
+                    .get_mut(path)
+                    .unwrap()
+                    .extend(fixture(idx, anchor).bytes());
+            }
+        }
+        let result = plan(&parse(&ambiguous), true).unwrap();
+        assert!(!result.active && result.edits.is_empty());
     }
 
     #[test]
@@ -134,13 +286,16 @@ mod tests {
             let legacy = template.replace('@', BRIDGE);
             raw.entry(path.into())
                 .or_default()
-                .extend_from_slice(anchor.as_bytes());
+                .extend_from_slice(fixture(index, anchor).as_bytes());
             old.entry(path.into())
                 .or_default()
-                .extend_from_slice(legacy.as_bytes());
+                .extend_from_slice(fixture(index, &legacy).as_bytes());
             tagged.entry(path.into()).or_default().extend_from_slice(
-                format!(
+                fixture(
+                    index,
+                    &format!(
                     "/*CCA_MODEL_HOOK_V1_{index}_BEGIN*/{legacy}/*CCA_MODEL_HOOK_V1_{index}_END*/"
+                ),
                 )
                 .as_bytes(),
             );
@@ -163,7 +318,8 @@ mod tests {
         assert_eq!(edits(&old, true), tagged);
         assert_eq!(edits(&tagged, false), raw);
         assert!(edits(&tagged, true).is_empty());
-        tagged.values_mut().next().unwrap().pop();
+        let file = tagged.values_mut().next().unwrap();
+        file.truncate(file.len() - 10);
         assert!(changes(&parse(&tagged), false).is_err());
         assert!(changes(&parse(&tagged), true).is_err());
     }
@@ -180,18 +336,50 @@ mod tests {
         let mut files = BTreeMap::new();
         let chunk = ".vite/build/index.chunk-test.js";
         let schema = ".vite/build/managedConfigSchemas.js";
-        for &(anchor, _) in HOOKS {
+        for (index, &(anchor, _)) in HOOKS.iter().enumerate() {
             let path = if schema_anchor(anchor) { schema } else { chunk };
             files
                 .entry(path.to_string())
                 .or_insert_with(Vec::new)
-                .extend_from_slice(anchor.as_bytes());
+                .extend_from_slice(fixture(index, anchor).as_bytes());
         }
         let original = files.clone();
+        assert!(plan(&parse(&files), true).unwrap().active);
+        for fake in ["/*function u2(e,t){*/", "'function u2(e,t){';"] {
+            let mut future = files.clone();
+            let data = String::from_utf8(future[schema].clone()).unwrap();
+            future.insert(
+                schema.into(),
+                data.replace("function u2(e,t){}", fake).into_bytes(),
+            );
+            assert!(!plan(&parse(&future), true).unwrap().active);
+        }
+        assert!(!plan(&parse(&files), false).unwrap().active);
+        let mut unreadable = files.clone();
+        unreadable.insert(".vite/build/index.chunk-future.js".into(), vec![0xff]);
+        assert!(!plan(&parse(&unreadable), true).unwrap().active);
         let edits = changes(&parse(&files), true).unwrap();
         assert_eq!(edits.len(), 2);
         files.extend(edits);
+        assert!(plan(&parse(&files), true).unwrap().active);
         assert!(changes(&parse(&files), true).unwrap().is_empty());
+
+        // An update may replace the main chunk but retain the patched
+        // schema. A recognizable schema alone cannot enable model routing.
+        let mut mixed = files.clone();
+        let mut updated = original.clone();
+        let reduced = HOOKS.iter().find(|(a, _)| !schema_anchor(a)).unwrap().0;
+        for bundle in [&mut mixed, &mut updated] {
+            bundle.insert(chunk.to_string(), reduced.as_bytes().to_vec());
+        }
+        mixed.extend(changes(&parse(&mixed), true).unwrap());
+        assert_eq!(mixed, updated);
+        assert!(!plan(&parse(&mixed), true).unwrap().active);
+        assert!(changes(&parse(&mixed), true).unwrap().is_empty());
+        mixed.insert(chunk.to_string(), original[chunk].clone());
+        mixed.extend(changes(&parse(&mixed), true).unwrap());
+        assert_eq!(mixed, files);
+
         files.extend(changes(&parse(&files), false).unwrap());
         assert_eq!(files, original);
         files
@@ -199,6 +387,7 @@ mod tests {
             .unwrap()
             .extend_from_slice(HOOKS[0].0.as_bytes());
         assert!(changes(&parse(&files), true).unwrap().is_empty());
+        assert!(!plan(&parse(&files), true).unwrap().active);
         files.remove(chunk);
         assert!(changes(&parse(&files), true).unwrap().is_empty());
     }

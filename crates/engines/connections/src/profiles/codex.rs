@@ -4,10 +4,19 @@ use serde_json::Value as Json;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 pub const CODEX_PROVIDER_ID: &str = "cca_managed";
+pub(crate) const MIN_CODEX_CONTEXT_WINDOW: u32 = 4_096;
+pub(crate) const MAX_CODEX_CONTEXT_WINDOW: u32 = 10_000_000;
 const CONFIG: &str = "config.toml";
 const AUTH: &str = "auth.json";
 const PROVIDERS: &str = "model_providers";
 const SELECTORS: [&str; 2] = ["model_provider", "model"];
+const CONTEXT_WINDOW: &str = "model_context_window";
+const AUTO_COMPACT_LIMIT: &str = "model_auto_compact_token_limit";
+const CONTEXT_LIMITS: [&str; 2] = [CONTEXT_WINDOW, AUTO_COMPACT_LIMIT];
+
+fn auto_compact_token_limit(window: u32) -> u32 {
+    ((u64::from(window) * 9) / 10) as u32
+}
 
 /// The fields shared by the file adapter and the live App Server edit. They
 /// compare by value across App Server's TOML serialization.
@@ -32,6 +41,10 @@ impl Drop for CodexGateway {
 pub(crate) struct CodexRoute {
     pub model_provider: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_auto_compact_token_limit: Option<u32>,
     pub gateway: Option<CodexGateway>,
 }
 
@@ -72,6 +85,16 @@ pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, Profi
             })
             .transpose()
     };
+    let positive_u32 = |key| {
+        doc.get(key)
+            .map(|item| {
+                item.as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or(ProfileError::Invalid(CONFIG))
+            })
+            .transpose()
+    };
     let gateway = table(doc.get(PROVIDERS))?
         .and_then(|t| t.get(CODEX_PROVIDER_ID))
         .map(gateway)
@@ -79,6 +102,8 @@ pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, Profi
     Ok(CodexRoute {
         model_provider: string("model_provider")?,
         model: string("model")?,
+        model_context_window: positive_u32(CONTEXT_WINDOW)?,
+        model_auto_compact_token_limit: positive_u32(AUTO_COMPACT_LIMIT)?,
         gateway,
     })
 }
@@ -304,6 +329,18 @@ fn set_string(doc: &mut DocumentMut, key: &str, new_value: &str) {
     }
 }
 
+fn set_int(doc: &mut DocumentMut, key: &str, new_value: i64) {
+    let mut item = value(new_value);
+    if let (Some(old), Some(new)) = (doc.get(key).and_then(Item::as_value), item.as_value_mut()) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    if let Some(previous) = doc.get_mut(key) {
+        *previous = item;
+    } else {
+        doc.insert(key, item);
+    }
+}
+
 pub(super) fn provider(
     current: &ProfileFiles,
     profile: &ProviderProfile,
@@ -313,8 +350,21 @@ pub(super) fn provider(
     official_history_provider(current)?;
     let bytes = file(current, CONFIG)?;
     let mut doc = document(bytes)?;
+    for key in CONTEXT_LIMITS {
+        if doc.get(key).is_some_and(|item| item.as_integer().is_none()) {
+            return Err(ProfileError::Invalid(CONFIG));
+        }
+    }
     set_string(&mut doc, "model_provider", CODEX_PROVIDER_ID);
     set_string(&mut doc, "model", &profile.model);
+    if let Some(window) = profile.context_window {
+        set_int(&mut doc, CONTEXT_WINDOW, i64::from(window));
+        set_int(
+            &mut doc,
+            AUTO_COMPACT_LIMIT,
+            i64::from(auto_compact_token_limit(window)),
+        );
+    }
     let mut gateway = Table::new();
     let name = display_name
         .map(str::trim)
@@ -378,6 +428,58 @@ fn restore_config(
         // `model_provider` itself was pointed at an unrecognized third-party provider.
         if name != "model" && !equals(now, after.get(name)) {
             return Err(ProfileError::Conflict(CONFIG));
+        }
+        if let Some(prior) = old.get(name) {
+            let mut prior = prior.clone();
+            if let (Some(p), Some(c), Some(a)) = (
+                prior.as_value_mut(),
+                now.and_then(Item::as_value),
+                after.get(name).and_then(Item::as_value),
+            ) {
+                if c.decor() != a.decor() {
+                    *p.decor_mut() = c.decor().clone();
+                }
+            }
+            if let Some(existing) = doc.get_mut(name) {
+                *existing = prior;
+            } else {
+                doc.insert(name, prior);
+            }
+        } else {
+            doc.remove(name);
+        }
+    }
+    let int_equals = |x: Option<&Item>, y: Option<&Item>| match (x, y) {
+        (Some(a), Some(b)) => a.as_integer().is_some() && a.as_integer() == b.as_integer(),
+        (None, None) => true,
+        _ => false,
+    };
+    for name in CONTEXT_LIMITS {
+        for candidate in [doc.get(name), old.get(name), after.get(name)]
+            .into_iter()
+            .flatten()
+        {
+            if candidate.as_integer().is_none() {
+                return Err(ProfileError::Invalid(CONFIG));
+            }
+        }
+        // Leave user-edited context limits untouched when the applied profile did not set them.
+        if int_equals(after.get(name), old.get(name)) {
+            continue;
+        }
+        let now = doc.get(name);
+        if int_equals(now, old.get(name)) {
+            continue;
+        }
+        // A model switch may adjust either managed token budget. Accept the
+        // same positive u32 range as the live route reader, but never replace
+        // malformed data or take ownership of an untouched preference.
+        if now.is_some_and(|item| {
+            item.as_integer()
+                .and_then(|value| u32::try_from(value).ok())
+                .is_none_or(|value| value == 0)
+        }) {
+            return Err(ProfileError::Invalid(CONFIG));
         }
         if let Some(prior) = old.get(name) {
             let mut prior = prior.clone();

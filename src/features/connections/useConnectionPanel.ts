@@ -48,6 +48,7 @@ import {
 } from "../../shared/ipc";
 import {
   blankRoute,
+  parseCodexContextWindow,
   presetsForClient,
   routeFromPreset,
   type Client,
@@ -428,6 +429,7 @@ export function useConnectionPanel({
             baseUrl: p.base_url,
             model: p.model,
             wireProtocol: p.wire_protocol === "genai" ? "genai" : "openai",
+            contextWindow: p.context_window != null ? String(p.context_window) : "",
             sonnetModel: p.sonnet_model ?? "",
             opusModel: p.opus_model ?? "",
             haikuModel: p.haiku_model ?? "",
@@ -1188,10 +1190,16 @@ export function useConnectionPanel({
   );
   const hasEffectiveBaseUrl = Boolean(routeOrigin(preset ? preset.baseUrl : activeRoute.baseUrl));
   const hasEffectiveModel = Boolean(activeRoute.model.trim());
+  const validContextWindow =
+    client !== "codex" || parseCodexContextWindow(activeRoute.contextWindow) !== "invalid";
   const canPreview = pendingImport
     ? pendingImport.kind !== "provider" || hasKey
     : activeFormMode === "provider"
-      ? canUseNew && (hasKey || reuseKey) && hasEffectiveBaseUrl && hasEffectiveModel
+      ? canUseNew &&
+        (hasKey || reuseKey) &&
+        hasEffectiveBaseUrl &&
+        hasEffectiveModel &&
+        validContextWindow
       : activeFormMode === "savedProvider"
         ? Boolean(status?.hasSavedProvider)
         : false;
@@ -1201,6 +1209,7 @@ export function useConnectionPanel({
     canUseNew,
     hasEffectiveBaseUrl,
     hasEffectiveModel,
+    validContextWindow,
     hasKey,
     reuseKey,
     selected,

@@ -56,6 +56,8 @@ const PORTAL_WIDGET_JS: &str = include_str!("../../shared/portal-widget.js");
 pub const CODEX_ACCOUNT_PORTAL_MAIN_CJS: &[u8] = concat!(
     include_str!("../../shared/portal-main-helpers.cjs"),
     "\n",
+    include_str!("account_portal/delegation.cjs"),
+    "\n",
     include_str!("account_portal/main.cjs"),
 )
 .as_bytes();
@@ -1019,17 +1021,35 @@ pub fn probe_plugin_for_policy(
     probe_archive(&open_header(path)?, Some(assets), Some(expected))
 }
 
-// Only decode the presentation flags needed to reconstruct the deployed
-// preload. Never treat policy data from a client as an installation policy.
+// Decode only the flags needed to reconstruct the deployed layers. Never
+// treat policy data from a client as an installation policy.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InstalledFlags {
+    #[serde(default)]
+    fixture: bool,
+    #[serde(default)]
+    managed_model_discovery: bool,
+    #[serde(default)]
+    validation: String,
     balance: Option<serde::de::IgnoredAny>,
     route_switch: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     windows_menu: bool,
     #[serde(default)]
     web_actions: Vec<WebAction>,
+}
+
+impl InstalledFlags {
+    fn wants_host(&self) -> bool {
+        wants_model_host(self.fixture, self.managed_model_discovery, &self.validation)
+    }
+}
+
+fn wants_model_host(fixture: bool, discovery: bool, validation: &str) -> bool {
+    !fixture
+        && discovery
+        && Url::parse(validation).is_ok_and(|url| url.path().trim_end_matches('/') == "/v1/models")
 }
 
 fn probe_archive(
@@ -1075,10 +1095,7 @@ fn probe_archive(
         return Err(SidebarError::InvalidLayout);
     }
     let binding = connection_prefix(&layout);
-    let raw = unique(main.match_indices(&binding))
-        .and_then(|(pos, _)| main[pos + binding.len()..].split_once(CCA_CODEX_PORTAL_END))
-        .and_then(|(policy, _)| policy.strip_suffix(')'))
-        .ok_or(SidebarError::InvalidLayout)?;
+    let (raw, args) = installed_binding(&main, &binding)?;
     let flags: InstalledFlags =
         serde_json::from_str(raw).map_err(|_| SidebarError::InvalidLayout)?;
     let menu = layout.windows_menu.as_ref().filter(|_| flags.windows_menu);
@@ -1095,7 +1112,9 @@ fn probe_archive(
     // The planner serializes the requested policy unchanged, even when the
     // optional Windows menu anchor is absent from this version of Codex.
     let policy_changed = match policy {
-        Some(policy) => serde_json::to_string(policy)? != raw,
+        Some(policy) => {
+            serde_json::to_string(policy)? != raw || &args[raw.len()..] != settings_arg(policy)
+        }
         None => false,
     };
     let outdated = if let Some(assets) = assets {
@@ -1119,8 +1138,30 @@ fn probe_archive(
     };
     Ok(PluginProbe {
         installed: true,
-        outdated: outdated || policy_changed,
+        outdated: outdated
+            || policy_changed
+            || model_host_update(parsed, flags.wants_host())?.is_some(),
     })
+}
+
+// Keep the serialized policy separate from the optional native store.
+// Existing installations without this argument must remain upgradeable.
+const SETTINGS_ARG: &str = ",void 0,this.options?.settingsStore";
+
+fn settings_arg(policy: &AccountSidebarPolicy) -> &'static str {
+    if policy.managed_model_discovery && !policy.fixture {
+        SETTINGS_ARG
+    } else {
+        ""
+    }
+}
+
+fn installed_binding<'a>(main: &'a str, binding: &str) -> Result<(&'a str, &'a str), SidebarError> {
+    let args = unique(main.match_indices(binding))
+        .and_then(|(pos, _)| main[pos + binding.len()..].split_once(CCA_CODEX_PORTAL_END))
+        .and_then(|(args, _)| args.strip_suffix(')'))
+        .ok_or(SidebarError::InvalidLayout)?;
+    Ok((args.strip_suffix(SETTINGS_ARG).unwrap_or(args), args))
 }
 
 fn connection_prefix(layout: &ResolvedSidebarLayout) -> String {
@@ -1188,25 +1229,83 @@ fn preload_block(
 // Recent Desktop builds own the request queue in the existing host utility.
 // Keep the original factory intact so removal also works after localization.
 fn model_host_patch(source: &str) -> Option<String> {
-    let pattern = regex::Regex::new(
-        r"(?P<host>[\w$]+)=new [\w$]+\(this\.lease,[\w$]+,(?P<options>[\w$]+),[\w$]+,\([\w$,]+\)=>this\.#[\w$]+\((?P<desktop>[\w$]+)\.windowMessage\([\w$,]+\)\),[\w$]+\),",
-    )
-    .expect("static utility connection pattern");
-    let mut matches = pattern.captures_iter(source);
-    let m = matches.next()?;
-    if matches.next().is_some()
-        || !source.contains("threadStartPreparation.prepare(")
-        || !source.contains("this.clientRequestQueue=")
+    let arena = oxc_allocator::Allocator::default();
+    let js = parsed_js(&arena, source)?;
+    let tokens = &js.tokens;
+    if !portal_compat::has_tokens(
+        tokens,
+        source,
+        &["threadStartPreparation", ".", "prepare", "("],
+    ) || !portal_compat::has_tokens(tokens, source, &["this", ".", "clientRequestQueue", "="])
+        || portal_compat::has_tokens(tokens, source, &["ccaModelHost"])
     {
         return None;
     }
+    // Only consider executable factories. Match the bounded call from its
+    // tokens so bundler whitespace and source-map comments are immaterial.
+    let pattern = regex::Regex::new(
+        r"^(?P<host>[\w$]+)=new[\w$]+\(this\.lease,[\w$]+,(?P<options>[\w$]+),[\w$]+,\([\w$,]+\)=>this\.#[\w$]+\((?P<desktop>[\w$]+)\.windowMessage\([\w$,]+\)\),[\w$]+\),$",
+    )
+    .expect("static utility connection pattern");
+    let (end, factory) = unique(tokens.windows(8).enumerate().filter_map(|(i, start)| {
+        let at = |n: usize| start[n].span().source_text(source);
+        if i == 0
+            || at(7) != "lease"
+            || at(2) != "new"
+            || at(1) != "="
+            || !matches!(
+                tokens[i - 1].span().source_text(source),
+                "let" | "var" | "const" | ","
+            )
+            || !in_statement_list(&tokens[..i], source)
+        {
+            return None;
+        }
+        let call = &tokens[i..tokens.len().min(i + 64)];
+        let comma = call
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| {
+                pair[0].span().source_text(source) == ")"
+                    && pair[1].span().source_text(source) == ","
+            })
+            .nth(1)?
+            .0
+            + 1;
+        let factory: String = call[..=comma]
+            .iter()
+            .map(|t| t.span().source_text(source))
+            .collect();
+        pattern
+            .is_match(&factory)
+            .then(|| (call[comma].end() as usize, factory))
+    }))?;
+    let m = pattern.captures(&factory)?;
     let patch = format!(
         r#"{CCA_CODEX_PORTAL_BEGIN}ccaModelHost=(()=>{{try{{if({}.hostId==="local")require("./cca-account-portal.cjs").installModelHost({}.connection,{})}}catch{{}}}})(),{CCA_CODEX_PORTAL_END}"#,
         &m["options"], &m["host"], &m["desktop"]
     );
     let mut out = source.to_owned();
-    out.insert_str(m.get(0)?.end(), &patch);
+    out.insert_str(end, &patch);
     Some(out)
+}
+
+fn model_host_source(raw: &str, enabled: bool) -> Result<String, SidebarError> {
+    let clean = strip_codex_portal_inline_sentinels(raw)?;
+    Ok(if enabled {
+        model_host_patch(&clean).unwrap_or(clean)
+    } else {
+        clean
+    })
+}
+
+fn model_host_update(parsed: &ParsedAsar, enabled: bool) -> Result<Option<String>, SidebarError> {
+    if !embedded(parsed, APP_SERVER_HOST) {
+        return Ok(None);
+    }
+    let raw = parsed.read_entry_utf8(APP_SERVER_HOST)?;
+    let next = model_host_source(&raw, enabled)?;
+    Ok((next != raw).then_some(next))
 }
 
 fn plan_model_host(
@@ -1214,17 +1313,8 @@ fn plan_model_host(
     spec: &mut AsarPatchSpec,
     enabled: bool,
 ) -> Result<(), SidebarError> {
-    if parsed.entry(APP_SERVER_HOST).is_some() {
-        let raw = parsed.read_entry_utf8(APP_SERVER_HOST)?;
-        let clean = strip_codex_portal_inline_sentinels(&raw)?;
-        let next = if enabled {
-            model_host_patch(&clean).unwrap_or(clean)
-        } else {
-            clean
-        };
-        if next != raw {
-            spec.replace(APP_SERVER_HOST, next.into_bytes());
-        }
+    if let Some(next) = model_host_update(parsed, enabled)? {
+        spec.replace(APP_SERVER_HOST, next.into_bytes());
     }
     Ok(())
 }
@@ -1303,8 +1393,9 @@ pub fn plan_on_view(
     let raw_main = parsed.read_entry_utf8(&layout.main_chunk)?;
     let mut main = strip_codex_portal_inline_sentinels(&raw_main)?;
     let policy_json = serde_json::to_string(policy)?;
+    let settings = settings_arg(policy);
     let binding = format!(
-        "{}{policy_json}){CCA_CODEX_PORTAL_END}",
+        "{}{policy_json}{settings}){CCA_CODEX_PORTAL_END}",
         connection_prefix(&layout),
     );
     main = replace_anchor(&main, &layout.connection_anchor, &binding)?;
@@ -1317,10 +1408,11 @@ pub fn plan_on_view(
     plan_model_host(
         parsed,
         &mut spec,
-        !policy.fixture
-            && policy.managed_model_discovery
-            && Url::parse(&policy.validation)
-                .is_ok_and(|url| url.path().trim_end_matches('/') == "/v1/models"),
+        wants_model_host(
+            policy.fixture,
+            policy.managed_model_discovery,
+            &policy.validation,
+        ),
     )?;
 
     let raw_preload = parsed.read_entry_utf8(PRELOAD)?;
@@ -1383,15 +1475,15 @@ pub fn reapply_on_view(
     }
     let main = live.read_entry_utf8(&previous.main_chunk)?;
     let binding = connection_prefix(&previous);
-    let raw = unique(main.match_indices(&binding))
-        .and_then(|(pos, _)| main[pos + binding.len()..].split_once(CCA_CODEX_PORTAL_END))
-        .and_then(|(policy, _)| policy.strip_suffix(')'))
-        .ok_or(SidebarError::InvalidLayout)?;
+    let (raw, args) = installed_binding(&main, &binding)?;
     let flags: InstalledFlags = serde_json::from_str(raw)?;
     let mut next = replace_anchor(
         &view.read_entry_utf8(&target.main_chunk)?,
         &target.connection_anchor,
-        &format!("{}{raw}){CCA_CODEX_PORTAL_END}", connection_prefix(&target)),
+        &format!(
+            "{}{args}){CCA_CODEX_PORTAL_END}",
+            connection_prefix(&target)
+        ),
     )?;
     if let Some(menu) = target.windows_menu.as_ref().filter(|_| flags.windows_menu) {
         next = replace_anchor(&next, &menu.call_anchor, &menu_replacement(menu))?;
@@ -1412,11 +1504,7 @@ pub fn reapply_on_view(
             put_entry(view, &mut spec, path, bytes);
         }
     }
-    let enabled = live.entry(APP_SERVER_HOST).is_some()
-        && live
-            .read_entry_utf8(APP_SERVER_HOST)?
-            .contains("ccaModelHost=");
-    plan_model_host(view, &mut spec, enabled)?;
+    plan_model_host(view, &mut spec, flags.wants_host())?;
     Ok(spec)
 }
 
@@ -1544,19 +1632,18 @@ pub fn preserve_active_codex_sidebar_in_plan(
             let wm = anchors.windows_menu.ok_or(SidebarError::InvalidLayout)?;
             planned_main = replace_anchor(&planned_main, &wm.call_anchor, &menu_replacement(&wm))?;
         }
-        spec.replace_output(main_chunk, planned_main.into_bytes(), sink)?;
+        spec.replace_output(&main_chunk, planned_main.into_bytes(), sink)?;
     }
 
     if let Some(host) = spec.replacements.get(APP_SERVER_HOST) {
-        if live.entry(APP_SERVER_HOST).is_some()
-            && live
-                .read_entry_utf8(APP_SERVER_HOST)?
-                .contains("ccaModelHost=")
-        {
-            let source =
-                String::from_utf8(host.read_bytes()?).map_err(|_| SidebarError::InvalidLayout)?;
-            let clean = strip_codex_portal_inline_sentinels(&source)?;
-            let next = model_host_patch(&clean).ok_or(SidebarError::InvalidLayout)?;
+        let layout = inspect_sidebar_layout_in_parsed(&live)?;
+        let main = live.read_entry_utf8(&main_chunk)?;
+        let (raw, _) = installed_binding(&main, &connection_prefix(&layout))?;
+        let flags: InstalledFlags = serde_json::from_str(raw)?;
+        let source =
+            String::from_utf8(host.read_bytes()?).map_err(|_| SidebarError::InvalidLayout)?;
+        let next = model_host_source(&source, flags.wants_host())?;
+        if next != source {
             spec.replace_output(APP_SERVER_HOST, next.into_bytes(), sink)?;
         }
     }
@@ -1594,6 +1681,19 @@ mod tests {
         assert!(model_host_patch(&source.replace("prepare(", "changed(")).is_none());
         assert!(model_host_patch(&format!("{source}{factory}")).is_none());
         assert!(model_host_patch(factory).is_none());
+        assert!(model_host_patch(&source.replace("let h=", "let h\n = /* host */ ")).is_some());
+        assert!(model_host_patch(&source.replace("this.lease", "this . lease")).is_some());
+        assert!(model_host_patch(&format!("/*{source}*/")).is_none());
+        assert!(model_host_patch(&format!("const s = '{source}';")).is_none());
+        assert!(model_host_patch(&source.replace(factory, &format!("/*{factory}*/"))).is_none());
+        assert!(model_host_patch(&format!("const ccaModelHost=1;{source}")).is_none());
+        assert_eq!(model_host_source(&patched, true).unwrap(), patched);
+        assert_eq!(model_host_source(&patched, false).unwrap(), source);
+        let changed = patched.replace("prepare(", "changed(");
+        assert_eq!(
+            model_host_source(&changed, true).unwrap(),
+            source.replace("prepare(", "changed(")
+        );
     }
 
     #[test]
@@ -1949,9 +2049,12 @@ mod tests {
     fn probe_distinguishes_stock_current_stale_and_partial_installs() {
         use asar_core::fixture::AsarFixtureBuilder;
         const CHUNK: &str = ".vite/build/bootstrap-new.cjs";
-        let archive = |main: &str, preload: &str, installed: bool| {
+        let with_host = |main: &str, preload: &str, installed: bool, host: Option<&str>| {
             let mut b = AsarFixtureBuilder::new();
             b.add_text(CHUNK, main).add_text(PRELOAD, preload);
+            if let Some(src) = host {
+                b.add_text(APP_SERVER_HOST, src);
+            }
             if installed {
                 let marker = serde_json::json!({
                     "schemaVersion": 3,
@@ -1963,6 +2066,8 @@ mod tests {
             }
             asar_core::parse_asar_bytes(b.build_bytes().unwrap().0).unwrap()
         };
+        let archive =
+            |main: &str, preload: &str, installed| with_host(main, preload, installed, None);
         let assets = AccountSidebarAssets {
             main: b"module.exports={install(){}};",
             preload: b"const routeSwitchEnabled = false;",
@@ -1996,6 +2101,45 @@ mod tests {
             preload_block(assets, true, false, &[]).unwrap()
         );
         let installed = archive(&main, &block, true);
+        let managed = policy.clone().with_gateway_policy(true, false);
+        let managed_json = serde_json::to_string(&managed).unwrap();
+        let factory = "this.clientRequestQueue=q;this.threadStartPreparation.prepare(e);let h=new A(this.lease,e,d,a,(e,t,r,n)=>this.#ec(i.windowMessage(e,t,r,n)),l),p=1;";
+        let mut enabled = managed.clone();
+        enabled.validation = "https://unit.example/v1/models".into();
+        let script = main.replace(
+            &raw,
+            &format!("{}{SETTINGS_ARG}", serde_json::to_string(&enabled).unwrap()),
+        );
+        for (host, stale) in [
+            (factory, true),
+            (&model_host_patch(factory).unwrap(), false),
+            ("newHost();", false),
+        ] {
+            let probe = probe_archive(
+                &with_host(&script, &block, true, Some(host)),
+                Some(assets),
+                Some(&enabled),
+            )
+            .unwrap();
+            assert_eq!(
+                probe,
+                PluginProbe {
+                    installed: true,
+                    outdated: stale
+                }
+            );
+        }
+        for arg in ["", SETTINGS_ARG] {
+            let script = main.replace(&raw, &format!("{managed_json}{arg}"));
+            let result = probe_archive(
+                &archive(&script, &block, true),
+                Some(assets),
+                Some(&managed),
+            )
+            .unwrap();
+            assert!(result.installed);
+            assert_eq!(result.outdated, arg.is_empty());
+        }
         assert_eq!(
             probe_archive(&installed, Some(assets), Some(&policy)).unwrap(),
             PluginProbe {

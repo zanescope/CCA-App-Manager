@@ -201,6 +201,8 @@ impl GuardedTargetLocks {
 mod active_installation;
 
 pub struct OperationCoordinator {
+    #[cfg(windows)]
+    codex_launch: std::sync::Mutex<()>,
     selection_locks: [std::sync::RwLock<()>; 4],
     #[cfg(test)]
     pub(crate) test_compatibility_source: Option<crate::compatibility_feed::Source>,
@@ -235,6 +237,8 @@ impl OperationCoordinator {
             test_compatibility_source: None,
             compatibility_history_error: Default::default(),
             selection_locks: Default::default(),
+            #[cfg(windows)]
+            codex_launch: Default::default(),
             shared_state,
             path_guard,
             audit_store,
@@ -420,11 +424,29 @@ impl OperationCoordinator {
         })
     }
 
+    #[cfg(windows)]
+    fn prepare_codex_launch(
+        &self,
+        root: &Path,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, WorkbenchError> {
+        let guard = self.codex_launch.try_lock().map_err(|_| {
+            WorkbenchError::new(crate::ErrorCode::OperationBusy, "Codex 正在启动，请稍候。")
+        })?;
+        if let Some(home) = self.codex_config_path.as_deref().and_then(Path::parent) {
+            crate::process_guard::wait_for_codex_release(home, Some(root))?;
+        }
+        Ok(guard)
+    }
+
     fn spawn_codex_portable(
         &self,
         install_root: &Path,
         spawner: impl FnOnce(&mut std::process::Command) -> Result<(), WorkbenchError>,
     ) -> Result<adapter_codex::CodexPortableLaunchSpec, WorkbenchError> {
+        // Resolve the launch plan after the wait so its path checks stay fresh.
+        #[cfg(windows)]
+        let _launch =
+            self.prepare_codex_launch(&self.path_guard.install_root(install_root)?.path)?;
         let spec = self.plan_codex_portable_launch(install_root)?;
         let _ = self.sync_client_host_bindings_for_target(
             "codex",
@@ -503,6 +525,10 @@ impl OperationCoordinator {
             });
         }
 
+        #[cfg(windows)]
+        let _launch = (adapter.kind == TargetApp::Codex)
+            .then(|| self.prepare_codex_launch(&detected.path))
+            .transpose()?;
         let canonical_root = self.path_guard.validate_allowed(&detected.path)?;
         let working_dir = user_home_dir_for_launch(&canonical_root);
 

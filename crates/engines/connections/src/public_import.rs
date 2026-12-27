@@ -108,6 +108,7 @@ fn route(base_url: String, model: String) -> Option<ProviderProfile> {
         haiku_model: None,
         subagent_model: None,
         wire_protocol: None,
+        context_window: None,
     })
 }
 
@@ -140,10 +141,18 @@ pub(super) fn codex_profile(config: &str) -> Option<ProviderProfile> {
     {
         return None;
     }
-    route(
+    let mut profile = route(
         table.get("base_url")?.as_str()?.to_owned(),
         model.to_owned(),
-    )
+    )?;
+    profile.context_window = setting("model_context_window")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| {
+            (crate::profiles::MIN_CODEX_CONTEXT_WINDOW..=crate::profiles::MAX_CODEX_CONTEXT_WINDOW)
+                .contains(n)
+        });
+    Some(profile)
 }
 
 #[derive(Deserialize)]

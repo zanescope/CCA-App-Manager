@@ -172,6 +172,7 @@ fn large_antigravity_switch_under_quota_rolls_back_retries_and_restores_exact_by
         opus_model: None,
         haiku_model: None,
         subagent_model: None,
+        context_window: None,
     };
     engine
         .save_provider(&home, client, &profile, "fixture-key")

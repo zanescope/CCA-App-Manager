@@ -668,7 +668,8 @@
       void refresh({ reason: "open" });
     },
     keyClient: "claude",
-    onGroups: input => ipc.invoke("cca-claude-portal:groups",input),
+    onGroups: async input => lastState?.modelGroupsEnabled === true
+      ? ipc.invoke("cca-claude-portal:groups",input) : undefined,
     onPending: () => ipc.invoke("cca-claude-portal:edit-key", "status", {op:"status"}),
     onEditKey: async (mode, input) => {
       const result = await ipc.invoke("cca-claude-portal:edit-key", mode, input);

@@ -175,7 +175,8 @@ async function savedBalanceMainFixture(home, fileSystem, catalog) {
     Object.defineProperty(mocks.electron,'safeStorage',{get(){throw Error('Electron binding not linked');}});
   }
   vm.runInNewContext(source, {
-    module, Buffer, TextDecoder, URL, AbortSignal, Date: { now: () => state.now }, performance: { now: () => state.now },
+    module, Buffer, TextDecoder, URL, AbortSignal: catalog?.abortSignal ?? AbortSignal,
+    Date: { now: () => state.now }, performance: { now: () => state.now },
     setTimeout, clearTimeout, fetch:catalog?.request,
     process: { platform: 'win32', resourcesPath:catalog?.windows && 'resources', env: { LOCALAPPDATA: home ? path.dirname(home) : 'C:\\fixture', CODEX_HOME: home } },
     require: id => mocks[id] ?? (['node:crypto', 'node:path', 'node:net'].includes(id) ? require(id) : assert.fail(id)),
@@ -187,7 +188,7 @@ async function savedBalanceMainFixture(home, fileSystem, catalog) {
     balanceHelper: [exe, digest],
     managedModelDiscovery:Boolean(catalog),
     ...catalog?.policy,
-  }, catalog?.request);
+  }, catalog?.request, catalog?.settings);
   const read = (...extra) => handler(event, 'saved-balance', ...extra);
   return { calls, exe, state, read, handler, event, installModelHost:module.exports.installModelHost };
 }
@@ -285,17 +286,29 @@ test('split Codex uses the local host queue and encrypted user storage across pa
       if(index===failed)return new Response(null,{status:403});
       return Response.json({data:[{id:ids[index]},{id:ids[0]}]});
     };
-    const {handler,event,installModelHost}=await savedBalanceMainFixture(null,fs,{
+    const {handler,event,installModelHost}=await savedBalanceMainFixture(dir,fs,{
       local,windows,electron:{app:{getPath:()=>dir},safeStorage:{}},request});
     assert.equal(foreign.ccaModelReady,undefined);
     assert.equal(Object.hasOwn(desktop,'ccaModelReady'),false);
-    const host={threadStartPreparation:{prepare:r=>r},clientRequestQueue:{options:{}},routeIncomingMessage:r=>r,
+    const host={sendAppServerRequest:local.sendAppServerRequest,threadStartPreparation:{prepare:r=>r},clientRequestQueue:{options:{
+      prepareDesktopRequest(req){if(req.method==='config/read') return null;},
+    }},routeIncomingMessage:r=>r,
       sendInternalRequest:async req=>req.method==='model/list'?{result:{data:[]}}:host.threadStartPreparation.prepare(req)};
     installModelHost(host,{ccaModelReady:async()=>desktop.ccaModelReady(),ccaModelCatalog:async listOnly=>{
       const data=await desktop.ccaModelCatalog(listOnly);
       if(listOnly)for(const key of keys)assert.ok(!JSON.stringify(data).includes(key));
       return structuredClone(data);
     }});
+    const queue=host.clientRequestQueue.options;
+    for (const method of ['account/read','config/read','configRequirements/read','plugin/list','model/list']) {
+      const req={id:method,method,params:{}};
+      const prepared=queue.prepareDesktopRequest(req,false);
+      // Same contract as app-server-host: check before the await.
+      assert.equal(prepared,method==='config/read'?null:undefined);
+      assert.equal(prepared==null?req:await prepared,req);
+    }
+    const open={id:'queue-test',method:'thread/start',params:{model:ids[0]}};
+    if (failed!==0) assert.equal(await queue.prepareDesktopRequest(open,false),open);
     const list=async()=>(await host.sendInternalRequest({method:'model/list',params:{}})).result.data.map(r=>r.model);
     const start=model=>host.sendInternalRequest({method:'thread/start',id:model,params:{model}});
     return {list,start,groups:input=>handler(event,'groups',input)};
@@ -310,7 +323,7 @@ test('split Codex uses the local host queue and encrypted user storage across pa
   for(const f of fs.readdirSync(dir))for(const key of keys)assert.ok(!fs.readFileSync(path.join(dir,f)).includes(key));
   for(failed of [1,0,-1]){
     app=await boot();
-    assert.deepEqual(Array.from(await app.list()),ids.filter((_,i)=>i!==failed));
+    assert.deepEqual(Array.from(await app.list()),[0,2,1].filter(i=>i!==failed).map(i=>ids[i]));
     if(failed>=0)await assert.rejects(app.start(ids[failed]),/密钥/);
     const selected=await app.start(ids[2]);
     assert.equal(selected.params.config.model_providers.cca_managed.experimental_bearer_token,keys[2]);
@@ -327,24 +340,27 @@ test('Codex native thread preparation binds grouped keys, limits and effort per 
   const electron={app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,
     encryptString:s=>Buffer.from([...s].reverse().join('')),decryptString:b=>[...b.toString()].reverse().join('')}};
   const requests=[];
+  let unavailable=false;
   async function request(url,init){
     requests.push(init.headers.Authorization);
+    if (unavailable && init.headers.Authorization==='Bearer '+secondary) return new Response(null,{status:403});
     return Response.json({data:init.headers.Authorization==='Bearer '+primary
       ? [{id:config.model,context_window:1000000,reasoning_efforts:['low','xhigh']}]
       : [{id:'gemini-4-pro',context_window:128000,reasoning_efforts:['low','medium']},
           {id:'gemini-4.1-pro'},{id:'gemini-4-mini',context_window:64000},{id:config.model,context_window:8000}]});
   }
+  const savedThread={id:'thread-2',modelProvider:'cca_managed',model:'gemini-4-pro',reasoningEffort:'low'};
   async function boot(){
     const local={
       getConnectionState:()=> 'connected',
       sendAppServerRequest:async method=>method==='thread/read' ?
-        {thread:{modelProvider:'cca_managed',model:'gemini-4-pro'}} : {config:structuredClone(config)},
+        {thread:{...savedThread}} : {config:structuredClone(config)},
       threadStartPreparation:{prepare:r=>r},
       clientRequestQueue:{options:{prepareDesktopRequest:r=>r}},
       routeIncomingMessage:r=>r,
       sendInternalRequest:async req=>req.method==='model/list'?{result:{data:[]}}:local.threadStartPreparation.prepare(req),
     };
-    const {handler,event,state}=await savedBalanceMainFixture(null,require('node:fs'),{local,electron,request});
+    const {handler,event,state}=await savedBalanceMainFixture(dir,require('node:fs'),{local,electron,request});
     return {local,state,groups:input=>handler(event,'groups',input)};
   }
   const first=await boot();
@@ -388,16 +404,208 @@ test('Codex native thread preparation binds grouped keys, limits and effort per 
   const resume={method:'thread/resume',id:9,params:{threadId:'thread-2',model:'gemini-4-pro'}};
   assert.equal((await local.sendInternalRequest(resume)).params.config.model_providers.cca_managed.experimental_bearer_token,secondary);
   assert.equal(requests.length,4);
+  unavailable=true;
+  state.now+=300001;
+  await assert.rejects(turn(2,undefined),/分组不可用/);
+  assert.equal((await turn(1,config.model)).params.effort,'xhigh');
+  unavailable=false;
+  state.now+=15001;
+  assert.equal((await turn(2,undefined)).params.effort,'medium');
+  assert.equal(requests.length,7);
   const reopened=await boot();
   const resumed=await reopened.local.sendInternalRequest({...resume,params:{threadId:'thread-2'}});
   assert.equal(resumed.params.model,'gemini-4-pro');
   assert.equal(resumed.params.config.model_providers.cca_managed.experimental_bearer_token,secondary);
   assert.equal(resumed.params.config.model_context_window,128000);
+  assert.equal(resumed.params.config.model_reasoning_effort,'low');
+  const reopen=async (id,params={})=>(await reopened.local.sendInternalRequest({
+    method:'thread/resume',id,params:{threadId:'thread-2',...params},
+  })).params.config.model_reasoning_effort;
+  assert.equal(await reopen(20,{config:{model_reasoning_effort:'medium'}}),'medium');
+  assert.equal(await reopen(21,{model:config.model}),'xhigh');
+  assert.equal(await reopen(22,{history:[]}),'medium');
+  assert.equal(await reopen(23,{path:'another-thread'}),'medium');
+  assert.equal(await reopen(24,{threadId:'other'}),'medium');
+  savedThread.reasoningEffort='xhigh';
+  assert.equal(await reopen(25),'medium');
+  // The gateway may list only a base ID without declaring any levels.
+  savedThread.model='gemini-4-mini';
+  savedThread.reasoningEffort='medium';
+  assert.equal(await reopen(26),'medium');
+  savedThread.reasoningEffort=null;
+  assert.equal(await reopen(27),undefined);
+  // A second native resume should use the thread's current effort, not the
+  // global xhigh mapped to medium, or the previous cached effort.
+  savedThread.model='gemini-4-pro';
+  savedThread.reasoningEffort='medium';
+  assert.equal(await reopen(28),'medium');
+  reopened.local.routeIncomingMessage({id:28,result:{thread:{id:'thread-2'}}});
+  savedThread.reasoningEffort='low';
+  assert.equal(await reopen(29),'low');
+  assert.equal(await reopen(30,{config:{model_reasoning_effort:'medium'}}),'medium');
   state.hidden=true;
   assert.equal(await groups({op:'status'}),undefined);
   state.hidden=false;
   assert.ok((await groups({op:'remove',index:0,revision:saved.revision})).changed);
   assert.equal((await list((await boot()).local)).length,1);
+});
+
+test('Codex scopes child models and restores only a plugin-imposed pause',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'cca-delegation-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const gpt={slug:'gpt-6-sol',model_messages:{instructions_template:'native 中文',tools:{enabled:true}},
+    multi_agent_version:'v2',multi_agent_reasoning_effort:null,default_reasoning_level:'medium',
+    supported_reasoning_levels:['low','medium','high','xhigh','max','ultra'].map(effort=>({effort}))};
+  const resource=JSON.stringify({models:[gpt]},null,2).replaceAll('\n','\r\n');
+  const file=path.join(dir,'codex.exe');
+  await fs.writeFile(file,Buffer.concat([Buffer.alloc(2*1024*1024-9),Buffer.from(resource)]));
+  const src=await fs.readFile(path.resolve(__dirname,'../crates/adapters/codex/src/account_portal/delegation.cjs'),'utf8');
+  const {createCodexDelegation,delegationPreferences,readCodexRole}=vm.runInNewContext(
+    src+'\n;({createCodexDelegation,delegationPreferences,readCodexRole})',
+    {require,fs,path,Buffer,process:{resourcesPath:dir,platform:'win32'},codexHome:()=>dir,
+      __ccaShared:{modelDisplayName:id=>'display '+id}});
+  const role=path.join(dir,'agent.toml');
+  const a={id:gpt.slug,efforts:[],key:'fixture-first-key'};
+  const b={id:'claude-opus-5-6',efforts:['medium','high','max'],key:a.key};
+  const c={id:'gemini-4-hydrogen',efforts:['high'],key:'fixture-second-key'};
+  const catalog={routes:new Map([a,b,c].map(row=>[row.id,row])),
+    delegation:delegationPreferences({agents:{qa:{config_file:role}}})};
+  const {plan,applied}=createCodexDelegation();
+  const check=(row=a,config={},id='case1')=>plan(catalog,row,undefined,config,id);
+  const user='model = "'+b.id+'" # existing\nmodel_reasoning_effort = "max"\ndeveloper_instructions = """\nmodel="ignore"\n"""\n';
+  await fs.writeFile(role,user);
+  const ok=await check();
+  const text=await fs.readFile(ok.config.model_catalog_json,'utf8');
+  assert(![a.key,c.key,c.id,'ignore'].some(s=>text.includes(s)));
+  const {models}=JSON.parse(text);
+  assert.equal(models.length,2);
+  assert.deepEqual(models[0],gpt);
+  assert.deepEqual(models[1].model_messages,gpt.model_messages);
+  assert.deepEqual(models[1].supported_reasoning_levels.map(e=>e.effort),b.efforts);
+  assert.equal(ok.config['agents.enabled'],undefined);
+  const other=await check(c);
+  assert.equal(other.config['agents.enabled'],false);
+  applied('case1',other);
+  assert.equal((await check()).config['agents.enabled'],true);
+  assert.equal((await check(a,{},'other')).config['agents.enabled'],undefined);
+  for (const input of [{agents:{enabled:false}},{features:{multi_agent_v2:{enabled:false}}},
+    {'agents.enabled':false},{model_catalog_json:'my.json'}]){
+    const original=JSON.stringify(input);
+    const scoped=await check(a,input);
+    assert.equal(scoped.config['agents.enabled'],false);
+    assert.equal(scoped.config.model_catalog_json,undefined);
+    assert.equal(JSON.stringify(input),original);
+  }
+  for (const config of [{model_catalog_json:'keep.json'},{agents:{enabled:false}},{features:{multi_agent_v2:false}}]){
+    const scoped=await plan({...catalog,delegation:delegationPreferences(config)},a,undefined,{},'case1');
+    assert.equal(scoped.config['agents.enabled'],false);
+    assert.equal(scoped.config.model_catalog_json,undefined);
+  }
+  b.efforts=['medium'];
+  const limited=await check();
+  assert.notEqual(limited.id,ok.id);
+  assert.equal(limited.config['agents.enabled'],false);
+  catalog.routes.delete(b.id);
+  assert.equal((await check()).config['agents.enabled'],false);
+  assert.equal(await fs.readFile(role,'utf8'),user);
+  assert.equal(readCodexRole('"model" = \'named\'').model,'named');
+  assert.throws(()=>readCodexRole('model = [1]'));
+  await fs.writeFile(role,'developer_instructions="Use default"');
+  await fs.mkdir(path.join(dir,'agents'));
+  await fs.writeFile(path.join(dir,'agents','local.toml'),'model = "'+c.id+'"');
+  assert.equal((await check()).config['agents.enabled'],false);
+  assert.equal((await check(c)).config['agents.enabled'],true);
+  await fs.writeFile(ok.config.model_catalog_json,'invalid');
+  catalog.routes.set(b.id,b);
+  b.efforts=['medium','high','max'];
+  assert.equal((await check()).config.model_catalog_json,undefined);
+});
+
+test('Codex resumes native GPT levels only for the same model and compatible host',async()=>{
+  const config={model:'gpt-6-sol',model_provider:'cca_managed',model_reasoning_effort:'medium',
+    model_providers:{cca_managed:{base_url:'https://models.example.test/v1',wire_api:'responses',
+      requires_openai_auth:false,experimental_bearer_token:'fixture-A'}}};
+  const data=[{id:config.model},{id:'gpt-6-astra',reasoning_efforts:[]},
+    {id:'gpt-5-mini',supports_thinking:false},{id:'gpt-5',reasoning_efforts:['low','high']},
+    {id:'gemini-4-mini'}];
+  const thread={modelProvider:'cca_managed',reasoningEffort:'ultra'};
+  let native=[];
+  const local={
+    getConnectionState:()=> 'connected',
+    sendAppServerRequest:async method=>method==='thread/read'?{thread:{...thread}}:{config},
+    threadStartPreparation:{prepare:r=>r},clientRequestQueue:{options:{}},routeIncomingMessage:r=>r,
+    sendInternalRequest:async req=>req.method==='model/list'?{result:{data:native}}:local.threadStartPreparation.prepare(req),
+  };
+  await savedBalanceMainFixture(null,null,{local,request:async()=>Response.json({data})});
+  let seq=0;
+  async function resume(model,params={}){
+    thread.id='saved-'+model;
+    thread.model=model;
+    const req=await local.sendInternalRequest({method:'thread/resume',id:++seq,params:{threadId:thread.id,...params}});
+    local.routeIncomingMessage({id:seq,result:{thread:{id:thread.id}}});
+    return req.params.config.model_reasoning_effort;
+  }
+  assert.equal(await resume(config.model),'ultra');
+  assert.equal(await resume(config.model,{model:config.model}),'ultra');
+  assert.equal(await resume(config.model,{config:{model_reasoning_effort:'low'}}),'low');
+  assert.equal(await resume(config.model,{history:[]}),undefined);
+  assert.equal(await resume(config.model,{path:'other'}),undefined);
+  assert.equal(await resume(config.model,{model:'gpt-6-astra'}),undefined);
+  assert.equal(await resume('gemini-4-mini'),undefined);
+  assert.equal(await resume('gpt-6-astra'),undefined);
+  assert.equal(await resume('gpt-5-mini'),'none');
+  assert.equal(await resume('gpt-5'),'low');
+  thread.reasoningEffort='unknown';
+  assert.equal(await resume(config.model,{model:config.model}),undefined);
+  const advertise=async (...levels)=>{
+    native=data.map(({id})=>({model:id,supportedReasoningEfforts:
+      (id===config.model?levels:['persistent']).map(reasoningEffort=>({reasoningEffort}))}));
+    await local.sendInternalRequest({method:'model/list',id:++seq,params:{}});
+  };
+  thread.reasoningEffort='persistent';
+  assert.equal(await resume(config.model),undefined);
+  await advertise('low','ultra','persistent');
+  assert.equal(await resume(config.model),'persistent');
+  assert.equal(await resume(config.model,{config:{model_reasoning_effort:'low'}}),'low');
+  assert.equal(await resume('gemini-4-mini'),undefined);
+  assert.equal(await resume('gpt-6-astra'),undefined);
+  await advertise('low');
+  assert.equal(await resume(config.model),undefined);
+  thread.reasoningEffort='ultra';
+  assert.equal(await resume(config.model),undefined);
+  thread.reasoningEffort='persistent';
+  await advertise('low','persistent');
+  assert.equal(await resume(config.model),'persistent');
+  assert.equal(config.model_reasoning_effort,'medium');
+});
+
+test('Codex downgrade hints expire on activity, model, default or explicit selection changes',async t=>{
+  const src=loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
+  const hints=new Function('require','module',src+';return nativeEffortHints;')(id=>id==='electron'?{}:require(id),{});
+  const home=await fs.mkdtemp(path.join(os.tmpdir(),'cca-native-tier-'));
+  t.after(()=>fs.rm(home,{recursive:true,force:true}));
+  const old={model:'gpt-6.3-astra',recency:123,saved:'persistent',fallback:'xhigh'};
+  const current={...old,saved:'medium',levels:new Set(['xhigh','persistent'])};
+  const down=hints(home);
+  const ids=['unchanged','changed','explicit','model','default','settings'];
+  await Promise.all(ids.map(id=>down(id,old)));
+  const file=path.join(home,'.cca-native-efforts.json');
+  const stored=JSON.parse(await fs.readFile(file,'utf8'));
+  assert.equal(stored.length,ids.length);
+  assert(stored.every(row=>/^[a-f0-9]{128}$/.test(row)));
+  assert.equal((await down('unchanged',{...old,saved:'medium'})).downgraded,true);
+  await down('explicit');
+  const up=hints(home);
+  assert.equal((await up('unchanged',current)).restore,'persistent');
+  assert.equal(await up('unchanged',current),undefined);
+  for (const [id,override] of [['changed',{recency:124}],['model',{model:'gpt-6-sol'}],
+    ['default',{fallback:'low'}],['settings',{saved:'low'}],['explicit',{}]]) {
+    assert.equal((await up(id,{...current,...override}))?.restore,undefined);
+    assert.equal(await up(id,current),undefined);
+  }
+  await fs.writeFile(file,'not-json');
+  assert.equal(await up('bad',old),undefined);
+  assert.equal(await fs.readFile(file,'utf8'),'not-json');
 });
 
 test('Codex handoff compacts on the old credential before resuming the same thread',async t=>{
@@ -416,7 +624,9 @@ test('Codex handoff compacts on the old credential before resuming the same thre
         status:{type:mode==='active'?'active':'idle'}});
       const notify=(method,fields)=>handoff.observe({method,params:{threadId,...fields}});
       const usage=(n,turnId='before')=>notify('thread/tokenUsage/updated',{turnId,tokenUsage:{last:{totalTokens:n}}});
+      const hints=[];
       const handoff=create({
+        onGenerating:id=>hints.push(id),
         timeout:40,fingerprint:v=>v,readCatalog:async()=>mode==='changed'?{...catalog,revision:'new'}:catalog,
         rpc:async(method,{threadId:id})=>{
           assert.equal(id,threadId);
@@ -463,6 +673,7 @@ test('Codex handoff compacts on the old credential before resuming the same thre
         else assert.equal(steps.at(-1),'resume-alpha');
       }
       assert.equal(handoff.busy(threadId),false);
+      assert.deepEqual(hints,mode==='active'?[threadId]:[]);
     });
   }
 });
@@ -484,8 +695,161 @@ test('Codex managed model discovery is independent of the optional balance endpo
   }
 });
 
+test('Codex shares one startup window across picker rechecks and still verifies the current route',async()=>{
+  for (const mode of ['slow','timeout','changed']) {
+    const provider={base_url:'https://models.example.test/v1',wire_api:'responses',
+      requires_openai_auth:false,experimental_bearer_token:'fixture-A'};
+    const native=[{model:'native'}];
+    const timeouts=[];
+    let reads=0, requests=0;
+    const abortSignal={timeout(ms){
+      const controller=new AbortController();
+      timeouts.push(ms);
+      if ((!reads && (mode==='timeout'||ms<8100)) || (reads===2 && ms<3200))
+        queueMicrotask(()=>controller.abort());
+      return controller.signal;
+    }};
+    const local={
+      getConnectionState:()=> 'connected',
+      sendAppServerRequest:async method=>{
+        assert.equal(method,'config/read');
+        if (++reads===1 || reads===3) await new Promise(resolve=>setImmediate(resolve));
+        const current=mode==='changed' && reads>1 ? {...provider,experimental_bearer_token:'fixture-B'} : provider;
+        return {config:{model:'gpt-5',model_provider:'cca_managed',model_providers:{cca_managed:current}}};
+      },
+      sendInternalRequest:async()=>({result:{data:native}}),
+    };
+    const {state}=await savedBalanceMainFixture(null,null,{local,abortSignal,request:async()=>{
+      requests++;
+      state.now += 3100;
+      return Response.json({data:[{id:'gpt-5'}]});
+    }});
+    const list=await local.sendInternalRequest({method:'model/list',id:1,params:{}});
+    assert.equal(list.result.data[0].model,mode==='slow'?'gpt-5':'native',mode);
+    assert.equal(requests,mode==='timeout'?0:1);
+    assert.equal(reads,mode==='timeout'?1:2);
+    assert.equal(timeouts[0],15000);
+    if (reads===2) assert.equal(timeouts.at(-1),15000);
+    if (mode==='slow') {
+      // The native host wrote its config after a slow route recheck.
+      state.now += 17700;
+      timeouts.length=0;
+      const repeated=await local.sendInternalRequest({method:'model/list',id:3,params:{}});
+      assert.equal(repeated.result.data[0].model,'gpt-5');
+      assert.deepEqual(timeouts,[9200,9200]);
+      state.now += 9300;
+      timeouts.length=0;
+      const warm=await local.sendInternalRequest({method:'model/list',id:2,params:{}});
+      assert.equal(warm.result.data[0].model,'gpt-5');
+      assert.deepEqual(timeouts,[2500,2500]);
+    }
+  }
+});
+
+test('Codex names and effort choices share the same IDs and limits as native requests',async()=>{
+  const config={model:'claude-opus-5-6',model_provider:'cca_managed',model_providers:{
+    cca_managed:{base_url:'https://models.example.test/v1',wire_api:'responses',
+      requires_openai_auth:false,experimental_bearer_token:'fixture-A'}}};
+  const data=[
+    {id:config.model},{id:'claude-fable-5-2'},{id:'claude-sonnet-4-6'},{id:'claude-opus-4-5'},
+    {id:'claude-haiku-5-5'},{id:'claude-haiku-4-5'},{id:'gemini-4-hydrogen'},
+    {id:'gemini-4-neon',supports_thinking:false},{id:'gemini-4-carbon',reasoning_efforts:['high','low']},
+    {id:'gemini-4-helium',reasoning_efforts:[]},{id:'gpt-6.3-astra'},{id:'gpt-6.2-sol'},{id:'gpt-6-astra'},
+  ];
+  // The client can already know this ID and still supply a raw label.
+  const native=[{model:'gemini-4-helium',displayName:'gemini-4-helium',
+    supportedReasoningEfforts:['low','medium','high','xhigh'].map(reasoningEffort=>({reasoningEffort}))},
+    {model:'gpt-6.2-sol',id:'gpt-6.2-sol',displayName:'GPT-6.2-Sol'},
+    {model:'gpt-6-astra',id:'gpt-6-astra',displayName:'6 Astra'}];
+  const local={
+    getConnectionState:()=> 'connected',
+    sendAppServerRequest:async()=>({config}),
+    threadStartPreparation:{prepare:r=>r},clientRequestQueue:{options:{}},routeIncomingMessage:r=>r,
+    sendInternalRequest:async req=>req.method==='model/list'?{result:{data:native}}:local.threadStartPreparation.prepare(req),
+  };
+  const {state}=await savedBalanceMainFixture(null,null,{local,request:async()=>Response.json({data})});
+  const choices=structuredClone((await local.sendInternalRequest({method:'model/list',id:1,params:{}})).result.data);
+  const rows=new Map(choices.map(r=>[r.model,r]));
+  const levels=id=>rows.get(id).supportedReasoningEfforts.map(x=>x.reasoningEffort);
+  assert.equal(rows.size,data.length);
+  for(const [id,name] of [[config.model,'Claude Opus 5.6'],['claude-fable-5-2','Claude Fable 5.2'],
+    ['claude-sonnet-4-6','Claude Sonnet 4.6'],['claude-haiku-5-5','Claude Haiku 5.5'],
+    ['gemini-4-hydrogen','Gemini 4 Hydrogen'],['gpt-6.3-astra','GPT\u20116.3 Astra'],
+    ['gpt-6.2-sol','GPT\u20116.2 Sol'],['gpt-6-astra','GPT\u20116 Astra']]){
+    assert.equal(rows.get(id).displayName,name);
+    assert.equal(rows.get(id).id,id);
+  }
+  const three=['low','medium','high'];
+  for(const id of [config.model,'claude-fable-5-2','claude-haiku-5-5'])assert.deepEqual(levels(id),[...three,'xhigh','max']);
+  assert.deepEqual(levels('claude-sonnet-4-6'),[...three,'max']);
+  assert.deepEqual(levels('claude-opus-4-5'),three);
+  assert.deepEqual(levels('claude-haiku-4-5'),[]);
+  assert.deepEqual(levels('gemini-4-hydrogen'),[...three,'xhigh']);
+  assert.deepEqual(levels('gemini-4-neon'),['none']);
+  assert.deepEqual(levels('gemini-4-carbon'),['low','high']);
+  assert.deepEqual(levels('gemini-4-helium'),[]);
+  assert.equal(rows.get('gemini-4-helium').displayName,'Gemini 4 Helium');
+  assert.equal(native[0].supportedReasoningEfforts.length,4);
+  let seq=2;
+  for(const model of [config.model,'claude-sonnet-4-6','gemini-4-hydrogen']){
+    for(const effort of levels(model)){
+      const result=await local.sendInternalRequest({method:'thread/start',id:seq++,params:{model,
+        config:{model_reasoning_effort:effort}}});
+      assert.equal(result.params.model,model);
+      assert.equal(result.params.config.model_reasoning_effort,effort);
+    }
+  }
+  // An ID-only refresh of all four Gemini models should restore only the
+  // supported choices. Carbon has no xhigh, even under the same key.
+  state.now+=300001;
+  for(const entry of data){
+    delete entry.supports_thinking;
+    delete entry.reasoning_efforts;
+  }
+  const refreshed=structuredClone((await local.sendInternalRequest({method:'model/list',id:seq++,params:{}})).result.data);
+  for(const family of ['carbon','neon','helium','hydrogen']){
+    const model='gemini-4-'+family;
+    const row=refreshed.find(r=>r.model===model);
+    assert.deepEqual(row.supportedReasoningEfforts.map(v=>v.reasoningEffort),
+      family==='carbon'?three:[...three,'xhigh']);
+    const result=await local.sendInternalRequest({method:'thread/start',id:seq++,params:{model,
+      config:{model_reasoning_effort:'max'}}});
+    assert.equal(result.params.config.model_reasoning_effort,family==='carbon'?'high':'xhigh');
+  }
+});
+
+test('Codex incompatible host methods leave the native route intact and never advertise groups',async()=>{
+  const {installModelHost}=await savedBalanceMainFixture();
+  let ready=0;
+  const rpc={ccaModelReady:async()=>{ready++;},ccaModelCatalog:async()=>undefined};
+  for(const options of [Object.freeze({}),{prepareDesktopRequest:42},
+      {get prepareDesktopRequest(){throw Error('unavailable')}}]){
+    const prepare=r=>r, deliver=r=>r;
+    const local={sendAppServerRequest:async()=>{},threadStartPreparation:{prepare},clientRequestQueue:{options},
+      routeIncomingMessage:deliver,sendInternalRequest:async r=>r};
+    installModelHost(local,rpc);
+    assert.equal(local.threadStartPreparation.prepare,prepare);
+    assert.equal(local.routeIncomingMessage,deliver);
+    assert.equal(ready,0);
+  }
+  const local={threadStartPreparation:{prepare:r=>r},clientRequestQueue:{options:{}},
+    routeIncomingMessage:r=>r,sendInternalRequest:async r=>r};
+  const original=local.sendInternalRequest;
+  installModelHost(local,{ccaModelCatalog:rpc.ccaModelCatalog});
+  assert.equal(local.sendInternalRequest,original);
+  installModelHost({...local},rpc);
+  assert.equal(ready,0);
+  local.sendAppServerRequest=async()=>{};
+  installModelHost(local,rpc);
+  const wrapped=local.sendInternalRequest;
+  installModelHost(local,rpc);
+  assert.equal(local.sendInternalRequest,wrapped);
+  assert.equal(ready,1);
+});
+
 test('Codex native model/list scopes both request paths to the current managed credential',async()=>{
-  const native = {id:7,result:{data:[{model:'gpt-5',displayName:'Native GPT',isDefault:true}],nextCursor:null}};
+  const native = {id:7,result:{data:[{model:'gpt-5',displayName:'Native GPT',isDefault:true,
+    defaultReasoningEffort:'xhigh',supportedReasoningEfforts:[{reasoningEffort:'xhigh'}]}],nextCursor:null}};
   const provider = {base_url:'https://models.example.test/v1',wire_api:'responses',requires_openai_auth:false,
     experimental_bearer_token:'fixture-A'};
   const config = {model:'gemini-4-carbon',model_provider:'cca_managed',model_providers:{cca_managed:provider}};
@@ -514,9 +878,12 @@ test('Codex native model/list scopes both request paths to the current managed c
   const req = {method:'model/list',id:7,params:{}};
   const list = (params={})=>local.sendInternalRequest({...req,params});
   const rows = structuredClone((await list()).result.data);
-  assert.deepEqual(rows.map(row=>row.model),['gpt-5','gemini-4-carbon','claude-opus-5-6','gpt-6.3-astra']);
+  assert.deepEqual(rows.map(row=>row.model),['gpt-6.3-astra','claude-opus-5-6','gemini-4-carbon','gpt-5']);
   assert.deepEqual(rows.filter(row=>row.isDefault).map(row=>row.model),[config.model]);
-  assert.equal(rows[0].displayName,'Native GPT');
+  assert.equal(rows.find(row=>row.model==='gpt-5').displayName,'Native GPT');
+  assert.deepEqual(rows.find(row=>row.model==='gpt-5').supportedReasoningEfforts,[]);
+  assert.equal(rows.find(row=>row.model==='gpt-5').defaultReasoningEffort,'high');
+  assert.equal(native.result.data[0].defaultReasoningEffort,'xhigh');
   assert.deepEqual(rows[1].supportedReasoningEfforts.map(v=>v.reasoningEffort),['low','high']);
   assert.equal(native.result.data[0].isDefault,true);
   let release;
@@ -530,6 +897,12 @@ test('Codex native model/list scopes both request paths to the current managed c
   pending.get('7').request = {...req};
   assert.equal(local.routeIncomingMessage(native),native);
   assert.equal(await list({limit:1}),native);
+  for(const data of [[{slug:'gpt-5'}],[{model:'gpt-5',supportedReasoningEfforts:['auto']}],
+      [{model:'gpt-5',supportedReasoningEfforts:{levels:[]}}],[null]]) {
+    response={id:7,result:{data,nextCursor:null}};
+    assert.equal(await list(),response);
+  }
+  response=native;
   assert.deepEqual(calls,[['https://models.example.test/v1/models','Bearer fixture-A','error']]);
   state.now += 300001;
   assert.equal(await list({cursor:'p2'}),native);
@@ -971,6 +1344,27 @@ function addProviderBlock(window, title = "模型提供商不匹配", settings =
   };
   return { page, find, click, row: page.firstElementChild };
 }
+
+test("only a matching active thread can relabel the generic model settings toast",async t=>{
+  const {window,listeners}=await codexMenuFixture(t);
+  const {page}=addProviderBlock(window);
+  const busy=listeners.get("cca:codex-account:model-busy");
+  const toast=window.document.createElement("li");
+  toast.setAttribute("data-sonner-toast","");
+  toast.innerHTML='<span>无法更新模型设置</span><button>关闭</button>';
+  page.append(toast);
+  busy({},'some-other-thread');
+  assert.equal(toast.firstChild.textContent,'无法更新模型设置');
+  busy({},blockedId);
+  assert.equal(toast.firstChild.textContent,'正在回复，请在本轮结束后再切换模型。');
+  assert.equal(toast.lastChild.textContent,'关闭');
+  toast.firstChild.textContent='无法更新模型设置，请检查配置文件';
+  busy({},blockedId);
+  assert.equal(toast.firstChild.textContent,'无法更新模型设置，请检查配置文件');
+  toast.firstChild.textContent='Couldn’t update model settings';
+  await wait(20);
+  assert.match(toast.firstChild.textContent,/Wait for this reply/);
+});
 
 test("Codex mismatch action previews and migrates only the selected local conversation", async t => {
   const { window, calls, replies } = await codexMenuFixture(t);
@@ -2000,10 +2394,59 @@ test('Codex popover keeps a fresh balance on open without a duplicate request an
   assert.equal(panel.classList.contains('open'), false);
 });
 
+test('Codex adds max only to the unset native gateway default and respects opt-outs across restarts', async()=>{
+  const key='enabled-reasoning-efforts';
+  const defaults=Object.freeze(['low','medium','high','xhigh','ultra','persistent']);
+  const config={model:'claude-opus-5-6',model_provider:'cca_managed',model_reasoning_effort:'medium',
+    model_providers:{cca_managed:{base_url:'https://models.example.test/v1',wire_api:'responses',
+      requires_openai_auth:false,experimental_bearer_token:'test-native-effort'}}};
+  const original=structuredClone(config);
+  async function boot(desktopConfig,levels) {
+    const updates=[];
+    const settings={configClient:{config},desktopConfig,
+      get:name=>desktopConfig[name],getEffective(name){return this.get(name)??defaults;},
+      notifyChangeListeners(name){updates.push([name,this.getEffective(name)]);},
+      setAndPersist(){assert.fail('native user settings must not be written');}};
+    const local={getConnectionState:()=> 'connected',sendAppServerRequest:async()=>({config}),
+      sendInternalRequest:async()=>({result:{data:[]}})};
+    await savedBalanceMainFixture(null,null,{local,settings,request:async()=>Response.json({data:[
+      {id:config.model,reasoning_efforts:levels}]})});
+    const list=()=>local.sendInternalRequest({method:'model/list',params:{}});
+    assert.equal(settings.getEffective(key),desktopConfig[key]??defaults);
+    await list();
+    return {settings,list,updates};
+  }
+  const prefs={};
+  const {settings,list,updates}=await boot(prefs);
+  assert.deepEqual([...settings.getEffective(key)],[...defaults,'max']);
+  assert.deepEqual(prefs,{});
+  assert.equal(settings.getEffective('other'),defaults);
+  await list();
+  assert.equal(updates.length,1);
+  assert.deepEqual([...updates[0][1]],[...defaults,'max']);
+  assert.deepEqual(config,original);
+  config.model_provider='openai';
+  assert.equal(settings.getEffective(key),defaults);
+  await list();
+  config.model_provider='cca_managed';
+  assert.equal(settings.getEffective(key),defaults);
+  await list();
+  for (const preset of [[],['low','high'],[...defaults],['medium','max']]) {
+    prefs[key]=Object.freeze(preset);
+    assert.equal(settings.getEffective(key),preset);
+    const restarted=await boot(prefs);
+    assert.equal(restarted.settings.getEffective(key),preset);
+  }
+  for(const levels of [[],['low','medium','high']]) {
+    const limited=await boot({},levels);
+    assert.equal(limited.settings.getEffective(key),defaults);
+  }
+});
+
 test('Codex queued model lists expire before delivery on route or privacy changes', async()=>{
   const request={method:'model/list',id:117,params:{}};
   const native={id:117,result:{data:[],nextCursor:null}};
-  let pending,changed,epoch=1;
+  let pending,changed,epoch=1,reads=0,onRead;
   const home=path.resolve('fixture-codex-home');
   const files={
     lstatSync(file){
@@ -2020,7 +2463,10 @@ test('Codex queued model lists expire before delivery on route or privacy change
   }}};
   const local={
     getConnectionState:()=> 'connected',
-    sendAppServerRequest:async()=>({config:structuredClone(config)}),
+    sendAppServerRequest:async()=>{
+      onRead?.(++reads);
+      return {config:structuredClone(config)};
+    },
     sendInternalRequest:async()=>native,routeIncomingMessage:msg=>msg,
     clientRequestQueue:{
       enqueueDestination(dest,req,prewarm,schedule,options){pending={request:req,method:req.method,...options};},
@@ -2034,6 +2480,38 @@ test('Codex queued model lists expire before delivery on route or privacy change
   };
   await enqueue();
   assert.equal(local.routeIncomingMessage(native).result.data[0].model,'gpt-5');
+  changed='config.toml';
+  onRead=n=>{if(n===1)epoch++;};
+  await enqueue();
+  assert.equal(reads,4);
+  assert.equal(local.routeIncomingMessage(native).result.data[0].model,'gpt-5');
+  reads=0;
+  onRead=n=>{if(n===1 || n===3)epoch++;};
+  await enqueue();
+  assert.equal(reads,6,'two startup writes followed by a stable read');
+  assert.equal(local.routeIncomingMessage(native).result.data[0].model,'gpt-5');
+  reads=0;
+  onRead=()=>epoch++;
+  await enqueue();
+  assert.equal(reads,6,'cap churn at three validated reads');
+  assert.equal(local.routeIncomingMessage(native),native);
+  for (const file of ['auth.json','privacy-mode.json']){
+    changed=file;
+    reads=0;
+    await enqueue();
+    assert.equal(reads,2);
+    assert.equal(local.routeIncomingMessage(native),native);
+  }
+  changed='config.toml';
+  reads=0;
+  onRead=n=>{
+    if (n===2) epoch++;
+    if (n===3) config.model_provider='openai';
+  };
+  await enqueue();
+  assert.equal(local.routeIncomingMessage(native),native,'never reuse rows for a new provider');
+  onRead=undefined;
+  config.model_provider='cca_managed';
   for (const file of ['config.toml','auth.json','privacy-mode.json']){
     changed=file;
     await enqueue();

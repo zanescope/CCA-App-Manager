@@ -439,13 +439,11 @@ test("failed simultaneous key and model edit never retries using the saved key",
 
 test("Antigravity group picker saves a launch model without changing a live key", async t => {
   const calls=[];
-  let hint;
   const {win,panel,api}=await mountWidget(t,{
     keyClient:"antigravity",
     onEditKey:async()=>({ticket:"mock"}),
     onGroups:async input=>{
       calls.push(input);
-      if (input.op==="switch") return {error:hint};
       return {revision:"one",groups:["分组 1"],activeGroup:0,changed:input.op==="select",preferred:input.model || "",
         choices:[{index:1,id:"gemini-4-pro",context:128000,efforts:["low","high"]}]};
     },
@@ -468,20 +466,10 @@ test("Antigravity group picker saves a launch model without changing a live key"
   assert.deepEqual(structuredClone(calls),[{op:"status"},{op:"select",revision:"one",model:"gemini-4-pro"}]);
   assert.match(panel.querySelector(".key-tip").textContent,/重启后生效/);
   const operation=panel.querySelector('[aria-label="选择密钥分组"]');
-  operation.value="-2";
-  operation.dispatchEvent(new win.Event("change"));
+  // Even an older main process reporting activeGroup cannot expose LS reloads.
+  assert.equal([...operation.options].some(o=>o.value==="-2"),false);
+  assert.equal(panel.querySelector('[aria-label="切换当前会话模型"]'),null);
   assert.equal(panel.querySelector(".key-page .primary").disabled,true);
-  select.value="gemini-4-pro";
-  select.dispatchEvent(new win.Event("change"));
-  assert.match(panel.querySelector(".key-tip").textContent,/重启语言服务/);
-  for (hint of ["上下文过长，请输入 / 选「压缩对话」","上下文过长，请新建会话。"]) {
-    trustedClick(win,panel.querySelector(".key-page .primary"));
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.deepEqual(structuredClone(calls.at(-1)),{op:"switch",revision:"one",model:"gemini-4-pro"});
-    assert.equal(panel.querySelector(".key-tip.error").textContent,hint);
-    assert.equal(select.value,"gemini-4-pro");
-    assert.equal(panel.querySelector(".key-page .primary").disabled,false);
-  }
   trustedClick(win,panel.querySelector(".key-page .compact"));
   assert.equal(select.hidden,true);
   assert.notEqual(panel.querySelector(".key-field").style.display,"none");

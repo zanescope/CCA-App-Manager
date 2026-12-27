@@ -17,7 +17,11 @@ const SHARED_HELPERS_PATH = path.join(
 function loadPortalMainSource(relPathFromScripts) {
   const helpers = fs.readFileSync(SHARED_HELPERS_PATH, "utf8");
   const main = fs.readFileSync(path.join(__dirname, relPathFromScripts), "utf8");
-  return `${helpers}\n${main}`;
+  const extra = relPathFromScripts.endsWith('codex/src/account_portal/main.cjs')
+    ? fs.readFileSync(path.join(__dirname,relPathFromScripts,'../delegation.cjs'),'utf8')+'\n'
+    : relPathFromScripts.endsWith('antigravity/src/portal/main.cjs')
+    ? fs.readFileSync(path.join(__dirname,relPathFromScripts,'../model-gateway.cjs'),'utf8')+'\n' : '';
+  return `${helpers}\n${extra}${main}`;
 }
 
 // Exercise actual fs.watch handles, including shared windows and teardown.

@@ -9,7 +9,13 @@ import {
   getConnectionStatus,
   listConnectionProfiles,
 } from "../../shared/ipc";
-import type { Client, Flavor, RouteFields, Selection } from "./ProviderFields";
+import {
+  parseCodexContextWindow,
+  type Client,
+  type Flavor,
+  type RouteFields,
+  type Selection,
+} from "./ProviderFields";
 import type { RunningProcessPrompt } from "../localization/RunningProcessDialog";
 
 export type ConnectionStatus = Awaited<ReturnType<typeof getConnectionStatus>>;
@@ -67,7 +73,14 @@ export function buildProviderSelection(params: {
   const effectiveBaseUrl = (preset ? preset.baseUrl : activeRoute.baseUrl)
     .trim().replace(/^https?:/i, (scheme) => scheme.toLowerCase());
   const effectiveModel = activeRoute.model.trim();
-  if (!effectiveBaseUrl || !effectiveModel || (!key.trim() && !reuseKey)) {
+  const contextWindow =
+    client === "codex" ? parseCodexContextWindow(activeRoute.contextWindow) : null;
+  if (
+    !effectiveBaseUrl ||
+    !effectiveModel ||
+    contextWindow === "invalid" ||
+    (!key.trim() && !reuseKey)
+  ) {
     return { kind: "empty" };
   }
   const publicValues: Record<
@@ -85,6 +98,7 @@ export function buildProviderSelection(params: {
     !routeOrigin(effectiveBaseUrl) ||
     (isLocalGateway(effectiveBaseUrl) && (!flavor.allowCustomEndpoints || Boolean(preset))) ||
     unsafePublicField("model", profileName, key) ||
+    unsafePublicField("contextWindow", activeRoute.contextWindow, key) ||
     (["baseUrl", "model", "sonnetModel", "opusModel", "haikuModel", "subagentModel"] as const).some(
       (field) => unsafePublicField(field, publicValues[field] || "", key),
     )
@@ -111,6 +125,7 @@ export function buildProviderSelection(params: {
       haikuModel: activeRoute.haikuModel.trim() || undefined,
       subagentModel: activeRoute.subagentModel.trim() || undefined,
       ...(wireProtocol ? { wireProtocol } : {}),
+      ...(contextWindow !== null ? { contextWindow } : {}),
     },
   };
 }
@@ -135,6 +150,8 @@ export function hasUnsavedProfileChanges(params: {
     activeRoute.model.trim() !== saved.model ||
     (client === "antigravity" &&
       (preset?.wireProtocol ?? activeRoute.wireProtocol) !== (saved.wire_protocol ?? "openai")) ||
+    (client === "codex" &&
+      parseCodexContextWindow(activeRoute.contextWindow) !== (saved.context_window ?? null)) ||
     activeRoute.sonnetModel.trim() !== (saved.sonnet_model ?? "") ||
     activeRoute.opusModel.trim() !== (saved.opus_model ?? "") ||
     activeRoute.haikuModel.trim() !== (saved.haiku_model ?? "") ||
@@ -148,6 +165,7 @@ export function getPreviewDisabledHint(params: {
   canUseNew: boolean;
   hasEffectiveBaseUrl: boolean;
   hasEffectiveModel: boolean;
+  validContextWindow?: boolean;
   hasKey: boolean;
   reuseKey: boolean;
   selected: SavedConnectionProfile | undefined;
@@ -159,6 +177,7 @@ export function getPreviewDisabledHint(params: {
     canUseNew,
     hasEffectiveBaseUrl,
     hasEffectiveModel,
+    validContextWindow = true,
     hasKey,
     reuseKey,
     selected,
@@ -173,6 +192,9 @@ export function getPreviewDisabledHint(params: {
   }
   if (!hasEffectiveBaseUrl) return "请填写有效的接口地址";
   if (!hasEffectiveModel) return "请填写默认模型";
+  if (!validContextWindow) {
+    return "上下文窗口请填写 4096 – 10000000 之间的整数，或选「保持默认」";
+  }
   if (!hasKey && !reuseKey) {
     return selected && syncEnabled ? "同步到其他客户端需重新输入 API 密钥" : "请输入 API 密钥";
   }

@@ -330,7 +330,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return answers.slice(index,index+1);
   }
 
-  function pinnedLookup(load, local, host, opts, done, allowTun = false) {
+  function pinnedLookup(load, local, allowTun, host, opts, done) {
     const {isIP} = load("node:net");
     load("node:dns").lookup(host,{all:true},(error, answers)=>{
       if (allowTun && !local) answers = gatewayAnswers(answers,isIP);
@@ -340,12 +340,19 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       if (local && Array.isArray(answers)) {
         answers = answers.filter(row => !/^fe80::1(?:%[a-z0-9]+)?$/i.test(row.address));
       }
-      if (error || !answers?.length || !answers.every(valid)) return done(Error("address"));
+      if (error || !Array.isArray(answers) || !answers.length || !answers.every(valid)) return done(Error("address"));
       const selected = opts?.family ? answers.filter(row=>row.family===opts.family) : answers;
       if (!selected.length) return done(Error("address"));
       if (opts?.all) done(null, selected);
       else done(null, selected[0].address, selected[0].family);
     });
+  }
+
+  // Desktop TUN proxies can answer with 198.18.0.0/15. Only opt in for DNS
+  // on validated HTTPS gateways. Literal addresses still go through URL
+  // validation and TLS always verifies the original host.
+  function gatewayLookup(load) {
+    return pinnedLookup.bind(null,load,false,true);
   }
 
   async function decodedJson(stream, limit) {
@@ -370,7 +377,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     const req = load(local ? "node:http" : "node:https");
     const response = await new Promise((resolve,reject) => {
       const settings={method:"GET", headers, agent:false, signal,
-        lookup:lookup || pinnedLookup.bind(null,load,!!local),
+        lookup:lookup || pinnedLookup.bind(null,load,!!local,false),
         ...(!local && {rejectUnauthorized:true})};
       const call=statuses ? req.get(url,settings,resolve) : req.request(endpoint,settings,resolve);
       call.on("error",reject);
@@ -684,9 +691,31 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
   const extraKeyLimit = 5;
   const validModelKey = key => typeof key === "string" && /^[!-~]{1,2048}$/.test(key);
   const effortLevels = Object.freeze(["none","minimal","low","medium","high","xhigh","max"]);
+  // Directory levels are normalized in increasing order. Apply the same
+  // clamp at handoff and on the following turn, including sparse menus.
+  function compatibleEffort(allowed, requested) {
+    if (!allowed?.length || allowed.includes(requested)) return requested;
+    const rank = effortLevels.indexOf(requested ?? "medium");
+    return allowed.filter(level=>effortLevels.indexOf(level)<=rank).at(-1) ?? allowed[0];
+  }
+  const modelWindow = (...caps) => caps.filter(n=>Number.isSafeInteger(n) && n>0).sort((a,b)=>a-b)[0];
   // Margin for a plugin-initiated handoff, not a native auto-compact threshold.
   const fitsTargetWindow = (used,limit) => Number.isSafeInteger(used) && used>0 &&
     Number.isSafeInteger(limit) && used<=limit*0.9;
+
+  // Labels are only for presentation. Keep the original ID for routing.
+  function modelDisplayName(base,level) {
+    const title=word=>word[0].toUpperCase()+word.slice(1);
+    const open=/^(gpt|gemini)-(\d+(?:\.\d+)?)(-[a-z0-9-]+)?$/.exec(base);
+    const claude=/^claude-(fable|opus|sonnet|haiku)-(\d+)(?:[.-](\d+))?(-[a-z0-9-]+)?$/.exec(base);
+    let name;
+    if (open) name=(open[1]==='gpt'?'GPT-':'Gemini ')+open[2]+
+      (open[3]||'').split('-').slice(1).map(part=>' '+title(part)).join('');
+    else if (claude) name='Claude '+title(claude[1])+' '+claude[2]+(claude[3]?'.'+claude[3]:'')+
+      (claude[4]||'').split('-').slice(1).map(part=>' '+title(part)).join('');
+    else return base;
+    return level ? name+' ('+(level==='xhigh'?'XHigh':title(level))+')' : name;
+  }
 
   function chatModel(id, protocol) {
     return typeof id === "string" && id.length <= 120 &&
@@ -724,13 +753,13 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     if (!headers) throw Error("discovery");
     const options = {
       headers, redirect: "error",
-      signal: AbortSignal.timeout(protocol === "messages" ? 8000 : 4500),
+      // AGY has to materialize the entire native menu before the LS starts.
+      // Each group gets its own deadline, all groups load concurrently.
+      signal: AbortSignal.timeout(protocol==="openai" || protocol==="genai" ? 16000 : 8000),
     };
     let body;
     if (!request) {
-      if (modelOrigin(endpoint)) {
-        options.lookup = (host,opts,done) => pinnedLookup(load,false,host,opts,done,true);
-      }
+      if (modelOrigin(endpoint)) options.lookup=gatewayLookup(load);
       body = await pinnedJsonRequest(load,endpoint,options);
     } else {
       const response = await request(endpoint,options);
@@ -755,6 +784,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const efforts = (raw.supports_thinking===false ? ["none"] : effortLevels)
         .filter(level => Array.isArray(raw.reasoning_efforts) && raw.reasoning_efforts.includes(level));
       const row = {id,efforts,
+        ...(raw.reasoning_efforts!=null && {declaredEfforts:true}),
         context:size(raw.context_window ?? raw.context_length ?? raw.input_token_limit,4096),
         output:size(raw.max_output_tokens ?? raw.output_token_limit),
         budget:size(raw.thinking_budget), thinking:typeof raw.supports_thinking === "boolean" ? raw.supports_thinking : undefined,
@@ -776,7 +806,8 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         const nearest = known => known.reduce((best,e)=> !best || distance(e)<distance(best) ||
           (distance(e)===distance(best) && e.version<best.version) ? e : best,null)?.row;
         row.context ??= nearest(windows)?.context;
-        if (!row.efforts.length && row.thinking!==false) row.efforts = nearest(levels)?.efforts ?? [];
+        if (!row.efforts.length && !row.declaredEfforts && row.thinking!==false)
+          row.efforts = nearest(levels)?.efforts ?? [];
       }
     }
     return [...models.values()];
@@ -823,23 +854,93 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return {routes, complete};
   }
 
+  // Presentation only. Compute a tier from the visible catalog after
+  // protocol filtering and credential resolution. Never sort the route map.
+  function modelSections(rows,client) {
+    const vendors={
+      codex:["gpt","claude","gemini"],claude:["claude","gpt","gemini"],
+      antigravity:["gemini","claude","gpt"],
+    }[client];
+    const series={claude:["fable","opus","sonnet","haiku"],
+      gpt:["astra","sol","terra","luna","codex","pro","mini","nano"],
+      gemini:["neon","carbon","helium","hydrogen","pro","flash","flash-lite"]};
+    const natural=new Intl.Collator("en",{numeric:true,sensitivity:"base"});
+    const entries=rows.map((row,index)=>{
+      const raw=String(row.id || "").toLowerCase();
+      const bare=raw.replace(/\[1m\]$/,"");
+      const id=bare.replace(/-(?:low|medium|high|xhigh|max)$/,"");
+      const name=id.replace(/-20\d\d-?\d\d-?\d\d$/,"");
+      const date=id.slice(name.length).replaceAll("-","");
+      const match=/^(?:claude-(fable|opus|sonnet|haiku)-|(gpt|gemini)-)(\d+(?:[.-]\d+)*)(?:-(.+))?$/.exec(name);
+      if (!match) return {row,index,vendor:vendors.length,old:true};
+      const brand=match[1]?"claude":match[2], line=match[1] || match[4] || "";
+      const rank=series[brand].indexOf(line);
+      return {row,index,vendor:vendors.indexOf(brand),brand,line,name,date,
+        rank:rank<0?series[brand].length:rank,version:match[3].split(/[.-]/).map(Number),
+        variant:bare!==raw || !!(match[1] && match[4]),old:row.disabled || row.section==="deprecated"};
+    });
+    entries.sort((a,b)=>{
+      if (a.vendor!==b.vendor) return a.vendor-b.vendor;
+      if (!a.brand) return a.index-b.index;
+      if (a.brand==="claude" && a.rank!==b.rank) return a.rank-b.rank;
+      for (let i=0;i<Math.max(a.version.length,b.version.length);i++) {
+        const n=(b.version[i]||0)-(a.version[i]||0);
+        if (n) return n;
+      }
+      return a.rank-b.rank || natural.compare(a.line,b.line) ||
+        Number(!!a.date)-Number(!!b.date) || Number(a.variant)-Number(b.variant) ||
+        Number(b.date)-Number(a.date) || a.index-b.index;
+    });
+    const latest=[],history=[],seen=new Map();
+    const generations=new Map();
+    for (const entry of entries) {
+      const {brand,line,row,old,name,date,variant}=entry;
+      const key=brand+"-"+line;
+      // A discontinued GPT or Gemini line should not become "new" merely
+      // because it is the only model left in that line. Claude series use
+      // independent major versions (for example Fable and Haiku).
+      if (!old && brand!=="claude") {
+        if (!generations.has(brand)) generations.set(brand,entry.version[0]);
+        if (entry.version[0]!==generations.get(brand)) {history.push(row);continue;}
+      }
+      // Variants of the same release stay together. Dated duplicates and
+      // alternate context windows cannot displace the canonical entry.
+      if (!old && !seen.has(key)) seen.set(key,entry);
+      const first=seen.get(key);
+      if (!old && first.name===name && first.date===date && first.variant===variant) latest.push(row);
+      else history.push(row);
+    }
+    return {latest,history};
+  }
+
+  function orderedModels(rows,client) {
+    const {latest,history}=modelSections(rows,client);
+    return latest.concat(history);
+  }
+
   function groupLabel(rows, i) {
     const names = [...new Set(rows.map(row=>row.id.split("-")[0]))];
     return "分组 "+(i+1)+" · "+(names.join("/") || rows.reason || "暂不可用");
   }
 
+  // Optional host APIs may be lazy getters, even on the same app version.
+  // Test the complete operation before publishing it to another process.
+  function supportsMethods(target, names) {
+    try { return names.every(name=>typeof target?.[name]==="function"); }
+    catch { return false; }
+  }
+
   // On Windows, newer Codex ships its own user-scoped protection API
   // instead of Electron's synchronous safeStorage. No plaintext fallback.
   function modelStorage(load, client, electron) {
-    let safe;
-    // Some split builds expose a lazy getter but omit the Electron binding.
-    // Reading the property itself can throw on first access.
-    try { safe = electron.safeStorage; }
-    catch (error) { if (client!=="codex") throw error; }
-    if (safe?.isEncryptionAvailable?.() && safe.getSelectedStorageBackend?.() !== "basic_text") return safe;
+    try {
+      const safe = electron.safeStorage;
+      if (supportsMethods(safe,["isEncryptionAvailable","encryptString","decryptString"]) &&
+          safe.isEncryptionAvailable() === true && safe.getSelectedStorageBackend?.() !== "basic_text") return safe;
+    } catch { /* A split Windows build can still have the native binding. */ }
     if (client==="codex" && process.platform==="win32" && process.resourcesPath) {
       const native = load(load("node:path").join(process.resourcesPath,"native","windows-account.node"));
-      if (native?.protectUserData && native.unprotectUserData) return {
+      if (supportsMethods(native,["protectUserData","unprotectUserData"])) return {
         encryptString: text=>native.protectUserData(Buffer.from(text,"utf8")),
         decryptString: async bytes=>(await native.unprotectUserData(bytes)).toString("utf8"),
       };
@@ -849,7 +950,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   // Electron main only. Bind the encrypted group file to this client and
   // primary credential. Renderer IPC receives labels and IDs, never routes.
-  function createModelRouter(load, client, electron, request, destination, brandName) {
+  function createModelRouter(load, client, electron, request, destination, brandName, adaptModels) {
     const endpoint = typeof destination === "string" ? destination : destination?.url;
     const discover = createModelDiscovery(load, request, endpoint, destination?.validationProtocol);
     const digest = value => load("node:crypto").createHash("sha256").update(value).digest("hex");
@@ -920,7 +1021,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const owners = await contents();
       const encode = record => storage().encryptString(JSON.stringify({schema:1,owners:{...owners,[state.owner]:record}}));
       let blob = await encode(state);
-      if (blob?.length>65536 && state.known) blob = await encode({...state,known:undefined});
+      // The optional display snapshot must never crowd out ownership data.
+      if (blob?.length>65536 && state.menu) blob = await encode({...state,menu:undefined});
+      if (blob?.length>65536 && state.known) blob = await encode({...state,menu:undefined,known:undefined});
       if (!blob?.length || blob.length>65536) throw Error("storage");
       if (expected!==undefined && expected!==stamp()) throw Error("changed");
       fs.writeFileSync(tmp,blob,{flag:"wx",mode:0o600});
@@ -934,7 +1037,10 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     let locked = false, running;
     async function catalog(route, state) {
       const keys = [route.token,...state.keys];
-      const groups = await Promise.all(keys.map(key=>discover(route.baseUrl,key,route.protocol)));
+      const groups = await Promise.all(keys.map(async key=>{
+        const rows = await discover(route.baseUrl,key,route.protocol);
+        return rows.length && adaptModels ? adaptModels(rows,route.protocol) : rows;
+      }));
       const known = keys.map((_,i)=>state.known?.[i] || []);
       const merged = mergeModelGroups(keys,groups,known);
       // If the primary is offline a secondary may only serve an ID already
@@ -950,7 +1056,23 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       } else {
         state.known = known;
       }
-      return {...merged,groups,preferred:state.preferred || "",revision:version(state)};
+      const result={...merged,groups,preferred:state.preferred || "",revision:version(state)};
+      // AGY stores the selected model by a native placeholder number. Removing
+      // a whole group on a partial boot can assign that number to another
+      // vendor. Keep display metadata in the existing encrypted profile only.
+      // This never adds a missing model to routes, choices or live credentials.
+      if (client==="antigravity" && route.protocol==="openai" && state.keys.length) {
+        if (merged.complete) {
+          state.menu=merged.routes.size<=128
+            ? [...merged.routes.values()].map(({key,...row})=>row) : undefined;
+        } else if (Array.isArray(state.menu) && state.menu.length && state.menu.length<=128 &&
+            state.menu.every(row=>Number.isInteger(row?.index) && row.index>=0 && row.index<keys.length &&
+              chatModel(row.id,route.protocol) && Array.isArray(row.efforts) &&
+              state.known?.[row.index]?.includes(row.id))) {
+          result.menu=state.menu.map(row=>({...row,key:keys[row.index]}));
+        }
+      }
+      return result;
     }
     async function active(route) {
       if (!valid(route.token)) return;
@@ -964,9 +1086,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         }
         running=state;
       }
-      const before=JSON.stringify(state.known);
+      const before=JSON.stringify([state.known,state.menu]);
       const result=await catalog(route,state);
-      if (!locked && (state.migrate || (state.keys.length && before!==JSON.stringify(state.known)))) {
+      if (!locked && (state.migrate || (state.keys.length && before!==JSON.stringify([state.known,state.menu])))) {
         // Remember ownership across cold starts without affecting the editor
         // revision or overwriting a different instance's staged edits.
         try {
@@ -979,12 +1101,15 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       }
       return result;
     }
-    async function groups(input, current, activate=false) {
+    async function groups(input, current) {
       if (locked) return;
       locked = true;
       try {
         const route = await current();
         if (!route || !valid(route.token) || !electron?.app?.getPath) return;
+        // Even without an existing file, never offer an editor that cannot
+        // persist and reopen its changes. Discovery itself needs no storage.
+        try { storage(); } catch { return {error:"本机加密服务不可用，无法管理分组。"}; }
         const expected=stamp(), state = await read(route), revision = version(state);
         // Opening the editor may be the first operation after launch. Keep
         // this launch's credentials independent of subsequent staged edits.
@@ -1001,6 +1126,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
           state.known?.splice(input.index+1,1);
           state.preferred = "";
         } else if (op !== "status" && !(op === "select" && client === "antigravity")) return;
+        if (op==="add" || op==="remove") delete state.menu;
         const next = await catalog(route,state);
         if (op === "add" && !next.groups.at(-1).length) return {error:next.groups.at(-1).reason==="无访问权限" ?
           "密钥无访问权限，请检查分组。" : "未发现兼容模型，请检查密钥。"};
@@ -1012,13 +1138,12 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         if (!latest || owner(latest)!==state.owner || latest.baseUrl!==route.baseUrl ||
             version(await read(latest))!==revision) return {error:"配置已变化，请重新打开。"};
         if (op !== "status") await write(state,expected);
-        if (activate && op==="select") running=state;
         return {changed:op!=="status",revision:version(state),
           groups:next.groups.slice(1).map(groupLabel),
           ...(!next.groups[0].length && {notice:"主分组"+(next.groups[0].reason || "暂不可用")+"，请另选模型。"}),
           ...(state.preferred && !next.routes.has(state.preferred) && {notice:"原模型不可用，请另选模型。"}),
           ...(client === "antigravity" && {preferred:state.preferred,
-            choices:[...next.routes.values()].map(({id,index,context,efforts})=>({id,index,context,efforts}))}),
+            choices:orderedModels([...next.routes.values()],client).map(({id,index,context,efforts})=>({id,index,context,efforts}))}),
         };
       } catch { return {error:"请检查密钥、网络或本机加密服务。"}; }
       finally { locked = false; }
@@ -1028,10 +1153,11 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   return Object.freeze({
     validationHeaders, validationRows,
-    fetchModelRows, mergeModelGroups, groupLabel, validModelKey, extraKeyLimit, effortLevels, fitsTargetWindow,
+    fetchModelRows, mergeModelGroups, groupLabel, validModelKey, extraKeyLimit, effortLevels, compatibleEffort, modelWindow, fitsTargetWindow, modelDisplayName,
     localGatewayUrl, modelOrigin, isManagedBase, pinnedJsonRequest, registerIpc, replaceFile, money, amountText,
-    createModelDiscovery,
-    createModelRouter,
+    createModelDiscovery, gatewayLookup,
+    modelSections, orderedModels,
+    createModelRouter, supportsMethods,
     BALANCE_INTERVALS,
     isAutomaticBalanceReason,
     isBalanceReason,

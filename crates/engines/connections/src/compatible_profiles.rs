@@ -178,7 +178,7 @@ const CODEX: &str = r#"
           )=0
         THEN group_concat(line, char(10) ORDER BY ord) FILTER (
           WHERE line GLOB '[[]model_providers.*]'
-             OR trim(substr(line,1,instr(line,'=')-1)) IN ('model_provider','model','base_url','wire_api')
+             OR trim(substr(line,1,instr(line,'=')-1)) IN ('model_provider','model','model_context_window','base_url','wire_api')
         ) END
       FROM (
         SELECT key AS ord, trim(value, char(9,13,32)) AS line
@@ -228,6 +228,7 @@ fn profile(row: &Row<'_>, client: Client) -> Option<ProviderProfile> {
         haiku_model: role(4),
         subagent_model: role(5),
         wire_protocol,
+        context_window: None,
     })
 }
 
