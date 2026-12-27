@@ -2249,7 +2249,7 @@ fn switch_and_retire_draft(
     client: ConnectionClient,
     state: &AppState,
     services: &ConnectionIpcState,
-    apply: impl FnOnce() -> Result<ConnectionSlot, WorkbenchError>,
+    apply: impl FnOnce() -> Result<(ConnectionSlot, bool), WorkbenchError>,
 ) -> IpcResult<ConnectionSlot> {
     let desktop = match client {
         ConnectionClient::Codex => Some(PortalClient::Codex),
@@ -2276,8 +2276,8 @@ fn switch_and_retire_draft(
     } else {
         None
     };
-    let slot = apply().map_err(public_error)?;
-    if let Some(pending) = draft {
+    let (slot, committed) = apply().map_err(public_error)?;
+    if let Some(pending) = draft.filter(|_| committed) {
         pending.retire(vault).map_err(|_| {
             WorkbenchError::precondition(
                 "线路已切换，旧门户草稿尚未清除。请在客户端检查并丢弃旧草稿。",
@@ -2317,14 +2317,17 @@ pub fn confirm_connection_switch(
         WorkbenchError::precondition("配置目录或当前版本已切换，请重新预览后再应用。")
     })?;
     switch_and_retire_draft(client, &state, &connections, || {
-        state.coordinator.confirm_connection_with_services(
-            client,
-            profile_choice(&selection),
-            &connections.flavor.endpoint_policy(),
-            digest,
-            connections.vault.as_ref(),
-            state.process_probe.as_ref(),
-        )
+        state
+            .coordinator
+            .confirm_connection_with_services(
+                client,
+                profile_choice(&selection),
+                &connections.flavor.endpoint_policy(),
+                digest,
+                connections.vault.as_ref(),
+                state.process_probe.as_ref(),
+            )
+            .map(|slot| (slot, true))
     })
 }
 
@@ -2344,7 +2347,7 @@ pub fn recover_connection_switch(
 ) -> IpcResult<ConnectionSlot> {
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
     switch_and_retire_draft(client, &state, &connections, || {
-        state.coordinator.recover_connection_with_services(
+        state.coordinator.recover_connection_with_commit(
             client,
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),

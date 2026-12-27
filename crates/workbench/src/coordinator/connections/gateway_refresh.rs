@@ -49,6 +49,136 @@ fn profile(url: &str) -> ProviderProfile {
 }
 
 #[test]
+fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = coordinator(dir.path());
+    let home = dir.path().join("config");
+    fs::create_dir(&home).unwrap();
+    let vault = TestVault::default();
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let engine = c.connection_engine(&policy, &vault);
+    let client = Client::Antigravity;
+    let current = profile("https://gateway.example");
+    let key = "fixture-original";
+    let selection = Selection::Provider(&current, key);
+    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
+    engine
+        .confirm_portal_gateway(
+            &home,
+            connections::ProfileChoice {
+                selection,
+                entry: Some(connections::ProfileEntry {
+                    id: None,
+                    name: Some("A"),
+                }),
+            },
+            &preview.confirmation,
+            &|| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+    let config = home.join("config.json");
+    let mut host: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    host["gateway"]["enabled"] = false.into();
+    let bytes = serde_json::to_vec(&host).unwrap();
+    fs::write(&config, &bytes).unwrap();
+    let pointer = c
+        .publish_antigravity_profile("provider", &current, key, false, GatewayPublication::Switch)
+        .unwrap();
+    let mut route = c.gateway_pointer().unwrap().unwrap();
+    route.generation = "bound-generation".into();
+    let write = |state: &super::super::antigravity_portal::AntigravityPortalRouteState| {
+        fs::write(&pointer, serde_json::to_vec(state).unwrap()).unwrap();
+    };
+    write(&route);
+    let list = || {
+        c.gateway_profile_rows(&engine, &home, |binding, candidate| {
+            if binding.generation != "bound-generation" || candidate != key {
+                return Err(WorkbenchError::precondition("credential changed"));
+            }
+            Ok(())
+        })
+    };
+    let a = list().unwrap().remove(0).id;
+    let save = |id| {
+        engine
+            .save_provider_with_entry(
+                &home,
+                client,
+                &ProviderProfile {
+                    model: "future".into(),
+                    ..current.clone()
+                },
+                "fixture-staged",
+                Some(connections::ProfileEntry {
+                    id,
+                    name: Some(if id.is_some() { "A edited" } else { "B" }),
+                }),
+            )
+            .unwrap()
+            .saved_profile_id
+            .unwrap()
+    };
+    let b = save(None);
+    assert!(matches!(
+        engine.portal_key_target(&home, client),
+        Err(ConnectionError::Conflict)
+    ));
+    let before = vault.0.lock().unwrap().clone();
+    let route_bytes = fs::read(&pointer).unwrap();
+    let rows = list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|row| row.id == a && row.is_active && !row.has_pending_changes));
+    assert!(rows
+        .iter()
+        .any(|row| row.id == b && !row.is_active && !row.has_pending_changes));
+    assert_eq!(fs::read(&pointer).unwrap(), route_bytes);
+    assert_eq!(fs::read(&config).unwrap(), bytes);
+    assert!(*vault.0.lock().unwrap() == before);
+    for (field, value) in [
+        ("gatewayUrl", "https://other.example/v1"),
+        ("wireProtocol", "genai"),
+        ("generation", "stale"),
+        ("slot", "unknown"),
+    ] {
+        let mut changed = serde_json::to_value(&route).unwrap();
+        changed[field] = value.into();
+        fs::write(&pointer, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(list().is_err(), "{field}");
+    }
+    write(&route);
+    assert!(c
+        .gateway_profile_rows(&engine, &home, |_, _| {
+            let mut changed = route.clone();
+            changed.slot = "official".into();
+            write(&changed);
+            Ok(())
+        })
+        .is_err());
+    assert!(list().unwrap().iter().all(|row| !row.is_active));
+    write(&route);
+    assert_eq!(save(Some(&a)), a);
+    let edited = list().unwrap();
+    assert!(edited
+        .iter()
+        .any(|row| row.id == a && row.has_pending_changes && !row.is_active));
+    assert!(edited.iter().all(|row| !row.is_active));
+    engine.delete_provider_profile(&home, client, &a).unwrap();
+    assert!(list()
+        .unwrap()
+        .iter()
+        .all(|row| !row.is_active && !row.has_pending_changes));
+    engine.delete_provider_profile(&home, client, &b).unwrap();
+    assert!(list().unwrap().is_empty());
+    assert_eq!(fs::read(&config).unwrap(), bytes);
+}
+
+#[test]
 fn gateway_key_recovery_must_not_activate_a_hot_switched_official_session() {
     let dir = tempfile::tempdir().unwrap();
     let c = coordinator(dir.path());
@@ -164,7 +294,7 @@ fn check_unchanged_route(abandoned_prepare: bool) {
     assert_eq!(
         c.recover_connection_at(&home, client, &policy, &vault, &Snapshot(Vec::new()))
             .unwrap(),
-        Slot::Official
+        (Slot::Official, false)
     );
     assert!(!pending.exists());
     assert_eq!(fs::read(path).unwrap(), before);
@@ -228,12 +358,12 @@ fn gateway_empty_recovery_does_not_replay_a_prior_committed_switch() {
         c.recover_connection_at(&home, client, &policy, &vault, &Snapshot(Vec::new()))
             .unwrap()
     };
-    assert_eq!(recover(), Slot::Provider);
+    assert_eq!(recover(), (Slot::Provider, true));
     assert_eq!(c.gateway_pointer().unwrap().unwrap().slot, "provider");
     c.publish_antigravity_profile("official", &profile, key, false, GatewayPublication::Switch)
         .unwrap();
     let before = fs::read(&path).unwrap();
-    assert_eq!(recover(), Slot::Provider);
+    assert_eq!(recover(), (Slot::Provider, false));
     assert_eq!(fs::read(path).unwrap(), before);
 }
 

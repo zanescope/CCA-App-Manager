@@ -629,3 +629,54 @@ fn dollars_are_projected_as_dollars_in_both_profile_and_live_status_without_a_yu
     assert_eq!(status["lowBalance"], false);
     assert_calls(&upstream.calls, &[Kind::Balance, Kind::Balance]);
 }
+
+#[cfg(windows)]
+#[test]
+fn recovery_retains_unsubmitted_portal_drafts_until_a_switch_really_commits() {
+    let f = Fixture::new();
+    let build = flavor();
+    let slot = format!(
+        "{}-pending",
+        workbench::coordinator::portal_verification_slot(&build.flavor_id, "codex", MODELS)
+    );
+    let state = f.root.join("state");
+    let (root, dir) = SharedStateRoot::with_base_dir(state.clone())
+        .install_dir_for(&f.home)
+        .unwrap();
+    let record=serde_json::to_vec(&json!({"home":format!("{root}-connection-codex"),"generation":"unchanged","key":"draft-only"})).unwrap();
+    let upstream = Upstream::new(policy(), []);
+    let (_app, view) = f.with_portal_account(build, Some(upstream.account));
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("portal-edit-codex.lock"), b"").unwrap();
+    let vault = Vault(f.memory.clone());
+    vault.put(&slot, &record).unwrap();
+    let pending = dir.join("connection-codex/pending.json");
+    for previous in [false, true, false] {
+        if previous {
+            fs::create_dir_all(pending.parent().unwrap()).unwrap();
+            let intent =
+                json!({"format":"V1","tx":workbench::next_tx_id("connection"),"previous":null});
+            fs::write(&pending, serde_json::to_vec(&intent).unwrap()).unwrap();
+        }
+        assert_eq!(
+            invoke(
+                &view,
+                "recover_connection_switch",
+                json!({"client":"codex"})
+            )
+            .unwrap(),
+            "Official"
+        );
+        assert!(!pending.exists());
+        assert_eq!(
+            vault
+                .get(&slot)
+                .unwrap()
+                .expect("no switch should preserve the draft")
+                .as_slice(),
+            record
+        );
+    }
+    select_provider(&view, KEY);
+    assert!(vault.get(&slot).unwrap().is_none());
+}

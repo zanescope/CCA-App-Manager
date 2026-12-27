@@ -7,6 +7,28 @@ fn changed() -> WorkbenchError {
     WorkbenchError::precondition("Antigravity 的受管线路已变化，请重新同步配置插件。")
 }
 
+fn gateway_binding(
+    route: &AntigravityPortalRouteState,
+    profile: &::connections::ProviderProfile,
+) -> Result<GatewayCredential, WorkbenchError> {
+    let wire = if profile.wire_protocol.as_deref() == Some("genai") {
+        AntigravityGatewayWireProtocol::GenAi
+    } else {
+        AntigravityGatewayWireProtocol::OpenAi
+    };
+    if route.wire_protocol != wire.as_str()
+        || route.gateway_url != normalize_gateway_url(&profile.base_url, wire)?
+    {
+        return Err(changed());
+    }
+    Ok(GatewayCredential {
+        secret_ref: route.secret_ref.clone(),
+        generation: route.generation.clone(),
+        gateway_url: route.gateway_url.clone(),
+        wire_protocol: route.wire_protocol.clone(),
+    })
+}
+
 impl OperationCoordinator {
     pub(super) fn uses_protected_gateway(
         &self,
@@ -61,30 +83,7 @@ impl OperationCoordinator {
         let result = engine.observe_antigravity_portal_profile(
             home,
             |_, profile, key| -> Result<_, WorkbenchError> {
-                let wire = if profile.wire_protocol.as_deref() == Some("genai") {
-                    AntigravityGatewayWireProtocol::GenAi
-                } else {
-                    AntigravityGatewayWireProtocol::OpenAi
-                };
-                if route.wire_protocol != wire.as_str()
-                    || route.gateway_url != normalize_gateway_url(&profile.base_url, wire)?
-                {
-                    return Err(changed());
-                }
-                #[cfg(windows)]
-                {
-                    let binding = GatewayCredential {
-                        secret_ref: route.secret_ref.clone(),
-                        generation: route.generation.clone(),
-                        gateway_url: route.gateway_url.clone(),
-                        wire_protocol: route.wire_protocol.clone(),
-                    };
-                    if binding.read(&self.flavor_id)?.as_slice() != key.as_bytes() {
-                        return Err(changed());
-                    }
-                }
-                #[cfg(not(windows))]
-                let _ = key;
+                self.check_gateway_key(&gateway_binding(&route, profile)?, key)?;
                 Ok((Slot::Provider, profile.model.clone()))
             },
         )?;
@@ -92,6 +91,48 @@ impl OperationCoordinator {
             return Err(changed());
         }
         result.transpose()
+    }
+
+    pub(super) fn check_gateway_key(
+        &self,
+        binding: &GatewayCredential,
+        key: &str,
+    ) -> Result<(), WorkbenchError> {
+        #[cfg(windows)]
+        if binding.read(&self.flavor_id)?.as_slice() != key.as_bytes() {
+            return Err(changed());
+        }
+        #[cfg(not(windows))]
+        let _ = (binding, key);
+        Ok(())
+    }
+
+    pub(super) fn gateway_profile_rows(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        home: &Path,
+        verify: impl FnOnce(&GatewayCredential, &str) -> Result<(), WorkbenchError>,
+    ) -> Result<Vec<::connections::SavedConnectionProfile>, WorkbenchError> {
+        let Some(route) = self.gateway_pointer()? else {
+            return Ok(engine.list_provider_profiles(home, Client::Antigravity)?);
+        };
+        let rows = match route.slot.as_str() {
+            "official" => {
+                let mut rows = engine.list_provider_profiles(home, Client::Antigravity)?;
+                for row in &mut rows {
+                    row.is_active = false;
+                }
+                rows
+            }
+            "provider" => engine.list_antigravity_gateway_profiles(home, |profile, key| {
+                verify(&gateway_binding(&route, profile)?, key)
+            })?,
+            _ => return Err(changed()),
+        };
+        if self.gateway_pointer()?.as_ref() != Some(&route) {
+            return Err(changed());
+        }
+        Ok(rows)
     }
 
     pub(super) fn clear_gateway_mirror(

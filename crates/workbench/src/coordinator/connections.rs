@@ -605,26 +605,12 @@ impl OperationCoordinator {
     ) -> Result<Vec<::connections::SavedConnectionProfile>, WorkbenchError> {
         let home = self.connection_home(client)?;
         let engine = self.connection_engine(policy, vault);
-        let mut rows = engine.list_provider_profiles(&home, client)?;
         if client == Client::Antigravity && self.uses_protected_gateway(vault)? {
-            if let Some((slot, _)) = self.observed_gateway(&engine, &home)? {
-                if slot == Slot::Official {
-                    for row in &mut rows {
-                        row.is_active = false;
-                    }
-                } else if !rows
-                    .iter()
-                    .any(|row| row.is_active || row.has_pending_changes)
-                {
-                    let target = engine.portal_key_target(&home, client)?;
-                    let active_id = target.profile_id();
-                    for row in &mut rows {
-                        row.is_active = Some(row.id.as_str()) == active_id;
-                    }
-                }
-            }
+            return self.gateway_profile_rows(&engine, &home, |binding, key| {
+                self.check_gateway_key(binding, key)
+            });
         }
-        Ok(rows)
+        Ok(engine.list_provider_profiles(&home, client)?)
     }
 
     /// Import is library-only. The client configuration and active slot are untouched.
@@ -850,6 +836,19 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
         probe: &dyn ProcessProbe,
     ) -> Result<Slot, WorkbenchError> {
+        self.recover_connection_with_commit(client, policy, vault, probe)
+            .map(|(slot, _)| slot)
+    }
+
+    /// Only a recovered commit authorizes post-switch effects. Neither the
+    /// current slot nor an Ok result alone proves that a switch occurred.
+    pub fn recover_connection_with_commit(
+        &self,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        probe: &dyn ProcessProbe,
+    ) -> Result<(Slot, bool), WorkbenchError> {
         let home = self.connection_home(client)?;
         self.recover_connection_at(&home, client, policy, vault, probe)
     }
@@ -861,7 +860,7 @@ impl OperationCoordinator {
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
         probe: &dyn ProcessProbe,
-    ) -> Result<Slot, WorkbenchError> {
+    ) -> Result<(Slot, bool), WorkbenchError> {
         let tx = tx_engine::next_tx_id("connection-recover");
         let _phase = self.operation_tracker.try_enter(
             "connection-recovery",
@@ -884,7 +883,7 @@ impl OperationCoordinator {
                 "已恢复连接事务，但未能更新插件线路。请重新同步插件。",
             );
         }
-        Ok(slot)
+        Ok((slot, committed))
     }
 }
 

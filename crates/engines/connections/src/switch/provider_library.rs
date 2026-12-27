@@ -216,13 +216,49 @@ impl<'a> ConnectionEngine<'a> {
         let library = self.provider_library(&scope)?;
         let active = scope.active()?;
         let (_, applied) = self.library_slot(&scope, &active)?;
-        let pending_id = applied
-            .as_ref()
-            .and_then(|_| library.pending_id(active.provider.as_deref()));
+        self.profile_rows(&scope, &active, &library, applied.as_ref())
+    }
+
+    /// The App can enable its protected route while the native config stays
+    /// disabled. Verify the committed credential and project that same library
+    /// snapshot under one shared lock. This never authorizes a key edit.
+    pub fn list_antigravity_gateway_profiles<E: From<ConnectionError>>(
+        &self,
+        home: &Path,
+        verify: impl FnOnce(&ProviderProfile, &str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Vec<SavedConnectionProfile>, E> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        scope.require_other_idle()?;
+        self.require_readable_library(&scope)?;
+        let active = scope.active()?;
+        let library = self.provider_library(&scope)?;
+        let applied = self.authorized_gateway_profile(&scope, &active, Some(&library))?;
+        if let Some(saved) = &applied {
+            verify(&saved.profile, &saved.key)?;
+            let files = scope.read_profiles()?;
+            if active.slot == Slot::Provider {
+                saved.gateway_edit(&files)?;
+                scope.gateway_without_startup_models(&files, saved)?;
+            } else {
+                profiles::validate_official(Client::Antigravity, &files).map_err(Error::from)?;
+            }
+        }
+        self.profile_rows(&scope, &active, &library, applied.as_ref())
+            .map_err(E::from)
+    }
+
+    fn profile_rows(
+        &self,
+        scope: &Scope,
+        active: &Active,
+        library: &ProviderLibrary,
+        applied: Option<&Saved>,
+    ) -> Result<Vec<SavedConnectionProfile>> {
+        let pending_id = applied.and_then(|_| library.pending_id(active.provider.as_deref()));
         // A duplicate may still match the old bytes after the live row is edited.
         // It did not become the applied profile merely because that row changed.
         let active_id = applied
-            .as_ref()
             .filter(|_| pending_id.is_none())
             .and_then(|saved| library.active_id(saved));
         library
@@ -239,7 +275,7 @@ impl<'a> ConnectionEngine<'a> {
                     name: entry.name.clone(),
                     profile: entry.profile.clone(),
                     key_hint: mask_saved_key_hint(&entry.key),
-                    verification_revision: entry.verification_revision(&scope)?,
+                    verification_revision: entry.verification_revision(scope)?,
                     is_active: active_id == Some(entry.id.as_str()),
                     has_pending_changes: pending_id == Some(entry.id.as_str()),
                 })
@@ -299,14 +335,39 @@ impl<'a> ConnectionEngine<'a> {
         publish: impl FnOnce(Slot, &ProviderProfile, &str, bool) -> T,
     ) -> Result<Option<T>> {
         let active = scope.active()?;
+        if active.provider.is_none() {
+            return Ok(None);
+        }
+        let library = self
+            .vault
+            .get(&scope.library_key())?
+            .map(|bytes| decode(bytes.as_slice()))
+            .transpose()?;
+        let Some(saved) = self.authorized_gateway_profile(scope, &active, library.as_ref())? else {
+            return Ok(None);
+        };
+        let portal_edit = active.slot == Slot::Provider && saved.portal_write_hash.is_some();
+        Ok(Some(publish(
+            active.slot,
+            &saved.profile,
+            &saved.key,
+            portal_edit,
+        )))
+    }
+
+    fn authorized_gateway_profile(
+        &self,
+        scope: &Scope,
+        active: &Active,
+        library: Option<&ProviderLibrary>,
+    ) -> Result<Option<Saved>> {
         let Some(revision) = active.provider.as_deref() else {
             return Ok(None);
         };
         let saved: Saved = scope.secret(self.vault, revision, "slot")?;
         // Legacy installs can predate the library. A published empty library,
         // however, means the last entry was explicitly removed.
-        if let Some(bytes) = self.vault.get(&scope.library_key())? {
-            let library: ProviderLibrary = decode(bytes.as_slice())?;
+        if let Some(library) = library {
             let applied = library.active_id(&saved);
             let pending = library.pending_id(Some(revision));
             let present = library.entries.iter().any(|entry| {
@@ -319,13 +380,7 @@ impl<'a> ConnectionEngine<'a> {
             }
         }
         self.stage_provider(&saved.profile, &saved.key)?;
-        let portal_edit = active.slot == Slot::Provider && saved.portal_write_hash.is_some();
-        Ok(Some(publish(
-            active.slot,
-            &saved.profile,
-            &saved.key,
-            portal_edit,
-        )))
+        Ok(Some(saved))
     }
 
     /// Resolve an explicit balance request against the compiled endpoint. Hold the
