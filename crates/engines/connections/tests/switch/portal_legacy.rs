@@ -246,7 +246,10 @@ fn codex_live_recovery_settles_interrupted_thread_before_returning_the_active_sl
             } else {
                 f.engine().recover(&f.home, Client::Codex, &|| Ok(()))
             };
-            assert!(matches!(result, Err(ConnectionError::Pending)), "{result:?}");
+            assert!(
+                matches!(result, Err(ConnectionError::Pending)),
+                "{result:?}"
+            );
             assert_eq!(fs::read(&path).unwrap(), untouched);
             assert_eq!(fs::read(&marker).unwrap(), receipt);
             assert_eq!(fs::read(&blocking).unwrap(), b"foreign");
@@ -262,7 +265,10 @@ fn codex_live_recovery_settles_interrupted_thread_before_returning_the_active_sl
         } else {
             f.engine().recover(&f.home, Client::Codex, &|| Ok(()))
         };
-        assert!(matches!(result, Err(ConnectionError::Pending)), "{result:?}");
+        assert!(
+            matches!(result, Err(ConnectionError::Pending)),
+            "{result:?}"
+        );
         assert_eq!(fs::read(&path).unwrap(), untouched);
         assert_eq!(fs::read(&marker).unwrap(), receipt);
         assert!(orphan.is_dir());
