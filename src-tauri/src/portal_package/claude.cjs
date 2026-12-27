@@ -1,6 +1,5 @@
 // Claude Desktop's user-selected MCP prompt. Only the bundled public manifest
 // and the stdio channel participate in serving it.
-const { createInterface } = require("node:readline");
 const manifest = require("../manifest.json");
 const prompt = manifest.prompts[0];
 const { error } = rpc;
@@ -30,9 +29,7 @@ function servePrompt(method, params) {
 }
 
 const write = response => process.stdout.write(JSON.stringify(response) + "\n");
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
-  const request=rpc.parseLine(line,write);
-  if (request===undefined) return;
+rpc.readStdio(process.stdin,write,request => {
   const response=dispatch(request);
   if (response!==undefined) write(response);
 });

@@ -60,13 +60,38 @@ const rpc = (() => {
     };
   }
 
-  function parseLine(line,write) {
-    if (Buffer.byteLength(line,'utf8')>limit) {
-      write(failed(-32600,'Invalid request'));
-      return;
-    }
-    try {return JSON.parse(line);}
-    catch {write(failed(-32700,'Parse error'));}
+  // Bound the raw frame, including when the peer never sends a newline.
+  // After one error, discard the remainder without keeping any more bytes.
+  function readStdio(input,write,dispatch) {
+    const frame=Buffer.alloc(limit);
+    const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+    let size=0, discard=false, cr=false;
+    const finish=()=>{
+      if (discard) { discard=false; size=0; return; }
+      const end=size;
+      size=0;
+      let request;
+      try {request=JSON.parse(decoder.decode(frame.subarray(0,end)));}
+      catch {write(failed(-32700,'Parse error')); return;}
+      dispatch(request);
+    };
+    input.on('data',chunk=>{
+      const bytes=typeof chunk==='string' ? Buffer.from(chunk) : chunk;
+      for (let i=0;i<bytes.length;i++) {
+        const byte=bytes[i];
+        if (cr) { cr=false; if (byte===10) continue; }
+        if (byte===10 || byte===13) { cr=byte===13; finish(); continue; }
+        if (discard) continue;
+        if (size===limit) {
+          discard=true;
+          size=0;
+          write(failed(-32600,'Invalid request'));
+          continue;
+        }
+        frame[size++]=byte;
+      }
+    });
+    input.on('end',()=>{ if (size) finish(); });
   }
-  return {session,parseLine,error,unsupported,object,valid,limit,MODERN,DEFAULT_LEGACY,SUPPORTED_VERSIONS};
+  return {session,readStdio,error,unsupported,object,valid,limit,MODERN,DEFAULT_LEGACY,SUPPORTED_VERSIONS};
 })();

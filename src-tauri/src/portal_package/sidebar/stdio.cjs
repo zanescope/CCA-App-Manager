@@ -1,5 +1,4 @@
 'use strict';
-const { createInterface } = require('node:readline');
 const { createSession, rpc } = require('./catalog.cjs');
 const catalog = require('./catalog.json');
 const local = catalog.client === 'codex' && catalog.bridgeId;
@@ -8,9 +7,7 @@ const routes = local ? require('./navigation.cjs').createNavigation(catalog) : [
 const hasStatusPageTool = routes.some(r => r.tool.name === 'open_codex_status_page');
 const dispatch = createSession(undefined, account, routes);
 const write = response => process.stdout.write(JSON.stringify(response) + '\n');
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
-  const request = rpc.parseLine(line,write);
-  if (request === undefined) return;
+rpc.readStdio(process.stdin,write,request => {
   let response;
   try {
     response = dispatch(request);

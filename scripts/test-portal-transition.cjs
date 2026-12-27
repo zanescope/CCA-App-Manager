@@ -11,23 +11,22 @@ const shared = require("../crates/adapters/shared/portal-main-helpers.cjs");
 test("Claude public prompt and sidebar reject oversized stdio and share negotiation",()=>{
   const dir=path.join(__dirname,"../src-tauri/src/portal_package");
   const rpc=path.join(dir,"rpc.cjs");
-  const bus=new EventEmitter();
+  const bus=new (require("node:stream").PassThrough)();
   const replies=[];
   const include=fs.existsSync(rpc) ? fs.readFileSync(rpc,"utf8")+"\n" : "";
   const manifest={name:"test",version:"0.0.0",prompts:[{name:"prompt",text:"sample"}]};
   const load=name=>{
-    if(name==="node:readline")return {createInterface:()=>bus};
     if(name==="../manifest.json"||name==="./catalog.json")return manifest;
     if(name==="node:fs")return {readFileSync:()=>"view"};
     return require(name);
   };
   new Function("require","process",include+fs.readFileSync(path.join(dir,"claude.cjs"),"utf8"))(load,
-    {stdin:{},stdout:{write:s=>replies.push(JSON.parse(s))}});
+    {stdin:bus,stdout:{write:s=>replies.push(JSON.parse(s))}});
   const sidebar={};
   new Function("require","module","__dirname",include+fs.readFileSync(path.join(dir,"sidebar/catalog.cjs"),"utf8"))(load,sidebar,dir);
   const dispatch=sidebar.exports.createSession();
   const call=record=>{
-    bus.emit("line",JSON.stringify(record));
+    bus.write(JSON.stringify(record)+"\n");
     const result=replies.shift();
     const expected=dispatch(record);
     assert.equal(result?.id,expected?.id);
@@ -39,7 +38,7 @@ test("Claude public prompt and sidebar reject oversized stdio and share negotiat
   assert.equal(call(init).error.code,-32602);
   assert.equal(call({jsonrpc:"2.0",method:"notifications/initialized"}),undefined);
   assert.deepEqual(call({jsonrpc:"2.0",method:"ping",id:2}).result,{});
-  bus.emit("line",JSON.stringify({jsonrpc:"2.0",method:"ping",id:3,params:{text:"中".repeat(22000)}}));
+  bus.write(JSON.stringify({jsonrpc:"2.0",method:"ping",id:3,params:{text:"中".repeat(22000)}})+"\n");
   assert.equal(replies.shift().error?.code,-32600);
 });
 
@@ -129,3 +128,44 @@ test("negative and dollar balances replace previously positive CNY receipts",asy
   amount={amount:3.45,currency:"USD"};
   assert.equal((await read()).amountDisplay,"$3.45");
 });
+
+for (const transport of ["prompt", "sidebar"]) {
+  test(transport + " bounds unterminated stdio by bytes and resumes at a delimiter", () => {
+    const dir=path.join(__dirname,"../src-tauri/src/portal_package");
+    const stdin=new (require("node:stream").PassThrough)();
+    const replies=[];
+    const fake={stdin,stdout:{write:line=>replies.push(JSON.parse(line))}};
+    const code=name=>fs.readFileSync(path.join(dir,name),"utf8");
+    const spec={name:"test",version:"0.0.0",prompts:[{name:"test",text:"fixture"}]};
+    const load=name=>name==="../manifest.json"||name==="./catalog.json" ? spec
+      : name==="node:fs" ? {readFileSync:()=>""} : require(name);
+    if(transport==="prompt") {
+      new Function("require","process",code("rpc.cjs")+"\n"+code("claude.cjs"))(load,fake);
+    } else {
+      const catalog={};
+      new Function("require","module","__dirname",code("rpc.cjs")+"\n"+code("sidebar/catalog.cjs"))(load,catalog,dir);
+      new Function("require","process",code("sidebar/stdio.cjs"))(name=>name==="./catalog.cjs"?catalog.exports:load(name),fake);
+    }
+    const ping=JSON.stringify({jsonrpc:"2.0",id:41,method:"ping",params:{text:"中"}});
+    const bytes=Buffer.from(ping);
+    const boundary=bytes.indexOf(Buffer.from("中"))+1;
+    stdin.write(bytes.subarray(0,boundary));
+    stdin.write(bytes.subarray(boundary));
+    stdin.write(Buffer.alloc(65536-bytes.length,32));
+    assert.equal(replies.length,0);
+    stdin.write("\r");
+    stdin.write("\n");
+    assert.deepEqual(replies.splice(0),[{jsonrpc:"2.0",id:41,result:{}}]);
+    stdin.write(Buffer.alloc(65536,32));
+    assert.equal(replies.length,0);
+    stdin.write(" ");
+    assert.equal(replies.length,1,"reject without waiting for newline");
+    assert.equal(replies[0].error.code,-32600);
+    for (let i=0;i<8;i++) stdin.write(Buffer.alloc(65536,32));
+    assert.equal(replies.length,1);
+    stdin.write("\n"+ping+"\n");
+    assert.equal(replies.length,2);
+    assert.deepEqual(replies[1],{jsonrpc:"2.0",id:41,result:{}});
+    stdin.end();
+  });
+}
