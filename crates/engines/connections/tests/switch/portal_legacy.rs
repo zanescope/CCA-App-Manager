@@ -549,6 +549,95 @@ fn codex_context_window_interrupted_replacement_uses_the_matching_profile_receip
     assert_file(&file, &[user_edit.as_bytes(), CONFIG].concat());
 }
 
+fn interrupted_codex_window(managed_after: bool, applied_after: bool, user_limits: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let mut first = profile();
+    first.context_window = (!managed_after).then_some(1_000_000);
+    let mut next = profile();
+    next.context_window = managed_after.then_some(1_000_000);
+    committed_provider(&f, Client::Codex, &first, KEY, false);
+    committed_provider(&f, Client::Codex, &next, KEY, true);
+    let file = f.home.join("config.toml");
+    let auth = f.home.join("auth.json");
+    let intent: Value = {
+        let vault = f.vault.0.lock().unwrap();
+        let (_, bytes) = vault
+            .iter()
+            .find(|(id, _)| id.ends_with("-intent"))
+            .unwrap();
+        serde_json::from_slice(bytes).unwrap()
+    };
+    assert_eq!(
+        intent["before"]["config.toml"],
+        fs::read_to_string(&file).unwrap()
+    );
+    // A crash can bracket the atomic config write. Use the actual WAL images
+    // and keep the live preferences and refreshed credentials independent.
+    let side = if applied_after { "after" } else { "before" };
+    let image = intent[side]["config.toml"].as_str().unwrap();
+    assert_eq!(
+        image.contains("model_context_window = 1000000"),
+        managed_after == applied_after
+    );
+    let mcp = "\r\n[mcp_servers.mine]\r\ncommand = 'keep-me'\r\n";
+    let edited = format!("{user_limits}theme = 'dark'\r\n{image}{mcp}");
+    fs::write(&auth, REFRESHED).unwrap();
+    let locked = EndpointPolicy::default();
+    let engine = f.with_policy(&locked);
+    let foreign = edited.replace(KEY, "foreign-credential");
+    fs::write(&file, &foreign).unwrap();
+    assert!(engine.preview(&f.home, Client::Codex, official()).is_err());
+    assert_file(&file, foreign.as_bytes());
+    if managed_after == applied_after {
+        let malformed =
+            edited.replace("model_context_window = 1000000", "model_context_window = 0");
+        fs::write(&file, &malformed).unwrap();
+        assert!(engine.preview(&f.home, Client::Codex, official()).is_err());
+        assert_file(&file, malformed.as_bytes());
+    }
+    fs::write(&file, &edited).unwrap();
+    assert_eq!(
+        select_on(&engine, &f.home, Client::Codex, official()),
+        Slot::Official
+    );
+    let restored = fs::read_to_string(&file).unwrap();
+    assert!(restored.contains("theme = 'dark'"));
+    assert!(restored.contains("[mcp_servers.mine]\r\ncommand = 'keep-me'"));
+    assert!(restored.contains("model = 'subscription-model'"));
+    assert!(!restored.contains(CODEX_PROVIDER_ID));
+    assert_eq!(
+        restored.contains("model_context_window"),
+        !user_limits.is_empty()
+    );
+    assert_eq!(
+        restored.contains("model_auto_compact_token_limit"),
+        !user_limits.is_empty()
+    );
+    assert!(restored.starts_with(user_limits));
+    assert_file(&auth, REFRESHED);
+}
+
+#[test]
+fn codex_context_window_interrupted_same_gateway_restores_the_applied_side() {
+    for applied_after in [false, true] {
+        interrupted_codex_window(applied_after, applied_after, "");
+        interrupted_codex_window(!applied_after, applied_after, "");
+    }
+}
+
+#[test]
+fn codex_context_window_interrupted_same_gateway_preserves_new_user_limits() {
+    for applied_after in [false, true] {
+        interrupted_codex_window(
+            !applied_after,
+            applied_after,
+            "model_context_window = 512000 # mine\r\nmodel_auto_compact_token_limit = 460800\r\n",
+        );
+    }
+}
+
 #[test]
 fn codex_context_window_captured_by_a_legacy_slot_is_not_managed() {
     for live in [false, true] {

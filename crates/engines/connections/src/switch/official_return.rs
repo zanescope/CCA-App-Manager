@@ -117,6 +117,32 @@ impl AuditSink for Replaced<'_> {
     }
 }
 
+// When both credentials are identical, gateway equality cannot tell which
+// side of the atomic config write is live. Compare just the two recorded
+// limits. A new user budget matching neither image must not be claimed by
+// the one profile with an explicit window.
+fn use_previous_codex_limits(
+    live: &ProfileFiles,
+    intent: &Intent,
+    previous: &ProviderProfile,
+    next: &ProviderProfile,
+) -> Result<bool> {
+    if previous.context_window == next.context_window {
+        return Ok(false);
+    }
+    let check_before = previous.context_window.is_some();
+    let managed = if check_before {
+        &intent.before
+    } else {
+        &intent.after
+    };
+    let expected = profiles::codex_live_route(managed, true)?;
+    let observed = profiles::codex_live_route(live, true)?;
+    let matches = expected.model_context_window == observed.model_context_window
+        && expected.model_auto_compact_token_limit == observed.model_auto_compact_token_limit;
+    Ok(matches == check_before)
+}
+
 impl ConnectionEngine<'_> {
     pub(super) fn restore_interrupted_profile(
         &self,
@@ -159,16 +185,31 @@ impl ConnectionEngine<'_> {
                 },
             )
         };
+        let previous_id = pending
+            .previous
+            .as_ref()
+            .filter(|_| scope.client == Client::Codex);
+        if let Some(id) = previous_id {
+            let before = profiles::codex_live_route(&intent.before, false)?;
+            let after = profiles::codex_live_route(&intent.after, false)?;
+            if before.gateway.is_some() && before.gateway == after.gateway {
+                let previous: Saved = scope.secret(self.vault, id, "slot")?;
+                let use_before =
+                    use_previous_codex_limits(live, intent, &previous.profile, &saved.profile)?;
+                if use_before {
+                    return Ok(restore(&intent.before, &previous.profile)?);
+                }
+                return Ok(restore(&intent.after, &saved.profile)?);
+            }
+        }
         if let Ok(files) = restore(&intent.after, &saved.profile) {
             return Ok(files);
         }
         // A provider-to-provider switch may still show the previous route.
         // Only that receipt can establish ownership of its context limits.
-        if scope.client == Client::Codex {
-            if let Some(id) = &pending.previous {
-                let previous: Saved = scope.secret(self.vault, id, "slot")?;
-                return Ok(restore(&intent.before, &previous.profile)?);
-            }
+        if let Some(id) = previous_id {
+            let previous: Saved = scope.secret(self.vault, id, "slot")?;
+            return Ok(restore(&intent.before, &previous.profile)?);
         }
         Ok(restore(&intent.before, &saved.profile)?)
     }
