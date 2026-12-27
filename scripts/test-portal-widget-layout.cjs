@@ -355,6 +355,46 @@ for (const client of ["codex", "claude", "antigravity"]) {
   });
 }
 
+test("not-listed prevents an empty-key retry when a new key and model were submitted", async t => {
+  const calls = [];
+  const {api,panel,win} = await mountWidget(t, {
+    keyClient:"codex",
+    onEditKey:async (_, data) => {
+      if (!data) return {ticket:"fixture",models:{model:"old"},picker:true};
+      if (data.op === "models") return ["old","new"];
+      calls.push([data.key,data.models.model]);
+      return calls.length===1 ? "not-listed" : "replaced";
+    },
+    onRefresh:()=>{},
+  });
+  const click = async selector => {
+    trustedClick(win,panel.querySelector(selector));
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  api.openPopover();
+  api.render({activeSlot:"provider",gatewayState:"active",canEditKey:true,actions:regularActions()});
+  await click(".gear");
+  const key = win.__testField.querySelector("input");
+  const type = value=>{
+    key.value = value;
+    key.dispatchEvent(new win.Event("input",{bubbles:true}));
+  };
+  type("new-key");
+  await click(".edit-models");
+  const model = panel.querySelector(".model-form select");
+  model.value = "new";
+  model.dispatchEvent(new win.Event("change",{bubbles:true}));
+  await click(".model-footer button");
+  assert.deepEqual(calls,[["new-key","new"]]);
+  type("");
+  assert.equal(panel.querySelector(".key-page .primary").disabled,true);
+  await click(".key-page .primary");
+  assert.equal(calls.length,1);
+  type("new-key");
+  await click(".key-page .primary");
+  assert.deepEqual(calls,[["new-key","new"],["new-key","new"]]);
+});
+
 test("failed simultaneous key and model edit never retries using the saved key", async t => {
   for (const picker of [true, false]) {
     const calls = [];

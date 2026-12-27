@@ -195,6 +195,22 @@ test("an unexpected migration failure does not lose the committed route", async 
   assert.equal(state.syncCalls, 0);
 });
 
+test("managed context overrides block preview and invalidate an outstanding route review", async t => {
+  const {invoke,state} = fixture(t);
+  for (const type of ["sessionFlags","project"]) {
+    for (const key of ["model_context_window","model_auto_compact_token_limit"]) {
+      state.extraLayers = [];
+      const review = await invoke("preview");
+      assert.equal(review.status,"preview");
+      state.extraLayers = [{name:{type},config:{[key]:500000}}];
+      assert.equal((await invoke("confirm",review.id)).status,"stale");
+      assert.equal((await invoke("preview")).status,"unavailable");
+      assert.equal(state.writes,0);
+      assert.equal(state.staged,0);
+    }
+  }
+});
+
 test("native route preview only authorizes one confirmation in its window and version", async t => {
   const { invoke, state, event } = fixture(t);
   const review = await invoke("preview");

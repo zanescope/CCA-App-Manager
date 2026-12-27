@@ -1889,6 +1889,7 @@ function createCcaUnifiedPortalWidget(adapter) {
       if (destroyed || edit !== editingKey) return;
       edit.saving = false;
       if (result === "not-listed") {
+        if (replacingKey) edit.requireKey = true;
         if (fromModels) closeModels();
         edit.keep = !edit.modelChanged && Boolean(input.value);
         edit.error = edit.keep ? "原模型不可用，请修改配置或确认保留。" : "模型列表已变化，请重新选择。";

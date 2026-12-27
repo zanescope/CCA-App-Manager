@@ -10,7 +10,7 @@ const providers = { Official: "openai", Provider: "cca_managed" };
 const localThread = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const unavailable = { status: "unavailable" };
 const controls = ["model_provider", "model", "profile", "openai_base_url",
-  "chatgpt_base_url", "forced_login_method"];
+  "chatgpt_base_url", "forced_login_method", "model_context_window", "model_auto_compact_token_limit"];
 
 function deadline(promise) {
   let timer;

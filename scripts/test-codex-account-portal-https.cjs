@@ -78,6 +78,7 @@ async function fixture(t, { separateBalanceOrigin = false } = {}) {
   });
 
   function client({
+    allowCustomEndpoints = false,
     serverHost = host, trustFixture = true, timeout = AbortSignal.timeout,
     balanceFormat, allowModelKeyOnBalanceOrigin, webActions, validationOnly = false, validationProtocol,
   } = {}) {
@@ -150,6 +151,7 @@ async function fixture(t, { separateBalanceOrigin = false } = {}) {
       AbortSignal: { timeout }, performance: { now: () => now }, process: { env: { LOCALAPPDATA: appData } },
     });
     module.exports.install(() => connection, {
+      allowCustomEndpoints,
       ...(validationOnly ? {} : { balance: balanceOrigin + "/balance", balanceCooldownMs: 1000 }),
       validation: origin + "/v1/models", validationCooldownMs: 60_000, validationProtocol,
       balanceFormat, allowModelKeyOnBalanceOrigin, webActions,
@@ -179,6 +181,80 @@ async function fixture(t, { separateBalanceOrigin = false } = {}) {
     setPrivacy: hidden => fs.writeFile(path.join(shared, "privacy-mode.json"), JSON.stringify(hidden)),
   };
 }
+
+test("managed route accepts printable portal keys and rejects malformed tokens before public or loopback reads", async t => {
+  const {client, requests} = await fixture(t);
+  const sidebar = client({ allowCustomEndpoints:true });
+  const key = "test:key@fixture|!~";
+  sidebar.provider.experimental_bearer_token = key;
+  assert.deepEqual(await sidebar.read(), status("valid",42));
+  assert.deepEqual(requests, [{method:"GET",url:"/balance",auth:"Bearer " + key}]);
+  for (const base of [sidebar.origin + "/v1","http://localhost","http://[::1]:80/v1","HTTP://127.0.0.1:55123/v1"]) {
+    sidebar.provider.base_url = base;
+    for (const token of [10,{},true,"has space","x\n","x\u007f","a".repeat(8193),"令牌"]) {
+      sidebar.provider.experimental_bearer_token = token;
+      assert.deepEqual(await sidebar.read(), { ...unavailable, reason:"unrecognized-route" });
+    }
+  }
+  sidebar.provider.experimental_bearer_token = key;
+  assert.deepEqual(await sidebar.read(), {mode:"provider",localGateway:true,hidden:true,keyStatus:"unverified"});
+  for (const base of ["http://198.18.1.1","http://192.168.0.11","http://127.0.0.2","http://[::ffff:127.0.0.1]"]) {
+    sidebar.provider.base_url = base;
+    assert.deepEqual(await sidebar.read(), { ...unavailable, reason:"unrecognized-route" });
+  }
+  assert.equal(requests.length,1);
+});
+
+test("model discovery never dials a benchmarking IPv6 or enables TUN for untrusted HTTP", async () => {
+  const shared = require("../crates/adapters/shared/portal-main-helpers.cjs");
+  const { Readable } = require("node:stream");
+  const { EventEmitter } = require("node:events");
+  const v4 = {family:4,address:"198.19.2.10"};
+  const v6 = {family:6,address:"2001:2::19"};
+  let answers = [v6, v4];
+  const selected = [];
+  const endpoint = "https://models.example.test/v1/models";
+  const load = id => {
+    if (id === "node:dns") return {lookup:(_,opts,done) => done(null, answers)};
+    if (id === "node:https") return {request(url, opts, done) {
+      const req = new EventEmitter();
+      req.end = () => opts.lookup(new URL(url).hostname, {all:true}, (error,rows) => {
+        if (error) return req.emit("error", error);
+        selected.push(...rows);
+        const response = Readable.from([Buffer.from('{"data":[{"id":"gpt-6"}]}')]);
+        done(Object.assign(response,{headers:{},statusCode:200}));
+      });
+      return req;
+    }};
+    return require(id);
+  };
+  const read = () => shared.fetchModelRows(undefined, firstKey, "responses", endpoint, load);
+  assert.deepEqual((await read()).map(row=>row.id), ["gpt-6"]);
+  await assert.rejects(shared.pinnedJsonRequest(load,endpoint,{}),/address/);
+  await assert.rejects(shared.pinnedJsonRequest(load,"http://198.19.2.10/v1/models",{allowLocal:true}),/address/);
+  for (answers of [[v6],[v4,v6,publicV4],[v4,v6,{family:4,address:"127.0.0.1"}]]) {
+    await assert.rejects(read(),/address/);
+  }
+  assert.deepEqual(selected,[v4]);
+});
+
+test("dual-stack TUN pairs use only the matching IPv4 for an authenticated HTTPS gateway", async t => {
+  const {client, requests, pinning, wire} = await fixture(t);
+  const v4 = {family:4,address:"198.18.23.7"};
+  const v6 = {family:6,address:"2001:2::3"};
+  for (const answers of [[v4,v6],[v6,v4,v6],[{family:6,address:"2001:0002:0000:0:0:0:0:3"},v4]]) {
+    wire.answers = answers;
+    assert.deepEqual(await client().read(), status("valid",42));
+    assert.deepEqual(pinning.at(-1),{name:host,addresses:[v4]});
+  }
+  for (const answers of [[v6],[v6,publicV4],[v4,v6,publicV4],[v4,{family:6,address:"2001:2:1::3"}],
+    [v6,v4,{family:4,address:"169.254.169.254"}],[v6,v4,{family:6,address:"::1"}]]) {
+    wire.answers = answers;
+    assert.deepEqual(await client().read(), status("unknown"));
+    assert.equal(pinning.at(-1).blocked,true);
+  }
+  assert.equal(requests.length,3);
+});
 
 test("production requests use the pinned HTTPS origin and reject untrusted or mismatched certificates", async t => {
   const { client, requests, pinning } = await fixture(t);

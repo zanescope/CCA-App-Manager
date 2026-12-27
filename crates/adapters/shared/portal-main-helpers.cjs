@@ -310,12 +310,33 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       /^\/(?:v1\/?)?$/.test(base.pathname);
   }
 
-  function pinnedLookup(load, local, host, opts, done) {
+  // Match http-transport after de-duplication. Never dial the benchmark
+  // AAAA, and never use its presence to hide a third DNS destination.
+  function gatewayAnswers(answers, isIP) {
+    if (!Array.isArray(answers) || answers.length < 2) return answers;
+    const unique = new Map();
+    for (const row of answers) {
+      if (!row || typeof row.address !== "string" || ![4,6].includes(row.family) ||
+          row.family !== isIP(row.address) || row.address.includes("%")) return answers;
+      const value = row.family === 4 ? row.address : new URL("https://[" + row.address + "]").hostname;
+      unique.set(value, row);
+      if (unique.size > 2) return answers;
+    }
+    const pair = [...unique.values()];
+    const a = pair.find(row => row.family === 4 && isTunFakeIpV4(row.address));
+    const aaaa = pair.find(row => row.family === 6 && /^2001:0*2:(?::|0{1,4}:)/i.test(row.address));
+    if (!a || !aaaa) return answers;
+    const index = answers.indexOf(a);
+    return answers.slice(index,index+1);
+  }
+
+  function pinnedLookup(load, local, host, opts, done, allowTun = false) {
     const {isIP} = load("node:net");
     load("node:dns").lookup(host,{all:true},(error, answers)=>{
-      const valid = row => isIP(row.address) === row.family && (local
+      if (allowTun && !local) answers = gatewayAnswers(answers,isIP);
+      const valid = row => row && isIP(row.address) === row.family && (local
         ? row.address === "127.0.0.1" || row.address === "::1"
-        : isPublicIp(row.address, isIP));
+        : isPublicIp(row.address, isIP) || (allowTun && row.family===4 && isTunFakeIpV4(row.address)));
       if (local && Array.isArray(answers)) {
         answers = answers.filter(row => !/^fe80::1(?:%[a-z0-9]+)?$/i.test(row.address));
       }
@@ -707,6 +728,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     };
     let body;
     if (!request) {
+      if (modelOrigin(endpoint)) {
+        options.lookup = (host,opts,done) => pinnedLookup(load,false,host,opts,done,true);
+      }
       body = await pinnedJsonRequest(load,endpoint,options);
     } else {
       const response = await request(endpoint,options);
@@ -1015,7 +1039,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     balanceWithSchedule,
     createRouteEvents,
     PRIVACY_STATE,
-    isTunFakeIpV4,
+    gatewayAnswers, isTunFakeIpV4,
     isPublicIpv4,
     isPublicIpv6,
     isPublicIp,

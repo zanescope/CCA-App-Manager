@@ -96,6 +96,7 @@ function allowedDnsAnswer(entry) {
 
 function pinLookup(host, options, done) {
   lookup(host, { all: true }, (error, answers) => {
+    answers = __ccaShared.gatewayAnswers(answers,isIP);
     if (error || !answers?.length || !answers.every(allowedDnsAnswer)) {
       done(new Error("portal address unavailable"));
       return;
@@ -252,10 +253,12 @@ function activeManagedRoute(config, origin, fixture, allowCustomEndpoints=false)
   const local = !fixture && allowCustomEndpoints && __ccaShared.localGatewayUrl(provider.base_url);
   try { base = local ? new URL(local) : allowedUrl(provider.base_url, fixture); } catch { return null; }
   const token = provider.experimental_bearer_token;
+  // Keep the legacy 8 KiB read ceiling. New editor submissions use the same
+  // printable ASCII alphabet with their smaller 2 KiB input limit.
+  if (token != null && token !== "" && (typeof token !== "string" || !/^[!-~]{1,8192}$/.test(token))) return null;
   if (local) return {token,baseUrl:base.href,localGateway:true};
   if (base.origin !== origin) return null;
   if (token == null || token === "") return { token: null, baseUrl: base.href };
-  if (typeof token !== "string" || token.length > 8192 || !/^[A-Za-z0-9._~+\/-]+={0,4}$/.test(token)) return null;
   if (fixture && !token.startsWith("cca-fixture-")) return null;
   return { token, baseUrl: base.href };
 }
