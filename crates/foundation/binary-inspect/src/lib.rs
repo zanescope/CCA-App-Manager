@@ -267,6 +267,9 @@ pub fn embedded_integrity(r: &mut (impl Read + Seek)) -> io::Result<Option<bool>
             }
             let mut wire = [0; 255];
             r.read_exact(&mut wire[..usize::from(len)])?;
+            // Removed (0x72) has no readable on/off value. Inherit (0x90)
+            // instructs the writer to keep the original bit and is not a
+            // disabled state on disk. Never infer "off" from either.
             let flag = match wire[4] {
                 b'0' => false,
                 b'1' => true,

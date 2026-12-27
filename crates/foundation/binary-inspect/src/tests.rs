@@ -136,3 +136,18 @@ fn fuses_span_chunks_and_all_slices_must_agree() {
         assert!(embedded_integrity(&mut Cursor::new(data)).is_err());
     }
 }
+
+#[test]
+fn inherit_is_a_write_instruction_not_an_observed_disabled_integrity_fuse() {
+    let tag = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX\x01\x051010";
+    for flag in [b'4', 0x90, b'r'] {
+        let mut wire = tag.to_vec();
+        wire.push(flag);
+        assert_eq!(
+            embedded_integrity(&mut Cursor::new(wire))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}
