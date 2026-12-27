@@ -8,6 +8,82 @@ const { runPortalPreload } = require("./portal-preload-fixture.cjs");
 const { loadPortalMainSource, routeWindow } = require("./portal-main-fixture.cjs");
 const portalMain = require('../crates/adapters/antigravity/src/portal/main.cjs');
 
+test('legacy Antigravity gateway balance pins only a verified HTTPS TUN pair', async t => {
+  const { EventEmitter } = require('node:events');
+  const { Readable } = require('node:stream');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-pinned-'));
+  const routeStatePath = path.join(root, 'route.json');
+  t.after(() => {
+    fs.unlinkSync(routeStatePath);
+    fs.rmdirSync(root);
+  });
+  const gateway = 'https://gateway.example.test/v1';
+  const endpoint = gateway + '/usage';
+  const v4 = { family: 4, address: '198.19.8.3' };
+  const v6 = { family: 6, address: '2001:2::4' };
+  const direct = { family: 4, address: '8.8.8.8' };
+  let answers, lookups = 0;
+  const selected = [];
+  const load = id => {
+    if (id === 'dns' || id === 'node:dns') return { lookup(host, options, done) {
+      lookups++;
+      assert.equal(host, 'gateway.example.test');
+      assert.equal(options.all, true);
+      done(null, answers);
+    }};
+    if (id === 'node:https') return { request(url, options, done) {
+      const request = new EventEmitter();
+      request.end = () => options.lookup(new URL(url).hostname, { all: true }, (error, rows) => {
+        if (error) return request.emit('error', error);
+        selected.push({ rows, url: String(url), tls: options.rejectUnauthorized, auth: options.headers.Authorization });
+        const stream = Readable.from([Buffer.from('{"scope":"accountAvailable","currency":"CNY","balance":42}')]);
+        done(Object.assign(stream, { statusCode: 200, headers: { 'content-type': 'application/json' } }));
+      });
+      return request;
+    }};
+    if (id === 'node:http' || id === 'http' || id === 'https') throw Error('unexpected transport');
+    return require(id);
+  };
+  const source = loadPortalMainSource('../crates/adapters/antigravity/src/portal/main.cjs');
+  const { createRuntime } = new Function('require', 'module', source + '\nreturn module.exports;')(load, {});
+  const read = async (origin = gateway, balanceEndpointUrl = endpoint, slot = 'provider') => {
+    fs.writeFileSync(routeStatePath, JSON.stringify({ slot, gatewayUrl: origin, wireProtocol: 'openai',
+      secretRef: 'test-key', models: ['fixture'] }));
+    const runtime = createRuntime({
+      config: { routeStatePath, balanceEndpointUrl },
+      readSecret: () => 'fixture-only',
+      isPrivacyHidden: () => false,
+    });
+    return runtime.querySnapshot({ includeAmount: true, manual: true });
+  };
+
+  // No custom fetcher: exercise the legacy querySnapshot -> defaultFetchJson
+  // request, replacing only the DNS and HTTPS socket implementations.
+  for (answers of [[direct], [v4], [v4, v6], [v6, v4, v6], [v4, { family: 6, address: '2001:0002:0000:0:0:0:0:4' }]]) {
+    const next = await read();
+    assert.equal(next.amountDisplay, '¥42.00', JSON.stringify(answers));
+    assert.deepEqual(selected.at(-1), { rows: [answers[0] === direct ? direct : v4], url: endpoint,
+      tls: true, auth: 'Bearer fixture-only' });
+  }
+  const valid = selected.length;
+  for (answers of [[v6], [direct, v6], [v4, v6, direct], [v4, {family: 6, address: '2001:2:1::1'}],
+      [v4, {family: 4, address: '127.0.0.1'}], [v4, v6, {family: 4, address: '169.254.169.254'}],
+      [{family: 6, address: v4.address}, v6]]) {
+    assert.equal((await read()).amountDisplay, null);
+  }
+  answers = [v4, v6];
+  const shared = require('../crates/adapters/shared/portal-main-helpers.cjs');
+  await assert.rejects(shared.pinnedJsonRequest(load, endpoint, { legacyBalance: true }), /address/);
+  const attempts = lookups;
+  for (const url of ['https://198.19.8.3/v1', 'https://[2001:2::4]/v1', 'http://127.0.0.1/v1']) {
+    assert.equal((await read(url, url + '/usage')).amountDisplay, null);
+  }
+  assert.equal((await read(gateway, 'https://other.example.test/usage')).amountDisplay, null);
+  assert.equal((await read(gateway, endpoint, 'official')).amountDisplay, null);
+  assert.equal(lookups, attempts);
+  assert.equal(selected.length, valid);
+});
+
 test('Antigravity routes at LS launch, restores model metadata and never persists secondary credentials', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-groups-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

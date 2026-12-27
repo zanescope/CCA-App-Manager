@@ -1194,10 +1194,16 @@ function pinnedLookup(hostname, opts, cb) {
       cb(err || new Error('dns_failed'));
       return;
     }
-    if (addresses.some((a) => !isPublicIp(a.address) && !(a.family === 4 && isTunFakeIpV4(a.address)))) {
+    // Only this origin-checked legacy gateway request opts into paired TUN
+    // answers. Never return the benchmark AAAA to the HTTPS socket.
+    addresses = __ccaShared.gatewayAnswers(addresses, net.isIP);
+    if (addresses.some((a) => !a || typeof a.address !== 'string' || net.isIP(a.address) !== a.family ||
+        (!isPublicIp(a.address) && !(a.family === 4 && isTunFakeIpV4(a.address))))) {
       cb(new Error('non_public_ip_blocked'));
       return;
     }
+    if (opts?.family) addresses = addresses.filter(a => a.family === opts.family);
+    if (!addresses.length) return cb(new Error('dns_failed'));
     if (opts && opts.all) {
       cb(null, addresses);
     } else {
