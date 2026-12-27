@@ -60,6 +60,56 @@ fn require_policy(
 }
 
 impl OperationCoordinator {
+    /// Shared by explicit sidebar changes, localization and automatic
+    /// composition. Authentication of the live PE has already succeeded.
+    pub(super) fn verify_legacy_codex_input(
+        &self,
+        session: &mutation::GuardedMutationSession<'_>,
+        verifier: &dyn SignatureVerifier,
+        primary: &TranslationInput,
+    ) -> Result<(), WorkbenchError> {
+        let lock = &session.locks.install;
+        let launcher = self.check_sidebar_target(&session.target)?;
+        let source = TranslationInput::new(lock, "codex", "exe", launcher)?;
+        let webview = sidebar_webview_sha256(&session.target.primary_asar)?;
+        verified_plan_version(
+            &session.target.primary_asar,
+            &primary.original_sha,
+            &source.original_sha,
+            webview.as_deref(),
+        )?
+        .ok_or(SidebarError::UnsupportedBuild)?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
+        let manifest =
+            electron_state::verify_backup_compatible_for_restore(lock, &session.target, verifier)?;
+        let stock = open_header(&primary.path)?;
+        if primary.path == session.target.primary_asar
+            || source.path == launcher
+            || manifest.root_id != lock.root_id()
+            || read_embedded_asar_hash_file(&source.path, "app.asar")? != stock.header_sha256()
+            || adapter_codex::account_portal::has_account_sidebar_in_parsed(&stock)?
+        {
+            return Err(SidebarError::UnsupportedBuild.into());
+        }
+        stock.verify_integrity()?;
+        // The archive pipeline copies the live launcher to retain its
+        // identity. Prove that restoring just its ASAR slot yields the
+        // exact original PE, so no legacy launcher edit can survive.
+        let normalized = scratch.path().join("verified-stock-launcher");
+        if tx_engine::copy_synced_with_hash(launcher, &normalized)? != source.live_sha {
+            return Err(SidebarError::InvalidLayout.into());
+        }
+        asar_core::integrity::sync_embedded_asar_hash_file(
+            &normalized,
+            "app.asar",
+            &stock.header_sha256(),
+        )?;
+        if tx_engine::file_sha256_hex(&normalized)? != source.original_sha {
+            return Err(SidebarError::UnsupportedBuild.into());
+        }
+        Ok(())
+    }
+
     fn check_sidebar_target<'a>(
         &self,
         target: &'a InstallTargetFiles,
@@ -376,38 +426,8 @@ impl OperationCoordinator {
             &source.original_sha,
             review.webview.as_deref(),
         )?;
-        if review.legacy {
-            let manifest = electron_state::verify_backup_compatible_for_restore(
-                lock,
-                &session.target,
-                verifier.as_ref(),
-            )?;
-            let stock = open_header(&driver.primary.path)?;
-            if driver.primary.path == session.target.primary_asar
-                || source.path == launcher
-                || manifest.root_id != lock.root_id()
-                || original.as_ref() != Some(&review.preview.version)
-                || read_embedded_asar_hash_file(&source.path, "app.asar")? != stock.header_sha256()
-                || adapter_codex::account_portal::has_account_sidebar_in_parsed(&stock)?
-            {
-                return Err(SidebarError::UnsupportedBuild.into());
-            }
-            stock.verify_integrity()?;
-            // The archive pipeline copies the live launcher to retain its
-            // identity. Prove that restoring just its ASAR slot yields the
-            // exact original PE, so no legacy launcher edit can survive.
-            let normalized = scratch.path().join("verified-stock-launcher");
-            if tx_engine::copy_synced_with_hash(launcher, &normalized)? != source.live_sha {
-                return Err(SidebarError::InvalidLayout.into());
-            }
-            asar_core::integrity::sync_embedded_asar_hash_file(
-                &normalized,
-                "app.asar",
-                &stock.header_sha256(),
-            )?;
-            if tx_engine::file_sha256_hex(&normalized)? != source.original_sha {
-                return Err(SidebarError::UnsupportedBuild.into());
-            }
+        if review.legacy && original.as_ref() != Some(&review.preview.version) {
+            return Err(SidebarError::UnsupportedBuild.into());
         }
         let language = driver.saved_language(self, &sink)?;
         if language.is_none()
@@ -592,6 +612,52 @@ mod tests {
         assert!(coord.check_sidebar_target(&target).is_err());
         target.exe_path = Some(other);
         assert!(coord.check_sidebar_target(&target).is_err());
+    }
+
+    #[test]
+    fn legacy_marker_never_enters_a_stock_view_without_a_verified_backup() {
+        struct Offline;
+        impl ProcessProbe for Offline {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl SignatureVerifier for Offline {
+            fn verify_installation(
+                &self,
+                _: &Path,
+                _: Option<&Path>,
+            ) -> electron_state::CodeSignatureStatus {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+        for legacy in [false, true] {
+            let (_root, coord, target) = setup("ChatGPT.exe", legacy);
+            let original = fs::read(&target.primary_asar).unwrap();
+            let session = coord
+                .begin_mutation(
+                    &target,
+                    InstallMutation::Localize(TargetApp::Codex),
+                    "verify-legacy-stock",
+                    [],
+                    &Offline,
+                    &Offline,
+                )
+                .unwrap();
+            let result = ClientDriver::open(&coord, &session, &Offline);
+            if legacy {
+                assert!(
+                    result.is_err(),
+                    "legacy input cannot become a new local baseline"
+                );
+            } else {
+                assert!(result.is_ok(), "unmarked portable archives remain eligible");
+            }
+            assert_eq!(fs::read(&target.primary_asar).unwrap(), original);
+            assert!(load_active_backup(&session.locks.install.backups_dir())
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]

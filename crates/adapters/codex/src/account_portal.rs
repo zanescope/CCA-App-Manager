@@ -552,6 +552,25 @@ fn read_install_marker(parsed: &ParsedAsar) -> Result<Option<InstallMarker>, Sid
     Ok(Some(decoded))
 }
 
+/// Legacy installs lack reversible hooks. All mutation callers must identify
+/// them *before* they can treat a live file as a new local baseline.
+pub fn needs_sidebar_stock_restore(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
+    if parsed.entry(MARKER).is_some() && parsed.entry(MODULE).is_none() {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let Some(marker) = read_install_marker(parsed)? else {
+        return Ok(false);
+    };
+    if marker.removed == Some(true) {
+        return Ok(false);
+    }
+    match marker.schema_version {
+        1 | 2 => Ok(true),
+        3 => Ok(false),
+        _ => Err(SidebarError::InvalidLayout),
+    }
+}
+
 pub fn has_account_sidebar_in_parsed(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
     let Some(marker) = read_install_marker(parsed)? else {
         return Ok(false);
@@ -1605,6 +1624,7 @@ mod tests {
                 .write_all(&fixture.build_bytes().unwrap().0)
                 .unwrap();
             let legacy = open_header(&path).unwrap();
+            assert!(needs_sidebar_stock_restore(&legacy).unwrap());
             assert!(matches!(
                 reapply_on_view(&legacy, &legacy, None),
                 Err(SidebarError::LegacySidebarRequiresRemoval)
