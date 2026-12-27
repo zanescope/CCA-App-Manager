@@ -179,6 +179,244 @@ fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged
 }
 
 #[test]
+fn gateway_balance_uses_the_verified_active_revision_instead_of_the_first_or_edited_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = coordinator(dir.path());
+    let home = dir.path().join("config");
+    fs::create_dir(&home).unwrap();
+    let vault = TestVault::default();
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into(), "other.example".into()]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let engine = c.connection_engine(&policy, &vault);
+    let client = Client::Antigravity;
+    let current = profile("https://gateway.example");
+    let endpoint = "https://gateway.example/balance";
+    let key = "fixture-active";
+    let b = engine
+        .save_provider_profile(&home, client, None, Some("B"), &current, "fixture-b")
+        .unwrap();
+    let selection = Selection::Provider(&current, key);
+    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
+    engine
+        .confirm_portal_gateway(
+            &home,
+            connections::ProfileChoice {
+                selection,
+                entry: Some(connections::ProfileEntry {
+                    id: None,
+                    name: Some("A"),
+                }),
+            },
+            &preview.confirmation,
+            &|| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+    let a = engine
+        .list_provider_profiles(&home, client)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.is_active)
+        .unwrap()
+        .id;
+    let config = home.join("config.json");
+    let mut host: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    host["gateway"]["enabled"] = false.into();
+    fs::write(&config, serde_json::to_vec(&host).unwrap()).unwrap();
+    engine
+        .save_provider_with_entry(
+            &home,
+            client,
+            &current,
+            "fixture-staged",
+            Some(connections::ProfileEntry {
+                id: Some(&a),
+                name: Some("A edited"),
+            }),
+        )
+        .unwrap();
+    let verify = |binding: &connections::vault::GatewayCredential, candidate: &str| {
+        if binding.generation == "active-revision" && candidate == key {
+            Ok(())
+        } else {
+            Err(WorkbenchError::precondition("stale credential"))
+        }
+    };
+    let balance = |id: Option<&str>, url: &str| c.gateway_balance(&engine, &home, id, url, verify);
+    assert!(balance(None, endpoint).unwrap().is_none());
+    // Without an in-process route the native Official profile can still
+    // explicitly query a saved account.
+    assert!(engine
+        .profile_balance_credential(&home, client, Some(&b), endpoint)
+        .unwrap()
+        .is_some_and(|row| row.key() == "fixture-b"));
+    let pointer = c
+        .publish_antigravity_profile("provider", &current, key, false, GatewayPublication::Switch)
+        .unwrap();
+    let mut route = c.gateway_pointer().unwrap().unwrap();
+    route.generation = "active-revision".into();
+    let raw = serde_json::to_vec(&route).unwrap();
+    fs::write(&pointer, &raw).unwrap();
+    let before = vault.0.lock().unwrap().clone();
+    let actual = balance(None, endpoint).unwrap().unwrap();
+    assert!(actual.key() == key);
+    assert_eq!(
+        balance(Some(&a), endpoint).unwrap().unwrap().identity(),
+        actual.identity()
+    );
+    assert!(balance(Some(&b), endpoint).unwrap().is_none());
+    assert!(balance(Some(&a), "https://other.example/balance")
+        .unwrap()
+        .is_none());
+    assert_eq!(fs::read(&pointer).unwrap(), raw);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap(),
+        host
+    );
+    assert!(*vault.0.lock().unwrap() == before);
+    for (field, value) in [
+        ("generation", "other"),
+        ("gatewayUrl", "https://other.example"),
+        ("wireProtocol", "genai"),
+        ("slot", "other"),
+    ] {
+        let mut drift = serde_json::to_value(&route).unwrap();
+        drift[field] = value.into();
+        fs::write(&pointer, serde_json::to_vec(&drift).unwrap()).unwrap();
+        assert!(balance(None, endpoint).is_err(), "{field}");
+    }
+    fs::write(&pointer, &raw).unwrap();
+    let mut official = route.clone();
+    official.slot = "official".into();
+    assert!(c
+        .gateway_balance(&engine, &home, None, endpoint, |_, _| {
+            fs::write(&pointer, serde_json::to_vec(&official).unwrap()).unwrap();
+            Ok(())
+        })
+        .is_err());
+    assert!(balance(Some(&b), endpoint)
+        .unwrap()
+        .is_some_and(|row| row.key() == "fixture-b"));
+    assert!(balance(Some(&a), endpoint)
+        .unwrap()
+        .is_some_and(|row| row.key() == "fixture-staged"));
+    fs::write(&pointer, &raw).unwrap();
+    engine.delete_provider_profile(&home, client, &a).unwrap();
+    assert!(balance(None, endpoint).unwrap().is_none());
+}
+
+#[test]
+fn gateway_account_status_follows_the_verified_pointer_and_rechecks_identity() {
+    use connections::PortalProbeContext::{Official, Ready, Unavailable};
+    struct NoKeys;
+    impl CredentialVault for NoKeys {
+        fn get(&self, _: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+            panic!("official account must not read keys")
+        }
+        fn put(&self, _: &str, _: &[u8]) -> Result<(), ConnectionError> {
+            panic!("read-only account")
+        }
+        fn remove(&self, _: &str) -> Result<(), ConnectionError> {
+            panic!("read-only account")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let c = coordinator(dir.path());
+    let home = dir.path().join("config");
+    fs::create_dir(&home).unwrap();
+    let vault = TestVault::default();
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into(), "other.example".into()]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let engine = c.connection_engine(&policy, &vault);
+    let current = profile("https://gateway.example");
+    let key = "fixture-active";
+    let selection = Selection::Provider(&current, key);
+    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
+    engine
+        .confirm_portal_gateway(
+            &home,
+            connections::ProfileChoice {
+                selection,
+                entry: Some(connections::ProfileEntry {
+                    id: None,
+                    name: Some("active"),
+                }),
+            },
+            &preview.confirmation,
+            &|| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+    let urls = [
+        "https://gateway.example/balance",
+        "https://gateway.example/v1/models",
+        "https://gateway.example:444/v1/models",
+        "https://other.example/v1/models",
+    ];
+    let read = |generation: &str| {
+        c.gateway_probe(&engine, &home, &urls, |binding, candidate| {
+            if candidate == key && binding.generation == generation {
+                Ok(())
+            } else {
+                Err(WorkbenchError::precondition("changed"))
+            }
+        })
+    };
+    assert!(matches!(read("first").unwrap(), Unavailable));
+    let pointer = c
+        .publish_antigravity_profile("provider", &current, key, false, GatewayPublication::Switch)
+        .unwrap();
+    let mut route = c.gateway_pointer().unwrap().unwrap();
+    route.generation = "first".into();
+    fs::write(&pointer, serde_json::to_vec(&route).unwrap()).unwrap();
+    let before = vault.0.lock().unwrap().clone();
+    let Ready(first) = read("first").unwrap() else {
+        panic!("missing protected key")
+    };
+    assert!(first.key() == key);
+    assert!(first.permits_endpoint(urls[0]) && first.permits_endpoint(urls[1]));
+    assert!(!first.permits_endpoint(urls[2]) && !first.permits_endpoint(urls[3]));
+    assert!(matches!(
+        c.gateway_probe(&engine, &home, &urls[2..], |_, _| Ok(()))
+            .unwrap(),
+        Unavailable
+    ));
+    assert!(read("second").is_err());
+    route.generation = "second".into();
+    fs::write(&pointer, serde_json::to_vec(&route).unwrap()).unwrap();
+    let Ready(second) = read("second").unwrap() else {
+        panic!("missing new identity")
+    };
+    assert_ne!(first.identity(), second.identity());
+    route.slot = "official".into();
+    assert!(c
+        .gateway_probe(&engine, &home, &urls, |_, _| {
+            fs::write(&pointer, serde_json::to_vec(&route).unwrap()).unwrap();
+            Ok(())
+        })
+        .is_err());
+    assert!(matches!(
+        c.gateway_probe(
+            &c.connection_engine(&policy, &NoKeys),
+            &home,
+            &urls,
+            |_, _| panic!("official")
+        )
+        .unwrap(),
+        Official
+    ));
+    assert!(*vault.0.lock().unwrap() == before);
+}
+
+#[test]
 fn gateway_key_recovery_must_not_activate_a_hot_switched_official_session() {
     let dir = tempfile::tempdir().unwrap();
     let c = coordinator(dir.path());

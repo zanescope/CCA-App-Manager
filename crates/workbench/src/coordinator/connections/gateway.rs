@@ -135,6 +135,63 @@ impl OperationCoordinator {
         Ok(rows)
     }
 
+    pub(super) fn gateway_balance(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        home: &Path,
+        profile_id: Option<&str>,
+        endpoint_url: &str,
+        verify: impl FnOnce(&GatewayCredential, &str) -> Result<(), WorkbenchError>,
+    ) -> Result<Option<::connections::PortalProbeCredential>, WorkbenchError> {
+        // A missing or damaged pointer cannot authorize an implicit lookup of
+        // the first library row. Only an explicit Official selection can.
+        let Some(route) = self.gateway_pointer()? else {
+            return Ok(None);
+        };
+        let slot = match route.slot.as_str() {
+            "provider" => Slot::Provider,
+            "official" => Slot::Official,
+            _ => return Err(changed()),
+        };
+        let result = engine.antigravity_gateway_balance(
+            home,
+            profile_id,
+            endpoint_url,
+            slot,
+            |profile, key| verify(&gateway_binding(&route, profile)?, key),
+        )?;
+        if self.gateway_pointer()?.as_ref() != Some(&route) {
+            return Err(changed());
+        }
+        Ok(result)
+    }
+
+    pub(super) fn gateway_probe(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        home: &Path,
+        endpoints: &[&str],
+        verify: impl FnOnce(&GatewayCredential, &str) -> Result<(), WorkbenchError>,
+    ) -> Result<::connections::PortalProbeContext, WorkbenchError> {
+        let Some(route) = self.gateway_pointer()? else {
+            return Ok(::connections::PortalProbeContext::Unavailable);
+        };
+        let slot = match route.slot.as_str() {
+            "provider" => Slot::Provider,
+            "official" => Slot::Official,
+            _ => return Err(changed()),
+        };
+        let binding = tx_engine::sha256_hex(&serde_json::to_vec(&route)?);
+        let result =
+            engine.antigravity_gateway_probe(home, endpoints, slot, &binding, |profile, key| {
+                verify(&gateway_binding(&route, profile)?, key)
+            })?;
+        if self.gateway_pointer()?.as_ref() != Some(&route) {
+            return Err(changed());
+        }
+        Ok(result)
+    }
+
     pub(super) fn clear_gateway_mirror(
         &self,
         vault: &dyn CredentialVault,

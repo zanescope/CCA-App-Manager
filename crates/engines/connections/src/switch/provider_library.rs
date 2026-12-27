@@ -62,6 +62,13 @@ struct ProviderLibrary {
     pending_edit: Option<(String, String)>,
 }
 
+struct LibrarySnapshot {
+    active: Active,
+    library: ProviderLibrary,
+    slot: Option<Slot>,
+    applied: Option<Saved>,
+}
+
 impl ProviderLibrary {
     // Older saved slots can still point at a key that was edited in the library.
     // Only reconcile an identical profile, never guess by host or list order.
@@ -229,11 +236,28 @@ impl<'a> ConnectionEngine<'a> {
     ) -> std::result::Result<Vec<SavedConnectionProfile>, E> {
         let scope = Scope::new(self.shared, home, Client::Antigravity)?;
         let _guard = self.acquire_read_lock(&scope)?;
+        let view = self.gateway_snapshot(&scope, Slot::Provider, verify)?;
+        self.profile_rows(&scope, &view.active, &view.library, view.applied.as_ref())
+            .map_err(E::from)
+    }
+
+    // Both callers hold the original shared home lock. Never reacquire it or
+    // use a staged library entry as the credential of the running gateway.
+    fn gateway_snapshot<E: From<ConnectionError>>(
+        &self,
+        scope: &Scope,
+        slot: Slot,
+        verify: impl FnOnce(&ProviderProfile, &str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<LibrarySnapshot, E> {
         scope.require_other_idle()?;
-        self.require_readable_library(&scope)?;
+        self.require_readable_library(scope)?;
         let active = scope.active()?;
-        let library = self.provider_library(&scope)?;
-        let applied = self.authorized_gateway_profile(&scope, &active, Some(&library))?;
+        let library = self.provider_library(scope)?;
+        let applied = if slot == Slot::Provider {
+            self.authorized_gateway_profile(scope, &active, Some(&library))?
+        } else {
+            None
+        };
         if let Some(saved) = &applied {
             verify(&saved.profile, &saved.key)?;
             let files = scope.read_profiles()?;
@@ -244,8 +268,12 @@ impl<'a> ConnectionEngine<'a> {
                 profiles::validate_official(Client::Antigravity, &files).map_err(Error::from)?;
             }
         }
-        self.profile_rows(&scope, &active, &library, applied.as_ref())
-            .map_err(E::from)
+        Ok(LibrarySnapshot {
+            active,
+            library,
+            slot: Some(slot),
+            applied,
+        })
     }
 
     fn profile_rows(
@@ -399,14 +427,6 @@ impl<'a> ConnectionEngine<'a> {
             .endpoints
             .validated_import_endpoint(endpoint_url)?
             .origin();
-        let eligible = |profile: &ProviderProfile, key: &str| {
-            !key.trim().is_empty()
-                && !key.chars().any(char::is_control)
-                && self
-                    .endpoints
-                    .validated_endpoint(&profile.base_url)
-                    .is_ok_and(|base| base.origin() == origin)
-        };
         let scope = Scope::new(self.shared, home, client)?;
         let _lock = self.acquire_read_lock(&scope)?;
         scope.require_other_idle()?;
@@ -416,6 +436,119 @@ impl<'a> ConnectionEngine<'a> {
         // Resolve exactly the list shown to the user. A legacy saved gateway can
         // appear there as profile-imported without publishing a library or switching.
         let library = self.provider_library(&scope)?;
+        self.balance_from_snapshot(
+            &scope,
+            profile_id,
+            endpoint_url,
+            origin,
+            LibrarySnapshot {
+                active,
+                library,
+                slot,
+                applied,
+            },
+        )
+    }
+
+    pub fn antigravity_gateway_balance<E: From<ConnectionError>>(
+        &self,
+        home: &Path,
+        profile_id: Option<&str>,
+        endpoint_url: &str,
+        slot: Slot,
+        verify: impl FnOnce(&ProviderProfile, &str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<PortalProbeCredential>, E> {
+        let origin = self
+            .endpoints
+            .validated_import_endpoint(endpoint_url)?
+            .origin();
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        let view = self.gateway_snapshot(&scope, slot, verify)?;
+        self.balance_from_snapshot(&scope, profile_id, endpoint_url, origin, view)
+            .map_err(E::from)
+    }
+
+    /// Account status is tied to the running gateway. It must never pick an
+    /// eligible library row on Official or consult the staged credential.
+    pub fn antigravity_gateway_probe<E: From<ConnectionError>>(
+        &self,
+        home: &Path,
+        endpoint_urls: &[&str],
+        slot: Slot,
+        binding: &str,
+        verify: impl FnOnce(&ProviderProfile, &str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<PortalProbeContext, E> {
+        use PortalProbeContext::{Official, Ready, Unavailable};
+        if endpoint_urls.is_empty() {
+            return Ok(Unavailable);
+        }
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        if slot == Slot::Official {
+            scope.require_other_idle()?;
+            self.require_readable_library(&scope)?;
+            return Ok(Official);
+        }
+        let view = self.gateway_snapshot(&scope, slot, verify)?;
+        let Some(saved) = view.applied else {
+            return Ok(Unavailable);
+        };
+        let Ok(provider) = self
+            .endpoints
+            .validated_import_endpoint(&saved.profile.base_url)
+        else {
+            return Ok(Unavailable);
+        };
+        let permitted: Vec<String> = endpoint_urls
+            .iter()
+            .copied()
+            .filter(|url| {
+                self.endpoints
+                    .validated_import_endpoint(url)
+                    .is_ok_and(|candidate| candidate.origin() == provider.origin())
+            })
+            .map(str::to_owned)
+            .collect();
+        if permitted.is_empty() {
+            return Ok(Unavailable);
+        }
+        let identity = digest(&(
+            &scope.id,
+            &view.active.provider,
+            binding,
+            &saved.key,
+            &permitted,
+        ))?;
+        Ok(Ready(PortalProbeCredential::new(
+            Zeroizing::new(saved.key.clone()),
+            identity,
+            permitted,
+        )))
+    }
+
+    fn balance_from_snapshot(
+        &self,
+        scope: &Scope,
+        profile_id: Option<&str>,
+        endpoint_url: &str,
+        origin: url::Origin,
+        view: LibrarySnapshot,
+    ) -> Result<Option<PortalProbeCredential>> {
+        let LibrarySnapshot {
+            active,
+            library,
+            slot,
+            applied,
+        } = view;
+        let eligible = |profile: &ProviderProfile, key: &str| {
+            !key.trim().is_empty()
+                && !key.chars().any(char::is_control)
+                && self
+                    .endpoints
+                    .validated_endpoint(&profile.base_url)
+                    .is_ok_and(|base| base.origin() == origin)
+        };
         let (id, profile, key, revision) = match (slot, applied.as_ref()) {
             (Some(Slot::Provider), Some(saved)) => {
                 // Editing a live row replaces its library key immediately. Only the

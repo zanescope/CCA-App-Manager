@@ -556,11 +556,18 @@ impl OperationCoordinator {
             ::connections::require_local_desktop_configuration()?;
         }
         let home = self.connection_home(client)?;
-        Ok(self.connection_engine(policy, vault).portal_probe_context(
-            &home,
-            client,
-            endpoint_urls,
-        )?)
+        let engine = self.connection_engine(policy, vault);
+        if client == Client::Antigravity
+            && self.antigravity_route_mirror
+            && vault.is_system_vault()
+            && (self.uses_protected_gateway(vault)?
+                || (self.active_root("antigravity").is_none() && self.gateway_pointer()?.is_some()))
+        {
+            return self.gateway_probe(&engine, &home, endpoint_urls, |binding, key| {
+                self.check_gateway_key(binding, key)
+            });
+        }
+        Ok(engine.portal_probe_context(&home, client, endpoint_urls)?)
     }
 
     pub fn preview_connection_switch(
@@ -643,9 +650,23 @@ impl OperationCoordinator {
             ::connections::require_local_desktop_configuration()?;
         }
         let home = self.connection_home(client)?;
-        Ok(self
-            .connection_engine(policy, vault)
-            .profile_balance_credential(&home, client, profile_id, endpoint_url)?)
+        let engine = self.connection_engine(policy, vault);
+        if client == Client::Antigravity && self.antigravity_route_mirror && vault.is_system_vault()
+        {
+            // The compiled in-process helper has no scan inventory. It can
+            // only request a bound published route, never name another row.
+            let helper = profile_id.is_none() && self.active_root("antigravity").is_none();
+            if helper || self.uses_protected_gateway(vault)? {
+                return self.gateway_balance(
+                    &engine,
+                    &home,
+                    profile_id,
+                    endpoint_url,
+                    |binding, key| self.check_gateway_key(binding, key),
+                );
+            }
+        }
+        Ok(engine.profile_balance_credential(&home, client, profile_id, endpoint_url)?)
     }
 
     pub fn connection_profile_key(
