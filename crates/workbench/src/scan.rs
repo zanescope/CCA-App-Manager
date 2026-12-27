@@ -759,6 +759,21 @@ fn scan_results_inner(
         tracks::preference(coordinator, "codex", requested).as_deref(),
         !pending_recovery_keys.is_empty(),
     );
+    // Selection moves the chosen copy into the active slot. Keep the original
+    // identities for WAL recovery, including the formerly active installation.
+    let other_targets = std::iter::once(&antigravity)
+        .chain(&other_antigravity)
+        .filter(|copy| copy.detected && copy.install_kind.starts_with("windows-"))
+        .filter_map(|copy| {
+            scan_target(
+                "antigravity",
+                copy.install_root.as_deref(),
+                copy.asar_path.as_deref(),
+                None,
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
     let mut antigravity_install_options = tracks::select_antigravity(
         &mut antigravity,
         other_antigravity,
@@ -884,7 +899,14 @@ fn scan_results_inner(
             .into_iter()
             .chain(persisted_claude_targets)
             .chain(originally_detected_codex)
-            .chain(originally_detected_claude_official),
+            .chain(originally_detected_claude_official)
+            .chain(other_targets)
+            .chain(macos::inactive_targets("codex", &codex_install_options))
+            .chain(macos::inactive_targets("claude", &claude_install_options))
+            .chain(macos::inactive_targets(
+                "antigravity",
+                &antigravity_install_options,
+            )),
         originally_detected_msix_root
             .into_iter()
             .chain(discovered_codex_store_roots)
@@ -1122,6 +1144,73 @@ pub fn save_scan_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_antigravity_inventory_retains_nonselected_asar_and_plugin_only_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let guard = crate::path_guard::PathGuard::empty();
+        guard.allow_root(&base).unwrap();
+        let coordinator = crate::coordinator::OperationCoordinator::new(
+            tx_engine::SharedStateRoot::with_base_dir(base.join("state")),
+            guard,
+            crate::audit_store::AuditStore::open(base.join("audit.jsonl")),
+            "fixture",
+        );
+        let empty = serde_json::json!({
+            "detected":false,"installKind":"not-found","hasBackup":false,"cliDetected":false,
+            "portableRecommended":false,"hasStaleApiKeyHelper":false,"cacheDirsFound":0,"notes":[]
+        });
+        let copy = |kind: &str, root: &Path| -> AntigravityInstallation {
+            std::fs::create_dir_all(root.join("resources")).unwrap();
+            let asar = root.join("resources/app.asar");
+            let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+            builder.with_package_version("antigravity", "2.38.0");
+            builder.write_to_disk(&asar).unwrap();
+            serde_json::from_value(serde_json::json!({
+                "detected":true,"installKind":kind,"installRoot":root,
+                "asarPath":asar,"hasBackup":false,"cacheDirsFound":0,"notes":[]
+            }))
+            .unwrap()
+        };
+        let user = base.join("Programs/Antigravity");
+        let system = base.join("Program Files/Antigravity");
+        let mut report = scan_results_inner(
+            &coordinator,
+            false,
+            false,
+            serde_json::from_value(empty.clone()).unwrap(),
+            serde_json::from_value(empty).unwrap(),
+            copy("windows-user", &user),
+            vec![copy("windows-system", &system)],
+            Some(("antigravity", "windows-system")),
+            Some(Vec::new()),
+            Some(Vec::new()),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.antigravity_install_options.len(), 2);
+        coordinator
+            .require_active_root("antigravity", &system)
+            .unwrap();
+        assert!(coordinator
+            .path_guard
+            .installation_by_asar("antigravity", &user.join("resources/app.asar"))
+            .is_ok());
+        assert!(coordinator
+            .require_active_root("antigravity", &user)
+            .is_err());
+        assert!(!base.join("state").exists());
+        report.antigravity.has_backup = true;
+        report.antigravity.portal_installed = true;
+        report.antigravity.localized = false;
+        let capabilities = capabilities::for_scan(&report);
+        let ag = capabilities
+            .iter()
+            .find(|c| c.app == crate::TargetApp::Antigravity)
+            .unwrap();
+        assert!(ag.can_restore && !ag.can_disable_language);
+    }
+
     #[test]
     fn startup_and_manual_scans_are_read_only_until_the_user_records_a_summary() {
         let base = std::env::temp_dir().join(format!(

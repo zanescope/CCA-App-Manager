@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import * as ipc from "../../src/shared/ipc";
 import { ProcessCloseController, ProcessCloseSource } from "../../src/app/ProcessCloseController";
 import { ClientLanguageAction, languageMenu } from "../../src/features/localization/ClientActions";
+import { ClientLocalizationCard } from "../../src/features/localization/ClientLocalizationCard";
 import { ClientDialogs } from "../../src/features/localization/ClientDialogs";
 import { localizationAction } from "../../src/features/localization/clientMetadata";
 import { useLocalization } from "../../src/features/localization/useLocalization";
@@ -52,6 +53,37 @@ test("only the descriptor matching this installation and version can govern its 
   expect(current.localizationHint).toBe("只读");
   const other = { ...restricted, installRoot: "C:/other" };
   expect(localizationAction("codex", { ...scan, capabilities: [other] }, {}).canBackup).toBe(true);
+});
+
+test.each([true, false])("a plugin-only copy exposes full restore without disabling language, sidebar=%s", async sidebar => {
+  const next = {
+    ...scan, codex: { ...scanned, localized: false },
+    capabilities: [{ ...capability, canDisableLanguage: false }],
+  };
+  ipc.restoreCodexLocalization.mockResolvedValue({ localeDetail: "restored" });
+  function PluginOnly() {
+    const actions = useLocalization({ onStatus, refreshAll: refresh });
+    const language = localizationAction("codex", next, actions);
+    if (!sidebar) return <ClientLocalizationCard client="codex" actions={actions} scan={next} stepState="active" />;
+    return <>
+      <ClientLanguageAction client="codex" actions={actions} switching={false} language={language} done={false} sidebar />
+      {languageMenu(language, false).map(item => <button key={item.id} onClick={item.onSelect}>{item.label}</button>)}
+    </>;
+  }
+  await act(async () => root.render(<PluginOnly />));
+  const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.includes(label));
+  expect(button("一键汉化")).toBeTruthy();
+  expect(button("关闭汉化")).toBeFalsy();
+  if (!sidebar) {
+    const menu = node.querySelector('[aria-label="更多汉化操作"]');
+    expect(menu).toBeTruthy();
+    await act(async () => menu.click());
+  }
+  expect(button("完整还原")).toBeTruthy();
+  expect(button("重新汉化")).toBeFalsy();
+  await act(async () => button("完整还原").click());
+  expect(ipc.restoreCodexLocalization).toHaveBeenCalledExactlyOnceWith(path);
+  expect(localizationAction("codex", { ...next, capabilities: [] }, {}).canRestore).toBe(true);
 });
 
 test.each([true, false])("disable language preserves the installed plugin and full restore remains reachable, sidebar=%s", async sidebar => {

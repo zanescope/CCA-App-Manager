@@ -142,7 +142,7 @@ export function localizationTarget(client: ClientKey, scan: AllAppsScanReport | 
     detected, installRoot, asarPath, autoPortable, hasBackup, isLocalized, canBackup,
     capability,
     canLocalize: capability ? capability.localizationRoute !== "unavailable" : detected && Boolean(autoPortable ? installRoot : asarPath),
-    canRestore: capability?.canRestore ?? (canBackup && hasBackup && isLocalized),
+    canRestore: capability?.canRestore ?? (canBackup && hasBackup && (isLocalized || Boolean(info?.portalInstalled))),
   };
 }
 

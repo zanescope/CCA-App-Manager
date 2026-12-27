@@ -54,8 +54,8 @@ export function ClientLocalizationCard({
       ]
     : [];
 
+  const moreItems = [...languageMenu(language, switching), ...packMenuItem];
   if (stepState === "done") {
-    const doneMoreItems = [...languageMenu(language, switching), ...packMenuItem];
 
     return (
       <section
@@ -73,11 +73,11 @@ export function ClientLocalizationCard({
           </div>
           <div className="step-inline-actions">
             {primary}
-            {doneMoreItems.length > 0 && (
+            {moreItems.length > 0 && (
               <StepMoreMenu
                 ariaLabel="更多汉化操作"
                 onOpenChange={setMenuOpen}
-                items={doneMoreItems}
+                items={moreItems}
               />
             )}
           </div>
@@ -103,6 +103,8 @@ export function ClientLocalizationCard({
             <span className="step-summary">完成第 1 步后可用</span>
           ) : backupPending ? (
             <span className="step-summary">校验备份中…</span>
+          ) : hasBackup && language.canRestore ? (
+            <span className="step-summary">已安装配置插件，已保留原版备份</span>
           ) : hasBackup ? (
             <span className="step-summary">当前为原版，已保留备份</span>
           ) : autoPortable ? (
@@ -115,11 +117,11 @@ export function ClientLocalizationCard({
         {detected && (
           <div className="step-inline-actions">
             {primary}
-            {packMenuItem.length > 0 && (
+            {moreItems.length > 0 && (
               <StepMoreMenu
                 ariaLabel="更多汉化操作"
                 onOpenChange={setMenuOpen}
-                items={packMenuItem}
+                items={moreItems}
               />
             )}
           </div>

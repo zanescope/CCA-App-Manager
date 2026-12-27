@@ -55,6 +55,7 @@ struct Installation<'a> {
     copies: usize,
     backup: bool,
     localized: bool,
+    portal_installed: bool,
 }
 
 impl Installation<'_> {
@@ -113,7 +114,7 @@ impl Installation<'_> {
             None
         };
         let can_backup = localization_route == LocalizationRoute::InPlace;
-        let can_restore = can_backup && self.backup && self.localized;
+        let can_restore = can_backup && self.backup && (self.localized || self.portal_installed);
         ClientCapabilityDescriptor {
             app: self.app,
             install_root: self.root.map(str::to_owned),
@@ -124,7 +125,7 @@ impl Installation<'_> {
             launch_route,
             can_backup,
             can_restore,
-            can_disable_language: can_restore,
+            can_disable_language: can_restore && self.localized,
             can_prepare_runtime: self.app == TargetApp::Claude && rooted && self.has_main,
             supports_in_process_plugin: plugin_reason.is_none(),
             plugin_reason: plugin_reason.map(str::to_owned),
@@ -158,6 +159,7 @@ pub(super) fn claude(
         copies: options.len(),
         backup: app.has_backup,
         localized: app.localized,
+        portal_installed: app.portal_installed,
     }
     .describe()
 }
@@ -180,6 +182,7 @@ pub(super) fn for_scan(report: &AllAppsScanReport) -> Vec<ClientCapabilityDescri
             copies: report.codex_install_options.len(),
             backup: codex.has_backup,
             localized: codex.localized,
+            portal_installed: codex.portal_installed,
         }
         .describe(),
         claude(&report.os, &report.claude, &report.claude_install_options),
@@ -197,6 +200,7 @@ pub(super) fn for_scan(report: &AllAppsScanReport) -> Vec<ClientCapabilityDescri
             copies: report.antigravity_install_options.len(),
             backup: ag.has_backup,
             localized: ag.localized,
+            portal_installed: ag.portal_installed,
         }
         .describe(),
     ]
@@ -222,6 +226,7 @@ mod tests {
             copies: 1,
             backup: false,
             localized: false,
+            portal_installed: false,
         };
         assert_eq!(
             copy.describe().localization_route,

@@ -60,11 +60,12 @@ export function ClientLaunchButton({ client, actions, switching, launch, title, 
 
 export function languageMenu(language: LanguageAction, switching: boolean): StepMoreMenuItem[] {
   if (!language.canRestore) return [];
-  const items: StepMoreMenuItem[] = [{
+  const items: StepMoreMenuItem[] = [];
+  if (language.isLocalized) items.push({
     id: "relocalize", label: language.missingPack ? "选择词库" : "重新汉化", description: language.localizationHint,
     disabled: switching || !language.canLocalize, onSelect: language.runLocalize,
-  }];
-  if (language.canKeepPlugin) items.push({
+  });
+  if (language.canKeepPlugin || !language.isLocalized) items.push({
     id: "restore-stock", label: "完整还原（同时移除配置插件）",
     disabled: switching, onSelect: language.restoreAll,
   });

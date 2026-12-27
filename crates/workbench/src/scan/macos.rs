@@ -63,6 +63,51 @@ pub(crate) fn discover(client: &str) -> Result<Installation, WorkbenchError> {
     discover_in(client, &locations()?)
 }
 
+/// Unregistration only needs proof of absence. A second surviving copy does
+/// not make that question ambiguous, unlike choosing an installer handoff.
+pub(crate) fn all_absent(client: &str) -> Result<bool, WorkbenchError> {
+    all_absent_in(client, &locations()?)
+}
+
+fn all_absent_in(client: &str, dirs: &[PathBuf]) -> Result<bool, WorkbenchError> {
+    if identity(client).is_none() {
+        return Err(WorkbenchError::precondition("无法核对应用标识。"));
+    }
+    for (_, root) in candidates(client, dirs) {
+        if inspect_at(client, dirs, Some(&root))?.1.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Only options from the structural bundle scan are registered. This never
+/// grants installer approval; discover_selected still verifies the seal.
+pub(super) fn inactive_targets<'a>(
+    client: &'static str,
+    options: &'a [ClaudeInstallOption],
+) -> impl Iterator<Item = super::InstallTargetFiles> + 'a {
+    options
+        .iter()
+        .filter(|option| !option.active && option.install_kind == "macos-app")
+        .map(move |option| {
+            let root = PathBuf::from(&option.install_root);
+            let resources = root.join("Contents/Resources");
+            let ion = resources.join("ion-dist.asar");
+            super::InstallTargetFiles {
+                app: client.into(),
+                install_root: root,
+                primary_asar: resources.join("app.asar"),
+                secondary_asar: (client == "claude"
+                    && ion.is_file()
+                    && !fs_guard::is_symlink_or_reparse(&ion).unwrap_or(true))
+                .then_some(ion),
+                exe_path: None,
+                explicit_app_version: None,
+            }
+        })
+}
+
 fn locations() -> Result<[PathBuf; 2], WorkbenchError> {
     let user = directories::UserDirs::new()
         .ok_or_else(|| WorkbenchError::precondition("无法确认个人应用程序目录。"))?;
@@ -346,6 +391,37 @@ mod tests {
             Some("2.38")
         );
         assert!(discover_in("codex", &dirs).is_err());
+    }
+
+    #[test]
+    fn review_multiple_survivors_keep_the_product_registered_and_archives_recoverable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let dirs = [
+            base.join("system/Applications"),
+            base.join("user/Applications"),
+        ];
+        for (client, name) in [
+            ("codex", "Codex"),
+            ("claude", "Claude"),
+            ("antigravity", "Antigravity"),
+        ] {
+            assert!(all_absent_in(client, &dirs).unwrap());
+            for dir in &dirs {
+                let root = dir.join(format!("{name}.app"));
+                bundle(&root, identity(client).unwrap(), name, "2.38.0", true);
+                if client == "claude" {
+                    fs::write(root.join("Contents/Resources/ion-dist.asar"), b"secondary").unwrap();
+                }
+            }
+            assert!(!all_absent_in(client, &dirs).unwrap());
+            assert!(inspect_in(client, &dirs).is_err());
+            let options = options_in(client, &dirs, None);
+            let other = inactive_targets(client, &options).collect::<Vec<_>>();
+            assert_eq!(other.len(), 1);
+            assert_eq!(other[0].install_root, dirs[1].join(format!("{name}.app")));
+            assert_eq!(other[0].secondary_asar.is_some(), client == "claude");
+        }
     }
 
     #[test]
