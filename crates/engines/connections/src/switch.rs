@@ -1398,10 +1398,7 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &id, "connection-recover")?;
-        if scope.has_thread_sync()? && !scope.has_pending()? {
-            history::settle_thread(&scope.home, &scope.dir)?;
-        }
-        scope.require_other_idle()?;
+        scope.settle_thread_if_idle()?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             self.settle_library(&scope, None)?;
             return Ok(scope.active()?.slot);

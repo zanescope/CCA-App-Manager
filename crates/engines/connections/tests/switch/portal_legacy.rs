@@ -230,6 +230,44 @@ fn codex_live_recovery_settles_interrupted_thread_before_returning_the_active_sl
         .unwrap()
         .write_all(late)
         .unwrap();
+    // A legacy or copied state tree can contain another owner's marker at the
+    // same time. No caller may reconcile the rollout before checking that gate.
+    let untouched = fs::read(&path).unwrap();
+    let receipt = fs::read(&marker).unwrap();
+    for blocking in [
+        root.join("active-shared-tx.json"),
+        dir.join("pending.json"),
+        dir.join("library-publish.json"),
+    ] {
+        fs::write(&blocking, b"foreign").unwrap();
+        for live in [true, false] {
+            let result = if live {
+                f.engine().recover_codex_live(&f.home, None)
+            } else {
+                f.engine().recover(&f.home, Client::Codex, &|| Ok(()))
+            };
+            assert!(matches!(result, Err(ConnectionError::Pending)), "{result:?}");
+            assert_eq!(fs::read(&path).unwrap(), untouched);
+            assert_eq!(fs::read(&marker).unwrap(), receipt);
+            assert_eq!(fs::read(&blocking).unwrap(), b"foreign");
+            f.check_thread(id, "cca_managed", "one");
+        }
+        fs::remove_file(blocking).unwrap();
+    }
+    let orphan = root.join("tx/foreign-writer");
+    fs::create_dir_all(&orphan).unwrap();
+    for live in [true, false] {
+        let result = if live {
+            f.engine().recover_codex_live(&f.home, None)
+        } else {
+            f.engine().recover(&f.home, Client::Codex, &|| Ok(()))
+        };
+        assert!(matches!(result, Err(ConnectionError::Pending)), "{result:?}");
+        assert_eq!(fs::read(&path).unwrap(), untouched);
+        assert_eq!(fs::read(&marker).unwrap(), receipt);
+        assert!(orphan.is_dir());
+    }
+    fs::remove_dir(orphan).unwrap();
     for _ in 0..2 {
         assert_eq!(
             f.engine().recover_codex_live(&f.home, None).unwrap(),

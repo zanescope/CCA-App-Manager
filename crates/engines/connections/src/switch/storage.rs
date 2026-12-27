@@ -201,8 +201,28 @@ impl Scope {
         Ok(read(&self.home.join(rel))?.map(Zeroizing::new))
     }
     pub fn require_other_idle(&self) -> Result<()> {
-        if self.has_thread_sync()?
-            || safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?
+        if self.has_thread_sync()? {
+            return Err(Error::Pending);
+        }
+        self.require_outer_idle()
+    }
+
+    // Both recovery entry points already hold the profile lock. A legacy
+    // thread step cannot decide the rollout while another writer is pending.
+    pub fn settle_thread_if_idle(&self) -> Result<()> {
+        if !self.has_thread_sync()? {
+            return self.require_outer_idle();
+        }
+        if self.has_pending()? || safe(&self.publication_path())?.try_exists()? {
+            return Err(Error::Pending);
+        }
+        self.require_outer_idle()?;
+        history::settle_thread(&self.home, &self.dir)?;
+        self.require_other_idle()
+    }
+
+    fn require_outer_idle(&self) -> Result<()> {
+        if safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?
             || !tx_engine::discover_pending_journals_readonly(&self.outer)?.is_empty()
         {
             return Err(Error::Pending);
