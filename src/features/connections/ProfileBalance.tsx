@@ -1,3 +1,4 @@
+import type { ProfileAmount } from "../../shared/ipc/generated";
 import { balanceText, useBalanceRequest } from "../../shared/BalanceReadout";
 import { useEffect, useRef, useState } from "react";
 import { queryProfileBalance } from "../../shared/ipc";
@@ -20,11 +21,12 @@ export function ProfileBalance({
 }) {
   const [cooling, setCooling] = useState(false);
   const cooldown = useRef<number | undefined>(undefined);
-  const { snapshot, read, clear } = useBalanceRequest<number>(
+  const { snapshot, read, clear } = useBalanceRequest<ProfileAmount>(
     JSON.stringify([client, id, masked]),
     async manual => {
       const value = await (manual ? queryProfileBalance(client, id, true) : queryProfileBalance(client, id));
-      return typeof value === "number" && Number.isFinite(value) ? value : null;
+      if (typeof value === "number") return Number.isFinite(value) ? value : null;
+      return value && Number.isFinite(value.amountUsd) ? value : null;
     },
     { retainOnFailure: true },
   );

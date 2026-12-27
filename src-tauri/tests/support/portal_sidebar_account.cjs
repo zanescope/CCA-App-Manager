@@ -98,6 +98,11 @@ function view() {
   forbidAmount = '';
   reply(last('privacy'), { hidden: false });
   assert.match(output.textContent, /73.25.*余额偏低/); assert.equal(button.hidden, true);
+  refresh.click(); reply(last('refresh'), { ...live, balanceCny:null, balanceUsd:-2.25 });
+  assert.doesNotMatch(output.textContent, /2\.25/);
+  reply(last('privacy'), {hidden:false});
+  assert.match(output.textContent, /USD -2\.25/);
+  assert.doesNotMatch(output.textContent, /[¥￥]|偏低/);
   refresh.click(); reply(last('refresh'), invalid); assert.equal(button.hidden, false);
   button.click(); deliver(checkNavigation(), { _meta: { 'cca/statusPage': 'dispatched' } });
   reply(pulse(1000), { hidden: true }); assert.equal(button.hidden, true);
@@ -301,6 +306,12 @@ async function stdio() {
     peerReply = { ...live, hidden: true };
     assert.deepEqual(await read('refresh'), { ...live, hidden: true, balanceCny: null, lowBalance: false });
     assert.equal(operations.at(-1), 'REFRESH');
+    peerReply = { ...live, balanceCny: null, balanceUsd: -3.75 };
+    assert.deepEqual(await read('read'), { ...peerReply, lowBalance: false });
+    peerReply = { ...live, balanceUsd: 21.5 };
+    assert.equal(await read('read'), null);
+    peerReply = { ...live, balanceCny: null, balanceUsd: 99, hidden: true };
+    assert.deepEqual(await read('read'), { ...live, balanceCny: null, lowBalance: false, hidden: true });
     peerReply = { ...invalid, hidden: true };
     assert.deepEqual(await read('read'), peerReply);
     peerReply = { ...live, other: 'do-not-export' }; assert.equal(await read('read'), null);

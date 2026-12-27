@@ -17,11 +17,14 @@ function intent(args) {
 function projection(raw, privacy) {
   if (!raw || typeof raw.hidden !== 'boolean') return null;
   if (privacy) return validPrivacy(raw) ? { hidden: raw.hidden } : null;
-  const { mode, balanceCny, lowBalance, hidden, homepageAvailable } = raw;
-  if (Object.keys(raw).length !== 5 || !['official', 'direct', 'live', 'invalidKey'].includes(mode) ||
+  const { mode, balanceCny, balanceUsd, lowBalance, hidden, homepageAvailable } = raw;
+  const dollars = Object.hasOwn(raw, 'balanceUsd');
+  if (dollars && (balanceCny !== null || !Number.isFinite(balanceUsd))) return null;
+  if (Object.keys(raw).length !== (dollars ? 6 : 5) || !['official', 'direct', 'live', 'invalidKey'].includes(mode) ||
       typeof lowBalance !== 'boolean' || typeof homepageAvailable !== 'boolean' ||
       (balanceCny !== null && !Number.isFinite(balanceCny))) return null;
   return {
+    ...(!hidden && mode === 'live' && dollars && { balanceUsd }),
     mode, balanceCny: !hidden && mode === 'live' ? balanceCny : null,
     lowBalance: !hidden && mode === 'live' && balanceCny !== null && lowBalance,
     hidden, homepageAvailable: mode === 'invalidKey' && homepageAvailable,

@@ -194,8 +194,9 @@ async fn local_portal_status<R: Runtime>(
     };
     let mut status =
         commands::read_portal_account(target.client, intent, view.app_handle(), &services).await?;
-    if hidden || privacy.sidebar_hidden() {
+    if hidden || privacy.sidebar_hidden() || privacy.read().unwrap_or(true) {
         status.balance_cny = None;
+        status.balance_usd = None;
         status.low_balance = false;
     }
     Ok(status)

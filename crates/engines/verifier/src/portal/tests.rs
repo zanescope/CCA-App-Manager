@@ -369,7 +369,7 @@ async fn even_a_redirect_to_a_valid_same_origin_balance_is_never_followed() {
 }
 
 #[test]
-fn currency_is_preserved_for_plugin_balances_only() {
+fn currency_is_preserved_for_plugin_balances() {
     let input = br#"{"currency":"USD","balance":-2.7}"#;
     assert_ne!(
         parse_payload(
@@ -408,7 +408,8 @@ fn unsupported_units_billing_limits_error_documents_and_empty_models_are_inconcl
     }
     for body in [
         r#"{"balance":10}"#,
-        r#"{"balance":10,"currency":"USD"}"#,
+        r#"{"balance":10,"currency":"EUR"}"#,
+        r#"{"balance":10,"currency":"usd"}"#,
         r#"{"currency":"CNY","hard_limit_usd":10}"#,
         r#"{"currency":"CNY","balance":"123.45"}"#,
         r#"{"currency":"CNY","balance":1e400}"#,
@@ -516,4 +517,37 @@ async fn overall_timeout_covers_a_server_that_never_completes_tls() {
     .await
     .expect("the bounded request must finish");
     assert_eq!(result, PortalProbeResult::Unavailable);
+}
+
+#[test]
+fn workbench_balance_keeps_dollar_units_and_rejects_numeric_key_echoes() {
+    for kind in [
+        PortalProbeKind::Balance,
+        PortalProbeKind::PluginBalance {
+            client: "codex",
+            reason: "manual",
+        },
+    ] {
+        for (amount, key) in [(-2.5, "-2.5"), (0.0, "0"), (3.25, "3.25")] {
+            let data = format!(r#"{{"data":{{"currency":"USD","balance":{amount}}}}}"#);
+            assert_eq!(
+                parse_payload(data.as_bytes(), FAKE_KEY, kind),
+                PortalProbeResult::BalanceUsd { amount_usd: amount }
+            );
+            assert_eq!(
+                parse_payload(data.as_bytes(), key, kind),
+                PortalProbeResult::Unavailable
+            );
+        }
+        for invalid in [
+            r#"{"currency":"USD","balance":"1"}"#,
+            r#"{"currency":"USD","balance":5,"success":false}"#,
+            r#"{"currency":"EUR","balance":1}"#,
+        ] {
+            assert_eq!(
+                parse_payload(invalid.as_bytes(), FAKE_KEY, kind),
+                PortalProbeResult::Unavailable
+            );
+        }
+    }
 }

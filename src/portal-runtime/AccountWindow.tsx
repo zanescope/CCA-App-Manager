@@ -11,7 +11,7 @@ export function AccountWindow({ context, hidden }: { context: LocalPortalContext
       const next = await localPortal.status(manual);
       if (!current()) return null;
       const masked = hidden || (next?.mode === "live" && await readPrivacy());
-      return { masked, status: next && masked ? { ...next, balanceCny: null, lowBalance: false } : next };
+      return { masked, status: next && masked ? { ...next, balanceCny: null, balanceUsd: undefined, lowBalance: false } : next };
     },
   );
   const { status, masked } = snapshot?.value ?? { status: null, masked: true };

@@ -575,3 +575,57 @@ fn manual_balance_rechecks_the_route_and_privacy_after_the_probe() {
         });
     }
 }
+
+#[test]
+fn dollars_are_projected_as_dollars_in_both_profile_and_live_status_without_a_yuan_threshold() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(
+        policy(),
+        [
+            Outcome::BalanceUsd { amount_usd: -2.75 },
+            Outcome::BalanceUsd { amount_usd: 0.0 },
+        ],
+    );
+    let (_app, view) = f.with_portal_account(flavor(), Some(upstream.account));
+    let save = |name: &str, key: &str, id: &Value| {
+        let mut selection = selection("gateway.fixture.test");
+        selection["apiKey"] = json!(key);
+        selection["profileName"] = json!(name);
+        selection["profileId"] = id.clone();
+        let ticket = invoke(
+            &view,
+            "stage_connection_provider",
+            json!({"client":"codex","selection":selection}),
+        )
+        .unwrap();
+        invoke(
+            &view,
+            "save_connection_provider",
+            json!({"client":"codex","confirmation":ticket["confirmation"]}),
+        )
+        .unwrap()["savedProfileId"]
+            .clone()
+    };
+    let query = |id: &Value, manual: bool| {
+        invoke(
+            &view,
+            "query_profile_balance",
+            json!({"client":"codex","profileId":id,"forceRefresh":manual}),
+        )
+        .unwrap()
+    };
+    let id = save("A", KEY, &Value::Null);
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":false})).unwrap();
+    assert_eq!(query(&id, false), json!({"amountUsd":-2.75}));
+    assert_eq!(query(&id, false), json!({"amountUsd":-2.75}));
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":true})).unwrap();
+    assert!(query(&id, false).is_null());
+    invoke(&view, "set_privacy_mode", json!({"privacyMode":false})).unwrap();
+    select_provider(&view, KEY);
+    let status = get(&view, false);
+    assert_eq!(status["mode"], "live");
+    assert_eq!(status["balanceUsd"], 0.0);
+    assert!(status["balanceCny"].is_null());
+    assert_eq!(status["lowBalance"], false);
+    assert_calls(&upstream.calls, &[Kind::Balance, Kind::Balance]);
+}

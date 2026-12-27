@@ -9,7 +9,7 @@ use cca_app_manager_lib::{
     },
     flavor::BuildFlavor,
     portal::PortalClient,
-    portal_account::PortalAccountStatus,
+    portal_account::{PortalAccountStatus, ProfileAmount},
 };
 use heck::ToLowerCamelCase;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type};
@@ -268,6 +268,7 @@ pub fn generated() -> String {
         PendingConnectionImport,
         PortalClient,
         PortalAccountStatus,
+        ProfileAmount,
         ConnectionClient,
         ConnectionSlot,
         SwitchPreview,

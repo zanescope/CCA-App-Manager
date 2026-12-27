@@ -421,11 +421,7 @@ fn parse_payload(bytes: &[u8], key: &str, kind: PortalProbeKind) -> PortalProbeR
         PortalProbeKind::Balance | PortalProbeKind::PluginBalance { .. } => {
             let data = json.get("data").unwrap_or(&json);
             let currency = data.get("currency").and_then(Value::as_str);
-            if signals_error(data)
-                || !(currency == Some("CNY")
-                    || (currency == Some("USD")
-                        && matches!(kind, PortalProbeKind::PluginBalance { .. })))
-            {
+            if signals_error(data) || !matches!(currency, Some("CNY" | "USD")) {
                 return PortalProbeResult::Unavailable;
             }
             match data.get("balance").and_then(Value::as_f64) {

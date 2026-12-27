@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { PortalAccountStatus } from "./ipc/generated";
+import type { PortalAccountStatus, ProfileAmount } from "./ipc/generated";
 
 const currency = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY" });
 
@@ -52,14 +52,17 @@ export function useBalanceRequest<T>(
 }
 
 type Surface =
-  | { kind: "profile"; amount: number | null; failed: boolean }
+  | { kind: "profile"; amount: ProfileAmount | null; failed: boolean }
   | { kind: "portal" | "window"; status: PortalAccountStatus | null };
 
 export function balanceText(surface: Surface, hidden: boolean, reading: boolean): string {
   if (surface.kind === "profile") {
     if (hidden) return "余额已隐藏";
     const { amount, failed } = surface;
-    if (amount !== null && Number.isFinite(amount)) return (failed ? "上次 ¥" : "余额 ¥") + amount.toFixed(2);
+    const prefix = failed ? "上次 " : "余额 ";
+    if (typeof amount === "number" && Number.isFinite(amount)) return prefix + "¥" + amount.toFixed(2);
+    if (typeof amount === "object" && amount && Number.isFinite(amount.amountUsd))
+      return prefix + "USD " + amount.amountUsd.toFixed(2);
     return failed ? "余额查询失败" : "余额查询中…";
   }
   if (reading) return "正在查询服务商状态…";
@@ -68,6 +71,10 @@ export function balanceText(surface: Surface, hidden: boolean, reading: boolean)
   if (kind === "portal" && status?.mode === "invalidKey") return "服务商密钥未生效";
   if (status?.mode !== "live") return "余额查询失败";
   if (hidden) return "余额已隐藏";
+  if (status.balanceUsd !== undefined) {
+    if (status.balanceCny !== null || !Number.isFinite(status.balanceUsd)) return "余额查询失败";
+    return (kind === "portal" ? "实时余额 " : "") + "USD " + status.balanceUsd.toFixed(2);
+  }
   if (typeof status.balanceCny !== "number" || !Number.isFinite(status.balanceCny)) return "余额查询失败";
   return (kind === "portal" ? "实时余额 " : "") +
     currency.format(status.balanceCny) + (status.lowBalance ? "（余额较低）" : "");

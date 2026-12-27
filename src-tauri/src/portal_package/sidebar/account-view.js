@@ -134,7 +134,8 @@
         refresh.hidden = false;
         if (pendingBalance && message.id === pendingBalance.confirmation) {
           if (!privacyHidden && time < validUntil) {
-            output.textContent = '余额 ' + currency.format(pendingBalance.amount) + (pendingBalance.low ? '（余额偏低）' : '');
+            const text = pendingBalance.usd ? 'USD ' + pendingBalance.amount.toFixed(2) : currency.format(pendingBalance.amount);
+            output.textContent = '余额 ' + text + (pendingBalance.low ? '（余额偏低）' : '');
           }
           pendingBalance = undefined;
         } else if (pendingBalance) {
@@ -159,9 +160,12 @@
       }
       if (result.mode === 'live') {
         if (privacyHidden || result.hidden) output.textContent = '已隐藏余额。';
-        else if (Number.isFinite(result.balanceCny)) {
+        else if (Number.isFinite(result.balanceUsd) ? result.balanceCny === null :
+                 result.balanceUsd === undefined && Number.isFinite(result.balanceCny)) {
           // Only a heartbeat sent after this result arrived may publish its amount.
-          pendingBalance = { amount: result.balanceCny, low: result.lowBalance };
+          pendingBalance = result.balanceCny === null
+            ? { amount: result.balanceUsd, usd: true, low: false }
+            : { amount: result.balanceCny, usd: false, low: result.lowBalance };
           if (privacyId === undefined) checkPrivacy();
         }
       }

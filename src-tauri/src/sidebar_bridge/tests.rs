@@ -13,6 +13,7 @@ fn live() -> PortalAccountStatus {
         mode: PortalAccountMode::Live,
         key_status: Some(crate::portal_account::PortalKeyStatus::Valid),
         balance_cny: Some(3.25),
+        balance_usd: None,
         low_balance: true,
         homepage_label: Some("fixture private label".into()),
     }
@@ -535,4 +536,20 @@ fn macos_sidebar_publishes_on_first_launch_and_restart() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!socket.exists());
+}
+
+#[test]
+fn dollar_projection_omits_amount_when_private_and_never_copies_the_yuan_warning() {
+    let mut status = live();
+    status.balance_cny = None;
+    status.balance_usd = Some(-3.25);
+    let visible = serde_json::to_value(Projection::new(&status, false)).unwrap();
+    assert_eq!(visible["balanceUsd"], -3.25);
+    assert_eq!(visible["lowBalance"], false);
+    assert!(visible["balanceCny"].is_null());
+    let hidden = serde_json::to_value(Projection::new(&status, true)).unwrap();
+    assert!(hidden.get("balanceUsd").is_none());
+    status.balance_cny = Some(2.);
+    let ambiguous = serde_json::to_value(Projection::new(&status, false)).unwrap();
+    assert!(ambiguous["balanceCny"].is_null() && ambiguous.get("balanceUsd").is_none());
 }

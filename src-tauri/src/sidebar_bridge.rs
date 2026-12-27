@@ -49,6 +49,8 @@ const MAX_FRAME: usize = 120;
 struct Projection {
     mode: PortalAccountMode,
     balance_cny: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_usd: Option<f64>,
     low_balance: bool,
     hidden: bool,
     homepage_available: bool,
@@ -59,8 +61,16 @@ impl Projection {
         let live = status.mode == PortalAccountMode::Live && !hidden;
         Self {
             mode: status.mode,
-            balance_cny: status.balance_cny.filter(|n| live && n.is_finite()),
-            low_balance: live && status.low_balance,
+            balance_cny: status
+                .balance_cny
+                .filter(|n| live && n.is_finite() && status.balance_usd.is_none()),
+            balance_usd: status
+                .balance_usd
+                .filter(|n| live && n.is_finite() && status.balance_cny.is_none()),
+            low_balance: live
+                && status.balance_usd.is_none()
+                && status.balance_cny.is_some_and(f64::is_finite)
+                && status.low_balance,
             hidden,
             homepage_available: status.mode == PortalAccountMode::InvalidKey
                 && status.homepage_label.is_some(),

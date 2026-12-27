@@ -114,7 +114,13 @@ pub fn maybe_run_cli_helper(args: impl IntoIterator<Item = OsString>) -> Option<
                     ))
                     .ok()
                     .flatten()?;
-                Some(json!({"identity":identity, "amountCny":amount}))
+                use crate::portal_account::ProfileAmount;
+                Some(match amount {
+                    Some(ProfileAmount::Usd { amount_usd }) => {
+                        json!({"identity":identity,"currency":"USD","amount":amount_usd})
+                    }
+                    _ => json!({"identity":identity, "amountCny":amount}),
+                })
             })();
             Some(if writeln!(io::stdout(), "{}", json!(snapshot)).is_ok() {
                 0

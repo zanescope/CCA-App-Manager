@@ -299,7 +299,7 @@ export type PendingTransactionSummary = { app: string, installRoot: string, txId
 
 export type PortalAccountMode = "official" | "direct" | "live" | "invalidKey";
 
-export type PortalAccountStatus = { mode: PortalAccountMode, keyStatus?: PortalKeyStatus, balanceCny: number | null, lowBalance: boolean, homepageLabel: string | null, };
+export type PortalAccountStatus = { mode: PortalAccountMode, keyStatus?: PortalKeyStatus, balanceCny: number | null, balanceUsd?: number, lowBalance: boolean, homepageLabel: string | null, };
 
 export type PortalAction = { "kind": "open_url", id: string, label: string, url: string, } | { "kind": "manager_deep_link", id: string, label: string, };
 
@@ -330,6 +330,8 @@ export type ProbeUsage = { inputTokens: number, outputTokens: number | null, cac
 export type ProbeVerdict = "observed" | "mismatch" | "inconclusive";
 
 export type ProcessCheckReport = { app: string, runningProcesses: Array<string>, blocking: boolean, guidance: string, };
+
+export type ProfileAmount = number | { amountUsd: number, };
 
 export type ProviderProfile = { base_url: string, model: string, sonnet_model: string | null, opus_model: string | null, haiku_model: string | null, subagent_model: string | null, wire_protocol?: string | null, };
 
@@ -495,7 +497,7 @@ export interface IpcCommands {
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
   preview_deep_clean: { args: { app: TargetApp; cleanSelection: DeepCleanSelection }; result: DeepCleanPlan };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
-  query_profile_balance: { args: { client: PortalClient; profileId: string; forceRefresh?: boolean | null }; result: number | null };
+  query_profile_balance: { args: { client: PortalClient; profileId: string; forceRefresh?: boolean | null }; result: ProfileAmount | null };
   queue_cc_switch_import: { args: { provider: CcSwitchProvider }; result: null };
   reconcile_client_compatibility: { args: { forceSync?: boolean | null; autoRestore?: boolean | null; syncEnabled?: boolean | null; mirrorPrefix?: string | null }; result: CompatibilityReport };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };

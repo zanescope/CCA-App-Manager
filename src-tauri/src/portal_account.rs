@@ -29,6 +29,18 @@ pub enum PortalKeyStatus {
     Invalid,
 }
 
+/// Existing CNY callers receive a number. Other currencies have an
+/// explicit unit so old clients cannot present USD as yuan.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, TS)]
+#[serde(untagged)]
+pub enum ProfileAmount {
+    Cny(f64),
+    Usd {
+        #[serde(rename = "amountUsd")]
+        amount_usd: f64,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PortalAccountStatus {
@@ -37,6 +49,9 @@ pub struct PortalAccountStatus {
     #[ts(optional)]
     pub key_status: Option<PortalKeyStatus>,
     pub balance_cny: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub balance_usd: Option<f64>,
     pub low_balance: bool,
     pub homepage_label: Option<String>,
 }
@@ -108,7 +123,7 @@ struct Reading {
 #[derive(Default)]
 struct SavedBalance {
     attempted: Option<Instant>,
-    last_success: Option<f64>,
+    last_success: Option<ProfileAmount>,
 }
 
 impl SavedBalance {
@@ -118,7 +133,7 @@ impl SavedBalance {
         })
     }
 
-    fn record(&mut self, result: Option<f64>, at: Instant) {
+    fn record(&mut self, result: Option<ProfileAmount>, at: Instant) {
         self.attempted = Some(at);
         self.last_success = result.or(self.last_success);
     }
@@ -178,7 +193,7 @@ impl PortalAccount {
         key: &str,
         kind: PortalProbeKind,
         identity: String,
-    ) -> Option<(String, Option<f64>)> {
+    ) -> Option<(String, Option<ProfileAmount>)> {
         let result = (self.probe)(url, key, kind).await;
         // Withhold the cache identity when access is denied. A restricted
         // balance endpoint alone does not prove the gateway key is invalid.
@@ -188,9 +203,14 @@ impl PortalAccount {
         Some((identity, Self::profile_amount(result)))
     }
 
-    fn profile_amount(result: PortalProbeResult) -> Option<f64> {
+    fn profile_amount(result: PortalProbeResult) -> Option<ProfileAmount> {
         match result {
-            PortalProbeResult::Balance { amount_cny } if amount_cny.is_finite() => Some(amount_cny),
+            PortalProbeResult::Balance { amount_cny } if amount_cny.is_finite() => {
+                Some(ProfileAmount::Cny(amount_cny))
+            }
+            PortalProbeResult::BalanceUsd { amount_usd } if amount_usd.is_finite() => {
+                Some(ProfileAmount::Usd { amount_usd })
+            }
             _ => None,
         }
     }
@@ -200,7 +220,7 @@ impl PortalAccount {
         url: &str,
         manual: bool,
         resolve: impl Fn() -> Option<PortalProbeCredential>,
-    ) -> Option<(String, Option<f64>)> {
+    ) -> Option<(String, Option<ProfileAmount>)> {
         let requested = Instant::now();
         // The first lookup and a returning probe's consent check can race for
         // the same home lock before either knows the other's identity. Queue only
@@ -256,6 +276,7 @@ impl PortalAccount {
                 _ => None,
             },
             balance_cny: None,
+            balance_usd: None,
             low_balance: false,
             homepage_label: if mode == PortalAccountMode::InvalidKey {
                 self.policy.homepage.as_ref().map(|home| home.label.clone())
@@ -364,7 +385,11 @@ impl PortalAccount {
             )
             .await
             {
-                PortalProbeResult::Balance { amount_cny } => {
+                PortalProbeResult::BalanceUsd { amount_usd } if amount_usd.is_finite() => {
+                    reading.status = self.status(PortalAccountMode::Live);
+                    reading.status.balance_usd = Some(amount_usd);
+                }
+                PortalProbeResult::Balance { amount_cny } if amount_cny.is_finite() => {
                     reading.status = self.status(PortalAccountMode::Live);
                     reading.status.balance_cny = Some(amount_cny);
                     reading.status.low_balance = amount_cny < balance.low_cny;
@@ -464,7 +489,14 @@ mod tests {
             (PortalProbeResult::Unavailable, Some(("saved".into(), None))),
             (
                 PortalProbeResult::Balance { amount_cny: 0.0 },
-                Some(("saved".into(), Some(0.0))),
+                Some(("saved".into(), Some(ProfileAmount::Cny(0.0)))),
+            ),
+            (
+                PortalProbeResult::BalanceUsd { amount_usd: -1.0 },
+                Some((
+                    "saved".into(),
+                    Some(ProfileAmount::Usd { amount_usd: -1.0 }),
+                )),
             ),
         ] {
             let account = PortalAccount::new(Default::default(), move |_, _, _| {
@@ -492,11 +524,21 @@ mod tests {
         assert!(!cached.should_query(false, later));
         assert!(!cached.should_query(true, now + Duration::from_millis(4999)));
         assert!(cached.should_query(true, now + Duration::from_secs(5)));
-        cached.record(Some(0.0), now + Duration::from_secs(5));
+        cached.record(Some(ProfileAmount::Cny(0.0)), now + Duration::from_secs(5));
         assert!(!cached.should_query(true, now)); // queued before the first result
         assert!(!cached.should_query(false, later));
         cached.record(None, later);
-        assert_eq!(cached.last_success, Some(0.0));
+        assert_eq!(cached.last_success, Some(ProfileAmount::Cny(0.0)));
+        assert_eq!(
+            serde_json::to_value(cached.last_success).unwrap(),
+            serde_json::json!(0.0)
+        );
+        cached.record(Some(ProfileAmount::Usd { amount_usd: -1.25 }), later);
+        cached.record(None, later);
+        assert_eq!(
+            serde_json::to_value(cached.last_success).unwrap(),
+            serde_json::json!({"amountUsd":-1.25})
+        );
         assert!(!cached.should_query(true, later));
     }
 

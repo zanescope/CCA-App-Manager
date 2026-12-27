@@ -39,7 +39,7 @@ use crate::coordinator::{
 };
 use crate::flavor::{BuildFlavor, PortalPresentation};
 use crate::portal::{self, Destination, PortalClient, PortalDesktop};
-use crate::portal_account::{PortalAccountMode, PortalAccountStatus, Read};
+use crate::portal_account::{PortalAccountMode, PortalAccountStatus, ProfileAmount, Read};
 use crate::process_guard::{
     check_app_processes as run_process_check, CloseAppProcessesReport, ProcessCheckReport,
 };
@@ -1797,7 +1797,7 @@ pub async fn query_profile_balance(
     privacy: State<'_, workbench::PrivacyMode>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
-) -> IpcResult<Option<f64>> {
+) -> IpcResult<Option<ProfileAmount>> {
     let snapshot = read_profile_balance(
         client,
         ProfileBalanceRead::Workbench {
@@ -1819,7 +1819,7 @@ pub(crate) async fn profile_balance_snapshot(
     privacy: &workbench::PrivacyMode,
     state: &AppState,
     connections: &ConnectionIpcState,
-) -> IpcResult<Option<(String, Option<f64>)>> {
+) -> IpcResult<Option<(String, Option<ProfileAmount>)>> {
     read_profile_balance(
         client,
         ProfileBalanceRead::Plugin { reason },
@@ -1843,7 +1843,7 @@ async fn read_profile_balance(
     privacy: &workbench::PrivacyMode,
     state: &AppState,
     connections: &ConnectionIpcState,
-) -> IpcResult<Option<(String, Option<f64>)>> {
+) -> IpcResult<Option<(String, Option<ProfileAmount>)>> {
     portal::enabled_portal(&connections.flavor, client).ok_or_else(portal::unavailable)?;
     let account = &connections.account;
     let Some(balance) = &account.policy.balance else {
