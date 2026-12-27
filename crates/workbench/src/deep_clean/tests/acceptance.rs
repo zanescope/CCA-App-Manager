@@ -1110,3 +1110,43 @@ fn l4_checks_only_the_selected_package_profiles_without_promoting_them_to_deleti
     assert!(safety::lock_targets(&coord, &dirs, &original, "msix-connection").is_err());
     assert_eq!(fs::read(marker(&home)).unwrap(), b"recover");
 }
+
+#[test]
+fn l4_custom_claude_home_is_guarded_without_granting_additional_deletion_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let data = dirs.home_dir.as_ref().unwrap().join(".claude");
+    let nested = data.join("company");
+    seed(&nested.join("settings.json"), b"{}");
+    let plan = coord.preview_deep_clean_with_deps(
+        TargetApp::Claude,
+        &DeepCleanSelection {
+            include_l4_user_data: true,
+            confirm_l4_data_loss: true,
+            ..selection()
+        },
+        &dirs,
+        &FakeBackend::default(),
+        &StaticProbe(vec![]),
+    );
+    let tracked = safety::profile_targets_in(&dirs, &plan.items, Some(&nested)).unwrap();
+    assert!(tracked.contains(&nested));
+    assert!(!plan
+        .items
+        .iter()
+        .any(|item| item.will_remove && Path::new(&item.target) == nested));
+    let outside = tmp.path().join("unrelated");
+    assert!(
+        !safety::profile_targets_in(&dirs, &plan.items, Some(&outside))
+            .unwrap()
+            .contains(&outside)
+    );
+    let (_, state) = coord.shared_state.install_dir_for(&nested).unwrap();
+    assert!(!state.exists());
+    seed(
+        &state.join("connection-claude-code/pending.json"),
+        b"pending",
+    );
+    assert!(safety::check_pending_connections(&state).is_err());
+}

@@ -82,6 +82,18 @@ fn profile_targets(
     dirs: &HostDirs,
     items: &[DeepCleanPlanItem],
 ) -> Result<Vec<PathBuf>, WorkbenchError> {
+    let configured = dirs
+        .from_system
+        .then(crate::coordinator::connections::claude_code_home)
+        .flatten();
+    profile_targets_in(dirs, items, configured.as_deref())
+}
+
+pub(super) fn profile_targets_in(
+    dirs: &HostDirs,
+    items: &[DeepCleanPlanItem],
+    configured: Option<&Path>,
+) -> Result<Vec<PathBuf>, WorkbenchError> {
     let mut targets = Vec::new();
     for item in items.iter().filter(|item| item.will_remove) {
         if item.category == DeepCleanCategory::L4UserData
@@ -119,10 +131,23 @@ fn profile_targets(
             }
         }
     }
+    // A CLAUDE_CONFIG_DIR nested inside a selected parent owns a separate
+    // physical lock and recovery ledger. Its presence never authorizes
+    // cleaning an additional directory.
+    if let Some(custom) = configured.filter(|home| home.is_absolute()) {
+        if targets
+            .iter()
+            .any(|root| path_contains_or_equals(root, custom))
+            && !targets.iter().any(|root| root == custom)
+        {
+            tx_engine::checked_path(custom)?;
+            targets.push(custom.to_path_buf());
+        }
+    }
     Ok(targets)
 }
 
-fn check_pending_connections(state: &Path) -> Result<(), WorkbenchError> {
+pub(super) fn check_pending_connections(state: &Path) -> Result<(), WorkbenchError> {
     use ::connections::{require_no_pending_switch, Client};
     if !tx_engine::checked_path(state)?.try_exists()? {
         return Ok(());
