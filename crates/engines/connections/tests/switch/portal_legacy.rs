@@ -195,6 +195,53 @@ fn portal_rotation_refuses_foreign_gateway_credentials_and_protocol_changes() {
 }
 
 #[test]
+fn codex_live_recovery_settles_interrupted_thread_before_returning_the_active_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let id = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+    let path = f
+        .rollout("sessions/one.jsonl", id, "openai")
+        .canonicalize()
+        .unwrap();
+    let db = f.db();
+    db.execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES(?1,'cca_managed','one',1,?2)",
+        params![id, path.to_str().unwrap()],
+    )
+    .unwrap();
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let dir = root.join("connection-codex");
+    fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("thread-sync.json");
+    fs::write(&marker,serde_json::to_vec(&serde_json::json!({
+        "version":1,"phase":"header","database":"state_5.sqlite","relative":"sessions/one.jsonl","tag":"history-test",
+        "change":{"id":id,"before":"\"openai\"","after":"\"cca_managed\""}
+    })).unwrap()).unwrap();
+    let late = b"{\"type\":\"message\",\"text\":\"new turn\"}\n";
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(late)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            f.engine().recover_codex_live(&f.home, None).unwrap(),
+            Slot::Official
+        );
+        assert!(!marker.exists());
+        connections::require_no_pending_switch(&root, Client::Codex).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"model_provider\":\"cca_managed\""));
+        assert!(bytes.ends_with(late));
+        f.check_thread(id, "cca_managed", "one");
+    }
+}
+
+#[test]
 fn interrupted_single_thread_reconciles_the_header_without_losing_later_turns() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
