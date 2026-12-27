@@ -378,6 +378,62 @@ test("Claude managed picker discovers once, isolates group edits and switches id
     await app.discover(creds());
     assert.equal(view(second),second);
   });
+  await t.test("overlapping discovery preserves each caller's model preferences", async () => {
+    const app = start(), a = creds(), b = creds();
+    b.models = [{name:"claude-opus-5-6", labelOverride:"My choice"}];
+    const expected = structuredClone(b.models);
+    await Promise.all([app.discover(a), app.discover(b)]);
+    assert.equal(a.models[0].name, "gpt-6.3-astra");
+    assert.deepEqual(b.models[0], expected[0]);
+  });
+  await t.test("native edits on the first observed model list remain authoritative", async () => {
+    const app = start();
+    const current = creds(), original = current.models;
+    await app.discover(current);
+    original[0].labelOverride = "Changed in Desktop";
+    const config = {models:{list:original}};
+    assert.equal(app.settings(config, {managesProviderRouting:true}), config);
+    await app.discover({provider:"subscription"});
+    const native = {model:"gemini-4-carbon",env:{ANTHROPIC_BASE_URL:host,ANTHROPIC_API_KEY:"primary"}};
+    assert.equal(app.options(native), native);
+    assert.equal(app.probeModels(current.models), current.models);
+  });
+  await t.test("older published lists retain their health-check scope and never become saved capability overrides", async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const extra = [{id:"gpt-6-mini", reasoning_efforts:["low","medium","high"]}];
+    const schema = 'behavesAs:z.enum(["claude-sonnet-5"]),maxEffort:z.enum(["low","medium","high"])';
+    const app = start(null,extra,schema), a = creds(), b = creds();
+    await app.discover(a);
+    await app.discover(b);
+    assert.equal(app.probeModels(a.models).some(row => row.name === "gemini-4-carbon"), false);
+    assert.equal(a.models.find(row => row.name === "gpt-6-mini").maxEffort, "high");
+    extra[0].reasoning_efforts = ["low"];
+    now += 300000;
+    await app.discover(a);
+    assert.equal(a.models.find(row => row.name === "gpt-6-mini").maxEffort, "low");
+  });
+  await t.test("rediscovery preserves a native edit to its current display list", async () => {
+    const app = start(), input = creds();
+    await app.discover(input);
+    input.models[0].labelOverride = "Native choice";
+    await app.discover(input);
+    assert.equal(input.models[0].labelOverride, "Native choice");
+  });
+  await t.test("a pending discovery cannot overwrite a subscription or a replaced model preference", async () => {
+    for (const replace of [
+      input => { input.provider = "subscription"; },
+      input => { input.models = [{name:"claude-opus-5-6"}]; },
+      input => { input.models[0].labelOverride = "new selection"; },
+    ]) {
+      const app = start(), input = creds();
+      const pending = app.discover(input);
+      replace(input);
+      const expected = structuredClone(input);
+      await pending;
+      assert.deepEqual(input, expected);
+    }
+  });
   // Native health checks use the primary key, even after adding more groups.
   assert.deepEqual(next.probeModels(d.models).map(row=>row.name),c.models.map(row=>row.name));
   const other = [{name:"gemini-4-carbon"}];
@@ -576,6 +632,76 @@ test("Claude managed picker discovers once, isolates group edits and switches id
     now+=300000;
     await app.discover(initial);
     assert.equal(key(),"secondary");
+  });
+  await t.test("TTL ownership changes do not reclassify an already running SDK query", async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const from = "gemini-4-carbon", to = "gemini-4-helium";
+    const extra = [{id:to, context_window:128000}];
+    let phase;
+    const app = start(() => phase, extra), input = creds();
+    await app.discover(input);
+    const messages = [{role:"user", content:"fixture"}];
+    const bound = app.options({model:from, env, effort:"medium", resume:"session", messages});
+    assert.equal(bound.env.ANTHROPIC_AUTH_TOKEN, "secondary");
+    const old = {model:from, query:bound};
+    const opaque = {model:from, query:{}};
+    extra.push({id:from, context_window:128000});
+    now += 300000;
+    await app.discover(input);
+    const fresh = app.options({model:from, env, effort:"medium", resume:"another"});
+    assert.equal(fresh.env.ANTHROPIC_AUTH_TOKEN, "primary");
+    assert.equal(bound.env.ANTHROPIC_AUTH_TOKEN, "secondary");
+    const unchanged = {model:from, query:fresh};
+    const noPause = {ccaPause:()=>assert.fail("same binding must not pause")};
+    await app.switching(noPause, "another", unchanged, to);
+    assert.equal(unchanged.query, fresh);
+    await assert.rejects(app.switching(noPause, "session", {...old,isRunning:true}, to), /当前回复/);
+    await assert.rejects(app.switching({}, "session", old, to), /安全切换/);
+    let paused = 0;
+    for (const session of [old, opaque]) {
+      const deps = {ccaPause:async id => {
+        assert.equal(id, "session");
+        paused++;
+        session.query = null;
+      }};
+      await app.switching(deps, "session", session, to);
+      assert.equal(session.query, null);
+    }
+    assert.equal(paused, 2);
+    const resumed = app.options({model:to, env, effort:bound.effort, resume:bound.resume, messages:bound.messages});
+    assert.equal(resumed.env.ANTHROPIC_AUTH_TOKEN, "primary");
+    assert.equal(resumed.messages, messages);
+    assert.equal(resumed.resume, "session");
+    assert.equal(resumed.effort, "medium");
+    await app.switching(noPause, "session", {model:to,query:resumed}, from);
+    phase = "delisted";
+    now += 300000;
+    await app.discover(input);
+    const alsoSecondary = "gemini-4-hydrogen";
+    assert.equal(app.options({model:alsoSecondary,env}).env.ANTHROPIC_AUTH_TOKEN,"secondary");
+    // A separate old query is already on the destination key. Fresh catalog
+    // ownership of its source ID must not cause an unnecessary pause either.
+    for (const query of [{env:bound.env}, {options:bound}]) {
+      await app.switching(noPause, "parallel", {model:from,query}, alsoSecondary);
+    }
+  });
+  await t.test("TTL window changes compare the bound SDK window without ignoring smaller user caps", async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const from = "gpt-6-mini", to = "gpt-6-micro";
+    const extra = [{id:from, context_window:256000}, {id:to, context_window:128000}];
+    const app = start(null, extra), input = creds();
+    await app.discover(input);
+    const prior = {model:from,query:app.options({model:from, env})};
+    const restricted = {model:from,query:app.options({model:from, env:{...env,CLAUDE_CODE_MAX_CONTEXT_TOKENS:"32000"}})};
+    extra[0].context_window = 128000;
+    now += 300000;
+    await app.discover(input);
+    assert.equal(prior.query.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, "256000");
+    await app.switching({ccaPause:()=>assert.fail("effective window is unchanged")}, "small", restricted, to);
+    await app.switching({ccaPause:async()=>{prior.query=null;}}, "wide", prior, to);
+    assert.equal(prior.query, null);
   });
   for (const missing of ["primary","secondary"]) {
     await t.test("incomplete catalog never reassigns a key when missing "+missing,async()=>{

@@ -14,6 +14,13 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     {url:modelEndpoint,validationProtocol},brandName);
   const scope = token => ({token,baseUrl:origin,protocol:"messages"});
   let active, loading, generation=0;
+  // A refreshed directory is not evidence of what a live SDK process received.
+  // Associate the exact objects we issue with their launch settings. Do not add
+  // private metadata to SDK arguments or retain a retired credential here.
+  const issued = new WeakMap();
+  const published = new WeakMap();
+  const keyId = key => require("node:crypto").createHash("sha256").update(key).digest("hex");
+  const usesHandbackOverride = route => family(route?.model.name) === "gpt";
   function schemaBase() {
     // Inspect the field, independent of the Desktop version. Prefer declared
     // aliases. For free text, accept only the known example on behavesAs
@@ -94,21 +101,22 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       if (trusted() && active?.primary===primary && await matchesPrimary(primary)) return scope(primary);
     });
   }
-  async function load(creds) {
-    const primary = creds.apiKey;
+  async function load(primary) {
     if (!await matchesPrimary(primary)) return;
     const {routes,complete,groups} = await router.active(scope(primary));
     for (const [id,row] of routes) routes.set(id,capabilities(row));
     if (!await matchesPrimary(primary)) return;
-    const preferred = creds.models || [];
+    return {primary,routes,complete,grouped:groups.length>1};
+  }
+  function project({routes,grouped}, preferred) {
     const models = [], added = new Set();
-    for (const entry of preferred) {
+    for (const entry of preferred || []) {
       const match = routes.get(entry.name);
       if (match) { models.push({...match.model,...entry}); added.add(entry.name); }
-      else if (!routes.size && groups.length===1) models.push(entry);
+      else if (!routes.size && !grouped) models.push(entry);
     }
     for (const {model} of routes.values()) if (!added.has(model.name)) models.push(model);
-    return {primary,routes,models,complete,grouped:groups.length>1,original:creds.models};
+    return models;
   }
   async function discover(creds) {
     if (creds?.provider !== "gateway" || !pinned(creds.baseUrl) || !valid(creds.apiKey) || !profile()) {
@@ -127,6 +135,15 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     try {
       const before=generation;
       const primary=creds.apiKey;
+      const supplied=creds.models, baseUrl=creds.baseUrl;
+      // Desktop can alternate multiple copies of the same credentials. Only
+      // undo a projection we issued unchanged, never native preference edits.
+      const prior=published.get(supplied);
+      const reuse=prior && prior.owner===active?.owner && sameList(supplied,prior.display);
+      const input=reuse ? prior.original : supplied;
+      const original=Array.isArray(input) ? structuredClone(input) : input;
+      const unchanged=()=>creds.provider==="gateway" && creds.apiKey===primary &&
+        creds.baseUrl===baseUrl && creds.models===supplied && sameList(supplied,reuse ? prior.display : original);
       if (!await matchesPrimary(primary)) {
         if (generation===before && active?.primary===primary) {
           generation++;
@@ -134,30 +151,38 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
         }
         return;
       }
-      if (creds.apiKey!==primary || (generation!==before && loading?.primary!==primary)) return;
+      if (!unchanged() || (generation!==before && loading?.primary!==primary)) return;
       if (active?.primary !== creds.apiKey) active = undefined;
       // The router owns both success and failure TTLs. A second, permanent
       // cache here hid new models and kept revoked groups alive indefinitely.
-      const original = active && creds.models===active.models ? active.original : creds.models;
       if (loading?.primary !== creds.apiKey) {
         const id=++generation;
-        const snapshot = {...creds, models:original};
-        loading={id,primary:creds.apiKey,promise:load(snapshot).finally(()=>{
+        loading={id,primary,promise:load(primary).finally(()=>{
           if (id===generation) loading=undefined;
         })};
       }
       const {id,promise}=loading;
       const result=await promise;
-      if (id!==generation || result?.primary!==creds.apiKey) return;
+      if (id!==generation || result?.primary!==primary || !unchanged()) return;
+      // If Desktop hides its query's options, a changed or newly reappeared
+      // model can no longer prove that an older query has the current binding.
+      if (active && active.routes!==result.routes) {
+        for (const [name,route] of result.routes) {
+          const prior=active.routes.get(name);
+          if (!prior || prior.changed || prior.key!==route.key || prior.limit!==route.limit)
+            route.changed=true;
+        }
+      }
       // Desktop may rediscover a fresh copy while the SDK still holds the
       // first list. Only bind objects actually seen for this same profile.
-      if (!result.sources) {
-        result.sources = active && sameList(active.original,result.original)
-          ? active.sources : new WeakSet();
+      const sources=active && sameList(active.original,original) ? active.sources : new WeakSet();
+      if (Array.isArray(input)) sources.add(input);
+      const owner=active?.owner ?? {}, models=project(result,original);
+      if (models.length || result.grouped) {
+        published.set(models,{owner,original,display:structuredClone(models)});
+        creds.models=models;
       }
-      if (Array.isArray(original) && sameList(original,result.original)) result.sources.add(original);
-      active=result;
-      if (active.models.length || active.grouped) creds.models = active.models;
+      active={...result, owner, sources, original, models};
     } catch { /* preserve native discovery on failure */ }
   }
   function allows(id) {
@@ -209,11 +234,15 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
           return prefix+route.key+spaces;
         });
     }
-    if (route.limit) {
-      const userLimit = Number(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
-      env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(modelWindow(userLimit,route.limit));
-    }
-    return {...r,env};
+    const userLimit = Number(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS);
+    const limit = modelWindow(userLimit,route.limit);
+    if (route.limit) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(limit);
+    const next = {...r,env};
+    const binding = {keyId:keyId(route.key), userLimit, limit,
+      handback:usesHandbackOverride(route), explicit:r.env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK!=null};
+    issued.set(next,binding);
+    issued.set(env,binding);
+    return next;
   }
   async function switching(deps,id,s,to) {
     if (!active) return;
@@ -221,8 +250,11 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     if (s.model === to) return;
     const a = active.routes.get(bare(s.model)), b = target(bare(to));
     if (!s.query) return;
-    const usesHandbackOverride = route => family(route?.model.name) === "gpt";
-    if ((a || !active.grouped) && (a?.key ?? active.primary) === (b?.key ?? active.primary) && a?.limit === b?.limit &&
+    const bound=issued.get(s.query) || issued.get(s.query.env) || issued.get(s.query.options);
+    if (bound) {
+      if (bound.keyId===keyId(b?.key ?? active.primary) && bound.limit===modelWindow(bound.userLimit,b?.limit)
+          && (bound.explicit || bound.handback===usesHandbackOverride(b))) return;
+    } else if (!a?.changed && (a || !active.grouped) && (a?.key ?? active.primary) === (b?.key ?? active.primary) && a?.limit === b?.limit &&
         usesHandbackOverride(a) === usesHandbackOverride(b)) return;
     if (s.isRunning || s.modelInFlight || s.startLock || s.sendMutex?.pending) throw Error("请等当前回复结束后再切换模型。");
     if (typeof deps?.ccaPause!=="function") throw Error("当前客户端不支持安全切换，请新建会话。");
@@ -253,7 +285,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   // Desktop probes with the primary credential, preferring Haiku if present.
   // Do not let a model discovered on another key become its health check.
   function probeModels(models) {
-    if (!active || models !== active.models) return models;
+    if (!active || published.get(models)?.owner !== active.owner) return models;
     return models.filter(m => active.routes.get(m.name)?.key === active.primary);
   }
   // Code normally expands the overflow for catalogs of 26+ rows and promotes
