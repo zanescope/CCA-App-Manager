@@ -105,7 +105,7 @@ fn intent_file_path(lock: &TargetLockGuard) -> PathBuf {
     lock.install_state_dir().join("native-intent.json")
 }
 
-fn product_lock_anchor(shared: &SharedStateRoot, product_id: &str) -> PathBuf {
+pub(crate) fn product_lock_anchor(shared: &SharedStateRoot, product_id: &str) -> PathBuf {
     shared.base_dir().join("native-products").join(product_id)
 }
 

@@ -1068,6 +1068,114 @@ fn managed_uninstall_fixture(dir: &Path) -> (SharedStateRoot, installer::Managed
 }
 
 #[test]
+fn review_native_uninstall_releases_all_locks_and_rechecks_product_record_and_ownership() {
+    struct Wizard<'a> {
+        shared: &'a SharedStateRoot,
+        record: &'a installer::ManagedInstallRecord,
+        profile: &'a Path,
+        action: &'static str,
+        launched: std::cell::Cell<bool>,
+        unlocked: std::cell::Cell<bool>,
+    }
+    impl NativeInstallerDriver for Wizard<'_> {
+        fn query_installed_version(&self, id: &str) -> installer::Result<Option<String>> {
+            assert_eq!(id, "demo");
+            Ok((!self.launched.get() || self.action == "cancel")
+                .then(|| self.record.version.clone()))
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            panic!("never install during an uninstall")
+        }
+        fn run_uninstaller(&self, id: &str) -> installer::Result<NativeExecOutcome> {
+            assert_eq!(id, "demo");
+            assert!(!self.launched.replace(true));
+            let check = self.shared.acquire_ordered_locks(
+                &[self.record.install_root.clone(), self.profile.to_owned()],
+                "test",
+                "probe",
+                "probe",
+            );
+            self.unlocked.set(check.is_ok());
+            if self.action == "replace" {
+                let mut changed = self.record.clone();
+                changed.updated_at = "2026-12-27T00:00:00Z".into();
+                installer::upsert_managed_install(self.shared, changed)?;
+            }
+            if self.action == "new-data" {
+                fs::write(self.profile.join("new.json"), b"new")?;
+            }
+            Ok(NativeExecOutcome::Succeeded)
+        }
+    }
+    for action in ["cancel", "replace", "new-data", "removed"] {
+        let dir = fresh_temp_dir("native-wizard");
+        let (shared, mut record) = managed_uninstall_fixture(&dir);
+        installer::remove_managed_install(&shared, &record.install_id).unwrap();
+        record.install_root = shared.base_dir().join("native-products/demo");
+        record.install_method = InstallerKind::NativeInstaller;
+        record.system_product_id = Some("demo".into());
+        installer::upsert_managed_install(&shared, record.clone()).unwrap();
+        let profile = dir.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("keep"), b"before").unwrap();
+        let selection = UninstallSelection {
+            include_l4_user_data: true,
+            confirm_l4_data_loss: true,
+            ..Default::default()
+        };
+        let plan = build_uninstall_plan(
+            &shared,
+            &record,
+            &selection,
+            &[],
+            std::slice::from_ref(&profile),
+        )
+        .unwrap();
+        let wizard = Wizard {
+            shared: &shared,
+            record: &record,
+            profile: &profile,
+            action,
+            launched: false.into(),
+            unlocked: false.into(),
+        };
+        let audit = MemoryAuditSink::new();
+        let result = execute_uninstall_plan(
+            &shared,
+            &plan,
+            &selection,
+            None,
+            Some(&wizard),
+            "uninstall",
+            "test",
+            &audit,
+        );
+        assert!(wizard.launched.get(), "{result:?}");
+        assert!(
+            wizard.unlocked.get(),
+            "wizard must run outside all target locks"
+        );
+        if action == "removed" {
+            result.unwrap();
+            assert!(!profile.exists());
+            assert_eq!(audit.snapshot().len(), 1);
+        } else {
+            assert!(result.is_err(), "{action}");
+            assert_eq!(fs::read(profile.join("keep")).unwrap(), b"before");
+            assert!(get_managed_install(&shared, &record.install_id)
+                .unwrap()
+                .is_some());
+            assert!(audit.snapshot().is_empty());
+        }
+    }
+}
+
+#[test]
 fn replay_refuses_an_expanded_deletion_list_or_changed_install_record() {
     let dir = fresh_temp_dir("replay-scope");
     let (shared, mut record) = managed_uninstall_fixture(&dir);
