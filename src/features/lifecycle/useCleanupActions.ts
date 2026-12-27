@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import type { StatusNoticeOptions } from "../../app/useWorkbench";
-import { formatFailureBanner, serializeErrorForBanner } from "../../shared/errorCopy";
+import { formatFailureBanner, resolveFailure, serializeErrorForBanner } from "../../shared/errorCopy";
 import {
   executeDeepClean,
   executeUninstallPlan,
@@ -44,6 +44,7 @@ interface CleanupPromptParams {
   installRoot: string | null;
   actionLabel: string;
   failurePrefix: string;
+  allowProcessClose?: boolean;
   cancelMessage?: string;
   busyKey?: string;
   busyScope?: BusyScope;
@@ -168,8 +169,16 @@ export function useCleanupActions({
         isCurrent() &&
         maybePromptProcessClose(err, {
           client: uninstallClient,
-          installRoot: null,
+          // Shared caches and user data may be blocked by a different copy.
+          // A native product anchor is never an executable installation.
+          installRoot: planSnapshot.installMethod === "portable-zip" &&
+            targetRecord?.installMethod === "portable-zip" &&
+            targetRecord.installRoot === planSnapshot.installRoot &&
+            !selectionSnapshot.includeL3Caches && !selectionSnapshot.includeL4UserData
+              ? planSnapshot.installRoot
+              : null,
           actionLabel: "卸载",
+          allowProcessClose: false,
           failurePrefix: "执行卸载失败",
           cancelMessage: "卸载清单或确认状态已变更，已取消本次卸载。",
           busyKey: "ExecuteUninstall",
@@ -181,7 +190,7 @@ export function useCleanupActions({
         return;
       }
       if (isCurrent()) commitUninstallState(clearUninstallPreview(current));
-      setStatusMessage(formatFailureBanner("执行卸载失败", err), noticeOpts);
+      setStatusMessage(formatFailureBanner("执行卸载失败", err), { ...noticeOpts, allowProcessClose: false });
     } finally {
       endBusy(uninstallScope);
     }
@@ -246,8 +255,18 @@ export function useCleanupActions({
       );
       await refreshAll(true);
     } catch (err) {
-      if (deepCleanStateRef.current === current) commitDeepCleanState(clearDeepCleanPreview(current));
-      setStatusMessage(formatFailureBanner("执行清理失败", err), { scope: planSnapshot.app });
+      // A restart after preview invalidates its process evidence. Only the
+      // fresh preview can offer a close action, never the active scan row.
+      setStatusMessage(formatFailureBanner("执行清理失败", err), {
+        scope: planSnapshot.app, allowProcessClose: false,
+      });
+      if (deepCleanStateRef.current === current) {
+        if (resolveFailure(err).code === "process_running") {
+          await handlePreviewDeepClean(planSnapshot.app, selectionSnapshot);
+        } else {
+          commitDeepCleanState(clearDeepCleanPreview(current));
+        }
+      }
     } finally {
       endBusy(cleanScope);
     }

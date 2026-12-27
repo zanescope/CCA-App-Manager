@@ -932,6 +932,26 @@ fn running_survivor_does_not_block_an_unrelated_native_uninstall() {
     };
     let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
     assert!(plan.running_processes.is_empty());
+    let blocked = coord.preview_deep_clean_with_deps(
+        app,
+        &sel,
+        &dirs,
+        &backend,
+        &Survivor(system.join("Antigravity.exe")),
+    );
+    assert_eq!(blocked.running_processes, ["Antigravity.exe"]);
+    assert_eq!(
+        serde_json::to_value(&blocked).unwrap()["runningInstallRoot"],
+        system.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        serde_json::to_value(&all).unwrap()["runningInstallRoot"],
+        user.to_string_lossy().as_ref()
+    );
+    assert!(serde_json::to_value(&plan)
+        .unwrap()
+        .get("runningInstallRoot")
+        .is_none());
     let report = coord
         .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
         .unwrap();
@@ -1306,4 +1326,186 @@ fn l4_custom_claude_home_is_guarded_without_granting_additional_deletion_authori
         b"pending",
     );
     assert!(safety::check_pending_connections(&state).is_err());
+}
+
+#[test]
+fn selected_claude_msix_requires_local_app_data_before_preview_or_locking() {
+    for package in ["Claude", "Anthropic.Claude"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let mut dirs = make_host_dirs(&base);
+        let local = dirs.local_app_data.take().unwrap();
+        let coord = coordinator(&base);
+        let backend = FakeBackend::default();
+        let probe = StaticProbe(vec![]);
+        let app = TargetApp::Claude;
+        let target = format!("{package}_1.2.3.0_x64__fixture");
+        backend.msix.lock().unwrap().push(SystemTraceEntry {
+            target: target.clone(),
+            label: "fixture".into(),
+            detail: String::new(),
+        });
+        let remove = DeepCleanSelection {
+            include_l4_user_data: true,
+            confirm_l4_data_loss: true,
+            ..uninstall()
+        };
+        let preview = |dirs: &HostDirs, options: &DeepCleanSelection| {
+            coord.preview_deep_clean_with_deps(app, options, dirs, &backend, &probe)
+        };
+        let plan = preview(&dirs, &remove);
+        assert!(plan
+            .items
+            .iter()
+            .any(|item| item.target == target && item.will_remove));
+        assert!(plan.blocking_reasons.as_ref().is_some_and(|reasons| {
+            reasons
+                .iter()
+                .any(|reason| reason.contains("商店应用的配置目录"))
+        }));
+        assert!(safety::lock_targets(&coord, &dirs, &plan, "missing-local").is_err());
+        assert!(!dirs.shared_state_base.exists());
+        let traces = preview(&dirs, &selection());
+        assert!(traces.blocking_reasons.is_none());
+        assert!(traces
+            .items
+            .iter()
+            .all(|item| item.target != target || !item.will_remove));
+        assert!(coord
+            .execute_deep_clean_with_deps(app, &plan.plan_digest, &remove, &dirs, &backend, &probe)
+            .is_err());
+        assert_eq!(backend.msix.lock().unwrap()[0].target, target);
+        assert!(!coord.audit_store.log_path().exists());
+
+        dirs.local_app_data = Some(local.clone());
+        let allowed = preview(&dirs, &remove);
+        assert!(allowed.blocking_reasons.is_none());
+        let profiles = safety::profile_targets_in(&dirs, &allowed.items, None).unwrap();
+        for scope in ["Local", "Roaming"] {
+            let path = local.join(format!(
+                "Packages/{package}_fixture/LocalCache/{scope}/Claude-3p"
+            ));
+            assert!(profiles.contains(&path));
+            assert!(!allowed
+                .items
+                .iter()
+                .any(|item| Path::new(&item.target) == path));
+        }
+        assert!(safety::lock_targets(&coord, &dirs, &allowed, "known-local").is_ok());
+        assert!(!local.join("Packages").exists());
+    }
+}
+
+#[test]
+fn lower_tier_cleanup_must_not_consume_a_nested_claude_config_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let dirs = make_host_dirs(&base);
+    let owner = coordinator(&base);
+    let default_home = dirs.home_dir.as_ref().unwrap().join(".claude");
+    let cache = default_home.join("cache");
+    let custom = cache.join("company");
+    let file = custom.join("settings.json");
+    seed(&file, b"user-owned");
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(Vec::new());
+    let preview = |options: &DeepCleanSelection| {
+        owner.preview_deep_clean_with_deps(TargetApp::Claude, options, &dirs, &backend, &probe)
+    };
+    let plan = preview(&selection());
+    let cache_item = plan
+        .items
+        .iter()
+        .find(|item| item.will_remove && Path::new(&item.target) == cache)
+        .unwrap();
+    assert_eq!(cache_item.category, DeepCleanCategory::L3CachesAndVm);
+    assert!(safety::profile_targets_in(&dirs, &plan.items, Some(&custom)).is_err());
+    assert!(safety::profile_targets_in(&dirs, &plan.items, Some(&cache)).is_err());
+    let assert_protected = |plan: &DeepCleanPlan, configured: &Path| {
+        let preview = safety::preview_profiles_in(&dirs, &plan.items, Some(configured));
+        assert!(preview
+            .unwrap_err()
+            .message
+            .contains("Claude Code 配置目录"));
+        let locked = safety::lock_targets_in(&owner, &dirs, plan, "overlap", Some(configured));
+        assert!(locked
+            .err()
+            .unwrap()
+            .message
+            .contains("Claude Code 配置目录"));
+    };
+    assert_protected(&plan, &custom);
+    assert_protected(&plan, &cache);
+    for safe in [&default_home, &default_home.join("cache-sibling")] {
+        assert!(safety::profile_targets_in(&dirs, &plan.items, Some(safe))
+            .unwrap()
+            .is_empty());
+        safety::preview_profiles_in(&dirs, &plan.items, Some(safe)).unwrap();
+        assert!(
+            safety::lock_targets_in(&owner, &dirs, &plan, "ordinary-cache", Some(safe))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    for category in [
+        DeepCleanCategory::L1AppBody,
+        DeepCleanCategory::L2ToolState,
+        DeepCleanCategory::L3SessionAndTraces,
+    ] {
+        let mut item = cache_item.clone();
+        item.category = category;
+        let mut lower = plan.clone();
+        lower.items = vec![item.clone()];
+        assert_protected(&lower, &custom);
+        assert!(
+            safety::profile_targets_in(&dirs, std::slice::from_ref(&item), Some(&custom)).is_err()
+        );
+        item.will_remove = false;
+        assert!(safety::profile_targets_in(&dirs, &[item], Some(&custom))
+            .unwrap()
+            .is_empty());
+    }
+    let mut native = cache_item.clone();
+    native.category = DeepCleanCategory::L1AppBody;
+    native.kind = DeepCleanItemKind::NativeUninstaller;
+    native.target = cache.join("Update.exe").display().to_string();
+    let mut vendor = plan.clone();
+    vendor.items = vec![native.clone()];
+    assert_protected(&vendor, &custom);
+    assert!(safety::profile_targets_in(&dirs, &[native], Some(&custom)).is_err());
+    let mut package = cache_item.clone();
+    package.category = DeepCleanCategory::L1AppBody;
+    package.kind = DeepCleanItemKind::MsixPackage;
+    package.target = "Claude_1.2.3.0_x64__fixture".into();
+    vendor.items = vec![package];
+    let nested = dirs
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("Packages/Claude_fixture/LocalCache/company");
+    assert_protected(&vendor, &nested);
+    assert!(!dirs.shared_state_base.exists());
+    let explicit = preview(&DeepCleanSelection {
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+        ..selection()
+    });
+    assert!(!explicit
+        .items
+        .iter()
+        .any(|item| Path::new(&item.target) == custom));
+    safety::preview_profiles_in(&dirs, &explicit.items, Some(&custom)).unwrap();
+    let (id, state) = owner.shared_state.install_dir_for(&custom).unwrap();
+    let locks =
+        safety::lock_targets_in(&owner, &dirs, &explicit, "explicit-l4", Some(&custom)).unwrap();
+    assert!(locks.iter().any(|guard| guard.root_id() == id));
+    drop(locks);
+    let pending = state.join("connection-claude-code/pending.json");
+    seed(&pending, b"retain");
+    assert!(safety::preview_profiles_in(&dirs, &explicit.items, Some(&custom)).is_err());
+    assert!(
+        safety::lock_targets_in(&owner, &dirs, &explicit, "pending-l4", Some(&custom)).is_err()
+    );
+    assert_eq!(fs::read(pending).unwrap(), b"retain");
+    assert_eq!(fs::read(&file).unwrap(), b"user-owned");
 }

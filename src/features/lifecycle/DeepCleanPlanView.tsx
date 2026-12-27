@@ -1,6 +1,6 @@
 import { BusyButton } from "../../shared/BusyButton";
 import { resolveFailure } from "../../shared/errorCopy";
-import { formatBytes } from "../../shared/format";
+import { cleanDisplayPath, formatBytes } from "../../shared/format";
 import type {
   DeepCleanCategory,
   DeepCleanExecutionReport,
@@ -63,6 +63,7 @@ interface DeepCleanPlanViewProps {
   blocked: boolean;
   missingBody: boolean;
   hasRunningProcesses: boolean;
+  closeUnavailable: boolean;
   hasInterruptedManagedUninstall: boolean;
   uninstallPreviewLoading?: boolean;
   closeError: string | null;
@@ -92,6 +93,7 @@ export function DeepCleanPlanView({
   blocked,
   missingBody,
   hasRunningProcesses,
+  closeUnavailable,
   hasInterruptedManagedUninstall,
   uninstallPreviewLoading,
   closeError,
@@ -161,12 +163,16 @@ export function DeepCleanPlanView({
               <div className="row-between">
                 <strong>
                   检测到客户端正在运行（{activePlan.runningProcesses.join("、")}），请先完全退出后重新扫描。
+                  {!mac && closeUnavailable && " 无法核对占用目录，请手动退出相关副本。"}
+                  {!mac && !privacyMode && activePlan.runningInstallRoot && (
+                    <span className="mono"> {cleanDisplayPath(activePlan.runningInstallRoot)}</span>
+                  )}
                 </strong>
                 {!mac && (
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={activeAppBusy || activeAppClosing || blocked}
+                    disabled={activeAppBusy || activeAppClosing || activeLoading || blocked || closeUnavailable}
                     aria-busy={activeAppClosing}
                     onClick={onRequestCloseRunning}
                   >

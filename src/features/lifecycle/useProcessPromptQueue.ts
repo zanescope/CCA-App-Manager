@@ -18,6 +18,7 @@ export interface InternalLifecycleProcessPrompt extends RunningProcessPrompt {
   busyKey?: string;
   busyScope?: BusyScope;
   failurePrefix: string;
+  allowProcessClose?: boolean;
   retry: () => Promise<void>;
 }
 
@@ -26,6 +27,7 @@ export interface ProcessClosePromptParams {
   installRoot: string | null;
   actionLabel: string;
   failurePrefix: string;
+  allowProcessClose?: boolean;
   cancelMessage?: string;
   busyKey?: string;
   busyScope?: BusyScope;
@@ -68,6 +70,7 @@ export function useProcessPromptQueue(deps: {
       busyScope: params.busyScope ?? params.client,
       isCurrent: params.isCurrent,
       failurePrefix: params.failurePrefix,
+      allowProcessClose: params.allowProcessClose,
       retry: params.retry,
     };
     const existing = processPromptQueueRef.current;
@@ -113,7 +116,7 @@ export function useProcessPromptQueue(deps: {
           void refreshAuditLogs(() => true);
         } catch (closeErr) {
           setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr), {
-            scope: current.client,
+            scope: current.client, allowProcessClose: current.allowProcessClose,
           });
           return;
         }
@@ -121,7 +124,7 @@ export function useProcessPromptQueue(deps: {
           if (!cancelled()) await current.retry();
         } catch (retryErr) {
           setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr), {
-            scope: current.client,
+            scope: current.client, allowProcessClose: current.allowProcessClose,
           });
         }
       } finally {

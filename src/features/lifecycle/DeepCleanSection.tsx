@@ -106,10 +106,19 @@ export function DeepCleanSection({
     !activePlan.items.some((item) => item.category === "l1-app-body" && item.willRemove);
   const blocked = Boolean(missingBody || activePlan?.blockingReasons?.length);
   const canConfirm = Boolean(activePlan && canConfirmDeepClean && !blocked);
+  // The scan's active copy can be unrelated to the preview. A legacy
+  // trace-only plan can ask the backend to resolve a single authorized root.
+  const closeRoot = activePlan?.runningInstallRoot ?? null;
+  const closeUnavailable = activePlan?.mode === "uninstall-and-clean" && !closeRoot;
 
   async function handleConfirmCloseAndRescan() {
     const current = closePromptRef.current;
-    if (!current || current.closing || current.client !== activeApp || !activePlan || blocked) return;
+    if (!current || current.closing || current.client !== activeApp || !activePlan || blocked ||
+        activeLoading || activeAppBusy || closeUnavailable || current.installRoot !== closeRoot ||
+        previewRef.current !== activePlan) {
+      setClosePrompt(null);
+      return;
+    }
     const targetApp = current.client;
     const planSnapshot = activePlan;
     // Close the confirmation modal immediately so the user can switch apps/tabs
@@ -500,6 +509,7 @@ export function DeepCleanSection({
           blocked={blocked}
           missingBody={missingBody}
           hasRunningProcesses={hasRunningProcesses}
+          closeUnavailable={closeUnavailable}
           hasInterruptedManagedUninstall={hasInterruptedManagedUninstall && recoveryId === recoveryPlan?.installId}
           uninstallPreviewLoading={lifecycle.uninstallPreviewLoading}
           closeError={closeError}
@@ -507,12 +517,12 @@ export function DeepCleanSection({
           privacyMode={privacyMode}
           onPreviewInterruptedUninstall={(id) => void lifecycle.handlePreviewUninstall(id)}
           onRequestCloseRunning={() => {
-            if (!activePlan) return;
+            if (!activePlan || closeUnavailable || activeLoading || activeAppBusy || blocked) return;
             setCloseErrorByApp((prev) => ({ ...prev, [activeApp]: null }));
             setClosePrompt({
               client: activeApp,
               clientName: activeAppName,
-              installRoot: scan?.[activeApp]?.installRoot ?? null,
+              installRoot: closeRoot,
               processes: activePlan.runningProcesses,
               mode: "rescan",
               closing: false,

@@ -123,3 +123,36 @@ test("an interrupted portable plan survives a missing or independently refreshed
   expect(button("继续完成上次卸载")).toBeUndefined();
   expect(ipc.executeUninstallPlan).not.toHaveBeenCalled();
 });
+
+test.each(["D:/selected/private-copy", undefined])("cleanup confirmation uses only the blocking copy %s from the preview", async runningInstallRoot => {
+  const handlePreviewDeepClean = vi.fn();
+  const selection = {
+    mode: "uninstall-and-clean", includeL1AppBody: true,
+    selectedL1Targets: ["portable:d:/selected/private-copy"],
+  };
+  const plan = {
+    app: "antigravity", mode: selection.mode, effectiveSelection: selection,
+    installedDetected: true, runningProcesses: ["Antigravity.exe"], runningInstallRoot,
+    items: [{ id: "copy", category: "l1-app-body", kind: "directory", bodyGroup: selection.selectedL1Targets[0],
+      label: "便携副本", target: "D:/selected/private-copy", willRemove: true, bytes: 10 }],
+    protectedItems: [], advisories: [], removeItemCount: 1, totalRemoveBytes: 10, totalDiscoveredBytes: 10,
+    l4ConfirmationRequired: false, planDigest: "target-only",
+  };
+  const lifecycle = {
+    scan: { os: "windows", antigravity: { detected: true, installRoot: "C:/unselected", installKind: "windows-user" } },
+    deepCleanApp: plan.app, deepCleanSelection: selection, deepCleanPlan: plan,
+    busyAction: false, managedInstalls: [], handlePreviewDeepClean,
+  };
+  await act(async () => root.render(<DeepCleanSection privacyMode lifecycle={lifecycle} />));
+  const request = button("关闭 Antigravity 并重新扫描");
+  if (!runningInstallRoot) {
+    expect(request?.disabled ?? true).toBe(true);
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+    return;
+  }
+  await click("关闭 Antigravity 并重新扫描");
+  expect(container.querySelector('[role="alertdialog"]').textContent).not.toContain("private-copy");
+  await click("关闭并重新扫描");
+  expect(ipc.closeAppProcesses).toHaveBeenCalledExactlyOnceWith("antigravity", runningInstallRoot);
+  expect(handlePreviewDeepClean).toHaveBeenCalledWith("antigravity", selection);
+});

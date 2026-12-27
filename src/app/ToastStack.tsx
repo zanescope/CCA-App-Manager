@@ -30,6 +30,7 @@ export interface WorkbenchNoticeItem {
   message: string;
   level: "error" | "warning" | "info";
   persist?: boolean;
+  allowProcessClose?: boolean;
 }
 
 interface ToastNotificationProps extends WorkbenchNoticeItem {
@@ -148,7 +149,7 @@ export function ToastStack({
           </button>
         </div>
       )}
-      {notifications.map(({ source, message, level, persist }) => (
+      {notifications.map(({ source, message, level, persist, allowProcessClose }) => (
         <ToastNotification
           key={`${source}:${message}`}
           source={source}
@@ -158,7 +159,7 @@ export function ToastStack({
           privacyMode={privacyMode}
           extraSecrets={extraSecrets}
           onDismiss={onDismiss}
-          onRequestCloseClient={onRequestCloseClient}
+          onRequestCloseClient={allowProcessClose === false ? undefined : onRequestCloseClient}
         />
       ))}
     </div>

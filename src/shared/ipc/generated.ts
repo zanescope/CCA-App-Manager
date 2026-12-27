@@ -210,7 +210,7 @@ export type DeepCleanItemKind = "native-uninstaller" | "msix-package" | "directo
 
 export type DeepCleanMode = "uninstall-and-clean" | "clean-traces-only";
 
-export type DeepCleanPlan = { app: TargetApp, mode: DeepCleanMode, effectiveSelection: DeepCleanSelection, installedDetected: boolean, runningProcesses: Array<string>, items: Array<DeepCleanPlanItem>, protectedItems: Array<DeepCleanProtectedSummary>, advisories: Array<string>, blockingReasons?: Array<string>, interruptedInstallId?: string, totalDiscoveredBytes: number, totalRemoveBytes: number, removeItemCount: number, l4ConfirmationRequired: boolean, planDigest: string, };
+export type DeepCleanPlan = { app: TargetApp, mode: DeepCleanMode, effectiveSelection: DeepCleanSelection, installedDetected: boolean, runningProcesses: Array<string>, runningInstallRoot?: string, items: Array<DeepCleanPlanItem>, protectedItems: Array<DeepCleanProtectedSummary>, advisories: Array<string>, blockingReasons?: Array<string>, interruptedInstallId?: string, totalDiscoveredBytes: number, totalRemoveBytes: number, removeItemCount: number, l4ConfirmationRequired: boolean, planDigest: string, };
 
 export type DeepCleanPlanItem = { id: string, category: DeepCleanCategory, kind: DeepCleanItemKind, target: string, label: string, detail: string, bytes: number, willRemove: boolean, bodyGroup?: string, };
 

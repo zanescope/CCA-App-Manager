@@ -12,6 +12,7 @@ export interface StatusNoticeOptions {
   persist?: boolean;
   level?: "error" | "warning" | "info";
   scope?: string;
+  allowProcessClose?: boolean;
 }
 
 function inferLocalizationScope(message: string): string | undefined {
@@ -34,6 +35,7 @@ export function useWorkbench(privacyMode = false) {
     message: string;
     level: "error" | "warning" | "info";
     persist?: boolean;
+    allowProcessClose?: boolean;
   };
   const [notices, setNotices] = useState<Notice[]>([]);
   const statusOwnerRef = useRef<{ source: string; message: string } | null>(null);
@@ -50,7 +52,7 @@ export function useWorkbench(privacyMode = false) {
     const persist = Boolean(options?.persist);
     setNotices((previous) => {
       const others = previous.filter((notice) => notice.source !== effectiveSource);
-      return message ? [...others, { source: effectiveSource, message, level, persist }] : others;
+      return message ? [...others, { source: effectiveSource, message, level, persist, allowProcessClose: options?.allowProcessClose }] : others;
     });
     setStatusMessage(message);
   }, []);

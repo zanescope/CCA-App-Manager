@@ -38,7 +38,7 @@ use tx_engine::{next_tx_id, retry_transient_fs, sha256_hex, AuditRecord};
 use crate::coordinator::OperationCoordinator;
 use crate::operation_guard::OperationPhase;
 use crate::process_guard::{
-    evaluate_running_processes_for_target, ProcessCheckReport, ProcessProbe,
+    evaluate_running_processes_for_target, ActiveProcessInfo, ProcessCheckReport, ProcessProbe,
 };
 use crate::{ErrorCode, WorkbenchError};
 
@@ -198,6 +198,9 @@ pub struct DeepCleanPlan {
     pub effective_selection: DeepCleanSelection,
     pub installed_detected: bool,
     pub running_processes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub running_install_root: Option<String>,
     pub items: Vec<DeepCleanPlanItem>,
     pub protected_items: Vec<DeepCleanProtectedSummary>,
     pub advisories: Vec<String>,
@@ -372,18 +375,119 @@ fn check_processes(
     probe: &dyn ProcessProbe,
     items: &[DeepCleanPlanItem],
 ) -> ProcessCheckReport {
+    inspect_processes(app, dirs, probe, items, None).0
+}
+
+fn inspect_processes(
+    app: TargetApp,
+    dirs: &HostDirs,
+    probe: &dyn ProcessProbe,
+    items: &[DeepCleanPlanItem],
+    guard: Option<&crate::path_guard::PathGuard>,
+) -> (ProcessCheckReport, Option<String>) {
     let name = app_name(app);
     let active = match probe.list_active_processes() {
         Ok(active) => active,
         Err(err) => {
-            return ProcessCheckReport {
-                app: name.into(),
-                running_processes: Vec::new(),
-                blocking: true,
-                guidance: format!("无法检查目标进程，已暂停清理。{err}"),
-            }
+            return (
+                ProcessCheckReport {
+                    app: name.into(),
+                    running_processes: Vec::new(),
+                    blocking: true,
+                    guidance: format!("无法检查目标进程，已暂停清理。{err}"),
+                },
+                None,
+            )
         }
     };
+    let report = evaluate_processes(name, dirs, items, &active);
+    let root =
+        guard.and_then(|guard| blocking_install_root(app, dirs, items, &report, &active, guard));
+    (report, root)
+}
+
+// A blocking process can belong to an inactive copy. Resolve one real
+// executable from the same observation as the report and rescan after
+// closing it. A pathless process can block deletion, never nominate a copy.
+fn blocking_install_root(
+    app: TargetApp,
+    dirs: &HostDirs,
+    items: &[DeepCleanPlanItem],
+    report: &ProcessCheckReport,
+    active: &[ActiveProcessInfo],
+    guard: &crate::path_guard::PathGuard,
+) -> Option<String> {
+    if dirs.is_macos() || report.running_processes.is_empty() {
+        return None;
+    }
+    let removing: Vec<_> = items
+        .iter()
+        .filter(|item| {
+            item.will_remove
+                && item.category == DeepCleanCategory::L1AppBody
+                && item.body_group.as_deref() != Some("cli")
+        })
+        .collect();
+    let selected = |root: &Path| {
+        removing.is_empty()
+            || removing.iter().any(|item| {
+                if item.kind == DeepCleanItemKind::MsixPackage {
+                    return root.components().any(|part| {
+                        part.as_os_str()
+                            .eq_ignore_ascii_case(std::ffi::OsStr::new(&item.target))
+                    }) && crate::process_guard::is_windowsapps_store_client_process(
+                        app_name(app),
+                        root,
+                    );
+                }
+                desktop_root(item).is_some_and(|parent| path_contains_or_equals(parent, root))
+            })
+    };
+    let inventory = guard.snapshot_roots();
+    let mut roots: Vec<_> = inventory
+        .iter()
+        .filter(|entry| entry.app == app_name(app))
+        .map(|entry| entry.path.as_path())
+        .filter(|root| selected(root))
+        .collect();
+    // Discovery can precede registration. The close command still requires
+    // an exact scanned root and will refuse stale or unregistered paths.
+    if roots.is_empty() {
+        roots.extend(
+            dirs.detected_install_roots
+                .iter()
+                .chain(&dirs.managed_install_roots)
+                .map(PathBuf::as_path)
+                .filter(|root| selected(root)),
+        );
+    }
+    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+    let observed: Vec<_> = active
+        .iter()
+        .filter(|process| {
+            process.executable_path.is_some()
+                && report
+                    .running_processes
+                    .iter()
+                    .any(|name| process.name.eq_ignore_ascii_case(name))
+        })
+        .cloned()
+        .collect();
+    roots
+        .into_iter()
+        .find(|root| {
+            evaluate_running_processes_for_target(app_name(app), Some(root), None, &observed)
+                .blocking
+        })
+        .map(|root| root.display().to_string())
+}
+
+fn evaluate_processes(
+    name: &str,
+    dirs: &HostDirs,
+    items: &[DeepCleanPlanItem],
+    active: &[ActiveProcessInfo],
+) -> ProcessCheckReport {
     let scoped = items.iter().filter(|item| item.will_remove).all(|item| {
         item.category == DeepCleanCategory::L2ToolState || desktop_root(item).is_some()
     });
@@ -392,7 +496,7 @@ fn check_processes(
             .iter()
             .filter(|item| item.will_remove)
             .filter_map(desktop_root)
-            .map(|root| evaluate_running_processes_for_target(name, Some(root), None, &active));
+            .map(|root| evaluate_running_processes_for_target(name, Some(root), None, active));
         if let Some(first) = selected.next() {
             return if first.blocking {
                 first
@@ -401,7 +505,7 @@ fn check_processes(
             };
         }
     }
-    let global = evaluate_running_processes_for_target(name, None, None, &active);
+    let global = evaluate_running_processes_for_target(name, None, None, active);
     if global.blocking {
         return global;
     }
@@ -409,7 +513,7 @@ fn check_processes(
     dirs.managed_install_roots
         .iter()
         .chain(&dirs.detected_install_roots)
-        .map(|root| evaluate_running_processes_for_target(name, Some(root), None, &active))
+        .map(|root| evaluate_running_processes_for_target(name, Some(root), None, active))
         .find(|report| report.blocking)
         .unwrap_or(global)
 }
@@ -420,6 +524,17 @@ fn build_deep_clean_plan_internal(
     dirs: &HostDirs,
     backend: &dyn SystemTraceBackend,
     probe: &dyn ProcessProbe,
+) -> PlannedInternal {
+    build_plan_with_process_scope(app, selection, dirs, backend, probe, None)
+}
+
+fn build_plan_with_process_scope(
+    app: TargetApp,
+    selection: &DeepCleanSelection,
+    dirs: &HostDirs,
+    backend: &dyn SystemTraceBackend,
+    probe: &dyn ProcessProbe,
+    guard: Option<&crate::path_guard::PathGuard>,
 ) -> PlannedInternal {
     let effective = selection.normalized_for_preview();
     let fs_candidates = discover_filesystem_candidates(app, dirs);
@@ -646,7 +761,7 @@ fn build_deep_clean_plan_internal(
             }
         }
     }
-    let proc_report = check_processes(app, dirs, probe, &items);
+    let (proc_report, running_install_root) = inspect_processes(app, dirs, probe, &items, guard);
     items.sort_by(|a, b| {
         a.category
             .cmp(&b.category)
@@ -754,6 +869,7 @@ fn build_deep_clean_plan_internal(
         effective_selection: effective.clone(),
         installed_detected,
         running_processes: proc_report.running_processes.clone(),
+        running_install_root,
         items,
         protected_items,
         advisories,
@@ -1215,7 +1331,15 @@ impl OperationCoordinator {
         backend: &dyn SystemTraceBackend,
         probe: &dyn ProcessProbe,
     ) -> DeepCleanPlan {
-        let mut plan = build_deep_clean_plan_internal(app, selection, dirs, backend, probe).plan;
+        let mut plan = build_plan_with_process_scope(
+            app,
+            selection,
+            dirs,
+            backend,
+            probe,
+            Some(&self.path_guard),
+        )
+        .plan;
         match self.pending_native_uninstall(app) {
             Ok(None) => {}
             Ok(Some(id)) => {

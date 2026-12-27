@@ -78,15 +78,10 @@ fn package_has_container(dirs: &HostDirs, name: &str) -> bool {
 
 // Only protect homes covered by the actual, filtered deletion plan. An
 // unrelated desktop copy or cache-only request does not consume a profile.
-fn profile_targets(
-    dirs: &HostDirs,
-    items: &[DeepCleanPlanItem],
-) -> Result<Vec<PathBuf>, WorkbenchError> {
-    let configured = dirs
-        .from_system
+fn configured_claude_home(dirs: &HostDirs) -> Option<PathBuf> {
+    dirs.from_system
         .then(crate::coordinator::connections::claude_code_home)
-        .flatten();
-    profile_targets_in(dirs, items, configured.as_deref())
+        .flatten()
 }
 
 pub(super) fn profile_targets_in(
@@ -95,7 +90,40 @@ pub(super) fn profile_targets_in(
     configured: Option<&Path>,
 ) -> Result<Vec<PathBuf>, WorkbenchError> {
     let mut targets = Vec::new();
+    let custom = configured.filter(|home| home.is_absolute());
+    let contains_home =
+        |root: &Path| custom.is_some_and(|home| path_contains_or_equals(root, home));
+    let protected = || {
+        WorkbenchError::precondition(
+            "清理范围包含 Claude Code 配置目录，请取消相应项目或先迁移配置。",
+        )
+    };
+    let covered_by_l4 = items.iter().any(|item| {
+        item.will_remove
+            && item.category == DeepCleanCategory::L4UserData
+            && item.kind == DeepCleanItemKind::Directory
+            && contains_home(Path::new(&item.target))
+    });
     for item in items.iter().filter(|item| item.will_remove) {
+        // Compare in one direction only: a cache inside a profile is fine,
+        // but an entire profile inside a cache needs explicit L4 authority.
+        let path = Path::new(&item.target);
+        let directory = match item.kind {
+            DeepCleanItemKind::Directory => Some(path),
+            DeepCleanItemKind::NativeUninstaller => path.parent(),
+            _ => None,
+        };
+        if directory.is_some_and(contains_home)
+            && match item.category {
+                DeepCleanCategory::L1AppBody | DeepCleanCategory::L2ToolState => true,
+                DeepCleanCategory::L3CachesAndVm | DeepCleanCategory::L3SessionAndTraces => {
+                    !covered_by_l4
+                }
+                DeepCleanCategory::L4UserData => false,
+            }
+        {
+            return Err(protected());
+        }
         if item.category == DeepCleanCategory::L4UserData
             && item.kind == DeepCleanItemKind::Directory
         {
@@ -108,7 +136,9 @@ pub(super) fn profile_targets_in(
             && platform::msix_package_matches_app(TargetApp::Claude, &item.target)
         {
             let Some(local) = dirs.local_app_data.as_ref() else {
-                continue;
+                return Err(WorkbenchError::precondition(
+                    "无法核实商店应用的配置目录，请确认本地应用数据目录可用后重新扫描。",
+                ));
             };
             let Some((name, tail)) = item.target.split_once('_') else {
                 continue;
@@ -122,10 +152,11 @@ pub(super) fn profile_targets_in(
             {
                 return Err(WorkbenchError::precondition("无法核实商店应用的配置目录。"));
             }
-            let cache = local
-                .join("Packages")
-                .join(format!("{name}_{publisher}"))
-                .join("LocalCache");
+            let package = local.join("Packages").join(format!("{name}_{publisher}"));
+            if contains_home(&package) && !covered_by_l4 {
+                return Err(protected());
+            }
+            let cache = package.join("LocalCache");
             for scope in ["Local", "Roaming"] {
                 targets.push(cache.join(scope).join("Claude-3p"));
             }
@@ -134,7 +165,7 @@ pub(super) fn profile_targets_in(
     // A CLAUDE_CONFIG_DIR nested inside a selected parent owns a separate
     // physical lock and recovery ledger. Its presence never authorizes
     // cleaning an additional directory.
-    if let Some(custom) = configured.filter(|home| home.is_absolute()) {
+    if let Some(custom) = custom {
         if targets
             .iter()
             .any(|root| path_contains_or_equals(root, custom))
@@ -167,9 +198,13 @@ pub(super) fn check_pending_connections(state: &Path) -> Result<(), WorkbenchErr
     Ok(())
 }
 
-fn preview_profiles(dirs: &HostDirs, items: &[DeepCleanPlanItem]) -> Result<(), WorkbenchError> {
+pub(super) fn preview_profiles_in(
+    dirs: &HostDirs,
+    items: &[DeepCleanPlanItem],
+    configured: Option<&Path>,
+) -> Result<(), WorkbenchError> {
     let shared = tx_engine::SharedStateRoot::with_base_dir(dirs.shared_state_base.clone());
-    for home in profile_targets(dirs, items)? {
+    for home in profile_targets_in(dirs, items, configured)? {
         let (_, state) = shared.install_dir_for(&home)?;
         check_pending_connections(&state)?;
     }
@@ -183,7 +218,7 @@ pub(super) fn conflicts(
     items: &[DeepCleanPlanItem],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    if let Err(error) = preview_profiles(dirs, items) {
+    if let Err(error) = preview_profiles_in(dirs, items, configured_claude_home(dirs).as_deref()) {
         reasons.push(error.message);
     }
     if dirs.is_macos() {
@@ -326,7 +361,23 @@ pub(super) fn lock_targets(
     plan: &DeepCleanPlan,
     tx: &str,
 ) -> Result<Vec<TargetLockGuard>, WorkbenchError> {
-    let mut targets = profile_targets(dirs, &plan.items)?;
+    lock_targets_in(
+        coord,
+        dirs,
+        plan,
+        tx,
+        configured_claude_home(dirs).as_deref(),
+    )
+}
+
+pub(super) fn lock_targets_in(
+    coord: &OperationCoordinator,
+    dirs: &HostDirs,
+    plan: &DeepCleanPlan,
+    tx: &str,
+    configured: Option<&Path>,
+) -> Result<Vec<TargetLockGuard>, WorkbenchError> {
+    let mut targets = profile_targets_in(dirs, &plan.items, configured)?;
     for item in plan.items.iter().filter(|i| i.will_remove) {
         let path = Path::new(&item.target);
         match item.category {

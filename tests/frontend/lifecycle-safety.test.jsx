@@ -748,3 +748,42 @@ test("surfaces actionable status copy for MSIX UAC cancellation and Windows 10 b
   expect(builtinAdmin.primary).toContain("内置 Administrator");
   expect(builtinAdmin.primary).toContain("便携安装");
 });
+
+test("portable body-only uninstall keeps the reviewed copy when another one is active", async () => {
+  const copy = { appId: "codex", installId: "second", installRoot: "D:/second", installMethod: "portable-zip" };
+  await prepare("windows", [copy]);
+  ipc.previewUninstallPlan.mockImplementation(async (installId, effectiveSelection) => ({
+    ...copy, installId, effectiveSelection, planDigest: "second", items: [], l4ConfirmationRequired: false,
+  }));
+  ipc.executeUninstallPlan.mockRejectedValueOnce({ code: "process_running", message: "Codex.exe" })
+    .mockResolvedValueOnce({ removedPaths: [], preservedUserData: [] });
+  await act(async () => lifecycle.handlePreviewUninstall(copy.installId));
+  await act(async () => lifecycle.handleExecuteUninstall());
+  expect(lifecycle.runningProcessPrompt?.installRoot).toBe(copy.installRoot);
+  await act(async () => lifecycle.confirmCloseAndContinue());
+  expect(ipc.closeAppProcesses).toHaveBeenCalledExactlyOnceWith("codex", copy.installRoot);
+  expect(ipc.executeUninstallPlan).toHaveBeenCalledTimes(2);
+});
+
+test("a process started after cleanup preview requires a fresh plan without an inferred toast target", async () => {
+  await prepare();
+  ipc.previewDeepClean.mockImplementation(async (app, effectiveSelection) => ({
+    app, mode: effectiveSelection.mode, effectiveSelection, items: [], removeItemCount: 1,
+    runningProcesses: ipc.previewDeepClean.mock.calls.length > 1 ? ["Codex.exe"] : [],
+    runningInstallRoot: ipc.previewDeepClean.mock.calls.length > 1 ? "D:/second" : undefined,
+    planDigest: "fresh", l4ConfirmationRequired: true,
+  }));
+  await act(async () => lifecycle.handlePreviewDeepClean("codex", {
+    ...lifecycle.deepCleanSelection, includeL4UserData: true,
+  }));
+  await act(async () => lifecycle.handleUpdateDeepCleanSelection({ confirmL4DataLoss: true }));
+  expect(lifecycle.canConfirmDeepClean).toBe(true);
+  ipc.executeDeepClean.mockRejectedValueOnce({ code: "process_running", message: "Codex.exe" });
+  await act(async () => lifecycle.handleExecuteDeepClean());
+  expect(ipc.executeDeepClean).toHaveBeenCalledTimes(1);
+  expect(ipc.previewDeepClean).toHaveBeenCalledTimes(2);
+  expect(lifecycle.deepCleanPlan.runningInstallRoot).toBe("D:/second");
+  expect(lifecycle.deepCleanSelection.confirmL4DataLoss).toBe(false);
+  expect(notice.mock.calls.at(-1)[1]).toMatchObject({ scope: "codex", allowProcessClose: false });
+  expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+});
