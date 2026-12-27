@@ -297,6 +297,158 @@ pub(super) fn app_server_write(home: &Path, commit: &connections::CodexLiveCommi
     fs::write(file, config.to_string()).unwrap();
 }
 
+fn rewrite_live_receipt(f: &Fixture, tx: &str, change: impl FnOnce(&mut Value)) -> PathBuf {
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let pending = root.join("connection-codex/pending.json");
+    let mut marker = json_file(&pending);
+    assert_eq!(marker["tx"], tx);
+    let mut vault = f.vault.0.lock().unwrap();
+    let bytes = vault
+        .iter_mut()
+        .find(|(id, _)| id.ends_with("-intent"))
+        .unwrap()
+        .1;
+    let mut payload: Value = serde_json::from_slice(bytes).unwrap();
+    change(&mut payload);
+    *bytes = serde_json::to_vec(&payload).unwrap();
+    marker["live"]["Ready"]["intent_hash"] = tx_engine::sha256_hex(bytes).into();
+    fs::write(&pending, serde_json::to_vec(&marker).unwrap()).unwrap();
+    pending
+}
+
+#[test]
+fn codex_context_window_legacy_live_v4_recovers_only_a_matching_route() {
+    for applied in [false, true] {
+        let (_tmp, f) = configured();
+        let file = f.home.join("config.toml");
+        let config = format!(
+            "model_context_window=512000\r\nmodel_auto_compact_token_limit=460800\r\n{}",
+            fs::read_to_string(&file).unwrap()
+        );
+        fs::write(&file, &config).unwrap();
+        let commit = prepare(&f.engine(), &f.home, Slot::Provider);
+        // Recreate the durable V4 payload predating managed token budgets.
+        let pending = rewrite_live_receipt(&f, &commit.transaction, |payload| {
+            for side in ["before", "after"] {
+                let route = payload[side].as_object_mut().unwrap();
+                route.remove("model_context_window");
+                route.remove("model_auto_compact_token_limit");
+                assert_eq!(route.len(), 3);
+            }
+        });
+        let engine = f.engine();
+        if applied {
+            app_server_write(&f.home, &commit);
+            let applied_config = fs::read_to_string(&file).unwrap();
+            let foreign = applied_config.replace(KEY, "another-fixture-key");
+            assert_ne!(foreign, applied_config);
+            fs::write(&file, &foreign).unwrap();
+            assert!(matches!(
+                engine.recover_codex_live(&f.home, None),
+                Err(ConnectionError::Conflict)
+            ));
+            assert_file(&file, foreign.as_bytes());
+            fs::write(&file, &applied_config).unwrap();
+            assert_eq!(
+                engine.recover_codex_live(&f.home, None).unwrap(),
+                Slot::Provider
+            );
+            assert_file(&file, applied_config.as_bytes());
+        } else {
+            assert!(matches!(
+                engine.recover_codex_live(&f.home, None),
+                Err(ConnectionError::Pending)
+            ));
+            assert_eq!(
+                engine.recover(&f.home, Client::Codex, CLOSED).unwrap(),
+                Slot::Official
+            );
+            assert_file(&file, config.as_bytes());
+        }
+        assert!(!pending.exists());
+    }
+}
+
+#[test]
+fn codex_context_window_transitional_v4_compares_recorded_and_omitted_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let mut explicit = profile();
+    explicit.context_window = Some(1_000_000);
+    f.select(Selection::Provider(&explicit, KEY));
+    f.select(official());
+    let engine = f.engine();
+    let file = f.home.join("config.toml");
+    for slot in [Slot::Provider, Slot::Official] {
+        let commit = prepare(&engine, &f.home, slot);
+        rewrite_live_receipt(&f, &commit.transaction, |payload| {
+            for side in ["before", "after"] {
+                for key in ["model_context_window", "model_auto_compact_token_limit"] {
+                    if payload[side][key].is_null() {
+                        payload[side].as_object_mut().unwrap().remove(key);
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            engine.recover_codex_live(&f.home, None),
+            Err(ConnectionError::Pending)
+        ));
+        app_server_write(&f.home, &commit);
+        let original = fs::read_to_string(&file).unwrap();
+        let mut changed = original.parse::<toml_edit::DocumentMut>().unwrap();
+        changed["model_auto_compact_token_limit"] = toml_edit::value(512000);
+        fs::write(&file, changed.to_string()).unwrap();
+        assert!(matches!(
+            engine.recover_codex_live(&f.home, None),
+            Err(ConnectionError::Conflict)
+        ));
+        fs::write(&file, original).unwrap();
+        assert_eq!(engine.recover_codex_live(&f.home, None).unwrap(), slot);
+    }
+    let returned = fs::read_to_string(&file).unwrap();
+    assert!(!returned.contains("model_context_window"));
+    assert!(!returned.contains("model_auto_compact_token_limit"));
+}
+
+#[test]
+fn codex_context_window_new_live_v4_records_explicit_absence_and_refuses_drift() {
+    let (_tmp, f) = configured();
+    let commit = prepare(&f.engine(), &f.home, Slot::Provider);
+    {
+        let vault = f.vault.0.lock().unwrap();
+        let bytes = vault
+            .iter()
+            .find(|(id, _)| id.ends_with("-intent"))
+            .unwrap()
+            .1;
+        let payload: Value = serde_json::from_slice(bytes).unwrap();
+        for side in ["before", "after"] {
+            for key in ["model_context_window", "model_auto_compact_token_limit"] {
+                assert_eq!(payload[side].get(key), Some(&Value::Null));
+            }
+        }
+    }
+    app_server_write(&f.home, &commit);
+    let file = f.home.join("config.toml");
+    let original = fs::read_to_string(&file).unwrap();
+    for key in ["model_context_window", "model_auto_compact_token_limit"] {
+        let changed = format!("{key}=512000\n{original}");
+        fs::write(&file, &changed).unwrap();
+        assert!(matches!(
+            f.engine().recover(&f.home, Client::Codex, CLOSED),
+            Err(ConnectionError::Conflict)
+        ));
+        assert_file(&file, changed.as_bytes());
+    }
+    fs::write(&file, original).unwrap();
+    assert_eq!(
+        f.engine().recover_codex_live(&f.home, None).unwrap(),
+        Slot::Provider
+    );
+}
+
 #[test]
 fn lost_reply_publishes_the_shared_saved_slot_and_leaves_oauth_and_all_history_alone() {
     let (_tmp, fixture) = configured();

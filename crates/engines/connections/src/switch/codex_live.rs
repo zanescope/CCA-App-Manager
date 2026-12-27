@@ -94,13 +94,13 @@ fn edits(before: &CodexRoute, after: &CodexRoute) -> Result<Vec<CodexLiveEdit>> 
     if before.model_context_window != after.model_context_window {
         replace(
             "model_context_window",
-            to_value(after.model_context_window).map_err(|_| Error::Invalid)?,
+            to_value(&after.model_context_window).map_err(|_| Error::Invalid)?,
         );
     }
     if before.model_auto_compact_token_limit != after.model_auto_compact_token_limit {
         replace(
             "model_auto_compact_token_limit",
-            to_value(after.model_auto_compact_token_limit).map_err(|_| Error::Invalid)?,
+            to_value(&after.model_auto_compact_token_limit).map_err(|_| Error::Invalid)?,
         );
     }
     if before.gateway != after.gateway {
@@ -141,8 +141,8 @@ impl ConnectionEngine<'_> {
             Slot::Provider => Selection::SavedProvider,
         };
         let plan = self.plan(scope, selection, true)?;
-        let before = codex_live_route(&plan.current)?;
-        let after = codex_live_route(&plan.desired)?;
+        let before = codex_live_route(&plan.current, true)?;
+        let after = codex_live_route(&plan.desired, true)?;
         if plan.active.slot == to
             || plan.current.get("auth.json") != plan.desired.get("auth.json")
             || !route_matches_slot(&before, plan.active.slot)
@@ -264,7 +264,7 @@ impl ConnectionEngine<'_> {
                 if &tx_engine::sha256_hex(payload.as_slice()) != intent_hash {
                     return Err(Error::Invalid);
                 }
-                let intent: LiveIntent = decode(payload.as_slice())?;
+                let mut intent: LiveIntent = decode(payload.as_slice())?;
                 if intent.previous.provider != pending.previous
                     || intent.target.format != Format::CodexLiveV4
                     || intent.target.slot == intent.previous.slot
@@ -284,7 +284,12 @@ impl ConnectionEngine<'_> {
                     // Publication was durable before the receipt or cleanup was interrupted.
                     intent.target
                 } else {
-                    let observed = codex_live_route(&scope.read_profiles()?)?;
+                    let limits = intent.before.records_limits() || intent.after.records_limits();
+                    if limits {
+                        intent.before.bind_missing_limits();
+                        intent.after.bind_missing_limits();
+                    }
+                    let observed = codex_live_route(&scope.read_profiles()?, limits)?;
                     if observed == intent.after {
                         tx_engine::write_atomic_json(
                             &scope.dir.join("current.json"),
@@ -383,7 +388,7 @@ impl ConnectionEngine<'_> {
             return Err(Error::Pending);
         }
         let active = scope.active()?;
-        let observed = codex_live_route(&scope.read_profiles()?)?;
+        let observed = codex_live_route(&scope.read_profiles()?, true)?;
         if !route_matches_slot(&observed, active.slot)
             || thread.is_some_and(|(_, to)| to != active.slot)
         {

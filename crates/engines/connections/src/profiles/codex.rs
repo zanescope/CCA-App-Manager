@@ -37,15 +37,46 @@ impl Drop for CodexGateway {
     }
 }
 
+// Original V4 receipts omitted both limits. A new receipt must explicitly
+// bind a missing TOML value (null) so later edits cannot look like legacy data.
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RecordedLimit {
+    Value(Option<u32>),
+    #[default]
+    #[serde(skip)]
+    Unrecorded,
+}
+
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexRoute {
     pub model_provider: Option<String>,
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_context_window: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_auto_compact_token_limit: Option<u32>,
+    #[serde(default)]
+    pub model_context_window: RecordedLimit,
+    #[serde(default)]
+    pub model_auto_compact_token_limit: RecordedLimit,
     pub gateway: Option<CodexGateway>,
+}
+
+impl CodexRoute {
+    pub(crate) fn records_limits(&self) -> bool {
+        self.model_context_window != RecordedLimit::Unrecorded
+            || self.model_auto_compact_token_limit != RecordedLimit::Unrecorded
+    }
+
+    // Transitional receipts wrote numbers but omitted nulls. If either side
+    // recorded a limit, the remaining omissions are known absent values.
+    pub(crate) fn bind_missing_limits(&mut self) {
+        for limit in [
+            &mut self.model_context_window,
+            &mut self.model_auto_compact_token_limit,
+        ] {
+            if *limit == RecordedLimit::Unrecorded {
+                *limit = RecordedLimit::Value(None);
+            }
+        }
+    }
 }
 
 fn gateway(item: &Item) -> Result<CodexGateway, ProfileError> {
@@ -72,7 +103,10 @@ fn gateway(item: &Item) -> Result<CodexGateway, ProfileError> {
     })
 }
 
-pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, ProfileError> {
+pub(crate) fn codex_live_route(
+    files: &ProfileFiles,
+    record_limits: bool,
+) -> Result<CodexRoute, ProfileError> {
     let doc = document(file(files, CONFIG)?)?;
     require_unshadowed_route(&doc)?;
     require_builtin_openai(&doc)?;
@@ -86,6 +120,9 @@ pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, Profi
             .transpose()
     };
     let positive_u32 = |key| {
+        if !record_limits {
+            return Ok(RecordedLimit::Unrecorded);
+        }
         doc.get(key)
             .map(|item| {
                 item.as_integer()
@@ -94,6 +131,7 @@ pub(crate) fn codex_live_route(files: &ProfileFiles) -> Result<CodexRoute, Profi
                     .ok_or(ProfileError::Invalid(CONFIG))
             })
             .transpose()
+            .map(RecordedLimit::Value)
     };
     let gateway = table(doc.get(PROVIDERS))?
         .and_then(|t| t.get(CODEX_PROVIDER_ID))
@@ -225,11 +263,18 @@ pub(crate) fn is_official_auth(data: &[u8]) -> bool {
     auth_object(data).is_ok_and(|auth| official_auth(&auth))
 }
 
+fn selected_profile(doc: &DocumentMut) -> Result<Option<&dyn TableLike>, ProfileError> {
+    let Some(selected) = doc.get("profile") else {
+        return Ok(None);
+    };
+    let name = selected.as_str().ok_or(ProfileError::Invalid(CONFIG))?;
+    let selected = table(doc.get("profiles"))?.and_then(|profiles| profiles.get(name));
+    let profile = table(selected)?.ok_or(ProfileError::Conflict(CONFIG))?;
+    Ok(Some(profile))
+}
+
 fn require_unshadowed_route(doc: &DocumentMut) -> Result<(), ProfileError> {
-    if let Some(selected) = doc.get("profile") {
-        let name = selected.as_str().ok_or(ProfileError::Invalid(CONFIG))?;
-        let selected = table(doc.get("profiles"))?.and_then(|profiles| profiles.get(name));
-        let profile = table(selected)?.ok_or(ProfileError::Conflict(CONFIG))?;
+    if let Some(profile) = selected_profile(doc)? {
         if [
             "model_provider",
             "model",
@@ -350,14 +395,18 @@ pub(super) fn provider(
     official_history_provider(current)?;
     let bytes = file(current, CONFIG)?;
     let mut doc = document(bytes)?;
-    for key in CONTEXT_LIMITS {
-        if doc.get(key).is_some_and(|item| item.as_integer().is_none()) {
-            return Err(ProfileError::Invalid(CONFIG));
-        }
-    }
     set_string(&mut doc, "model_provider", CODEX_PROVIDER_ID);
     set_string(&mut doc, "model", &profile.model);
     if let Some(window) = profile.context_window {
+        let selected = selected_profile(&doc)?;
+        for key in CONTEXT_LIMITS {
+            if selected.is_some_and(|profile| profile.contains_key(key)) {
+                return Err(ProfileError::Conflict(CONFIG));
+            }
+            if doc.get(key).is_some_and(|item| item.as_integer().is_none()) {
+                return Err(ProfileError::Invalid(CONFIG));
+            }
+        }
         set_int(&mut doc, CONTEXT_WINDOW, i64::from(window));
         set_int(
             &mut doc,
@@ -405,6 +454,7 @@ fn restore_config(
     current: Option<&[u8]>,
     saved: Option<&[u8]>,
     applied: Option<&[u8]>,
+    manage_limits: bool,
 ) -> Result<Option<Vec<u8>>, ProfileError> {
     if current == saved {
         return Ok(saved.map(<[u8]>::to_vec));
@@ -455,6 +505,11 @@ fn restore_config(
         _ => false,
     };
     for name in CONTEXT_LIMITS {
+        // Legacy portal edits copied the full user file to "applied". Even a
+        // perfectly matching pair of numbers is not proof of ownership.
+        if !manage_limits {
+            continue;
+        }
         for candidate in [doc.get(name), old.get(name), after.get(name)]
             .into_iter()
             .flatten()
@@ -530,12 +585,14 @@ pub(super) fn official(
     current: &ProfileFiles,
     saved: &ProfileFiles,
     applied: &ProfileFiles,
+    manage_limits: bool,
 ) -> Result<ProfileFiles, ProfileError> {
     let mut result = current.clone();
     let cfg = restore_config(
         file(current, CONFIG)?,
         file(saved, CONFIG)?,
         file(applied, CONFIG)?,
+        manage_limits,
     )?;
     result.insert(CONFIG.into(), cfg);
     let now = file(current, AUTH)?;

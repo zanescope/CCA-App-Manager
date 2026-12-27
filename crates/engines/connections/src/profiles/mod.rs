@@ -372,7 +372,7 @@ pub fn official(
     saved: &ProfileFiles,
     applied: &ProfileFiles,
 ) -> Result<ProfileFiles, ProfileError> {
-    restore(client, current, saved, applied, None, None, None)
+    restore(client, current, saved, applied, RestoreContext::default())
 }
 
 /// The engine supplies the stored provider key to distinguish an unused plaintext
@@ -384,7 +384,26 @@ pub fn official_with_key(
     applied: &ProfileFiles,
     key: &str,
 ) -> Result<ProfileFiles, ProfileError> {
-    restore(client, current, saved, applied, Some(key), None, None)
+    restore(
+        client,
+        current,
+        saved,
+        applied,
+        RestoreContext {
+            key: Some(key),
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct RestoreContext<'a> {
+    pub key: Option<&'a str>,
+    pub last_provider: Option<&'a str>,
+    pub applied_entry: Option<&'a [u8]>,
+    // The pure API receives the direct result of provider(). Persisted
+    // receipts additionally carry the profile that authorized this write.
+    pub profile: Option<&'a ProviderProfile>,
 }
 
 pub(crate) fn restore(
@@ -392,20 +411,23 @@ pub(crate) fn restore(
     current: &ProfileFiles,
     saved: &ProfileFiles,
     applied: &ProfileFiles,
-    key: Option<&str>,
-    last_provider: Option<&str>,
-    applied_entry: Option<&[u8]>,
+    context: RestoreContext<'_>,
 ) -> Result<ProfileFiles, ProfileError> {
     match client {
-        Client::Codex => codex::official(current, saved, applied),
+        Client::Codex => codex::official(
+            current,
+            saved,
+            applied,
+            context.profile.is_none_or(|p| p.context_window.is_some()),
+        ),
         Client::ClaudeCode | Client::ClaudeDesktop => claude::official(
             client,
             current,
             saved,
             applied,
-            key,
-            last_provider,
-            applied_entry,
+            context.key,
+            context.last_provider,
+            context.applied_entry,
         ),
         Client::Antigravity => antigravity::official(current, saved, applied),
     }

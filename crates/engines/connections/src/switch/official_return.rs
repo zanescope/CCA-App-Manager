@@ -124,9 +124,10 @@ impl ConnectionEngine<'_> {
         live: &ProfileFiles,
         saved: &Saved,
         prior_key: Option<&str>,
-        intent: &Intent,
+        interrupted: (&Pending, &Intent),
         applied_entry: Option<&[u8]>,
     ) -> Result<ProfileFiles> {
+        let (pending, intent) = interrupted;
         if !intent.before.keys().eq(live.keys()) || !saved.matches_write(&intent.after) {
             return Err(Error::Invalid);
         }
@@ -145,10 +146,31 @@ impl ConnectionEngine<'_> {
         // Both clients have one provider configuration file. Its owned fields
         // must match a recorded side; each adapter independently preserves live
         // preferences and, for Codex, validates refreshed official OAuth.
-        let restore = |applied| {
-            profiles::official_with_key(scope.client, live, &saved.official, applied, &saved.key)
+        let restore = |applied, profile: &ProviderProfile| {
+            profiles::restore(
+                scope.client,
+                live,
+                &saved.official,
+                applied,
+                profiles::RestoreContext {
+                    key: Some(&saved.key),
+                    profile: Some(profile),
+                    ..Default::default()
+                },
+            )
         };
-        Ok(restore(&intent.after).or_else(|_| restore(&intent.before))?)
+        if let Ok(files) = restore(&intent.after, &saved.profile) {
+            return Ok(files);
+        }
+        // A provider-to-provider switch may still show the previous route.
+        // Only that receipt can establish ownership of its context limits.
+        if scope.client == Client::Codex {
+            if let Some(id) = &pending.previous {
+                let previous: Saved = scope.secret(self.vault, id, "slot")?;
+                return Ok(restore(&intent.before, &previous.profile)?);
+            }
+        }
+        Ok(restore(&intent.before, &saved.profile)?)
     }
 
     pub(super) fn interrupted_provider(&self, scope: &Scope) -> Result<(Pending, Option<Intent>)> {

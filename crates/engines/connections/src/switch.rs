@@ -970,13 +970,13 @@ impl ConnectionEngine<'_> {
             let current = restored.as_ref().unwrap_or(&current);
             let official_entry = scope.read_desktop_applied_entry(&previous.official)?;
             let official_entry = official_entry.as_deref().map(Vec::as_slice);
-            if let Some((_, Some(intent))) = &interrupted {
+            if let Some((pending, Some(intent))) = &interrupted {
                 self.restore_interrupted_profile(
                     scope,
                     current,
                     previous,
                     prior_key,
-                    intent,
+                    (pending, intent),
                     official_entry,
                 )?
             } else {
@@ -985,9 +985,12 @@ impl ConnectionEngine<'_> {
                     current,
                     &previous.official,
                     &previous.applied,
-                    Some(&previous.key),
-                    previous.last_provider_gateway.as_deref(),
-                    official_entry,
+                    profiles::RestoreContext {
+                        key: Some(&previous.key),
+                        last_provider: previous.last_provider_gateway.as_deref(),
+                        applied_entry: official_entry,
+                        profile: Some(&previous.profile),
+                    },
                 )?
             }
         } else {

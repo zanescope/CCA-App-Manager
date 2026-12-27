@@ -526,6 +526,87 @@ fn taking_over_an_external_gateway_preserves_a_separate_verified_slot() {
 }
 
 #[test]
+fn codex_context_window_interrupted_replacement_uses_the_matching_profile_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let mut first = profile();
+    first.context_window = Some(1_000_000);
+    committed_provider(&f, Client::Codex, &first, KEY, false);
+    let mut next = profile();
+    next.base_url.push_str("/next");
+    committed_provider(&f, Client::Codex, &next, ROTATED_KEY, true);
+    let file = f.home.join("config.toml");
+    let previous = fs::read_to_string(&file).unwrap();
+    assert!(previous.contains("model_context_window = 1000000"));
+    let user_edit = "theme = 'light'\r\n";
+    fs::write(&file, format!("{user_edit}{previous}")).unwrap();
+    let locked = EndpointPolicy::default();
+    assert_eq!(
+        select_on(&f.with_policy(&locked), &f.home, Client::Codex, official()),
+        Slot::Official
+    );
+    assert_file(&file, &[user_edit.as_bytes(), CONFIG].concat());
+}
+
+#[test]
+fn codex_context_window_captured_by_a_legacy_slot_is_not_managed() {
+    for live in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let e = f.engine();
+        switch_with_entry(&e, &f.home, Client::Codex, &profile());
+        let file = f.home.join("config.toml");
+        let original = fs::read_to_string(&file).unwrap();
+        let budgets =
+            "model_context_window = 512000 # mine\r\nmodel_auto_compact_token_limit = 460800\r\n";
+        let captured = format!("{budgets}{original}");
+        {
+            let mut vault = f.vault.0.lock().unwrap();
+            let slot = vault
+                .iter_mut()
+                .find(|(key, _)| key.ends_with("-slot"))
+                .unwrap()
+                .1;
+            let mut value: Value = serde_json::from_slice(slot).unwrap();
+            assert!(value["profile"].get("context_window").is_none());
+            value["applied"]["config.toml"] = captured.clone().into();
+            *slot = serde_json::to_vec(&value).unwrap();
+        }
+        let contents = if live {
+            captured.replace("460800", "470000")
+        } else {
+            captured
+        };
+        fs::write(&file, &contents).unwrap();
+        if live {
+            let commit = codex_live::prepare(&e, &f.home, Slot::Official);
+            assert!(serde_json::to_value(&commit.edits)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| !matches!(
+                    item["keyPath"].as_str(),
+                    Some("model_context_window" | "model_auto_compact_token_limit")
+                )));
+            codex_live::app_server_write(&f.home, &commit);
+            assert_eq!(e.recover_codex_live(&f.home, None).unwrap(), Slot::Official);
+        } else {
+            assert_eq!(f.select(official()), Slot::Official);
+        }
+        let restored = fs::read_to_string(&file).unwrap();
+        assert!(restored.contains("model_context_window = 512000 # mine"));
+        assert!(restored.contains(if live {
+            "model_auto_compact_token_limit = 470000"
+        } else {
+            "model_auto_compact_token_limit = 460800"
+        }));
+    }
+}
+
+#[test]
 fn legacy_slots_that_captured_user_fields_still_restore_only_managed_changes() {
     for (client, config) in [
         (Client::Codex, "config.toml"),

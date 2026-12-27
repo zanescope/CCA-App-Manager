@@ -248,6 +248,36 @@ fn codex_supports_existing_inline_provider_tables() {
 }
 
 #[test]
+fn codex_context_window_only_rejects_a_selected_override_when_managing_the_budget() {
+    let mut explicit = profile();
+    explicit.context_window = Some(1_000_000);
+    for key in ["model_context_window", "model_auto_compact_token_limit"] {
+        let mut current = empty(Client::Codex);
+        let config = format!("profile='personal'\n[profiles.personal]\n{key}=256000\n");
+        put(&mut current, "config.toml", config.as_bytes());
+        assert!(matches!(
+            provider(Client::Codex, &current, &explicit, TOKEN),
+            Err(ProfileError::Conflict("config.toml"))
+        ));
+        let active = provider(Client::Codex, &current, &profile(), TOKEN).unwrap();
+        assert_eq!(
+            official(Client::Codex, &active, &current, &active).unwrap(),
+            current
+        );
+        put(
+            &mut current,
+            "config.toml",
+            format!("[profiles.other]\n{key}=256000\n").as_bytes(),
+        );
+        let active = provider(Client::Codex, &current, &explicit, TOKEN).unwrap();
+        assert_eq!(
+            official(Client::Codex, &active, &current, &active).unwrap(),
+            current
+        );
+    }
+}
+
+#[test]
 fn codex_official_restores_only_managed_context_after_a_live_window_change() {
     let mut saved = empty(Client::Codex);
     put(
@@ -496,9 +526,11 @@ fn desktop_restores_last_opaque_provider_copy_to_inactive_slot_only_when_no_offi
         &api,
         &original,
         &api,
-        Some(TOKEN),
-        Some(&bytes),
-        None,
+        RestoreContext {
+            key: Some(TOKEN),
+            last_provider: Some(&bytes),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(inactive[claude::GATEWAY].as_deref(), Some(bytes.as_bytes()));
