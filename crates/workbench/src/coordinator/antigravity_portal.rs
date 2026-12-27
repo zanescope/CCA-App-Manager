@@ -81,6 +81,38 @@ pub(super) enum GatewayPublication {
     Switch,
 }
 
+// Saving another profile must not invalidate the running server's launch
+// credential. Compare the complete effective route before reading a secret.
+#[cfg(any(windows, test))]
+fn retain_verified_binding(
+    next: &mut AntigravityPortalRouteState,
+    previous: Option<&AntigravityPortalRouteState>,
+    mode: GatewayPublication,
+    verify: impl FnOnce(&GatewayCredential) -> bool,
+) -> bool {
+    let Some(route) = previous.filter(|_| mode == GatewayPublication::Refresh) else {
+        return false;
+    };
+    if route.secret_ref.is_empty() || route.generation.is_empty() {
+        return false;
+    }
+    let mut candidate = next.clone();
+    candidate.secret_ref.clone_from(&route.secret_ref);
+    candidate.generation.clone_from(&route.generation);
+    if &candidate != route
+        || !verify(&GatewayCredential {
+            secret_ref: route.secret_ref.clone(),
+            generation: route.generation.clone(),
+            gateway_url: route.gateway_url.clone(),
+            wire_protocol: route.wire_protocol.clone(),
+        })
+    {
+        return false;
+    }
+    *next = candidate;
+    true
+}
+
 impl OperationCoordinator {
     /// Default non-secret route state JSON file stored under CCA's own `SharedStateRoot`.
     pub fn antigravity_portal_route_state_path(&self) -> PathBuf {
@@ -403,8 +435,18 @@ impl OperationCoordinator {
             }
         }
         if let Some(key) = secret {
-            let previous = previous.as_ref().map_or("", |route| &route.secret_ref);
-            self.stage_gateway_credential(&mut next, previous, tx_id, key)?;
+            #[cfg(windows)]
+            let retained = retain_verified_binding(&mut next, previous.as_ref(), mode, |binding| {
+                binding
+                    .read(&self.flavor_id)
+                    .is_ok_and(|stored| stored.as_slice() == key.as_bytes())
+            });
+            #[cfg(not(windows))]
+            let retained = false;
+            if !retained {
+                let previous = previous.as_ref().map_or("", |route| &route.secret_ref);
+                self.stage_gateway_credential(&mut next, previous, tx_id, key)?;
+            }
         }
         // The running App can change its slot outside the manager's lock.
         if mode != GatewayPublication::Manual && previous != self.gateway_pointer()? {
@@ -685,6 +727,83 @@ impl OperationCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_gateway_refresh_preserves_only_an_authenticated_generation() {
+        let prior = AntigravityPortalRouteState {
+            slot: "provider".into(),
+            gateway_url: "https://gateway.example/v1".into(),
+            wire_protocol: "openai".into(),
+            provider_label: "fixture".into(),
+            secret_ref: GatewayCredential::next_target("fixture", ""),
+            generation: "bound".into(),
+            models: vec!["current".into()],
+            tier_pro: "custom".into(),
+            tier_flash: String::new(),
+            tier_flash_lite: String::new(),
+        };
+        let mut requested = prior.clone();
+        requested.secret_ref = ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET.into();
+        requested.generation.clear();
+        let refresh = |incoming: &str, stored: Option<&str>, old: &AntigravityPortalRouteState| {
+            let mut next = requested.clone();
+            let keep = retain_verified_binding(
+                &mut next,
+                Some(old),
+                GatewayPublication::Refresh,
+                |binding| {
+                    binding.secret_ref == prior.secret_ref
+                        && binding.generation == prior.generation
+                        && binding.gateway_url == prior.gateway_url
+                        && binding.wire_protocol == prior.wire_protocol
+                        && stored == Some(incoming)
+                },
+            );
+            if keep {
+                assert_eq!(next, prior);
+            } else {
+                assert_eq!(next, requested);
+            }
+            keep
+        };
+        assert!(refresh("key-A", Some("key-A"), &prior));
+        assert!(!refresh("key-B", Some("key-A"), &prior));
+        assert!(!refresh("key-A", None, &prior));
+        for field in [
+            "slot",
+            "gatewayUrl",
+            "wireProtocol",
+            "providerLabel",
+            "generation",
+            "secretRef",
+            "tierPro",
+            "tierFlash",
+            "tierFlashLite",
+            "models",
+        ] {
+            let mut value = serde_json::to_value(&prior).unwrap();
+            value[field] = if field == "models" {
+                serde_json::json!(["other"])
+            } else {
+                "other".into()
+            };
+            let changed = serde_json::from_value(value).unwrap();
+            assert!(!refresh("key-A", Some("key-A"), &changed), "{field}");
+        }
+        for mode in [
+            GatewayPublication::Switch,
+            GatewayPublication::Recover,
+            GatewayPublication::Configure,
+        ] {
+            let mut next = requested.clone();
+            assert!(!retain_verified_binding(
+                &mut next,
+                Some(&prior),
+                mode,
+                |_| { panic!("only a refresh may keep the existing credential") }
+            ));
+        }
+    }
 
     #[test]
     fn route_mirror_requires_a_supported_platform_and_explicit_build_capability() {
