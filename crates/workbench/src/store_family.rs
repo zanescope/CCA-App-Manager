@@ -64,6 +64,27 @@ mod windows {
     static CLAUDE: Mutex<Option<Observation>> = Mutex::new(None);
     static CODEX: Mutex<Option<Observation>> = Mutex::new(None);
 
+    /// A post-commit cache cleanup cannot call the OS verifier under the
+    /// installation lock. Reuse only an unexpired, unchanged positive result.
+    pub(crate) fn cached_family(client: &str, root: &Path) -> Option<String> {
+        let cache = match client {
+            "claude" => &CLAUDE,
+            "codex" => &CODEX,
+            _ => return None,
+        };
+        let root = tx_engine::checked_path(root).ok()?;
+        let files = fingerprint(&root).ok()?;
+        let observation = cache.lock().ok()?;
+        observation
+            .as_ref()
+            .filter(|c| {
+                c.registration.root == root
+                    && c.at.elapsed() < Duration::from_secs(30)
+                    && c.files == files
+            })
+            .map(|c| c.registration.family.clone())
+    }
+
     fn fingerprint(root: &Path) -> Result<Vec<(u64, u64, u64)>, WorkbenchError> {
         [
             "",
@@ -146,7 +167,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::{claude_family, codex};
+pub(crate) use windows::{cached_family, claude_family, codex};
 
 #[cfg(test)]
 mod tests {

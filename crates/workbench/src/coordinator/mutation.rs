@@ -189,6 +189,8 @@ impl OperationCoordinator {
             self.path_guard.validate_allowed(path)?;
         }
 
+        #[cfg(windows)]
+        self.prepare_store_code_cache(target);
         let action = operation.action();
         let label = match operation {
             InstallMutation::Patch | InstallMutation::AcceptBaseline => action.to_owned(),
