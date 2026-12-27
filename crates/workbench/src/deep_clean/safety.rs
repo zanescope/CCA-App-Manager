@@ -76,6 +76,81 @@ fn package_has_container(dirs: &HostDirs, name: &str) -> bool {
         .unwrap_or(true)
 }
 
+// Only protect homes covered by the actual, filtered deletion plan. An
+// unrelated desktop copy or cache-only request does not consume a profile.
+fn profile_targets(
+    dirs: &HostDirs,
+    items: &[DeepCleanPlanItem],
+) -> Result<Vec<PathBuf>, WorkbenchError> {
+    let mut targets = Vec::new();
+    for item in items.iter().filter(|item| item.will_remove) {
+        if item.category == DeepCleanCategory::L4UserData
+            && item.kind == DeepCleanItemKind::Directory
+        {
+            targets.push(PathBuf::from(&item.target));
+        }
+        // A Store wizard also removes virtualized profiles which might not
+        // be among the individual filesystem candidates. Never turn these
+        // extra lock targets into deletion items.
+        if item.kind == DeepCleanItemKind::MsixPackage
+            && platform::msix_package_matches_app(TargetApp::Claude, &item.target)
+        {
+            let Some(local) = dirs.local_app_data.as_ref() else {
+                continue;
+            };
+            let Some((name, tail)) = item.target.split_once('_') else {
+                continue;
+            };
+            let publisher = tail.rsplit('_').next().unwrap_or_default();
+            if !["Claude", "Anthropic.Claude"]
+                .iter()
+                .any(|value| name.eq_ignore_ascii_case(value))
+                || publisher.is_empty()
+                || !publisher.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return Err(WorkbenchError::precondition("无法核实商店应用的配置目录。"));
+            }
+            let cache = local
+                .join("Packages")
+                .join(format!("{name}_{publisher}"))
+                .join("LocalCache");
+            for scope in ["Local", "Roaming"] {
+                targets.push(cache.join(scope).join("Claude-3p"));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn check_pending_connections(state: &Path) -> Result<(), WorkbenchError> {
+    use ::connections::{require_no_pending_switch, Client};
+    if !tx_engine::checked_path(state)?.try_exists()? {
+        return Ok(());
+    }
+    for client in [
+        Client::ClaudeCode,
+        Client::ClaudeDesktop,
+        Client::Codex,
+        Client::Antigravity,
+    ] {
+        require_no_pending_switch(state, client).map_err(|_| {
+            WorkbenchError::precondition(
+                "配置目录仍有待恢复的连接、档案或会话迁移，或无法确认其状态。请先完成恢复再清理。",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn preview_profiles(dirs: &HostDirs, items: &[DeepCleanPlanItem]) -> Result<(), WorkbenchError> {
+    let shared = tx_engine::SharedStateRoot::with_base_dir(dirs.shared_state_base.clone());
+    for home in profile_targets(dirs, items)? {
+        let (_, state) = shared.install_dir_for(&home)?;
+        check_pending_connections(&state)?;
+    }
+    Ok(())
+}
+
 pub(super) fn conflicts(
     app: TargetApp,
     dirs: &HostDirs,
@@ -83,6 +158,9 @@ pub(super) fn conflicts(
     items: &[DeepCleanPlanItem],
 ) -> Vec<String> {
     let mut reasons = Vec::new();
+    if let Err(error) = preview_profiles(dirs, items) {
+        reasons.push(error.message);
+    }
     if dirs.is_macos() {
         if selection.include_l3_credentials {
             reasons.push(macos::KEYCHAIN_NOTICE.into());
@@ -223,7 +301,7 @@ pub(super) fn lock_targets(
     plan: &DeepCleanPlan,
     tx: &str,
 ) -> Result<Vec<TargetLockGuard>, WorkbenchError> {
-    let mut targets = Vec::new();
+    let mut targets = profile_targets(dirs, &plan.items)?;
     for item in plan.items.iter().filter(|i| i.will_remove) {
         let path = Path::new(&item.target);
         match item.category {
@@ -258,9 +336,6 @@ pub(super) fn lock_targets(
                     })?;
                 targets.push(root.clone());
             }
-            DeepCleanCategory::L4UserData if item.kind == DeepCleanItemKind::Directory => {
-                targets.push(path.to_owned())
-            }
             _ => {}
         }
     }
@@ -270,6 +345,7 @@ pub(super) fn lock_targets(
             .acquire_ordered_locks(&targets, &coord.flavor_id, tx, "deep-clean")?;
     for lock in &locks {
         check_state(lock.install_state_dir())?;
+        check_pending_connections(lock.install_state_dir())?;
     }
     Ok(locks)
 }

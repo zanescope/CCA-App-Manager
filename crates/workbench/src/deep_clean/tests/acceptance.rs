@@ -967,3 +967,146 @@ fn windows_isolated_executable_copies() {
         );
     }
 }
+
+#[test]
+fn l4_cannot_remove_a_home_while_its_connection_or_thread_publication_is_unsettled() {
+    for (app, base, client, marker) in [
+        (
+            TargetApp::Codex,
+            ".codex",
+            "connection-codex",
+            "thread-sync.json",
+        ),
+        (
+            TargetApp::Codex,
+            ".codex",
+            "connection-codex",
+            "pending.json",
+        ),
+        (
+            TargetApp::Codex,
+            ".codex",
+            "connection-codex",
+            "library-publish.json",
+        ),
+        (
+            TargetApp::Claude,
+            ".claude",
+            "connection-claude-code",
+            "pending.json",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = make_host_dirs(tmp.path());
+        let coord = coordinator(tmp.path());
+        let home = dirs.home_dir.as_ref().unwrap().join(base);
+        let history = home.join("sessions/user.jsonl");
+        seed(&history, b"keep\n");
+        let selection_l4 = DeepCleanSelection {
+            include_l4_user_data: true,
+            confirm_l4_data_loss: true,
+            ..selection()
+        };
+        let backend = FakeBackend::default();
+        let probe = StaticProbe(vec![]);
+        let preview =
+            || coord.preview_deep_clean_with_deps(app, &selection_l4, &dirs, &backend, &probe);
+        let plan = preview();
+        assert!(plan
+            .items
+            .iter()
+            .any(|row| row.will_remove && Path::new(&row.target) == home));
+        assert!(
+            plan.blocking_reasons.is_none(),
+            "{:?}",
+            plan.blocking_reasons
+        );
+        let (_, state) = coord.shared_state.install_dir_for(&home).unwrap();
+        assert!(!state.exists());
+        let file = state.join(client).join(marker);
+        seed(&file, b"unsettled");
+        let before = fs::read_dir(&state).unwrap().count();
+        let blocked = preview();
+        assert_eq!(fs::read_dir(&state).unwrap().count(), before);
+        assert!(
+            blocked.blocking_reasons.is_some(),
+            "preview must stop for {marker}"
+        );
+        assert!(
+            safety::lock_targets(&coord, &dirs, &plan, "check-l4").is_err(),
+            "locked recheck must stop for {marker}"
+        );
+        assert!(coord
+            .execute_deep_clean_with_deps(
+                app,
+                &plan.plan_digest,
+                &selection_l4,
+                &dirs,
+                &backend,
+                &probe
+            )
+            .is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"unsettled");
+        assert_eq!(fs::read(&history).unwrap(), b"keep\n");
+        let cache_only =
+            coord.preview_deep_clean_with_deps(app, &selection(), &dirs, &backend, &probe);
+        assert!(
+            cache_only.blocking_reasons.is_none(),
+            "an unrelated cache cleanup remains available"
+        );
+        fs::remove_file(&file).unwrap();
+        assert!(preview().blocking_reasons.is_none());
+    }
+}
+
+#[test]
+fn l4_checks_only_the_selected_package_profiles_without_promoting_them_to_deletion_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = make_host_dirs(tmp.path());
+    let coord = coordinator(tmp.path());
+    let selection = DeepCleanSelection {
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+        ..uninstall()
+    };
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    backend.msix.lock().unwrap().push(SystemTraceEntry {
+        target: "Claude_1.2.3.0_x64__fixture".into(),
+        label: "fixture".into(),
+        detail: String::new(),
+    });
+    let base = dirs
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("Packages/Claude_fixture/LocalCache");
+    let home = base.join("Roaming/Claude-3p");
+    seed(&home.join("config.json"), b"{}");
+    let preview = || {
+        coord.preview_deep_clean_with_deps(TargetApp::Claude, &selection, &dirs, &backend, &probe)
+    };
+    let original = preview();
+    assert!(original
+        .items
+        .iter()
+        .any(|i| i.kind == DeepCleanItemKind::MsixPackage && i.will_remove));
+    assert!(!original
+        .items
+        .iter()
+        .any(|i| i.will_remove && Path::new(&i.target) == home));
+    let marker = |root: &Path| {
+        coord
+            .shared_state
+            .install_dir_for(root)
+            .unwrap()
+            .1
+            .join("connection-claude-desktop/pending.json")
+    };
+    seed(&marker(&base.join("Roaming/other")), b"other");
+    assert!(preview().blocking_reasons.is_none());
+    seed(&marker(&home), b"recover");
+    assert!(preview().blocking_reasons.is_some());
+    assert!(safety::lock_targets(&coord, &dirs, &original, "msix-connection").is_err());
+    assert_eq!(fs::read(marker(&home)).unwrap(), b"recover");
+}
