@@ -2570,6 +2570,10 @@ test('Codex delegation rejects later routing tables after harmless role sections
   const src=await fs.readFile(path.resolve(__dirname,'../crates/adapters/codex/src/account_portal/delegation.cjs'),'utf8');
   const read=vm.runInNewContext(src+'\n;readCodexRole',{});
   assert.equal(read('model="gpt-6-sol"\n[tools]\nallow=true').model,'gpt-6-sol');
+  for (const key of ["features","profiles","model_providers"]) {
+    assert.throws(()=>read(key+' = { multi_agent = false }'));
+    assert.throws(()=>read('"'+key+'" = {}'));
+  }
   for (const name of ['agents.child','model_providers.alt','profiles.work','features']) {
     assert.throws(()=>read('model="gpt-6-sol"\n[tools]\nallow=true\n['+name+']\nmodel="other"'));
   }

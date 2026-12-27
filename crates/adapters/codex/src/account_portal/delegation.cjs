@@ -94,7 +94,7 @@ function readCodexRole(text) {
     const pair=/^(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))\s*=\s*(.*)$/.exec(line);
     if (!pair) throw Error();
     const key=pair[1] || pair[2] || pair[3];
-    if (["model_provider","model_catalog_json","profile","agents"].includes(key)) throw Error();
+    if (["model_provider","model_catalog_json","profile","agents","features","profiles","model_providers"].includes(key)) throw Error();
     if (key!=="model" && key!=="model_reasoning_effort") {
       const delimiter=/^("""|''')/.exec(pair[4])?.[1];
       if (delimiter && !pair[4].slice(3).includes(delimiter)) multiline=delimiter;
