@@ -173,6 +173,13 @@ impl ConnectionRequest {
         vault: &dyn CredentialVault,
     ) -> Result<(), WorkbenchError> {
         if let OwnedSelection::Provider(profile, key, identity) = &mut self.0 {
+            // Keep direct saves and switch previews consistent with public
+            // imports. Reject an inapplicable field before resolving a key.
+            if client != ConnectionClient::Codex && profile.context_window.is_some() {
+                return Err(WorkbenchError::precondition(
+                    "仅 Codex 支持设置此上下文窗口。",
+                ));
+            }
             if key.trim().is_empty() {
                 let id = identity
                     .id

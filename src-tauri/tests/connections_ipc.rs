@@ -773,3 +773,40 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
         scan_journals(&f.root.join("state"));
     }
 }
+
+#[test]
+fn only_codex_can_stage_a_context_window_and_the_preview_is_read_only() {
+    let fixture = Fixture::new();
+    let (_app, view) = fixture.open(&["gateway.fixture.test"]);
+    let mut request = selection("gateway.fixture.test");
+    request["contextWindow"] = json!(128000);
+    for client in ["claude-code", "antigravity", "claude-desktop"] {
+        let reply = invoke(
+            &view,
+            "stage_connection_provider",
+            json!({"client":client,"selection":request}),
+        );
+        assert!(
+            matches!(reply, Err(ref error) if error["code"] == "precondition_failed"),
+            "{client}"
+        );
+    }
+    let preview = preview(&view, request);
+    let fields = preview["fields"].as_array().unwrap();
+    for field in ["model_context_window", "model_auto_compact_token_limit"] {
+        assert!(fields.contains(&json!({"file":"config.toml","field":field})));
+    }
+    assert!(!preview["fields"].to_string().contains("128000"));
+    assert_eq!(
+        fs::read(fixture.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert_eq!(
+        fs::read(fixture.home.join("auth.json")).unwrap(),
+        fixture.auth
+    );
+    assert_eq!(confirm(&view, &preview).unwrap(), "Provider");
+    let toml = fs::read_to_string(fixture.home.join("config.toml")).unwrap();
+    assert!(toml.contains("model_context_window = 128000"));
+    assert!(toml.contains("model_auto_compact_token_limit = 115200"));
+}
