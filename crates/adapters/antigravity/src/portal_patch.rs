@@ -247,7 +247,15 @@ fn promise_executor<'a, 'b>(statement: &'a Statement<'b>) -> Option<&'a [Stateme
     Some(body.statements.as_slice())
 }
 
-fn language_hooks(source: &str) -> Result<(usize, usize, usize, usize)> {
+struct LanguageHooks {
+    env: usize,
+    capture: usize,
+    prepare: usize,
+    finish: usize,
+    cold_timer: Option<(usize, usize)>,
+}
+
+fn language_hooks(source: &str) -> Result<LanguageHooks> {
     let missing = || AntigravityError::PortalAnchorMissing(LANGUAGE_SERVER_ENTRY.into());
     let arena = Allocator::default();
     let script = parsed_js(&arena, source).ok_or_else(missing)?;
@@ -300,29 +308,102 @@ fn language_hooks(source: &str) -> Result<(usize, usize, usize, usize)> {
             .filter_map(environment_declaration),
     )
     .ok_or_else(missing)?;
-    Ok((env, capture, prepare, start_body.span.end as usize - 1))
+    let first = script
+        .tokens
+        .partition_point(|t| t.span().start < start_body.span.start);
+    let last = script
+        .tokens
+        .partition_point(|t| t.span().end <= start_body.span.end);
+    let cold_timer = if script.program.body.iter().any(|stmt| {
+        matches!(stmt, Statement::VariableDeclaration(decl)
+            if decl.span.source_text(source) == "const LS_STARTUP_TIMEOUT_MS = 60000;")
+    }) {
+        cold_timer_hook(statements, &script.tokens[first..last], source)
+    } else {
+        None
+    };
+    Ok(LanguageHooks {
+        env,
+        capture,
+        prepare,
+        finish: start_body.span.end as usize - 1,
+        cold_timer,
+    })
 }
 
-// Only extend the known 60 s port timer on the first local launch. Keep
-// AGY's original timer handle so success, exit and shutdown cancel it too.
-fn cold_timer_hook(body: &str) -> Option<(usize, usize)> {
-    const START: &str = "const timer = setTimeout(() => {";
-    const GUARD: &str = "if (!resolved) {";
-    let start = unique(body.match_indices(START).map(|(i, _)| i))?;
-    let callback = body[start + START.len()..].trim_start();
-    let inner = callback.strip_prefix(GUARD)?;
-    let (failure, _) = inner.split_once("}, LS_STARTUP_TIMEOUT_MS);")?;
-    (failure.trim_start().starts_with("resolved = true;")
-        && failure.contains("reject(new Error(`Timeout: language server did not report its port within ${LS_STARTUP_TIMEOUT_MS / 1000}s`))")
-        && body[..start].contains("_lsProcess = ")
-        && body[..start].contains("_intentionalTermination")
-        && body.contains("clearTimeout(timer)"))
-    .then_some((start, body.len() - inner.len()))
+// The optional extension only belongs to the launch function or its
+// returned Promise executor. Commented examples and unrelated timers must
+// not change the code or the number of sentinels expected on reinstallation.
+fn cold_timer_hook(
+    statements: &[Statement<'_>],
+    tokens: &[oxc_parser::Token],
+    source: &str,
+) -> Option<(usize, usize)> {
+    const REJECT: &str = "reject(new Error(`Timeout: language server did not report its port within ${LS_STARTUP_TIMEOUT_MS / 1000}s`))";
+    let executors = statements.iter().filter_map(promise_executor).flatten();
+    let (start, guard) = unique(statements.iter().chain(executors).filter_map(|stmt| {
+        let Statement::VariableDeclaration(decl) = stmt else {
+            return None;
+        };
+        let [var] = decl.declarations.as_slice() else {
+            return None;
+        };
+        let Expression::CallExpression(call) = var.init.as_ref()? else {
+            return None;
+        };
+        let [Argument::ArrowFunctionExpression(callback), Argument::Identifier(delay)] =
+            call.arguments.as_slice()
+        else {
+            return None;
+        };
+        if delay.name != "LS_STARTUP_TIMEOUT_MS"
+            || !decl
+                .span
+                .source_text(source)
+                .starts_with("const timer = setTimeout(() => {")
+        {
+            return None;
+        }
+        let ArrowFunctionBody::FunctionBody(body) = &callback.body else {
+            return None;
+        };
+        let Statement::IfStatement(test) = body.statements.first()? else {
+            return None;
+        };
+        let Statement::BlockStatement(block) = &test.consequent else {
+            return None;
+        };
+        if !test
+            .span
+            .source_text(source)
+            .starts_with("if (!resolved) {")
+            || !matches!(block.body.first(),Some(Statement::ExpressionStatement(s))
+                if s.span.source_text(source) == "resolved = true;")
+            || !block.body.iter().any(|s| {
+                matches!(s, Statement::ExpressionStatement(s)
+                if s.span.source_text(source).trim_end_matches(';') == REJECT)
+            })
+        {
+            return None;
+        }
+        Some((decl.span.start, block.span.start + 1))
+    }))?;
+    let before = &tokens[..tokens.partition_point(|t| t.span().end <= start)];
+    (portal_compat::has_tokens(before, source, &["_lsProcess", "="])
+        && portal_compat::has_tokens(before, source, &["_intentionalTermination"])
+        && portal_compat::has_tokens(tokens, source, &["clearTimeout", "(", "timer", ")"]))
+    .then_some((start as usize, guard as usize))
 }
 
 fn patch_language_server(source: &str) -> Result<String> {
     let mut out = strip_portal_sentinels(source)?;
-    let (env, capture, prepare, finish) = language_hooks(&out)?;
+    let LanguageHooks {
+        env,
+        capture,
+        prepare,
+        finish,
+        cold_timer,
+    } = language_hooks(&out)?;
     let env_hook = "if (typeof globalThis.__ccaAgPortalApplyLsEnv === 'function') { globalThis.__ccaAgPortalApplyLsEnv(env); }";
     let mut hooks = vec![
         // env may be declared inside a synchronous Promise executor.
@@ -340,11 +421,9 @@ fn patch_language_server(source: &str) -> Result<String> {
             "globalThis.__ccaAgPortalLastLsArgs = { port, csrf, options };",
         ),
     ];
-    if let Some((start, guard)) = cold_timer_hook(&out[prepare..finish])
-        .filter(|_| out.contains("const LS_STARTUP_TIMEOUT_MS = 60000;"))
-    {
-        hooks.push((prepare+start, "const ccaColdChild = !startLanguageServer.ccaStarted && !ccaOptions?.wsl && !ccaOptions?.headless ? _lsProcess : null; startLanguageServer.ccaStarted = true; let ccaExtended = false;"));
-        hooks.push((prepare+guard, r#"if (ccaExtended) {
+    if let Some((start, guard)) = cold_timer {
+        hooks.push((start, "const ccaColdChild = !startLanguageServer.ccaStarted && !ccaOptions?.wsl && !ccaOptions?.headless ? _lsProcess : null; startLanguageServer.ccaStarted = true; let ccaExtended = false;"));
+        hooks.push((guard, r#"if (ccaExtended) {
                 resolved = true;
                 reject(new Error('Timeout: language server did not report its port within 120s'));
                 return;
@@ -364,6 +443,11 @@ fn patch_language_server(source: &str) -> Result<String> {
     out.push_str(&format!(
         "\n{CCA_AG_PORTAL_BEGIN}\nexports.ccaRestartForRoute = async function ccaRestartForRoute() {{\n  const last = globalThis.__ccaAgPortalLastLsArgs;\n  if (!last) throw new Error('language_server_not_initialized');\n  await killLanguageServer();\n  return startAndMonitorLanguageServer(last.port, last.csrf, last.options);\n}};\n{CCA_AG_PORTAL_END}"
     ));
+    if parsed_js(&Allocator::default(), &out).is_none() {
+        return Err(AntigravityError::PortalAnchorMissing(
+            LANGUAGE_SERVER_ENTRY.into(),
+        ));
+    }
     Ok(out)
 }
 
@@ -846,6 +930,53 @@ mod tests {
             assert!(has_portal_layer(&partial).unwrap());
             assert!(reapply_on_view(&partial, &stock, &asar_core::memory_replacement).is_err());
         }
+    }
+
+    #[test]
+    fn cold_port_timer_requires_executable_launch_and_cancellation_sites() {
+        let shell = r#"const LS_STARTUP_TIMEOUT_MS = 60000;
+        async function startLanguageServer(port, csrf, options = {}) {
+          if (_intentionalTermination) return;
+          return new Promise((resolve, reject) => {
+            const env = { ...process.env, ...loginShellEnv };
+            _lsProcess = spawn(env);
+            let resolved = false;
+            @TIMER@
+            _lsProcess.on('exit', () => clearTimeout(timer));
+          });
+        }
+        async function startAndMonitorLanguageServer(port, csrf, options = {}) {}
+        async function killLanguageServer() {}"#;
+        let timer = r#"const timer = setTimeout(() => { if (!resolved) { resolved = true; reject(new Error(`Timeout: language server did not report its port within ${LS_STARTUP_TIMEOUT_MS / 1000}s`)); } }, LS_STARTUP_TIMEOUT_MS);"#;
+        let real = shell.replace("@TIMER@", timer);
+        for decoy in [
+            shell.replace("@TIMER@", &format!("/* {timer} */")),
+            shell.replace("@TIMER@", &format!("const example = \"{timer}\";")),
+            shell.replace("@TIMER@", &format!("function unrelated() {{ {timer} }}")),
+            real.replace("clearTimeout(timer)", "noop(/* clearTimeout(timer) */)"),
+            real.replace(
+                "const LS_STARTUP_TIMEOUT_MS = 60000;",
+                "/* const LS_STARTUP_TIMEOUT_MS = 60000; */",
+            ),
+            real.replace("_lsProcess = spawn(env);", "/* _lsProcess = spawn(env); */"),
+            real.replace(
+                "_intentionalTermination",
+                "false /* _intentionalTermination */",
+            ),
+            real.replace("reject(new Error(", "/* reject(new Error(")
+                .replace("s`));", "s`)); */"),
+        ] {
+            assert!(parsed_js(&Allocator::default(), &decoy).is_some());
+            let patched = patch_language_server(&decoy).unwrap();
+            assert!(!patched.contains("ccaExtended"), "{decoy}");
+            assert!(parsed_js(&Allocator::default(), &patched).is_some());
+            assert_eq!(strip_portal_sentinels(&patched).unwrap(), decoy);
+        }
+        let annotated = shell.replace("@TIMER@", &format!("/* {timer} */\n{timer}"));
+        let patched = patch_language_server(&annotated).unwrap();
+        assert_eq!(patched.matches("timer.refresh();").count(), 1);
+        assert!(parsed_js(&Allocator::default(), &patched).is_some());
+        assert_eq!(strip_portal_sentinels(&patched).unwrap(), annotated);
     }
 
     #[test]

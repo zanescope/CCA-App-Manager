@@ -80,6 +80,143 @@ test('AGY fits a full 26-model catalog without truncating base IDs, tiers or a l
   }
 });
 
+test('AGY reserves offline literal IDs without rejecting authorized literal models',()=>{
+  const base='gpt-6-sol', literal=base+'-high';
+  const original={id:base,index:1,key:'fixture-B',efforts:[]};
+  const reserved=new Set([literal]);
+  const request={model:literal};
+  const current=new Map([[base,original]]);
+  const hot=routingPlan([original],nativeRows,effortBudgets,base);
+  assert.throws(()=>hot.map(request,current,reserved),/unavailable/);
+  const cold=routingPlan([original],nativeRows,effortBudgets,base,true,reserved);
+  assert.deepEqual(cold.native.map(r=>r.id),[base]);
+  assert.throws(()=>cold.map(request,current),/unavailable/);
+  const real={id:literal,index:0,key:'fixture-primary',efforts:[]};
+  const rows=[real,original];
+  const explicit=routingPlan(rows,nativeRows,effortBudgets,base,true,reserved);
+  assert.deepEqual(explicit.map(request,new Map(rows.map(r=>[r.id,r])),reserved),{body:request,index:0});
+});
+
+test('AGY honors explicitly empty and unrecognized effort sets at launch and after refresh',async()=>{
+  for(const declared of [[],['unknown']]) {
+    const names=['gpt-6-sol','claude-opus-5-5','gemini-4-hydrogen','gemini-4-carbon'];
+    const rows=await helpers.fetchModelRows(async()=>Response.json({data:
+      names.map(id=>({id,reasoning_efforts:declared}))}),'fixture-key','openai');
+    assert.ok(rows.every(r=>r.declaredEfforts && !r.efforts.length));
+    const current=agModels(rows.map(r=>({...r,index:0})),'openai');
+    const launch=routingPlan(current,nativeRows,effortBudgets,names[0]);
+    assert.deepEqual(launch.native.map(r=>r.id),names);
+    const live=new Map(current.map(r=>[r.id,r]));
+    const old=catalog(names.map(id=>({id,index:0}))).plan;
+    for (const model of names) {
+      const bare={model};
+      assert.equal(launch.map(bare,live).body,bare);
+      assert.throws(()=>old.map({model,reasoning_effort:'high'},live),/unsupported|unavailable/);
+      if (!model.startsWith('gemini-'))
+        assert.throws(()=>old.map({model:model+'-high'},live),/unsupported|unavailable/);
+    }
+    assert.deepEqual(nativeRows(agModels(current.filter(r=>r.id.startsWith('gemini-')),'genai')).map(r=>r.id),names.slice(2));
+    const literal=['gpt-6-sol-low','gpt-6-sol-high'].map(id=>({id,efforts:[],declaredEfforts:true,index:0}));
+    assert.ok(nativeRows(literal).every(r=>!r.level && !r.budget));
+  }
+});
+
+test('AGY saved primary can hot switch without a writable managed menu, without creating aliases or replacing a user list',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-single-launch-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const gatewayUrl='https://models.example.test/v1',model='gpt-6-sol',primary='fixture-only';
+  const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
+  const hostUrl='http://127.0.0.1:56381';
+  const server=Object.assign(new EventEmitter(),{listening:true,address:()=>({address:'127.0.0.1',port:56381})});
+  const original=()=>assert.fail('unexpected host request');
+  server.on('request',original);
+  const {createRuntime}=new Function('require','module',source+';return module.exports;')(require,{});
+  const profile={gateway:{url:gatewayUrl,enabled:false},models:{defaultModelId:model}};
+  for(const scenario of ['missing','plugins','custom','conflict','foreign-key']) {
+    const custom=scenario==='custom';
+    const saved=scenario==='missing' ? null : scenario==='plugins' ? {plugins:{mine:true}} :
+      custom ? {...profile,models:{defaultModelId:'user-model',list:[{modelId:'user-model'}]}} :
+      {...profile,gateway:scenario==='conflict' ? {enabled:true,url:'https://foreign.example.test/v1'} :
+        {...profile.gateway,apiKey:'foreign-key'}};
+    const state={slot:'official',gatewayUrl,wireProtocol:'openai',models:[model],generation:'1',secretRef:'fixture'};
+    fs.writeFileSync(routeStatePath,JSON.stringify(state));
+    if(saved)fs.writeFileSync(userConfigPath,JSON.stringify(saved));
+    const env={};
+    const app=createRuntime({
+      electron:{app:{getPath:()=>dir}},getHostServer:()=>server,
+      config:{allowRouteSwitch:true,routeStatePath,userConfigPath,modelEndpoint:gatewayUrl+'/models'},
+      isPrivacyHidden:()=>false,readCredential:()=>primary,
+      fetchModels:async()=>Response.json({data:[{id:model}]}),
+      languageServer:{ccaRestartForRoute:async()=>{
+        const finish=await app.prepareModels(hostUrl);
+        app.applyLsEnv(env);
+        await finish?.({process:{}});
+      }},
+      gatewayRequest:()=>assert.fail('no proxy may be installed'),
+    });
+    assert.equal((await app.switchRoute('provider')).ok,true);
+    if(scenario==='conflict' || scenario==='foreign-key') {
+      assert.equal(env.AGY_LLM_GATEWAY_API_KEY,'blocked');
+      assert.equal(env.AGY_LLM_GATEWAY_URL,'http://127.0.0.1:0');
+    } else {
+      assert.equal(env.AGY_LLM_GATEWAY_API_KEY,primary,scenario);
+      assert.equal(env.AGY_LLM_GATEWAY_URL,gatewayUrl);
+      assert.equal(env.AGY_LLM_GATEWAY_MODELS,custom?undefined:model);
+    }
+    assert.deepEqual(server.listeners('request'),[original]);
+    assert.equal(fs.existsSync(path.join(dir,'cca-ag-startup-models.json')),false);
+    if (saved) assert.equal(fs.readFileSync(userConfigPath,'utf8'),JSON.stringify(saved));
+    else assert.equal(fs.existsSync(userConfigPath),false);
+  }
+});
+
+test('AGY legacy group ownership without a menu blocks stale literal alias reassignment on a partial launch',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-legacy-owner-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const gatewayUrl='https://models.example.test/v1',base='gpt-6-sol',literal=base+'-high';
+  const primary='fixture-primary',secondary='fixture-secondary';
+  const owner=require('node:crypto').createHash('sha256').update(JSON.stringify(['antigravity','openai',gatewayUrl,primary])).digest('hex');
+  const old={owner,keys:[secondary],preferred:base,known:[[literal],[base]]};
+  fs.writeFileSync(path.join(dir,'cca-model-groups.bin'),JSON.stringify({schema:1,owners:{[owner]:old}}));
+  const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
+  const state={slot:'provider',gatewayUrl,wireProtocol:'openai',models:[literal],generation:'1',secretRef:'fixture'};
+  fs.writeFileSync(routeStatePath,JSON.stringify(state));
+  const saved=JSON.stringify({gateway:{url:gatewayUrl,enabled:true},models:{defaultModelId:literal}});
+  fs.writeFileSync(userConfigPath,saved);
+  const server=Object.assign(new EventEmitter(),{listening:true,address:()=>({address:'127.0.0.1',port:56198})});
+  const original=()=>assert.fail('unexpected host request');
+  server.on('request',original);
+  const {createRuntime}=new Function('require','module',source+';return module.exports;')(require,{});
+  const app=createRuntime({
+    electron:{app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()}},
+    getHostServer:()=>server,config:{routeStatePath,userConfigPath,modelEndpoint:gatewayUrl+'/models'},
+    readCredential:()=>primary,isPrivacyHidden:()=>false,
+    fetchModels:async(_,init)=>init.headers.Authorization==='Bearer '+primary ?
+      new Response(null,{status:403}) : Response.json({data:[{id:base}]}),
+    gatewayRequest:()=>assert.fail('offline literal cannot go to a secondary key'),
+  });
+  const finish=await app.prepareModels('http://127.0.0.1:56198'),env={};
+  app.applyLsEnv(env);
+  assert.deepEqual(JSON.parse(fs.readFileSync(userConfigPath,'utf8')).models.list.map(r=>r.modelId),[base]);
+  assert.match(env.AGY_LLM_GATEWAY_URL,/\/cca-ag-/);
+  const address=new URL(env.AGY_LLM_GATEWAY_URL);
+  const req=Object.assign(Readable.from([Buffer.from(JSON.stringify({model:literal}))]),{
+    method:'POST',url:address.pathname+'/chat/completions',
+    headers:{host:address.host,authorization:'Bearer '+env.AGY_LLM_GATEWAY_API_KEY},
+    socket:{remoteAddress:'127.0.0.1'},
+  });
+  const res=new PassThrough();
+  res.writeHead=status=>{res.status=status;};
+  res.resume();
+  const closed=once(res,'close');
+  server.emit('request',req,res);
+  await closed;
+  assert.equal(res.status,409);
+  await finish();
+  assert.equal(fs.readFileSync(userConfigPath,'utf8'),saved);
+  assert.deepEqual(server.listeners('request'),[original]);
+});
+
 test('AGY protects the selected ID and never routes omitted models or incomplete synthetic tiers',()=>{
   for (const n of [30,31,32,33,120]) {
     const rows=Array.from({length:n},(_,i)=>({id:'gpt-6.'+i+'-sol',index:0,efforts:[]}));

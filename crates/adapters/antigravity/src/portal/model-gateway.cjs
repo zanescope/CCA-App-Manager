@@ -7,7 +7,7 @@ const __CCA_AG_GATEWAY__ = (() => {
 // total list. Only agModels' native Gemini variants have dedicated slots.
 // Count everything else conservatively, including literal suffixed IDs.
 const customSlots = 32;
-function routingPlan(rows, nativeRows, budgets, selectedId, translate=true) {
+function routingPlan(rows, nativeRows, budgets, selectedId, translate=true, reserved=new Set()) {
   const all = new Set(rows.map(row=>row.id));
   if (all.size!==rows.length) throw Error('ambiguous model ID');
   const custom=rows.filter(row=>!row.variants?.length);
@@ -27,9 +27,9 @@ function routingPlan(rows, nativeRows, budgets, selectedId, translate=true) {
     if (!translate || !spare) break;
     if (!/^(?:gpt-(?:[5-9]|\d{2,})|claude-(?:fable|opus|sonnet|haiku)-(?:[4-9]|\d{2,}))(?:\.\d+)?(?:-[a-z0-9]+)*$/.test(row.id) ||
         /-(?:low|medium|high|xhigh|max)$/.test(row.id) || row.thinking===false ||
-        row.budget || tiers.some(level=>all.has(row.id+'-'+level))) continue;
+        row.budget || tiers.some(level=>all.has(row.id+'-'+level) || reserved.has(row.id+'-'+level))) continue;
     const allowed=tiers.filter(level=>
-      (!row.efforts.length || row.efforts.includes(level)) &&
+      ((!row.declaredEfforts && !row.efforts.length) || row.efforts.includes(level)) &&
       (!row.context || row.context>budgets[level]) && (!row.output || row.output>budgets[level]));
     if (allowed.length<2 || allowed.length-1>spare) continue;
     eligible.set(row,allowed);
@@ -63,7 +63,7 @@ function routingPlan(rows, nativeRows, budgets, selectedId, translate=true) {
   });
   return {
     native, hasAliases:!!aliases.size, omitted:rows.length-visible.length,
-    map(body,current) {
+    map(body,current,unavailable) {
       // Use the individual request, never the latest UI selection. In-flight,
       // auxiliary and restored requests may all have different models.
       const alias=aliases.get(body?.model);
@@ -71,14 +71,18 @@ function routingPlan(rows, nativeRows, budgets, selectedId, translate=true) {
       const original=byId.get(base), row=current?.get(base);
       if (!original || !row || !Number.isInteger(row.index) || row.index<0 ||
           row.index!==original.index || row.key!==original.key ||
-          (alias && current.has(body.model)))
+          // A lower-priority offline group cannot veto an authorized real ID.
+          // A synthetic ID must never reuse a real name held by any group.
+          (alias && (current.has(body.model) || unavailable?.has(body.model))))
         throw Error('model unavailable');
       const effort=body.reasoning_effort;
       if (alias && effort!=null && effort!==alias.level) throw Error('tier mismatch');
       const level=alias?.level ?? effort;
       for (const model of [original,row]) {
         const allowed=model.variants || model.efforts;
-        if (level!=null && allowed?.length && !allowed.includes(level)) throw Error('unsupported effort');
+        if (level!=null && ((model.thinking===false && level!=='none') ||
+            ((model.declaredEfforts || allowed?.length) && !allowed?.includes(level))))
+          throw Error('unsupported effort');
       }
       if (alias && (row.thinking===false || row.budget ||
           (row.output && row.output<=budgets[level]) || (row.context && row.context<=budgets[level])))

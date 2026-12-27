@@ -204,7 +204,7 @@ function agModels(rows, protocol) {
     if (!nativeGemini.test(row.id) || row.thinking===false) return row;
     const levels=['low','medium','high'];
     if (protocol==='genai' && row.id==='gemini-4-hydrogen') levels.push('xhigh');
-    const variants=levels.filter(level=>!row.efforts.length || row.efforts.includes(level));
+    const variants=levels.filter(level=>(!row.declaredEfforts && !row.efforts.length) || row.efforts.includes(level));
     return {...row,variants,efforts:variants};
   });
 }
@@ -244,7 +244,7 @@ function nativeRows(rows) {
   for (const row of rows) {
     const match=/^((?:gpt|claude)-.+)-(low|medium|high)$/.exec(row.id);
     if (!match || ids.has(match[1]) || row.thinking===false ||
-        (row.efforts.length && !row.efforts.includes(match[2]))) continue;
+        ((row.declaredEfforts || row.efforts.length) && !row.efforts.includes(match[2]))) continue;
     const [,base,level]=match;
     if (owners.has(base) && owners.get(base)!==row.index) split.add(base);
     owners.set(base,row.index);
@@ -543,7 +543,14 @@ function createRuntime(deps) {
     const sibling=path.join(path.dirname(configPath),name);
     const journal=catalog || fs.existsSync(sibling) ? sibling : path.join(electron.app.getPath('userData'),name);
     if (!catalog && !fs.existsSync(journal)) return;
-    const st = fs.lstatSync(configPath);
+    let st;
+    try { st = fs.lstatSync(configPath); }
+    catch (error) {
+      // The user can activate a saved profile directly from Official before
+      // the manager has ever created a native configuration.
+      if (catalog?.primaryOnly && error.code==='ENOENT') return 'native';
+      throw error;
+    }
     if (!st.isFile() || st.size>4194304) return;
     const raw = fs.readFileSync(configPath,'utf8');
     const data = JSON.parse(raw);
@@ -582,13 +589,19 @@ function createRuntime(deps) {
       return;
     }
     const previous = data.models;
-    if (!previous || typeof previous.defaultModelId!=='string' ||
-        Object.keys(previous).some(k=>k!=='defaultModelId') ||
-        previous.defaultModelId!==(activeRoute.models[0] || '') ||
-        data.gateway?.url!==activeRoute.gatewayUrl ||
-        (data.gateway.apiKey!==catalog.primary && !(activeRoute.generation && data.gateway.apiKey==null &&
+    const gateway = data.gateway;
+    if (gateway!=null && (gateway.url!==activeRoute.gatewayUrl ||
+        (gateway.apiKey!==catalog.primary && !(activeRoute.generation && gateway.apiKey==null &&
           validSecret(readSecret(activeRoute))===catalog.primary)) ||
-        (data.gateway.wireProtocol || 'openai')!==activeRoute.wireProtocol) return;
+        (gateway.wireProtocol || 'openai')!==activeRoute.wireProtocol)) return;
+    if (!gateway || !previous || typeof previous.defaultModelId!=='string' ||
+        Object.keys(previous).some(k=>k!=='defaultModelId') ||
+        previous.defaultModelId!==(activeRoute.models[0] || '')) {
+      // Synthetic tiers are optional for an unambiguous single primary.
+      // Never hand a custom list to another group, or mask a failed write.
+      if (catalog.primaryOnly) return Array.isArray(previous?.list) ? 'user-list' : 'native';
+      return;
+    }
     if (!catalog.guarded && !catalog.native.some(r=>r.id!==r.displayName || r.context || r.output || r.efforts.length || r.thinking!=null) &&
         previous.defaultModelId===catalog.selected.id) return;
     const list = catalog.native.map(row=>{
@@ -690,7 +703,7 @@ function createRuntime(deps) {
       }
       const rows = __ccaShared.orderedModels(menu || [...catalog.routes.values()]
         .filter(r=>bridge || r.index===selected.index),'antigravity');
-      const plan=agGateway.routingPlan(rows,nativeRows,effortBudgets,selected.id,!!bridge);
+      const plan=agGateway.routingPlan(rows,nativeRows,effortBudgets,selected.id,!!bridge,catalog.reserved);
       const routed=bridge && (plan.hasAliases || catalog.groups.length>1);
       const guarded=!!routed || !!catalog.preferred || catalog.groups.length>1;
       const native=plan.native;
@@ -704,7 +717,9 @@ function createRuntime(deps) {
         return;
       }
       const defaultId=native.find(row=>row.sourceId===selected.id).id;
-      const prepared={ids,rows,native,defaultId,guarded,cold,primary:scope.token,selected,revision:catalog.revision};
+      const primaryOnly=!!routed && catalog.groups.length===1 && !catalog.preferred &&
+        selected.index===0 && selected.key===scope.token;
+      const prepared={ids,rows,native,defaultId,guarded,cold,primaryOnly,primary:scope.token,selected,revision:catalog.revision};
       if (routed) {
         // Revalidate the launch before catalog discovery and again after it
         // yields. A disk switch or a revoked native generation can leave the
@@ -723,7 +738,7 @@ function createRuntime(deps) {
           if (!authorized()) return;
           const current=await router.active(scope);
           if (!authorized() || current?.revision!==prepared.revision) return;
-          const mapped=plan.map(body,current.routes);
+          const mapped=plan.map(body,current.routes,current.reserved);
           return {body:mapped.body,key:current.routes.get(mapped.body.model).key};
         },pinnedLookup,deps.gatewayRequest);
       }
@@ -767,14 +782,22 @@ function createRuntime(deps) {
     if (!primary && !deps.readSecret) return block();
     blockedCredential.delete(activeRoute);
     const prepared = catalogs.get(activeRoute);
-    const catalog = prepared && prepared.primary===primary && !isPrivacyHidden() ? prepared : null;
+    let catalog = prepared && prepared.primary===primary && !isPrivacyHidden() ? prepared : null;
+    let userList=false;
     if (prepared?.guarded && !catalog) unavailable.add(activeRoute);
     if (catalog) {
       // If a user-maintained catalog wins over the env list, it must not
       // accidentally receive the secondary group's credential.
       catalog.applied=false;
-      try { catalog.applied = !!withNativeModels(catalog); } catch { /* Keep the original profile. */ }
-      if (catalog.guarded && !catalog.applied) unavailable.add(activeRoute);
+      let result;
+      try { result=withNativeModels(catalog); } catch { /* Keep the original profile. */ }
+      if (result==='native' || result==='user-list') {
+        userList=result==='user-list';
+        catalog=null;
+      } else {
+        catalog.applied=result===true;
+        if (catalog.guarded && !catalog.applied) unavailable.add(activeRoute);
+      }
     }
     // An unavailable saved choice must never inherit the primary credential.
     // Keep the preference for recovery and leave the other groups selectable.
@@ -801,7 +824,7 @@ function createRuntime(deps) {
     const models = catalog?.ids ?? activeRoute.models;
     // AGY treats the environment as a replacement, dropping displayName,
     // reasoning and context metadata from the native ModelsConfig.List.
-    if (!catalog?.applied && Array.isArray(models) && models.length > 0) {
+    if (!userList && !catalog?.applied && Array.isArray(models) && models.length > 0) {
       envObj.AGY_LLM_GATEWAY_MODELS = (catalog?[catalog.defaultId,...models.filter(id=>id!==catalog.defaultId)]:models).join(',');
     }
     if (activeRoute.tierPro) envObj.AGY_LLM_GATEWAY_TIER_PRO = activeRoute.tierPro;
