@@ -171,7 +171,9 @@ fn golden_codex_preserves_menu_preload_and_pe_slots() {
         |file, exe| {
             adapter_codex::account_portal::plan_account_sidebar(file, exe, &policy, assets).unwrap()
         },
-        |view| adapter_codex::account_portal::plan_on_view(view, &policy, assets, None).unwrap(),
+        |view| {
+            adapter_codex::account_portal::plan_on_view(view, &policy, assets, None, None).unwrap()
+        },
     );
 }
 
@@ -253,3 +255,6 @@ fn disable_claude_language_preserves_portal_and_restores_the_ion_archive() {
 
 #[path = "composition_matrix.rs"]
 mod matrix;
+
+#[path = "codex_addon_abi.rs"]
+mod codex_addon_abi;

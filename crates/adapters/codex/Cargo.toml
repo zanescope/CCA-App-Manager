@@ -7,6 +7,7 @@ description = "Pure Codex Desktop & CLI detector, safe enable_i18n/menu patch pl
 
 [dependencies]
 adapter-shared.workspace = true
+binary-inspect.workspace = true
 fs-guard.workspace = true
 ts-rs.workspace = true
 asar-core = { path = "../../foundation/asar-core" }

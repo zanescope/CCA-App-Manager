@@ -168,6 +168,8 @@ pub enum SidebarError {
     UnsupportedBuild,
     #[error("Codex 原侧栏注入位置或启动器完整性摘要与受支持的布局不符。")]
     InvalidLayout,
+    #[error("无法验证 Codex 主程序与线路插件的架构一致，请选择与当前副本匹配的插件。")]
+    AddonArchitecture,
     #[error("检测到旧版 Codex 配置插件，请先移除配置插件后再执行此操作。")]
     LegacySidebarRequiresRemoval,
     #[error(transparent)]
@@ -486,7 +488,11 @@ pub fn stock_sidebar_build(
 pub fn sidebar_webview_sha256(archive: &Path) -> Result<Option<String>, SidebarError> {
     let webview = archive.with_file_name("webview.asar");
     match fs::symlink_metadata(&webview) {
-        Ok(meta) if meta.is_file() && !fs_guard::metadata_is_link(&meta) => {
+        Ok(meta)
+            if meta.is_file()
+                && !fs_guard::is_redirect(&webview, &meta)
+                    .map_err(asar_core::AsarError::from)? =>
+        {
             Ok(Some(asar_core::file_sha256_hex(&webview)?))
         }
         Ok(_) => Err(SidebarError::InvalidLayout),
@@ -1234,7 +1240,20 @@ pub fn plan_account_sidebar(
     {
         return Err(SidebarError::InvalidLayout);
     }
-    plan_on_view(&parsed, policy, assets, pinned_version)
+    plan_on_view(&parsed, policy, assets, pinned_version, Some(launcher))
+}
+
+// The optional external balance helper and the embedded routing module are
+// independent. Verify the bytes actually inserted or replayed in the archive.
+fn verify_route_addon(launcher: Option<&Path>, addon: &[u8]) -> Result<(), SidebarError> {
+    let path = launcher.ok_or(SidebarError::AddonArchitecture)?;
+    let meta = fs::symlink_metadata(path).map_err(asar_core::AsarError::from)?;
+    if !meta.is_file() || fs_guard::is_redirect(path, &meta).map_err(asar_core::AsarError::from)? {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let mut host = fs::File::open(path).map_err(asar_core::AsarError::from)?;
+    binary_inspect::verify_addon(&mut host, addon).map_err(|_| SidebarError::AddonArchitecture)?;
+    Ok(())
 }
 
 /// The caller authenticates the live launcher before projecting the stock
@@ -1244,6 +1263,7 @@ pub fn plan_on_view(
     policy: &AccountSidebarPolicy,
     assets: AccountSidebarAssets<'_>,
     pinned_version: Option<String>,
+    launcher: Option<&Path>,
 ) -> Result<AsarPatchSpec, SidebarError> {
     policy.validate_balance_helper()?;
     if parsed.entry(MARKER).is_some() && parsed.entry(MODULE).is_none() {
@@ -1293,9 +1313,7 @@ pub fn plan_on_view(
         &policy.web_actions,
     )?;
     if let Some((module, addon)) = assets.route_switch {
-        if !addon.starts_with(b"MZ") {
-            return Err(SidebarError::InvalidLayout);
-        }
+        verify_route_addon(launcher, addon)?;
         put_entry(parsed, &mut spec, ROUTE_MODULE, module.to_vec());
         put_entry(parsed, &mut spec, ROUTE_ADDON, addon.to_vec());
     } else {
@@ -1329,6 +1347,7 @@ pub fn plan_on_view(
 pub fn reapply_on_view(
     live: &ParsedAsar,
     view: &ParsedAsar,
+    launcher: Option<&Path>,
 ) -> Result<AsarPatchSpec, SidebarError> {
     // Replaying a legacy binding would copy unversioned edits into the
     // next archive. Only an explicit policy can replace it on verified stock.
@@ -1367,7 +1386,11 @@ pub fn reapply_on_view(
     spec.replace(PRELOAD, preload.into_bytes());
     for path in CODEX_SIDEBAR_OWNED_ENTRIES {
         if live.entry(path).is_some() {
-            put_entry(view, &mut spec, path, live.read_entry_bytes(path)?);
+            let bytes = live.read_entry_bytes(path)?;
+            if *path == ROUTE_ADDON && (flags.route_switch.is_some() || !bytes.is_empty()) {
+                verify_route_addon(launcher, &bytes)?;
+            }
+            put_entry(view, &mut spec, path, bytes);
         }
     }
     let enabled = live.entry(APP_SERVER_HOST).is_some()
@@ -1583,7 +1606,7 @@ mod tests {
                 .unwrap();
             let legacy = open_header(&path).unwrap();
             assert!(matches!(
-                reapply_on_view(&legacy, &legacy),
+                reapply_on_view(&legacy, &legacy, None),
                 Err(SidebarError::LegacySidebarRequiresRemoval)
             ));
             assert_eq!(

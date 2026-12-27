@@ -49,6 +49,7 @@ version = "1.0.0"
 dependencies = [
  "adapter-shared",
  "asar-core",
+ "binary-inspect",
  "chrono",
  "directories",
  "fs-guard",

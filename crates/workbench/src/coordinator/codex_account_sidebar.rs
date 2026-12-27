@@ -431,7 +431,7 @@ impl OperationCoordinator {
         let (archives, note) = match action {
             CodexAccountSidebarAction::Install => {
                 let (policy, assets) = installation.expect("install policy checked");
-                let spec = plan_on_view(layers.view(), policy, assets, original)?;
+                let spec = plan_on_view(layers.view(), policy, assets, original, Some(launcher))?;
                 (driver.plugin(layers, spec)?, "安装 Codex 原侧栏账户入口")
             }
             CodexAccountSidebarAction::Remove => {

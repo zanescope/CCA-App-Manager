@@ -207,7 +207,7 @@ impl<'a> ClientDriver<'a> {
                             webview.as_deref(),
                         )?;
                         renderer = Some(webview);
-                        Ok(plan_on_view(view, &policy, assets, version)?)
+                        Ok(plan_on_view(view, &policy, assets, version, Some(exe))?)
                     }
                     _ => Err(WorkbenchError::precondition("恢复配置与目标客户端不一致。")),
                 }
@@ -236,7 +236,11 @@ impl<'a> ClientDriver<'a> {
                 adapter_antigravity::portal_patch::reapply_on_view(&live, view, sink)?,
             ),
             "codex" if adapter_codex::account_portal::has_account_sidebar_in_parsed(&live)? => {
-                Some(adapter_codex::account_portal::reapply_on_view(&live, view)?)
+                Some(adapter_codex::account_portal::reapply_on_view(
+                    &live,
+                    view,
+                    self.target.exe_path.as_deref(),
+                )?)
             }
             _ => None,
         };

@@ -49,7 +49,10 @@ pub fn read_local_codex_route_summary(config_toml_path: Option<&Path>) -> LocalC
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return fallback;
     };
-    if fs_guard::metadata_is_link(&meta) || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+    if fs_guard::is_redirect(path, &meta).unwrap_or(true)
+        || !meta.is_file()
+        || meta.len() > MAX_CONFIG_BYTES
+    {
         return fallback;
     }
     let Ok(raw) = std::fs::read_to_string(path) else {

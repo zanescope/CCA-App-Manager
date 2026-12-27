@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use fs_guard::{is_symlink_or_reparse, metadata_is_link};
+use fs_guard::{is_redirect, is_symlink_or_reparse};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
@@ -58,7 +58,7 @@ fn format_marketplace_command(dest: &Path, plugin_name: &str) -> String {
 fn check_not_symlink_or_non_dir(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if metadata_is_link(&meta) || !meta.is_dir() {
+            if is_redirect(path, &meta)? || !meta.is_dir() {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,
                     format!("{label}为符号链接、重解析点或非目录文件，已拒绝操作。"),

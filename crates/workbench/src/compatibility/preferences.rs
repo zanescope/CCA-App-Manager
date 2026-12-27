@@ -100,7 +100,7 @@ pub(super) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, Work
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(e.into()),
     };
-    if !meta.is_file() || meta.len() > 8192 || fs_guard::metadata_is_link(&meta) {
+    if !meta.is_file() || meta.len() > 8192 || fs_guard::is_redirect(path, &meta)? {
         return Err(WorkbenchError::precondition(
             "兼容性设置文件异常，请检查本地状态。",
         ));
