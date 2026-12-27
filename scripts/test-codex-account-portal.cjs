@@ -2523,3 +2523,54 @@ test('Codex queued model lists expire before delivery on route or privacy change
   await handler(event,'privacy');
   assert.equal(local.routeIncomingMessage(native),native,'privacy epoch');
 });
+
+test('Codex delegation follows the launcher CLI, including legacy layouts and explicit overrides',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'cca-cli-identity-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const root=path.join(dir,'resources'), bin=path.join(root,'bin'), custom=path.join(dir,'custom');
+  for (const p of [bin,custom]) await fs.mkdir(p,{recursive:true});
+  const cli=dir=>path.join(dir,'codex.exe');
+  const write=async(dir,identity)=>fs.writeFile(cli(dir),JSON.stringify({models:[{
+    slug:'gpt-6-sol',base_instructions:identity,multi_agent_version:'v2',supported_reasoning_levels:[],
+  }]},null,2));
+  const src=await fs.readFile(path.resolve(__dirname,'../crates/adapters/codex/src/account_portal/delegation.cjs'),'utf8');
+  const row={id:'gpt-6-sol',key:'synthetic',efforts:[]};
+  const open=override=>{
+    const context={require,fs,path,Buffer,process:{resourcesPath:root,platform:'win32',env:{CODEX_CLI_PATH:override}},
+      codexHome:()=>dir,__ccaShared:{modelDisplayName:id=>id}};
+    const api=vm.runInNewContext(src+'\n;createCodexDelegation()',context);
+    return async()=>{
+      const scope=await api.plan({routes:new Map([[row.id,row]])},row);
+      if (!scope.config.model_catalog_json) {
+        assert.equal(scope.config['agents.enabled'],false);
+        return 'paused';
+      }
+      return JSON.parse(await fs.readFile(scope.config.model_catalog_json,'utf8')).models[0].base_instructions;
+    };
+  };
+  await write(bin,'legacy');
+  assert.equal(await open()(),'legacy');
+  await write(root,'current');
+  await write(custom,'override');
+  assert.equal(await open()(),'current');
+  assert.equal(await open(cli(bin))(),'legacy');
+  const configured=open(cli(custom));
+  assert.equal(await configured(),'override');
+  assert.equal(await open('codex.exe')(),'paused');
+  assert.equal(await open(path.join(dir,'missing.exe'))(),'paused');
+  await fs.rename(cli(custom),path.join(custom,'old.exe'));
+  await write(custom,'replaced');
+  assert.equal(await configured(),'paused');
+  assert.equal(await open(cli(custom))(),'replaced');
+  await fs.writeFile(cli(custom),'not a catalog');
+  assert.equal(await open(cli(custom))(),'paused');
+});
+
+test('Codex delegation rejects later routing tables after harmless role sections',async()=>{
+  const src=await fs.readFile(path.resolve(__dirname,'../crates/adapters/codex/src/account_portal/delegation.cjs'),'utf8');
+  const read=vm.runInNewContext(src+'\n;readCodexRole',{});
+  assert.equal(read('model="gpt-6-sol"\n[tools]\nallow=true').model,'gpt-6-sol');
+  for (const name of ['agents.child','model_providers.alt','profiles.work','features']) {
+    assert.throws(()=>read('model="gpt-6-sol"\n[tools]\nallow=true\n['+name+']\nmodel="other"'));
+  }
+});

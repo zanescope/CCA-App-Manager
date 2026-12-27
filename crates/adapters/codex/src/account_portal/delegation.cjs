@@ -72,7 +72,7 @@ function scopedCodexModel(row, native, template) {
 // Ambiguous TOML, including escaped keys, fails closed for this thread.
 function readCodexRole(text) {
   const result={};
-  let multiline;
+  let multiline, inTable=false;
   for (const raw of text.split(/\r?\n/)) {
     if (multiline) {
       if (raw.includes(multiline)) {
@@ -84,9 +84,13 @@ function readCodexRole(text) {
     const line=raw.trim();
     if (!line || line.startsWith("#")) continue;
     if (line.startsWith("[")) {
-      if (/^\[+\s*["']?(agents|profiles|model_providers|features)\b/.test(line)) throw Error();
-      break;
+      const section=/^\[{1,2}\s*(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))\s*(?:\.|\])/.exec(line);
+      if (!section || ["agents","profiles","model_providers","features"].includes(section[1] || section[2] || section[3]))
+        throw Error();
+      inTable=true;
+      continue;
     }
+    if (inTable) continue;
     const pair=/^(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))\s*=\s*(.*)$/.exec(line);
     if (!pair) throw Error();
     const key=pair[1] || pair[2] || pair[3];
@@ -145,18 +149,50 @@ async function codexRolesAllowed(home,cwd,prefs,models,active,projectConfig) {
   return true;
 }
 
+// Match the launcher override and its current/legacy resource layouts.
+// Read only a local, unredirected file. Do not execute a candidate or fall
+// through to a different CLI when the configured one cannot be verified.
+async function delegationCli() {
+  const root=process.resourcesPath || path.join(path.dirname(process.execPath),"resources");
+  const override=process.env?.CODEX_CLI_PATH;
+  const candidates=override?.trim() ? [override] :
+    ["codex.exe","bin/codex.exe","codex","bin/codex"].map(name=>path.join(root,name));
+  for (const file of candidates) {
+    if (!path.isAbsolute(file) || file!==file.trim()) throw Error("cli");
+    if (path.sep==="\\" && !/^(?:\\\\\?\\)?[a-z]:\\/i.test(file)) throw Error("cli");
+    let info;
+    try { info=await fs.lstat(file,{bigint:true}); }
+    catch (error) {
+      if (error.code==="ENOENT") continue;
+      throw error;
+    }
+    if (!info.isFile() || info.size>768n*1024n*1024n) throw Error("cli");
+    const actual=await fs.realpath(file);
+    const normalize=value=>path.sep==="\\" ? path.toNamespacedPath(value).toLowerCase() : value;
+    if (normalize(actual)!==normalize(file)) throw Error("cli");
+    return {file,identity:[actual,info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join("\0")};
+  }
+  throw Error("cli");
+}
+
 function createCodexDelegation(projectConfig) {
   const crypto=require("node:crypto");
   const hash=value=>crypto.createHash("sha256").update(value).digest("hex");
   const cache=new Map();
   let source;
   async function materialize(home,rows) {
+    if (!path.isAbsolute(home)) throw Error("home");
+    const cli=await delegationCli();
+    // An already running server may still use the previous executable.
+    // Wait for a fresh launch before trusting a replacement's catalog.
+    if (source && source.identity!==cli.identity) throw Error("cli");
+
     const key=JSON.stringify([home,rows.map(r=>[r.id,r.context,r.thinking,r.declaredEfforts,r.efforts])]);
     let result=cache.get(key);
     if (!result) {
-      const root=process.resourcesPath || path.join(path.dirname(process.execPath),"resources");
-      const binary=path.join(root,process.platform==="win32" ? "codex.exe" : "codex");
-      const native=await (source ??= bundledCodexModels(binary));
+      source ??= {identity:cli.identity,models:bundledCodexModels(cli.file)};
+      const native=await source.models;
+      if ((await delegationCli()).identity!==cli.identity) throw Error("cli");
       const template=native.find(m=>m.slug==="gpt-6-sol" && m.multi_agent_version==="v2");
       if (!template) throw Error();
       if (rows.length>256) throw Error();
