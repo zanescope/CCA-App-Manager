@@ -1656,8 +1656,9 @@ function createCcaUnifiedPortalWidget(adapter) {
           const choice = edit.groups.choices.find(row=>row.id===launchModel.value);
           const info = [choice?.context && choice.context.toLocaleString()+" tokens",choice?.efforts?.join("/")].filter(Boolean).join(" · ");
           launchModel.title = info;
-          tip.textContent = edit.error || (!choice && edit.groups.notice) || (edit.groups.changed && launchModel.value===edit.groups.preferred
-            ? "已保存，重启后生效。" : info || "重启后自动匹配密钥。");
+          const selectionHint = edit.groups.changed && launchModel.value===edit.groups.preferred
+            ? "已保存，重启后生效。" : info || "重启后自动匹配密钥。";
+          tip.textContent = edit.error || [edit.groups.notice,selectionHint].filter(Boolean).join(" ");
           tip.classList.toggle("error",Boolean(edit.error));
           submit.disabled = edit.saving || launchModel.value===edit.groups.preferred;
           submit.textContent = edit.saving ? "处理中…" : "保存";
@@ -1669,7 +1670,8 @@ function createCcaUnifiedPortalWidget(adapter) {
         submit.disabled = edit.saving || (!remove && !/^[!-~]{1,2048}$/.test(input.value));
         submit.textContent = edit.saving ? "处理中…" : remove ? edit.confirmRemoval ? "确认移除" : "移除分组" : "验证并添加";
         back.textContent = "返回";
-        tip.textContent = edit.error || (edit.groups.changed ? "已保存，重启后生效。" : edit.groups.notice || "同名模型优先使用主密钥。");
+        tip.textContent = edit.error || [edit.groups.notice, edit.groups.changed && "已保存，重启后生效。"]
+          .filter(Boolean).join(" ") || "同名模型优先使用主密钥。";
         tip.classList.toggle("error",Boolean(edit.error));
         return;
       }

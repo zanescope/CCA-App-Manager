@@ -475,6 +475,26 @@ test("Antigravity group picker saves a launch model without changing a live key"
   assert.notEqual(panel.querySelector(".key-field").style.display,"none");
 });
 
+test("an offline secondary remains visible beside a valid AGY launch preference", async t => {
+  const {win,panel,api}=await mountWidget(t,{
+    keyClient:"antigravity", onEditKey:async()=>({ticket:"mock"}),
+    onGroups:async ()=>({revision:"one",groups:["分组 1 · 无访问权限"],preferred:"gemini-4-pro",
+      notice:"分组 1 无访问权限。15 秒后重新打开设置可复查。",
+      choices:[{index:0,id:"gemini-4-pro",context:128000,efforts:["low","high"]}]}),
+  });
+  const route=vm.runInNewContext(widgetSrc+"\nccaPortalRoute");
+  api.render({...route({slot:"provider",configured:true,keyStatus:"valid",brand:"Fixture"}),
+    canEditKey:true,actions:regularActions()});
+  api.openPopover();
+  trustedClick(win,panel.querySelector(".gear"));
+  await new Promise(resolve=>setImmediate(resolve));
+  trustedClick(win,[...panel.querySelectorAll("button")].find(b=>b.textContent==="分组"));
+  assert.equal(panel.querySelector('[aria-label="下次启动模型"]').value,"gemini-4-pro");
+  assert.match(panel.querySelector(".key-tip").textContent,/分组 1.*无访问权限.*15 秒/);
+  assert.match(panel.querySelector(".key-tip").textContent,/low\/high/);
+  assert.equal(panel.querySelector(".key-page .primary").disabled,true);
+});
+
 test("settings use the same inline editor in each state and never submit on badge or cancel", async t => {
   const calls = [];
   let refreshes = 0;

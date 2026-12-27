@@ -367,6 +367,18 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     return JSON.parse(new Decoder("utf-8",{fatal:true,ignoreBOM:true}).decode(Buffer.concat(chunks,size)));
   }
 
+  // A permission error is not proof that a key is invalid. Only a small
+  // structured 401 response can establish that. Never echo server text.
+  class DirectoryRejection extends Error {}
+  async function directoryRejection(code,stream) {
+    if (code===403) return new DirectoryRejection("无访问权限");
+    try {
+      if (stream && (await decodedJson(stream,65536))?.error?.code==="invalid_api_key" &&
+          stream.complete!==false) return new DirectoryRejection("密钥无效");
+    } catch { /* Preserve the HTTP authentication result. */ }
+    return new DirectoryRejection("认证失败");
+  }
+
   // Native transport owns the socket. Never delegate the credential to the
   // system proxy or a redirect policy supplied by the renderer.
   async function pinnedJsonRequest(load, endpoint, options, redirects=0) {
@@ -400,6 +412,10 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       }
       if (!statuses) {
         if (legacyBalance && code!==200) throw Error("http_"+code);
+        if (options.modelDirectory && (code===401 || code===403)) {
+          const plain=(response.headers["content-encoding"] || "identity").toLowerCase()==="identity";
+          throw await directoryRejection(code,jsonMime && plain ? response : null);
+        }
         if (code===401 || code===403) throw Error("denied");
         if (code!==200 || Number(response.headers["content-length"])>limit) throw Error("discovery");
       }
@@ -760,13 +776,18 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     let body;
     if (!request) {
       if (modelOrigin(endpoint)) options.lookup=gatewayLookup(load);
-      body = await pinnedJsonRequest(load,endpoint,options);
+      body = await pinnedJsonRequest(load,endpoint,{...options,modelDirectory:true});
     } else {
       const response = await request(endpoint,options);
+      if (response.status===401 || response.status===403) {
+        const json=/^application\/(?:json|[a-z0-9.+-]+\+json)(?:\s*;|$)/i.test(response.headers?.get("content-type") || "");
+        if (response.status===403 || !json) await response.body?.cancel();
+        throw await directoryRejection(response.status,json ? response.body : null);
+      }
       const maxBytes = 1048576;
       if (!response.ok || Number(response.headers?.get("content-length")) > maxBytes) {
         await response.body?.cancel();
-        throw Error([401,403].includes(response.status) ? "denied" : "discovery");
+        throw Error("discovery");
       }
       body = await decodedJson(response.body,maxBytes);
     }
@@ -825,8 +846,11 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       if (previous && Date.now() < previous.expires) return previous.promise;
       const entry = { id, expires: Date.now() + 300000 };
       entry.promise = fetchModelRows(request,token,protocol,endpoint,loadModule,declared).catch(error =>
-        Object.assign([],{reason:error?.message==="denied" ? "无访问权限" : "暂不可用"})).then(rows => {
-        if (!rows.length) entry.expires = Date.now() + 15000;
+        Object.assign([],{reason:error instanceof DirectoryRejection ? error.message : "暂不可用"})).then(rows => {
+        if (!rows.length) {
+          entry.expires = Date.now() + 15000;
+          if (!rows.reason) Object.defineProperty(rows,"reason",{value:"没有兼容模型"});
+        }
         return rows;
       });
       cache.delete(id);
@@ -851,7 +875,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       for (const row of rows) if (!reserved.has(row.id) && !routes.has(row.id))
         routes.set(row.id,{...row,key:keys[index],index});
     });
-    return {routes, complete};
+    return {routes, complete, reserved};
   }
 
   // Presentation only. Compute a tier from the visible catalog after
@@ -1043,20 +1067,30 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       }));
       const known = keys.map((_,i)=>state.known?.[i] || []);
       const merged = mergeModelGroups(keys,groups,known);
-      // If the primary is offline a secondary may only serve an ID already
-      // proven to be exclusively its own. No previous directory means no
-      // evidence of ownership, even if a different group reports that ID.
-      if (!groups[0]?.length) {
-        for (const [id,row] of merged.routes) {
-          if (!state.known?.[0]?.length || !state.known[row.index]?.includes(id)) merged.routes.delete(id);
+      // Never learn new ownership below a missing group. Its last catalog
+      // excludes collisions. Without that evidence (e.g. an old or oversized
+      // record), keep earlier groups usable but do not guess a replacement.
+      const gap = groups.findIndex(rows=>!rows.length);
+      if (gap!==-1) {
+        const previous = keys.map((_,i)=>new Set(state.known?.[i]));
+        let verified = true;
+        for (let i=gap;i<keys.length;i++) {
+          if (!groups[i].length && !previous[i].size) verified=false;
+          for (const row of groups[i]) {
+            if (merged.routes.get(row.id)?.index!==i) continue;
+            if (!verified || !previous[i].has(row.id)) {
+              merged.routes.delete(row.id);
+              merged.reserved.add(row.id);
+            }
+          }
+          known[i] = state.known?.[i] || [];
         }
-        // Do not teach a subsequent retry to accept newly seen overlaps
-        // until the primary has participated in the same discovery.
-        state.known = keys.map((_,i)=>state.known?.[i] || []);
-      } else {
-        state.known = known;
       }
-      const result={...merged,groups,preferred:state.preferred || "",revision:version(state)};
+      state.known = known;
+      const {routes,complete,reserved}=merged;
+      const result={routes,complete,groups,preferred:state.preferred || "",revision:version(state)};
+      // Only the local AGY planner needs negative evidence for aliases.
+      if (client==="antigravity") result.reserved=reserved;
       // AGY stores the selected model by a native placeholder number. Removing
       // a whole group on a partial boot can assign that number to another
       // vendor. Keep display metadata in the existing encrypted profile only.
@@ -1113,7 +1147,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         const expected=stamp(), state = await read(route), revision = version(state);
         // Opening the editor may be the first operation after launch. Keep
         // this launch's credentials independent of subsequent staged edits.
-        if (running?.owner !== state.owner) running = {...state,keys:[...state.keys]};
+        if (running?.owner !== state.owner) running = {...state,keys:[...state.keys],known:state.known?.slice()};
         const op = input?.op;
         if (op !== "status" && input?.revision !== revision) return {error:"配置已变化，请重新打开。"};
         if (op === "add") {
@@ -1128,8 +1162,10 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         } else if (op !== "status" && !(op === "select" && client === "antigravity")) return;
         if (op==="add" || op==="remove") delete state.menu;
         const next = await catalog(route,state);
-        if (op === "add" && !next.groups.at(-1).length) return {error:next.groups.at(-1).reason==="无访问权限" ?
-          "密钥无访问权限，请检查分组。" : "未发现兼容模型，请检查密钥。"};
+        if (op === "add" && !next.groups.at(-1).length) {
+          const reason=next.groups.at(-1).reason || "没有兼容模型";
+          return {error:"新分组"+reason+"，未添加。请核对后重试。"};
+        }
         if (op === "select") {
           if (input.model !== "" && !next.routes.has(input.model)) return {error:"模型列表已变化，请重新打开。"};
           state.preferred = input.model;
@@ -1138,10 +1174,13 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
         if (!latest || owner(latest)!==state.owner || latest.baseUrl!==route.baseUrl ||
             version(await read(latest))!==revision) return {error:"配置已变化，请重新打开。"};
         if (op !== "status") await write(state,expected);
+        const notices=next.groups.flatMap((group,i)=>group.length ? [] :
+          [(i ? "分组 "+i : "主分组")+(group.reason || "没有兼容模型")]);
+        if (notices.length) notices.push("15 秒后重新打开设置可复查");
+        if (state.preferred && !next.routes.has(state.preferred)) notices.push("原模型不可用，请另选模型");
         return {changed:op!=="status",revision:version(state),
           groups:next.groups.slice(1).map(groupLabel),
-          ...(!next.groups[0].length && {notice:"主分组"+(next.groups[0].reason || "暂不可用")+"，请另选模型。"}),
-          ...(state.preferred && !next.routes.has(state.preferred) && {notice:"原模型不可用，请另选模型。"}),
+          ...(notices.length && {notice:notices.join("。")+"。"}),
           ...(client === "antigravity" && {preferred:state.preferred,
             choices:orderedModels([...next.routes.values()],client).map(({id,index,context,efforts})=>({id,index,context,efforts}))}),
         };

@@ -169,3 +169,133 @@ for (const transport of ["prompt", "sidebar"]) {
     stdin.end();
   });
 }
+
+test("offline group IDs remain reserved across cold starts and cannot turn into generated aliases",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"cca-model-ownership-"));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const route={baseUrl:"https://models.example.test",protocol:"openai",token:"fixture-primary"};
+  const onlyPrimary="gpt-6-sol-high", fallback="gpt-6-sol";
+  const storage={isEncryptionAvailable:()=>true,encryptString:text=>Buffer.from(text),decryptString:buf=>buf.toString()};
+  let offline=false;
+  const create=()=>shared.createModelRouter(require,"antigravity",{app:{getPath:()=>home},safeStorage:storage},
+    async(_,init)=>{
+      const primary=init.headers.Authorization==="Bearer "+route.token;
+      return primary && offline ? new Response(null,{status:403}) :
+        Response.json({data:[{id:primary ? onlyPrimary : fallback}]});
+    },route.baseUrl+"/v1/models");
+  const editor=create();
+  const {revision}=await editor.groups({op:"status"},()=>route);
+  assert.ok((await editor.groups({op:"add",revision,key:"fixture-extra"},()=>route)).changed);
+  const file=path.join(home,"cca-model-groups.bin");
+  const legacy=JSON.parse(fs.readFileSync(file));
+  for (const entry of Object.values(legacy.owners)) delete entry.menu;
+  fs.writeFileSync(file,JSON.stringify(legacy));
+  offline=true;
+  const partial=await create().active(route);
+  assert.equal(partial.routes.get(fallback).index,1);
+  assert.ok(!partial.routes.has(onlyPrimary));
+  assert.deepEqual([...partial.reserved],[onlyPrimary]);
+  offline=false;
+  const recovered=await create().active(route);
+  assert.equal(recovered.routes.get(onlyPrimary).index,0);
+  assert.equal(recovered.reserved.size,0);
+});
+
+test("an oversized catalog cannot let a later group take an unavailable earlier group's model", async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"cca-large-groups-"));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const scope={baseUrl:"https://models.example.test",protocol:"responses",token:"fixture-primary"};
+  const storage={isEncryptionAvailable:()=>true,encryptString:text=>Buffer.from(text),decryptString:buf=>buf.toString()};
+  const sharedId="gemini-4-pro";
+  const large=Array.from({length:840},(_,i)=>({id:"gpt-6-"+String(i)+"-"+"x".repeat(76)}));
+  let offline=false;
+  const create=()=>shared.createModelRouter(require,"codex",{app:{getPath:()=>home},safeStorage:storage},
+    async(_,init)=>{
+      switch(init.headers.Authorization) {
+        case "Bearer fixture-primary": return Response.json({data:[{id:"gpt-6-sol"}]});
+        case "Bearer fixture-first": return offline ? new Response(null,{status:403})
+          : Response.json({data:[{id:sharedId},...large]});
+        case "Bearer fixture-last": return Response.json({data:[{id:sharedId},{id:"claude-opus-5"}]});
+      }
+      throw Error("unknown fixture");
+    },scope.baseUrl+"/v1/models");
+  const editor=create();
+  let reply=await editor.groups({op:"status"},()=>scope);
+  for(const key of ["fixture-first","fixture-last"]) {
+    reply=await editor.groups({op:"add",key,revision:reply.revision},()=>scope);
+    assert.ok(reply.changed);
+  }
+  const all=await create().active(scope);
+  assert.equal(all.routes.get(sharedId).index,1);
+  const file=path.join(home,"cca-model-groups.bin");
+  assert.ok(fs.statSync(file).size<=65536);
+  offline=true;
+  for (let i=0;i<2;i++) {
+    const partial=await create().active(scope);
+    assert.equal(partial.routes.get("gpt-6-sol").index,0);
+    assert.ok(!partial.routes.has(sharedId),"lost history cannot transfer a higher-priority model");
+  }
+  offline=false;
+  const full=await create().active(scope);
+  assert.equal(full.routes.get(sharedId).index,1);
+  assert.equal(full.routes.get("claude-opus-5").index,2);
+});
+
+test("directory errors identify the affected group and never infer invalid keys from permissions or timeouts",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"cca-group-feedback-"));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const route={baseUrl:"https://catalog.example.test",protocol:"messages",token:"fixture-primary"};
+  const storage={isEncryptionAvailable:()=>true,encryptString:text=>Buffer.from(text),decryptString:buf=>buf.toString()};
+  const electron={app:{getPath:()=>home},safeStorage:storage};
+  let mode="valid", now=Date.now();
+  t.mock.method(Date,"now",()=>now);
+  const extras={valid:[200,{data:[{id:"gemini-4-pro"}]}],empty:[200,{data:[]}],
+    denied:[403,{error:{message:"fixture-private"}}],auth:[401,{error:{type:"other"}}],
+    invalid:[401,{error:{code:"invalid_api_key",message:"fixture-private"}}],
+    oversized:[401,{error:{code:"invalid_api_key",message:"x".repeat(70000)}}]};
+  const open=()=>shared.createModelRouter(require,"claude",electron,async(_,init)=>{
+    if(init.headers.Authorization==="Bearer "+route.token) return Response.json({data:[{id:"gpt-6"}]});
+    if(mode==="offline") throw Error("fixture-private");
+    const [status,body]=extras[mode];
+    return Response.json(body,{status});
+  },route.baseUrl+"/v1/models");
+  const setup=open();
+  const {revision}=await setup.groups({op:"status"},()=>route);
+  assert.ok((await setup.groups({op:"add",key:"fixture-secondary",revision},()=>route)).changed);
+  const client=open();
+  for(const [failure,message] of [["denied",/无访问权限/],["auth",/认证失败/],["offline",/暂不可用/],
+    ["invalid",/密钥无效/],["oversized",/认证失败/],["empty",/没有兼容模型/]]) {
+    mode=failure;
+    now+=300001;
+    const report=await client.groups({op:"status"},()=>route);
+    assert.match(report.groups[0],message);
+    assert.match(report.notice,/分组 1.*15 秒.*设置/);
+    if(failure!=="invalid") assert.doesNotMatch(JSON.stringify(report),/密钥无效/);
+    assert.doesNotMatch(JSON.stringify(report),/fixture-/);
+    mode="valid";
+    assert.ok(!(await client.active(route)).routes.has("gemini-4-pro"));
+    now+=15001;
+    assert.equal((await client.active(route)).routes.get("gemini-4-pro").index,1);
+  }
+});
+
+test("pinned native discovery and the fixture transport agree on permission and credential evidence",async()=>{
+  const url="https://catalog.example.test/v1/models";
+  for(const [code,body,expected] of [
+    [403,{error:{code:"invalid_api_key"}},/无访问权限/],
+    [401,{error:{code:"invalid_api_key"}},/密钥无效/],
+    [401,{error:{message:"invalid_api_key"}},/认证失败/],
+    [401,{error:{code:"invalid_api_key",message:"x".repeat(65536)}},/认证失败/],
+    [503,{},/暂不可用/],
+  ]) {
+    const load=name=>name==="node:https"?{request:(_url,options,callback)=>{
+      const reply=require("node:stream").Readable.from([Buffer.from(JSON.stringify(body))]);
+      Object.assign(reply,{headers:{"content-type":"application/json"},statusCode:code});
+      return Object.assign(new EventEmitter(),{end:()=>callback(reply)});
+    }}:require(name);
+    const discover=shared.createModelDiscovery(load,null,url);
+    const rows=await discover("https://catalog.example.test","fixture","messages");
+    assert.equal(rows.length,0);
+    assert.match(rows.reason,expected);
+  }
+});
