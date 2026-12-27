@@ -1067,6 +1067,38 @@ fn managed_uninstall_fixture(dir: &Path) -> (SharedStateRoot, installer::Managed
     (shared, record)
 }
 
+// Freeze the actual v1 reader from 0a744e7. In particular this reader accepts
+// unknown keys. Merely adding a field to its top-level shape is unsafe.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyJournal {
+    schema_version: u32,
+    tx_id: String,
+    install_id: String,
+    app_id: String,
+    version: String,
+    install_root: PathBuf,
+    artifact_sha256: String,
+    plan_digest: String,
+    selection: UninstallSelection,
+    original_plan: installer::UninstallPlan,
+    items_to_delete: Vec<PathBuf>,
+    preserved_user_data: Vec<PathBuf>,
+    owned_path_entries: Vec<installer::OwnedPathEntry>,
+    #[serde(default)]
+    removed_paths: Vec<PathBuf>,
+    #[serde(default)]
+    removed_path_entries: Vec<PathBuf>,
+    #[serde(default)]
+    files_deleted: bool,
+    #[serde(default)]
+    path_cleaned: bool,
+    #[serde(default)]
+    audit_committed: bool,
+    #[serde(default)]
+    post_hook_completed: bool,
+}
+
 #[test]
 fn interrupted_native_handoff_requires_departure_and_never_relaunches_the_wizard() {
     struct Wizard {
@@ -1139,6 +1171,83 @@ fn interrupted_native_handoff_requires_departure_and_never_relaunches_the_wizard
     let pending = preview();
     assert!(pending.resuming_interrupted_tx);
     assert!(!pending.effective_selection.confirm_l4_data_loss);
+    let marker = shared
+        .install_dir_for(&record.install_root)
+        .unwrap()
+        .1
+        .join("uninstall-tx.json");
+    let raw = fs::read(&marker).unwrap();
+    assert!(
+        serde_json::from_slice::<LegacyJournal>(&raw).is_err(),
+        "a pending wizard must never be replayable as v1"
+    );
+    let wrapped: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert!(wrapped.get("txId").is_none() && wrapped.get("originalPlan").is_none());
+    let prior = &wrapped["pendingNativeUninstall"];
+    assert!(prior["nativeHandoff"]
+        .as_str()
+        .is_some_and(tx_engine::is_sha256_hex));
+    // Reproduce the transitional inline form: the frozen reader discarded
+    // nativeHandoff and saw a transaction authorized to delete the profile.
+    let unsafe_v1: LegacyJournal = serde_json::from_value(prior.clone()).unwrap();
+    assert!(unsafe_v1.items_to_delete.contains(&profile));
+    assert!(!unsafe_v1.files_deleted);
+    fs::write(&marker, serde_json::to_vec(prior).unwrap()).unwrap();
+    assert!(preview().resuming_interrupted_tx);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&marker).unwrap()).unwrap(),
+        *prior
+    );
+    assert!(run(&pending, Some(&wizard)).is_err());
+    assert!(serde_json::from_slice::<LegacyJournal>(&fs::read(&marker).unwrap()).is_err());
+    {
+        let lock = shared
+            .try_acquire_lock(&record.install_root, "test", "inspect", "fixture")
+            .unwrap();
+        assert!(
+            installer::portable_publish::ensure_directory_publish_ready(&lock, &|| panic!(
+                "premature marker cleanup"
+            ))
+            .is_err()
+        );
+        assert!(marker.is_file());
+    }
+    let mut missing = wrapped.clone();
+    missing["pendingNativeUninstall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("nativeHandoff");
+    let mut mixed = prior.clone();
+    mixed["pendingNativeUninstall"] = prior.clone();
+    let mut damaged = prior.clone();
+    damaged["nativeHandoff"] = serde_json::Value::Null;
+    let mut premature = wrapped.clone();
+    for field in [
+        "filesDeleted",
+        "pathCleaned",
+        "auditCommitted",
+        "postHookCompleted",
+    ] {
+        premature["pendingNativeUninstall"][field] = true.into();
+    }
+    for invalid in [missing, mixed, damaged, premature] {
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        fs::write(&marker, &bytes).unwrap();
+        assert!(installer::inspect_pending_uninstall_plan(&shared, &record.install_root).is_err());
+        assert!(run(&pending, Some(&wizard)).is_err());
+        let lock = shared
+            .try_acquire_lock(&record.install_root, "test", "inspect", "fixture")
+            .unwrap();
+        assert!(
+            installer::portable_publish::ensure_directory_publish_ready(&lock, &|| panic!(
+                "invalid marker cleanup"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        assert_eq!(fs::read(profile.join("session")).unwrap(), b"keep");
+    }
+    fs::write(&marker, &raw).unwrap();
     assert!(run(&pending, Some(&wizard)).is_err());
     wizard.installed.set(false);
     assert!(run(&pending, None).is_err());
@@ -1287,6 +1396,7 @@ fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_se
         installer::upsert_managed_install(&shared, record.clone()).unwrap();
         let selection = UninstallSelection::default();
         let preview = || build_uninstall_plan(&shared, &record, &selection, &[], &[]).unwrap();
+        let original_plan = preview();
         let driver = Wizard {
             present: true.into(),
             calls: 0.into(),
@@ -1311,10 +1421,36 @@ fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_se
             .unwrap()
             .1
             .join("uninstall-tx.json");
-        let mut stored: serde_json::Value =
-            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
-        stored.as_object_mut().unwrap().remove("nativeHandoff");
-        fs::write(&marker, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let stored = fs::read(&marker).unwrap();
+        let converted: LegacyJournal = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(converted.tx_id, "operation");
+        let old = LegacyJournal {
+            schema_version: 1,
+            tx_id: "operation".into(),
+            install_id: record.install_id.clone(),
+            app_id: record.app_id.clone(),
+            version: record.version.clone(),
+            install_root: record.install_root.clone(),
+            artifact_sha256: record.artifact_sha256.clone(),
+            plan_digest: original_plan.plan_digest.clone(),
+            selection: selection.clone(),
+            items_to_delete: vec![],
+            preserved_user_data: vec![],
+            owned_path_entries: vec![],
+            removed_paths: vec![],
+            removed_path_entries: vec![],
+            files_deleted: fault == UninstallFault::AfterDeleteBeforePathCleanup,
+            path_cleaned: false,
+            audit_committed: false,
+            post_hook_completed: false,
+            original_plan,
+        };
+        let bytes = serde_json::to_vec(&old).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stored).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+        fs::write(&marker, bytes).unwrap();
         assert!(preview().resuming_interrupted_tx);
         driver.present.set(true);
         assert!(run(UninstallFault::None).is_err());

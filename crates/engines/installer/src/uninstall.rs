@@ -151,7 +151,7 @@ pub struct UninstallExecutionReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UninstallTxJournal {
     schema_version: u32,
     tx_id: String,
@@ -168,7 +168,11 @@ struct UninstallTxJournal {
     owned_path_entries: Vec<OwnedPathEntry>,
     /// Before any vendor UI, bind the complete managed record. Older v1
     /// journals were created after the wizard and have no such phase.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "handoff_digest"
+    )]
     native_handoff: Option<String>,
     #[serde(default)]
     removed_paths: Vec<PathBuf>,
@@ -184,7 +188,69 @@ struct UninstallTxJournal {
     post_hook_completed: bool,
 }
 
+// Until departure has been proven, neither txId nor originalPlan may be at
+// the top level. An older manager must reject this marker, even though its
+// v1 reader silently ignores unknown fields.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PendingNative<T> {
+    pending_native_uninstall: T,
+}
+
+fn handoff_digest<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let digest = String::deserialize(input)?;
+    if !tx_engine::is_sha256_hex(&digest) {
+        return Err(serde::de::Error::custom("invalid native uninstall digest"));
+    }
+    Ok(Some(digest))
+}
+
 impl UninstallTxJournal {
+    /// Return whether an old inline handoff needs fencing on explicit recovery.
+    /// Both shapes reject unknown top-level fields, including mixed records.
+    fn decode(raw: &[u8]) -> Result<(Self, bool)> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Marker {
+            Awaiting(PendingNative<UninstallTxJournal>),
+            Flat(UninstallTxJournal),
+        }
+        let (journal, wrapped) = match serde_json::from_slice::<Marker>(raw)? {
+            Marker::Awaiting(v) => (v.pending_native_uninstall, true),
+            Marker::Flat(v) => (v, false),
+        };
+        let pending = journal.native_handoff.is_some();
+        if journal.schema_version != 1
+            || (wrapped && !pending)
+            || (pending
+                && (journal.original_plan.install_method != InstallerKind::NativeInstaller
+                    || journal.files_deleted
+                    || journal.path_cleaned
+                    || journal.audit_committed
+                    || journal.post_hook_completed
+                    || !journal.removed_paths.is_empty()
+                    || !journal.removed_path_entries.is_empty()))
+        {
+            return Err(InstallerError::ManualReviewRequired(
+                "原生卸载交接记录损坏，已保留所有清理项目。".into(),
+            ));
+        }
+        Ok((journal, pending && !wrapped))
+    }
+
+    fn persist_pending(&self, marker: &Path) -> Result<()> {
+        write_atomic_json(
+            marker,
+            &PendingNative {
+                pending_native_uninstall: self,
+            },
+            &format!("uninst-{}", self.tx_id),
+        )?;
+        Ok(())
+    }
+
     fn is_fully_completed(&self) -> bool {
         self.files_deleted && self.path_cleaned && self.audit_committed && self.post_hook_completed
     }
@@ -298,7 +364,7 @@ pub(crate) fn has_unfinished_uninstall_tx(
     if !marker.try_exists()? {
         return Ok(false);
     }
-    let jrn: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+    let (jrn, _) = UninstallTxJournal::decode(&fs::read(tx_engine::checked_path(&marker)?)?)?;
     if jrn.is_fully_completed() {
         before_cleanup()?;
         retry_transient_fs(|| fs::remove_file(&marker))?;
@@ -316,14 +382,14 @@ pub fn inspect_pending_uninstall_plan(
         return Ok(None);
     };
     let marker = state_dir.join("uninstall-tx.json");
-    if !marker.is_file() {
+    if !marker.try_exists()? {
         return Ok(None);
     }
-    let jrn: UninstallTxJournal = serde_json::from_slice(&fs::read(&marker)?)?;
+    let (jrn, _) = UninstallTxJournal::decode(&fs::read(tx_engine::checked_path(&marker)?)?)?;
+    jrn.validate_replay(shared, install_root)?;
     if jrn.is_fully_completed() {
         return Ok(None);
     }
-    jrn.validate_replay(shared, install_root)?;
     let mut plan = jrn.original_plan;
     plan.files_already_deleted = jrn.files_deleted;
     Ok(Some((plan, jrn.selection)))
@@ -1066,7 +1132,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
 
         // P1-B & P1-C: If a previous uninstall attempt crashed, verify exact plan/tier match before replaying!
         if marker.try_exists()? {
-            let raw = fs::read(tx_engine::checked_path(&marker)?)?;
+            let mut raw = fs::read(tx_engine::checked_path(&marker)?)?;
             if returned
                 .as_ref()
                 .is_some_and(|(digest, _)| *digest != sha256_hex(&raw))
@@ -1075,7 +1141,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
                     "卸载向导运行期间出现了其他卸载事务，请重新扫描。".into(),
                 ));
             }
-            let mut existing: UninstallTxJournal = serde_json::from_slice(&raw)?;
+            let (mut existing, inline_handoff) = UninstallTxJournal::decode(&raw)?;
             if existing.install_id != plan.install_id {
                 return Err(InstallerError::ManualReviewRequired(
                     "目标目录存在其他应用的未完成卸载事务，已拒绝继续。".into(),
@@ -1105,6 +1171,12 @@ pub fn execute_uninstall_plan_with_shared_hook(
             if existing.original_plan.install_method == InstallerKind::NativeInstaller
                 && (!existing.files_deleted || !existing.path_cleaned)
             {
+                // Inspection stays read-only. Upgrade an already persisted
+                // inline handoff only on this locked, confirmed recovery.
+                if inline_handoff {
+                    existing.persist_pending(&marker)?;
+                    raw = fs::read(&marker)?;
+                }
                 ensure_no_pending_mutation(&lock)?;
                 let record =
                     get_managed_install(shared, &existing.install_id)?.ok_or_else(|| {
@@ -1293,8 +1365,8 @@ pub fn execute_uninstall_plan_with_shared_hook(
             audit_committed: false,
             post_hook_completed: false,
         };
-        write_atomic_json(&marker, &jrn, &format!("uninst-{tx_id}"))?;
         if let Some((driver, product, _)) = native {
+            jrn.persist_pending(&marker)?;
             let digest = sha256_hex(&fs::read(&marker)?);
             // The vendor may show a wizard or UAC. Persist the decision
             // before releasing every local resource and never dispatch on replay.
@@ -1305,6 +1377,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
             continue;
         }
 
+        write_atomic_json(&marker, &jrn, &format!("uninst-{tx_id}"))?;
         return finalize_uninstall_tx(
             shared,
             &lock,
