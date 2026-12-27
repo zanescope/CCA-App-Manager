@@ -224,7 +224,14 @@ pub(super) fn official(
                 models.remove("defaultModelId");
             }
         }
-        merge_field(models, "list", prior, applied, CONFIG)?;
+        // A list added outside the manager after the switch belongs to the
+        // user. Only a verified startup overlay has already been removed.
+        if prior.contains_key("list")
+            || applied.contains_key("list")
+            || !models.get("list").is_some_and(Value::is_array)
+        {
+            merge_field(models, "list", prior, applied, CONFIG)?;
+        }
         if models.is_empty() && !original.contains_key("models") {
             config.remove("models");
         }

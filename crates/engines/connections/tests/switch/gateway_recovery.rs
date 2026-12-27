@@ -3,6 +3,65 @@ use connections::PortalProbeContext;
 use serde_json::json;
 
 #[test]
+fn gateway_user_catalog_needs_no_receipt_and_survives_key_changes_projection_and_return() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Antigravity;
+    switch_with_entry(&engine, &f.home, client, &profile());
+    let path = f.home.join("config.json");
+    let journal = f.home.join("cca-ag-startup-models.json");
+    let mut cfg = json_file(&path);
+    let catalog = json!([{"modelId":"external","displayName":"Personal","custom":{"mine":true}}]);
+    cfg["models"]["list"] = catalog.clone();
+    cfg["plugins"] = json!({"external":true});
+    let raw = serde_json::to_vec(&cfg).unwrap();
+    fs::write(&path, &raw).unwrap();
+
+    // No authority to delete user data can be inferred from an unrelated file.
+    fs::write(&journal, br#"{"version":2,"profile":"foreign"}"#).unwrap();
+    assert!(engine.portal_key_target(&f.home, client).is_err());
+    assert!(engine
+        .project_protected_gateway(&f.home, Slot::Provider)
+        .is_err());
+    assert!(engine.preview(&f.home, client, official()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    fs::remove_file(&journal).unwrap();
+
+    let target = engine.portal_key_target(&f.home, client).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    engine
+        .apply_portal_key(&f.home, client, &target, &profile(), ROTATED_KEY)
+        .unwrap();
+    assert_eq!(json_file(&path)["gateway"]["apiKey"], ROTATED_KEY);
+    for protected in [true, false] {
+        if protected {
+            engine
+                .project_protected_gateway(&f.home, Slot::Provider)
+                .unwrap();
+        } else {
+            engine
+                .project_native_gateway(&f.home, Slot::Provider)
+                .unwrap();
+        }
+        let current = json_file(&path);
+        assert_eq!(current["models"]["list"], catalog);
+        assert_eq!(current["plugins"], cfg["plugins"]);
+        assert_eq!(current["gateway"]["apiKey"].is_null(), protected);
+    }
+    assert_eq!(
+        select_on(&engine, &f.home, client, official()),
+        Slot::Official
+    );
+    let current = json_file(&path);
+    assert_eq!(current["models"]["list"], catalog);
+    assert_eq!(current["plugins"], cfg["plugins"]);
+    assert!(current.get("gateway").is_none());
+    assert!(!journal.exists());
+}
+
+#[test]
 fn startup_models_recover_only_with_a_matching_receipt_without_preview_writes() {
     for (key_change, host_selected) in [(false, false), (true, false), (false, true), (true, true)]
     {

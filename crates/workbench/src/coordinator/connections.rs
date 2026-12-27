@@ -8,6 +8,8 @@ use connections::{
 
 use super::{antigravity_portal::GatewayPublication, OperationCoordinator};
 mod gateway;
+#[cfg(all(test, windows))]
+mod gateway_refresh;
 mod portal_draft;
 pub use portal_draft::{portal_draft_endpoint, PortalDraft};
 #[cfg(any(windows, test))]
@@ -420,11 +422,22 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
         persist_secret: bool,
     ) -> Result<bool, WorkbenchError> {
-        self.publish_saved_gateway(policy, vault, persist_secret, GatewayPublication::Refresh)
+        if !self.antigravity_route_mirror {
+            return Ok(false);
+        }
+        let home = self.connection_home(Client::Antigravity)?;
+        self.publish_saved_gateway(
+            &home,
+            policy,
+            vault,
+            persist_secret,
+            GatewayPublication::Refresh,
+        )
     }
 
     fn publish_saved_gateway(
         &self,
+        home: &Path,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
         persist_secret: bool,
@@ -435,15 +448,19 @@ impl OperationCoordinator {
         if !self.antigravity_route_mirror {
             return Ok(false);
         }
-        let home = self.connection_home(Client::Antigravity)?;
         let engine = self.connection_engine(policy, vault);
-        let result = engine.with_antigravity_portal_profile(&home, |slot, profile, key| {
-            let slot_str = match slot {
-                Slot::Provider => "provider",
-                Slot::Official => "official",
-            };
-            self.publish_antigravity_profile(slot_str, profile, key, persist_secret, mode)
-        })?;
+        let result =
+            engine.with_antigravity_publication(home, |slot, profile, key, portal_edit| {
+                let mode = match mode {
+                    GatewayPublication::Recover if !portal_edit => GatewayPublication::Switch,
+                    other => other,
+                };
+                let slot_str = match slot {
+                    Slot::Provider => "provider",
+                    Slot::Official => "official",
+                };
+                self.publish_antigravity_profile(slot_str, profile, key, persist_secret, mode)
+            })?;
         Ok(result.transpose()?.is_some())
     }
 
@@ -458,13 +475,14 @@ impl OperationCoordinator {
     // would invite retrying an already consumed confirmation or installation.
     fn mirror_committed_antigravity_profile(
         &self,
+        home: &Path,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
         mode: GatewayPublication,
         warning: &'static str,
     ) {
         if self
-            .publish_saved_gateway(policy, vault, vault.is_system_vault(), mode)
+            .publish_saved_gateway(home, policy, vault, vault.is_system_vault(), mode)
             .is_err()
         {
             if let Some(notify) = self.antigravity_portal_warning.get() {
@@ -725,6 +743,7 @@ impl OperationCoordinator {
             .save_provider_with_entry(&home, client, profile, api_key, entry)?;
         if client == Client::Antigravity && self.antigravity_route_mirror {
             self.mirror_committed_antigravity_profile(
+                &home,
                 policy,
                 vault,
                 GatewayPublication::Refresh,
@@ -795,6 +814,7 @@ impl OperationCoordinator {
         };
         if client == Client::Antigravity && self.antigravity_route_mirror {
             self.mirror_committed_antigravity_profile(
+                &home,
                 policy,
                 vault,
                 GatewayPublication::Switch,
@@ -831,6 +851,17 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
     ) -> Result<Slot, WorkbenchError> {
         let home = self.connection_home(client)?;
+        self.recover_connection_at(&home, client, policy, vault, probe)
+    }
+
+    fn recover_connection_at(
+        &self,
+        home: &Path,
+        client: Client,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Slot, WorkbenchError> {
         let tx = tx_engine::next_tx_id("connection-recover");
         let _phase = self.operation_tracker.try_enter(
             "connection-recovery",
@@ -841,14 +872,15 @@ impl OperationCoordinator {
             self.connection_client_closed(client, probe)
                 .map_err(gate_error)
         };
-        let slot = self
+        let (slot, committed) = self
             .connection_engine(policy, vault)
-            .recover(&home, client, &closed)?;
-        if client == Client::Antigravity && self.antigravity_route_mirror {
+            .recover_with_commit(home, client, &closed)?;
+        if committed && client == Client::Antigravity && self.antigravity_route_mirror {
             self.mirror_committed_antigravity_profile(
+                home,
                 policy,
                 vault,
-                GatewayPublication::Switch,
+                GatewayPublication::Recover,
                 "已恢复连接事务，但未能更新插件线路。请重新同步插件。",
             );
         }

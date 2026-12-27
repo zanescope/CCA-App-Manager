@@ -73,6 +73,10 @@ pub struct AntigravityPortalRouteState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GatewayPublication {
     Manual,
+    Configure,
+    // A recovered portal edit can only refresh an existing, matching route.
+    // Recovery of an explicit switch is promoted to Switch by the coordinator.
+    Recover,
     Refresh,
     Switch,
 }
@@ -157,7 +161,7 @@ impl OperationCoordinator {
             profile,
             api_key,
             persist_secret,
-            GatewayPublication::Refresh,
+            GatewayPublication::Configure,
         )
     }
 
@@ -345,14 +349,32 @@ impl OperationCoordinator {
         } else {
             self.gateway_pointer()?
         };
+        if mode == GatewayPublication::Recover && previous.is_none() {
+            return Err(WorkbenchError::precondition(
+                "无法核对 Antigravity 原有网关线路。",
+            ));
+        }
         if let Some(route) = &previous {
             if !matches!(route.slot.as_str(), "official" | "provider") {
                 return Err(WorkbenchError::precondition("Antigravity 路由状态异常。"));
             }
-            if next.gateway_url == route.gateway_url && next.wire_protocol == route.wire_protocol {
-                if mode == GatewayPublication::Refresh {
-                    next.slot.clone_from(&route.slot);
-                }
+            let same_gateway =
+                next.gateway_url == route.gateway_url && next.wire_protocol == route.wire_protocol;
+            // Only an explicit selection can move an official session onto a
+            // different provider. Saving credentials merely prepares its URL.
+            if mode == GatewayPublication::Recover && !same_gateway {
+                return Err(WorkbenchError::precondition(
+                    "Antigravity 网关已变化，请重新核对线路。",
+                ));
+            }
+            if matches!(
+                mode,
+                GatewayPublication::Refresh | GatewayPublication::Recover
+            ) || (same_gateway && mode == GatewayPublication::Configure)
+            {
+                next.slot.clone_from(&route.slot);
+            }
+            if same_gateway {
                 if route.models.len() > 1
                     || !route.tier_pro.is_empty()
                     || !route.tier_flash.is_empty()
@@ -370,7 +392,11 @@ impl OperationCoordinator {
                     next.secret_ref.clone_from(&route.secret_ref);
                     next.generation.clone_from(&route.generation);
                 }
-            } else if mode == GatewayPublication::Refresh && route.slot == "provider" {
+            } else if matches!(
+                mode,
+                GatewayPublication::Refresh | GatewayPublication::Configure
+            ) && route.slot == "provider"
+            {
                 return Err(WorkbenchError::precondition(
                     "请先确认切换线路，再更新 Antigravity 当前网关。",
                 ));

@@ -65,7 +65,18 @@ impl Scope {
             return Ok(None);
         }
         let path = self.home.join("cca-ag-startup-models.json");
-        let meta = fs::symlink_metadata(&path).map_err(|_| Error::Conflict)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            // Without an explicit receipt this is the user's own model list.
+            // Never reinterpret a damaged or unreadable receipt as an absence.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && config["models"]["list"].is_array() =>
+            {
+                return Ok(None)
+            }
+            Err(_) => return Err(Error::Conflict),
+        };
         if !meta.is_file() || meta.len() > 4096 || fs_guard::is_redirect(&path, &meta)? {
             return Err(Error::Conflict);
         }

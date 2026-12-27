@@ -255,6 +255,16 @@ impl<'a> ConnectionEngine<'a> {
         home: &Path,
         publish: impl FnOnce(Slot, &ProviderProfile, &str) -> T,
     ) -> Result<Option<T>> {
+        self.with_antigravity_publication(home, |slot, profile, key, _| publish(slot, profile, key))
+    }
+
+    /// The last argument identifies a portal edit of the provider, which
+    /// updates the credential but cannot select a route on the user's behalf.
+    pub fn with_antigravity_publication<T>(
+        &self,
+        home: &Path,
+        publish: impl FnOnce(Slot, &ProviderProfile, &str, bool) -> T,
+    ) -> Result<Option<T>> {
         let scope = Scope::new(self.shared, home, Client::Antigravity)?;
         let tx = tx_engine::next_tx_id("ag-portal-profile");
         let _lock = self.shared.acquire_lock_waiting_for(
@@ -278,13 +288,15 @@ impl<'a> ConnectionEngine<'a> {
         let _guard = self.acquire_read_lock(&scope)?;
         scope.require_other_idle()?;
         self.require_readable_library(&scope)?;
-        self.read_antigravity_portal_profile(&scope, observe)
+        self.read_antigravity_portal_profile(&scope, |slot, profile, key, _| {
+            observe(slot, profile, key)
+        })
     }
 
     fn read_antigravity_portal_profile<T>(
         &self,
         scope: &Scope,
-        publish: impl FnOnce(Slot, &ProviderProfile, &str) -> T,
+        publish: impl FnOnce(Slot, &ProviderProfile, &str, bool) -> T,
     ) -> Result<Option<T>> {
         let active = scope.active()?;
         let Some(revision) = active.provider.as_deref() else {
@@ -307,7 +319,13 @@ impl<'a> ConnectionEngine<'a> {
             }
         }
         self.stage_provider(&saved.profile, &saved.key)?;
-        Ok(Some(publish(active.slot, &saved.profile, &saved.key)))
+        let portal_edit = active.slot == Slot::Provider && saved.portal_write_hash.is_some();
+        Ok(Some(publish(
+            active.slot,
+            &saved.profile,
+            &saved.key,
+            portal_edit,
+        )))
     }
 
     /// Resolve an explicit balance request against the compiled endpoint. Hold the

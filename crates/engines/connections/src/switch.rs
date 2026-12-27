@@ -1392,6 +1392,18 @@ impl ConnectionEngine<'_> {
         client: Client,
         closed: &dyn Fn() -> Result<()>,
     ) -> Result<Slot> {
+        self.recover_with_commit(home, client, closed)
+            .map(|(slot, _)| slot)
+    }
+
+    /// The second value records an actual committed switch WAL settled under
+    /// the home lock. An idle recovery or a rollback cannot authorize a mirror.
+    pub fn recover_with_commit(
+        &self,
+        home: &Path,
+        client: Client,
+        closed: &dyn Fn() -> Result<()>,
+    ) -> Result<(Slot, bool)> {
         closed()?;
         let scope = Scope::new(self.shared, home, client)?;
         let id = tx_engine::next_tx_id("recover-connection");
@@ -1401,18 +1413,22 @@ impl ConnectionEngine<'_> {
         scope.settle_thread_if_idle()?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             self.settle_library(&scope, None)?;
-            return Ok(scope.active()?.slot);
+            return Ok((scope.active()?.slot, false));
         };
         let pending = Pending::parse(&bytes)?;
         if pending.format == Format::DesktopDormantV5 {
             closed()?;
-            return self.recover_dormant(&scope, &bytes);
+            return self
+                .recover_dormant(&scope, &bytes)
+                .map(|slot| (slot, false));
         }
         if pending.format == Format::CodexLiveV4 {
             closed()?;
-            return self.finish_codex_live(&scope, pending, true);
+            return self
+                .finish_codex_live(&scope, pending, true)
+                .map(|slot| (slot, false));
         }
-        self.recover_switch_locked(&scope, &pending, closed, false)
+        self.recover_switch_decision(&scope, &pending, closed, false)
     }
 
     // This entry point is for the running Codex portal. A general switch,
@@ -1448,6 +1464,17 @@ impl ConnectionEngine<'_> {
         closed: &dyn Fn() -> Result<()>,
         portal_only: bool,
     ) -> Result<Slot> {
+        self.recover_switch_decision(scope, pending, closed, portal_only)
+            .map(|(slot, _)| slot)
+    }
+
+    fn recover_switch_decision(
+        &self,
+        scope: &Scope,
+        pending: &Pending,
+        closed: &dyn Fn() -> Result<()>,
+        portal_only: bool,
+    ) -> Result<(Slot, bool)> {
         let lock = scope.wal_lock(self.flavor, pending)?;
         if portal_only {
             if scope.client != Client::Codex
@@ -1519,6 +1546,6 @@ impl ConnectionEngine<'_> {
         if !committed && pending.supersedes.is_some() {
             return Err(Error::Pending);
         }
-        Ok(scope.active()?.slot)
+        Ok((scope.active()?.slot, committed))
     }
 }
