@@ -138,7 +138,13 @@ pub fn forget_removed_desktop(
         &tx_engine::next_tx_id("forget"),
         "native-unregister",
     )?;
-    if intent_file_path(&lock).try_exists()? || !absent()? {
+    if intent_file_path(&lock).try_exists()?
+        || lock
+            .install_state_dir()
+            .join("uninstall-tx.json")
+            .try_exists()?
+        || !absent()?
+    {
         return Ok(());
     }
     verify_managed_install_binding(
@@ -343,6 +349,11 @@ pub fn run_or_reconcile_native_installer(
 
     let anchor = product_lock_anchor(shared, product_id);
     let lock = shared.try_acquire_lock(&anchor, flavor_id, tx_id, "native-install")?;
+    if crate::uninstall::has_unfinished_uninstall_tx(lock.install_state_dir(), &|| Ok(()))? {
+        return Err(InstallerError::PreconditionFailed(
+            "存在未结算的原生卸载，请先确认卸载结果。".into(),
+        ));
+    }
     let intent_path = intent_file_path(&lock);
 
     // 1. Check any prior unfinished intent FIRST — even if the temporary installer file was

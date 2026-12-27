@@ -1068,6 +1068,266 @@ fn managed_uninstall_fixture(dir: &Path) -> (SharedStateRoot, installer::Managed
 }
 
 #[test]
+fn interrupted_native_handoff_requires_departure_and_never_relaunches_the_wizard() {
+    struct Wizard {
+        installed: std::cell::Cell<bool>,
+        calls: std::cell::Cell<u32>,
+    }
+    impl NativeInstallerDriver for Wizard {
+        fn query_installed_version(&self, product: &str) -> installer::Result<Option<String>> {
+            assert_eq!(product, "demo");
+            Ok(self.installed.get().then(|| "1.0.0".into()))
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            panic!("no installer during replay")
+        }
+        fn run_uninstaller(&self, product: &str) -> installer::Result<NativeExecOutcome> {
+            assert_eq!(product, "demo");
+            self.calls.set(self.calls.get() + 1);
+            Ok(NativeExecOutcome::LostExitStatus)
+        }
+    }
+    let dir = fresh_temp_dir("native-interruption");
+    let (shared, mut record) = managed_uninstall_fixture(&dir);
+    installer::remove_managed_install(&shared, &record.install_id).unwrap();
+    record.install_root = shared.base_dir().join("native-products/demo");
+    record.install_method = InstallerKind::NativeInstaller;
+    record.system_product_id = Some("demo".into());
+    record.version = "1.0.0".into();
+    installer::upsert_managed_install(&shared, record.clone()).unwrap();
+    let profile = dir.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("session"), b"keep").unwrap();
+    let selection = UninstallSelection {
+        include_l4_user_data: true,
+        confirm_l4_data_loss: true,
+        ..Default::default()
+    };
+    let preview = || {
+        build_uninstall_plan(
+            &shared,
+            &record,
+            &selection,
+            &[],
+            std::slice::from_ref(&profile),
+        )
+        .unwrap()
+    };
+    let wizard = Wizard {
+        installed: true.into(),
+        calls: 0.into(),
+    };
+    let audit = MemoryAuditSink::new();
+    let run = |plan: &installer::UninstallPlan, driver: Option<&dyn NativeInstallerDriver>| {
+        execute_uninstall_plan(
+            &shared,
+            plan,
+            &selection,
+            None,
+            driver,
+            "review-uninstall",
+            "test",
+            &audit,
+        )
+    };
+    assert!(run(&preview(), Some(&wizard)).is_err());
+    let pending = preview();
+    assert!(pending.resuming_interrupted_tx);
+    assert!(!pending.effective_selection.confirm_l4_data_loss);
+    assert!(run(&pending, Some(&wizard)).is_err());
+    wizard.installed.set(false);
+    assert!(run(&pending, None).is_err());
+    fs::write(profile.join("later"), b"new").unwrap();
+    assert!(run(&pending, Some(&wizard)).is_err());
+    assert!(audit.snapshot().is_empty());
+    assert_eq!(fs::read(profile.join("session")).unwrap(), b"keep");
+    fs::remove_file(profile.join("later")).unwrap();
+    run(&preview(), Some(&wizard)).unwrap();
+    assert!(!profile.exists());
+    assert_eq!(wizard.calls.get(), 1);
+    assert_eq!(audit.snapshot().len(), 1);
+    assert!(get_managed_install(&shared, &record.install_id)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn intact_native_payload_can_retire_an_unstarted_or_cancelled_handoff_without_deleting_anything() {
+    struct Wizard<'a> {
+        mode: &'a str,
+        calls: std::cell::Cell<u32>,
+    }
+    impl NativeInstallerDriver for Wizard<'_> {
+        fn target_root_id(&self) -> Option<&str> {
+            Some("verified-physical-bundle")
+        }
+        fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
+            Ok(Some("1.0".into()))
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            panic!("must never launch an installer")
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+            self.calls.set(self.calls.get() + 1);
+            match self.mode {
+                "cannot-launch" => Err(InstallerError::PreconditionFailed("fixture denied".into())),
+                "failed" => Ok(NativeExecOutcome::Failed(1)),
+                "cancel" => Ok(NativeExecOutcome::Succeeded),
+                "crash" => panic!("fixture interrupted before dispatch"),
+                _ => panic!("unknown test mode"),
+            }
+        }
+    }
+    for mode in ["cannot-launch", "failed", "cancel", "crash"] {
+        let dir = fresh_temp_dir("native-cancel");
+        let (shared, mut record) = managed_uninstall_fixture(&dir);
+        installer::remove_managed_install(&shared, &record.install_id).unwrap();
+        record.install_root = shared.base_dir().join("native-products/demo");
+        record.install_method = InstallerKind::NativeInstaller;
+        record.system_product_id = Some("demo".into());
+        installer::upsert_managed_install(&shared, record.clone()).unwrap();
+        let selection = UninstallSelection {
+            include_l3_caches: true,
+            ..Default::default()
+        };
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("keep"), b"fixture").unwrap();
+        let preview = || {
+            build_uninstall_plan(
+                &shared,
+                &record,
+                &selection,
+                std::slice::from_ref(&cache),
+                &[],
+            )
+            .unwrap()
+        };
+        let driver = Wizard {
+            mode,
+            calls: 0.into(),
+        };
+        let audit = MemoryAuditSink::new();
+        let run = || {
+            execute_uninstall_plan(
+                &shared,
+                &preview(),
+                &selection,
+                None,
+                Some(&driver),
+                "start",
+                "test",
+                &audit,
+            )
+        };
+        if mode == "crash" {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(&run)).is_err());
+            assert!(preview().resuming_interrupted_tx);
+            assert!(run().is_err());
+        } else {
+            assert!(run().is_err());
+        }
+        assert_eq!(driver.calls.get(), 1);
+        assert_eq!(fs::read(cache.join("keep")).unwrap(), b"fixture");
+        assert!(audit.snapshot().is_empty());
+        assert!(!preview().resuming_interrupted_tx);
+        assert_eq!(
+            get_managed_install(&shared, &record.install_id)
+                .unwrap()
+                .unwrap(),
+            record
+        );
+    }
+}
+
+#[test]
+fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_second_launch() {
+    struct Wizard {
+        present: std::cell::Cell<bool>,
+        calls: std::cell::Cell<u32>,
+    }
+    impl NativeInstallerDriver for Wizard {
+        fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
+            Ok(self.present.get().then(|| "1.0".into()))
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            panic!("must never launch an installer")
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+            self.calls.set(self.calls.get() + 1);
+            self.present.set(false);
+            Ok(NativeExecOutcome::Succeeded)
+        }
+    }
+    for fault in [
+        UninstallFault::BeforeDeleteAfterJournal,
+        UninstallFault::AfterDeleteBeforePathCleanup,
+    ] {
+        let dir = fresh_temp_dir("native-legacy");
+        let (shared, mut record) = managed_uninstall_fixture(&dir);
+        installer::remove_managed_install(&shared, &record.install_id).unwrap();
+        record.install_root = shared.base_dir().join("native-products/demo");
+        record.install_method = InstallerKind::NativeInstaller;
+        record.system_product_id = Some("demo".into());
+        installer::upsert_managed_install(&shared, record.clone()).unwrap();
+        let selection = UninstallSelection::default();
+        let preview = || build_uninstall_plan(&shared, &record, &selection, &[], &[]).unwrap();
+        let driver = Wizard {
+            present: true.into(),
+            calls: 0.into(),
+        };
+        let audit = MemoryAuditSink::new();
+        let run = |fault| {
+            execute_uninstall_plan_with_fault(
+                &shared,
+                &preview(),
+                &selection,
+                None,
+                Some(&driver),
+                "operation",
+                "test",
+                &audit,
+                fault,
+            )
+        };
+        assert!(run(fault).is_err());
+        let marker = shared
+            .install_dir_for(&record.install_root)
+            .unwrap()
+            .1
+            .join("uninstall-tx.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        stored.as_object_mut().unwrap().remove("nativeHandoff");
+        fs::write(&marker, serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert!(preview().resuming_interrupted_tx);
+        driver.present.set(true);
+        assert!(run(UninstallFault::None).is_err());
+        assert!(audit.snapshot().is_empty());
+        driver.present.set(false);
+        run(UninstallFault::None).unwrap();
+        assert_eq!(driver.calls.get(), 1);
+        assert_eq!(audit.snapshot().len(), 1);
+        assert!(!marker.exists());
+    }
+}
+
+#[test]
 fn review_native_uninstall_releases_all_locks_and_rechecks_product_record_and_ownership() {
     struct Wizard<'a> {
         shared: &'a SharedStateRoot,

@@ -17,6 +17,8 @@ use installer::{
 use super::*;
 use crate::deep_clean::roots::{profile_roots, HostDirs};
 
+mod native_recovery;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexArchiveInstallOptions {
@@ -352,26 +354,16 @@ impl OperationCoordinator {
     ) -> Result<Option<(ManagedInstallRecord, bool)>, WorkbenchError> {
         let existing = list_managed_installs(&self.shared_state)?;
         if let Some(rec) = existing.iter().find(|r| r.install_id == install_id) {
+            if rec.install_method == InstallerKind::NativeInstaller {
+                native_recovery::require_pending(&self.shared_state, rec)?;
+            }
             #[cfg(target_os = "macos")]
-            if rec.install_method == InstallerKind::NativeInstaller
-                || rec.install_root.ancestors().any(|p| {
-                    p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-                })
-            {
+            if rec.install_root.ancestors().any(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            }) {
                 return Err(WorkbenchError::precondition(
                     "请在“卸载与清理”中按应用副本移到废纸篓。无法识别的应用请在 Finder 中处理。",
-                ));
-            }
-            if rec.install_method == InstallerKind::NativeInstaller
-                && !installer::inspect_pending_uninstall_plan(
-                    &self.shared_state,
-                    &rec.install_root,
-                )?
-                .is_some_and(|(plan, _)| plan.install_id == rec.install_id)
-            {
-                return Err(WorkbenchError::precondition(
-                    "系统安装版请在“卸载与清理”中选择对应的安装目录，再核对官方卸载结果。",
                 ));
             }
             return Ok(Some((rec.clone(), false)));
@@ -733,6 +725,32 @@ impl OperationCoordinator {
         fault: UninstallFault,
         locale_revert_crash_point: CrashPoint,
     ) -> Result<UninstallExecutionReport, WorkbenchError> {
+        self.execute_reviewed_uninstall(
+            install_id,
+            expected_plan,
+            selection,
+            extra_cache_paths,
+            extra_user_data_paths,
+            probe,
+            fault,
+            locale_revert_crash_point,
+            native_recovery::observe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_reviewed_uninstall(
+        &self,
+        install_id: &str,
+        expected_plan: &UninstallPlan,
+        selection: &UninstallSelection,
+        extra_cache_paths: &[PathBuf],
+        extra_user_data_paths: &[PathBuf],
+        probe: &dyn ProcessProbe,
+        fault: UninstallFault,
+        locale_revert_crash_point: CrashPoint,
+        observe: native_recovery::Observation,
+    ) -> Result<UninstallExecutionReport, WorkbenchError> {
         let tx_id = tx_engine::next_tx_id("uninstall");
         if expected_plan.install_id != install_id {
             return Err(WorkbenchError::new(
@@ -746,7 +764,18 @@ impl OperationCoordinator {
                 WorkbenchError::precondition(format!("未找到受管安装记录：{install_id}"))
             })?;
 
-        let _ = self.path_guard.validate_allowed(&record.install_root)?;
+        let validate_root = || {
+            if record.install_method == InstallerKind::NativeInstaller {
+                // This exact native-products anchor is a lock identity only.
+                // Never grant the shared state directory to a generic writer.
+                native_recovery::require_pending(&self.shared_state, &record)
+            } else {
+                self.path_guard
+                    .validate_allowed(&record.install_root)
+                    .map(|_| ())
+            }
+        };
+        validate_root()?;
         let phase_guard = self.enter_install_operation(
             &record.app_id,
             &record.install_root,
@@ -760,7 +789,7 @@ impl OperationCoordinator {
                     "排队期间安装记录已变化，请重新预览后再确认卸载。",
                 ));
             }
-            self.path_guard.validate_allowed(&record.install_root)?;
+            validate_root()?;
         }
         let proc_report = check_app_processes_for_target_with_probe(
             &record.app_id,
@@ -916,12 +945,14 @@ impl OperationCoordinator {
         }
 
         phase_guard.transition(OperationPhase::Committing)?;
+        let native = native_recovery::Observer::new(&record.app_id, observe);
         let report = execute_uninstall_plan_with_shared_hook(
             &self.shared_state,
             expected_plan,
             selection,
             None,
-            None,
+            (record.install_method == InstallerKind::NativeInstaller)
+                .then_some(&native as &dyn installer::NativeInstallerDriver),
             &tx_id,
             &self.flavor_id,
             &self.audit_store,
