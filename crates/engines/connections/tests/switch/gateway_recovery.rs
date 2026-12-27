@@ -1,0 +1,332 @@
+use super::*;
+use connections::PortalProbeContext;
+use serde_json::json;
+
+#[test]
+fn startup_models_recover_only_with_a_matching_receipt_without_preview_writes() {
+    for (key_change, host_selected) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let client = Client::Antigravity;
+        switch_with_entry(&engine, &f.home, client, &profile());
+        let path = f.home.join("config.json");
+        let journal = f.home.join("cca-ag-startup-models.json");
+        let mut cfg = json_file(&path);
+        let previous = if host_selected {
+            json!({"defaultModelId":"synthetic-high"})
+        } else {
+            cfg["models"].clone()
+        };
+        cfg["plugins"] = json!({"external":true});
+        cfg["models"] = json!({"defaultModelId":"synthetic-high","list":[{"modelId":"synthetic-high","displayName":"Synthetic (High)","thinkingBudget":24576}]});
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut canonical = cfg["models"].clone();
+        canonical.sort_all_objects();
+        let hash = |value: &Value| tx_engine::sha256_hex(&serde_json::to_vec(value).unwrap());
+        let mut proof = json!({
+            "version":2,"previous":previous,
+            "profile":hash(&json!(path.to_str().unwrap())),
+            "installed":hash(&Value::String(serde_json::to_string(&canonical).unwrap()))
+        });
+        if host_selected {
+            proof["binding"] = hash(&json!([
+                proof["profile"],
+                previous["defaultModelId"],
+                proof["installed"]
+            ]))
+            .into();
+        }
+        let can_edit = || {
+            if key_change {
+                engine.portal_key_target(&f.home, client).is_ok()
+            } else {
+                engine.preview(&f.home, client, official()).is_ok()
+            }
+        };
+        for (field, foreign) in [
+            ("profile", json!("different")),
+            ("installed", json!("different")),
+            ("previous", json!({"defaultModelId":"other"})),
+        ] {
+            let mut altered = proof.clone();
+            altered[field] = foreign;
+            fs::write(&journal, serde_json::to_vec(&altered).unwrap()).unwrap();
+            assert!(!can_edit(), "{field}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let receipt = serde_json::to_vec(&proof).unwrap();
+        fs::write(&journal, &receipt).unwrap();
+        assert!(can_edit());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&journal).unwrap(), receipt);
+        if key_change {
+            let target = engine.portal_key_target(&f.home, client).unwrap();
+            engine
+                .apply_portal_key(&f.home, client, &target, &profile(), ROTATED_KEY)
+                .unwrap();
+            assert_eq!(json_file(&path)["models"], previous);
+            assert_eq!(json_file(&path)["gateway"]["apiKey"], ROTATED_KEY);
+        } else {
+            assert_eq!(
+                select_on(&engine, &f.home, client, official()),
+                Slot::Official
+            );
+            assert!(json_file(&path).get("models").is_none());
+        }
+        assert_eq!(json_file(&path)["plugins"], cfg["plugins"]);
+    }
+}
+
+struct Fault<'a> {
+    vault: &'a Vault,
+    marker: PathBuf,
+    role: &'static str,
+}
+
+impl CredentialVault for Fault<'_> {
+    fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        if self.role == "replay"
+            && id.ends_with("-intent")
+            && self.marker.exists()
+            && json_file(&self.marker)["phase"].get("Applying").is_some()
+        {
+            return Err(ConnectionError::Vault("interrupted after prepare".into()));
+        }
+        self.vault.get(id)
+    }
+    fn put(&self, id: &str, bytes: &[u8]) -> Result<(), ConnectionError> {
+        if id.ends_with(self.role) {
+            return Err(ConnectionError::Vault("fixture vault denied".into()));
+        }
+        if self.role == "lost-proof" && id.ends_with("-dormant-gateway") {
+            return Ok(());
+        }
+        self.vault.put(id, bytes)
+    }
+    fn remove(&self, id: &str) -> Result<(), ConnectionError> {
+        self.vault.remove(id)
+    }
+}
+
+fn claude_state(f: &Fixture) -> PathBuf {
+    f.shared
+        .install_dir_for(&f.home)
+        .unwrap()
+        .1
+        .join("connection-claude-desktop")
+}
+
+#[test]
+fn dormant_save_and_migration_verify_vault_before_touching_the_host() {
+    for role in ["-dormant-gateway", "-slot", "-intent", "lost-proof"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        let client = Client::ClaudeDesktop;
+        let cfg = fixture_file(
+            &f.home,
+            "claude_desktop_config.json",
+            br#"{"deploymentMode":"1p","mcpServers":{"mine":{}}}"#,
+        );
+        let original = fs::read(&cfg).unwrap();
+        let dir = claude_state(&f);
+        let failure = Fault {
+            vault: &f.vault,
+            marker: dir.join("pending.json"),
+            role,
+        };
+        let broken = ConnectionEngine {
+            vault: &failure,
+            ..f.engine()
+        };
+        assert!(
+            broken
+                .save_provider(&f.home, client, &profile(), KEY)
+                .is_err(),
+            "{role}"
+        );
+        assert_eq!(fs::read(&cfg).unwrap(), original);
+        assert!(!f.home.join(DESKTOP_GATEWAY).exists() && !dir.join("current.json").exists());
+        assert!(!failure.marker.exists());
+        f.engine()
+            .save_provider(&f.home, client, &profile(), KEY)
+            .unwrap();
+        let cursor = dir.join("current.json");
+        let mut legacy = json_file(&cursor);
+        legacy["format"] = "V1".into();
+        fs::write(&cursor, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::remove_file(f.home.join(DESKTOP_GATEWAY)).unwrap();
+        fs::remove_file(f.home.join("configLibrary/_meta.json")).unwrap();
+        assert!(
+            broken
+                .sync_desktop_dormant_provider(&f.home, client)
+                .is_err(),
+            "{role}"
+        );
+        assert_eq!(json_file(&cursor), legacy);
+        assert!(!f.home.join(DESKTOP_GATEWAY).exists() && !failure.marker.exists());
+        assert!(f
+            .engine()
+            .sync_desktop_dormant_provider(&f.home, client)
+            .unwrap());
+    }
+}
+
+#[test]
+fn dormant_replay_refuses_unrelated_edits_then_resumes_exact_preimages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let client = Client::ClaudeDesktop;
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p","mcpServers":{"mine":{}}}"#,
+    );
+    let dir = claude_state(&f);
+    let marker = dir.join("pending.json");
+    f.engine()
+        .save_provider(&f.home, client, &profile(), KEY)
+        .unwrap();
+    let before = fs::read(&cfg).unwrap();
+    let old = fs::read(dir.join("current.json")).unwrap();
+    let fault = Fault {
+        vault: &f.vault,
+        marker: marker.clone(),
+        role: "replay",
+    };
+    let broken = ConnectionEngine {
+        vault: &fault,
+        ..f.engine()
+    };
+    assert!(broken
+        .save_provider_with_entry(
+            &f.home,
+            client,
+            &profile(),
+            ROTATED_KEY,
+            Some(connections::ProfileEntry {
+                id: None,
+                name: Some("next")
+            })
+        )
+        .is_err());
+    assert_eq!(fs::read(dir.join("current.json")).unwrap(), old);
+    assert_eq!(
+        json_file(&f.home.join(DESKTOP_GATEWAY))["inferenceGatewayApiKey"],
+        KEY
+    );
+    assert!(f.engine().status(&f.home, client).unwrap().recovery_pending);
+    let raw = fs::read_to_string(&marker).unwrap();
+    assert!(!raw.contains(KEY) && !raw.contains(ROTATED_KEY) && !raw.contains("mine"));
+    let changed = br#"{"deploymentMode":"1p","mcpServers":{"external":{}}}"#;
+    fs::write(&cfg, changed).unwrap();
+    assert!(f.engine().recover(&f.home, client, CLOSED).is_err());
+    assert_eq!(fs::read(&cfg).unwrap(), changed);
+    assert!(marker.exists());
+    fs::write(&cfg, before).unwrap();
+    // Simulate a crash after the gateway file was installed but before
+    // current.json and the profile library were published.
+    let revision = json_file(&marker)["tx"].as_str().unwrap().to_owned();
+    let staged = f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id.ends_with(&format!("-{revision}-slot")))
+        .map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap())
+        .unwrap();
+    fs::write(
+        f.home.join(DESKTOP_GATEWAY),
+        staged["applied"][DESKTOP_GATEWAY].as_str().unwrap(),
+    )
+    .unwrap();
+    f.vault.1.lock().unwrap().fail_publish = true;
+    assert!(f.engine().recover(&f.home, client, CLOSED).is_err());
+    assert_eq!(json_file(&dir.join("current.json"))["provider"], revision);
+    assert!(marker.exists());
+    assert_eq!(
+        f.vault
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|name| name.ends_with("-slot"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        f.engine().recover(&f.home, client, CLOSED).unwrap(),
+        Slot::Official
+    );
+    assert_eq!(
+        json_file(&f.home.join(DESKTOP_GATEWAY))["inferenceGatewayApiKey"],
+        ROTATED_KEY
+    );
+    assert_eq!(json_file(&cfg)["mcpServers"]["mine"], json!({}));
+    assert!(f
+        .engine()
+        .list_provider_profiles(&f.home, client)
+        .unwrap()
+        .iter()
+        .any(|row| row.name == "next"));
+    assert!(!marker.exists());
+    assert_eq!(
+        f.vault
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|name| name.ends_with("-slot"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn gateway_probe_checks_protocol_and_headers_on_a_shared_nonroot_path() {
+    for protocol in ["genai", "openai"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let client = Client::Antigravity;
+        let mut p = profile();
+        p.base_url = "https://gateway.fixture.test/tenant".into();
+        p.wire_protocol = Some(protocol.into());
+        switch_with_entry(&engine, &f.home, client, &p);
+        let probe = || {
+            engine
+                .portal_probe_context(&f.home, client, &["https://gateway.fixture.test/balance"])
+                .unwrap()
+        };
+        assert!(matches!(probe(), PortalProbeContext::Ready(_)));
+        let path = f.home.join("config.json");
+        let original = json_file(&path);
+        for (field, value) in [
+            (
+                "wireProtocol",
+                json!(if protocol == "genai" {
+                    "openai"
+                } else {
+                    "genai"
+                }),
+            ),
+            ("wireProtocol", json!("unknown")),
+            ("wireProtocol", json!(false)),
+            ("customHeaders", json!({"x-api-key":"other"})),
+            ("customHeaders", json!(["unknown"])),
+        ] {
+            let mut changed = original.clone();
+            changed["gateway"][field] = value;
+            fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(
+                matches!(probe(), PortalProbeContext::Unavailable),
+                "{protocol} {field}"
+            );
+        }
+    }
+}

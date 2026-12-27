@@ -15,7 +15,8 @@ impl Pending {
             valid_revision(id)?;
         }
         match (&pending.format, &pending.supersedes, &pending.live) {
-            (Format::V1, None, None) | (Format::CodexLiveV4, None, Some(_)) => (),
+            (Format::V1 | Format::DesktopDormantV5, None, None)
+            | (Format::CodexLiveV4, None, Some(_)) => (),
             (Format::OfficialReturnV2, Some(old), None)
                 if old.tx != pending.tx && pending.previous.as_ref() == Some(&old.tx) =>
             {

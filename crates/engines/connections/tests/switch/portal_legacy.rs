@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::Value;
 
+#[path = "gateway_recovery.rs"]
+mod gateway_recovery;
+
 const SNAPSHOT: &str = include_str!("../../../../../tests/fixtures/portal-official-roundtrip.json");
 
 #[test]

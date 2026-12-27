@@ -60,6 +60,7 @@ pub type ProfileFiles = BTreeMap<String, Option<Vec<u8>>>;
 pub(crate) struct ProbeRoute {
     pub base_url: String,
     pub token: Option<zeroize::Zeroizing<String>>,
+    wire_protocol: Option<&'static str>,
 }
 
 impl ProbeRoute {
@@ -67,6 +68,7 @@ impl ProbeRoute {
         Self {
             base_url: base_url.to_owned(),
             token: token.map(|s| zeroize::Zeroizing::new(s.to_owned())),
+            wire_protocol: None,
         }
     }
 
@@ -75,11 +77,13 @@ impl ProbeRoute {
         match client {
             Client::ClaudeDesktop => self.base_url == base,
             Client::Codex => self.base_url.strip_suffix("/v1") == Some(base),
-            Client::Antigravity => {
-                let proto = antigravity::normalize_wire_protocol(profile.wire_protocol.as_deref())
-                    .unwrap_or("openai");
-                self.base_url == antigravity::normalize_gateway_url(&profile.base_url, proto)
-            }
+            Client::Antigravity => antigravity::normalize_wire_protocol(
+                profile.wire_protocol.as_deref(),
+            )
+            .is_ok_and(|proto| {
+                self.wire_protocol == Some(proto)
+                    && self.base_url == antigravity::normalize_gateway_url(&profile.base_url, proto)
+            }),
             Client::ClaudeCode => false,
         }
     }

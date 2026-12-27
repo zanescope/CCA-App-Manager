@@ -786,7 +786,9 @@ impl<'a> ConnectionEngine<'a> {
         if !saved.gateway_edit(&current)?.enabled {
             return Err(Error::Conflict);
         }
-        let mut desired = current.clone();
+        let mut desired = scope
+            .gateway_without_startup_models(&current, &saved)?
+            .unwrap_or_else(|| current.clone());
         project_gateway_key(&mut desired, &saved.key, protected)?;
         project_gateway_key(&mut saved.applied, &saved.key, protected)?;
         saved.portal_write_hash = None;

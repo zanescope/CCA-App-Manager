@@ -221,6 +221,7 @@ impl ConnectionEngine<'_> {
         self.endpoints.check(&row.profile)?;
         if live && scope.client == Client::Antigravity {
             saved.gateway_edit(&files)?;
+            scope.gateway_without_startup_models(&files, &saved)?;
         } else if live {
             let mut preview = files;
             profiles::replace_portal_key(scope.client, &mut preview, &saved.profile, &saved.key)?;
@@ -315,7 +316,9 @@ impl ConnectionEngine<'_> {
         if self.portal_binding(scope, &active, &current)? != target.binding {
             return Err(Error::Conflict);
         }
-        let mut desired = current.clone();
+        let mut desired = scope
+            .gateway_without_startup_models(&current, &saved)?
+            .unwrap_or_else(|| current.clone());
         let gateway = if scope.client == Client::Antigravity {
             let edit = saved.gateway_edit(&current)?;
             if edit.enabled || edit.has_key_field {

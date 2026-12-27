@@ -16,6 +16,8 @@ use tx_engine::{AuditSink, SharedStateRoot, StagedFileWrite, TxRequest};
 use ConnectionError as Error;
 
 mod codex_live;
+mod dormant;
+mod gateway_overlay;
 mod official_return;
 mod preview;
 mod probe;
@@ -407,6 +409,7 @@ impl ConnectionEngine<'_> {
         }
         let previous_provider = active.provider.clone();
         let previous_staged = active.staged_provider.clone();
+        let mut dormant = None;
         let next_active = if unchanged {
             Active {
                 staged_provider: None,
@@ -422,16 +425,6 @@ impl ConnectionEngine<'_> {
             let mut next_format = active.format;
             let (mut official, mut applied, origin_hash, last_provider_gateway) =
                 if let Some(old_saved) = &old_saved_opt {
-                    if active.format == Format::DesktopOfficialV3 {
-                        if let Some(old_id) = active.provider.as_deref() {
-                            if let Some(dormant) =
-                                self.vault.get(&scope.key(old_id, "dormant-gateway")?)?
-                            {
-                                self.vault
-                                    .put(&scope.key(&tx, "dormant-gateway")?, dormant.as_slice())?;
-                            }
-                        }
-                    }
                     (
                         old_saved.official.clone(),
                         old_saved.applied.clone(),
@@ -446,50 +439,37 @@ impl ConnectionEngine<'_> {
                         None,
                     )
                 };
-            let mut dormant_written = false;
+            let mut preimage = None;
             if client == Client::ClaudeDesktop {
-                if let Ok(live) = scope.read_profiles() {
-                    if target.is_some_and(|t| {
-                        self.portal_binding(&scope, &active, &live).as_deref().ok()
-                            != Some(t.revision())
-                    }) {
-                        return Err(Error::Conflict);
+                let live = scope.read_profiles()?;
+                if target.is_some_and(|t| {
+                    self.portal_binding(&scope, &active, &live).as_deref().ok()
+                        != Some(t.revision())
+                }) {
+                    return Err(Error::Conflict);
+                }
+                let applied_entry = scope.read_desktop_applied_entry(&live)?;
+                let prev_ref = old_saved_opt
+                    .as_ref()
+                    .filter(|s| !s.applied.is_empty())
+                    .map(|s| (&s.applied, s.key.as_str()));
+                if let Ok(dormant_files) = profiles::desktop_dormant_provider(
+                    &live,
+                    profile,
+                    api_key,
+                    prev_ref,
+                    old_dormant.as_ref(),
+                    applied_entry.as_deref().map(Vec::as_slice),
+                ) {
+                    if official.is_empty() {
+                        official = live.clone();
                     }
-                    let applied_entry = scope.read_desktop_applied_entry(&live).ok().flatten();
-                    let prev_ref = old_saved_opt
-                        .as_ref()
-                        .filter(|s| !s.applied.is_empty())
-                        .map(|s| (&s.applied, s.key.as_str()));
-                    if let Ok(dormant_files) = profiles::desktop_dormant_provider(
-                        &live,
-                        profile,
-                        api_key,
-                        prev_ref,
-                        old_dormant.as_ref(),
-                        applied_entry.as_deref().map(Vec::as_slice),
-                    ) {
-                        if scope
-                            .write_profiles_atomic(&live, &dormant_files, &tx)
-                            .is_ok()
-                        {
-                            if let Ok(proof) = profiles::DormantGateway::freeze(&dormant_files) {
-                                if let Ok(encoded) = encode(&proof) {
-                                    let _ = self
-                                        .vault
-                                        .put(&scope.key(&tx, "dormant-gateway")?, &encoded);
-                                    if official.is_empty() {
-                                        official = live;
-                                    }
-                                    applied = dormant_files;
-                                    next_format = Format::DesktopOfficialV3;
-                                    dormant_written = true;
-                                }
-                            }
-                        }
-                    }
+                    applied = dormant_files;
+                    next_format = Format::DesktopOfficialV3;
+                    preimage = Some(live);
                 }
             }
-            if client == Client::ClaudeDesktop && target.is_some() && !dormant_written {
+            if client == Client::ClaudeDesktop && target.is_some() && preimage.is_none() {
                 return Err(Error::Conflict);
             }
             let saved = Saved {
@@ -501,7 +481,14 @@ impl ConnectionEngine<'_> {
                 origin_hash,
                 last_provider_gateway,
             };
-            scope.put(self.vault, &tx, "slot", &saved)?;
+            if let Some(live) = preimage {
+                dormant = Some((live, saved));
+            } else {
+                if let Some(proof) = old_dormant {
+                    self.put_verified(&scope, &tx, "dormant-gateway", &proof)?;
+                }
+                scope.put(self.vault, &tx, "slot", &saved)?;
+            }
             Active {
                 format: next_format,
                 slot: Slot::Official,
@@ -520,17 +507,22 @@ impl ConnectionEngine<'_> {
             }
         };
         tx_engine::create_synced_directories(&scope.dir)?;
-        self.stage_library(&scope, &tx, &before, &next_active, edit)?;
-        tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
-        if next_active.slot == Slot::Official {
-            if let Some(old_id) = previous_provider.as_deref() {
-                let _ = self.vault.remove(&scope.key(old_id, "slot")?);
-                let _ = self.vault.remove(&scope.key(old_id, "dormant-gateway")?);
-                let _ = self.vault.remove(&scope.key(old_id, "extended-origin")?);
+        let saved_dormant = dormant.is_some();
+        if let Some((live, saved)) = dormant {
+            self.publish_dormant(&scope, before, next_active, live, saved, edit)?;
+        } else {
+            self.stage_library(&scope, &tx, &before, &next_active, edit)?;
+            tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
+            if next_active.slot == Slot::Official {
+                if let Some(old_id) = previous_provider.as_deref() {
+                    let _ = self.vault.remove(&scope.key(old_id, "slot")?);
+                    let _ = self.vault.remove(&scope.key(old_id, "dormant-gateway")?);
+                    let _ = self.vault.remove(&scope.key(old_id, "extended-origin")?);
+                }
             }
-        }
-        if let Some(old_staged) = previous_staged.as_deref() {
-            let _ = self.vault.remove(&scope.key(old_staged, "staged")?);
+            if let Some(old_staged) = previous_staged.as_deref() {
+                let _ = self.vault.remove(&scope.key(old_staged, "staged")?);
+            }
         }
         let host_label = public_host.as_deref().unwrap_or("configured-host");
         let _ = self.audit.append_idempotent(tx_engine::AuditRecord {
@@ -544,7 +536,11 @@ impl ConnectionEngine<'_> {
             after_sha256: None,
             backup_path: None,
             files: vec![],
-            note: format!("已保存 {client:?} 服务商配置到系统凭据库（主机：{host_label}，未改动运行中客户端文件）"),
+            note: if saved_dormant {
+                format!("已保存 Claude Desktop 休眠网关（主机：{host_label}），保留官方会话")
+            } else {
+                format!("已保存 {client:?} 服务商配置到系统凭据库（主机：{host_label}，未改动运行中客户端文件）")
+            },
         });
         self.settle_library(&scope, None)?;
         saved_status()
@@ -632,16 +628,12 @@ impl ConnectionEngine<'_> {
             Ok(files) => files,
             Err(_) => return Ok(false),
         };
-        scope.write_profiles_atomic(&live, &dormant_files, &tx)?;
-        let proof = profiles::DormantGateway::freeze(&dormant_files)?;
-        self.vault
-            .put(&scope.key(&tx, "dormant-gateway")?, &encode(&proof)?)?;
         let saved = Saved {
             profile: old_saved.profile.clone(),
             key: old_saved.key.clone(),
             portal_write_hash: None,
             official: if old_saved.official.is_empty() {
-                live
+                live.clone()
             } else {
                 old_saved.official.clone()
             },
@@ -649,18 +641,13 @@ impl ConnectionEngine<'_> {
             origin_hash: old_saved.origin_hash.clone(),
             last_provider_gateway: old_saved.last_provider_gateway.clone(),
         };
-        scope.put(self.vault, &tx, "slot", &saved)?;
         let next_active = Active {
             format: Format::DesktopOfficialV3,
             slot: Slot::Official,
             provider: Some(tx.clone()),
             staged_provider: active.staged_provider.clone(),
         };
-        tx_engine::create_synced_directories(&scope.dir)?;
-        tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
-        let _ = self.vault.remove(&scope.key(old_id, "slot")?);
-        let _ = self.vault.remove(&scope.key(old_id, "dormant-gateway")?);
-        let _ = self.vault.remove(&scope.key(old_id, "extended-origin")?);
+        self.publish_dormant(&scope, active, next_active, live, saved, None)?;
         Ok(true)
     }
 }
@@ -672,6 +659,7 @@ enum Format {
     OfficialReturnV2,
     DesktopOfficialV3,
     CodexLiveV4,
+    DesktopDormantV5,
 }
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Active {
@@ -916,12 +904,14 @@ impl ConnectionEngine<'_> {
             current.clone()
         } else if active.slot == Slot::Provider {
             let previous = saved.as_ref().ok_or(Error::Invalid)?;
+            let restored = scope.gateway_without_startup_models(&current, previous)?;
+            let current = restored.as_ref().unwrap_or(&current);
             let official_entry = scope.read_desktop_applied_entry(&previous.official)?;
             let official_entry = official_entry.as_deref().map(Vec::as_slice);
             if let Some((_, Some(intent))) = &interrupted {
                 self.restore_interrupted_profile(
                     scope,
-                    &current,
+                    current,
                     previous,
                     prior_key,
                     intent,
@@ -930,7 +920,7 @@ impl ConnectionEngine<'_> {
             } else {
                 profiles::restore(
                     scope.client,
-                    &current,
+                    current,
                     &previous.official,
                     &previous.applied,
                     Some(&previous.key),
@@ -1417,6 +1407,10 @@ impl ConnectionEngine<'_> {
             return Ok(scope.active()?.slot);
         };
         let pending = Pending::parse(&bytes)?;
+        if pending.format == Format::DesktopDormantV5 {
+            closed()?;
+            return self.recover_dormant(&scope, &bytes);
+        }
         if pending.format == Format::CodexLiveV4 {
             closed()?;
             return self.finish_codex_live(&scope, pending, true);

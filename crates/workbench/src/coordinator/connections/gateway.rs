@@ -30,7 +30,9 @@ impl OperationCoordinator {
         Ok(installed)
     }
 
-    fn gateway_pointer(&self) -> Result<Option<AntigravityPortalRouteState>, WorkbenchError> {
+    pub(in crate::coordinator) fn gateway_pointer(
+        &self,
+    ) -> Result<Option<AntigravityPortalRouteState>, WorkbenchError> {
         let path = tx_engine::checked_path(&self.antigravity_portal_route_state_path())?;
         if !path.try_exists()? {
             return Ok(None);

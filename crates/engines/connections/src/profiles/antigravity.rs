@@ -98,7 +98,21 @@ pub(crate) fn antigravity_probe_route(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    Ok(Some(super::ProbeRoute::new(url, token)))
+    let wire = match gw.get("wireProtocol") {
+        None => "openai",
+        Some(Value::String(s)) if s == "openai" => "openai",
+        Some(Value::String(s)) if s == "genai" => "genai",
+        _ => return Ok(None),
+    };
+    if gw
+        .get("customHeaders")
+        .is_some_and(|value| !value.is_null() && !value.as_object().is_some_and(Object::is_empty))
+    {
+        return Ok(None);
+    }
+    let mut route = super::ProbeRoute::new(url, token);
+    route.wire_protocol = Some(wire);
+    Ok(Some(route))
 }
 
 pub(super) fn provider(

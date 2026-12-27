@@ -26,7 +26,7 @@ pub(super) fn valid_revision(id: &str) -> Result<()> {
 fn safe(path: &Path) -> Result<PathBuf> {
     for dir in path.ancestors() {
         match fs::symlink_metadata(dir) {
-            Ok(m) if fs_guard::metadata_is_link(&m) => return Err(Error::Invalid),
+            Ok(m) if fs_guard::is_redirect(dir, &m)? => return Err(Error::Invalid),
             Ok(_) => (),
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),

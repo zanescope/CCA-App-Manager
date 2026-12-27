@@ -70,6 +70,13 @@ pub struct AntigravityPortalRouteState {
     pub tier_flash_lite: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GatewayPublication {
+    Manual,
+    Refresh,
+    Switch,
+}
+
 impl OperationCoordinator {
     /// Default non-secret route state JSON file stored under CCA's own `SharedStateRoot`.
     pub fn antigravity_portal_route_state_path(&self) -> PathBuf {
@@ -128,7 +135,8 @@ impl OperationCoordinator {
                 }
             }
         };
-        let state_path = self.write_antigravity_route(&state, &tx_id, None)?;
+        let state_path =
+            self.write_antigravity_route(&state, &tx_id, None, GatewayPublication::Manual)?;
         guard.transition(OperationPhase::Finishing)?;
         Ok(state_path)
     }
@@ -143,6 +151,23 @@ impl OperationCoordinator {
         profile: &::connections::ProviderProfile,
         api_key: &str,
         persist_secret: bool,
+    ) -> Result<PathBuf, WorkbenchError> {
+        self.publish_antigravity_profile(
+            slot,
+            profile,
+            api_key,
+            persist_secret,
+            GatewayPublication::Refresh,
+        )
+    }
+
+    pub(super) fn publish_antigravity_profile(
+        &self,
+        slot: &str,
+        profile: &::connections::ProviderProfile,
+        api_key: &str,
+        persist_secret: bool,
+        mode: GatewayPublication,
     ) -> Result<PathBuf, WorkbenchError> {
         let wire_protocol = match profile.wire_protocol.as_deref().map(str::trim) {
             Some("genai") => AntigravityGatewayWireProtocol::GenAi,
@@ -176,7 +201,7 @@ impl OperationCoordinator {
             tier_flash: String::new(),
             tier_flash_lite: String::new(),
         };
-        self.write_antigravity_route(&state, &tx_id, persist_secret.then_some(api_key))
+        self.write_antigravity_route(&state, &tx_id, persist_secret.then_some(api_key), mode)
     }
 
     // A running language server may have selected a different slot from the
@@ -278,6 +303,7 @@ impl OperationCoordinator {
         state: &AntigravityPortalRouteState,
         tx_id: &str,
         secret: Option<&str>,
+        mode: GatewayPublication,
     ) -> Result<PathBuf, WorkbenchError> {
         if !self.antigravity_route_mirror {
             return Err(WorkbenchError::precondition(
@@ -314,19 +340,54 @@ impl OperationCoordinator {
             ));
         }
         let mut next = state.clone();
-        if let Some(key) = secret {
-            let previous = if state_path.try_exists()? {
-                let metadata = fs::symlink_metadata(&state_path)?;
-                if !metadata.is_file() || metadata.len() > 64 * 1024 {
-                    return Err(WorkbenchError::precondition("Antigravity 路由状态异常。"));
+        let previous = if mode == GatewayPublication::Manual {
+            None
+        } else {
+            self.gateway_pointer()?
+        };
+        if let Some(route) = &previous {
+            if !matches!(route.slot.as_str(), "official" | "provider") {
+                return Err(WorkbenchError::precondition("Antigravity 路由状态异常。"));
+            }
+            if next.gateway_url == route.gateway_url && next.wire_protocol == route.wire_protocol {
+                if mode == GatewayPublication::Refresh {
+                    next.slot.clone_from(&route.slot);
                 }
-                let route: AntigravityPortalRouteState =
-                    serde_json::from_slice(&fs::read(&state_path)?)?;
-                route.secret_ref
-            } else {
-                String::new()
-            };
-            self.stage_gateway_credential(&mut next, &previous, tx_id, key)?;
+                if route.models.len() > 1
+                    || !route.tier_pro.is_empty()
+                    || !route.tier_flash.is_empty()
+                    || !route.tier_flash_lite.is_empty()
+                {
+                    next.models.clone_from(&route.models);
+                    next.tier_pro.clone_from(&route.tier_pro);
+                    next.tier_flash.clone_from(&route.tier_flash);
+                    next.tier_flash_lite.clone_from(&route.tier_flash_lite);
+                }
+                if !route.provider_label.is_empty() {
+                    next.provider_label.clone_from(&route.provider_label);
+                }
+                if secret.is_none() {
+                    next.secret_ref.clone_from(&route.secret_ref);
+                    next.generation.clone_from(&route.generation);
+                }
+            } else if mode == GatewayPublication::Refresh && route.slot == "provider" {
+                return Err(WorkbenchError::precondition(
+                    "请先确认切换线路，再更新 Antigravity 当前网关。",
+                ));
+            }
+        }
+        if let Some(key) = secret {
+            let previous = previous.as_ref().map_or("", |route| &route.secret_ref);
+            self.stage_gateway_credential(&mut next, previous, tx_id, key)?;
+        }
+        // The running App can change its slot outside the manager's lock.
+        if mode != GatewayPublication::Manual && previous != self.gateway_pointer()? {
+            return Err(WorkbenchError::precondition(
+                "Antigravity 网关已变化，请重新核对线路。",
+            ));
+        }
+        if previous.as_ref() == Some(&next) {
+            return Ok(state_path);
         }
         tx_engine::write_atomic_json(&state_path, &next, tx_id)?;
         Ok(state_path)
@@ -673,6 +734,36 @@ mod tests {
             ::connections::vault::ANTIGRAVITY_PORTAL_SECRET_TARGET
         );
         assert_eq!(parsed.models, vec!["gemini-4-carbon".to_string()]);
+
+        // The App can switch independently from current.json. A library
+        // save must keep that live decision and the custom model assignments.
+        let mut live = parsed.clone();
+        live.slot = "provider".into();
+        live.models.push("extra-model".into());
+        live.tier_pro = "extra-model".into();
+        live.tier_flash = profile.model.clone();
+        live.tier_flash_lite = "small".into();
+        fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+        coordinator
+            .sync_antigravity_portal_route_from_profile("official", &profile, secret, false)
+            .unwrap();
+        let retained: AntigravityPortalRouteState =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(retained, live);
+        coordinator
+            .publish_antigravity_profile(
+                "official",
+                &profile,
+                secret,
+                false,
+                GatewayPublication::Switch,
+            )
+            .unwrap();
+        live.slot = "official".into();
+        let switched: AntigravityPortalRouteState =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(switched, live);
+        fs::write(&path, raw.as_bytes()).unwrap();
 
         coordinator
             .rotate_antigravity_portal_secret(&profile, None, None)

@@ -6,7 +6,7 @@ use connections::{
     Client, ConnectionEngine, ConnectionError, EndpointPolicy, Selection, Slot, SwitchPreview,
 };
 
-use super::OperationCoordinator;
+use super::{antigravity_portal::GatewayPublication, OperationCoordinator};
 mod gateway;
 mod portal_draft;
 pub use portal_draft::{portal_draft_endpoint, PortalDraft};
@@ -420,6 +420,16 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
         persist_secret: bool,
     ) -> Result<bool, WorkbenchError> {
+        self.publish_saved_gateway(policy, vault, persist_secret, GatewayPublication::Refresh)
+    }
+
+    fn publish_saved_gateway(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        persist_secret: bool,
+        mode: GatewayPublication,
+    ) -> Result<bool, WorkbenchError> {
         // Only the Windows in-process portal consumes this mirror. Avoid
         // reading the vault or touching route state on other platforms.
         if !self.antigravity_route_mirror {
@@ -432,7 +442,7 @@ impl OperationCoordinator {
                 Slot::Provider => "provider",
                 Slot::Official => "official",
             };
-            self.sync_antigravity_portal_route_from_profile(slot_str, profile, key, persist_secret)
+            self.publish_antigravity_profile(slot_str, profile, key, persist_secret, mode)
         })?;
         Ok(result.transpose()?.is_some())
     }
@@ -450,14 +460,11 @@ impl OperationCoordinator {
         &self,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
+        mode: GatewayPublication,
         warning: &'static str,
     ) {
         if self
-            .sync_antigravity_portal_from_saved_with_services(
-                policy,
-                vault,
-                vault.is_system_vault(),
-            )
+            .publish_saved_gateway(policy, vault, vault.is_system_vault(), mode)
             .is_err()
         {
             if let Some(notify) = self.antigravity_portal_warning.get() {
@@ -720,6 +727,7 @@ impl OperationCoordinator {
             self.mirror_committed_antigravity_profile(
                 policy,
                 vault,
+                GatewayPublication::Refresh,
                 "配置已保存，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。",
             );
         }
@@ -789,6 +797,7 @@ impl OperationCoordinator {
             self.mirror_committed_antigravity_profile(
                 policy,
                 vault,
+                GatewayPublication::Switch,
                 "线路已切换，但 Antigravity 插件线路同步未完成。请在「更多配置操作」中更新插件后重试。",
             );
         }
@@ -839,6 +848,7 @@ impl OperationCoordinator {
             self.mirror_committed_antigravity_profile(
                 policy,
                 vault,
+                GatewayPublication::Switch,
                 "已恢复连接事务，但未能更新插件线路。请重新同步插件。",
             );
         }
