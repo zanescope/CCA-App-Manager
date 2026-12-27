@@ -63,7 +63,7 @@ function routingPlan(rows, nativeRows, budgets, selectedId, translate=true, rese
   });
   return {
     native, hasAliases:!!aliases.size, omitted:rows.length-visible.length,
-    map(body,current,unavailable) {
+    map(body,current,unavailable,ownershipUnknown=false) {
       // Use the individual request, never the latest UI selection. In-flight,
       // auxiliary and restored requests may all have different models.
       const alias=aliases.get(body?.model);
@@ -73,7 +73,7 @@ function routingPlan(rows, nativeRows, budgets, selectedId, translate=true, rese
           row.index!==original.index || row.key!==original.key ||
           // A lower-priority offline group cannot veto an authorized real ID.
           // A synthetic ID must never reuse a real name held by any group.
-          (alias && (current.has(body.model) || unavailable?.has(body.model))))
+          (alias && (ownershipUnknown || current.has(body.model) || unavailable?.has(body.model))))
         throw Error('model unavailable');
       const effort=body.reasoning_effort;
       if (alias && effort!=null && effort!==alias.level) throw Error('tier mismatch');

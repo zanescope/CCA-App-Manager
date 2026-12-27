@@ -1090,7 +1090,12 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const {routes,complete,reserved}=merged;
       const result={routes,complete,groups,preferred:state.preferred || "",revision:version(state)};
       // Only the local AGY planner needs negative evidence for aliases.
-      if (client==="antigravity") result.reserved=reserved;
+      if (client==="antigravity") {
+        result.reserved=reserved;
+        // Without a previous inventory we cannot prove any synthetic
+        // suffix is free, even for an otherwise verified primary model.
+        result.ownershipUnknown=groups.some((group,i)=>!group.length && !known[i].length);
+      }
       // AGY stores the selected model by a native placeholder number. Removing
       // a whole group on a partial boot can assign that number to another
       // vendor. Keep display metadata in the existing encrypted profile only.

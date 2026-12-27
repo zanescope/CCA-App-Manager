@@ -548,7 +548,7 @@ function createRuntime(deps) {
     catch (error) {
       // The user can activate a saved profile directly from Official before
       // the manager has ever created a native configuration.
-      if (catalog?.primaryOnly && error.code==='ENOENT') return 'native';
+      if (catalog?.primaryOnly && error.code==='ENOENT') return catalog.guarded ? 'native' : undefined;
       throw error;
     }
     if (!st.isFile() || st.size>4194304) return;
@@ -593,13 +593,15 @@ function createRuntime(deps) {
     if (gateway!=null && (gateway.url!==activeRoute.gatewayUrl ||
         (gateway.apiKey!==catalog.primary && !(activeRoute.generation && gateway.apiKey==null &&
           validSecret(readSecret(activeRoute))===catalog.primary)) ||
-        (gateway.wireProtocol || 'openai')!==activeRoute.wireProtocol)) return;
+        (gateway.wireProtocol || 'openai')!==activeRoute.wireProtocol)) return 'conflict';
+    const userModels = previous && Object.keys(previous).some(k=>k!=='defaultModelId');
     if (!gateway || !previous || typeof previous.defaultModelId!=='string' ||
-        Object.keys(previous).some(k=>k!=='defaultModelId') ||
+        userModels ||
         previous.defaultModelId!==(activeRoute.models[0] || '')) {
       // Synthetic tiers are optional for an unambiguous single primary.
       // Never hand a custom list to another group, or mask a failed write.
-      if (catalog.primaryOnly) return Array.isArray(previous?.list) ? 'user-list' : 'native';
+      if (catalog.primaryOnly && userModels) return 'user-list';
+      if (catalog.primaryOnly && catalog.guarded) return 'native';
       return;
     }
     if (!catalog.guarded && !catalog.native.some(r=>r.id!==r.displayName || r.context || r.output || r.efforts.length || r.thinking!=null) &&
@@ -703,7 +705,8 @@ function createRuntime(deps) {
       }
       const rows = __ccaShared.orderedModels(menu || [...catalog.routes.values()]
         .filter(r=>bridge || r.index===selected.index),'antigravity');
-      const plan=agGateway.routingPlan(rows,nativeRows,effortBudgets,selected.id,!!bridge,catalog.reserved);
+      const translate=!!bridge && !catalog.ownershipUnknown;
+      const plan=agGateway.routingPlan(rows,nativeRows,effortBudgets,selected.id,translate,catalog.reserved);
       const routed=bridge && (plan.hasAliases || catalog.groups.length>1);
       const guarded=!!routed || !!catalog.preferred || catalog.groups.length>1;
       const native=plan.native;
@@ -717,7 +720,7 @@ function createRuntime(deps) {
         return;
       }
       const defaultId=native.find(row=>row.sourceId===selected.id).id;
-      const primaryOnly=!!routed && catalog.groups.length===1 && !catalog.preferred &&
+      const primaryOnly=catalog.groups.length===1 && !catalog.preferred &&
         selected.index===0 && selected.key===scope.token;
       const prepared={ids,rows,native,defaultId,guarded,cold,primaryOnly,primary:scope.token,selected,revision:catalog.revision};
       if (routed) {
@@ -738,7 +741,7 @@ function createRuntime(deps) {
           if (!authorized()) return;
           const current=await router.active(scope);
           if (!authorized() || current?.revision!==prepared.revision) return;
-          const mapped=plan.map(body,current.routes,current.reserved);
+          const mapped=plan.map(body,current.routes,current.reserved,current.ownershipUnknown);
           return {body:mapped.body,key:current.routes.get(mapped.body.model).key};
         },pinnedLookup,deps.gatewayRequest);
       }
@@ -796,7 +799,7 @@ function createRuntime(deps) {
         catalog=null;
       } else {
         catalog.applied=result===true;
-        if (catalog.guarded && !catalog.applied) unavailable.add(activeRoute);
+        if (result==='conflict' || (catalog.guarded && !catalog.applied)) unavailable.add(activeRoute);
       }
     }
     // An unavailable saved choice must never inherit the primary credential.

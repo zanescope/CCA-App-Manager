@@ -97,6 +97,21 @@ test('AGY reserves offline literal IDs without rejecting authorized literal mode
   assert.deepEqual(explicit.map(request,new Map(rows.map(r=>[r.id,r])),reserved),{body:request,index:0});
 });
 
+test('AGY pauses published aliases while ownership evidence is missing, keeping real model IDs usable',()=>{
+  const base='gpt-6-sol',literal='claude-opus-5-high';
+  const rows=[base,literal].map(id=>({id,index:0,key:'fixture-primary',efforts:[]}));
+  const current=new Map(rows.map(row=>[row.id,row]));
+  const plan=routingPlan(rows,nativeRows,effortBudgets,base);
+  const alias={model:base+'-high'};
+  assert.ok(plan.hasAliases);
+  assert.throws(()=>plan.map(alias,current,new Set(),true),/unavailable/);
+  for (const model of [base,literal]) {
+    const body={model};
+    assert.deepEqual(plan.map(body,current,new Set(),true),{body,index:0});
+  }
+  assert.deepEqual(plan.map(alias,current,new Set(),false),{body:{model:base,reasoning_effort:'high'},index:0});
+});
+
 test('AGY honors explicitly empty and unrecognized effort sets at launch and after refresh',async()=>{
   for(const declared of [[],['unknown']]) {
     const names=['gpt-6-sol','claude-opus-5-5','gemini-4-hydrogen','gemini-4-carbon'];
@@ -121,7 +136,8 @@ test('AGY honors explicitly empty and unrecognized effort sets at launch and aft
   }
 });
 
-test('AGY saved primary can hot switch without a writable managed menu, without creating aliases or replacing a user list',async t=>{
+for(const mode of ['aliases','empty-efforts','no-bridge'])
+test('AGY saved primary can hot switch without a writable managed menu, without creating aliases or replacing a user list: '+mode,async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-single-launch-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const gatewayUrl='https://models.example.test/v1',model='gpt-6-sol',primary='fixture-only';
@@ -132,9 +148,10 @@ test('AGY saved primary can hot switch without a writable managed menu, without 
   server.on('request',original);
   const {createRuntime}=new Function('require','module',source+';return module.exports;')(require,{});
   const profile={gateway:{url:gatewayUrl,enabled:false},models:{defaultModelId:model}};
-  for(const scenario of ['missing','plugins','custom','conflict','foreign-key']) {
-    const custom=scenario==='custom';
+  for(const scenario of ['missing','plugins','custom','source','conflict','foreign-key']) {
+    const custom=scenario==='custom' || scenario==='source';
     const saved=scenario==='missing' ? null : scenario==='plugins' ? {plugins:{mine:true}} :
+      scenario==='source' ? {...profile,models:{defaultModelId:model,listSource:'user-source'}} :
       custom ? {...profile,models:{defaultModelId:'user-model',list:[{modelId:'user-model'}]}} :
       {...profile,gateway:scenario==='conflict' ? {enabled:true,url:'https://foreign.example.test/v1'} :
         {...profile.gateway,apiKey:'foreign-key'}};
@@ -143,10 +160,11 @@ test('AGY saved primary can hot switch without a writable managed menu, without 
     if(saved)fs.writeFileSync(userConfigPath,JSON.stringify(saved));
     const env={};
     const app=createRuntime({
-      electron:{app:{getPath:()=>dir}},getHostServer:()=>server,
+      electron:{app:{getPath:()=>dir}},getHostServer:()=>mode==='no-bridge'?undefined:server,
       config:{allowRouteSwitch:true,routeStatePath,userConfigPath,modelEndpoint:gatewayUrl+'/models'},
       isPrivacyHidden:()=>false,readCredential:()=>primary,
-      fetchModels:async()=>Response.json({data:[{id:model}]}),
+      fetchModels:async()=>Response.json({data:[{id:model,...(mode==='empty-efforts' && {reasoning_efforts:[]})},
+        ...(mode==='no-bridge'?[{id:'claude-opus-5'}]:[])]}),
       languageServer:{ccaRestartForRoute:async()=>{
         const finish=await app.prepareModels(hostUrl);
         app.applyLsEnv(env);
@@ -161,7 +179,8 @@ test('AGY saved primary can hot switch without a writable managed menu, without 
     } else {
       assert.equal(env.AGY_LLM_GATEWAY_API_KEY,primary,scenario);
       assert.equal(env.AGY_LLM_GATEWAY_URL,gatewayUrl);
-      assert.equal(env.AGY_LLM_GATEWAY_MODELS,custom?undefined:model);
+      const expected=mode==='no-bridge'?model+',claude-opus-5':model;
+      assert.equal(env.AGY_LLM_GATEWAY_MODELS,custom?undefined:expected);
     }
     assert.deepEqual(server.listeners('request'),[original]);
     assert.equal(fs.existsSync(path.join(dir,'cca-ag-startup-models.json')),false);
@@ -170,13 +189,15 @@ test('AGY saved primary can hot switch without a writable managed menu, without 
   }
 });
 
-test('AGY legacy group ownership without a menu blocks stale literal alias reassignment on a partial launch',async t=>{
+for (const history of ['known','missing'])
+test('AGY legacy group ownership without a menu blocks stale literal alias reassignment on a partial launch: '+history,async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cca-ag-legacy-owner-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const gatewayUrl='https://models.example.test/v1',base='gpt-6-sol',literal=base+'-high';
   const primary='fixture-primary',secondary='fixture-secondary';
   const owner=require('node:crypto').createHash('sha256').update(JSON.stringify(['antigravity','openai',gatewayUrl,primary])).digest('hex');
-  const old={owner,keys:[secondary],preferred:base,known:[[literal],[base]]};
+  const known=history==='known';
+  const old={owner,keys:[secondary],preferred:base,...(known && {known:[[literal],[base]]})};
   fs.writeFileSync(path.join(dir,'cca-model-groups.bin'),JSON.stringify({schema:1,owners:{[owner]:old}}));
   const routeStatePath=path.join(dir,'route.json'),userConfigPath=path.join(dir,'config.json');
   const state={slot:'provider',gatewayUrl,wireProtocol:'openai',models:[literal],generation:'1',secretRef:'fixture'};
@@ -191,9 +212,9 @@ test('AGY legacy group ownership without a menu blocks stale literal alias reass
     electron:{app:{getPath:()=>dir},safeStorage:{isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>b.toString()}},
     getHostServer:()=>server,config:{routeStatePath,userConfigPath,modelEndpoint:gatewayUrl+'/models'},
     readCredential:()=>primary,isPrivacyHidden:()=>false,
-    fetchModels:async(_,init)=>init.headers.Authorization==='Bearer '+primary ?
+    fetchModels:async(_,init)=>init.headers.Authorization==='Bearer '+(known?primary:secondary) ?
       new Response(null,{status:403}) : Response.json({data:[{id:base}]}),
-    gatewayRequest:()=>assert.fail('offline literal cannot go to a secondary key'),
+    gatewayRequest:()=>assert.fail('offline literal cannot be rebound to another key'),
   });
   const finish=await app.prepareModels('http://127.0.0.1:56198'),env={};
   app.applyLsEnv(env);

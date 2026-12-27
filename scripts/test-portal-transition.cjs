@@ -299,3 +299,38 @@ test("pinned native discovery and the fixture transport agree on permission and 
     assert.match(rows.reason,expected);
   }
 });
+
+test("an absent group inventory disables alias inference only until the group recovers",async t=>{
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"cca-model-alias-"));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const route={baseUrl:"https://catalog.example.test",protocol:"openai",token:"fixture-main"};
+  const storage={isEncryptionAvailable:()=>true,encryptString:text=>Buffer.from(text),decryptString:buf=>buf.toString()};
+  let denied=false;
+  const open=()=>shared.createModelRouter(require,"antigravity",{app:{getPath:()=>home},safeStorage:storage},
+    async(_,init)=>{
+      const main=init.headers.Authorization==="Bearer fixture-main";
+      if (!main && denied) return new Response(null,{status:403});
+      return Response.json({data:[{id:main?"gpt-6-sol":"gpt-6-sol-high"}]});
+    },route.baseUrl+"/v1/models");
+  const setup=open(), current=()=>route;
+  const {revision}=await setup.groups({op:"status"},current);
+  assert.ok((await setup.groups({op:"add",key:"fixture-first",revision},current)).changed);
+  const file=path.join(home,"cca-model-groups.bin");
+  const record=JSON.parse(fs.readFileSync(file));
+  for (const owner of Object.values(record.owners)) {
+    delete owner.menu;
+    delete owner.known;
+  }
+  fs.writeFileSync(file,JSON.stringify(record));
+  denied=true;
+  for (let i=0;i<2;i++) {
+    const state=await open().active(route);
+    assert.equal(state.routes.get("gpt-6-sol").index,0);
+    assert.equal(state.ownershipUnknown,true);
+    assert.equal(state.routes.has("gpt-6-sol-high"),false);
+  }
+  denied=false;
+  const full=await open().active(route);
+  assert.equal(full.ownershipUnknown,false);
+  assert.equal(full.routes.get("gpt-6-sol-high").index,1);
+});

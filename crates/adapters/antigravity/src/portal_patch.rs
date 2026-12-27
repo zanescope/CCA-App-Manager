@@ -15,9 +15,10 @@
 use asar_core::{AsarPatchSpec, ParsedAsar};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, BindingPattern, Expression, ObjectPropertyKind, Statement,
-    VariableDeclarationKind,
+    Argument, ArrowFunctionBody, AssignmentTarget, BindingPattern, Expression, ObjectPropertyKind,
+    Statement, VariableDeclarationKind,
 };
+use oxc_syntax::operator::AssignmentOperator;
 use serde::{Deserialize, Serialize};
 
 use crate::{AntigravityError, Result};
@@ -308,17 +309,11 @@ fn language_hooks(source: &str) -> Result<LanguageHooks> {
             .filter_map(environment_declaration),
     )
     .ok_or_else(missing)?;
-    let first = script
-        .tokens
-        .partition_point(|t| t.span().start < start_body.span.start);
-    let last = script
-        .tokens
-        .partition_point(|t| t.span().end <= start_body.span.end);
     let cold_timer = if script.program.body.iter().any(|stmt| {
         matches!(stmt, Statement::VariableDeclaration(decl)
             if decl.span.source_text(source) == "const LS_STARTUP_TIMEOUT_MS = 60000;")
     }) {
-        cold_timer_hook(statements, &script.tokens[first..last], source)
+        cold_timer_hook(statements, source)
     } else {
         None
     };
@@ -331,17 +326,61 @@ fn language_hooks(source: &str) -> Result<LanguageHooks> {
     })
 }
 
+// Follow the original port/exit listeners, including the nested success
+// conditions in both stock layouts. An arbitrary function with its own
+// timer, or a method named clearTimeout, is not cancellation evidence.
+fn cancels_launch_timer(statement: &Statement<'_>, start: u32) -> bool {
+    fn clears(expr: &Expression<'_>) -> bool {
+        matches!(expr, Expression::CallExpression(call)
+            if matches!(&call.callee, Expression::Identifier(id) if id.name == "clearTimeout")
+            && matches!(call.arguments.as_slice(), [Argument::Identifier(id)] if id.name == "timer"))
+    }
+    fn in_listener(statement: &Statement<'_>) -> bool {
+        match statement {
+            Statement::ExpressionStatement(s) => clears(&s.expression),
+            Statement::BlockStatement(s) => s.body.iter().any(in_listener),
+            Statement::IfStatement(s) => in_listener(&s.consequent),
+            _ => false,
+        }
+    }
+    let Statement::ExpressionStatement(stmt) = statement else {
+        return false;
+    };
+    let Expression::CallExpression(call) = &stmt.expression else {
+        return false;
+    };
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return false;
+    };
+    let Expression::Identifier(receiver) = &member.object else {
+        return false;
+    };
+    let [Argument::StringLiteral(event), Argument::ArrowFunctionExpression(listener)] =
+        call.arguments.as_slice()
+    else {
+        return false;
+    };
+    if stmt.span.start <= start
+        || member.property.name != "on"
+        || !matches!(
+            (receiver.name.as_str(), event.value.as_str()),
+            ("rl", Some("line")) | ("_lsProcess", Some("exit"))
+        )
+    {
+        return false;
+    }
+    match &listener.body {
+        ArrowFunctionBody::FunctionBody(body) => body.statements.iter().any(in_listener),
+        other => other.as_expression().is_some_and(clears),
+    }
+}
+
 // The optional extension only belongs to the launch function or its
 // returned Promise executor. Commented examples and unrelated timers must
 // not change the code or the number of sentinels expected on reinstallation.
-fn cold_timer_hook(
-    statements: &[Statement<'_>],
-    tokens: &[oxc_parser::Token],
-    source: &str,
-) -> Option<(usize, usize)> {
+fn cold_timer_hook(statements: &[Statement<'_>], source: &str) -> Option<(usize, usize)> {
     const REJECT: &str = "reject(new Error(`Timeout: language server did not report its port within ${LS_STARTUP_TIMEOUT_MS / 1000}s`))";
-    let executors = statements.iter().filter_map(promise_executor).flatten();
-    let (start, guard) = unique(statements.iter().chain(executors).filter_map(|stmt| {
+    let timer_position = |stmt: &Statement<'_>| {
         let Statement::VariableDeclaration(decl) = stmt else {
             return None;
         };
@@ -387,12 +426,27 @@ fn cold_timer_hook(
             return None;
         }
         Some((decl.span.start, block.span.start + 1))
+    };
+    let scopes = std::iter::once(statements).chain(statements.iter().filter_map(promise_executor));
+    let (scope, (start, guard)) = unique(scopes.flat_map(|scope| {
+        scope
+            .iter()
+            .filter_map(timer_position)
+            .map(move |pos| (scope, pos))
     }))?;
-    let before = &tokens[..tokens.partition_point(|t| t.span().end <= start)];
-    (portal_compat::has_tokens(before, source, &["_lsProcess", "="])
-        && portal_compat::has_tokens(before, source, &["_intentionalTermination"])
-        && portal_compat::has_tokens(tokens, source, &["clearTimeout", "(", "timer", ")"]))
-    .then_some((start as usize, guard as usize))
+    let spawned = scope.iter().any(|stmt| {
+        matches!(stmt, Statement::ExpressionStatement(s) if s.span.end <= start &&
+            matches!(&s.expression, Expression::AssignmentExpression(a)
+                if a.operator == AssignmentOperator::Assign
+                && matches!(&a.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "_lsProcess")
+                && matches!(&a.right, Expression::CallExpression(_))))
+    });
+    let shutdown_guard = statements.iter().chain(scope).any(|stmt| {
+        matches!(stmt, Statement::IfStatement(s) if s.span.end <= start &&
+            matches!(&s.test, Expression::Identifier(id) if id.name == "_intentionalTermination"))
+    });
+    (spawned && shutdown_guard && scope.iter().any(|s| cancels_launch_timer(s, start)))
+        .then_some((start as usize, guard as usize))
 }
 
 fn patch_language_server(source: &str) -> Result<String> {
@@ -963,6 +1017,21 @@ mod tests {
                 "_intentionalTermination",
                 "false /* _intentionalTermination */",
             ),
+            real.replace("_lsProcess", "state._lsProcess"),
+            real.replace("_intentionalTermination", "state._intentionalTermination"),
+            real.replace("clearTimeout(timer)", "state.clearTimeout(timer)"),
+            real.replace(
+                "_lsProcess = spawn(env);",
+                "function example() { _lsProcess = spawn(env); }",
+            ),
+            real.replace(
+                "if (_intentionalTermination) return;",
+                "function example() { if (_intentionalTermination) return; }",
+            ),
+            real.replace(
+                "_lsProcess.on('exit', () => clearTimeout(timer));",
+                "function example(timer) { clearTimeout(timer); }",
+            ),
             real.replace("reject(new Error(", "/* reject(new Error(")
                 .replace("s`));", "s`)); */"),
         ] {
@@ -1349,6 +1418,12 @@ mod tests {
         );
         let source = parsed.read_entry_utf8(LANGUAGE_SERVER_ENTRY).unwrap();
         assert!(parsed_js(&Allocator::default(), &source).is_some());
+        if let Ok(version) = std::env::var("CCA_TEST_ANTIGRAVITY_TIMER_VERSION") {
+            let package = parsed.read_entry_utf8("package.json").unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(&package).unwrap();
+            assert_eq!(manifest["version"], version);
+            assert_eq!(source.matches("timer.refresh();").count(), 1);
+        }
         let start = source
             .find("await globalThis.__ccaAgPortalPrepareModels(")
             .unwrap();
