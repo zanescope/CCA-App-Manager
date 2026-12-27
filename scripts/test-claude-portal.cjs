@@ -413,6 +413,73 @@ test("Claude managed picker discovers once, isolates group edits and switches id
     await app.discover(a);
     assert.equal(a.models.find(row => row.name === "gpt-6-mini").maxEffort, "low");
   });
+  await t.test("concurrent callers never share mutable projected models", async () => {
+    const app = start(null,[{id:"gpt-6-mini"}]);
+    const a = creds(), b = creds();
+    await Promise.all([app.discover(a),app.discover(b)]);
+    const row = input => input.models.find(m=>m.name==="gpt-6-mini");
+    assert.notEqual(row(a),row(b));
+    row(a).labelOverride="A only";
+    assert.equal(row(b).labelOverride,undefined);
+    const c = creds();
+    await app.discover(c);
+    assert.equal(row(c).labelOverride,undefined);
+  });
+  await t.test("native label edits never pin stale generated capabilities across TTL refreshes", async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const extra = [{id:"gpt-6-mini",reasoning_efforts:["low","medium","high"]},
+      {id:"claude-opus-6",context_window:1000000}];
+    const schema = 'behavesAs:z.enum(["claude-sonnet-5"]),maxEffort:z.enum(["low","medium","high"]),supports1m:F(C().optional().catch(void 0)),labelOverride:F(x().trim().optional())';
+    const app = start(null,extra,schema), input = creds();
+    await app.discover(input);
+    const row = id=>input.models.find(m=>m.name===id);
+    const gpt = ()=>row("gpt-6-mini"), claude = ()=>row("claude-opus-6");
+    assert.equal(gpt().maxEffort,"high");
+    assert.equal(claude().supports1m,true);
+    gpt().labelOverride="My own name";
+    gpt().preferences={custom:true};
+    claude().labelOverride="Keep this name too";
+    extra[0].reasoning_efforts=["low"];
+    extra[1].context_window=128000;
+    now+=300000;
+    await app.discover(input);
+    assert.equal(gpt().labelOverride,"My own name");
+    assert.deepEqual(gpt().preferences,{custom:true});
+    assert.equal(claude().labelOverride,"Keep this name too");
+    assert.equal(gpt().maxEffort,"low");
+    assert.equal(claude().supports1m,false);
+    const previous = gpt();
+    previous.preferences.custom=false;
+    delete previous.labelOverride;
+    extra[0].reasoning_efforts=[];
+    now+=300000;
+    await app.discover(input);
+    previous.preferences.custom=true;
+    assert.equal(gpt().labelOverride,undefined);
+    assert.deepEqual(gpt().preferences,{custom:false});
+    assert.equal(gpt().maxEffort,undefined);
+    assert.equal(gpt().behavesAs,undefined);
+    assert.equal(claude().labelOverride,"Keep this name too");
+    assert.equal(input.models[0].name,"gpt-6.3-astra");
+    // A preference can further restrict a capability. A temporarily smaller
+    // gateway limit cannot overwrite the preference for the next refresh.
+    gpt().maxEffort="medium";
+    claude().supports1m=true;
+    extra[0].reasoning_efforts=["low"];
+    now+=300000;
+    await app.discover(input);
+    assert.equal(gpt().maxEffort,"low");
+    assert.equal(claude().supports1m,false);
+    extra[0].reasoning_efforts=["low","medium","high"];
+    extra[1].context_window=1000000;
+    now+=300000;
+    await app.discover(input);
+    assert.equal(gpt().maxEffort,"medium");
+    assert.equal(claude().supports1m,true);
+    assert.equal(gpt().labelOverride,undefined);
+    assert.deepEqual(gpt().preferences,{custom:false});
+  });
   await t.test("rediscovery preserves a native edit to its current display list", async () => {
     const app = start(), input = creds();
     await app.discover(input);

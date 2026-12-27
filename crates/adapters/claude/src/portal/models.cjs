@@ -92,7 +92,8 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       }
     }
     if (has1m && limit && kind === "claude") model.supports1m = limit >= 1000000;
-    return {model, limit, key:row.key};
+    const limitedEffort = kind !== "claude" && (row.thinking===false || row.declaredEfforts || row.efforts.length>0);
+    return {model, limit, key:row.key, limitedEffort};
   }
   async function groups(input, trusted) {
     const primary = active?.primary;
@@ -108,7 +109,34 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     if (!await matchesPrimary(primary)) return;
     return {primary,routes,complete,grouped:groups.length>1};
   }
-  function project({routes,grouped}, preferred) {
+  const removed = Symbol("deleted native model field");
+  // Only remember fields Desktop actually edited. An unchanged maxEffort or
+  // supports1m in the display is still owned by the next catalog response.
+  function reconcile(prior, observed) {
+    const changes = new Map(prior.changes);
+    const shown = new Map(prior.display.map(row=>[row.name,row]));
+    const equal = require("node:util").isDeepStrictEqual;
+    for (const row of observed) {
+      const before = shown.get(row.name);
+      if (!before) { changes.delete(row.name); continue; }
+      const fields = new Map(changes.get(row.name));
+      for (const field of new Set([...Object.keys(before),...Object.keys(row)])) {
+        if (!Object.hasOwn(row,field)) fields.set(field,removed);
+        else if (!Object.hasOwn(before,field) || !equal(row[field],before[field])) fields.set(field,row[field]);
+      }
+      if (fields.size) changes.set(row.name,fields);
+    }
+    // A label change is not a new default. Use the displayed order only
+    // when the host explicitly edited the list itself.
+    let original = prior.original;
+    if (observed.length!==prior.display.length ||
+        observed.some((row,index)=>row.name!==prior.display[index].name)) {
+      const prefs = new Map((original || []).map(row=>[row.name,row]));
+      original = observed.map(row=>shown.has(row.name) ? prefs.get(row.name) || {name:row.name} : row);
+    }
+    return {original,changes};
+  }
+  function project({routes,grouped}, preferred, changes) {
     const models = [], added = new Set();
     for (const entry of preferred || []) {
       const match = routes.get(entry.name);
@@ -116,7 +144,23 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       else if (!routes.size && !grouped) models.push(entry);
     }
     for (const {model} of routes.values()) if (!added.has(model.name)) models.push(model);
-    return models;
+    // Each caller owns its display and any nested preference values. Do
+    // not expose mutable rows from the shared in-flight discovery result.
+    return structuredClone(models.map(model=>{
+      const row={...model};
+      for (const [field,value] of changes?.get(row.name) || []) {
+        if (value===removed) delete row[field];
+        else Object.defineProperty(row,field,{value,enumerable:true,writable:true,configurable:true});
+      }
+      const route = routes.get(row.name);
+      if (route?.model.supports1m===false && row.supports1m) row.supports1m=false;
+      if (route?.limitedEffort && row.maxEffort!=null) {
+        const cap=route.model.maxEffort;
+        if (!cap) delete row.maxEffort;
+        else if (!levels.includes(row.maxEffort) || levels.indexOf(row.maxEffort)>levels.indexOf(cap)) row.maxEffort=cap;
+      }
+      return row;
+    }));
   }
   async function discover(creds) {
     if (creds?.provider !== "gateway" || !pinned(creds.baseUrl) || !valid(creds.apiKey) || !profile()) {
@@ -136,14 +180,14 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       const before=generation;
       const primary=creds.apiKey;
       const supplied=creds.models, baseUrl=creds.baseUrl;
-      // Desktop can alternate multiple copies of the same credentials. Only
-      // undo a projection we issued unchanged, never native preference edits.
+      const observed=Array.isArray(supplied) ? structuredClone(supplied) : supplied;
       const prior=published.get(supplied);
-      const reuse=prior && prior.owner===active?.owner && sameList(supplied,prior.display);
-      const input=reuse ? prior.original : supplied;
-      const original=Array.isArray(input) ? structuredClone(input) : input;
+      const reuse=prior && prior.owner===active?.owner;
+      const {original,changes}=!reuse ? {original:observed} :
+        sameList(observed,prior.display) ? prior : reconcile(prior,observed);
+      const input=reuse ? original : supplied;
       const unchanged=()=>creds.provider==="gateway" && creds.apiKey===primary &&
-        creds.baseUrl===baseUrl && creds.models===supplied && sameList(supplied,reuse ? prior.display : original);
+        creds.baseUrl===baseUrl && creds.models===supplied && sameList(supplied,observed);
       if (!await matchesPrimary(primary)) {
         if (generation===before && active?.primary===primary) {
           generation++;
@@ -177,9 +221,9 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
       // first list. Only bind objects actually seen for this same profile.
       const sources=active && sameList(active.original,original) ? active.sources : new WeakSet();
       if (Array.isArray(input)) sources.add(input);
-      const owner=active?.owner ?? {}, models=project(result,original);
+      const owner=active?.owner ?? {}, models=project(result,original,changes);
       if (models.length || result.grouped) {
-        published.set(models,{owner,original,display:structuredClone(models)});
+        published.set(models,{owner,original,changes,display:structuredClone(models)});
         creds.models=models;
       }
       active={...result, owner, sources, original, models};
