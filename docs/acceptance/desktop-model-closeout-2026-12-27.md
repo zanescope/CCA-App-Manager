@@ -1,6 +1,6 @@
 # 三端模型功能收尾计划
 
-2026-12-27 · CCA-App-Manager · LampAPI 定制构建 · 原始计划
+2026-12-27 · CCA-App-Manager · 启用受管模型发现的构建 · 原始计划
 
 > [查看 2026-12-28 候选包实测数据与复测方法](desktop-candidate-2026-12-28.md)。以下勾选框保留原始计划状态。
 >
@@ -28,7 +28,7 @@
 
 ### P0-0 固定验收对象
 
-- [ ] 记录源码提交和未提交增量、定制开关、安装包及注入资源摘要、客户端版本与架构。复核时 LampAPI 配置的 `modelPicker` 与 `managedModelDiscovery` 均为 `true`。还要从安装后的原生菜单及首条模拟请求确认生效。
+- [ ] 记录源码提交和未提交增量、定制开关、安装包及注入资源摘要、客户端版本与架构。复核时所选 `CCA_FLAVOR_CONFIG` 配置的 `modelPicker` 与 `managedModelDiscovery` 均为 `true`。还要从安装后的原生菜单及首条模拟请求确认生效。
 - [ ] 清点并行修改和未跟踪依赖，尤其是 AGY 的 `model-gateway.cjs`、`model-icons.js`、三端共享模块、测试夹具和 Codex 重启校验脚本。用拟交付的完整文件集干净构建。确认管理器能编译、历史失败用例有本版结果。`native_recovery.rs` 当前已在 Git 中。
 - [ ] 运行现有 CI 对应的前端、Rust 和插件测试。单独运行 `node --test scripts/test-codex-picker-restart.cjs`，复核时 `npm run test:privacy` 已包含 AGY 路由测试，未列入这组 Codex 测试。验证脚本的单元测试通过后，仍需核对实机记录。
 - [ ] 三端各用一个隔离副本，保留现用客户端不动。仅放行明确需要的目录和余额查询，主对话、重试、自动标题、子代理等生成请求全部本地模拟。记录外发生成请求数为 0。
