@@ -8,16 +8,18 @@ const Registration = createContext<Register | null>(null);
 /** One visible confirmation across both layouts, including embedded panels.
  * The originating workflow owns its retry, cancellation and freshness checks. */
 export function ProcessCloseController({ children }: { children: ReactNode }) {
-  const [queue, setQueue] = useState<Request[]>([]);
+  const [queue, setQueue] = useState<{ id: number; request: Request }[]>([]);
+  const sequence = useRef(0);
   const register = useCallback((request: Request) => {
-    setQueue(items => [...items, request]);
-    return () => setQueue(items => items.filter(item => item !== request));
+    const entry = { id: ++sequence.current, request };
+    setQueue(items => [...items, entry]);
+    return () => setQueue(items => items.filter(item => item !== entry));
   }, []);
   const current = queue[0];
   return (
     <Registration.Provider value={register}>
       {children}
-      {current && <RunningProcessDialog {...current} />}
+      {current && <RunningProcessDialog key={current.id} {...current.request} />}
     </Registration.Provider>
   );
 }
@@ -43,5 +45,5 @@ export function ProcessCloseSource(props: RunningProcessDialogProps) {
     return () => { answered = true; unregister(); };
   }, [register, prompt]);
   // A standalone page still owns exactly one dialog without the application shell.
-  return register ? null : <RunningProcessDialog {...props} />;
+  return register ? null : <RunningProcessDialog key={JSON.stringify([prompt?.client, prompt?.installRoot])} {...props} />;
 }

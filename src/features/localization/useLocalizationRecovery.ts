@@ -86,6 +86,7 @@ export function useLocalizationRecovery({
         client: action.client,
         clientName: CLIENT_DISPLAY_NAMES[action.client],
         installRoot: action.installRoot,
+        busyKey: action.busyKey,
         processes: extractRunningProcessNames(err),
         backgroundOnly: isBackgroundOnlyProcessError(err),
         mode: "continue",

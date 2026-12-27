@@ -3,7 +3,7 @@ import { ClientBrandLogo } from "../../ui/Icons";
 import { ModalDialog } from "../../ui/ModalDialog";
 import type { ClientKey } from "./clientMetadata";
 
-export function ClientConfirmation({ client, busy, title, lead, tip, confirmLabel, pendingLabel,
+export function ClientConfirmation({ client, busy, title, lead, tip, confirmLabel, pendingLabel, confirmDisabled,
   onCancel, onConfirm, children }: {
   client: ClientKey;
   busy: boolean;
@@ -12,6 +12,7 @@ export function ClientConfirmation({ client, busy, title, lead, tip, confirmLabe
   tip: string;
   confirmLabel: string;
   pendingLabel: string;
+  confirmDisabled?: boolean;
   onCancel: () => void;
   onConfirm: () => Promise<void>;
   children: ReactNode;
@@ -29,9 +30,9 @@ export function ClientConfirmation({ client, busy, title, lead, tip, confirmLabe
       closable={!busy}
       onClose={onCancel}
       actions={<>
-        <button type="button" className="btn" disabled={busy} onClick={onCancel}>取消</button>
-        <button type="button" ref={confirm} className="btn btn-primary"
-          disabled={busy} aria-busy={busy} onClick={() => void onConfirm()}>
+        <button type="button" ref={confirmDisabled ? confirm : undefined} className="btn" disabled={busy} onClick={onCancel}>取消</button>
+        <button type="button" ref={confirmDisabled ? undefined : confirm} className="btn btn-primary"
+          disabled={busy || confirmDisabled} aria-busy={busy} onClick={() => void onConfirm()}>
           {busy && <span className="btn-spinner" aria-hidden="true" />}
           {busy ? pendingLabel : confirmLabel}
         </button>

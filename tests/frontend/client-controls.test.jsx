@@ -3,6 +3,8 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import * as ipc from "../../src/shared/ipc";
 import { ProcessCloseController, ProcessCloseSource } from "../../src/app/ProcessCloseController";
+import { BusyProvider, useOptionalBusyStore } from "../../src/shared/BusyButton";
+import { useLocalizationRecovery } from "../../src/features/localization/useLocalizationRecovery";
 import { ClientLanguageAction, languageMenu } from "../../src/features/localization/ClientActions";
 import { ClientLocalizationCard } from "../../src/features/localization/ClientLocalizationCard";
 import { ClientDialogs } from "../../src/features/localization/ClientDialogs";
@@ -185,4 +187,88 @@ test("only one process dialog owns Escape and a stale button cannot confirm its 
   await show(prompts.slice(1));
   await act(async () => node.querySelector(".btn-primary").click());
   expect(confirm).toHaveBeenCalledExactlyOnceWith("claude");
+});
+
+test.each(["cancel", "retry"])("closing one copy keeps a same-key queued confirmation usable for %s", async action => {
+  let recovery, release;
+  const first = new Promise(resolve => { release = resolve; });
+  const abort = vi.fn();
+  const processError = { code: "process_running", message: "Codex 正在运行" };
+  const run = vi.fn().mockRejectedValueOnce(processError).mockRejectedValueOnce(processError)
+    .mockResolvedValue(undefined);
+  ipc.closeAppProcesses.mockReturnValueOnce(first).mockResolvedValue(undefined);
+  function Recovery() {
+    recovery = useLocalizationRecovery({ setStatusMessage: vi.fn() });
+    return <ProcessCloseSource prompt={recovery.runningProcessPrompt}
+      onConfirm={recovery.confirmCloseAndContinue} onCancel={recovery.dismissRunningProcessPrompt} />;
+  }
+  await act(async () => root.render(<BusyProvider><ProcessCloseController><Recovery /></ProcessCloseController></BusyProvider>));
+  for (const installRoot of ["C:/one", "C:/two"]) {
+    await act(async () => {
+      await recovery.runRecoverableAction({
+        client: "codex", installRoot, busyKey: "codex:Restore", failurePrefix: "还原", onAbort: abort,
+      }, run);
+    });
+  }
+  const confirm = () => node.querySelector(".btn-primary");
+  await act(async () => confirm().click());
+  expect(ipc.closeAppProcesses).toHaveBeenCalledExactlyOnceWith("codex", "C:/one");
+  expect(recovery.runningProcessPrompt.installRoot).toBe("C:/two");
+  expect(confirm().disabled).toBe(true);
+  await act(async () => confirm().click());
+  expect(ipc.closeAppProcesses).toHaveBeenCalledTimes(1);
+  if (action === "retry") {
+    await act(async () => release());
+    expect(confirm().disabled).toBe(false);
+    await act(async () => confirm().click());
+    expect(ipc.closeAppProcesses).toHaveBeenCalledTimes(2);
+    expect(ipc.closeAppProcesses).toHaveBeenLastCalledWith("codex", "C:/two");
+    expect(abort).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(4);
+    expect(node.querySelector('[role="alertdialog"]')).toBeNull();
+    return;
+  }
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key:"Escape", cancelable:true })));
+  expect(abort).toHaveBeenCalledTimes(1);
+  expect(node.querySelector('[role="alertdialog"]')).toBeNull();
+  await act(async () => release());
+  expect(ipc.closeAppProcesses).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenCalledTimes(3);
+});
+
+test("a removed process confirmation cannot target a different physical copy", async () => {
+  const confirm = vi.fn();
+  const show = installRoot => act(async () => root.render(<ProcessCloseController>
+    <ProcessCloseSource prompt={{ client: "codex", clientName: "Codex", installRoot, processes: [], closing: false }}
+      onConfirm={async () => confirm(installRoot)} onCancel={vi.fn()} />
+  </ProcessCloseController>));
+  await show("C:/one");
+  const stale = node.querySelector(".btn-primary");
+  await show("C:/two");
+  await act(async () => stale.click());
+  expect(confirm).not.toHaveBeenCalled();
+  await act(async () => node.querySelector(".btn-primary").click());
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("C:/two");
+});
+
+test("same-frame busy admission cannot consume the pending process confirmation", async () => {
+  const key = "codex:Restore";
+  const prompt = { client: "codex", clientName: "Codex", installRoot: "C:/one", processes: [], closing: false, busyKey: key };
+  const confirm = vi.fn();
+  let store, release;
+  const occupied = new Promise(resolve => { release = resolve; });
+  function Request() {
+    store = useOptionalBusyStore();
+    return <ProcessCloseSource prompt={prompt} onConfirm={confirm} onCancel={vi.fn()} />;
+  }
+  await act(async () => root.render(<BusyProvider><ProcessCloseController><Request /></ProcessCloseController></BusyProvider>));
+  const button = node.querySelector(".btn-primary");
+  await act(async () => {
+    void store.run(key, () => occupied);
+    button.click();
+  });
+  expect(confirm).not.toHaveBeenCalled();
+  await act(async () => release());
+  await act(async () => node.querySelector(".btn-primary").click());
+  expect(confirm).toHaveBeenCalledTimes(1);
 });

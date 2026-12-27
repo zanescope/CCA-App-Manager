@@ -1,4 +1,5 @@
 import { ClientConfirmation } from "./ClientConfirmation";
+import { useBusyAction, useOptionalBusyStore } from "../../shared/BusyButton";
 import type { ClientKey } from "./clientMetadata";
 
 export type RunningProcessDialogMode = "continue" | "rescan" | "close-only";
@@ -9,6 +10,7 @@ export interface RunningProcessPrompt {
   installRoot: string | null;
   processes: string[];
   closing: boolean;
+  busyKey?: string;
   backgroundOnly?: boolean;
   mode?: RunningProcessDialogMode;
   actionLabel?: string;
@@ -70,6 +72,8 @@ export function RunningProcessDialog({
   onConfirm,
   onCancel,
 }: RunningProcessDialogProps) {
+  const store = useOptionalBusyStore();
+  const { pending } = useBusyAction(prompt?.busyKey ?? "");
   if (!prompt) return null;
 
   const { client, clientName, processes, closing } = prompt;
@@ -78,7 +82,12 @@ export function RunningProcessDialog({
   return (
     <ClientConfirmation client={client} title={title} lead={lead} tip={tip}
       busy={closing} confirmLabel={confirmLabel} pendingLabel={`正在关闭 ${clientName}…`}
-      onConfirm={onConfirm} onCancel={onCancel}>
+      confirmDisabled={Boolean(prompt.busyKey && pending)}
+      onConfirm={async () => {
+        // A previous copy can still be closing. Check before the global
+        // controller consumes this confirmation, including between renders.
+        if (!prompt.busyKey || !store?.isPending(prompt.busyKey)) await onConfirm();
+      }} onCancel={onCancel}>
 
       {processes.length > 0 && (
         <div className="modal-process-box">
