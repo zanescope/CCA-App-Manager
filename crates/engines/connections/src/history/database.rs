@@ -132,35 +132,74 @@ pub(super) fn recover_thread_provider(
     if !NAMES.contains(&name) {
         return Err(HistoryError::UnsafePath);
     }
+    let unique = super::rollout::unique_thread_path(
+        home,
+        id,
+        Instant::now() + super::THREAD_PREPARE_BUDGET,
+    )?;
+    let actual = fs::canonicalize(rollout)?;
+    if fs::canonicalize(unique)? != actual {
+        return Err(HistoryError::Conflict);
+    }
+    let full = actual.to_str().ok_or(HistoryError::UnsafePath)?;
     let path = scoped_path(home, Path::new(name))?;
     check_sidecars(&path)?;
     let mut db = open(fs::canonicalize(&path)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(100))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (provider, recorded): (Option<String>, String) = tx.query_row(
-        "SELECT model_provider,rollout_path FROM threads WHERE id=?1 COLLATE BINARY",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let actual = fs::canonicalize(rollout)?;
-    let actual = actual.to_str().ok_or(HistoryError::UnsafePath)?;
-    #[cfg(windows)]
-    let same = {
-        let normalize = |s: &str| {
-            s.replace('\\', "/")
-                .trim_start_matches("//?/")
-                .to_ascii_lowercase()
-        };
-        normalize(actual) == normalize(&recorded)
-    };
-    #[cfg(not(windows))]
-    let same = actual == recorded;
-    if !same {
-        return Err(HistoryError::Conflict);
+    let provider = thread_binding(&tx, id, full)?.ok_or(HistoryError::Conflict)?;
+    // A second layout may have appeared after the interruption. Never
+    // rewrite a shared header if another row could own it, even on an alias.
+    for other in NAMES.into_iter().filter(|other| *other != name) {
+        let path = scoped_path(home, Path::new(other))?;
+        if path.try_exists()? {
+            let db = readonly(&path)?;
+            db.busy_timeout(Duration::from_millis(100))?;
+            if thread_binding(&db, id, full)?.is_some() {
+                return Err(HistoryError::Conflict);
+            }
+        }
     }
-    settle_header(provider.as_deref().unwrap_or("openai"))?;
+    settle_header(&provider)?;
     tx.commit()?;
     Ok(())
+}
+
+fn thread_binding(db: &Connection, id: &str, full: &str) -> Result<Option<String>> {
+    // A desktop profile may have persisted mixed separators or different drive
+    // letter casing. Compare spellings, never resolve an untrusted DB path.
+    #[cfg(windows)]
+    let normalized = full.replace('\\', "/");
+    #[cfg(windows)]
+    let full = normalized.as_str();
+    let plain = full.strip_prefix("//?/").unwrap_or(full);
+    #[cfg(windows)]
+    let sql = "SELECT id, model_provider, rollout_path FROM threads
+                   WHERE id=?1 COLLATE BINARY
+                   OR replace(rollout_path,char(92),'/') COLLATE NOCASE IN (?2,?3)";
+    #[cfg(not(windows))]
+    let sql = "SELECT id, model_provider, rollout_path FROM threads
+                   WHERE id=?1 COLLATE BINARY OR rollout_path IN (?2,?3)";
+    let mut query = db.prepare(sql)?;
+    let mut rows = query.query(params![id, full, plain])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let provider: Option<String> = row.get(1)?;
+    let recorded = row
+        .get::<_, Option<String>>(2)?
+        .ok_or(HistoryError::Conflict)?;
+    #[cfg(windows)]
+    let same_file = {
+        let normalized = recorded.replace('\\', "/");
+        normalized.eq_ignore_ascii_case(full) || normalized.eq_ignore_ascii_case(plain)
+    };
+    #[cfg(not(windows))]
+    let same_file = recorded == full;
+    if row.get::<_, String>(0)? != id || !same_file || rows.next()?.is_some() {
+        return Err(HistoryError::Conflict);
+    }
+    Ok(Some(provider.unwrap_or_else(|| "openai".into())))
 }
 
 pub(super) fn update_thread(
@@ -174,45 +213,12 @@ pub(super) fn update_thread(
 ) -> Result<()> {
     let canonical = fs::canonicalize(rollout)?;
     let full = canonical.to_str().ok_or(HistoryError::UnsafePath)?;
-    // A desktop profile may have persisted mixed separators or different drive
-    // letter casing. Compare spellings, never resolve an untrusted DB path.
-    #[cfg(windows)]
-    let normalized = full.replace('\\', "/");
-    #[cfg(windows)]
-    let full = normalized.as_str();
-    let plain = full.strip_prefix("//?/").unwrap_or(full);
     let matches = |db: &Connection| -> Result<bool> {
-        #[cfg(windows)]
-        let sql = "SELECT id, model_provider, rollout_path FROM threads
-                   WHERE id=?1 COLLATE BINARY
-                   OR replace(rollout_path,char(92),'/') COLLATE NOCASE IN (?2,?3)";
-        #[cfg(not(windows))]
-        let sql = "SELECT id, model_provider, rollout_path FROM threads
-                   WHERE id=?1 COLLATE BINARY OR rollout_path IN (?2,?3)";
-        let mut query = db.prepare(sql)?;
-        let mut rows = query.query(params![id, full, plain])?;
-        let Some(row) = rows.next()? else {
-            return Ok(false);
-        };
-        let provider: Option<String> = row.get(1)?;
-        let recorded = row
-            .get::<_, Option<String>>(2)?
-            .ok_or(HistoryError::Conflict)?;
-        #[cfg(windows)]
-        let same_file = {
-            let normalized = recorded.replace('\\', "/");
-            normalized.eq_ignore_ascii_case(full) || normalized.eq_ignore_ascii_case(plain)
-        };
-        #[cfg(not(windows))]
-        let same_file = recorded == full;
-        if row.get::<_, String>(0)? != id
-            || provider.as_deref().unwrap_or("openai") != from
-            || !same_file
-            || rows.next()?.is_some()
-        {
-            return Err(HistoryError::Conflict);
+        match thread_binding(db, id, full)?.as_deref() {
+            Some(provider) if provider == from => Ok(true),
+            Some(_) => Err(HistoryError::Conflict),
+            None => Ok(false),
         }
-        Ok(true)
     };
     let mut selected = None;
     for name in NAMES {

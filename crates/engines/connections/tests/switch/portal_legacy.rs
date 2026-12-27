@@ -198,6 +198,96 @@ fn portal_rotation_refuses_foreign_gateway_credentials_and_protocol_changes() {
 }
 
 #[test]
+fn thread_replay_requires_unique_database_and_rollout_ownership_for_both_entry_points() {
+    for live in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let id = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
+        let path = f
+            .rollout("sessions/one.jsonl", id, "openai")
+            .canonicalize()
+            .unwrap();
+        let db = f.db();
+        db.execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT;")
+            .unwrap();
+        let full = path.to_str().unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES(?1,'cca_managed','one',1,?2)",
+            params![id, full],
+        )
+        .unwrap();
+        let (_, state) = f.shared.install_dir_for(&f.home).unwrap();
+        let dir = state.join("connection-codex");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("thread-sync.json");
+        let receipt=serde_json::to_vec(&serde_json::json!({
+            "version":1,"phase":"header","database":"state_5.sqlite","relative":"sessions/one.jsonl","tag":"history-test",
+            "change":{"id":id,"before":"\"openai\"","after":"\"cca_managed\""}
+        })).unwrap();
+        fs::write(&marker, &receipt).unwrap();
+        let original = fs::read(&path).unwrap();
+        let recover = || {
+            if live {
+                f.engine().recover_codex_live(&f.home, None)
+            } else {
+                f.engine().recover(&f.home, Client::Codex, CLOSED)
+            }
+        };
+        let reject = || {
+            assert!(matches!(recover(), Err(ConnectionError::Conflict)));
+            assert_eq!(fs::read(&marker).unwrap(), receipt);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            f.check_thread(id, "cca_managed", "one");
+        };
+        fs::create_dir_all(f.home.join("sqlite")).unwrap();
+        let other = Connection::open(f.home.join("sqlite/state_5.sqlite")).unwrap();
+        other
+            .execute_batch("CREATE TABLE threads(id TEXT,model_provider TEXT,rollout_path TEXT);")
+            .unwrap();
+        other
+            .execute(
+                "INSERT INTO threads VALUES(?1,'openai',?2)",
+                params![id, full],
+            )
+            .unwrap();
+        reject();
+        other
+            .execute("DELETE FROM threads WHERE id=?1", [id])
+            .unwrap();
+        #[cfg(windows)]
+        let alias = full
+            .strip_prefix(r"\\?\")
+            .unwrap_or(full)
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let alias = full.to_owned();
+        db.execute(
+            "INSERT INTO threads VALUES('other','openai','other',1,?1)",
+            [&alias],
+        )
+        .unwrap();
+        reject();
+        db.execute("DELETE FROM threads WHERE id='other'", [])
+            .unwrap();
+        other
+            .execute("INSERT INTO threads VALUES('other','openai',?1)", [&alias])
+            .unwrap();
+        reject();
+        other
+            .execute("DELETE FROM threads WHERE id='other'", [])
+            .unwrap();
+        let sibling = f.rollout("archived_sessions/branch.jsonl", id, "openai");
+        reject();
+        fs::remove_file(sibling).unwrap();
+        assert_eq!(recover().unwrap(), Slot::Official);
+        assert!(!marker.exists());
+        assert_jsonl(&path, id, "cca_managed");
+    }
+}
+
+#[test]
 fn codex_live_recovery_settles_interrupted_thread_before_returning_the_active_slot() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

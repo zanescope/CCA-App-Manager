@@ -528,15 +528,12 @@ impl OperationCoordinator {
     ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
         let home = self.connection_home(client)?;
         let engine = self.connection_engine(policy, vault);
-        let mut status = engine.status(&home, client)?;
+        let status = engine.status(&home, client)?;
         if client == Client::Antigravity
             && !status.recovery_pending
             && self.uses_protected_gateway(vault)?
         {
-            if let Some((slot, model)) = self.observed_gateway(&engine, &home)? {
-                status.slot = Some(slot);
-                status.active_model = (slot == Slot::Provider).then_some(model);
-            }
+            return self.gateway_status(&engine, &home, status);
         }
         Ok(status)
     }
@@ -745,10 +742,20 @@ impl OperationCoordinator {
         let _phase =
             self.operation_tracker
                 .try_enter("connection-save", tx, OperationPhase::Applying)?;
-        let status = self
-            .connection_engine(policy, vault)
-            .save_provider_with_entry(&home, client, profile, api_key, entry)?;
-        if client == Client::Antigravity && self.antigravity_route_mirror {
+        let engine = self.connection_engine(policy, vault);
+        let (status, keep_running) = if client == Client::Antigravity
+            && self.uses_protected_gateway(vault)?
+        {
+            self.save_gateway_profile(&engine, &home, profile, api_key, entry, |binding, key| {
+                self.check_gateway_key(binding, key)
+            })?
+        } else {
+            (
+                engine.save_provider_with_entry(&home, client, profile, api_key, entry)?,
+                false,
+            )
+        };
+        if client == Client::Antigravity && self.antigravity_route_mirror && !keep_running {
             self.mirror_committed_antigravity_profile(
                 &home,
                 policy,

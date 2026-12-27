@@ -369,6 +369,21 @@ impl ConnectionEngine<'_> {
         entry: Option<ProfileEntry<'_>>,
         target: Option<&PortalKeyTarget>,
     ) -> Result<ConnectionStatus> {
+        self.save_with_live_provider(home, client, (profile, api_key), entry, target, |_| {
+            Ok(None)
+        })
+        .map(|(status, _)| status)
+    }
+
+    fn save_with_live_provider(
+        &self,
+        home: &Path,
+        client: Client,
+        (profile, api_key): (&ProviderProfile, &str),
+        entry: Option<ProfileEntry<'_>>,
+        target: Option<&PortalKeyTarget>,
+        observe: impl FnOnce(&Scope) -> Result<Option<Saved>>,
+    ) -> Result<(ConnectionStatus, bool)> {
         let public_host = self.stage_provider(profile, api_key)?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection");
@@ -385,19 +400,33 @@ impl ConnectionEngine<'_> {
                 return Err(Error::Conflict);
             }
         }
+        // The native file stays Official when the language server alone has
+        // switched to the protected gateway. Do not rewrite that file or the
+        // durable slot merely to stage the next selection.
+        let hot = if active.slot == Slot::Official && target.is_none() {
+            observe(&scope)?
+        } else {
+            None
+        };
+        let running = active.slot == Slot::Provider || hot.is_some();
         let edit = entry
-            .map(|entry| self.plan_library_edit(&scope, entry, profile, api_key, false))
+            .map(|entry| {
+                self.plan_library_edit(&scope, entry, profile, api_key, false, hot.is_some())
+            })
             .transpose()?;
         let saved_profile_id = edit.as_ref().map(|edit| edit.id.clone());
         let saved_status = || {
-            Ok(ConnectionStatus {
-                saved_profile_id,
-                ..self.status(home, client)?
-            })
+            let mut status = self.status(home, client)?;
+            status.saved_profile_id = saved_profile_id;
+            if let Some(saved) = &hot {
+                status.slot = Some(Slot::Provider);
+                status.active_model = Some(saved.profile.model.clone());
+            }
+            Ok((status, hot.is_some()))
         };
         // A label-only save must not stage a redundant switch.
         let unchanged = target.is_none()
-            && active.slot == Slot::Provider
+            && running
             && active
                 .provider
                 .as_deref()
@@ -415,13 +444,13 @@ impl ConnectionEngine<'_> {
                 staged_provider: None,
                 ..active
             }
-        } else if active.slot == Slot::Official || target.is_some() {
+        } else if !running || target.is_some() {
             let old_saved_opt: Option<Saved> = active
                 .provider
                 .as_deref()
                 .map(|old_id| scope.secret(self.vault, old_id, "slot"))
                 .transpose()?;
-            let old_dormant = scope.dormant_gateway(self.vault, &active)?;
+            let mut old_dormant = None;
             let mut next_format = active.format;
             let (mut official, mut applied, origin_hash, last_provider_gateway) =
                 if let Some(old_saved) = &old_saved_opt {
@@ -449,6 +478,13 @@ impl ConnectionEngine<'_> {
                     return Err(Error::Conflict);
                 }
                 let applied_entry = scope.read_desktop_applied_entry(&live)?;
+                old_dormant = scope.dormant_proof_for_save(
+                    self.vault,
+                    &active,
+                    old_saved_opt.as_ref(),
+                    &live,
+                    applied_entry.as_deref().map(Vec::as_slice),
+                )?;
                 let prev_ref = old_saved_opt
                     .as_ref()
                     .filter(|s| !s.applied.is_empty())
@@ -513,7 +549,7 @@ impl ConnectionEngine<'_> {
         } else {
             self.stage_library(&scope, &tx, &before, &next_active, edit)?;
             tx_engine::write_atomic_json(&scope.dir.join("current.json"), &next_active, &tx)?;
-            if next_active.slot == Slot::Official {
+            if next_active.slot == Slot::Official && previous_provider != next_active.provider {
                 if let Some(old_id) = previous_provider.as_deref() {
                     let _ = self.vault.remove(&scope.key(old_id, "slot")?);
                     let _ = self.vault.remove(&scope.key(old_id, "dormant-gateway")?);
@@ -793,7 +829,12 @@ impl ConnectionEngine<'_> {
         selection: Selection<'_>,
     ) -> Result<SwitchPreview> {
         let scope = Scope::new(self.shared, home, Client::Antigravity)?;
-        self.require_readable_library(&scope)?;
+        // A committed gateway whose endpoint is now denied may still be
+        // superseded by an explicit Official preview. plan_gateway verifies
+        // the WAL, cursor, ownership and endpoint before accepting it.
+        if !scope.has_pending()? && read(&scope.publication_path())?.is_some() {
+            return Err(Error::Pending);
+        }
         Ok(self.plan_gateway(&scope, selection, false, true)?.preview)
     }
 
@@ -1217,7 +1258,7 @@ impl ConnectionEngine<'_> {
         }
         let edit = match (entry, selection) {
             (Some(entry), Selection::Provider(profile, key)) => {
-                Some(self.plan_library_edit(&scope, entry, profile, key, true)?)
+                Some(self.plan_library_edit(&scope, entry, profile, key, true, false)?)
             }
             (Some(_), _) => return Err(Error::Invalid),
             _ => None,

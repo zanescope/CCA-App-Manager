@@ -631,3 +631,293 @@ fn gateway_refresh_never_activates_a_different_endpoint_unless_switch_confirmed(
     assert!(publish("official", &previous, GatewayPublication::Refresh).is_err());
     assert_eq!(fs::read(&path).unwrap(), active);
 }
+
+fn allowed_gateways() -> EndpointPolicy {
+    EndpointPolicy {
+        allowed_hosts: ["gateway.example".into(), "other.example".into()]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ag_review_reverse_hot_switch_keeps_verified_credential_while_saving_or_editing() {
+    for editing in [false, true] {
+        for next_url in ["https://gateway.example", "https://other.example"] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = coordinator(dir.path());
+            let home = dir.path().join("config");
+            fs::create_dir(&home).unwrap();
+            let vault = TestVault::default();
+            let policy = allowed_gateways();
+            let engine = c.connection_engine(&policy, &vault);
+            let client = Client::Antigravity;
+            let a = profile("https://gateway.example");
+            let id = engine
+                .save_provider_with_entry(
+                    &home,
+                    client,
+                    &a,
+                    "key-A",
+                    Some(connections::ProfileEntry {
+                        id: None,
+                        name: Some("A"),
+                    }),
+                )
+                .unwrap()
+                .saved_profile_id
+                .unwrap();
+            let path = c
+                .publish_antigravity_profile(
+                    "provider",
+                    &a,
+                    "key-A",
+                    false,
+                    GatewayPublication::Switch,
+                )
+                .unwrap();
+            let mut pointer = c.gateway_pointer().unwrap().unwrap();
+            pointer.generation = "live".into();
+            let raw = serde_json::to_vec(&pointer).unwrap();
+            fs::write(&path, &raw).unwrap();
+            let verify = |binding: &connections::vault::GatewayCredential, key: &str| {
+                if binding.generation == "live" && key == "key-A" {
+                    Ok(())
+                } else {
+                    Err(WorkbenchError::precondition("stale"))
+                }
+            };
+            assert_eq!(
+                engine.status(&home, client).unwrap().slot,
+                Some(Slot::Official)
+            );
+            assert!(c.gateway_profile_rows(&engine, &home, verify).unwrap()[0].is_active);
+            let next = ProviderProfile {
+                model: "next".into(),
+                ..profile(next_url)
+            };
+            let entry = Some(connections::ProfileEntry {
+                id: editing.then_some(&id),
+                name: Some("B"),
+            });
+            let before = vault.0.lock().unwrap().clone();
+            let denied = c.save_gateway_profile(&engine, &home, &next, "key-B", None, |_, _| {
+                Err(WorkbenchError::precondition("stale"))
+            });
+            assert!(denied.is_err());
+            assert!(*vault.0.lock().unwrap() == before);
+            let (status, keep) = c
+                .save_gateway_profile(&engine, &home, &next, "key-B", entry, verify)
+                .unwrap();
+            assert!(keep);
+            assert_eq!(status.slot, Some(Slot::Provider));
+            assert!(status.has_staged_provider);
+            let saved = status.saved_profile_id.unwrap();
+            assert_eq!(saved == id, editing);
+            let rows = c.gateway_profile_rows(&engine, &home, verify).unwrap();
+            let applied = rows.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(applied.is_active, !editing);
+            assert_eq!(applied.has_pending_changes, editing);
+            assert_eq!(
+                rows.iter().filter(|r| r.is_active).count(),
+                usize::from(!editing)
+            );
+            let credential = c
+                .gateway_balance(
+                    &engine,
+                    &home,
+                    Some(&id),
+                    "https://gateway.example/balance",
+                    verify,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(credential.key() == "key-A");
+            assert_eq!(fs::read(&path).unwrap(), raw);
+            assert!(!home.join("config.json").exists());
+        }
+    }
+}
+
+#[test]
+fn ag_review_balance_separates_reissued_generations_of_the_same_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = coordinator(dir.path());
+    let home = dir.path().join("config");
+    fs::create_dir(&home).unwrap();
+    let vault = TestVault::default();
+    let policy = allowed_gateways();
+    let engine = c.connection_engine(&policy, &vault);
+    let a = profile("https://gateway.example");
+    engine
+        .save_provider_with_entry(
+            &home,
+            Client::Antigravity,
+            &a,
+            "key-A",
+            Some(connections::ProfileEntry {
+                id: None,
+                name: Some("A"),
+            }),
+        )
+        .unwrap();
+    let path = c
+        .publish_antigravity_profile("provider", &a, "key-A", false, GatewayPublication::Switch)
+        .unwrap();
+    let mut pointer = c.gateway_pointer().unwrap().unwrap();
+    let mut identity = |generation: &str| {
+        pointer.generation = generation.into();
+        fs::write(&path, serde_json::to_vec(&pointer).unwrap()).unwrap();
+        c.gateway_balance(
+            &engine,
+            &home,
+            None,
+            "https://gateway.example/balance",
+            |binding, key| {
+                assert_eq!(binding.generation, generation);
+                assert!(key == "key-A");
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .identity()
+        .to_owned()
+    };
+    let original = identity("first");
+    assert_eq!(original, identity("first"));
+    assert_ne!(original, identity("second"));
+}
+
+#[test]
+fn ag_review_restrictive_flavor_can_only_supersede_committed_gateway_with_official() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = coordinator(dir.path());
+    let home = dir.path().join("config");
+    fs::create_dir(&home).unwrap();
+    let vault = TestVault::default();
+    let policy = allowed_gateways();
+    let engine = c.connection_engine(&policy, &vault);
+    let client = Client::Antigravity;
+    let a = profile("https://gateway.example");
+    let selection = Selection::Provider(&a, "key-A");
+    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
+    let committed = std::cell::Cell::new(false);
+    let closed = || {
+        if committed.get() {
+            Err(ConnectionError::Busy)
+        } else {
+            Ok(())
+        }
+    };
+    let choice = connections::ProfileChoice {
+        selection,
+        entry: Some(connections::ProfileEntry {
+            id: None,
+            name: Some("A"),
+        }),
+    };
+    assert!(engine
+        .confirm_portal_gateway(&home, choice, &preview.confirmation, &closed, &|| {
+            committed.set(true);
+            Ok(())
+        })
+        .is_err());
+    assert!(committed.get());
+    let restrictive = EndpointPolicy::default();
+    let restricted = c.connection_engine(&restrictive, &vault);
+    assert!(
+        restricted
+            .status(&home, client)
+            .unwrap()
+            .can_return_official
+    );
+    let official = Selection::Official(connections::OfficialProfile);
+    assert!(engine.preview_portal_gateway(&home, official).is_err());
+    assert!(restricted.preview_portal_gateway(&home, selection).is_err());
+    let before = vault.0.lock().unwrap().clone();
+    let snapshot = || asar_core::fixture::snapshot_dir_sha256(dir.path(), false).unwrap();
+    let prior = snapshot();
+    let retry = restricted.preview_portal_gateway(&home, official).unwrap();
+    assert_eq!((retry.from, retry.to), (Slot::Provider, Slot::Official));
+    assert_eq!(snapshot(), prior);
+    assert!(*vault.0.lock().unwrap() == before);
+    assert_eq!(
+        restricted
+            .confirm_portal_gateway(
+                &home,
+                official.into(),
+                &retry.confirmation,
+                &|| Ok(()),
+                &|| Ok(())
+            )
+            .unwrap(),
+        Slot::Official
+    );
+    assert!(!restricted.status(&home, client).unwrap().recovery_pending);
+    assert!(!home.join("config.json").exists());
+}
+
+#[test]
+fn ag_review_official_hot_switch_offers_alignment_without_mutating_the_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = coordinator(dir.path());
+    let home = dir.path().join("config");
+    fs::create_dir(&home).unwrap();
+    let vault = TestVault::default();
+    let policy = allowed_gateways();
+    let engine = c.connection_engine(&policy, &vault);
+    let client = Client::Antigravity;
+    let a = profile("https://gateway.example");
+    let selection = Selection::Provider(&a, "key-A");
+    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
+    engine
+        .confirm_portal_gateway(
+            &home,
+            selection.into(),
+            &preview.confirmation,
+            &|| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+    let config = home.join("config.json");
+    let mut live: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    live["gateway"]["enabled"] = false.into();
+    live["plugins"] = serde_json::json!({"later":true});
+    fs::write(&config, serde_json::to_vec(&live).unwrap()).unwrap();
+    c.publish_antigravity_profile("official", &a, "key-A", false, GatewayPublication::Switch)
+        .unwrap();
+    let snapshot = || asar_core::fixture::snapshot_dir_sha256(dir.path(), false).unwrap();
+    let before = snapshot();
+    let status = c
+        .gateway_status(&engine, &home, engine.status(&home, client).unwrap())
+        .unwrap();
+    assert_eq!(status.slot, Some(Slot::Official));
+    assert!(status.can_return_official);
+    let official = Selection::Official(connections::OfficialProfile);
+    let retry = engine.preview_portal_gateway(&home, official).unwrap();
+    assert_eq!(snapshot(), before);
+    assert_eq!(
+        engine
+            .confirm_portal_gateway(
+                &home,
+                official.into(),
+                &retry.confirmation,
+                &|| Ok(()),
+                &|| Ok(())
+            )
+            .unwrap(),
+        Slot::Official
+    );
+    assert!(
+        !c.gateway_status(&engine, &home, engine.status(&home, client).unwrap())
+            .unwrap()
+            .can_return_official
+    );
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap()
+            ["plugins"]["later"]
+            == true
+    );
+}

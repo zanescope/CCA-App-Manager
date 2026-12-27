@@ -1089,8 +1089,10 @@ export function useConnectionPanel({
     void showPreview(() => previewConnectionImport(autoPreviewId).then((primary) => ({ primary })));
   }, [autoPreviewId, showPreview]);
 
+  const alignOfficial =
+    client === "antigravity" && status?.slot === "Official" && status.canReturnOfficial;
   const canSwitchToOfficial = Boolean(
-    status && !statusError && !pending && !pendingImport && status.slot !== "Official",
+    status && !statusError && !pending && !pendingImport && (status.slot !== "Official" || alignOfficial),
   );
   const gatewayActive = status?.slot === "Provider" && !pending && !statusError;
   const showSwitchToGateway =
@@ -1123,8 +1125,10 @@ export function useConnectionPanel({
   if (canSwitchToOfficial) {
     moreItems.push({
       id: "restore",
-      label: "无损还原",
-      description: "撤销工作台对连接配置的修改，保留已保存的网关配置",
+      label: alignOfficial ? "同步官方线路" : "无损还原",
+      description: alignOfficial
+        ? "应用内已切回官方。先核对变更，再将管理器记录同步为官方线路。"
+        : "撤销工作台对连接配置的修改，保留已保存的网关配置",
       onSelect: () => switchAction.run(() => guardSwitch(returnToOfficial, "还原连接配置")),
     });
   }

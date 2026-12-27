@@ -311,6 +311,46 @@ impl<'a> ConnectionEngine<'a> {
             .collect()
     }
 
+    /// Inspect the operator-selected pointer under the same home lock as the
+    /// save. A hot gateway must verify both the live revision and its host.
+    /// The bool tells the caller not to publish over the running generation.
+    pub fn save_antigravity_with_gateway<F>(
+        &self,
+        home: &Path,
+        profile: &ProviderProfile,
+        key: &str,
+        entry: Option<ProfileEntry<'_>>,
+        running: impl FnOnce() -> Result<Option<F>>,
+    ) -> Result<(ConnectionStatus, bool)>
+    where
+        F: FnOnce(&ProviderProfile, &str) -> Result<()>,
+    {
+        self.save_with_live_provider(
+            home,
+            Client::Antigravity,
+            (profile, key),
+            entry,
+            None,
+            |scope| {
+                let Some(verify) = running()? else {
+                    return Ok(None);
+                };
+                let view = self.gateway_snapshot(scope, Slot::Provider, verify)?;
+                Ok(Some(view.applied.ok_or(Error::Conflict)?))
+            },
+        )
+    }
+
+    /// Called only for an observed Official pointer. No credential is needed
+    /// to offer an explicit alignment preview; the preview checks ownership.
+    pub fn antigravity_needs_official_alignment(&self, home: &Path) -> Result<bool> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        scope.require_other_idle()?;
+        self.require_readable_library(&scope)?;
+        Ok(scope.active()?.slot == Slot::Provider)
+    }
+
     /// Publish the gateway attached to the committed slot, never a staged edit.
     /// Keep the home lock until the companion route has been written so a later
     /// switch or deletion cannot be overtaken by an older credential mirror.
@@ -400,7 +440,9 @@ impl<'a> ConnectionEngine<'a> {
             let pending = library.pending_id(Some(revision));
             let present = library.entries.iter().any(|entry| {
                 let id = Some(entry.id.as_str());
-                (id == applied || (active.slot == Slot::Provider && id == pending))
+                (id == applied
+                    || ((active.slot == Slot::Provider || active.staged_provider.is_some())
+                        && id == pending))
                     && self.endpoints.check(&entry.profile).is_ok()
             });
             if !present {
@@ -447,6 +489,7 @@ impl<'a> ConnectionEngine<'a> {
                 slot,
                 applied,
             },
+            None,
         )
     }
 
@@ -456,6 +499,7 @@ impl<'a> ConnectionEngine<'a> {
         profile_id: Option<&str>,
         endpoint_url: &str,
         slot: Slot,
+        binding: &str,
         verify: impl FnOnce(&ProviderProfile, &str) -> std::result::Result<(), E>,
     ) -> std::result::Result<Option<PortalProbeCredential>, E> {
         let origin = self
@@ -465,8 +509,15 @@ impl<'a> ConnectionEngine<'a> {
         let scope = Scope::new(self.shared, home, Client::Antigravity)?;
         let _guard = self.acquire_read_lock(&scope)?;
         let view = self.gateway_snapshot(&scope, slot, verify)?;
-        self.balance_from_snapshot(&scope, profile_id, endpoint_url, origin, view)
-            .map_err(E::from)
+        self.balance_from_snapshot(
+            &scope,
+            profile_id,
+            endpoint_url,
+            origin,
+            view,
+            Some(binding),
+        )
+        .map_err(E::from)
     }
 
     /// Account status is tied to the running gateway. It must never pick an
@@ -534,6 +585,7 @@ impl<'a> ConnectionEngine<'a> {
         endpoint_url: &str,
         origin: url::Origin,
         view: LibrarySnapshot,
+        binding: Option<&str>,
     ) -> Result<Option<PortalProbeCredential>> {
         let LibrarySnapshot {
             active,
@@ -583,6 +635,10 @@ impl<'a> ConnectionEngine<'a> {
             _ => return Ok(None),
         };
         let identity = digest(&(&scope.id, slot, revision, id, profile, key, endpoint_url))?;
+        let identity = match binding {
+            Some(binding) => digest(&(identity, binding))?,
+            None => identity,
+        };
         Ok(Some(PortalProbeCredential::new(
             Zeroizing::new(key.clone()),
             identity,
@@ -703,7 +759,7 @@ impl<'a> ConnectionEngine<'a> {
                 ProfileEntry { id: None, name }
             }
         };
-        let edit = self.plan_library_edit(&scope, entry, profile, key, false)?;
+        let edit = self.plan_library_edit(&scope, entry, profile, key, false, false)?;
         self.publish_library(&scope, &edit)?;
         Ok(edit.id)
     }
@@ -715,6 +771,7 @@ impl<'a> ConnectionEngine<'a> {
         profile: &ProviderProfile,
         key: &str,
         applied: bool,
+        hot_provider: bool,
     ) -> Result<LibraryEdit> {
         let ProfileEntry { id, name } = entry;
         let client = scope.client;
@@ -766,10 +823,9 @@ impl<'a> ConnectionEngine<'a> {
         };
         if let Some(index) = library.entries.iter().position(|entry| entry.id == id) {
             let active = scope.active()?;
-            if let Some(revision) = active
-                .provider
-                .filter(|_| active.slot == Slot::Provider || client == Client::ClaudeDesktop)
-            {
+            if let Some(revision) = active.provider.filter(|_| {
+                active.slot == Slot::Provider || hot_provider || client == Client::ClaudeDesktop
+            }) {
                 if let Ok(saved) = scope.secret::<Saved>(self.vault, &revision, "slot") {
                     if saved.profile == *profile && saved.key == key {
                         if library

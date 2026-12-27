@@ -3,6 +3,97 @@ use connections::PortalProbeContext;
 use serde_json::json;
 
 #[test]
+fn missing_v3_dormant_proof_is_replaced_only_by_an_explicit_exact_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let client = Client::ClaudeDesktop;
+    let cfg = fixture_file(
+        &f.home,
+        "claude_desktop_config.json",
+        br#"{"deploymentMode":"1p","mcpServers":{"mine":{}}}"#,
+    );
+    let engine = f.engine();
+    let p = profile();
+    engine.save_provider(&f.home, client, &p, KEY).unwrap();
+    let cursor = claude_state(&f).join("current.json");
+    let first = fs::read(&cursor).unwrap();
+    assert_eq!(json_file(&cursor)["format"], "DesktopOfficialV3");
+    let proof = f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .find(|id| id.ends_with("-dormant-gateway"))
+        .unwrap()
+        .clone();
+    f.vault.remove(&proof).unwrap();
+    let before = f.vault.0.lock().unwrap().clone();
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let meta = f.home.join("configLibrary/_meta.json");
+    assert!(engine
+        .preview(&f.home, client, Selection::SavedProvider)
+        .is_err());
+    assert_eq!(
+        engine.status(&f.home, client).unwrap().slot,
+        Some(Slot::Official)
+    );
+    assert_eq!(
+        engine.recover(&f.home, client, CLOSED).unwrap(),
+        Slot::Official
+    );
+    assert!(!engine
+        .sync_desktop_dormant_provider(&f.home, client)
+        .unwrap());
+    assert!(*f.vault.0.lock().unwrap() == before);
+    for (path, field, value) in [
+        (&gateway, "inferenceGatewayApiKey", json!("external")),
+        (
+            &gateway,
+            "inferenceGatewayBaseUrl",
+            json!("https://other.example"),
+        ),
+        (&cfg, "deploymentMode", json!("3p")),
+        (&cfg, "mcpServers", json!({"other":{}})),
+        (&meta, "appliedId", json!("external")),
+    ] {
+        let old = fs::read(path).unwrap();
+        let mut live = json_file(path);
+        live[field] = value;
+        let altered = serde_json::to_vec(&live).unwrap();
+        fs::write(path, &altered).unwrap();
+        assert!(
+            engine
+                .save_provider(&f.home, client, &p, ROTATED_KEY)
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(fs::read(path).unwrap(), altered);
+        assert_eq!(fs::read(&cursor).unwrap(), first);
+        assert!(*f.vault.0.lock().unwrap() == before);
+        fs::write(path, old).unwrap();
+    }
+    f.vault.put(&proof, b"{").unwrap();
+    assert!(engine
+        .save_provider(&f.home, client, &p, ROTATED_KEY)
+        .is_err());
+    assert_eq!(fs::read(&cursor).unwrap(), first);
+    f.vault.remove(&proof).unwrap();
+    engine
+        .save_provider(&f.home, client, &p, ROTATED_KEY)
+        .unwrap();
+    assert_ne!(fs::read(&cursor).unwrap(), first);
+    assert_eq!(json_file(&cfg)["deploymentMode"], "1p");
+    assert_eq!(json_file(&cfg)["mcpServers"], json!({"mine":{}}));
+    assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], ROTATED_KEY);
+    assert!(!claude_state(&f).join("pending.json").exists());
+    assert_eq!(
+        select_on(&engine, &f.home, client, Selection::SavedProvider),
+        Slot::Provider
+    );
+}
+
+#[test]
 fn gateway_user_catalog_needs_no_receipt_and_survives_key_changes_projection_and_return() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

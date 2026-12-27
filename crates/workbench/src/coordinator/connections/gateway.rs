@@ -135,6 +135,61 @@ impl OperationCoordinator {
         Ok(rows)
     }
 
+    pub(super) fn gateway_status(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        home: &Path,
+        mut status: ::connections::ConnectionStatus,
+    ) -> Result<::connections::ConnectionStatus, WorkbenchError> {
+        if let Some((slot, model)) = self.observed_gateway(engine, home)? {
+            if slot == Slot::Official {
+                status.can_return_official = engine.antigravity_needs_official_alignment(home)?;
+                if !self
+                    .gateway_pointer()?
+                    .is_some_and(|r| r.slot == "official")
+                {
+                    return Err(changed());
+                }
+            }
+            status.slot = Some(slot);
+            status.active_model = (slot == Slot::Provider).then_some(model);
+        }
+        Ok(status)
+    }
+
+    pub(super) fn save_gateway_profile(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        home: &Path,
+        profile: &::connections::ProviderProfile,
+        key: &str,
+        entry: Option<::connections::ProfileEntry<'_>>,
+        verify: impl FnOnce(&GatewayCredential, &str) -> Result<(), WorkbenchError>,
+    ) -> Result<(::connections::ConnectionStatus, bool), WorkbenchError> {
+        Ok(
+            engine.save_antigravity_with_gateway(home, profile, key, entry, || {
+                let Some(route) = self.gateway_pointer().map_err(gate_error)? else {
+                    return Ok(None);
+                };
+                match route.slot.as_str() {
+                    "official" => return Ok(None),
+                    "provider" => {}
+                    _ => return Err(ConnectionError::Conflict),
+                }
+                Ok(Some(
+                    move |running: &::connections::ProviderProfile, secret: &str| {
+                        let binding = gateway_binding(&route, running).map_err(gate_error)?;
+                        verify(&binding, secret).map_err(gate_error)?;
+                        if self.gateway_pointer().map_err(gate_error)?.as_ref() != Some(&route) {
+                            return Err(ConnectionError::Conflict);
+                        }
+                        Ok(())
+                    },
+                ))
+            })?,
+        )
+    }
+
     pub(super) fn gateway_balance(
         &self,
         engine: &ConnectionEngine<'_>,
@@ -153,11 +208,13 @@ impl OperationCoordinator {
             "official" => Slot::Official,
             _ => return Err(changed()),
         };
+        let binding = tx_engine::sha256_hex(&serde_json::to_vec(&route)?);
         let result = engine.antigravity_gateway_balance(
             home,
             profile_id,
             endpoint_url,
             slot,
+            &binding,
             |profile, key| verify(&gateway_binding(&route, profile)?, key),
         )?;
         if self.gateway_pointer()?.as_ref() != Some(&route) {

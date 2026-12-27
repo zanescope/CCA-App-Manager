@@ -84,3 +84,20 @@ test("an enabled Antigravity-only portal consumes its status request and selects
   expect(navigation.advancedSection).toBe("portal");
   expect(navigation.sidebarTab).toBe("portal");
 });
+
+test.each([
+  ["antigravity", true, true], ["antigravity", false, false],
+  ["codex", true, false], ["claude-desktop", true, false],
+])("official alignment for %s requires verified divergence (%s)", async (client, canReturnOfficial, visible) => {
+  ipc.getConnectionStatus.mockResolvedValue({
+    slot: "Official", hasSavedProvider: true, recoveryPending: false, canReturnOfficial,
+  });
+  await act(async () => root.render(<Panel client={client} />));
+  const restore = panel.moreItems.find(action => action.id === "restore");
+  expect(Boolean(restore)).toBe(visible);
+  if (visible) {
+    expect(restore.label).toContain("官方");
+    expect(restore.description).toContain("核对");
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+  }
+});

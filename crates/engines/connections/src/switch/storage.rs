@@ -145,6 +145,54 @@ impl Scope {
         let id = active.provider.as_deref().ok_or(Error::Invalid)?;
         Ok(Some(self.secret(vault, id, "dormant-gateway")?))
     }
+    /// Older saves could publish DesktopOfficialV3 even when the separate
+    /// seal was never stored. Only a fresh, explicit save may replace it.
+    /// The preview and ordinary switch paths still require the original seal.
+    pub fn dormant_proof_for_save(
+        &self,
+        vault: &dyn CredentialVault,
+        active: &Active,
+        saved: Option<&Saved>,
+        live: &ProfileFiles,
+        entry: Option<&[u8]>,
+    ) -> Result<Option<profiles::DormantGateway>> {
+        if active.format != Format::DesktopOfficialV3 {
+            return Ok(None);
+        }
+        let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
+        if let Some(bytes) = vault.get(&self.key(revision, "dormant-gateway")?)? {
+            return Ok(Some(decode(bytes.as_slice())?));
+        }
+        // An unreadable or malformed seal is not evidence of an old failed
+        // put. For a missing seal require the entire prior host snapshot,
+        // including native selectors, the exact saved key and model choices.
+        let saved = saved.ok_or(Error::Conflict)?;
+        if self.client != Client::ClaudeDesktop
+            || active.slot != Slot::Official
+            || saved.portal_write_hash.is_some()
+            || live != &saved.applied
+            || !profiles::desktop_is_official(live, entry)?
+        {
+            return Err(Error::Conflict);
+        }
+        let mut expected = profiles::desktop_dormant_provider(
+            live,
+            &saved.profile,
+            &saved.key,
+            Some((&saved.applied, &saved.key)),
+            None,
+            entry,
+        )?;
+        let exact = &expected == live;
+        profile_text::clear(&mut expected);
+        if !exact {
+            return Err(Error::Conflict);
+        }
+        // Keep the old revision immutable. publish_dormant verifies and
+        // publishes a seal for the replacement revision via its normal WAL.
+        Ok(Some(profiles::DormantGateway::freeze(live)?))
+    }
+
     pub fn read_profiles(&self) -> Result<ProfileFiles> {
         profiles::paths(self.client)
             .iter()
