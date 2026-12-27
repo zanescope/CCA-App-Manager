@@ -118,30 +118,9 @@ impl OperationCoordinator {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::MemoryVault;
     use super::*;
-    use ::connections::{ConnectionError, SecretBytes};
-    use std::sync::Mutex;
-    #[derive(Default)]
-    struct MemoryVault(Mutex<std::collections::HashMap<String, Vec<u8>>>);
-    impl CredentialVault for MemoryVault {
-        fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(id)
-                .cloned()
-                .map(SecretBytes::new))
-        }
-        fn put(&self, id: &str, b: &[u8]) -> Result<(), ConnectionError> {
-            self.0.lock().unwrap().insert(id.into(), b.to_vec());
-            Ok(())
-        }
-        fn remove(&self, id: &str) -> Result<(), ConnectionError> {
-            self.0.lock().unwrap().remove(id);
-            Ok(())
-        }
-    }
+
     #[test]
     fn validation_receipts_do_not_change_the_existing_draft_namespace() {
         let base = "https://example.test/balance";

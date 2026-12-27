@@ -1,6 +1,38 @@
 use super::*;
 use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
-use std::fs;
+use connections::SecretBytes;
+use std::{collections::BTreeMap, fs, sync::Mutex};
+
+#[derive(Default)]
+pub(super) struct MemoryVault(
+    pub(super) Mutex<BTreeMap<String, Vec<u8>>>,
+    pub(super) std::sync::atomic::AtomicBool,
+);
+
+impl CredentialVault for MemoryVault {
+    fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .map(SecretBytes::new))
+    }
+
+    fn put(&self, id: &str, value: &[u8]) -> Result<(), ConnectionError> {
+        self.0.lock().unwrap().insert(id.into(), value.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), ConnectionError> {
+        if id.ends_with("-intent") && self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ConnectionError::Busy);
+        }
+        self.0.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -288,29 +320,7 @@ fn windows_gateway_roots_reuse_the_only_live_location_without_shadowing_old_prof
 
 #[test]
 fn pending_provider_commit_recovers_only_under_an_authorizing_current_flavor_policy() {
-    use connections::SecretBytes;
-    use std::{cell::Cell, collections::BTreeMap, sync::Mutex};
-    #[derive(Default)]
-    struct MemoryVault(Mutex<BTreeMap<String, Vec<u8>>>);
-    impl CredentialVault for MemoryVault {
-        fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(id)
-                .cloned()
-                .map(SecretBytes::new))
-        }
-        fn put(&self, id: &str, value: &[u8]) -> Result<(), ConnectionError> {
-            self.0.lock().unwrap().insert(id.into(), value.to_vec());
-            Ok(())
-        }
-        fn remove(&self, id: &str) -> Result<(), ConnectionError> {
-            self.0.lock().unwrap().remove(id);
-            Ok(())
-        }
-    }
+    use std::cell::Cell;
 
     let fixture = Fixture::new();
     let c = &fixture.coordinator;

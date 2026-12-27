@@ -1,38 +1,8 @@
+use super::tests::MemoryVault as TestVault;
 use super::*;
 use crate::{audit_store::AuditStore, path_guard::PathGuard, SharedStateRoot};
 use connections::{ProviderProfile, SecretBytes};
-use std::{collections::BTreeMap, fs, sync::Mutex};
-
-#[derive(Default)]
-struct TestVault(
-    Mutex<BTreeMap<String, Vec<u8>>>,
-    std::sync::atomic::AtomicBool,
-);
-
-impl CredentialVault for TestVault {
-    fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .map(SecretBytes::new))
-    }
-
-    fn put(&self, id: &str, value: &[u8]) -> Result<(), ConnectionError> {
-        self.0.lock().unwrap().insert(id.into(), value.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, id: &str) -> Result<(), ConnectionError> {
-        if id.ends_with("-intent") && self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return Err(ConnectionError::Busy);
-        }
-        self.0.lock().unwrap().remove(id);
-        Ok(())
-    }
-}
+use std::fs;
 
 fn coordinator(dir: &Path) -> OperationCoordinator {
     OperationCoordinator::new(
@@ -48,31 +18,67 @@ fn profile(url: &str) -> ProviderProfile {
     serde_json::from_value(serde_json::json!({"base_url":url,"model":"fixture"})).unwrap()
 }
 
-#[test]
-fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged() {
+fn disable_native_gateway(home: &Path) -> (PathBuf, serde_json::Value, Vec<u8>) {
+    let config = home.join("config.json");
+    let mut host: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    host["gateway"]["enabled"] = false.into();
+    let bytes = serde_json::to_vec(&host).unwrap();
+    fs::write(&config, &bytes).unwrap();
+    (config, host, bytes)
+}
+
+fn fail_after_commit(
+    committed: &std::cell::Cell<bool>,
+) -> impl Fn() -> Result<(), ConnectionError> + '_ {
+    || {
+        if committed.get() {
+            Err(ConnectionError::Busy)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn primary_gateway() -> EndpointPolicy {
+    EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+fn gateway_fixture(
+    policy: EndpointPolicy,
+) -> (
+    tempfile::TempDir,
+    OperationCoordinator,
+    PathBuf,
+    TestVault,
+    EndpointPolicy,
+) {
     let dir = tempfile::tempdir().unwrap();
     let c = coordinator(dir.path());
     let home = dir.path().join("config");
     fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = EndpointPolicy {
-        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
-        ..Default::default()
-    };
-    let engine = c.connection_engine(&policy, &vault);
-    let client = Client::Antigravity;
-    let current = profile("https://gateway.example");
-    let key = "fixture-original";
-    let selection = Selection::Provider(&current, key);
-    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
+    (dir, c, home, TestVault::default(), policy)
+}
+
+fn activate_named_gateway(
+    engine: &ConnectionEngine<'_>,
+    home: &Path,
+    current: &ProviderProfile,
+    key: &str,
+    name: &str,
+) {
+    let selection = Selection::Provider(current, key);
+    let preview = engine.preview_portal_gateway(home, selection).unwrap();
     engine
         .confirm_portal_gateway(
-            &home,
+            home,
             connections::ProfileChoice {
                 selection,
                 entry: Some(connections::ProfileEntry {
                     id: None,
-                    name: Some("A"),
+                    name: Some(name),
                 }),
             },
             &preview.confirmation,
@@ -80,15 +86,51 @@ fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged
             &|| Ok(()),
         )
         .unwrap();
-    let config = home.join("config.json");
-    let mut host: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    host["gateway"]["enabled"] = false.into();
-    let bytes = serde_json::to_vec(&host).unwrap();
-    fs::write(&config, &bytes).unwrap();
+}
+
+fn publish_provider(
+    c: &OperationCoordinator,
+    current: &ProviderProfile,
+    key: &str,
+) -> (
+    PathBuf,
+    super::super::antigravity_portal::AntigravityPortalRouteState,
+) {
     let pointer = c
-        .publish_antigravity_profile("provider", &current, key, false, GatewayPublication::Switch)
+        .publish_antigravity_profile("provider", current, key, false, GatewayPublication::Switch)
         .unwrap();
-    let mut route = c.gateway_pointer().unwrap().unwrap();
+    (pointer, c.gateway_pointer().unwrap().unwrap())
+}
+
+fn save_primary(
+    engine: &ConnectionEngine<'_>,
+    home: &Path,
+    a: &ProviderProfile,
+) -> connections::ConnectionStatus {
+    engine
+        .save_provider_with_entry(
+            home,
+            Client::Antigravity,
+            a,
+            "key-A",
+            Some(connections::ProfileEntry {
+                id: None,
+                name: Some("A"),
+            }),
+        )
+        .unwrap()
+}
+
+#[test]
+fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged() {
+    let (_dir, c, home, vault, policy) = gateway_fixture(primary_gateway());
+    let engine = c.connection_engine(&policy, &vault);
+    let client = Client::Antigravity;
+    let current = profile("https://gateway.example");
+    let key = "fixture-original";
+    activate_named_gateway(&engine, &home, &current, key, "A");
+    let (config, _, bytes) = disable_native_gateway(&home);
+    let (pointer, mut route) = publish_provider(&c, &current, key);
     route.generation = "bound-generation".into();
     let write = |state: &super::super::antigravity_portal::AntigravityPortalRouteState| {
         fs::write(&pointer, serde_json::to_vec(state).unwrap()).unwrap();
@@ -180,17 +222,7 @@ fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged
 
 #[test]
 fn gateway_balance_uses_the_verified_active_revision_instead_of_the_first_or_edited_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = EndpointPolicy {
-        allowed_hosts: ["gateway.example".into(), "other.example".into()]
-            .into_iter()
-            .collect(),
-        ..Default::default()
-    };
+    let (_dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
     let engine = c.connection_engine(&policy, &vault);
     let client = Client::Antigravity;
     let current = profile("https://gateway.example");
@@ -199,23 +231,7 @@ fn gateway_balance_uses_the_verified_active_revision_instead_of_the_first_or_edi
     let b = engine
         .save_provider_profile(&home, client, None, Some("B"), &current, "fixture-b")
         .unwrap();
-    let selection = Selection::Provider(&current, key);
-    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
-    engine
-        .confirm_portal_gateway(
-            &home,
-            connections::ProfileChoice {
-                selection,
-                entry: Some(connections::ProfileEntry {
-                    id: None,
-                    name: Some("A"),
-                }),
-            },
-            &preview.confirmation,
-            &|| Ok(()),
-            &|| Ok(()),
-        )
-        .unwrap();
+    activate_named_gateway(&engine, &home, &current, key, "A");
     let a = engine
         .list_provider_profiles(&home, client)
         .unwrap()
@@ -223,10 +239,7 @@ fn gateway_balance_uses_the_verified_active_revision_instead_of_the_first_or_edi
         .find(|row| row.is_active)
         .unwrap()
         .id;
-    let config = home.join("config.json");
-    let mut host: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    host["gateway"]["enabled"] = false.into();
-    fs::write(&config, serde_json::to_vec(&host).unwrap()).unwrap();
+    let (config, host, _) = disable_native_gateway(&home);
     engine
         .save_provider_with_entry(
             &home,
@@ -254,10 +267,7 @@ fn gateway_balance_uses_the_verified_active_revision_instead_of_the_first_or_edi
         .profile_balance_credential(&home, client, Some(&b), endpoint)
         .unwrap()
         .is_some_and(|row| row.key() == "fixture-b"));
-    let pointer = c
-        .publish_antigravity_profile("provider", &current, key, false, GatewayPublication::Switch)
-        .unwrap();
-    let mut route = c.gateway_pointer().unwrap().unwrap();
+    let (pointer, mut route) = publish_provider(&c, &current, key);
     route.generation = "active-revision".into();
     let raw = serde_json::to_vec(&route).unwrap();
     fs::write(&pointer, &raw).unwrap();
@@ -324,37 +334,11 @@ fn gateway_account_status_follows_the_verified_pointer_and_rechecks_identity() {
             panic!("read-only account")
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = EndpointPolicy {
-        allowed_hosts: ["gateway.example".into(), "other.example".into()]
-            .into_iter()
-            .collect(),
-        ..Default::default()
-    };
+    let (_dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
     let engine = c.connection_engine(&policy, &vault);
     let current = profile("https://gateway.example");
     let key = "fixture-active";
-    let selection = Selection::Provider(&current, key);
-    let preview = engine.preview_portal_gateway(&home, selection).unwrap();
-    engine
-        .confirm_portal_gateway(
-            &home,
-            connections::ProfileChoice {
-                selection,
-                entry: Some(connections::ProfileEntry {
-                    id: None,
-                    name: Some("active"),
-                }),
-            },
-            &preview.confirmation,
-            &|| Ok(()),
-            &|| Ok(()),
-        )
-        .unwrap();
+    activate_named_gateway(&engine, &home, &current, key, "active");
     let urls = [
         "https://gateway.example/balance",
         "https://gateway.example/v1/models",
@@ -371,10 +355,7 @@ fn gateway_account_status_follows_the_verified_pointer_and_rechecks_identity() {
         })
     };
     assert!(matches!(read("first").unwrap(), Unavailable));
-    let pointer = c
-        .publish_antigravity_profile("provider", &current, key, false, GatewayPublication::Switch)
-        .unwrap();
-    let mut route = c.gateway_pointer().unwrap().unwrap();
+    let (pointer, mut route) = publish_provider(&c, &current, key);
     route.generation = "first".into();
     fs::write(&pointer, serde_json::to_vec(&route).unwrap()).unwrap();
     let before = vault.0.lock().unwrap().clone();
@@ -418,15 +399,7 @@ fn gateway_account_status_follows_the_verified_pointer_and_rechecks_identity() {
 
 #[test]
 fn gateway_key_recovery_must_not_activate_a_hot_switched_official_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = EndpointPolicy {
-        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
-        ..Default::default()
-    };
+    let (_dir, c, home, vault, policy) = gateway_fixture(primary_gateway());
     let profile = profile("https://gateway.example");
     let client = Client::Antigravity;
     let key = "fixture-secret";
@@ -456,10 +429,7 @@ fn gateway_key_recovery_must_not_activate_a_hot_switched_official_session() {
     let path = c
         .publish_antigravity_profile("official", &profile, key, false, GatewayPublication::Switch)
         .unwrap();
-    let config = home.join("config.json");
-    let mut host: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    host["gateway"]["enabled"] = false.into();
-    fs::write(&config, serde_json::to_vec(&host).unwrap()).unwrap();
+    let (config, host, _) = disable_native_gateway(&home);
     let before = fs::read(&path).unwrap();
     let target = engine.portal_key_target(&home, client).unwrap();
     vault.1.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -500,15 +470,7 @@ fn gateway_empty_recovery_after_rollback_never_promotes_the_saved_slot() {
 }
 
 fn check_unchanged_route(abandoned_prepare: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = EndpointPolicy {
-        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
-        ..Default::default()
-    };
+    let (_dir, c, home, vault, policy) = gateway_fixture(primary_gateway());
     let profile = profile("https://gateway.example");
     let client = Client::Antigravity;
     let key = "fixture-secret";
@@ -540,15 +502,7 @@ fn check_unchanged_route(abandoned_prepare: bool) {
 
 #[test]
 fn gateway_empty_recovery_does_not_replay_a_prior_committed_switch() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = EndpointPolicy {
-        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
-        ..Default::default()
-    };
+    let (_dir, c, home, vault, policy) = gateway_fixture(primary_gateway());
     let profile = profile("https://gateway.example");
     let client = Client::Antigravity;
     let key = "fixture-secret";
@@ -556,13 +510,7 @@ fn gateway_empty_recovery_does_not_replay_a_prior_committed_switch() {
     let provider = Selection::Provider(&profile, key);
     let preview = engine.preview(&home, client, provider).unwrap();
     let committed = std::cell::Cell::new(false);
-    let closed = || {
-        if committed.get() {
-            Err(ConnectionError::Busy)
-        } else {
-            Ok(())
-        }
-    };
+    let closed = fail_after_commit(&committed);
     assert!(engine
         .confirm_with_gate(
             &home,
@@ -645,39 +593,12 @@ fn allowed_gateways() -> EndpointPolicy {
 fn ag_review_reverse_hot_switch_keeps_verified_credential_while_saving_or_editing() {
     for editing in [false, true] {
         for next_url in ["https://gateway.example", "https://other.example"] {
-            let dir = tempfile::tempdir().unwrap();
-            let c = coordinator(dir.path());
-            let home = dir.path().join("config");
-            fs::create_dir(&home).unwrap();
-            let vault = TestVault::default();
-            let policy = allowed_gateways();
+            let (_dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
             let engine = c.connection_engine(&policy, &vault);
             let client = Client::Antigravity;
             let a = profile("https://gateway.example");
-            let id = engine
-                .save_provider_with_entry(
-                    &home,
-                    client,
-                    &a,
-                    "key-A",
-                    Some(connections::ProfileEntry {
-                        id: None,
-                        name: Some("A"),
-                    }),
-                )
-                .unwrap()
-                .saved_profile_id
-                .unwrap();
-            let path = c
-                .publish_antigravity_profile(
-                    "provider",
-                    &a,
-                    "key-A",
-                    false,
-                    GatewayPublication::Switch,
-                )
-                .unwrap();
-            let mut pointer = c.gateway_pointer().unwrap().unwrap();
+            let id = save_primary(&engine, &home, &a).saved_profile_id.unwrap();
+            let (path, mut pointer) = publish_provider(&c, &a, "key-A");
             pointer.generation = "live".into();
             let raw = serde_json::to_vec(&pointer).unwrap();
             fs::write(&path, &raw).unwrap();
@@ -742,30 +663,11 @@ fn ag_review_reverse_hot_switch_keeps_verified_credential_while_saving_or_editin
 
 #[test]
 fn ag_review_balance_separates_reissued_generations_of_the_same_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = allowed_gateways();
+    let (_dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
     let engine = c.connection_engine(&policy, &vault);
     let a = profile("https://gateway.example");
-    engine
-        .save_provider_with_entry(
-            &home,
-            Client::Antigravity,
-            &a,
-            "key-A",
-            Some(connections::ProfileEntry {
-                id: None,
-                name: Some("A"),
-            }),
-        )
-        .unwrap();
-    let path = c
-        .publish_antigravity_profile("provider", &a, "key-A", false, GatewayPublication::Switch)
-        .unwrap();
-    let mut pointer = c.gateway_pointer().unwrap().unwrap();
+    save_primary(&engine, &home, &a);
+    let (path, mut pointer) = publish_provider(&c, &a, "key-A");
     let mut identity = |generation: &str| {
         pointer.generation = generation.into();
         fs::write(&path, serde_json::to_vec(&pointer).unwrap()).unwrap();
@@ -792,25 +694,14 @@ fn ag_review_balance_separates_reissued_generations_of_the_same_key() {
 
 #[test]
 fn ag_review_restrictive_flavor_can_only_supersede_committed_gateway_with_official() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = allowed_gateways();
+    let (dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
     let engine = c.connection_engine(&policy, &vault);
     let client = Client::Antigravity;
     let a = profile("https://gateway.example");
     let selection = Selection::Provider(&a, "key-A");
     let preview = engine.preview_portal_gateway(&home, selection).unwrap();
     let committed = std::cell::Cell::new(false);
-    let closed = || {
-        if committed.get() {
-            Err(ConnectionError::Busy)
-        } else {
-            Ok(())
-        }
-    };
+    let closed = fail_after_commit(&committed);
     let choice = connections::ProfileChoice {
         selection,
         entry: Some(connections::ProfileEntry {
@@ -861,12 +752,7 @@ fn ag_review_restrictive_flavor_can_only_supersede_committed_gateway_with_offici
 
 #[test]
 fn ag_review_official_hot_switch_offers_alignment_without_mutating_the_client() {
-    let dir = tempfile::tempdir().unwrap();
-    let c = coordinator(dir.path());
-    let home = dir.path().join("config");
-    fs::create_dir(&home).unwrap();
-    let vault = TestVault::default();
-    let policy = allowed_gateways();
+    let (dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
     let engine = c.connection_engine(&policy, &vault);
     let client = Client::Antigravity;
     let a = profile("https://gateway.example");
