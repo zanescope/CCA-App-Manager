@@ -492,6 +492,7 @@ export interface IpcCommands {
   prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
   prepare_claude_runtime: { args: { request: ClaudeRuntimeRequest }; result: ClaudeRuntimeStatus };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
+  preview_claude_session_repair: { args: Record<string, never>; result: SwitchPreview };
   preview_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction }; result: CodexAccountSidebarPreview };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };

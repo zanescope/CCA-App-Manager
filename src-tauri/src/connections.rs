@@ -127,6 +127,17 @@ enum OwnedSelection {
     Provider(Box<ProviderProfile>, Zeroizing<String>, ProfileIdentity),
 }
 impl ConnectionRequest {
+    #[cfg(windows)]
+    pub(crate) fn session_destination(slot: workbench::ConnectionSlot) -> Self {
+        Self(match slot {
+            workbench::ConnectionSlot::Official => OwnedSelection::Official,
+            workbench::ConnectionSlot::Provider => OwnedSelection::SavedProvider {
+                from_official: false,
+                imported: false,
+            },
+        })
+    }
+
     pub(crate) fn selection(&self) -> ConnectionSelection<'_> {
         match &self.0 {
             OwnedSelection::Official => ConnectionSelection::Official(OfficialProfile),

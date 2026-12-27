@@ -209,6 +209,27 @@ impl ConnectionEngine<'_> {
         Ok(Some(file))
     }
 
+    /// The caller holds the ordered profile locks while confirming a repair.
+    /// Preview is read-only and the entire binding is checked again at commit.
+    pub fn claude_session_revision(&self, home: &Path) -> Result<(Slot, String)> {
+        let scope = Scope::new(self.shared, home, Client::ClaudeDesktop)?;
+        scope.require_other_idle()?;
+        self.require_readable_library(&scope)?;
+        let active = scope.active()?;
+        let id = active.provider.as_deref().ok_or(Error::Conflict)?;
+        let saved: Saved = scope.secret(self.vault, id, "slot")?;
+        let files = scope.read_profiles()?;
+        let applied = scope.read_desktop_applied_entry(&files)?;
+        if self.observed_desktop_slot(&scope, Some(&saved))? != Some(active.slot)
+            || scope.active()? != active
+            || scope.read_profiles()? != files
+        {
+            return Err(Error::Conflict);
+        }
+        let revision = digest(&(&scope.id, &active, &files, applied.as_deref()))?;
+        Ok((active.slot, revision))
+    }
+
     fn observed_desktop_slot(&self, scope: &Scope, saved: Option<&Saved>) -> Result<Option<Slot>> {
         let live = scope.read_profiles()?;
         if matches!(scope.client, Client::Antigravity | Client::Codex) {

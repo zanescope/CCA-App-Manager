@@ -14,6 +14,7 @@ import {
 } from "./PendingImportBanner";
 import { ProfileBalance } from "./ProfileBalance";
 import { useConnectionPanel } from "./useConnectionPanel";
+import { useClaudeSessionRepair } from "./useClaudeSessionRepair";
 import { BusyButton } from "../../shared/BusyButton";
 import { isTauriRuntime, type PendingConnectionImport } from "../../shared/ipc";
 import {
@@ -294,6 +295,7 @@ function DesktopConnectionsPage({
         onApplied={onApplied}
         onNotify={onNotify}
         pendingImport={pendingImport}
+        importActive={Boolean(request)}
         finishImport={finishImport}
         onBeginImportConfirm={onBeginImportConfirm}
         initialNotice={pendingImport ? null : importResult}
@@ -307,6 +309,7 @@ type PanelProps = Pick<
   "os" | "privacyMode" | "onApplied" | "onNotify" | "onBeginImportConfirm"
 > & {
   pendingImport: SwitchImport | null;
+  importActive: boolean;
   deferredBalanceIds: ReadonlySet<string>;
   client: Client;
   clientSelector?: ReactNode;
@@ -341,6 +344,7 @@ function ConnectionPanel({
   onApplied,
   onNotify,
   pendingImport,
+  importActive,
   finishImport,
   onBeginImportConfirm,
   initialNotice,
@@ -361,6 +365,12 @@ function ConnectionPanel({
     initialNotice,
   });
 
+  const repair = useClaudeSessionRepair({
+    available: client === "claude-desktop" && os === "windows" && !switching && !importActive &&
+      !vm.statusError && !vm.pending && !vm.mutating && !vm.preview && !vm.phase &&
+      !vm.verifyWarning && !vm.exitPrompt && !vm.importDialog && !vm.confirmDelete,
+    installationKey: installation?.key, status: vm.status, busyKey: vm.busyKey, privacyMode, onApplied,
+  });
   const primaryBtnClass = "btn btn-primary step-cta-btn";
   const dismissLabel = pendingImport?.kind === "provider" ? "关闭导入" : "取消请求";
 
@@ -668,12 +678,13 @@ function ConnectionPanel({
           {vm.notice.text}
         </div>
       )}
+      {repair.notice}
     </>
   );
 
   return (
     <>
-      <div style={{ display: "contents" }} inert={switching || undefined}>
+      <div style={{ display: "contents" }} inert={switching || repair.open || undefined}>
       <ConnectionToolbar
         key={installation?.key}
         toolbarRef={vm.toolbarRef}
@@ -714,11 +725,12 @@ function ConnectionPanel({
         switchActionPending={vm.switchActionPending}
         onSwitchProvider={vm.switchProvider}
         onReadStatus={vm.readStatus}
-        moreItems={vm.moreItems}
+        moreItems={repair.item ? [...vm.moreItems, repair.item] : vm.moreItems}
         moreTriggerRef={vm.moreTrigger}
       />
       {indentBody ? <div className="connection-embedded-body">{bodyContent}</div> : bodyContent}
       </div>
+      {repair.dialog}
       {vm.canImport && vm.canUseNew && vm.importDialog === "sync" && (
         <SyncProfilesDialog
           trigger={vm.moreTrigger}

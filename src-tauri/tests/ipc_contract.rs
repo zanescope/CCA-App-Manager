@@ -326,6 +326,7 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         "delete_connection_profile",
         "stage_connection_provider",
         "save_connection_provider",
+        "preview_claude_session_repair",
         "preview_connection_switch",
         "verify_connection_preview",
         "confirm_connection_switch",

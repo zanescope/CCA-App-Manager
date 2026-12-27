@@ -163,6 +163,139 @@ impl Approved {
     }
 }
 
+// Rebuild the choice from the current inventory. Ordinary switches allow
+// implicit singleton selection. A manual retry always names both endpoints.
+#[cfg(any(windows, test))]
+fn resolve_repair(
+    first: &Path,
+    third: &Path,
+    token: &str,
+) -> Result<::connections::claude_history::SessionSync, WorkbenchError> {
+    let parts = token.split(':').collect::<Vec<_>>();
+    let [direction, fingerprint, source, target] = parts.as_slice() else {
+        return Err(changed());
+    };
+    let to_provider = match *direction {
+        "3p" => true,
+        "1p" => false,
+        _ => return Err(changed()),
+    };
+    let plan = SessionPlan::inspect(first, third, to_provider)?;
+    let rows = plan.repair_preview().ok_or_else(changed)?;
+    if plan.fingerprint()? != *fingerprint
+        || !rows.source.iter().any(|row| row.token == *source)
+        || !rows.target.iter().any(|row| row.token == *target)
+    {
+        return Err(changed());
+    }
+    let choice = (rows.source.len() > 1 || rows.target.len() > 1).then_some((*source, *target));
+    plan.choose(choice)?.ok_or_else(changed)
+}
+
+#[cfg(windows)]
+struct RepairScope {
+    first: PathBuf,
+    third: PathBuf,
+    cli: PathBuf,
+}
+
+#[cfg(windows)]
+impl RepairScope {
+    fn current(state: &OperationCoordinator) -> Result<Self, WorkbenchError> {
+        ::connections::require_local_desktop_configuration()?;
+        let (first, third) = roots(&state.connection_home(Client::ClaudeDesktop)?)?;
+        let cli = state.connection_home(Client::ClaudeCode)?;
+        Ok(Self {
+            first: tx_engine::checked_path(&first)?,
+            third: tx_engine::checked_path(&third)?,
+            cli: tx_engine::checked_path(&cli)?,
+        })
+    }
+
+    fn preview(
+        &self,
+        state: &OperationCoordinator,
+        engine: &ConnectionEngine<'_>,
+    ) -> Result<SwitchPreview, WorkbenchError> {
+        let (_, cli_state) = state.shared_state.install_dir_for(&self.cli)?;
+        ::connections::require_no_pending_switch(&cli_state, Client::ClaudeCode)?;
+        let (slot, revision) = engine.claude_session_revision(&self.third)?;
+        let plan = SessionPlan::inspect(&self.first, &self.third, slot == Slot::Provider)?;
+        let choices = plan.repair_preview().ok_or_else(|| {
+            WorkbenchError::precondition("未找到可同步的两侧会话目录，请先核对 Claude 账号和组织。")
+        })?;
+        let direction = if slot == Slot::Provider { "3p" } else { "1p" };
+        let binding = tx_engine::sha256_hex(&serde_json::to_vec(&(
+            &self.first,
+            &self.third,
+            &self.cli,
+            revision,
+        ))?);
+        Ok(SwitchPreview {
+            from: slot,
+            to: slot,
+            files: Vec::new(),
+            fields: Vec::new(),
+            provider_host: None,
+            synchronize_history: true,
+            claude_sessions: Some(choices),
+            confirmation: format!("{binding}:{direction}:{}", plan.fingerprint()?),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl OperationCoordinator {
+    /// A fresh preview is required even if the previous configuration commit
+    /// succeeded. An old journal cannot identify a user's intended accounts.
+    pub fn preview_claude_session_repair(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<SwitchPreview, WorkbenchError> {
+        if !vault.is_system_vault() {
+            return Err(changed());
+        }
+        RepairScope::current(self)?.preview(self, &self.connection_engine(policy, vault))
+    }
+
+    pub fn confirm_claude_session_repair(
+        &self,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        confirmation: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Slot, WorkbenchError> {
+        if !vault.is_system_vault() {
+            return Err(changed());
+        }
+        let scope = RepairScope::current(self)?;
+        let tx = tx_engine::next_tx_id("claude-session-repair");
+        let phase = self.operation_tracker.try_enter(
+            "claude-session-repair",
+            tx.clone(),
+            OperationPhase::Preparing,
+        )?;
+        let _locks = self.shared_state.acquire_ordered_locks(
+            &[scope.first.clone(), scope.third.clone(), scope.cli.clone()],
+            &self.flavor_id,
+            &tx,
+            "claude-session-repair",
+        )?;
+        let current = scope.preview(self, &self.connection_engine(policy, vault))?;
+        let (_, token) = confirmation.split_once(':').ok_or_else(changed)?;
+        if !confirmation.starts_with(&format!("{}:", current.confirmation)) {
+            return Err(changed());
+        }
+        let pair = resolve_repair(&scope.first, &scope.third, token)?;
+        self.connection_client_closed(Client::ClaudeDesktop, probe)?;
+        self.connection_client_closed(Client::ClaudeCode, probe)?;
+        phase.transition(OperationPhase::Committing)?;
+        pair.execute(&scope.cli, &tx)?;
+        Ok(current.to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +315,56 @@ mod tests {
             roaming.join("Claude")
         );
         assert!(first_party_home(Path::new("other/LocalCache/Local/Claude-3p"), roaming).is_err());
+    }
+
+    #[test]
+    fn explicit_session_retry_requires_a_fresh_pair_even_for_single_buckets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let first = base.join("first");
+        let third = base.join("third");
+        let suffix = "claude-code-sessions/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002";
+        let source = first.join(suffix);
+        let target = third.join(suffix);
+        for path in [&source, &target] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            source.join("local_01234567.json"),
+            br#"{"sessionId":"fixture","lastActivityAt":42}"#,
+        )
+        .unwrap();
+        let fingerprint = SessionPlan::inspect(&first, &third, true)
+            .unwrap()
+            .fingerprint()
+            .unwrap();
+        let a = tx_engine::sha256_hex(source.as_os_str().as_encoded_bytes());
+        let b = tx_engine::sha256_hex(target.as_os_str().as_encoded_bytes());
+        let exact = format!("3p:{fingerprint}:{a}:{b}");
+        assert!(resolve(&first, &third, &exact).is_err());
+        assert!(resolve_repair(&first, &third, &format!("3p:{fingerprint}")).is_err());
+        assert!(resolve_repair(&first, &third, &exact).is_ok());
+        assert!(resolve_repair(&first, &third, &format!("3p:{fingerprint}:{b}:{a}")).is_err());
+        assert!(resolve_repair(&first, &third, &format!("1p:{fingerprint}:{a}:{b}")).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        std::fs::write(source.join("local_76543210.json"), b"{}").unwrap();
+        assert!(resolve_repair(&first, &third, &exact).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let current = SessionPlan::inspect(&first, &third, true)
+            .unwrap()
+            .fingerprint()
+            .unwrap();
+        let renewed = format!("3p:{current}:{a}:{b}");
+        let pair = resolve_repair(&first, &third, &renewed).unwrap();
+        let report = pair
+            .execute(&base.join("cli"), "session-retry-fixture")
+            .unwrap();
+        assert_eq!(report.synced_sessions, 1);
+        assert_eq!(
+            std::fs::read(target.join("local_01234567.json")).unwrap(),
+            std::fs::read(source.join("local_01234567.json")).unwrap()
+        );
+        assert!(resolve_repair(&first, &third, &renewed).is_err());
     }
 
     #[test]

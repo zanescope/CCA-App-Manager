@@ -356,6 +356,11 @@ impl SessionPlan {
                 .any(|b| b.public.sessions != 0)
     }
 
+    /// Manual repairs show both accounts, even for a single possible pair.
+    pub fn repair_preview(&self) -> Option<ClaudeSessionPreview> {
+        self.can_sync().then(|| self.candidates())
+    }
+
     pub fn preview(&self) -> Option<ClaudeSessionPreview> {
         (self.can_sync() && (self.source.len() > 1 || self.target.len() > 1))
             .then(|| self.candidates())

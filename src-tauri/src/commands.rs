@@ -1987,6 +1987,49 @@ pub fn save_connection_provider(
         .map_err(public_error)
 }
 
+/// Issue an ordinary short-lived, client-bound ticket, but authorize only
+/// the selected session transfer. It cannot commit a profile or retire drafts.
+#[tauri::command(async)]
+pub fn preview_claude_session_repair<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    connections: State<'_, ConnectionIpcState>,
+) -> IpcResult<SwitchPreview> {
+    require_import_window(&webview)?;
+    #[cfg(not(windows))]
+    {
+        let _ = (state, connections);
+        Err(WorkbenchError::precondition("当前系统无法核实 Claude 会话目录。").into())
+    }
+    #[cfg(windows)]
+    {
+        let client = ConnectionClient::ClaudeDesktop;
+        let _selection = state.coordinator.hold_selection(selection_client(client))?;
+        let receipt = connections.reserve(client);
+        let binding = state
+            .coordinator
+            .connection_binding(client)
+            .map_err(public_error)
+            .inspect_err(|_| connections.preview_failed(&receipt))?;
+        let mut preview = state
+            .coordinator
+            .preview_claude_session_repair(
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )
+            .map_err(public_error)
+            .inspect_err(|_| connections.preview_failed(&receipt))?;
+        let digest = std::mem::replace(&mut preview.confirmation, receipt.clone());
+        connections.finish(
+            client,
+            &receipt,
+            ConnectionRequest::session_destination(preview.to),
+            format!("{binding}:session-repair:{digest}"),
+        )?;
+        Ok(preview)
+    }
+}
+
 #[tauri::command(async)]
 pub fn preview_connection_switch(
     client: ConnectionClient,
@@ -2316,6 +2359,21 @@ pub fn confirm_connection_switch(
     let digest = bound.strip_prefix(&format!("{binding}:")).ok_or_else(|| {
         WorkbenchError::precondition("配置目录或当前版本已切换，请重新预览后再应用。")
     })?;
+    #[cfg(windows)]
+    if let Some(token) = digest.strip_prefix("session-repair:") {
+        if client != ConnectionClient::ClaudeDesktop || sessions.is_none() {
+            return Err(WorkbenchError::precondition("请重新选择 Claude 会话同步范围。").into());
+        }
+        return state
+            .coordinator
+            .confirm_claude_session_repair(
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+                token,
+                state.process_probe.as_ref(),
+            )
+            .map_err(public_error);
+    }
     switch_and_retire_draft(client, &state, &connections, || {
         state
             .coordinator

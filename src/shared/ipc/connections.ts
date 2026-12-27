@@ -4,6 +4,7 @@ import type {
   IpcCommands,
   ModelsCheckReport,
   PortalClient,
+  SwitchPreview,
 } from "./generated";
 import { invokeCommand, isTauriRuntime } from "./runtime";
 
@@ -101,6 +102,10 @@ export function previewConnectionSwitch(
   selection: ConnectionSelection,
 ) {
   return invokeCommand("preview_connection_switch", { client, selection });
+}
+
+export function previewClaudeSessionRepair(): Promise<SwitchPreview> {
+  return invokeCommand("preview_claude_session_repair", {});
 }
 
 export function stageConnectionProvider(
