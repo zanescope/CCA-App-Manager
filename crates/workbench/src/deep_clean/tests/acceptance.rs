@@ -518,6 +518,128 @@ fn lock_and_last_process_check_block_before_any_deletion() {
 }
 
 #[test]
+fn review_antigravity_leaves_inert_logs_but_rejects_replaced_or_occupied_roots() {
+    fn remove_payload(exe: &Path) {
+        let root = exe.parent().unwrap();
+        fs::remove_file(root.join("Antigravity.exe")).unwrap();
+        fs::remove_file(root.join("resources/app.asar")).unwrap();
+        fs::remove_file(exe).unwrap();
+        fs::write(root.join("Uninstall.log"), b"keep log").unwrap();
+    }
+    for mode in ["logs", "replacement", "another-exe", "unexpected"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let dirs = make_host_dirs(&base);
+        let local = dirs.local_app_data.as_ref().unwrap();
+        let root = local.join("Programs/Antigravity");
+        let cache = local.join("antigravity-updater/old.zip");
+        seed(&cache, b"cache");
+        seed(&root.join("Uninstall Antigravity.exe"), b"MZ");
+        seed(&root.join("Antigravity.exe"), b"payload");
+        seed(&root.join("resources/app.asar"), b"archive");
+        let backend = FakeBackend {
+            simulated_exit: Some(match mode {
+                "logs" => remove_payload,
+                "replacement" => |exe| {
+                    remove_payload(exe);
+                    let root = exe.parent().unwrap();
+                    fs::rename(root, root.with_file_name("retired")).unwrap();
+                    seed(&root.join("Uninstall.log"), b"keep log");
+                },
+                "another-exe" => |exe| {
+                    remove_payload(exe);
+                    seed(&exe.parent().unwrap().join("resources/helper.exe"), b"new");
+                },
+                _ => |exe| {
+                    remove_payload(exe);
+                    seed(&exe.parent().unwrap().join("other.txt"), b"unknown");
+                },
+            }),
+            ..Default::default()
+        };
+        let owner = coordinator(&base);
+        let selection = uninstall();
+        let probe = StaticProbe(Vec::new());
+        let app = TargetApp::Antigravity;
+        let plan = owner.preview_deep_clean_with_deps(app, &selection, &dirs, &backend, &probe);
+        let report = owner
+            .execute_deep_clean_with_deps(
+                app,
+                &plan.plan_digest,
+                &selection,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        assert_eq!(
+            report.failed_items.is_empty(),
+            mode == "logs",
+            "{mode}: {:?}",
+            report.failed_items
+        );
+        assert_eq!(cache.exists(), mode != "logs");
+        assert_eq!(fs::read(root.join("Uninstall.log")).unwrap(), b"keep log");
+    }
+}
+
+#[test]
+fn review_squirrel_only_cleans_a_verified_empty_shell_after_the_payload_leaves() {
+    for mode in ["departed", "stale-dead", "replacement"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let dirs = make_host_dirs(&base);
+        let local = dirs.local_app_data.as_ref().unwrap();
+        let root = local.join("AnthropicClaude");
+        let cache = local.join("Claude/logs/old.log");
+        seed(&cache, b"cache");
+        seed(&root.join("Update.exe"), b"MZ");
+        seed(&root.join("app-1.0.0/Claude.exe"), b"client");
+        let backend = FakeBackend {
+            simulated_exit: Some(match mode {
+                "departed" => |exe| {
+                    let root = exe.parent().unwrap();
+                    fs::remove_file(root.join("app-1.0.0/Claude.exe")).unwrap();
+                    fs::remove_dir(root.join("app-1.0.0")).unwrap();
+                    fs::write(root.join(".dead"), []).unwrap();
+                },
+                "replacement" => |exe| {
+                    let root = exe.parent().unwrap();
+                    fs::remove_file(root.join("app-1.0.0/Claude.exe")).unwrap();
+                    fs::remove_dir(root.join("app-1.0.0")).unwrap();
+                    fs::write(exe, b"new updater").unwrap();
+                    fs::write(root.join(".dead"), []).unwrap();
+                },
+                _ => |exe| fs::write(exe.parent().unwrap().join(".dead"), []).unwrap(),
+            }),
+            ..Default::default()
+        };
+        let owner = coordinator(&base);
+        let selection = uninstall();
+        let probe = StaticProbe(Vec::new());
+        let app = TargetApp::Claude;
+        let plan = owner.preview_deep_clean_with_deps(app, &selection, &dirs, &backend, &probe);
+        let report = owner
+            .execute_deep_clean_with_deps(
+                app,
+                &plan.plan_digest,
+                &selection,
+                &dirs,
+                &backend,
+                &probe,
+            )
+            .unwrap();
+        if mode == "departed" {
+            assert!(report.failed_items.is_empty(), "{:?}", report.failed_items);
+            assert!(!root.exists() && !cache.exists());
+        } else {
+            assert!(!report.failed_items.is_empty());
+            assert!(root.join("Update.exe").is_file() && cache.is_file());
+        }
+    }
+}
+
+#[test]
 fn zero_exit_cancellation_preserves_program_and_all_follow_up_data() {
     for (app, relative, cache) in [
         (

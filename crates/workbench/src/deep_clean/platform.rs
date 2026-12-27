@@ -769,26 +769,29 @@ impl SystemTraceBackend for RealSystemTraceBackend {
     }
 
     fn run_native_uninstaller(&self, path: &Path, args: &[&str]) -> Result<(), WorkbenchError> {
-        use std::process::{Command, Stdio};
-        tx_engine::checked_path(path)?;
+        let verified = tx_engine::checked_path(path)?;
         if !path.is_file() || fs_guard::is_symlink_or_reparse(path).unwrap_or(true) {
             return Err(WorkbenchError::precondition(format!(
                 "官方卸载程序不存在或为符号链接：{}",
                 path.display()
             )));
         }
-        let mut cmd = Command::new(path);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(parent) = path.parent() {
-            cmd.current_dir(parent);
-        }
+        let mut cmd = super::native::command(&verified, args)?;
         let status = cmd.status().map_err(|e| {
             WorkbenchError::precondition(format!("启动官方卸载程序 {} 失败：{e}", path.display()))
         })?;
         if status.success() {
+            if verified
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Uninstall Antigravity.exe"))
+            {
+                let root = verified
+                    .parent()
+                    .ok_or_else(|| WorkbenchError::precondition("卸载程序目录无效。"))?;
+                super::native::wait_for_wizard(root, || {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                })?;
+            }
             Ok(())
         } else {
             Err(WorkbenchError::precondition(format!(

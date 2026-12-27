@@ -18,6 +18,7 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 
 mod macos;
+mod native;
 pub mod platform;
 pub mod roots;
 mod safety;
@@ -667,7 +668,7 @@ fn build_deep_clean_plan_internal(
         .iter()
         .filter(|i| i.will_remove && i.kind == DeepCleanItemKind::NativeUninstaller)
     {
-        let hash = tx_engine::file_sha256_hex(Path::new(&item.target)).unwrap_or_default();
+        let hash = native::fingerprint(Path::new(&item.target)).unwrap_or_default();
         uninstallers.insert(item.target.clone(), hash);
     }
     let plan_digest = compute_plan_digest(app, &effective, &items, &uninstallers);
@@ -1259,6 +1260,7 @@ impl OperationCoordinator {
 
         let mut removed_items = Vec::new();
         let mut launched_uninstallers = Vec::new();
+        let mut retained_shells = Vec::new();
         let mut failed_items = Vec::new();
         let mut removed_desktop_groups: HashSet<String> = HashSet::new();
         let mut removed_portable_roots: Vec<PathBuf> = Vec::new();
@@ -1309,8 +1311,7 @@ impl OperationCoordinator {
                     client,
                     &self.flavor_id,
                     || {
-                        crate::scan::macos::discover(client)
-                            .map(|(_, root)| root.is_none())
+                        crate::scan::macos::all_absent(client)
                             .map_err(|err| installer::InstallerError::Hook(Box::new(err)))
                     },
                 );
@@ -1349,26 +1350,27 @@ impl OperationCoordinator {
                 .parent()
                 .ok_or_else(|| WorkbenchError::precondition("卸载程序目录无效。"))?;
             tx_engine::checked_path(path)?;
-            if !live.uninstallers.get(&item.target).is_some_and(|digest| {
-                tx_engine::file_sha256_hex(path).is_ok_and(|hash| &hash == digest)
-            }) {
-                return Err(WorkbenchError::precondition("卸载程序已变更，请重新预览。"));
-            }
+            let digest = live
+                .uninstallers
+                .get(&item.target)
+                .filter(|digest| native::fingerprint(path).is_ok_and(|hash| &hash == *digest))
+                .ok_or_else(|| WorkbenchError::precondition("卸载程序已变更，请重新预览。"))?;
+            let evidence = native::Evidence::capture(app, root)?;
             // UAC and interactive vendor wizards must never run while a local
             // filesystem lock is held. Re-enter the same guarded set afterwards.
             drop(held_locks.take());
             let result = backend.run_native_uninstaller(path, &args);
             held_locks = Some((lock_app()?, lock_targets()?));
             match result.and_then(|()| {
-                tx_engine::checked_path(root)?;
-                match fs::symlink_metadata(root) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    _ => Err(WorkbenchError::precondition(
-                        "卸载向导已退出，但程序目录仍存在或无法确认。可能已取消，已保留备份和用户数据。",
-                    )),
+                if let Some(err) =
+                    check_processes(app, dirs, probe, &live.plan.items).into_blocking_error()
+                {
+                    return Err(err);
                 }
+                evidence.confirm(root, path, digest)
             }) {
-                Ok(()) => {
+                Ok(remaining) => {
+                    retained_shells.extend(remaining);
                     launched_uninstallers.push(item.target.clone());
                     if let Some(ref g) = item.body_group {
                         if g != "cli" {
@@ -1449,16 +1451,25 @@ impl OperationCoordinator {
                 dirs
             };
             let after = build_deep_clean_plan_internal(app, selection, current, backend, probe);
-            let changed = after.plan.items.iter().any(|now| {
-                (now.category == DeepCleanCategory::L1AppBody || now.will_remove)
-                    && !live.plan.items.iter().any(|before| {
-                        now.target == before.target
-                            && now.kind == before.kind
-                            && now.body_group == before.body_group
-                            && (!now.will_remove
-                                || (before.will_remove && before.bytes == now.bytes))
-                    })
-            });
+            let changed = retained_shells.iter().any(|shell| shell.verify().is_err())
+                || after.plan.items.iter().any(|now| {
+                    if now.category == DeepCleanCategory::L1AppBody
+                        && now.kind == DeepCleanItemKind::Directory
+                        && retained_shells
+                            .iter()
+                            .any(|shell| shell.root == Path::new(&now.target))
+                    {
+                        return false;
+                    }
+                    (now.category == DeepCleanCategory::L1AppBody || now.will_remove)
+                        && !live.plan.items.iter().any(|before| {
+                            now.target == before.target
+                                && now.kind == before.kind
+                                && now.body_group == before.body_group
+                                && (!now.will_remove
+                                    || (before.will_remove && before.bytes == now.bytes))
+                        })
+                });
             // A vanished selected root is no reason to broaden the process
             // guard to the surviving copy. Keep the reviewed physical scope.
             if changed
@@ -1849,6 +1860,7 @@ mod tests {
         ran_uninstallers: Mutex<Vec<(PathBuf, Vec<String>)>>,
         reject_uninstaller: bool,
         cancel_with_success: bool,
+        simulated_exit: Option<fn(&Path)>,
     }
 
     impl SystemTraceBackend for FakeBackend {
@@ -1893,7 +1905,9 @@ mod tests {
                 path.to_path_buf(),
                 args.iter().map(|s| (*s).to_string()).collect(),
             ));
-            if !self.cancel_with_success {
+            if let Some(simulate) = self.simulated_exit {
+                simulate(path);
+            } else if !self.cancel_with_success {
                 // Simulate the official uninstaller removing this fixture.
                 // Never run a host binary or recursively delete a supplied path.
                 fs::remove_file(path)?;

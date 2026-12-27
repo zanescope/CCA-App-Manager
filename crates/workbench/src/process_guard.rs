@@ -682,15 +682,72 @@ fn matching_target_process_entries(
     matched
 }
 
-fn issue_close_tickets(
-    roots: &[PathBuf],
-    entries: &[RunningProcessEntry],
-) -> Vec<ProcessCloseTicket> {
-    let [root] = roots else { return Vec::new() };
+fn close_scope(roots: &[PathBuf]) -> Result<&Path, crate::WorkbenchError> {
+    let [root] = roots else {
+        return Err(crate::WorkbenchError::precondition(
+            "请先选择一个要关闭的客户端安装目录。",
+        ));
+    };
+    if !root.is_absolute() || root.parent().is_none() {
+        return Err(crate::WorkbenchError::precondition(
+            "无法核实要关闭的客户端安装目录。",
+        ));
+    }
+    tx_engine::checked_path(root)?;
+    Ok(root)
+}
+
+fn issue_close_tickets(root: &Path, entries: &[RunningProcessEntry]) -> Vec<ProcessCloseTicket> {
     entries
         .iter()
         .filter_map(|entry| ProcessCloseTicket::issue(root, entry))
         .collect()
+}
+
+#[cfg(any(windows, test))]
+fn protected_images(root: &Path, target_exes: &[PathBuf], name: &str) -> Vec<PathBuf> {
+    let mut expected = target_exes.to_vec();
+    if Path::new(name).file_name() == Some(name.as_ref()) {
+        for dir in [root.to_owned(), root.join("app")] {
+            expected.extend([
+                dir.join(name),
+                dir.join("resources").join(name),
+                dir.join("resources/bin").join(name),
+            ]);
+        }
+    }
+    let mut seen = HashSet::new();
+    expected
+        .into_iter()
+        .filter_map(|path| {
+            if !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+                || !path.is_file()
+            {
+                return None;
+            }
+            let image = tx_engine::checked_path(&path).ok()?;
+            let key = normalize_path_cmp(&image);
+            (path_is_inside_or_equal(&key, &normalize_path_cmp(root)) && seen.insert(key))
+                .then_some(image)
+        })
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn record_elevated_exits(
+    names: &mut Vec<String>,
+    requested: &[(u32, String)],
+    after: &[RunningProcessEntry],
+) {
+    for (pid, name) in requested {
+        if after.iter().all(|entry| entry.pid != *pid)
+            && !names.iter().any(|known| known.eq_ignore_ascii_case(name))
+        {
+            names.push(name.clone());
+        }
+    }
 }
 
 fn collect_unique_names(entries: &[RunningProcessEntry]) -> Vec<String> {
@@ -1055,7 +1112,7 @@ mod win32_close {
         let ps_exe = resolve_powershell_exe();
         matches!(
             run_elevated_powershell(&ps_exe, &encoded, 30_000),
-            ElevatedRunOutcome::Completed(_)
+            ElevatedRunOutcome::Completed(0)
         )
     }
 }
@@ -1160,6 +1217,7 @@ fn close_system_processes_for_targets(
     install_roots: &[PathBuf],
     target_exe_paths: &[PathBuf],
 ) -> Result<CloseAppProcessesReport, crate::WorkbenchError> {
+    let root = close_scope(install_roots)?;
     let current_pid = std::process::id();
     let list_entries = || {
         enumerate_windows_process_entries_win32()
@@ -1195,48 +1253,34 @@ fn close_system_processes_for_targets(
     }
 
     let mut closed_names = collect_unique_names(&initial_matched);
-    let mut tickets = issue_close_tickets(install_roots, &initial_matched);
+    let mut tickets = issue_close_tickets(root, &initial_matched);
     let fresh = list_entries()?;
     tickets.retain(|ticket| fresh.iter().any(|entry| ticket.valid(entry)));
     let initial_pids: HashSet<u32> = tickets.iter().map(|t| t.process.pid).collect();
     // Unknown images do not enter either non-elevated close stage. Only
     // consider names for which this particular installation supplies a real image.
     let mut protected = Vec::new();
-    if let [root] = install_roots {
-        for entry in &initial_entries {
-            if entry.executable_path.is_some()
-                || is_protected_system_pid(entry.pid, current_pid)
-                || !check_entries(std::slice::from_ref(entry)).blocking
-            {
+    for entry in &initial_entries {
+        if entry.executable_path.is_some()
+            || is_protected_system_pid(entry.pid, current_pid)
+            || !check_entries(std::slice::from_ref(entry)).blocking
+        {
+            continue;
+        }
+        let Some(started) = ticket::protected_creation_time(entry.pid) else {
+            continue;
+        };
+        for image in protected_images(root, target_exe_paths, &entry.name) {
+            if is_windowsapps_packaged_service_process(
+                app,
+                &ActiveProcessInfo {
+                    name: entry.name.clone(),
+                    executable_path: Some(image.clone()),
+                },
+            ) {
                 continue;
             }
-            let Some(started) = ticket::protected_creation_time(entry.pid) else {
-                continue;
-            };
-            let mut expected = target_exe_paths.to_vec();
-            for dir in [root.clone(), root.join("app")] {
-                if Path::new(&entry.name).file_name() == Some(entry.name.as_ref()) {
-                    expected.push(dir.join(&entry.name));
-                }
-            }
-            for path in expected {
-                if !path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&entry.name))
-                    || !path.is_file()
-                {
-                    continue;
-                }
-                let Ok(image) = tx_engine::checked_path(&path) else {
-                    continue;
-                };
-                if !path_is_inside_or_equal(&normalize_path_cmp(&image), &normalize_path_cmp(root))
-                {
-                    continue;
-                }
-                protected.push((entry.pid, image, started));
-                break;
-            }
+            protected.push((entry.pid, image, started, entry.name.clone()));
         }
     }
 
@@ -1313,6 +1357,7 @@ fn close_system_processes_for_targets(
     // Stage 3: When target client processes ran elevated (`ERROR_ACCESS_DENIED`) while the
     // manager runs non-elevated, directly elevate a path-bound `Stop-Process` helper without
     // prompting a second in-app confirmation.
+    let mut elevated_names = Vec::new();
     if (!denied.is_empty() || !protected.is_empty()) && !win32_close::is_current_process_elevated()
     {
         let now = list_entries()?;
@@ -1331,13 +1376,28 @@ fn close_system_processes_for_targets(
                 Some((entry.pid, entry.executable_path.clone()?, ticket.started))
             })
             .collect();
-        to_elevate.extend(protected.into_iter().filter(|(pid, _, stamp)| {
-            now.iter().any(|p| p.pid == *pid)
-                && ticket::protected_creation_time(*pid) == Some(*stamp)
-        }));
+        for (pid, image, stamp, name) in protected {
+            let unchanged = now.iter().any(|entry| {
+                entry.pid == pid
+                    && entry.name.eq_ignore_ascii_case(&name)
+                    && entry.executable_path.as_deref().is_none_or(|current| {
+                        normalize_path_cmp(current) == normalize_path_cmp(&image)
+                    })
+            });
+            if unchanged
+                && ticket::protected_creation_time(pid) == Some(stamp)
+                && tx_engine::checked_path(&image)
+                    .is_ok_and(|checked| checked == image && checked.is_file())
+            {
+                elevated_names.push((pid, name));
+                to_elevate.push((pid, image, stamp));
+            }
+        }
         used_force |= !to_elevate.is_empty();
         if !to_elevate.is_empty() && win32_close::terminate_pids_elevated(&to_elevate) {
             denied.clear();
+        } else {
+            elevated_names.clear();
         }
     }
 
@@ -1350,6 +1410,7 @@ fn close_system_processes_for_targets(
         std::thread::sleep(Duration::from_millis(250));
     })?;
     if !final_check.blocking {
+        record_elevated_exits(&mut closed_names, &elevated_names, &final_entries);
         return Ok(CloseAppProcessesReport {
             app: app.to_string(),
             closed_processes: closed_names.clone(),
@@ -1506,6 +1567,7 @@ fn close_system_processes_for_targets(
     install_roots: &[PathBuf],
     target_exe_paths: &[PathBuf],
 ) -> Result<CloseAppProcessesReport, crate::WorkbenchError> {
+    let root = close_scope(install_roots)?;
     let current_pid = std::process::id();
     let list_entries = || {
         enumerate_unix_process_entries()
@@ -1549,7 +1611,7 @@ fn close_system_processes_for_targets(
     }
 
     let mut closed_names = collect_unique_names(&initial_matched);
-    let tickets = issue_close_tickets(install_roots, &initial_matched);
+    let tickets = issue_close_tickets(root, &initial_matched);
     let mut access_denied = send_unix_signal(libc::SIGTERM, &tickets, &list_entries()?)?;
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(150));
@@ -1939,6 +2001,58 @@ mod tests {
             );
             assert!(report.blocking && report.running_processes.is_empty());
             assert!(report.guidance.contains("snapshot failed"));
+        }
+    }
+
+    #[test]
+    fn review_close_home_is_explicit_and_only_confirmed_elevated_exits_reach_the_audit() {
+        assert!(close_scope(&[]).is_err());
+        assert!(close_scope(&["first".into(), "second".into()]).is_err());
+        assert!(close_scope(&[PathBuf::new()]).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().canonicalize().unwrap();
+        assert_eq!(
+            close_scope(std::slice::from_ref(&selected)).unwrap(),
+            selected
+        );
+        let mut names = vec![];
+        let requested = vec![
+            (41, "cowork-svc.exe".into()),
+            (41, "cowork-svc.exe".into()),
+            (42, "codex.exe".into()),
+        ];
+        let survivor = RunningProcessEntry {
+            pid: 42,
+            name: "codex.exe".into(),
+            executable_path: None,
+        };
+        record_elevated_exits(&mut names, &requested, &[survivor]);
+        assert_eq!(names, ["cowork-svc.exe"]);
+    }
+
+    #[test]
+    fn review_elevated_close_considers_nested_helpers_only_in_the_selected_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        for (name, relative) in [
+            ("cowork-svc.exe", "resources/cowork-svc.exe"),
+            ("codex.exe", "resources/bin/codex.exe"),
+            ("cowork-svc.exe", "app/resources/cowork-svc.exe"),
+            ("codex.exe", "app/resources/bin/codex.exe"),
+        ] {
+            let root = base.join(name).join(if relative.starts_with("app/") {
+                "nested"
+            } else {
+                "flat"
+            });
+            let image = root.join(relative);
+            let other = base.join("unrelated").join(relative);
+            for file in [&image, &other] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"fixture").unwrap();
+            }
+            assert_eq!(protected_images(&root, &[other], name), vec![image]);
+            assert!(protected_images(&root, &[], "../codex.exe").is_empty());
         }
     }
 
