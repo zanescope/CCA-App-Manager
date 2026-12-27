@@ -18,9 +18,35 @@ struct NativeStore<'a> {
 }
 
 pub(super) fn with_store<T>(
+    id: &str,
     action: impl FnOnce(&dyn NativeEntries) -> Result<T, ConnectionError>,
 ) -> Result<T, ConnectionError> {
-    let service = SecretService::connect(EncryptionType::Dh).map_err(service_error)?;
+    use std::time::Duration;
+    use zbus::fdo::{RequestNameFlags, RequestNameReply};
+
+    // Own the name on the SAME private connection used for every bank RPC.
+    // Losing the connection releases the name and also makes subsequent
+    // writes fail. There is no create-on-read lock file and no queued owner.
+    let unavailable = || ConnectionError::Vault("无法访问 Linux 会话总线。".into());
+    let bus = zbus::blocking::connection::Builder::session()
+        .map_err(|_| unavailable())?
+        .method_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| unavailable())?;
+    let name = format!(
+        "org.cca_app_manager.connections.slot_{}",
+        tx_engine::sha256_hex(id.as_bytes())
+    );
+    let owner = super::session_lease::claim(Duration::from_secs(2), || {
+        match bus.request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into()) {
+            Ok(RequestNameReply::PrimaryOwner) => Ok(Some(bus.clone())),
+            Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => Ok(None),
+            _ => Err(unavailable()),
+        }
+    })?
+    .ok_or(ConnectionError::Busy)?;
+    let service =
+        SecretService::connect_with_existing(EncryptionType::Dh, owner).map_err(service_error)?;
     let session_collection = match service.get_collection_by_alias("session") {
         Ok(collection) => Some(collection.collection_path.as_str().to_owned()),
         Err(Error::NoResult) => None,

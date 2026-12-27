@@ -2,8 +2,9 @@
 //!
 //! The small directory record is the publication point. It identifies both the visible
 //! generation and any staging/retired bank that a later mutation must reclaim. Only
-//! the credential store contains values and directory records. A single empty lock
-//! file serializes their updates across processes and is released on process exit.
+//! the credential store contains values and directory records. Windows and macOS
+//! coordinate with a file lock. Linux coordinates on the Secret Service session
+//! bus, so no local vault file lock spans a synchronous D-Bus request.
 
 use crate::{ConnectionError, SecretBytes};
 
@@ -25,10 +26,24 @@ mod bank;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(test, target_os = "linux"))]
+mod session_lease;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+impl SystemVault {
+    fn with_slot<T>(
+        &self,
+        id: &str,
+        _writing: bool,
+        action: impl FnOnce(&bank::Slot<'_>) -> Result<T, ConnectionError>,
+    ) -> Result<T, ConnectionError> {
+        linux::with_store(id, |native| action(&bank::Slot::new(native, id)))
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 impl SystemVault {
     // Every build sharing the connections keychain namespace uses this same lock,
     // independent of its per-flavor UI configuration and its current client root.
@@ -48,13 +63,11 @@ impl SystemVault {
         let result = with_lock(&windows::NativeStore);
         #[cfg(target_os = "macos")]
         let result = with_lock(&macos::NativeStore);
-        #[cfg(target_os = "linux")]
-        let result = linux::with_store(with_lock);
         result
     }
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn with_store_lock<T>(
     directory: &std::path::Path,
     writing: bool,
@@ -96,7 +109,7 @@ fn with_store_lock<T>(
     action(&bank::Slot::new(native, id))
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn lock_error(err: std::io::Error) -> ConnectionError {
     ConnectionError::Vault(format!(
         "credential store lock unavailable ({})",

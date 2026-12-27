@@ -800,6 +800,7 @@ dependencies = [
  "tx-engine",
  "url",
  "windows-sys 0.61.2",
+ "zbus",
  "zeroize",
  "zstd",
 ]
