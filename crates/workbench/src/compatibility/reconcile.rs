@@ -242,6 +242,8 @@ impl RunState {
             Ok(None)
         };
         let expected = requested.as_ref().ok().and_then(Option::as_ref);
+        let legacy_codex = app == TargetApp::Codex
+            && adapter_codex::account_portal::needs_sidebar_stock_restore(&parsed)?;
         let (_, root_id) = tx_engine::canonical_install_root_id(&target.install_root)?;
         let secondary = target
             .secondary_asar
@@ -320,7 +322,7 @@ impl RunState {
         .into();
         if !policy.localization || (enabled && !policy.plugin) {
             status.message = Some(policy.blocked_message().into());
-        } else if enabled && probe.is_none() {
+        } else if enabled && probe.is_none() && !legacy_codex {
             status.message = Some("无法唯一识别插件入口，请保留原文件并等待适配。".into());
         }
         let newer = |old: &str| compare_dotted_versions(version, old) == Some(Ordering::Greater);
@@ -369,13 +371,51 @@ impl RunState {
                                 source == crate::pack_updates::SIGNED_CHANNEL
                             })))
         });
-        let plugin = enabled
-            && policy.plugin
-            && probe.is_some()
-            && intent.plugin.as_ref().is_some_and(|p| {
-                newer(&p.version)
-                    || (p.version == version && has_plugin && status.plugin == "outdated")
-            });
+        // A marker alone never authorizes migration. In particular, do not
+        // turn probe failures on arbitrary builds into automatic installations.
+        let legacy_rebuild = if legacy_codex {
+            let authorized = enabled
+                && client.marked
+                && policy.plugin
+                && intent.plugin.as_ref().is_some_and(|p| {
+                    compare_dotted_versions(version, &p.version).is_some_and(|o| !o.is_lt())
+                });
+            let Some(RecoveryPlugin::Codex(assets, sidebar)) = expected.filter(|_| authorized)
+            else {
+                if language.is_some() {
+                    status.defer(true, false, "旧版侧栏尚未获准升级，已保留原有汉化选择。");
+                } else if status.plugin == "damaged" {
+                    status.explain("检测到旧版侧栏，请先核对备份和插件授权。");
+                }
+                return Ok(false);
+            };
+            // A plugin-only copy need not opt into language recovery. If
+            // there is a language layer, rebuilding from stock must either
+            // reproduce the user's choice with permission or leave it intact.
+            let saved = intent.has_language_on(version);
+            if (!policy.localization && (client.localized || saved))
+                || (client.localized && !saved && language.is_none())
+                || (intent.custom_language.as_deref() == Some(version) && snapshot.is_none())
+            {
+                status.defer(
+                    false,
+                    true,
+                    "已保留原有汉化，旧版侧栏升级需先确认该版本的语言选择。",
+                );
+                return Ok(false);
+            }
+            Some((*assets, sidebar.as_ref()))
+        } else {
+            None
+        };
+        let plugin = legacy_rebuild.is_some()
+            || (enabled
+                && policy.plugin
+                && probe.is_some()
+                && intent.plugin.as_ref().is_some_and(|p| {
+                    newer(&p.version)
+                        || (p.version == version && has_plugin && status.plugin == "outdated")
+                }));
         if language.is_none() && !plugin {
             return Ok(false);
         }
@@ -416,9 +456,25 @@ impl RunState {
             return Ok(false);
         }
 
+        if let Some((assets, policy)) = legacy_rebuild {
+            if coord
+                .review_legacy_codex_recovery(&target, version, policy, assets)
+                .is_err()
+            {
+                status.defer(
+                    language.is_some(),
+                    true,
+                    "旧版侧栏缺少可核验的原版备份或适配入口，已暂停自动升级。",
+                );
+                return Ok(false);
+            }
+        }
         let verifier = coord.signature_verifier_for(&target.app);
         let baseline = coord.inspect_baseline(&target, verifier.as_ref())?;
-        if baseline.app_version != version || !trusted_for_recovery(&baseline) {
+        if baseline.app_version != version
+            || !trusted_for_recovery(&baseline)
+            || (legacy_codex && baseline.state != InstallBaselineState::PatchedByCca)
+        {
             status.defer(
                 language.is_some(),
                 plugin,
@@ -443,6 +499,10 @@ impl RunState {
             } else {
                 None
             };
+            if legacy_codex && prepared.is_none() {
+                status.defer(true, true, "旧版侧栏的新插件尚未就绪，已保留原有功能选择。");
+                return Ok(false);
+            }
             let feature = if intent.custom_language.is_some() || plugin {
                 recovery::Feature::Composition {
                     intent: Box::new(intent.clone()),
@@ -488,6 +548,10 @@ impl RunState {
                     // pending WAL, recovery failure or cancellation must not
                     // trigger another mutation after an uncertain commit.
                     if !plugin
+                        // A standalone legacy rebuild uses saved_language.
+                        // Without an exact choice it would erase a live
+                        // translation if the combined language plan failed.
+                        || (legacy_codex && client.localized && !intent.has_language_on(version))
                         || error.code != ErrorCode::PreconditionFailed
                         || preferences::read::<Intent>(&history)? != intent
                         || !coord.discover_pending(&target.install_root)?.is_empty()
@@ -509,14 +573,15 @@ impl RunState {
                 }
             }
         }
-        if let Some(choice) = intent.plugin.filter(|_| standalone) {
-            match recovery::apply(
-                &history,
-                version,
-                run.feed.revision,
-                recovery::Feature::Plugin(choice),
-                || run.plugins.install(app, path),
-            ) {
+        if let Some(choice) = intent.plugin.as_ref().filter(|_| standalone) {
+            let feature = if legacy_codex {
+                recovery::Feature::LegacySidebar(Box::new(intent))
+            } else {
+                recovery::Feature::Plugin(choice.clone())
+            };
+            match recovery::apply(&history, version, run.feed.revision, feature, || {
+                run.plugins.install(app, path)
+            }) {
                 Ok(()) => {
                     status.plugin = "restored".into();
                     status.plugin_revision = policy.revision;

@@ -34,7 +34,8 @@ struct SidebarReview {
     preview: CodexAccountSidebarPreview,
     expected: BTreeMap<String, Option<String>>,
     webview: Option<String>,
-    legacy: bool,
+    // Authenticated backup paths for a legacy copy, never the live inputs.
+    legacy_stock: Option<(PathBuf, PathBuf)>,
 }
 
 impl From<SidebarError> for WorkbenchError {
@@ -281,6 +282,7 @@ impl OperationCoordinator {
         // Old markers have no reversible injection boundaries. Authenticate
         // both backed-up roles before even offering an upgrade or removal.
         let mut basis = None;
+        let mut legacy_stock = None;
         let version = if legacy {
             let backups = self.shared_state.backups_dir_for(&state);
             let manifest = load_active_backup(&backups)?
@@ -310,6 +312,17 @@ impl OperationCoordinator {
                 webview.as_deref(),
             )?
             .ok_or(SidebarError::UnsupportedBuild)?;
+            let stored = |file: &str| {
+                electron_state::baseline::backup_stored_file_path(
+                    &backups,
+                    &manifest.backup_id,
+                    file,
+                )
+            };
+            legacy_stock = Some((
+                stored(&stock.stored_filename),
+                stored(&original_exe.stored_filename),
+            ));
             basis = Some((
                 manifest.backup_id.clone(),
                 stock.original_sha256.clone(),
@@ -358,8 +371,42 @@ impl OperationCoordinator {
             },
             expected,
             webview,
-            legacy,
+            legacy_stock,
         })
+    }
+
+    /// The ordinary plugin probe deliberately rejects old hooks. Before an
+    /// authorized recovery can deploy a helper, use the same read-only review
+    /// as a manual upgrade and verify the new plan against the original roles.
+    /// ClientDriver repeats the identity and PE checks under the install lock.
+    pub(crate) fn review_legacy_codex_recovery(
+        &self,
+        target: &InstallTargetFiles,
+        version: &str,
+        policy: &AccountSidebarPolicy,
+        assets: AccountSidebarAssets<'_>,
+    ) -> Result<(), WorkbenchError> {
+        self.check_plugin_target("codex", &target.primary_asar)?;
+        let review =
+            self.review_account_sidebar(target, CodexAccountSidebarAction::Install, Some(policy))?;
+        let (archive, launcher) = review.legacy_stock.ok_or(SidebarError::UnsupportedBuild)?;
+        let stock = open_header(&archive)?;
+        if installer::compare_dotted_versions(version, &review.preview.version)
+            != Some(std::cmp::Ordering::Equal)
+            || read_embedded_asar_hash_file(&launcher, "app.asar")? != stock.header_sha256()
+            || adapter_codex::account_portal::has_account_sidebar_in_parsed(&stock)?
+        {
+            return Err(SidebarError::UnsupportedBuild.into());
+        }
+        stock.verify_integrity()?;
+        plan_on_view(
+            &stock,
+            policy,
+            assets,
+            Some(review.preview.version),
+            target.exe_path.as_deref(),
+        )?;
+        Ok(())
     }
 
     pub fn preview_codex_account_sidebar(
@@ -426,12 +473,12 @@ impl OperationCoordinator {
             &source.original_sha,
             review.webview.as_deref(),
         )?;
-        if review.legacy && original.as_ref() != Some(&review.preview.version) {
+        if review.legacy_stock.is_some() && original.as_ref() != Some(&review.preview.version) {
             return Err(SidebarError::UnsupportedBuild.into());
         }
         let language = driver.saved_language(self, &sink)?;
         if language.is_none()
-            && !review.legacy
+            && review.legacy_stock.is_none()
             && driver.primary.path != session.target.primary_asar
         {
             let marker =

@@ -14,6 +14,7 @@ struct Expected {
 pub(super) enum Feature {
     Language(Language),
     Plugin(Plugin),
+    LegacySidebar(Box<Intent>),
     Archive(Box<Intent>),
     Composition {
         intent: Box<Intent>,
@@ -130,6 +131,18 @@ pub(super) fn verify_locked(
             }
             Feature::Language(l) => !plugin && current.language.as_ref() == Some(l),
             Feature::Plugin(p) => plugin && current.plugin.as_ref() == Some(p),
+            Feature::LegacySidebar(intent) => {
+                let policy = Policy::resolve(coord, feed, target, Some(&expected.version))?;
+                plugin
+                    && target.app == "codex"
+                    && **intent == current
+                    && current.plugin.is_some()
+                    && policy.plugin
+                    && (policy.localization || !current.has_language_on(&expected.version))
+                    && adapter_codex::account_portal::needs_sidebar_stock_restore(
+                        &asar_core::open_header(&target.primary_asar)?,
+                    )?
+            }
             Feature::Composition {
                 intent,
                 plugin: requested,

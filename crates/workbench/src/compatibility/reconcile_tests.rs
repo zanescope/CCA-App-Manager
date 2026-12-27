@@ -494,6 +494,275 @@ async fn windows_first_install_live_channel_recovery() {
 
 #[cfg(windows)]
 #[test]
+fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_deployment() {
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+
+    struct Sidebar;
+    impl PluginHost for Sidebar {
+        fn enabled(&self, app: TargetApp) -> bool {
+            app == TargetApp::Codex
+        }
+        fn recovery_plugin(
+            &self,
+            app: TargetApp,
+        ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+            assert_eq!(app, TargetApp::Codex);
+            Ok(Some(RecoveryPlugin::Codex(
+                crate::AccountSidebarAssets {
+                    main: b"module.exports = {};",
+                    preload: b"const routeSwitchEnabled = false;",
+                    route_switch: None,
+                },
+                Box::new(
+                    crate::AccountSidebarPolicy::validation_only(
+                        "https://api.example.com/v1/models",
+                        15,
+                    )
+                    .unwrap(),
+                ),
+            )))
+        }
+        fn prepare_recovery(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
+            panic!("missing stock must be rejected before native deployment")
+        }
+        fn finish_recovery(&self, _: TargetApp) {
+            panic!("missing stock cannot finish a migration")
+        }
+        fn install(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
+            panic!("missing stock cannot start a standalone installation")
+        }
+    }
+    for (version, marker) in [
+        (
+            "26.1120.6357.0",
+            include_str!("../../../../tests/fixtures/disk-v1/marker1.json"),
+        ),
+        (
+            "26.1123.13983.0",
+            include_str!("../../../../tests/fixtures/disk-v1/marker2.json"),
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("portable");
+        let archive = root.join("resources/app.asar");
+        let exe = root.join("Codex.exe");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let mut fixture = AsarFixtureBuilder::new();
+        fixture
+            .with_package_version("codex", version)
+            .add_text(".vite/build/cca-account-portal-install-v1.json", marker)
+            .add_text(".vite/build/cca-account-portal.cjs", "module.exports={};")
+            .add_text(
+                ".vite/build/main.js",
+                "require('./cca-account-portal.cjs');",
+            )
+            .add_text(".vite/build/preload.js", "module.exports={};");
+        let (bytes, header) = fixture.build_bytes().unwrap();
+        fs::write(&archive, &bytes).unwrap();
+        let launcher = build_synthetic_electron_exe(&[("app.asar", &header)]);
+        fs::write(&exe, &launcher).unwrap();
+        let target = InstallTargetFiles {
+            app: "codex".into(),
+            install_root: root.clone(),
+            primary_asar: archive.clone(),
+            secondary_asar: None,
+            exe_path: Some(exe.clone()),
+            explicit_app_version: None,
+        };
+        let guard = PathGuard::empty();
+        guard.allow_root(&base).unwrap();
+        guard
+            .register_writable_installation(target.clone())
+            .unwrap();
+        let state = base.join("state");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("registered-installations.json"), serde_json::to_vec(&serde_json::json!({
+            "schemaVersion":1,"entries":[{"app":"codex","installRoot":root,"primaryAsar":archive,
+                "exePath":exe,"registeredAt":"2026-12-15T00:00:00Z"}]
+        })).unwrap()).unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(state),
+            guard,
+            AuditStore::open(base.join("audit.jsonl")),
+            "test",
+        );
+        let key = preferences::key(&coord, &target).unwrap();
+        let client = Client {
+            app: TargetApp::Codex,
+            version: Some(version),
+            kind: "portable",
+            path: archive.to_str(),
+            localized: false,
+            backed: false,
+            marked: true,
+        };
+        let mut run_state = RunState::default();
+        let mut inspect = |feed: &CompatibilityFeed, localized| {
+            let client = Client {
+                localized,
+                ..client
+            };
+            let run = Run {
+                coordinator: &coord,
+                process: &Processes(false),
+                plugins: &Sidebar,
+                feed,
+                settings: Settings::default(),
+            };
+            let mut status = ClientCompatibility {
+                app: "codex".into(),
+                version: Some(version.into()),
+                preferred_locale: None,
+                match_kind: "unknown".into(),
+                localization: "unknown".into(),
+                plugin: "unknown".into(),
+                plugin_revision: 0,
+                message: None,
+            };
+            assert!(!run_state
+                .check_client(&run, &client, &archive, &mut status)
+                .unwrap());
+            status
+        };
+        let feed = CompatibilityFeed::default();
+        assert!(adapter_codex::account_portal::probe_plugin(&archive).is_err());
+        assert_eq!(inspect(&feed, false).plugin, "damaged");
+        assert!(!key.exists());
+        preferences::update(&key, |intent: &mut Intent| {
+            intent.plugin = Some(Plugin {
+                version: version.into(),
+                revision: 1,
+            });
+        })
+        .unwrap();
+        let old = fs::read(&key).unwrap();
+        let mut blocked = CompatibilityFeed::default();
+        blocked.rules.push(
+            serde_json::from_value(serde_json::json!({"app":"codex","plugin":false})).unwrap(),
+        );
+        assert_eq!(inspect(&blocked, false).plugin, "blocked");
+        let status = inspect(&feed, false);
+        assert_eq!(status.plugin, "deferred", "{status:?}");
+        assert!(status.message.unwrap().contains("旧版侧栏"));
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert_eq!(fs::read(&exe).unwrap(), launcher);
+        assert_eq!(fs::read(&key).unwrap(), old);
+        let mut plugin_only = CompatibilityFeed::default();
+        plugin_only.rules.push(
+            serde_json::from_value(serde_json::json!({"app":"codex","localization":false}))
+                .unwrap(),
+        );
+        // No language is installed or requested. The veto must not prevent
+        // the independent plugin from reaching its mandatory stock check.
+        let status = inspect(&plugin_only, false);
+        assert_eq!(status.localization, "blocked");
+        assert_eq!(status.plugin, "deferred", "{status:?}");
+        assert!(status.message.unwrap().contains("原版备份"));
+        // An installed language, even an unrecorded one, must not disappear.
+        let status = inspect(&plugin_only, true);
+        assert_eq!(status.plugin, "deferred");
+        assert!(status.message.unwrap().contains("保留"));
+        preferences::update(&key, |intent: &mut Intent| {
+            intent.language = Some(Language {
+                version: version.into(),
+                locale: PackLocale::ZhCn,
+                brand: BrandTitleMode::English,
+                patch_config: false,
+                manifest: None,
+            });
+        })
+        .unwrap();
+        let both = fs::read(&key).unwrap();
+        let status = inspect(&plugin_only, false);
+        assert_eq!(status.plugin, "deferred");
+        assert!(status.message.unwrap().contains("保留"));
+        assert_eq!(fs::read(&key).unwrap(), both);
+        preferences::update(&key, |intent: &mut Intent| {
+            intent.language.as_mut().unwrap().version = "1.0.0".into();
+        })
+        .unwrap();
+        let earlier = fs::read(&key).unwrap();
+        let status = inspect(&blocked, false);
+        assert_eq!(status.localization, "deferred");
+        assert_eq!(status.plugin, "blocked");
+        assert_eq!(fs::read(&key).unwrap(), earlier);
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert_eq!(fs::read(&exe).unwrap(), launcher);
+        assert!(!coord.audit_store.log_path().exists());
+        assert!(!coord
+            .shared_state
+            .install_dir_for(&root)
+            .unwrap()
+            .1
+            .exists());
+
+        // Create a real, internally consistent local BackupSet via the WAL.
+        // Its archive and PE have their own genuine fixture hashes. Neither
+        // the version text nor a valid local backup is a pinned release.
+        let mut stock = AsarFixtureBuilder::new();
+        stock
+            .with_package_version("codex", version)
+            .add_text(".vite/build/main.js", "module.exports={};")
+            .add_text(".vite/build/preload.js", "module.exports={};");
+        let (stock_bytes, stock_header) = stock.build_bytes().unwrap();
+        fs::write(&archive, &stock_bytes).unwrap();
+        fs::write(
+            &exe,
+            build_synthetic_electron_exe(&[("app.asar", &stock_header)]),
+        )
+        .unwrap();
+        let mut patch =
+            asar_core::AsarPatchSpec::for_archive(&asar_core::open_header(&archive).unwrap());
+        patch.insert(
+            ".vite/build/cca-account-portal-install-v1.json",
+            marker.as_bytes().to_vec(),
+        );
+        patch.insert(
+            ".vite/build/cca-account-portal.cjs",
+            b"module.exports={};".to_vec(),
+        );
+        let verifier = coord.signature_verifier_for("codex");
+        let applied = coord
+            .execute_guarded_patch(
+                &target,
+                &patch,
+                None,
+                &[],
+                "fixture-old-sidebar",
+                "legacy fixture",
+                verifier.as_ref(),
+                &Processes(false),
+            )
+            .unwrap();
+        let baseline = coord.inspect_baseline(&target, verifier.as_ref()).unwrap();
+        assert_eq!(baseline.state, InstallBaselineState::PatchedByCca);
+        let backup = baseline.active_backup.unwrap();
+        assert_eq!(applied.backup_id, backup.backup_id);
+        assert_eq!(
+            backup
+                .files
+                .iter()
+                .find(|f| f.role == "primary_asar")
+                .unwrap()
+                .original_sha256,
+            tx_engine::sha256_hex(&stock_bytes)
+        );
+        let prior = (
+            fs::read(&archive).unwrap(),
+            fs::read(&exe).unwrap(),
+            fs::read(coord.audit_store.log_path()).unwrap(),
+        );
+        assert_eq!(inspect(&feed, false).plugin, "deferred");
+        assert_eq!(fs::read(&key).unwrap(), earlier);
+        assert_eq!(fs::read(&archive).unwrap(), prior.0);
+        assert_eq!(fs::read(&exe).unwrap(), prior.1);
+        assert_eq!(fs::read(coord.audit_store.log_path()).unwrap(), prior.2);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn signed_upgrade_recomposes_the_cached_custom_pack_and_portal_in_one_transaction() {
     let mut f = Fixture::new();
     f.localize();

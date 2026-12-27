@@ -46,6 +46,16 @@ pub(super) struct Intent {
     pub plugin: Option<Plugin>,
 }
 
+impl Intent {
+    pub(super) fn has_language_on(&self, version: &str) -> bool {
+        self.custom_language.as_deref() == Some(version)
+            || self
+                .language
+                .as_ref()
+                .is_some_and(|choice| choice.version == version)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CustomSnapshot {
     pub(super) sha256: String,
