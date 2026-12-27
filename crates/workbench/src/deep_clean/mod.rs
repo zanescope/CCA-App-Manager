@@ -1159,6 +1159,54 @@ impl OperationCoordinator {
         )
     }
 
+    // The native product anchor is only a journal identity. Never add it to
+    // the portable root collection, PathGuard allowlist or L1 deletion plan.
+    fn pending_native_uninstall(&self, app: TargetApp) -> Result<Option<String>, WorkbenchError> {
+        let name = app_name(app);
+        let anchor = self
+            .shared_state
+            .base_dir()
+            .join("native-products")
+            .join(name);
+        tx_engine::checked_path(&anchor)?;
+        let Some((pending, _)) =
+            installer::inspect_pending_uninstall_plan(&self.shared_state, &anchor)?
+        else {
+            return Ok(None);
+        };
+        let id = format!("{name}-native");
+        if pending.install_id != id
+            || pending.app_id != name
+            || pending.install_root != anchor
+            || pending.install_method != installer::InstallerKind::NativeInstaller
+        {
+            return Err(WorkbenchError::precondition(
+                "系统安装版的卸载记录与应用不符。",
+            ));
+        }
+        // Reuse the recovery-only policy, including the product id, record
+        // type, owned-path exclusions and current profile authorization.
+        let reviewed = self.preview_managed_uninstall(
+            &id,
+            &installer::UninstallSelection::default(),
+            &[],
+            &[],
+        )?;
+        if !reviewed.resuming_interrupted_tx || reviewed.plan_digest != pending.plan_digest {
+            return Err(WorkbenchError::precondition("系统安装版的卸载记录已变化。"));
+        }
+        Ok(Some(id))
+    }
+
+    fn require_no_native_uninstall(&self, app: TargetApp) -> Result<(), WorkbenchError> {
+        if self.pending_native_uninstall(app)?.is_some() {
+            return Err(WorkbenchError::precondition(
+                "系统安装版有中断的卸载记录，请先核对原计划。",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn preview_deep_clean_with_deps(
         &self,
         app: TargetApp,
@@ -1167,7 +1215,22 @@ impl OperationCoordinator {
         backend: &dyn SystemTraceBackend,
         probe: &dyn ProcessProbe,
     ) -> DeepCleanPlan {
-        build_deep_clean_plan_internal(app, selection, dirs, backend, probe).plan
+        let mut plan = build_deep_clean_plan_internal(app, selection, dirs, backend, probe).plan;
+        match self.pending_native_uninstall(app) {
+            Ok(None) => {}
+            Ok(Some(id)) => {
+                plan.interrupted_install_id = Some(id);
+                plan.blocking_reasons.get_or_insert_default().push(
+                    "系统安装版有中断的卸载记录，请先核对原计划。恢复时不会重新启动卸载程序。"
+                        .into(),
+                );
+            }
+            Err(_) => plan
+                .blocking_reasons
+                .get_or_insert_default()
+                .push("无法核对系统安装版的卸载记录，已停止清理并保留现场。".into()),
+        }
+        plan
     }
 
     /// Execute a previously reviewed `DeepCleanPlan`, verifying exact `plan_digest`, running-process
@@ -1212,6 +1275,7 @@ impl OperationCoordinator {
             ));
         }
 
+        self.require_no_native_uninstall(app)?;
         let preflight = build_deep_clean_plan_internal(app, selection, dirs, backend, probe);
         if let Some(blocked) = preflight.process_error {
             return Err(blocked);
@@ -1250,7 +1314,11 @@ impl OperationCoordinator {
             ));
         }
 
-        let lock_targets = || safety::lock_targets(self, dirs, &live.plan, &tx_id);
+        let lock_targets = || -> Result<_, WorkbenchError> {
+            let locks = safety::lock_targets(self, dirs, &live.plan, &tx_id)?;
+            self.require_no_native_uninstall(app)?;
+            Ok(locks)
+        };
         let mut held_locks = Some((lock, lock_targets()?));
         if let Some(err) = check_processes(app, dirs, probe, &live.plan.items).into_blocking_error()
         {

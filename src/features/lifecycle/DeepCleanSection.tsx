@@ -154,9 +154,18 @@ export function DeepCleanSection({
     return effectiveSelection.selectedL1Targets?.includes(normalizeBodyGroupId(groupId)) ?? false;
   };
   const selectedBodyCount = detectedBodies.filter((b) => isBodyGroupSelected(b.groupId)).length;
+  const recoveryId = activePlan?.interruptedInstallId;
+  const recoveryPlan = lifecycle.uninstallPlan;
+  const recoveryRecord = lifecycle.managedInstalls?.find((rec) => rec.installId === recoveryPlan?.installId);
+  const nativeRecovery = recoveryPlan?.installMethod === "native-installer";
   const hasInterruptedManagedUninstall = Boolean(
-    lifecycle.uninstallPlan?.resumingInterruptedTx &&
-      clientKeyForAppId(lifecycle.uninstallPlan.appId) === activeApp,
+    recoveryPlan?.resumingInterruptedTx && lifecycle.selectedUninstallId === recoveryPlan.installId &&
+      clientKeyForAppId(recoveryPlan.appId) === activeApp &&
+      (nativeRecovery
+        ? recoveryPlan.appId === activeApp && recoveryId === `${activeApp}-native` &&
+          recoveryId === recoveryPlan.installId &&
+          (!recoveryRecord || (recoveryRecord.installMethod === "native-installer" && recoveryRecord.appId === activeApp))
+        : recoveryRecord?.installMethod !== "native-installer"),
   );
 
   const toggleBody = (groupId: string, checked: boolean, preview: boolean) => {
@@ -491,7 +500,7 @@ export function DeepCleanSection({
           blocked={blocked}
           missingBody={missingBody}
           hasRunningProcesses={hasRunningProcesses}
-          hasInterruptedManagedUninstall={hasInterruptedManagedUninstall}
+          hasInterruptedManagedUninstall={hasInterruptedManagedUninstall && recoveryId === recoveryPlan?.installId}
           uninstallPreviewLoading={lifecycle.uninstallPreviewLoading}
           closeError={closeError}
           canConfirm={canConfirm}
@@ -515,6 +524,11 @@ export function DeepCleanSection({
             await handleExecuteDeepClean?.();
           }}
         />
+        {recoveryId && lifecycle.selectedUninstallId === recoveryId && lifecycle.uninstallPreviewError && (
+          <div className="banner mt-sm" data-level="error" role="alert">
+            未能载入原卸载计划。请核对提示后再次查看，或重新扫描。
+          </div>
+        )}
         {hasInterruptedManagedUninstall && (
           <div className="clean-portable-section" aria-label={`${activeAppName} 中断卸载恢复`}>
             <ManagedUninstallSection
@@ -523,8 +537,11 @@ export function DeepCleanSection({
               filterAppId={activeApp}
               embedded
               hideWhenEmpty
-              sectionTitle={`${activeAppName} 便携副本卸载恢复`}
-              sectionHint="检测到上次便携副本卸载未完成，可在此继续恢复"
+              nativeRecoveryId={nativeRecovery ? recoveryId : undefined}
+              sectionTitle={`${activeAppName} ${nativeRecovery ? "系统安装版" : "便携副本"}卸载恢复`}
+              sectionHint={nativeRecovery
+                ? "仅核对系统卸载结果并完成原计划，不会再次启动卸载程序。"
+                : "检测到上次便携副本卸载未完成，可在此继续恢复"}
             />
           </div>
         )}

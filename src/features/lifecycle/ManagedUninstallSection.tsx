@@ -14,6 +14,7 @@ export interface ManagedUninstallSectionProps {
   hideWhenEmpty?: boolean;
   sectionTitle?: string;
   sectionHint?: string;
+  nativeRecoveryId?: string;
 }
 
 const TIER_LABELS: Record<UninstallTier, string> = {
@@ -31,6 +32,7 @@ export function ManagedUninstallSection({
   hideWhenEmpty = false,
   sectionTitle,
   sectionHint,
+  nativeRecoveryId,
 }: ManagedUninstallSectionProps) {
   const {
     managedInstalls = [],
@@ -60,7 +62,13 @@ export function ManagedUninstallSection({
 
   const mac = lifecycle.scan?.os === "macos" || lifecycle.scan?.os === "darwin";
   const filterKey = filterAppId ? clientKeyForAppId(filterAppId) : null;
-  const visibleInstalls = managedInstalls.filter((rec) => {
+  const nativeRecovery = Boolean(
+    embedded && filterAppId && nativeRecoveryId === `${filterAppId}-native` &&
+      nativeRecoveryId === selectedUninstallId && uninstallPlan?.installId === nativeRecoveryId &&
+      uninstallPlan.appId === filterAppId && uninstallPlan.installMethod === "native-installer" &&
+      uninstallPlan.resumingInterruptedTx,
+  );
+  const visibleInstalls = nativeRecovery ? [] : managedInstalls.filter((rec) => {
     if (filterAppId) {
       const matches = filterKey
         ? clientKeyForAppId(rec.appId) === filterKey
@@ -71,8 +79,8 @@ export function ManagedUninstallSection({
   });
 
   const showActivePreview = Boolean(
-    selectedUninstallId &&
-      ((!filterAppId && !mac && !selectedInstallRecord) || visibleInstalls.some((rec) => rec.installId === selectedUninstallId)),
+    nativeRecovery || (selectedUninstallId && uninstallPlan?.installMethod !== "native-installer" &&
+      ((!filterAppId && !mac && !selectedInstallRecord) || visibleInstalls.some((rec) => rec.installId === selectedUninstallId))),
   );
 
   if (hideWhenEmpty && visibleInstalls.length === 0 && !showActivePreview) {
@@ -99,7 +107,7 @@ export function ManagedUninstallSection({
         </div>
       )}
 
-      {visibleInstalls.length === 0 ? (
+      {nativeRecovery ? null : visibleInstalls.length === 0 ? (
         <p className="inline-tip m-0">{mac ? "请在“卸载与清理”中按应用副本移到废纸篓。无法核实的应用请在 Finder 中处理。" : "当前没有由本工具管理的便携副本安装记录。系统安装版请在“卸载与清理”中选择对应的安装目录。"}</p>
       ) : (
         <div className="stack-xs">
@@ -240,11 +248,15 @@ export function ManagedUninstallSection({
                       <tr key={`${item.tier}-${item.path}`}>
                         <td>
                           <span className={`status-badge ${item.willRemove ? "status-danger" : "status-ok"}`}>
-                            {item.willRemove ? (uninstallPlan.filesAlreadyDeleted ? "已移除" : "移除") : "保留"}
+                            {nativeRecovery && item.tier === "l1-app-body"
+                              ? "核验"
+                              : item.willRemove ? (uninstallPlan.filesAlreadyDeleted ? "已移除" : "移除") : "保留"}
                           </span>
                         </td>
-                        <td>{TIER_LABELS[item.tier]}</td>
-                        <td className="mono">{maskUrlOrPathField(cleanDisplayPath(item.path), privacyMode)}</td>
+                        <td>{nativeRecovery && item.tier === "l1-app-body" ? "系统安装登记" : TIER_LABELS[item.tier]}</td>
+                        <td className="mono">{nativeRecovery && item.tier === "l1-app-body"
+                          ? "由系统卸载程序处理"
+                          : maskUrlOrPathField(cleanDisplayPath(item.path), privacyMode)}</td>
                         <td className="mono">{formatBytes(item.bytes)}</td>
                       </tr>
                     ))}
@@ -274,7 +286,7 @@ export function ManagedUninstallSection({
             <BusyButton
               busyKey="ExecuteUninstall"
               className={`btn ${uninstallSelection.includeL4UserData ? "btn-danger" : "btn-primary"}`}
-              disabled={!canConfirmUninstall}
+              disabled={!canConfirmUninstall || activeUninstallBusy}
               onAction={() => handleExecuteUninstall()}
             >
               {activeUninstallBusy

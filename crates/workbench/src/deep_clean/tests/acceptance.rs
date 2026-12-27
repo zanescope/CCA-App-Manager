@@ -346,6 +346,163 @@ fn launcher_recognition_requires_the_pair_and_an_owned_target() {
 }
 
 #[test]
+fn native_pending_uninstall_is_discoverable_without_authorizing_the_product_anchor() {
+    struct Wizard {
+        launched: std::cell::Cell<bool>,
+        uncertain: bool,
+    }
+    impl installer::NativeInstallerDriver for Wizard {
+        fn query_installed_version(&self, id: &str) -> installer::Result<Option<String>> {
+            assert_eq!(id, "claude");
+            if !self.launched.get() {
+                return Ok(Some("1.0.0".into()));
+            }
+            if self.uncertain {
+                return Err(installer::InstallerError::PreconditionFailed(
+                    "uncertain".into(),
+                ));
+            }
+            Ok(None)
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<installer::NativeExecOutcome> {
+            panic!("preview cannot install")
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<installer::NativeExecOutcome> {
+            assert!(!self.launched.replace(true));
+            Ok(installer::NativeExecOutcome::Succeeded)
+        }
+    }
+    for uncertain in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let coord = coordinator(&base);
+        let dirs = make_host_dirs(&base);
+        let backend = FakeBackend::default();
+        let probe = StaticProbe(vec![]);
+        let cache = dirs
+            .roaming_app_data
+            .as_ref()
+            .unwrap()
+            .join("Claude/Cache/entry");
+        seed(&cache, b"keep");
+        let app = TargetApp::Claude;
+        let root = coord.shared_state.base_dir().join("native-products/claude");
+        let record = installer::ManagedInstallRecord {
+            install_id: "claude-native".into(),
+            app_id: "claude".into(),
+            kind: installer::CatalogAppKind::Desktop,
+            scope: "user".into(),
+            install_method: installer::InstallerKind::NativeInstaller,
+            version: "1.0.0".into(),
+            artifact_sha256: sha256_hex(b"fixture"),
+            install_root: root.clone(),
+            binary_path: None,
+            system_product_id: Some("claude".into()),
+            owned_shortcuts: vec![],
+            owned_path_entries: vec![],
+            provenance: installer::ManifestProvenance::UserSuppliedLocal {
+                source_path: base.join("fixture"),
+                manifest_sha256: sha256_hex(b"fixture"),
+            },
+            installed_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        installer::upsert_managed_install(&coord.shared_state, record.clone()).unwrap();
+        let preview =
+            |app| coord.preview_deep_clean_with_deps(app, &selection(), &dirs, &backend, &probe);
+        let clean = preview(app);
+        assert!(clean.interrupted_install_id.is_none());
+        assert!(clean.items.iter().any(|i| i.will_remove));
+        let tiers = installer::UninstallSelection::default();
+        assert!(coord
+            .preview_managed_uninstall(&record.install_id, &tiers, &[], &[])
+            .is_err());
+        let managed =
+            installer::build_uninstall_plan(&coord.shared_state, &record, &tiers, &[], &[])
+                .unwrap();
+        let wizard = Wizard {
+            launched: false.into(),
+            uncertain,
+        };
+        assert!(installer::execute_uninstall_plan_with_fault(
+            &coord.shared_state,
+            &managed,
+            &tiers,
+            None,
+            Some(&wizard),
+            "native-interrupted",
+            "test",
+            &coord.audit_store,
+            installer::UninstallFault::BeforeDeleteAfterJournal,
+        )
+        .is_err());
+        assert!(wizard.launched.get());
+        let marker = coord
+            .shared_state
+            .install_dir_for(&root)
+            .unwrap()
+            .1
+            .join("uninstall-tx.json");
+        let raw = fs::read(&marker).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json.get("pendingNativeUninstall").is_some(), uncertain);
+        let snapshot = || asar_core::fixture::snapshot_dir_sha256(&base, false).unwrap();
+        let before = snapshot();
+        let plan = preview(app);
+        assert_eq!(
+            plan.interrupted_install_id.as_deref(),
+            Some("claude-native")
+        );
+        assert!(plan.blocking_reasons.is_some());
+        assert!(plan
+            .items
+            .iter()
+            .all(|item| Path::new(&item.target) != root));
+        assert!(preview(TargetApp::Codex).interrupted_install_id.is_none());
+        assert!(
+            coord
+                .preview_managed_uninstall(&record.install_id, &tiers, &[], &[])
+                .unwrap()
+                .resuming_interrupted_tx
+        );
+        assert_eq!(snapshot(), before);
+        assert!(coord.path_guard.validate_allowed(&root).is_err());
+        assert!(coord
+            .execute_deep_clean_with_deps(
+                app,
+                &clean.plan_digest,
+                &selection(),
+                &dirs,
+                &backend,
+                &probe
+            )
+            .is_err());
+        assert_eq!(fs::read(&cache).unwrap(), b"keep");
+        assert_eq!(fs::read(&marker).unwrap(), raw);
+        assert!(backend.ran_uninstallers.lock().unwrap().is_empty());
+        fs::write(&marker, b"{}").unwrap();
+        let malformed = preview(app);
+        assert!(malformed.interrupted_install_id.is_none());
+        assert!(malformed.blocking_reasons.is_some());
+        assert_eq!(fs::read(&marker).unwrap(), b"{}");
+        fs::write(&marker, &raw).unwrap();
+        let mut foreign = record.clone();
+        foreign.scope = "other".into();
+        foreign.kind = installer::CatalogAppKind::Cli;
+        installer::remove_managed_install(&coord.shared_state, &record.install_id).unwrap();
+        installer::upsert_managed_install(&coord.shared_state, foreign).unwrap();
+        let rejected = preview(app);
+        assert!(rejected.interrupted_install_id.is_none() && rejected.blocking_reasons.is_some());
+        assert!(coord.path_guard.validate_allowed(&root).is_err());
+    }
+}
+
+#[test]
 fn interrupted_managed_plan_blocks_cleanup_after_program_files_disappear() {
     let tmp = tempfile::tempdir().unwrap();
     let coord = coordinator(tmp.path());

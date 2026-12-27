@@ -366,6 +366,17 @@ pub(crate) fn has_unfinished_uninstall_tx(
     }
     let (jrn, _) = UninstallTxJournal::decode(&fs::read(tx_engine::checked_path(&marker)?)?)?;
     if jrn.is_fully_completed() {
+        // A completed native receipt may still own its registration if the
+        // process stopped between the post-hook checkpoint and unregistering.
+        if jrn.original_plan.install_method == InstallerKind::NativeInstaller {
+            let parent = state_dir.parent().ok_or_else(|| {
+                InstallerError::UnsafePath("无法核对原生卸载的共享状态目录。".into())
+            })?;
+            let shared = SharedStateRoot::with_base_dir(parent.to_owned());
+            if get_managed_install(&shared, &jrn.install_id)?.is_some() {
+                return Ok(true);
+            }
+        }
         before_cleanup()?;
         retry_transient_fs(|| fs::remove_file(&marker))?;
         return Ok(false);
@@ -387,7 +398,10 @@ pub fn inspect_pending_uninstall_plan(
     }
     let (jrn, _) = UninstallTxJournal::decode(&fs::read(tx_engine::checked_path(&marker)?)?)?;
     jrn.validate_replay(shared, install_root)?;
-    if jrn.is_fully_completed() {
+    if jrn.is_fully_completed()
+        && (jrn.original_plan.install_method != InstallerKind::NativeInstaller
+            || get_managed_install(shared, &jrn.install_id)?.is_none())
+    {
         return Ok(None);
     }
     let mut plan = jrn.original_plan;
@@ -1149,6 +1163,18 @@ pub fn execute_uninstall_plan_with_shared_hook(
             }
             existing.validate_replay(shared, lock.install_root())?;
             if existing.is_fully_completed() {
+                if existing.original_plan.install_method == InstallerKind::NativeInstaller
+                    && (!plan.resuming_interrupted_tx
+                        || !plan.files_already_deleted
+                        || plan.plan_digest != existing.plan_digest
+                        || compute_plan_digest(plan)? != existing.plan_digest
+                        || !selection.same_tiers(&existing.selection)
+                        || get_managed_install(shared, &existing.install_id)?.is_none())
+                {
+                    return Err(InstallerError::PreconditionFailed(
+                        "原生卸载登记或确认范围已变化，请重新扫描。".into(),
+                    ));
+                }
                 let _ = remove_managed_install(shared, &existing.install_id)?;
                 let _ = retry_transient_fs(|| fs::remove_file(&marker));
                 return Ok(UninstallExecutionReport {

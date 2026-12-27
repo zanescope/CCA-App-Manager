@@ -1360,6 +1360,128 @@ fn intact_native_payload_can_retire_an_unstarted_or_cancelled_handoff_without_de
 }
 
 #[test]
+fn native_completion_retries_only_the_bound_registration_after_post_hook() {
+    struct Driver(std::cell::Cell<bool>);
+    impl NativeInstallerDriver for Driver {
+        fn query_installed_version(&self, product: &str) -> installer::Result<Option<String>> {
+            assert_eq!(product, "demo");
+            Ok((!self.0.get()).then(|| "1.0".to_owned()))
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            panic!("a cleanup receipt cannot authorize installation")
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+            assert!(!self.0.replace(true));
+            Ok(NativeExecOutcome::Succeeded)
+        }
+    }
+    let dir = fresh_temp_dir("native-post-hook");
+    let (shared, mut record) = managed_uninstall_fixture(&dir);
+    installer::remove_managed_install(&shared, &record.install_id).unwrap();
+    record.install_root = shared.base_dir().join("native-products/demo");
+    record.install_method = InstallerKind::NativeInstaller;
+    record.system_product_id = Some("demo".into());
+    installer::upsert_managed_install(&shared, record.clone()).unwrap();
+    let selection = UninstallSelection {
+        include_l3_caches: true,
+        ..Default::default()
+    };
+    let cache = dir.join("cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("entry"), b"original").unwrap();
+    let preview = || {
+        build_uninstall_plan(
+            &shared,
+            &record,
+            &selection,
+            std::slice::from_ref(&cache),
+            &[],
+        )
+        .unwrap()
+    };
+    let driver = Driver(false.into());
+    let audit = MemoryAuditSink::new();
+    let calls = std::cell::Cell::new(0);
+    let run = |plan: &installer::UninstallPlan, fault| {
+        installer::execute_uninstall_plan_with_hooks(
+            &shared,
+            plan,
+            &selection,
+            None,
+            Some(&driver),
+            "native-finalize",
+            "test",
+            &audit,
+            Some(&|| {
+                assert_eq!(calls.get(), 0);
+                Ok(())
+            }),
+            Some(&|| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            }),
+            fault,
+        )
+    };
+    let original = preview();
+    assert!(run(
+        &original,
+        UninstallFault::AfterRecordRemovalBeforeMarkerCleanup
+    )
+    .is_err());
+    let marker = shared
+        .install_dir_for(&record.install_root)
+        .unwrap()
+        .1
+        .join("uninstall-tx.json");
+    let completed = fs::read(&marker).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(driver.0.get());
+    assert!(get_managed_install(&shared, &record.install_id)
+        .unwrap()
+        .is_none());
+    assert!(
+        installer::inspect_pending_uninstall_plan(&shared, &record.install_root)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(&marker).unwrap(), completed);
+    // Recreate the immediately preceding crash boundary: all four flags
+    // were durable while the original managed record was still present.
+    installer::upsert_managed_install(&shared, record.clone()).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("entry"), b"new after completion").unwrap();
+    let resumed = preview();
+    assert!(resumed.resuming_interrupted_tx && resumed.files_already_deleted);
+    assert_eq!(resumed.plan_digest, original.plan_digest);
+    assert_eq!(fs::read(&marker).unwrap(), completed);
+    let mut stale = resumed.clone();
+    stale.plan_digest = "0".repeat(64);
+    assert!(run(&stale, UninstallFault::None).is_err());
+    assert!(get_managed_install(&shared, &record.install_id)
+        .unwrap()
+        .is_some());
+    assert_eq!(fs::read(&marker).unwrap(), completed);
+    run(&resumed, UninstallFault::None).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(audit.snapshot().len(), 1);
+    assert_eq!(
+        fs::read(cache.join("entry")).unwrap(),
+        b"new after completion"
+    );
+    assert!(!marker.exists());
+    assert!(get_managed_install(&shared, &record.install_id)
+        .unwrap()
+        .is_none());
+    assert!(run(&resumed, UninstallFault::None).is_err());
+}
+
+#[test]
 fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_second_launch() {
     struct Wizard {
         present: std::cell::Cell<bool>,
