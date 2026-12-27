@@ -344,7 +344,16 @@ impl SessionPlan {
     }
 
     fn can_sync(&self) -> bool {
-        self.source.iter().any(|b| b.public.sessions != 0) && !self.target.is_empty()
+        // A recognized source bucket may contain only scheduled tasks. In
+        // that case no index is copied, but the selected destination still
+        // owns transcripts whose signatures belong to the previous route.
+        !self.source.is_empty()
+            && !self.target.is_empty()
+            && self
+                .source
+                .iter()
+                .chain(&self.target)
+                .any(|b| b.public.sessions != 0)
     }
 
     pub fn preview(&self) -> Option<ClaudeSessionPreview> {
@@ -648,6 +657,94 @@ mod tests {
                 .fingerprint()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn destination_only_sessions_keep_signature_cleanup_scoped_to_the_selected_bucket() {
+        for to_provider in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let first = root.join("Claude");
+            let third = root.join("Claude-3p");
+            let (source, target) = if to_provider {
+                (&first, &third)
+            } else {
+                (&third, &first)
+            };
+            let cli = root.join(".claude");
+            let project = cli.join("projects").join("demo");
+            fs::create_dir_all(&project).unwrap();
+            let bucket = |root: &Path, number: u32| {
+                root.join("claude-code-sessions")
+                    .join("28d92e8d-e9e5-4b3c-8308-60d4b2c7543e")
+                    .join(format!("00000000-0000-4000-8000-{number:012}"))
+            };
+            let signed = concat!(
+                r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"thinking","thinking":"x","signature":"sig1"},{"type":"text","text":"kept"}]}}"#,
+                "\n"
+            );
+            let target_session = |number: u32| {
+                let dir = bucket(target, number);
+                fs::create_dir_all(&dir).unwrap();
+                let id = format!("local_{number:08}");
+                let cli_id = format!("target-{number}");
+                fs::write(
+                    dir.join(format!("{id}.json")),
+                    json!({
+                        "sessionId":id,"cliSessionId":cli_id,"lastActivityAt":number
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let path = project.join(format!("{cli_id}.jsonl"));
+                fs::write(&path, signed).unwrap();
+                path
+            };
+            let one = target_session(1);
+            let inspect = || SessionPlan::inspect(&first, &third, to_provider).unwrap();
+            assert!(inspect().choose(None).unwrap().is_none());
+            assert_eq!(fs::read_to_string(&one).unwrap(), signed);
+            let origin = bucket(source, 3);
+            fs::create_dir_all(&origin).unwrap();
+            fs::write(origin.join("scheduled-tasks.json"), "{}").unwrap();
+            let report = sync_claude_desktop_code_sessions(
+                &first,
+                &third,
+                &cli,
+                to_provider,
+                "single-destination",
+            )
+            .unwrap();
+            assert_eq!(report.synced_sessions, 0);
+            assert_eq!(report.sanitized_files, 1);
+            let text = fs::read_to_string(&one).unwrap();
+            assert!(text.contains("kept") && !text.contains("sig1"));
+
+            fs::write(&one, signed).unwrap();
+            let two = target_session(2);
+            let plan = inspect();
+            assert!(plan.choose(None).is_err());
+            let preview = plan.preview().unwrap();
+            let dest = preview
+                .target
+                .iter()
+                .find(|row| row.last_activity_ms == 2)
+                .unwrap();
+            let selected = plan
+                .choose(Some((&preview.source[0].token, &dest.token)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                selected
+                    .execute(&cli, "selected-destination")
+                    .unwrap()
+                    .sanitized_files,
+                1
+            );
+            assert_eq!(fs::read_to_string(&one).unwrap(), signed);
+            assert!(!fs::read_to_string(two).unwrap().contains("sig1"));
+            assert_eq!(fs::read_dir(&origin).unwrap().count(), 1);
+        }
     }
 
     #[test]
