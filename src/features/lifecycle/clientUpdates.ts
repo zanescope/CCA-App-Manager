@@ -400,12 +400,16 @@ function compareRevision(a: CatalogArtifactSummary, b: CatalogArtifactSummary) {
     compareVersions(b.packageVersion, a.packageVersion) || 0;
 }
 
-// Use the same two passes as release_history::project and desktop-history:
-// sort labels once with a group-wide rule, then replace only the slots whose
-// application version was explicitly supplied. A shell is never an app.
+// Use the same ordering as release_history::project and desktop-history.
+// Proven applications occupy the first slots. Package-only entries and
+// legacy labels can fill remaining slots without moving a known release.
 export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
   if (entries[0]?.kind !== "desktop") return entries;
-  const rows = entries.filter(stableCatalogEntry);
+  const stable = entries.filter(stableCatalogEntry);
+  const known = stable.filter(item => item.appVersion)
+    .sort((a, b) => compareVersions(b.appVersion, a.appVersion) || compareRevision(a, b));
+  const rows = stable.filter(item => !item.appVersion);
+  const byPackage = rows.every(item => item.packageVersion);
   const schemes = new Map<string, Set<number>>();
   const days = new Map<CatalogArtifactSummary, string>();
   for (const item of rows) {
@@ -418,17 +422,13 @@ export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
     }
   }
   rows.sort((a, b) => {
+    if (byPackage) return compareRevision(a, b) || compareVersions(b.version, a.version) || 0;
     const day = days.get(a)!;
     if (day === days.get(b) && schemes.get(day)?.size === 2) return 0;
     return compareVersions(b.version, a.version) ?? 0;
   });
-  if (rows.every(item => item.packageVersion)) rows.sort(compareRevision);
-  const known = rows.filter(item => item.appVersion)
-    .sort((a, b) => compareVersions(b.appVersion, a.appVersion) || compareRevision(a, b));
-  let index = 0;
   const result: CatalogArtifactSummary[] = [];
-  for (const row of rows) {
-    const item = row.appVersion ? known[index++] : row;
+  for (const item of [...known, ...rows]) {
     if (result.some(other => (item.sha256 && other.sha256?.toLowerCase() === item.sha256.toLowerCase()) ||
       compareVersions(other.version, item.version) === 0 ||
       compareVersions(other.appVersion, item.appVersion) === 0)) continue;
@@ -471,7 +471,7 @@ export function selectClientCatalogEntry(
     candidates = candidates.filter(entry => entry.actions?.store);
   }
   const releases = visibleCatalogReleases(candidates);
-  return releases.find(item => item.appVersion) ?? releases[0] ?? null;
+  return releases[0] ?? null;
 }
 
 export function normalizePathForCompare(raw: string | null | undefined): string {

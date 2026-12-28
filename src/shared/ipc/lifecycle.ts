@@ -290,6 +290,10 @@ export function listDowngradeSnapshots(app: TargetApp): Promise<DowngradeSnapsho
   return invokeCommand("list_downgrade_snapshots", { app });
 }
 
+export function deleteDowngradeSnapshot(app: TargetApp, snapshotId: string, confirmed: boolean): Promise<null> {
+  return invokeCommand("delete_downgrade_snapshot", { app, snapshotId, confirmed });
+}
+
 export function previewDowngradeRestore(app: TargetApp, snapshotId: string): Promise<DowngradeSnapshotPreview> {
   return invokeCommand("preview_downgrade_restore", { app, snapshotId });
 }

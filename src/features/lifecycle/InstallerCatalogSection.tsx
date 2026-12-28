@@ -1,10 +1,10 @@
 import { LastChecked } from "./LastChecked";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BusyButton, useBusyAction } from "../../shared/BusyButton";
-import type { CatalogArtifactSummary } from "../../shared/ipc";
+import { getCatalogReplacement, type CatalogArtifactSummary, type ReplacementStatus } from "../../shared/ipc";
 import { ModalDialog } from "../../ui/ModalDialog";
 import { Select } from "../../ui/Select";
-import { CLIENT_DISPLAY_NAMES, type ClientKey } from "../localization/clientMetadata";
+import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER, type ClientKey } from "../localization/clientMetadata";
 import {
   SUPPORTED_CATALOG_PLATFORMS,
   buildDefaultDownloadSources,
@@ -49,7 +49,7 @@ function catalogRank(id: string) {
   return rank < 0 ? APP_ORDER.length : rank;
 }
 
-export function useInstallerVersionDialog(lifecycle: LifecycleController | undefined, privacyMode: boolean) {
+export function useInstallerVersionDialog(lifecycle: LifecycleController | undefined, privacyMode: boolean, focused?: ClientKey) {
   const [target, setTarget] = useState<VersionTarget | null>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const catalogFetch = useBusyAction("catalog:Fetch");
@@ -69,13 +69,34 @@ export function useInstallerVersionDialog(lifecycle: LifecycleController | undef
 
   const close = () => setTarget(null);
   const setPickerOpen = lifecycle?.setVersionPickerOpen;
-  const visible = Boolean(target && lifecycle && !lifecycle.runningProcessPrompt);
+  const [handoff, setHandoff] = useState<ReplacementStatus | null>(null);
+  const ready = Boolean(lifecycle?.runReplacement);
+  useEffect(() => {
+    let current = true;
+    setHandoff(null);
+    if (focused && !target && ready) {
+      void getCatalogReplacement(focused)?.then(value => {
+        if (current && value?.app === focused) setHandoff(value);
+      }).catch(() => {
+        // The version dialog offers a retry and reports the read error.
+      });
+    }
+    return () => { current = false; };
+  }, [target, ready, focused, lifecycle?.scan]);
+  const reminder = !target && handoff && handoff.app === focused && (
+    <div className="banner row-between" role="status">
+      <span>{CLIENT_DISPLAY_NAMES[focused]} 正等待安装后的启动确认。</span>
+      <button type="button" className="btn btn-sm" onClick={() => setTarget({client: focused})}>核对安装结果</button>
+    </div>
+  );
+  const prompt = lifecycle?.runningProcessPrompt;
+  const visible = Boolean(target && lifecycle && (!prompt || prompt.busyKey?.startsWith("catalog:Recheck:")));
   useLayoutEffect(() => {
     if (!visible || !setPickerOpen) return;
     setPickerOpen(true);
     return () => setPickerOpen(false);
   }, [visible, setPickerOpen]);
-  const versionDialog = target && lifecycle && !lifecycle.runningProcessPrompt && (
+  const versionDialog = target && lifecycle && visible && (
     <ModalDialog
       title={("client" in target ? CLIENT_DISPLAY_NAMES[target.client] : target.name) + " · 版本选择"}
       className="installer-version-dialog"
@@ -92,7 +113,24 @@ export function useInstallerVersionDialog(lifecycle: LifecycleController | undef
       />
     </ModalDialog>
   );
-  return { openVersionPicker, openFromMenu, menuTrigger, versionDialog };
+  return { openVersionPicker, openFromMenu, menuTrigger, versionDialog, reminder };
+}
+
+function LocalRecovery({ lifecycle, filterAppId }: Pick<InstallerCatalogSectionProps, "lifecycle" | "filterAppId">) {
+  const [chosen, setChosen] = useState<ClientKey>();
+  const fixed = filterAppId ? clientKeyForAppId(filterAppId) : null;
+  const app = fixed ?? chosen ?? CLIENT_ORDER.find(client => lifecycle.scan?.[client]?.detected) ?? "claude";
+  const flow = useCatalogReplacement(app, lifecycle);
+  if (!flow.enabled) return null;
+  return <section aria-label="本机安装与回退" className="stack-sm">
+    <div className="row-between">
+      <strong className="extension-title">本机安装与回退</strong>
+      {!fixed && <Select ariaLabel="选择本机恢复客户端" size="sm" value={app} disabled={flow.busy}
+        options={CLIENT_ORDER.map(client => ({value:client, label:CLIENT_DISPLAY_NAMES[client]}))}
+        onChange={next => { if (CLIENT_ORDER.includes(next as ClientKey)) setChosen(next as ClientKey); }} />}
+    </div>
+    <CatalogReplacementPanel flow={flow} />
+  </section>;
 }
 
 export function InstallerCatalogSection(props: InstallerCatalogSectionProps) {
@@ -100,6 +138,7 @@ export function InstallerCatalogSection(props: InstallerCatalogSectionProps) {
   return (
     <>
       <CatalogContent {...props} onChooseVersion={openVersionPicker} />
+      {!versionDialog && <LocalRecovery lifecycle={props.lifecycle} filterAppId={props.filterAppId} />}
       {versionDialog}
     </>
   );
@@ -194,7 +233,7 @@ function CatalogContent({
       else groups.set(app.id, [app]);
     }
     return [...groups.values()]
-      .map(entries => entries.sort(compareCatalogReleases))
+      .map(entries => entries[0].kind === "desktop" ? entries : entries.sort(compareCatalogReleases))
       .sort(([a], [b]) => catalogRank(a.id) - catalogRank(b.id) || a.id.localeCompare(b.id));
   }, [fetchedCatalog, selectedPlatform, filterAppId, picker]);
 

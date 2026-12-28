@@ -218,3 +218,42 @@ test("Claude runtime waits for an active, consistent physical version row", asyn
   await render({ ...family, clientVersions: [row] });
   expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
 });
+
+test("runtime privacy masks path, host and diagnostic detail on an already open dialog", async () => {
+  const show = privacyMode => act(async () => root.render(<ClaudeRuntimeDialog open busy={false}
+    privacyMode={privacyMode} onClose={() => {}} onRun={vi.fn()}
+    lastNotice={"组件准备失败\\nD:/Users/fixture-private/local.json https://private.example.invalid/get"} />));
+  await show(false);
+  expect(container.textContent).toContain("fixture-private");
+  await show(true);
+  expect(container.textContent).not.toContain("fixture-private");
+  expect(container.textContent).not.toContain("private.example.invalid");
+});
+
+function runtimeInstance(id, version) {
+  const installRoot = "C:/private/" + id;
+  const item = { app: "claude", installKind: "portable", active: true, track: "store", installRoot,
+    instanceId: id.repeat(64), evidence: "known", appSource: "asar", appVersion: version };
+  return {os:"windows", claude:{...item,detected:true,appAsarPath: installRoot+"/resources/app.asar"},
+    claudeInstallOptions:[item], clientVersions:[item]};
+}
+
+test("runtime expectation survives closing the manager and cannot follow another physical copy", async () => {
+  await render(runtimeInstance("a","1.0.0"));
+  await act(async () => runtime.afterInstall("2.0.0", true));
+  await act(async () => root.render(null));
+  await render(runtimeInstance("b","3.0.0"));
+  expect(prepareClaudeRuntime).not.toHaveBeenCalled();
+  await render(runtimeInstance("a","2.0.0"));
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+  await render(runtimeInstance("b","4.0.0"));
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+  expect(JSON.stringify(localStorage)).not.toContain("C:/private/");
+});
+
+test("runtime preparation on one copy never schedules a coexisting copy", async () => {
+  await render(runtimeInstance("a","1.0.0"));
+  await act(async () => runtime.handleClaudeRuntime());
+  await render(runtimeInstance("b","3.0.0"));
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+});

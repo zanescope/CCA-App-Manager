@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { useWorkbench } from "../../src/app/useWorkbench";
 import { ClaudeTrackNotice } from "../../src/features/localization/ClaudeTrackNotice";
+import { useLocalization } from "../../src/features/localization/useLocalization";
 import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
 import { clientInstallations } from "../../src/features/lifecycle/clientUpdates";
 import { localizationTarget } from "../../src/features/localization/clientMetadata";
@@ -96,6 +97,55 @@ async function openClient(client) {
   expect(control.querySelector('button[aria-pressed="true"]').title).not.toContain("D:/User");
   expect(container.querySelector(".step-stack").contains(control)).toBe(false);
 }
+
+test("Linux Antigravity selects a physical user tree without Windows protocol registration", async () => {
+  const options = [
+    ["linux-opt", "系统目录（opt）", "/opt/Antigravity"],
+    ["linux-system", "系统目录（share）", "/usr/share/antigravity"],
+    ["linux-user-opt", "用户目录（opt）", "/home/fixture/.local/opt/Antigravity"],
+    ["linux-user", "用户目录（share）", "/home/fixture/.local/share/Antigravity"],
+  ].map(([track, label, installRoot], index) => ({
+    track, label, installRoot, installKind: "linux-portable", active: index === 0, appVersion: "2.4",
+  }));
+  const linux = {
+    ...initial, os: "linux", antigravityInstallOptions: options,
+    antigravity: { ...options[0], detected: true, notes: [] },
+    antigravityProtocolStatus: { msixProtocolPresent: true },
+  };
+  ipc.scanAllApps.mockResolvedValue(linux);
+  await act(async () => workbench.lifecycle.refreshAll());
+  await act(async () => root.render(<BusyProvider><Harness client="antigravity" /></BusyProvider>));
+  const pills = [...container.querySelectorAll(".claude-track-pill")];
+  expect(pills).toHaveLength(4);
+  expect(pills[0].disabled).toBe(true);
+  expect(pills[2].title).not.toContain("fixture");
+  expect(container.querySelector(".claude-track-proto-btn")).toBeNull();
+  ipc.syncClientProtocolHandler.mockResolvedValue({ guidance: "已选择用户目录" });
+  await click(pills[2]);
+  expect(ipc.syncClientProtocolHandler).toHaveBeenCalledExactlyOnceWith("antigravity", "linux-user-opt", false);
+  expect(ipc.configureClaudeProtocolHandler).not.toHaveBeenCalled();
+});
+
+test.each(["18.35363.2", undefined])("Claude clone localization notices use verified release %s and never use the four-part identity", async applicationVersion => {
+  let actions;
+  const notice = vi.fn();
+  function Localize() {
+    actions = useLocalization({ onStatus: notice, refreshAll: vi.fn() });
+    return null;
+  }
+  await act(async () => root.render(<BusyProvider><Localize /></BusyProvider>));
+  ipc.prepareClaudePortableCopy.mockResolvedValue({
+    primaryAsarPath: "portable/app.asar", appVersion: "18.35363.2.0", applicationVersion,
+    destRoot: "C:/fixture-portable",
+  });
+  ipc.localizeClaude.mockResolvedValue({ totalStats: { replacedCount: 3 } });
+  await act(async () => actions.handleOneClickLocalizeMsixClaude("C:/fixture-store"));
+  const message = notice.mock.lastCall[0];
+  expect(message).not.toContain("18.35363.2.0");
+  expect(message).toContain("替换 3 处");
+  if (applicationVersion) expect(message).toContain("v" + applicationVersion);
+  else expect(message).not.toContain("v18.");
+});
 
 test.each(["codex", "claude", "antigravity"])("macOS %s offers both Applications locations and switches only by native track", async client => {
   const choices = [

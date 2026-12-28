@@ -436,3 +436,59 @@ test("health and snapshot recovery are explicit and bind the current copy and pr
   await click(button("确认恢复快照", alert()));
   expect(ipc.restoreDowngradeSnapshot).toHaveBeenCalledWith("claude", "snapshot-1", "restore-1", true);
 });
+
+test("a pending local handoff remains reachable in the offline installation page without a picker", async () => {
+  report = scan("claude", "official-installer");
+  ipc.getCatalogReplacement.mockImplementation(async app => app === "claude" ? status : null);
+  await act(async () => root.render(<Harness />));
+  expect(button("已验证并关闭客户端")).toBeDefined();
+  expect(ipc.fetchCatalogManifest).not.toHaveBeenCalled();
+  expect(ipc.listDowngradeSnapshots).not.toHaveBeenCalled();
+});
+
+test("single snapshot deletion requires an explicit fresh confirmation", async () => {
+  await open();
+  ipc.listDowngradeSnapshots.mockResolvedValueOnce([snapshot]).mockResolvedValue([]);
+  await click(button("查看回退快照"));
+  await click(button("删除快照"));
+  expect(alert().textContent).toContain("不可撤销");
+  expect(ipc.deleteDowngradeSnapshot).not.toHaveBeenCalled();
+  await click(button("取消", alert()));
+  await click(button("删除快照"));
+  await click(button("确认删除",alert()));
+  expect(ipc.deleteDowngradeSnapshot).toHaveBeenCalledExactlyOnceWith("claude",snapshot.id,true);
+  expect(ipc.restoreDowngradeSnapshot).not.toHaveBeenCalled();
+});
+
+test("closing a client for a blocked replacement reruns preview only and never replays consent", async () => {
+  ipc.previewCatalogReplacement.mockRejectedValueOnce({code:"process_running",message:initialRoot})
+    .mockResolvedValueOnce(preview);
+  await open();
+  await click(button("回退",row("2.0")));
+  expect(lifecycle.runningProcessPrompt).toMatchObject({client:"claude",installRoot:initialRoot,actionLabel:"重新预览"});
+  expect(lifecycle.runningProcessPrompt.isCurrent()).toBe(true);
+  await act(async () => lifecycle.runningProcessPrompt.retry());
+  expect(ipc.previewCatalogReplacement).toHaveBeenCalledTimes(2);
+  expect(ipc.confirmCatalogReplacement).not.toHaveBeenCalled();
+  expect(alert()).toBeTruthy();
+});
+
+test("a restored browser cannot approve an unmanaged folder based only on a track label", async () => {
+  const local=scan("codex","portable");
+  local.clientVersions=[{...local.codex,app:"codex",channel:"portable",appSource:"asar",evidence:"known",legacyRegistered:true}];
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  await open("codex","portable",[mockEntry("codex","2.0")],local);
+  expect(button("回退",row("2.0"))).toBeDefined();
+  ipc.previewCatalogReplacement.mockRejectedValueOnce({code:"precondition_failed"});
+  await click(button("回退",row("2.0")));
+  expect(ipc.previewCatalogReplacement).toHaveBeenCalledOnce();
+  expect(ipc.confirmCatalogReplacement).not.toHaveBeenCalled();
+});
+
+test("deleting a stale snapshot is blocked when its installation receipt is still pending",async()=>{
+  ipc.getCatalogReplacement.mockResolvedValue(status);
+  await open();
+  await click(button("查看回退快照"));
+  expect(button("删除快照").disabled).toBe(true);
+  expect(ipc.deleteDowngradeSnapshot).not.toHaveBeenCalled();
+});

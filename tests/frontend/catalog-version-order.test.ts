@@ -66,3 +66,13 @@ test("a homogeneous day still compares its counters and filters unstable labels 
   expect(visibleCatalogReleases(entries)).toEqual([entries[1], entries[0]]);
   expect(selectClientCatalogEntry("codex", manifest(entries), "windows-x64", "portable")).toBe(entries[1]);
 });
+
+test("known applications keep priority over package-only rows when the two version orders diverge", () => {
+  const recent = row("26.1218.2000.0", "a", "26.1218.50000", "26.1218.2000.0");
+  const unknown = row("26.1218.3000.0", "b", undefined, "26.1218.3000.0");
+  const previous = row("26.1218.5000.0", "c", "26.1218.40000", "26.1218.5000.0");
+  const raw = manifest([recent, unknown, previous]);
+  expect(projectCatalog(raw).apps).toEqual([recent, previous, unknown]);
+  expect(visibleCatalogReleases(projectCatalog(raw).apps)).toEqual([recent, previous, unknown]);
+  expect(selectClientCatalogEntry("codex", raw, "windows-x64", "system")).toBe(recent);
+});

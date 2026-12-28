@@ -28,6 +28,7 @@ export function useClientCompatibility(
   // Retain only a public notice, never the obsolete installation report,
   // option values, or an affirmative one-time recovery decision.
   const lastManualProblem = useRef("");
+  const [manualError, setManualError] = useState("");
   const checked = useRef(0);
   const refreshDue = useRef(0);
   const lastFinished = useRef(0);
@@ -59,6 +60,7 @@ export function useClientCompatibility(
         const incomplete = options?.forceSync && (next.pendingAssets || next.expired ||
           (next.configured && !next.revision) || next.warning?.startsWith("同步失败"));
         lastManualProblem.current = incomplete ? manualProblem(options) : "";
+        setManualError(lastManualProblem.current);
       }
       if (latest.current.generation !== requested) {
         if (manual && lastManualProblem.current) setError(lastManualProblem.current);
@@ -80,7 +82,10 @@ export function useClientCompatibility(
       }
     } catch {
       if (mounted.current && (manual || latest.current.generation === requested)) {
-        if (manual) lastManualProblem.current = manualProblem(options);
+        if (manual) {
+          lastManualProblem.current = manualProblem(options);
+          setManualError(lastManualProblem.current);
+        }
         setError(lastManualProblem.current || "兼容性检查未完成，请重新检测。");
       }
     } finally {
@@ -151,7 +156,7 @@ export function useClientCompatibility(
   }, [ready, pending, generation, check]);
 
   const checkNow = useCallback((options?: Options) => check(options, true), [check]);
-  return { report, pending, error, check: checkNow, disabled: !ready || pending };
+  return { report, pending, error, manualError, check: checkNow, disabled: !ready || pending };
 }
 
 export type CompatibilityController = ReturnType<typeof useClientCompatibility>;

@@ -19,7 +19,7 @@ export function CompatibilityExpiryBanner({ controller, scan }: {
         兼容规则已过期，自动恢复已暂停。禁用规则仍然有效。
         {report.pendingAssets && canRecover && "新词库尚未就绪，本次将使用上次验证的词库。"}
         {canRecover && `可为 ${pending.map(app => CLIENT_DISPLAY_NAMES[app]).join("、")} 恢复之前启用的功能。`}
-        {controller.error}
+        {controller.manualError || controller.error}
       </span>
       <div className="row-wrap">
         {canRecover && (

@@ -1,6 +1,6 @@
 import { ProcessCloseSource } from "../../app/ProcessCloseController";
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { isCurrentHostPlatform } from "../lifecycle/clientUpdates";
+import { catalogVersions, isCurrentHostPlatform } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { formatClientInstallKind, isClientLocalized, installedClientVersion, type ClientKey } from "./clientMetadata";
@@ -19,6 +19,9 @@ export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, s
   packOpen: boolean;
   closePack: () => void;
 }) {
+  const desktop = lifecycle?.fetchedCatalog?.apps.find(
+    item => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
+  );
   return <>
     {showRecovery && <ProcessCloseSource prompt={actions.runningProcessPrompt}
       onConfirm={actions.confirmCloseAndContinue} onCancel={actions.dismissRunningProcessPrompt} />}
@@ -29,9 +32,8 @@ export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, s
       busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
       activeCopyLabel={formatClientInstallKind("claude", scan)}
       activeVersion={installedClientVersion("claude", scan)}
-      catalogDesktopVersion={lifecycle.fetchedCatalog?.apps.find(
-        item => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
-      )?.version ?? null}
+      privacyMode={privacyMode}
+      catalogDesktopVersion={desktop ? catalogVersions(desktop).appVersion : null}
       lastNotice={lifecycle.claudeRuntimeNotice}
       onRun={mode => lifecycle.handleClaudeRuntime(mode)}
       onClose={() => lifecycle.closeClaudeRuntimeDialog?.()} />}

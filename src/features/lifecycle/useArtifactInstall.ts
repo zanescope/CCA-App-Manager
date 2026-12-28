@@ -151,7 +151,7 @@ export function useArtifactInstall(deps: {
       const report = await prepare(sourceRoot);
       const application = client === "codex" ? report.appVersion :
         "applicationVersion" in report ? report.applicationVersion : null;
-      if (client === "claude" && application) runtime.afterInstall(application, true);
+      if (client === "claude" && application) runtime.afterInstall(application, true, "portable");
       const label = application ? "v" + application : "应用版本待核实";
       setStatusMessage(`已准备 ${name} 本地运行目录（${label}）。`, { scope: client });
       await refreshAll();
@@ -191,9 +191,14 @@ export function useArtifactInstall(deps: {
     const execute = async () => {
       if (!current()) return;
       const root = selectedRoot("claude", "portable");
-      const message = initial.targetPackageVersion || confirmPackageRevision
-        ? await syncClaudePortableFromStore(expectedVersion, root, initial.targetPackageVersion ?? undefined, confirmPackageRevision)
+      // Original reports normalize the Store package number for display.
+      // Only per-instance, four-part identity evidence can pin a sync.
+      const rawPackage = scan?.clientVersions?.some(item => item.app === "claude") &&
+        initial.targetPackageVersion?.split(".").length === 4 ? initial.targetPackageVersion : undefined;
+      const message = rawPackage || confirmPackageRevision
+        ? await syncClaudePortableFromStore(expectedVersion, root, rawPackage, confirmPackageRevision)
         : await syncClaudePortableFromStore(expectedVersion, ...(root ? [root] : []));
+      runtime.afterInstall(expectedVersion, true, "portable");
       await refreshAll(true);
       setStatusMessage(message, { scope: "claude", persist: true });
     };
@@ -433,7 +438,7 @@ export function useArtifactInstall(deps: {
     const options = { persist: true, ...scope };
     const prepareRuntime = Boolean(result.expectedVersion && result.appId && clientKeyForAppId(result.appId) === "claude");
     if (result.status === "launched") {
-      if (prepareRuntime) runtime.afterInstall(result.expectedVersion, true);
+      if (prepareRuntime) runtime.afterInstall(result.expectedVersion, true, "native");
       await refreshAuditLogs(() => true);
       const message = isMacOs(scan?.os)
         ? `已打开 ${result.fileName}，尚未确认安装。请${/\.dmg$/i.test(result.fileName) ? "按镜像中的说明将应用装入「应用程序」" : "按系统提示完成安装"}。点击「重新扫描」，选中本次安装的副本，再点击「确认安装」核对版本。`
@@ -460,7 +465,7 @@ export function useArtifactInstall(deps: {
       );
       return;
     }
-    if (prepareRuntime) runtime.afterInstall(result.expectedVersion);
+    if (prepareRuntime) runtime.afterInstall(result.expectedVersion, false, "native");
     const warning = result.portableSync === "failed" || result.relocalization === "failed";
     const next =
       wasLocalized &&

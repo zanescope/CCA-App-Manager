@@ -103,6 +103,10 @@ export function decideVersion(local: ClientInstallation | undefined, target: Can
   const packageBasis = local?.kind === "portable" ? sourcePackageVersion ?? localPackageVersion : localPackageVersion;
   const app = compareVersions(localAppVersion, targetAppVersion);
   const pkg = compareVersions(packageBasis, targetPackageVersion);
+  // AppX deployment enforces monotonic identities. Bundle build counters can
+  // legitimately restart when an application moves to a new release.
+  const appx = local?.kind === "msix-store" || (local?.kind === "portable" &&
+    (Boolean(sourcePackageVersion) || local.packageFormat === "msix"));
   const receipt = local?.artifactSha256 ?? target?.installedDigest;
   const sameBytes = receipt && /^[0-9a-f]{64}$/i.test(receipt) &&
     receipt.toLowerCase() === target?.sha256?.toLowerCase();
@@ -116,7 +120,7 @@ export function decideVersion(local: ClientInstallation | undefined, target: Can
   else if (!local) kind = "install";
   else if (sameBytes && (app !== 0 || (pkg !== null && pkg !== 0))) kind = "conflict";
   else if (app === 1) kind = "downgrade";
-  else if (app === -1) kind = pkg === 1 || (pkg === 0 && local.kind === "msix-store") ? "conflict" : "upgrade";
+  else if (app === -1) kind = (pkg === 1 && appx) || (pkg === 0 && local.kind === "msix-store") ? "conflict" : "upgrade";
   else if (pkg === 1) kind = "downgrade";
   else if (pkg === -1) kind = "package-revision";
   else if (receipt && target.sha256 && /^[0-9a-f]{64}$/i.test(receipt) &&

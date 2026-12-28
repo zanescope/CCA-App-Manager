@@ -313,6 +313,11 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         .unwrap();
     let attempts = [
         (
+            "delete_downgrade_snapshot",
+            json!({"app":"codex","snapshotId":"invalid","confirmed":false}),
+            None,
+        ),
+        (
             "sync_claude_portable_release",
             json!({"expectedVersion":"1.0.0","expectedPackageVersion":"1.0.0.1","expectedInstallRoot":temp.path(),"confirmPackageRevision":true}),
             None,
@@ -386,6 +391,7 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
     let signatures = contract::commands();
     assert_eq!(registered_commands(), signatures.keys().cloned().collect());
     let connection_commands = [
+        "delete_downgrade_snapshot",
         "sync_claude_portable_release",
         "preview_catalog_replacement",
         "confirm_catalog_replacement",

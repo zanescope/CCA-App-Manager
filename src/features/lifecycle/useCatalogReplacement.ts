@@ -3,11 +3,11 @@ import { resolveFailure } from "../../shared/errorCopy";
 import {
   abandonCatalogReplacement, confirmCatalogReplacement, confirmReplacementHealth,
   discardCatalogReplacement, getCatalogReplacement, listDowngradeSnapshots, previewCatalogReplacement,
-  previewDowngradeRestore, restoreDowngradeSnapshot,
+  previewDowngradeRestore, restoreDowngradeSnapshot, deleteDowngradeSnapshot,
   type CatalogArtifactSummary, type CatalogDownloadResult, type DowngradeSnapshot, type DowngradeSnapshotPreview,
   type ReplacementPreview, type ReplacementStatus, type ReplacementTrack, type TargetApp,
 } from "../../shared/ipc";
-import { activeInstallation, installationKey, installRestriction, isPortableCopy } from "./activeInstallation";
+import { activeInstallation, clientVersionEvidence, installationKey, installRestriction, isPortableCopy } from "./activeInstallation";
 import { catalogItemKey } from "./catalogSources";
 import {
   catalogDelivery, clientKeyForAppId, compareVersions, evaluateCatalogEntry,
@@ -20,7 +20,8 @@ import type { LifecycleController } from "./useLifecycle";
 type StoreVersions = { fromPackage: string; toPackage: string; fromApp: string; toApp: string };
 
 type Decision =
-  | { kind: "replace"; value: ReplacementPreview; versions?: StoreVersions }
+  | { kind: "replace"; value: ReplacementPreview; versions?: StoreVersions; repeatPreview: () => Promise<void> }
+  | { kind: "delete"; value: DowngradeSnapshot }
   | { kind: "abandon"; value: ReplacementStatus }
   | { kind: "restore"; value: DowngradeSnapshotPreview; id: string };
 
@@ -63,7 +64,9 @@ function replacementTrack(
   if (!status.decision.canReplace && !inspectOldPackage) return;
   const portable = isPortableCopy(selected.installKind);
   if (portable !== (mode === "portable")) return;
-  if (portable && !managedInstalls.some(record => record.appId === client && record.installMethod === "portable-zip" &&
+  const registeredLegacy = client === "codex" && portable && active?.installRoot === selected.installRoot &&
+    selected.detected && selected.installKind === "portable" && clientVersionEvidence(scan, client)?.legacyRegistered;
+  if (portable && !registeredLegacy && !managedInstalls.some(record => record.appId === client && record.installMethod === "portable-zip" &&
     normalizePathForCompare(record.installRoot) === normalizePathForCompare(selected.installRoot))) return;
   const codexWindows = client === "codex" && scan.os === "windows";
   const track = portable ? "portable" : selected.installKind === "msix-store" ? "store" : "native";
@@ -163,7 +166,7 @@ export function useCatalogReplacement(app: TargetApp | undefined, lifecycle: Lif
     }
   }
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, retryPreview?: () => Promise<void>) {
     if (!app || busy || !fresh()) return;
     await lifecycle.runReplacement(app, async () => {
       setError("");
@@ -172,7 +175,21 @@ export function useCatalogReplacement(app: TargetApp | undefined, lifecycle: Lif
         await action();
       } catch (err) {
         if (!fresh()) return;
+        const retry = retryPreview ?? (decision?.kind === "replace" ? decision.repeatPreview :
+          decision?.kind === "restore" ? () => inspectRestore(decision.id) : undefined);
         setError(resolveFailure(err, "版本操作未完成").message);
+        if (retry && root && lifecycle.maybePromptProcessClose?.(err, {
+          client: app, installRoot: root, actionLabel: "重新预览", failurePrefix: "重新核对安装状态失败",
+          busyKey: `catalog:Recheck:${app}`, isCurrent: fresh,
+          retry: async () => {
+            // A close ticket authorizes only reinspection. Never replay the
+            // installation, restore, or the user's earlier risk confirmation.
+            const status = await readPending();
+            if (!fresh() || status === undefined || (status && decision?.kind === "replace")) return;
+            setError("");
+            await retry();
+          },
+        })) return;
         // The backend publishes a durable handoff before invoking an
         // installer. Even a failed launch may have created a snapshot.
         if (decision?.kind === "replace" || decision?.kind === "abandon") {
@@ -190,7 +207,7 @@ export function useCatalogReplacement(app: TargetApp | undefined, lifecycle: Lif
   }
 
   function start(entry: CatalogArtifactSummary, mode: CatalogInstallMode, track: ReplacementTrack) {
-    return run(async () => {
+    const inspect = async () => {
       if (!app || !catalog || !source || !root || decision || !choices(entry, mode).includes(track)) return;
       const delivery = catalogDelivery(entry, source.mirrorPrefix);
       if (!delivery.selectedSourceUrl) return;
@@ -231,13 +248,25 @@ export function useCatalogReplacement(app: TargetApp | undefined, lifecycle: Lif
       }
       const versions = track === "store" ? storeVersions(lifecycle, entry, file) : undefined;
       ticket.current = value.confirmation;
-      setDecision({ kind: "replace", value, versions });
-    });
+      setDecision({ kind: "replace", value, versions, repeatPreview: inspect });
+    };
+    return run(inspect, inspect);
   }
 
   function confirm(acceptDataRisk: boolean, confirmL1: boolean) {
     return run(async () => {
       if (!decision || !app) return;
+      if (decision.kind === "delete") {
+        const snapshot = decision.value;
+        setDecision(undefined);
+        if (snapshot.app !== app || snapshot.restorePending || snapshot.id === pending?.snapshotId) return;
+        await deleteDowngradeSnapshot(app, snapshot.id, true);
+        if (fresh()) {
+          setSnapshots(items => items?.filter(item => item.id !== snapshot.id));
+          setNotice("已删除所选回退快照及其专用密钥。");
+        }
+        return;
+      }
       const { value } = decision;
       if (decision.kind === "replace") {
         const preview = decision.value;
@@ -301,22 +330,32 @@ export function useCatalogReplacement(app: TargetApp | undefined, lifecycle: Lif
     });
   }
 
-  function previewRestore(id: string) {
-    return run(async () => {
-      if (!app || decision) return;
-      const value = await previewDowngradeRestore(app, id);
-      if (!fresh()) return;
-      if (value.app !== app || value.snapshotId !== id || !value.confirmation) {
-        setError("快照状态已变化，请重新加载。");
-        return;
-      }
-      setDecision({ kind: "restore", value, id });
-    });
+  async function inspectRestore(id: string) {
+    if (!app) return;
+    const value = await previewDowngradeRestore(app, id);
+    if (!fresh()) return;
+    if (value.app !== app || value.snapshotId !== id || !value.confirmation) {
+      setError("快照状态已变化，请重新加载。");
+      return;
+    }
+    setDecision({ kind: "restore", value, id });
+  }
+
+  async function previewRestore(id: string) {
+    if (decision) return;
+    const inspect = () => inspectRestore(id);
+    return run(inspect, inspect);
+  }
+
+  function askDelete(value: DowngradeSnapshot) {
+    if (busy || decision || !fresh() || value.app !== app || value.restorePending ||
+      pending === undefined || pending?.snapshotId === value.id || !snapshots?.includes(value)) return;
+    setDecision({ kind: "delete", value });
   }
 
   return {
     enabled, busy, root, choices, start, pending, decision, cancel, confirm, healthy, error, notice, recoveryHint,
-    snapshots, loadSnapshots, previewRestore, refresh: () => lifecycle.refreshAll(true),
+    snapshots, loadSnapshots, previewRestore, askDelete, refresh: () => lifecycle.refreshAll(true),
     retryPending: () => run(async () => { await readPending(); }),
     abandon: () => pending && setDecision({ kind: "abandon", value: pending }),
   };

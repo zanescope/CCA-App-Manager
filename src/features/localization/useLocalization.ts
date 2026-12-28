@@ -296,7 +296,8 @@ export function useLocalization({
         const targetAsar = report.secondaryAsarPath ?? report.primaryAsarPath;
         const executeLocalizeOnly = async () => {
           const res = await localizeClaude(targetAsar, { locale: packLocales.claude });
-          reportClaudeLanguage(res, report.appVersion);
+          const legacyRelease = /^\d+\.\d+\.\d+$/.test(report.appVersion) ? report.appVersion : undefined;
+          reportClaudeLanguage(res, report.applicationVersion ?? legacyRelease);
           await refreshAll(true);
         };
         await runRecoverableAction(

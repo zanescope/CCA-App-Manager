@@ -50,6 +50,20 @@ const file = (item: CatalogArtifactSummary, patch = {}) => ({
 }) as CatalogDownloadResult;
 
 describe("physical application and package decisions", () => {
+  test("a macOS application upgrade may reset its bundle build counter", () => {
+    const local = evidence(frozen.samples[4], {
+      appVersion: "2.9.0", packageVersion: "599", packageFormat: "bundle", installKind: "macos-app",
+      installRoot: "/Applications/Antigravity.app", appSource: "bundle", packageSource: "bundle",
+    });
+    const current = { ...scan(local), os: "macos" };
+    const entry = catalog({
+      id: "antigravity-desktop", platform: "macos-x64", packageFormat: "dmg", appVersion: "3.0.0",
+      version: "3.0.0", packageVersion: "1", actions: { native: true, portable: false, store: false },
+    });
+    expect(updates.evaluateCatalogEntry(entry, current)?.decision).toMatchObject({
+      kind: "upgrade", canAutoInstall: true, requiresDowngradeConsent: false,
+    });
+  });
   test.each(frozen.codexTransitions)("Codex $appVersion / $packageVersion → $decision", row => {
     const local = evidence(store, { ...row, evidence: row.appVersion ? "known" : "packageOnly" });
     const item = catalog();

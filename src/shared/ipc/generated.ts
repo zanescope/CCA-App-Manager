@@ -145,7 +145,12 @@ export type ClientPortal = { portalId: string, displayName: string, badgeIconDat
 
 export type ClientProtocolStatus = { scheme: string, ccaProgid: string, registeredCommandExe: string | null, msixProtocolPresent: boolean, matchesActiveExe: boolean, win32ProgidRegistered: boolean, userChoiceProgid: string | null, };
 
-export type ClientVersionInfo = { app: TargetApp, instanceId: string | null, installRoot: string, track: string, installKind: string, channel: string, active: boolean, appVersion: string | null, packageVersion: string | null, sourcePackageVersion: string | null, inferredVersion: string | null, packageFormat: string | null, artifactSha256: string | null, architecture: string | null, packageArchitecture: string | null, appSource: string, packageSource: string, evidence: string, };
+export type ClientVersionInfo = { app: TargetApp, instanceId: string | null, installRoot: string, track: string, installKind: string, channel: string, active: boolean, appVersion: string | null, packageVersion: string | null, sourcePackageVersion: string | null,
+/**
+ * Eligibility hint only. The review rechecks the registry and embedded
+ * executable hashes on disk and never trusts this field as authority.
+ */
+legacyRegistered: boolean, inferredVersion: string | null, packageFormat: string | null, artifactSha256: string | null, architecture: string | null, packageArchitecture: string | null, appSource: string, packageSource: string, evidence: string, };
 
 export type CloseAppProcessesReport = { app: string, closedProcesses: Array<string>, remainingProcesses: Array<string>, alreadyStopped: boolean, usedForce: boolean, guidance: string, };
 
@@ -461,6 +466,7 @@ export interface IpcCommands {
   control_catalog_download: { args: { operationId: string; action: string; revision: number }; result: boolean };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   delete_connection_profile: { args: { client: ConnectionClient; profileId: string }; result: null };
+  delete_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmed: boolean }; result: null };
   disable_client_language: { args: { app: TargetApp; asarPath: string }; result: TxJournal };
   discard_catalog_replacement: { args: { confirmation: string }; result: boolean };
   discard_connection_import: { args: { importId: string }; result: boolean };

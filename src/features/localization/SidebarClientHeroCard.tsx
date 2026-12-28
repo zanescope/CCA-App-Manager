@@ -52,7 +52,7 @@ export function SidebarClientHeroCard({
   const portal = clientPortalForBuild(flavor);
   const [pathsOpen, setPathsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const { openFromMenu, menuTrigger, versionDialog } = useInstallerVersionDialog(lifecycle, privacyMode);
+  const { openFromMenu, menuTrigger, versionDialog, reminder } = useInstallerVersionDialog(lifecycle, privacyMode, client);
   const { copiedKey: copiedField, copy: copyField, clear: clearCopied } = useCopyFeedback<"root" | "asar">();
 
   useEffect(() => {
@@ -253,7 +253,8 @@ export function SidebarClientHeroCard({
         </div>
       </div>
 
-      <ClientVersionDetails client={client} scan={scan} update={updateInfo} />
+      {reminder}
+          <ClientVersionDetails client={client} scan={scan} update={updateInfo} />
       {lifecycle && canInstall && (updateInfo?.status === "update-available" ||
         (target && updateInfo?.status === "not-installed")) && (
         <div className="banner sidebar-update-banner mt-sm" data-level="warning" role="status">

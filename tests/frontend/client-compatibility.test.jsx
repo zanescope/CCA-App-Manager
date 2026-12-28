@@ -588,3 +588,16 @@ test("Claude background localization keeps partial catalog warnings visible afte
   expect(container.textContent).toContain(message);
   expect(container.querySelector(".status-warn")?.textContent).toContain("已应用，有提示");
 });
+
+test.each(["cache", "reject"])("expired banner retains a failed manual %s sync through a background scan", async result => {
+  const expired = {...report,expired:true,warning:"兼容规则已过期，仍保留禁令。"};
+  ipc.reconcileClientCompatibility.mockResolvedValue(expired);
+  await render();
+  if (result === "reject") ipc.reconcileClientCompatibility.mockRejectedValueOnce(new Error("offline"));
+  await act(async () => button("重新同步兼容规则").click());
+  const banner = () => button("重新同步兼容规则").closest('[role="alert"]').textContent;
+  expect(banner()).toContain("手动同步未完成");
+  await act(async () => lifecycle.refreshAll(true));
+  expect(banner()).toContain("手动同步未完成");
+  expect(ipc.reconcileClientCompatibility.mock.calls.filter(([arg]) => arg?.forceSync)).toHaveLength(1);
+});

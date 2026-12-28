@@ -319,6 +319,7 @@ export function useLifecycle({
   return {
     scan,
     runReplacement,
+    maybePromptProcessClose,
     compatibility,
     managedInstalls,
     configHealth,

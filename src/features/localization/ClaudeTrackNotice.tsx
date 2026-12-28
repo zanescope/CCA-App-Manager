@@ -27,6 +27,7 @@ function toChannelTrack(track: string, kind: string): ClientInstallTrack | null 
   switch (track) {
     case "official": case "store": case "msix": case "portable":
     case "system": case "windows-user": case "windows-user-alt": case "windows-system":
+    case "linux-opt": case "linux-system": case "linux-user-opt": case "linux-user":
     case "macos-system": case "macos-user": case "macos-system-codex": case "macos-user-codex":
       return track;
     default:
@@ -44,7 +45,7 @@ export function ClaudeTrackNotice({
 }: ClaudeTrackNoticeProps) {
   const [dismissedByClient, setDismissedByClient] = useState<Partial<Record<ClientKey, boolean>>>({});
 
-  if (!scan || !["windows", "macos"].includes(scan.os)) {
+  if (!scan || (!["windows", "macos"].includes(scan.os) && !(scan.os === "linux" && client === "antigravity"))) {
     return null;
   }
 
@@ -98,7 +99,7 @@ export function ClaudeTrackNotice({
     isStoreRaw && proto?.userChoiceProgid === protoMeta.progid,
   );
   const showProtocolAction =
-    !mac && !dismissedByClient[client] && (hasWin32ProtocolConflict || hasStoreRevertNotice);
+    scan.os === "windows" && !dismissedByClient[client] && (hasWin32ProtocolConflict || hasStoreRevertNotice);
 
   if (!hasMultipleChannels && !showProtocolAction && !activeMacCopy) {
     return null;
@@ -117,7 +118,8 @@ export function ClaudeTrackNotice({
     <aside
       className={inline ? "claude-track-inline" : "claude-track-floating"}
       aria-label={
-        mac ? name + " 安装位置与确认" : hasMultipleChannels ? `${name} 版本选择与登录回调设置` : `${protoMeta.scheme} 协议回调设置`
+        mac ? name + " 安装位置与确认" : scan.os === "linux" ? name + " 安装位置" :
+          hasMultipleChannels ? `${name} 版本选择与登录回调设置` : `${protoMeta.scheme} 协议回调设置`
       }
       role="region"
     >

@@ -7,6 +7,7 @@ import type { ClaudeRuntimeMode } from "../lifecycle/useClaudeRuntime";
 
 export interface ClaudeRuntimeDialogProps {
   open: boolean;
+  privacyMode?: boolean;
   busy: boolean;
   activeCopyLabel?: string | null;
   activeVersion?: string | null;
@@ -18,6 +19,7 @@ export interface ClaudeRuntimeDialogProps {
 
 export function ClaudeRuntimeDialog({
   open,
+  privacyMode = false,
   busy,
   activeCopyLabel,
   activeVersion,
@@ -125,9 +127,11 @@ export function ClaudeRuntimeDialog({
             role={parsedNotice.isError ? "alert" : "status"}
           >
             <div className={parsedNotice.isError ? "text-warn" : "text-ok"}>
-              <strong>{parsedNotice.primary}</strong>
+              <strong>{privacyMode
+                ? parsedNotice.isError ? "组件操作未完成。隐私模式下已隐藏诊断详情。" : "隐私模式下已隐藏组件操作详情。"
+                : parsedNotice.primary}</strong>
             </div>
-            {parsedNotice.detail && (
+            {!privacyMode && parsedNotice.detail && (
               <div className="inline-tip mono" style={{ marginTop: "4px", wordBreak: "break-word" }}>
                 {parsedNotice.detail}
               </div>

@@ -31,6 +31,7 @@ export function confirmMacosInstallation(app: string, track: string) {
   return invokeCommand("confirm_macos_installation", { app, track });
 }
 export type ClientInstallTrack = ClaudeInstallTrack | `portable-${string}` | "system" | "windows-user" | "windows-user-alt" | "windows-system"
+  | "linux-opt" | "linux-system" | "linux-user-opt" | "linux-user"
   | "macos-system" | "macos-user" | "macos-system-codex" | "macos-user-codex";
 
 export async function scanAllApps(

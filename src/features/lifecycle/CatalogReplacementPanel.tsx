@@ -11,6 +11,18 @@ function ReplacementDecision({ flow }: { flow: CatalogReplacement }) {
   const { decision, busy } = flow;
   if (!decision) return null;
   const { value } = decision;
+  if (decision.kind === "delete") {
+    const item = decision.value;
+    return <ModalDialog role="alertdialog" title="删除回退快照" closable={!busy} onClose={flow.cancel}
+      actions={<>
+        <button className="btn" disabled={busy} onClick={flow.cancel}>取消</button>
+        <BusyButton busyKey="catalog:replacement:delete" className="btn btn-primary" disabled={busy}
+          onAction={() => flow.confirm(false, false)}>确认删除</BusyButton>
+      </>}>
+      <p>{item.app} · v{item.fromVersion} → v{item.toVersion} · {new Date(item.createdAt).toLocaleString()} · {formatBytes(item.totalBytes)}</p>
+      <p>仅删除这份快照和专用密钥，操作不可撤销。当前客户端配置和其他快照保持不变。</p>
+    </ModalDialog>;
+  }
   const replace = decision.kind === "replace" ? decision.value : null;
   const versions = decision.kind === "replace" ? decision.versions : undefined;
   const snapshot = decision.kind === "restore" ? decision.value : replace?.snapshot;
@@ -53,7 +65,7 @@ function ReplacementDecision({ flow }: { flow: CatalogReplacement }) {
           <p className="text-warn">请先完全退出客户端。恢复会覆盖对应的配置和会话索引，之后新增的设置可能丢失。客户端版本不会改变。</p>
         )}
         {decision.kind === "abandon" && (
-          <p>将停止等待本次启动验证，并取消本次关联的汉化和插件恢复。保留安装文件及已有快照。</p>
+          <p>将停止等待本次启动验证，并取消本次关联的汉化和插件恢复。如果系统已自行切换版本，仅结束这次交接。保留安装文件及已有快照。</p>
         )}
         {snapshot && (
           <div className="surface-muted">{replace ? "将备份" : "将恢复"}核心配置和会话索引，共 {snapshot.fileCount} 个文件、
@@ -104,12 +116,15 @@ export function CatalogReplacementPanel({ flow }: { flow: CatalogReplacement }) 
       </div>
       {Boolean(snapshots?.[0]?.damagedCount) &&
         <div className="inline-tip text-warn" role="alert">{snapshots?.[0].damagedCount} 份快照无法读取，已保留原文件。仍可预览其他快照。</div>}
+      {Boolean(snapshots?.length) && <span className="inline-tip">回退快照不会自动删除，合计 {formatBytes(snapshots!.reduce((sum, item) => sum + item.totalBytes, 0))}。</span>}
       {snapshots?.map(item => (
         <div className="row-between" key={item.id}>
           <span className="inline-tip">{item.restorePending && "恢复未完成 · "}{item.app === "codex" && item.fromVersion.split(".").length === 4 && item.toVersion.split(".").length === 4 ? "包版本记录 " : ""}v{item.fromVersion} → v{item.toVersion} ·
             {" "}{new Date(item.createdAt).toLocaleString()} · {formatBytes(item.totalBytes)}</span>
           <BusyButton busyKey="catalog:replacement:restore" className="btn btn-sm" disabled={busy}
             onAction={() => flow.previewRestore(item.id)}>预览恢复</BusyButton>
+          <button type="button" className="btn btn-text" disabled={busy || item.restorePending ||
+            pending === undefined || pending?.snapshotId === item.id} onClick={() => flow.askDelete(item)}>删除快照</button>
         </div>
       ))}
       {flow.decision && <ReplacementDecision flow={flow} />}

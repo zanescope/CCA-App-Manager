@@ -11,9 +11,9 @@ type Mode = ClaudeRuntimeMode;
 type TrackedInstall = { expected?: string; prepared?: string };
 const key = "cca.claudeDesktop.runtime.v1";
 
-function storedInstall(): TrackedInstall {
+function storedInstall(slot: string): TrackedInstall {
   try {
-    const value = JSON.parse(localStorage.getItem(key) ?? "{}");
+    const value = JSON.parse(localStorage.getItem(slot) ?? "{}");
     if (typeof value?.expected === "string") return { expected: value.expected };
     if (typeof value?.prepared === "string") return { prepared: value.prepared };
   } catch { /* Storage may be disabled. */ }
@@ -30,7 +30,7 @@ export function useClaudeRuntime({
   setStatusMessage: (message: string, options?: StatusNoticeOptions) => void;
 }) {
   const attempted = useRef<string | null>(null);
-  const [tracked, setTracked] = useState(storedInstall);
+  const [records, setRecords] = useState<Record<string, TrackedInstall>>({});
   const [dialogOpen, setDialogOpen] = useState(false);
   const [lastNotice, setLastNotice] = useState<string | null>(null);
   const waitingForScan = useRef<AllAppsScanReport | null>(null);
@@ -42,15 +42,33 @@ export function useClaudeRuntime({
     ? active?.evidence === "known" && active.appSource !== "unknown" ? active.appVersion : null
     : scan?.claude?.appVersion;
   const asarPath = scan?.claude?.appAsarPath;
-  function remember(next: TrackedInstall) {
-    setTracked(next);
-    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* in-memory only */ }
+  const instances = scan?.clientVersions?.filter(row => row.app === "claude") ?? [];
+  const scoped = active?.instanceId && /^[a-f0-9]{64}$/i.test(active.instanceId)
+    ? key + "." + active.instanceId : null;
+  const storageKey = scoped ?? key;
+  const channelKey = (channel: string) => key + ".awaiting." + channel;
+  // A first installation has no physical ID until the next scan. Adopt
+  // that request only on an unambiguous installation of the intended kind.
+  const waitingKey = scoped && active && instances.filter(item => item.channel === active.channel).length === 1
+    ? channelKey(active.channel) : null;
+  const own = records[storageKey] ?? storedInstall(storageKey);
+  const waiting = waitingKey ? records[waitingKey] ?? storedInstall(waitingKey) : undefined;
+  const expected = own.expected ?? waiting?.expected;
+  const prepared = own.prepared;
+  function remember(next: TrackedInstall, slot = storageKey) {
+    setRecords(previous => ({ ...previous, [slot]: next }));
+    try {
+      if (next.expected || next.prepared) localStorage.setItem(slot, JSON.stringify(next));
+      else localStorage.removeItem(slot);
+    } catch { /* in-memory only */ }
   }
 
-  function afterInstall(expected: string, waitForScan = false) {
+  function afterInstall(expected: string, waitForScan = false, channel?: "native" | "portable") {
     waitingForScan.current = waitForScan ? scan : null;
     attempted.current = null;
-    setTracked({ expected });
+    const first = channel && (!active || channel !== active.channel);
+    const slot = first && (instances.length || !scan?.claude?.detected) ? channelKey(channel) : storageKey;
+    remember({ expected }, slot);
   }
 
   async function handleClaudeRuntime(mode: Mode = "prepare") {
@@ -83,7 +101,12 @@ export function useClaudeRuntime({
         setLastNotice(msg);
         setStatusMessage(msg, scope);
       } else {
-        if (version) remember({ prepared: version });
+        if (version) {
+          remember({ prepared: version });
+          if (waitingKey && waiting?.expected && (compareVersions(version, waiting.expected) ?? -1) >= 0) {
+            remember({}, waitingKey);
+          }
+        }
         const msg = result.alreadyReady
           ? `Claude Code 组件 v${result.version}（${result.platform}）已安装到位（无需重复安装），打开 Claude 后在顶部切换到「Code」模式即可使用。`
           : `Claude Code 组件 v${result.version}（${result.platform}）已安装完成（无需再手动安装）。若 Claude 已在运行请先从右下角托盘退出再重开，在顶部切换到「Code」模式即可直接使用。`;
@@ -106,16 +129,16 @@ export function useClaudeRuntime({
   useEffect(() => {
     if (!scan || scan === waitingForScan.current || !asarPath || !version || busy.current) return;
     if (scan.backupCheckPending || scan.macosPendingHandoffs?.includes("claude")) return;
-    if (tracked.expected) {
-      if ((compareVersions(version, tracked.expected) ?? -1) < 0) return;
-    } else if (!tracked.prepared || (compareVersions(version, tracked.prepared) ?? 0) <= 0) return;
+    if (expected) {
+      if ((compareVersions(version, expected) ?? -1) < 0) return;
+    } else if (!prepared || (compareVersions(version, prepared) ?? 0) <= 0) return;
     // Failed transfers are not receipts. Keep the last successful version on disk
     // and suppress repeated automatic attempts on the same physical copy in memory.
-    const attempt = JSON.stringify([asarPath, version]);
+    const attempt = JSON.stringify([storageKey, asarPath, version]);
     if (attempted.current === attempt) return;
     attempted.current = attempt;
     void handleClaudeRuntime();
-  }, [scan, asarPath, version, tracked]);
+  }, [scan, asarPath, version, expected, prepared, storageKey]);
 
   function openDialog() {
     setLastNotice(null);

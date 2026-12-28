@@ -76,10 +76,10 @@ export function LocalizationPage({
   const [localSelected, setLocalSelected] = useState<ClientKey | null>(() => (focusCodex ? "codex" : null));
   const [routeMenuOpen, setRouteMenuOpen] = useState(false);
   const [step1MenuOpen, setStep1MenuOpen] = useState(false);
-  const { openVersionPicker, openFromMenu, menuTrigger, versionDialog } = useInstallerVersionDialog(lifecycle, privacyMode);
   const [packDialogOpen, setPackDialogOpen] = useState(false);
 
   const focusedClient: ClientKey = selectedClient ?? localSelected ?? firstDetectedClient(scan);
+  const { openVersionPicker, openFromMenu, menuTrigger, versionDialog, reminder } = useInstallerVersionDialog(lifecycle, privacyMode, focusedClient);
   const switching = useBusyAction(`${focusedClient}:TrackProtocol`).pending;
   const compatibility = currentCompatibility(focusedClient, scan, lifecycle?.compatibility?.report);
 
@@ -356,6 +356,7 @@ export function LocalizationPage({
               </div>
             )}
           </div>
+          {reminder}
           <ClientVersionDetails client={focusedClient} scan={scan} update={updateInfo} />
         </section>
 

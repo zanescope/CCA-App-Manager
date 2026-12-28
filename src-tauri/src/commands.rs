@@ -1349,6 +1349,21 @@ pub fn list_downgrade_snapshots<R: tauri::Runtime>(
 }
 
 #[tauri::command(async)]
+pub fn delete_downgrade_snapshot<R: tauri::Runtime>(
+    app: TargetApp,
+    snapshot_id: String,
+    confirmed: bool,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<()> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .delete_downgrade_snapshot(app, &snapshot_id, confirmed)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
 pub fn preview_downgrade_restore<R: tauri::Runtime>(
     app: TargetApp,
     snapshot_id: String,
@@ -2973,14 +2988,14 @@ pub fn configure_claude_protocol_handler(
     target_track: Option<String>,
     open_system_settings: Option<bool>,
     state: State<'_, AppState>,
+    compatibility: State<'_, workbench::compatibility::CompatibilityRuntime>,
 ) -> IpcResult<workbench::ClaudeProtocolApplyResult> {
-    state
-        .coordinator
-        .configure_claude_protocol_handler(
-            target_track.as_deref(),
-            open_system_settings.unwrap_or(false),
-        )
-        .map_err(Into::into)
+    let result = state.coordinator.configure_claude_protocol_handler(
+        target_track.as_deref(),
+        open_system_settings.unwrap_or(false),
+    )?;
+    compatibility.invalidate_scan();
+    Ok(result)
 }
 
 #[tauri::command(async)]
@@ -3001,15 +3016,15 @@ pub fn sync_client_protocol_handler(
     target_track: Option<String>,
     open_system_settings: Option<bool>,
     state: State<'_, AppState>,
+    compatibility: State<'_, workbench::compatibility::CompatibilityRuntime>,
 ) -> IpcResult<workbench::ClaudeProtocolApplyResult> {
-    state
-        .coordinator
-        .sync_client_protocol_handler(
-            &app,
-            target_track.as_deref(),
-            open_system_settings.unwrap_or(false),
-        )
-        .map_err(Into::into)
+    let result = state.coordinator.sync_client_protocol_handler(
+        &app,
+        target_track.as_deref(),
+        open_system_settings.unwrap_or(false),
+    )?;
+    compatibility.invalidate_scan();
+    Ok(result)
 }
 
 #[cfg(all(test, target_os = "macos"))]
