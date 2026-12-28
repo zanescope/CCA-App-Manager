@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[本次审查追加验证](#phase-3-审查后追加验证)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本次复核以 Phase 3 里程碑 `7c5d3e2` 为基线，代码和测试截至 `6eafb7ec33d4cd248d39b1675977ca323267a7dd`。参阅 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md)，后续里程碑提交只增加验收文档。未推送。本地交接件名为 `CCA-App-Manager-phase-3-review-macos-source.tar.gz`，附同名 `.sha256`，由验收提交导出，包含本交接文档。先在独立目录核对文件摘要，再解包。若通过已有本地 Git 副本接收，记录实际提交并核实与上述代码提交的差异仅限验收文档。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮从 `015a10e` 继续，代码、契约及样本记录截至 `1dc30d5294d115f4b9e81041e4b1c87c46d3fee2`。后续本地里程碑只更新交接和验收文档。接收 [Phase 4 联合验收记录](phase-4-joint-acceptance-2026-12-29.md) 所列代码及其验收文档。未推送。使用本地导出的 `CCA-App-Manager-phase-4-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-phase-4-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-phase-3-review-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-phase-3-review-macos-source.tar.gz
-cd CCA-App-Manager-phase-3-review
+shasum -a 256 -c CCA-App-Manager-phase-4-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-phase-4-macos-source.tar.gz
+cd CCA-App-Manager-phase-4
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -196,6 +196,51 @@ node --test scripts/test-codex-usage.mjs
 ### 需要独立测试虚拟机的项目
 
 仅在可整体回滚、与个人数据隔离的测试系统中执行真实客户端启动、重启和恢复。每次使用同一来源的原版和独立可写副本。记录首次启动与重新打开后的画面、菜单、输入区、门户是否可用及授权状态。对可写且受支持的副本验证组件共存和移除顺序，逐个比对还原前后的主包、副包、程序、Info.plist、Framework、原生模块与签名。任一核心检查失败均应保留原件，并单列错误和可恢复性。完成后把摘要与现场结论追加到 [macOS 实测记录](macos-acceptance-2026-12-20.md)，区分夹具、实机、未验证三类结果。
+
+## Phase 4 联合复验
+
+沿用 Q30 的 29 项历史口径。15 项通过、14 项部分验证，以下新增项目单独记账。Apple Silicon、Intel 及 Rosetta 分栏。默认配置和允许的定制配置分别记录归档提交、操作系统、CPU、客户端应用版本、包版本、来源与副本身份。对外回执不得带账户、凭据、个人路径、深链全文或未脱敏截图。
+
+### 平台基础与界面
+
+1. 按[联合验收记录](phase-4-joint-acceptance-2026-12-29.md)的顺序执行 `npm ci` 和九道门禁。设置 `CCA_BROWSER_BIN` 和 `EDGE_PATH` 为隔离测试浏览器，第四道使用本地已提取的 Claude 桌面归档，见下文。补跑 `node --test scripts/test-native-builds.mjs` 和 `node node_modules/typescript/bin/tsc --noEmit --noUnusedLocals --noUnusedParameters`。图形回归保留既有主线程、用户确认和焦点规则。
+2. 两套布局分别按 ⌘6 打开版本管理。输入框、选择框和可编辑正文内按键不得切页。保留原门户快捷键。检查两处 Applications 的选择、路径遮罩、Codex 语言冲突取消、切换副本后旧确认失效、语言还原和手工导入。只在隔离副本验证写入。
+3. 退出重开前后各扫一次。未保存摘要前没有新缓存目录。主动保存后，检查共享目录下 `scan-cache` 为 0700，密钥和密文为 0600。单独改变未打包树，再保持归档长度与修改时间不变改动副本，分别确认失效。写入前校验必须读真实文件。轮转审计后重放同一事务不增行。语言冲突和归档还原两种动作可以共用事务 ID。
+4. 对每个 Mach-O 切片复核 Team ID、权限、强化运行时、签名和原始封印。只读卷、AppTranslocation、半拷贝拒写。原生 Codex 只修改受管语言项，受限 Claude 和 Antigravity 保留离线查词与已验证备份还原。不得剥离权限或重签框架。
+
+### 运行时和更新包
+
+```sh
+cargo test --locked -p workbench --lib macos_bundle_payload_verifies_both_architectures -- --nocapture
+cargo test --locked -p electron-state --lib scan_cache
+cargo test --locked -p tx-engine --lib private_store
+cargo test --locked -p workbench --lib audit_store
+```
+
+合成 Mach-O 回归会检查两种架构、损坏、重新读取及拒绝错误目标，不执行归档内程序。实包验证另备合法的 `app.asar`、签名清单及 `stock_runtime_offline_roundtrip` 所需六个离线文件。仅在该条命令中传入完整样本目录。核对日志里 Darwin 两项确实出现所测版本的 `claude.app.tar.zst`，只有测试退出码不足以证明用到了正式样本。第四道的 `test-claude-runtime-mirror.mjs` 需要可访问只读镜像，放入 `target/fixtures/claude-runtime/app.asar` 即可。
+
+```sh
+CCA_CLAUDE_RUNTIME_FIXTURES="$RUNTIME_FIXTURES" cargo test --locked -p workbench --lib stock_runtime_offline_roundtrip -- --nocapture
+node scripts/check-macos-bundle.mjs --arch "$ARCH" --update-sha256 "$EXPECTED_SHA256" "$DMG"
+```
+
+`ARCH` 使用 `arm64` 或 `x86_64`。从独立可信的更新记录取得预期摘要。变更摘要应在挂载前被拒绝。合法样本由系统只读挂载，不自动打开，核对管理器标识、版本、架构和签名，检查卸载卷成功。另在允许交接的测试机上，通过管理器更新页验证取消不挂载、替换文件后拒绝、确认后系统能打开正确卷、完成前不抢先退出。挂载脚本不代替用户交接测试。**非独立虚拟机严禁用临时 HOME 或 CFFIXED_USER_HOME 启动原厂 Claude.app。**
+
+### WKWebView 和 Antigravity 主窗
+
+```sh
+cargo test --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview -- --run-wkwebview
+cargo test --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview -- --run-wkwebview --localhost
+cargo test --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview -- --run-connection-webview --background
+```
+
+第一轮保留数字回环，第二轮走 localhost。预算确认前请求数为零，确认后只允许预期的两个本地请求。再按 Phase 0 记录复核 `[::1]`、无端口与 80 等价、同源路径变更和跨源强制重输。
+
+仅在已开启 Antigravity App 独立账户状态入口的构建上运行下条。它向本进程 AppKit 送入构建配置允许的请求，不注册系统协议。验证错误方案、多 URL 和拆分事件被拒绝，独立点击只交付一次，主窗选中正确客户端，重复唤醒不生成切线预览。未启用的构建应拒绝该链接。另用已安装候选分别核对冷启动和最小化主窗的真实唤醒。缺少该构建或 GUI 时标为待验。
+
+```sh
+cargo test --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview -- --run-connection-webview --background --antigravity-status
+```
 
 ## 一、拿到真实样本后才能定下来的改动
 

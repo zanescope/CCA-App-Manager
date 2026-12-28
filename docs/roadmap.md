@@ -4,6 +4,10 @@
 
 M4 的下一步见 [macOS 实机交接（2026-12-18）](acceptance/macos-handoff-2026-12-18.md)。CCA 管理器 1.x.x 没有 Apple Developer ID，先验收真实下载、首启和升级。2.x.x 计划接入 Developer ID Application 签名、公证和装订，增验从 1.x.x 升级后的凭据访问。[初始盘点与 29 项用例](acceptance/macos-readiness-2026-12-18.md)保留处理前的依据。
 
+## 架构重构验收
+
+[Phase 0 至 Phase 4 联合记录](acceptance/phase-4-joint-acceptance-2026-12-29.md)汇总本地提交、九道门禁、样本与平台限制。[macOS 交接](acceptance/macos-handoff-2026-12-18.md#phase-4-联合复验)分开记录两种 CPU、真实 GUI、挂载与运行时。ARM64 Windows 的本机运行、Linux 桌面环境和平台签名验证保留独立回执。发布和兼容数据写入需单独授权。
+
 ## 自动化回归测试套件
 
 套件 A、B、C 在隔离的临时目录中使用模拟的 Electron 客户端环境运行，绝不改动开发者本机的真实软件；套件 D、E 的联网与安装测试使用本机回环模拟服务，系统安装程序则使用可模拟不同退出状态的测试替身。各套件按对应里程碑逐步交付：
