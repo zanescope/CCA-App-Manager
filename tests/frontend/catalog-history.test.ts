@@ -1,0 +1,23 @@
+import { expect, test } from "vitest";
+import { projectCatalog, selectClientCatalogEntry, visibleCatalogReleases } from "../../src/features/lifecycle/clientUpdates";
+import type { CatalogArtifactSummary, FetchedCatalogManifest } from "../../src/shared/ipc";
+
+function catalog(versions: string[], pinned: boolean): FetchedCatalogManifest {
+  const apps: CatalogArtifactSummary[] = versions.map((version, i) => ({
+    id: "codex-desktop", platform: "windows-x64", kind: "desktop",
+    installerKind: "native-installer", version, sizeBytes: 10, sha256: String(i).repeat(64),
+    actions: { portable: true, store: true, native: false },
+    sources: [], releaseNotesUrl: null, binaryName: null,
+  }));
+  return { apps, pinned, publishedAt: "2026-12-25", manifestSource: "fixture", rawCatalog: JSON.stringify(apps), manifestSha256: "a".repeat(64) };
+}
+
+test.each([true, false])("ordered Codex MSIX and application labels keep the selected package on the same day, pinned %s", pinned => {
+  const versions = ["26.1218.5800.0", "26.1218.42000", "26.1218.41000", "26.1217.9100.0", "26.1216.8900.0"];
+  const raw = catalog([...versions, "26.1215.1250.0", "26.1219.1-beta.1"], pinned);
+  const projected = projectCatalog(raw);
+  expect(visibleCatalogReleases(projected.apps).map(row => row.version)).toEqual(versions);
+  expect(selectClientCatalogEntry("codex", projected, "windows-x64", "system")?.version).toBe(versions[0]);
+  expect(projected.rawCatalog).toBe(raw.rawCatalog);
+  expect(projected.manifestSha256).toBe(raw.manifestSha256);
+});

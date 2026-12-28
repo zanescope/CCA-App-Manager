@@ -71,7 +71,10 @@ function validate(release, allowExpired = false) {
     for (const field of ["version", "minimumManagerVersion", "minVersion", "maxVersion"]) {
       const v = rule[field];
       if (v === undefined) continue;
-      check(typeof v === "string" && v === v.trim() && v.length <= 64 && parseVersion(v)?.nums.length <= 4, "Invalid " + field);
+      // The manager compares versions by numeric precedence. Permit one
+      // optional prefix and at most four release components, as on the client.
+      check(typeof v === "string" && /^[vV]?\d/.test(v) && v === v.trim() &&
+        v.length <= 64 && parseVersion(v)?.nums.length <= 4, "Invalid " + field);
     }
     check(!rule.version || (!rule.minVersion && !rule.maxVersion), "Use an exact version or a range");
     if (rule.minVersion && rule.maxVersion)

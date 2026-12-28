@@ -267,6 +267,18 @@ test("signer uses client version precedence and closed non-overlapping selector 
   };
   const signed=verify(rules);
   assert.equal(signed.status,0,signed.stderr);
+  for(const field of ["version","minVersion","maxVersion","minimumManagerVersion"]) {
+    for(const prefix of ["v","V"]) {
+      const accepted=verify([{app:"codex",[field]:prefix+"5.0-rc.2"}]);
+      assert.equal(accepted.status,0,accepted.stderr);
+    }
+    for(const prefix of ["vv","vV","V-"]) {
+      assert.notEqual(verify([{app:"codex",[field]:prefix+"5.0-rc.2"}]).status,0,
+        "a repeated or malformed version prefix must be rejected: "+field);
+    }
+    const valid=verify([{app:"codex",[field]:"5.0-rc.2+build.1"}]);
+    assert.equal(valid.status,0,valid.stderr);
+  }
   for(const invalid of [{version:"1.1"},{minVersion:"1.0.0-rc.11"},{minVersion:"0.0.1.1.1"},{maxVersion:"1..2"},{verified:true}])
     assert.notEqual(verify([{...rules[0], ...invalid}]).status,0);
   const {compareVersions,isStableVersion}=await import("../mirror-kit/scripts/lib/client-version.mjs");

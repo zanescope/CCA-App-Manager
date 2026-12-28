@@ -242,6 +242,27 @@ test("public mirror scripts can build a five-version candidate without the manag
   for (const app of apps) assert.equal(app.sha256, sha(origin + "/" + app.version));
 });
 
+test("stale non-Sparkle responses neither rotate the active slot nor evict a newer stable version",async t=>{
+  const slot="codex-desktop:macos-arm64";
+  const outDir=temporary(t);
+  const fetchImpl=async url=>new Response(url);
+  let previousState;
+  for (const version of ["6","7","8","9","10","5"]) {
+    const direct={...target,strategy:"direct-url",version,url:origin+"/"+version};
+    const result=await runProbeCycle({config:{targets:[direct]},outDir,previousState,fetchImpl});
+    previousState=result.state;
+    if(version==="5") {
+      assert.equal(result.state.entries[slot].version,"10");
+      assert.deepEqual(result.state.history[slot].map(entry=>entry.version),["9","8","7","6"]);
+      assert.equal(result.changed.length,0);
+    }
+  }
+  const selected={...target,strategy:"direct-url",version:"8",url:origin+"/8",sha256:sha(origin+"/8")};
+  const pinned=await runProbeCycle({config:{targets:[selected]},outDir,previousState,fetchImpl});
+  assert.equal(pinned.state.entries[slot].version,"8");
+  assert.deepEqual(pinned.state.history[slot].map(entry=>entry.version),["10","9","7","6"]);
+});
+
 test("independent failed upstream does not erase the previous slot or block a healthy target", async t => {
   const outDir = temporary(t);
   const direct = { ...target, id: "claude-desktop", strategy: "direct-url", version: "2.0", url: origin + "/new" };

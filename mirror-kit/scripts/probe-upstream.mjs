@@ -526,16 +526,26 @@ export async function runProbeCycle({
       }
       if (!updates.length) continue;
       const records = updates.map(({ localPath, ...record }) => record);
-      const ranked = appcast ? stableHistory([...records, ...snapshots], limit) : records;
+      // A cached single-release feed can lag behind an earlier refresh.
+      // Rank it alongside authenticated history, just like an appcast.
+      // New records go first to retain a verified MSIX label correction.
+      const ranked = desktop ? stableHistory([...records, ...snapshots], limit) : records;
+      // The operator may explicitly reselect a pinned direct URL that is
+      // already inside this window. Keep that artifact out of its own history.
+      if (desktop && target.strategy === "direct-url" && target.sha256 &&
+          ranked.includes(records[0]) && snapshots.some(entry => entry.version === records[0].version &&
+            entry.sha256.toLowerCase() === records[0].sha256)) {
+        ranked.unshift(...ranked.splice(ranked.indexOf(records[0]), 1));
+      }
       const current = ranked[0];
       if (desktop && (snapshots.length || ranked.length > 1)) {
-        const rest = appcast ? ranked.slice(1) : stableHistory(snapshots.filter(entry =>
-          compareVersions(entry.version, current.version) !== 0 && entry.sha256.toLowerCase() !== current.sha256
-        ), limit - 1);
-        history[slotKey] = rest.map(archiveEntry);
+        history[slotKey] = ranked.slice(1).map(archiveEntry);
       }
       entries[slotKey] = current;
-      for (const item of updates) changed.push({ slotKey, ...item });
+      for (const [index, item] of updates.entries()) {
+        if (ranked.includes(records[index])) changed.push({ slotKey, ...item });
+        else skipped.push({ id, platform, reason: "outside-version-window" });
+      }
     } catch (error) {
       failures.push(error);
       failed.push({ slotKey, reason: error instanceof IntegrityError ? "integrity" : "upstream-unavailable" });

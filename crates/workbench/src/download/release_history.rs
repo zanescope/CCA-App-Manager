@@ -1,9 +1,7 @@
 //! Older deployments of the public mirror publish only the latest record per platform.
 //! Enrich those catalogs using uploaded, digest-bearing assets on the same route.
 
-use super::{
-    resolve_with_mirror_prefix, OperationPhaseGuard, WorkbenchError, MAX_CATALOG_MANIFEST_BYTES,
-};
+use super::{OperationPhaseGuard, WorkbenchError, MAX_CATALOG_MANIFEST_BYTES};
 use installer::{
     compare_dotted_versions, fetch_bounded_bytes_with_policy, AddressPolicy, CatalogAppEntry,
     CatalogAppKind, CatalogManifest, CatalogSource,
@@ -32,6 +30,92 @@ struct Asset {
     size: u64,
     digest: Option<String>,
     browser_download_url: String,
+}
+
+pub(super) fn is_public(url: &str) -> bool {
+    url == PUBLIC_CATALOG
+        || url
+            .strip_prefix(PUBLIC_CATALOG)
+            .and_then(|s| s.strip_prefix("?refresh="))
+            .is_some_and(|nonce| !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn release_day(version: &str) -> Option<(u64, u64)> {
+    let version = version.trim_start_matches(['v', 'V']).split('+').next()?;
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+// A three-part release and a four-part MSIX use different build counters
+// on the same day. The publisher already ordered those by package identity.
+// Treat the whole mixed day as a tie, avoiding a non-transitive comparator.
+fn newest_first(rows: &mut [&CatalogAppEntry]) {
+    let mut schemes = std::collections::BTreeMap::<_, (bool, bool)>::new();
+    for entry in rows.iter().filter(|e| {
+        e.id == "codex-desktop"
+            && e.platform.starts_with("windows-")
+            && (e.installer_kind == installer::InstallerKind::NativeInstaller
+                || e.system_product_id.is_some())
+    }) {
+        if let Some(day) = release_day(&entry.version) {
+            let (app, package) = schemes.entry(day).or_default();
+            match entry
+                .version
+                .split('+')
+                .next()
+                .unwrap_or_default()
+                .split('.')
+                .count()
+            {
+                3 => *app = true,
+                4 => *package = true,
+                _ => {}
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        if release_day(&a.version).is_some_and(|day| {
+            schemes.get(&day) == Some(&(true, true)) && release_day(&b.version) == Some(day)
+        }) {
+            return Ordering::Equal;
+        }
+        compare_dotted_versions(&b.version, &a.version).unwrap_or(Ordering::Equal)
+    });
+}
+
+/// Keep the signed bytes and the source selection intact. Only the desktop
+/// projection is bounded. A pinned catalog never gains unsigned candidates.
+pub(super) fn window(entries: &[CatalogAppEntry]) -> Vec<&CatalogAppEntry> {
+    let mut projected = Vec::new();
+    let mut by_track = std::collections::BTreeMap::<_, Vec<&CatalogAppEntry>>::new();
+    for entry in entries {
+        if !desktop(entry) {
+            projected.push(entry);
+        } else if installer::is_stable_version(&entry.version) {
+            by_track
+                .entry((&entry.id, &entry.platform))
+                .or_default()
+                .push(entry);
+        }
+    }
+    for (_, mut rows) in by_track {
+        newest_first(&mut rows);
+        let mut chosen: Vec<&CatalogAppEntry> = Vec::new();
+        for row in rows {
+            if chosen.iter().any(|seen| {
+                seen.sha256.eq_ignore_ascii_case(&row.sha256)
+                    || compare_dotted_versions(&seen.version, &row.version) == Some(Ordering::Equal)
+            }) {
+                continue;
+            }
+            chosen.push(row);
+            if chosen.len() == HISTORY_LIMIT {
+                break;
+            }
+        }
+        projected.extend(chosen);
+    }
+    projected
 }
 
 fn desktop(entry: &CatalogAppEntry) -> bool {
@@ -127,10 +211,10 @@ fn with_history(original: &CatalogManifest, releases: &[Release]) -> CatalogMani
                 }
                 continue;
             }
-            if !unique
-                .iter()
-                .any(|e| e.version == older.version || e.sha256 == older.sha256)
-            {
+            if !unique.iter().any(|e| {
+                compare_dotted_versions(&e.version, &older.version) == Some(Ordering::Equal)
+                    || e.sha256.eq_ignore_ascii_case(&older.sha256)
+            }) {
                 unique.push(older);
             }
         }
@@ -158,7 +242,8 @@ fn with_history(original: &CatalogManifest, releases: &[Release]) -> CatalogMani
             compare_dotted_versions(&e.version, &entry.version) == Some(Ordering::Less)
         });
         // Append below after iterating the original records.
-        history.extend(unique.into_iter().rev().take(HISTORY_LIMIT - 1));
+        let remaining = HISTORY_LIMIT - usize::from(installer::is_stable_version(&entry.version));
+        history.extend(unique.into_iter().rev().take(remaining));
     }
     expanded.apps.extend(history);
     expanded
@@ -198,17 +283,17 @@ fn encode_expanded(
 pub(super) async fn expand(
     catalog: &CatalogManifest,
     raw: &str,
-    mirror_prefix: Option<&str>,
+    _mirror_prefix: Option<&str>,
     guard: &OperationPhaseGuard<'_>,
 ) -> Result<Option<String>, WorkbenchError> {
     if !catalog.apps.iter().any(|e| singleton(catalog, e)) {
         return Ok(None);
     }
-    let url = resolve_with_mirror_prefix(RELEASES, mirror_prefix)?;
+    let url = RELEASES;
     // History is optional. Never retry via another route on error or silently
     // continue an installation after the user cancels this request.
     let response = fetch_bounded_bytes_with_policy(
-        &url,
+        url,
         MAX_CATALOG_MANIFEST_BYTES,
         8,
         AddressPolicy::PublicHttps,
@@ -231,6 +316,123 @@ pub(super) async fn expand(
 mod tests {
     use super::*;
     use installer::{verify_and_parse_manifest, CatalogTrustPolicy, InstallerKind};
+
+    #[test]
+    fn refresh_does_not_change_public_identity_or_api_routing() {
+        assert!(is_public(&format!("{PUBLIC_CATALOG}?refresh=17399")));
+        for suffix in [
+            "?owner=other",
+            "?refresh=1&source=x",
+            "#x",
+            "?refresh=1&refresh=2",
+            "/x",
+        ] {
+            assert!(!is_public(&format!("{PUBLIC_CATALOG}{suffix}")));
+        }
+        assert_eq!(
+            super::super::resolve_with_mirror_prefix(RELEASES, Some("https://mirror.example/"))
+                .unwrap(),
+            RELEASES
+        );
+    }
+
+    #[test]
+    fn rolling_window_keeps_five_stable_distinct_versions_per_platform() {
+        let mut rows = catalog().apps;
+        let mut add = |label: &str, hash: &str| {
+            let mut entry = rows[0].clone();
+            entry.version = label.into();
+            entry.sha256 = hash.repeat(64);
+            rows.push(entry);
+        };
+        for (v, h) in [
+            ("2.12-beta.2", "b"),
+            ("2.11", "a"),
+            ("2.10.0.0", "c"),
+            ("2.9", "d"),
+            ("2.8", "e"),
+            ("2.7", "f"),
+            ("2.6", "1"),
+            ("2.5", "2"),
+        ] {
+            add(v, h);
+        }
+        let chosen = window(&rows);
+        let codex: Vec<_> = chosen.iter().filter(|e| e.id == "codex-desktop").collect();
+        assert_eq!(codex.len(), 5);
+        assert!(codex.iter().all(|e| !e.version.contains('-')));
+        assert_eq!(
+            codex
+                .iter()
+                .map(|e| &e.sha256)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            5
+        );
+        assert_eq!(chosen.len(), 7);
+    }
+
+    #[test]
+    fn mixed_store_labels_keep_the_publishers_same_day_order() {
+        let base = catalog().apps[0].clone();
+        let rows = [
+            ("26.1218.5800.0", "a"),
+            ("26.1218.42000", "b"),
+            ("26.1217.9000.0", "c"),
+            ("26.1219.5500.0", "d"),
+            ("26.1217.9100.0", "e"),
+            ("26.1218.41000", "f"),
+        ]
+        .map(|(version, digest)| CatalogAppEntry {
+            version: version.into(),
+            sha256: digest.repeat(64),
+            ..base.clone()
+        });
+        assert_eq!(
+            window(&rows)
+                .iter()
+                .map(|e| e.version.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "26.1219.5500.0",
+                "26.1218.5800.0",
+                "26.1218.42000",
+                "26.1218.41000",
+                "26.1217.9100.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_history_fills_the_window_before_version_aliases_or_prereleases_can_consume_slots() {
+        let mut current = catalog();
+        let releases = [
+            ("2.9.0", "b"),
+            ("2.9", "c"),
+            ("2.8", "d"),
+            ("2.7", "e"),
+            ("2.6", "f"),
+            ("2.5", "1"),
+        ]
+        .map(|(v, d)| release("claude", v, d));
+        for version in ["2.10.0", "2.10.0-rc.1"] {
+            current.apps[1].version = version.into();
+            current.apps[1].sources[0].url = release("claude", version, "a").assets[0]
+                .browser_download_url
+                .clone();
+            let expanded = with_history(&current, &releases);
+            let versions = window(&expanded.apps)
+                .into_iter()
+                .filter(|r| r.id == "claude-desktop")
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(versions.len(), 5, "{version}: {versions:?}");
+            assert_eq!(
+                versions.last().copied(),
+                Some(if version.contains('-') { "2.5" } else { "2.6" })
+            );
+        }
+    }
 
     #[test]
     fn history_augmentation_preserves_the_exact_runtime_release() {
