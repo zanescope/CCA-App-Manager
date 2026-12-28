@@ -40,28 +40,77 @@ fn check_codex_pair(scope: &Scope, inventory: &Inventory) -> Result<(), Workbenc
     Ok(())
 }
 
+fn check_claude_pairs(snapshot: &Inventory, current: &Inventory) -> Result<(), WorkbenchError> {
+    use homes::{Home, Selector};
+    const DESKTOP: &str = "claude_desktop_config.json";
+    const META: &str = "configLibrary/_meta.json";
+    let stale = || {
+        WorkbenchError::precondition(
+            "Claude 配置和当前服务条目来自不同快照，已保留现有配置。请先核对桌面端配置库。",
+        )
+    };
+    fn files(inventory: &Inventory, home: Home) -> BTreeMap<&str, &homes::Member> {
+        inventory
+            .files
+            .iter()
+            .filter(|file| file.home == home)
+            .map(|file| (file.name.as_str(), file))
+            .collect()
+    }
+    for home in [Home::Desktop, Home::DesktopLocal3p, Home::DesktopRoaming3p] {
+        let before = files(snapshot, home);
+        let live = files(current, home);
+        let effective = |name: &str| before.get(name).or_else(|| live.get(name));
+        let Some(desktop) = effective(DESKTOP) else {
+            continue;
+        };
+        // A first-party selection cannot activate newly introduced gateways.
+        if desktop.selector == Some(Selector::Official) {
+            continue;
+        }
+        // Without a saved appliedId we cannot prove a newly added entry
+        // is dormant. In that case guard the complete library namespace.
+        let selected = match effective(META).and_then(|meta| meta.selector.as_ref()) {
+            Some(Selector::Profile(hash)) => Some(hash),
+            Some(Selector::Inactive) => continue,
+            _ => None,
+        };
+        let relevant = |name: &str| {
+            name == DESKTOP
+                || name == META
+                || (name.starts_with("configLibrary/")
+                    && selected.is_none_or(|id| *id == homes::profile_key(name)))
+        };
+        let changed = before.iter().any(|(name, stored)| {
+            relevant(name) && live.get(name).is_none_or(|now| now.digest != stored.digest)
+        });
+        if changed
+            && live
+                .keys()
+                .any(|name| relevant(name) && !before.contains_key(name))
+        {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
+
 fn plan(
     manager: &OperationCoordinator,
     scope: &Scope,
     id: &str,
 ) -> Result<RestorePlan, WorkbenchError> {
-    let manifest = archive::read(&snapshot_root(manager)?, id)?;
-    if manifest.snapshot.app != scope.app
-        || manifest.flavor_digest != sha256_hex(manager.flavor_id.as_bytes())
-        || manifest.inventory.bindings != scope.bindings()?
-        || manifest.inventory.generation != scope.generation(manager)?
-    {
-        return Err(changed());
-    }
-    for member in &manifest.inventory.files {
-        scope.target(member.home, &member.name)?;
-    }
+    let manifest = manager.available_snapshot(scope, id)?;
     let pending = scope.check_pending(manager, Some(id))?;
     // A torn transaction may currently lack one of the sidecars. The journal
     // binds the pre/post images and recovery verifies every live file.
     let live = if pending.is_none() {
         check_codex_pair(scope, &manifest.inventory)?;
-        Some(scope.inventory(manager)?)
+        let current = scope.inventory(manager)?;
+        if scope.app == TargetApp::Claude {
+            check_claude_pairs(&manifest.inventory, &current)?;
+        }
+        Some(current)
     } else {
         None
     };
@@ -316,5 +365,59 @@ impl OperationCoordinator {
         }
         operation.transition(OperationPhase::Finishing)?;
         Ok(manifest.snapshot)
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn claude_restore_cannot_activate_a_configuration_added_after_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let manager = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("state")),
+            PathGuard::empty(),
+            AuditStore::open(base.join("audit.jsonl")),
+            "test",
+        );
+        let home = base.join("Claude-3p");
+        fs::create_dir(&home).unwrap();
+        let scope = Scope::from_homes(
+            &manager,
+            TargetApp::Claude,
+            BTreeMap::from([(homes::Home::DesktopLocal3p, home.clone())]),
+        )
+        .unwrap();
+        let config = home.join("claude_desktop_config.json");
+        let library = home.join("configLibrary");
+        fs::write(&config, r#"{"deploymentMode":"3p"}"#).unwrap();
+        let prior = scope.inventory(&manager).unwrap();
+        fs::write(&config, r#"{"deploymentMode":"1p"}"#).unwrap();
+        fs::create_dir(&library).unwrap();
+        fs::write(library.join("_meta.json"), r#"{"appliedId":"later"}"#).unwrap();
+        fs::write(
+            library.join("later.json"),
+            r#"{"deploymentMode":"3p","inferenceGatewayBaseUrl":"https://later.invalid"}"#,
+        )
+        .unwrap();
+        let live = fs::read(&config).unwrap();
+        assert!(check_claude_pairs(&prior, &scope.inventory(&manager).unwrap()).is_err());
+        assert_eq!(fs::read(&config).unwrap(), live);
+        fs::remove_file(library.join("_meta.json")).unwrap();
+        assert!(check_claude_pairs(&prior, &scope.inventory(&manager).unwrap()).is_err());
+        fs::write(library.join("_meta.json"), r#"{"appliedId":"later"}"#).unwrap();
+        fs::write(&config, r#"{"deploymentMode":"3p"}"#).unwrap();
+        let whole = scope.inventory(&manager).unwrap();
+        fs::write(&config, r#"{"deploymentMode":"1p"}"#).unwrap();
+        fs::write(library.join("other.json"), "user").unwrap();
+        check_claude_pairs(&whole, &scope.inventory(&manager).unwrap()).unwrap();
+        fs::write(library.join("later.json"), "edited").unwrap();
+        let mut library_only = whole;
+        library_only
+            .files
+            .retain(|f| f.name.starts_with("configLibrary/"));
+        fs::write(&config, r#"{"deploymentMode":"3p"}"#).unwrap();
+        assert!(check_claude_pairs(&library_only, &scope.inventory(&manager).unwrap()).is_err());
     }
 }

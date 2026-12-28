@@ -16,7 +16,37 @@ use zeroize::Zeroizing;
 const CHUNK: usize = 256 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 
-fn slot(manifest: &Manifest) -> String {
+pub(super) fn owner(manifest: &Manifest) -> Result<String, WorkbenchError> {
+    digest(&(
+        manifest.snapshot.app,
+        &manifest.flavor_digest,
+        &manifest.inventory.bindings,
+    ))
+}
+
+// A routing hint can attribute damage, never authorize restoration or deletion.
+// Legacy manifests with intact envelope fields need no migration.
+pub(super) fn owner_hint(dir: &Path) -> Option<String> {
+    let hint = tx_engine::checked_path(&dir.join("owner.sha256")).ok()?;
+    if fs::metadata(&hint).is_ok_and(|m| m.is_file() && m.len() == 64) {
+        if let Ok(value) = fs::read_to_string(hint) {
+            if tx_engine::is_sha256_hex(&value) {
+                return Some(value);
+            }
+        }
+    }
+    let manifest = tx_engine::checked_path(&dir.join("manifest.json")).ok()?;
+    if !fs::metadata(&manifest).is_ok_and(|m| m.is_file() && m.len() <= MAX_MANIFEST) {
+        return None;
+    }
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(manifest).ok()?).ok()?;
+    let app: TargetApp = serde_json::from_value(raw["snapshot"]["app"].clone()).ok()?;
+    let bindings: BTreeMap<homes::Home, String> =
+        serde_json::from_value(raw["inventory"]["bindings"].clone()).ok()?;
+    digest(&(app, raw["flavor_digest"].as_str()?, &bindings)).ok()
+}
+
+pub(super) fn slot(manifest: &Manifest) -> String {
     format!(
         "snapshot-{}-{}",
         manifest.flavor_digest, manifest.snapshot.id
@@ -194,31 +224,76 @@ fn db(path: &Path, create: bool) -> Result<Connection, WorkbenchError> {
 // A damaged WAL can be silently ignored by SQLite while the base database
 // continues to pass quick_check. Compare the last committed frame in the
 // current salt epoch with SQLite's own verified view on the disposable copy.
+// SQLite's WAL header specifies the byte order of its rolling pairs of
+// 32-bit words. The stored checksum itself is always big-endian.
+fn checksum(bytes: &[u8], little: bool, state: &mut [u32; 2]) -> Result<(), WorkbenchError> {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    if !remainder.is_empty() {
+        return Err(invalid());
+    }
+    let word = |v: [u8; 4]| {
+        if little {
+            u32::from_le_bytes(v)
+        } else {
+            u32::from_be_bytes(v)
+        }
+    };
+    for pair in chunks {
+        let first = word([pair[0], pair[1], pair[2], pair[3]]);
+        let second = word([pair[4], pair[5], pair[6], pair[7]]);
+        state[0] = state[0].wrapping_add(first).wrapping_add(state[1]);
+        state[1] = state[1].wrapping_add(second).wrapping_add(state[0]);
+    }
+    Ok(())
+}
+
+fn valid_checksum(stored: &[u8], state: [u32; 2]) -> bool {
+    stored.len() == 8
+        && stored[..4] == state[0].to_be_bytes()
+        && stored[4..] == state[1].to_be_bytes()
+}
+
 fn committed_frame(path: &Path, size: u64) -> Result<u64, WorkbenchError> {
-    use std::io::Seek;
     let mut file = fs::File::open(path)?;
     let mut header = [0u8; 32];
     file.read_exact(&mut header).map_err(|_| invalid())?;
+    let little = match &header[..4] {
+        b"\x37\x7f\x06\x82" => true,
+        b"\x37\x7f\x06\x83" => false,
+        _ => return Err(invalid()),
+    };
     let page = u32::from_be_bytes(header[8..12].try_into().map_err(|_| invalid())?);
-    if !matches!(&header[..4], b"\x37\x7f\x06\x82" | b"\x37\x7f\x06\x83")
-        || !(512..=65536).contains(&page)
+    let step = 24 + u64::from(page);
+    if !(512..=65536).contains(&page)
         || !page.is_power_of_two()
-        || !(size - 32).is_multiple_of(24 + u64::from(page))
+        || size < 32
+        || !(size - 32).is_multiple_of(step)
     {
         return Err(invalid());
     }
+    let mut state = [0, 0];
+    checksum(&header[..24], little, &mut state)?;
+    if !valid_checksum(&header[24..], state) {
+        return Err(invalid());
+    }
+    let mut payload = Zeroizing::new(vec![0u8; page as usize]);
     let mut last = 0;
-    for index in 1..=((size - 32) / (24 + u64::from(page))) {
+    for index in 1..=((size - 32) / step) {
         let mut frame = [0u8; 24];
         file.read_exact(&mut frame).map_err(|_| invalid())?;
         if frame[8..16] != header[16..24] {
-            // Checkpointed SQLite databases may retain frames from a previous epoch.
+            // A checkpoint can leave a tail from a previous salt epoch.
             break;
+        }
+        file.read_exact(&mut payload).map_err(|_| invalid())?;
+        checksum(&frame[..8], little, &mut state)?;
+        checksum(&payload, little, &mut state)?;
+        if !valid_checksum(&frame[16..], state) {
+            return Err(invalid());
         }
         if frame[4..8] != [0; 4] {
             last = index;
         }
-        file.seek_relative(i64::from(page))?;
     }
     Ok(last)
 }
@@ -232,6 +307,20 @@ fn check_sqlite(dir: &Path, inventory: &Inventory) -> Result<(), WorkbenchError>
         .enumerate()
         .filter(|(_, f)| f.home == homes::Home::Codex && homes::is_database(&f.name))
     {
+        // A newly created SQLite file can be empty until its first write.
+        // Preserve it verbatim without letting SQLite initialize it.
+        if main.size == 0 {
+            if inventory.files.iter().any(|f| {
+                f.home == main.home
+                    && f.size > 0
+                    && f.name
+                        .strip_prefix(&main.name)
+                        .is_some_and(|suffix| matches!(suffix, "-shm" | "-wal"))
+            }) {
+                return Err(invalid());
+            }
+            continue;
+        }
         if main.size < 100 {
             return Err(invalid());
         }
@@ -344,6 +433,10 @@ pub(super) fn publish(
             index,
         )?;
     }
+    tx_engine::write_synced_bytes(
+        &staging.path().join("owner.sha256"),
+        owner(manifest)?.as_bytes(),
+    )?;
     tx_engine::write_synced_bytes(&staging.path().join("manifest.json"), &body)?;
     drop(unpack(manifest, staging.path(), lock, key, false)?);
     gate()?;
@@ -392,4 +485,28 @@ pub(super) fn with_key(
         vault.remove(&id)?;
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn damaged_wal_checksum_is_rejected_before_sqlite_can_discard_the_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let conn = db(&base.join("real.sqlite"), true).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE test(v); INSERT INTO test VALUES(5);").unwrap();
+    let mut bytes = fs::read(base.join("real.sqlite-wal")).unwrap();
+    drop(conn);
+    let fixture = base.join("copy.sqlite-wal");
+    let size = bytes.len() as u64;
+    fs::write(&fixture, &bytes).unwrap();
+    assert!(committed_frame(&fixture, size).unwrap() > 0);
+    for index in [24, 32 + 16, bytes.len() - 1] {
+        bytes[index] ^= 1;
+        fs::write(&fixture, &bytes).unwrap();
+        assert!(
+            committed_frame(&fixture, size).is_err(),
+            "damaged byte at {index}"
+        );
+        bytes[index] ^= 1;
+    }
 }

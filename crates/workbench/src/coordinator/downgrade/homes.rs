@@ -35,6 +35,82 @@ pub(super) struct Member {
     pub name: String,
     pub size: u64,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Selector>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(super) enum Selector {
+    Official,
+    Profile(String),
+    Inactive,
+}
+
+fn selector(
+    path: &Path,
+    name: &str,
+    meta: &fs::Metadata,
+    hash: &str,
+) -> Result<Option<Selector>, WorkbenchError> {
+    if !matches!(
+        name,
+        "claude_desktop_config.json" | "configLibrary/_meta.json"
+    ) || meta.len() > 1024 * 1024
+    {
+        return Ok(None);
+    }
+    let bytes = zeroize::Zeroizing::new(fs::read(path)?);
+    if sha256_hex(&bytes) != hash {
+        return Err(changed());
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    if name == "claude_desktop_config.json" {
+        return Ok((value["deploymentMode"] == "1p").then_some(Selector::Official));
+    }
+    let Some(id) = value.get("appliedId") else {
+        return Ok(None);
+    };
+    if id.is_null() {
+        return Ok(Some(Selector::Inactive));
+    }
+    let Some(id) = id.as_str().filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) else {
+        return Ok(None);
+    };
+    let profile = format!("configLibrary/{id}.json");
+    Ok(Some(Selector::Profile(profile_key(&profile))))
+}
+
+pub(super) fn profile_key(name: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        sha256_hex(name.to_lowercase().as_bytes())
+    } else {
+        sha256_hex(name.as_bytes())
+    }
+}
+
+fn hot_journal(path: &Path) -> Result<bool, WorkbenchError> {
+    use std::io::Read;
+    let Some(meta) = checked_file(path)? else {
+        return Ok(false);
+    };
+    if meta.len() == 0 {
+        return Ok(false);
+    }
+    // PERSIST mode invalidates the 28-byte rollback journal header in
+    // place. A partial, unknown or nonzero header remains blocking.
+    if meta.len() < 28 {
+        return Ok(true);
+    }
+    let mut header = [0u8; 28];
+    fs::File::open(path)?.read_exact(&mut header)?;
+    Ok(header != [0; 28])
 }
 
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -272,10 +348,20 @@ impl Scope {
             return Err(unsafe_path());
         }
         let target = root.join(name);
-        if tx_engine::checked_path(&target)? != target {
-            return Err(unsafe_path());
+        let physical = tx_engine::checked_path(&target)?;
+        if physical != target {
+            // checked_path has already excluded every redirected ancestor.
+            // Accept only the filesystem's actual case inside this exact home.
+            let actual = physical.strip_prefix(root).map_err(|_| unsafe_path())?;
+            if !cfg!(any(windows, target_os = "macos"))
+                || actual
+                    .to_str()
+                    .is_none_or(|s| s.replace('\\', "/").to_lowercase() != name.to_lowercase())
+            {
+                return Err(unsafe_path());
+            }
         }
-        Ok(target)
+        Ok(physical)
     }
 
     pub fn check_pending(
@@ -366,9 +452,7 @@ impl Scope {
                                 .strip_suffix("-journal")
                                 .filter(|main| is_database(main))
                             {
-                                if checked_file(&root.join(format!("{prefix}{main}-journal")))?
-                                    .is_some_and(|meta| meta.len() > 0)
-                                {
+                                if hot_journal(&root.join(format!("{prefix}{main}-journal")))? {
                                     return Err(pending());
                                 }
                             }
@@ -397,11 +481,14 @@ impl Scope {
                     if files.len() >= MAX_FILES {
                         return Err(invalid());
                     }
+                    let digest = tx_engine::file_sha256_hex(&path)?;
+                    let selector = selector(&path, &name, &meta, &digest)?;
                     files.push(Member {
                         home,
                         name,
                         size: meta.len(),
-                        digest: tx_engine::file_sha256_hex(&path)?,
+                        digest,
+                        selector,
                     });
                 }
             }

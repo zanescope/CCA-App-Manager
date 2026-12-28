@@ -9,6 +9,7 @@ use homes::{Inventory, Scope};
 use tx_engine::AuditSink;
 
 mod archive;
+mod deletion;
 mod homes;
 mod restore;
 #[cfg(test)]
@@ -162,6 +163,41 @@ pub(super) struct CaptureRequest<'a> {
 }
 
 impl OperationCoordinator {
+    /// Called with the installation-health lease held, before publishing the
+    /// receipt. The deletion coordinator must hold that same lease to begin
+    /// retirement. This read acquires no file locks and never opens the vault.
+    pub(super) fn require_available_snapshot(
+        &self,
+        app: TargetApp,
+        id: &str,
+    ) -> Result<(), WorkbenchError> {
+        let scope = Scope::new(self, app)?;
+        self.available_snapshot(&scope, id)?;
+        scope.check_pending(self, None)?;
+        Ok(())
+    }
+
+    fn available_snapshot(&self, scope: &Scope, id: &str) -> Result<Manifest, WorkbenchError> {
+        let root = snapshot_root(self)?;
+        let manifest = archive::read(&root, id)?;
+        if deletion::pending(&root.join(id))? {
+            return Err(WorkbenchError::precondition(
+                "该快照正在删除，请先完成删除操作。",
+            ));
+        }
+        if manifest.snapshot.app != scope.app
+            || manifest.flavor_digest != sha256_hex(self.flavor_id.as_bytes())
+            || manifest.inventory.bindings != scope.bindings()?
+            || manifest.inventory.generation != scope.generation(self)?
+        {
+            return Err(changed());
+        }
+        for member in &manifest.inventory.files {
+            scope.target(member.home, &member.name)?;
+        }
+        Ok(manifest)
+    }
+
     fn closed_snapshot_scope(
         &self,
         app: TargetApp,
@@ -365,7 +401,13 @@ impl OperationCoordinator {
         let pending = discover_pending_journals_readonly(&state)?;
         let mut snapshots = Vec::new();
         let mut damaged = 0u32;
-        let mut healthy = false;
+        let expected = digest(&(
+            app,
+            sha256_hex(self.flavor_id.as_bytes()),
+            scope.bindings()?,
+        ))?;
+        let mut unknown = 0u32;
+        let mut foreign = false;
         for item in fs::read_dir(&root)? {
             let item = item?;
             let Some(id) = item
@@ -377,14 +419,15 @@ impl OperationCoordinator {
                 continue;
             };
             let Ok(manifest) = archive::read(&root, &id) else {
-                damaged = damaged.saturating_add(1);
+                match archive::owner_hint(&item.path()) {
+                    Some(origin) if origin == expected => damaged = damaged.saturating_add(1),
+                    Some(_) => foreign = true,
+                    None => unknown = unknown.saturating_add(1),
+                }
                 continue;
             };
-            healthy = true;
-            if manifest.snapshot.app != app
-                || manifest.flavor_digest != sha256_hex(self.flavor_id.as_bytes())
-                || manifest.inventory.bindings != scope.bindings()?
-            {
+            if archive::owner(&manifest)? != expected {
+                foreign = true;
                 continue;
             }
             let mut snapshot = manifest.snapshot;
@@ -396,10 +439,15 @@ impl OperationCoordinator {
                 .cmp(&a.restore_pending)
                 .then_with(|| b.created_at.cmp(&a.created_at))
         });
+        // Pre-hint folders with an unreadable manifest cannot be assigned
+        // across multiple clients. Retain the single-owner legacy warning.
+        if !foreign && !snapshots.is_empty() {
+            damaged = damaged.saturating_add(unknown);
+        }
         if damaged > 0 {
             if let Some(first) = snapshots.first_mut() {
                 first.damaged_count = Some(damaged);
-            } else if !healthy {
+            } else {
                 return Err(invalid());
             }
         }

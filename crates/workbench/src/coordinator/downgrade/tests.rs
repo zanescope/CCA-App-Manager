@@ -791,3 +791,225 @@ fn vault_prompts_never_hold_profile_locks_during_capture_or_restore() {
         "before"
     );
 }
+
+#[test]
+fn empty_sqlite_files_and_clean_persist_journals_roundtrip_without_opening_the_live_db() {
+    let f = Fixture::new();
+    let database = f.home.join("state_12.sqlite");
+    fs::write(&database, []).unwrap();
+    let empty = f.capture(&f.preview()).unwrap();
+    assert_eq!(empty.database_count, 1);
+    fs::write(&database, "edited").unwrap();
+    f.restore(&empty.id).unwrap();
+    assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+    let source = sql(&database);
+    source.execute_batch("PRAGMA journal_mode=PERSIST; CREATE TABLE records(v); INSERT INTO records VALUES('persist');").unwrap();
+    drop(source);
+    let journal = f.home.join("state_12.sqlite-journal");
+    if !journal.exists() {
+        fs::write(&journal, [0u8; 512]).unwrap();
+    }
+    let bytes = fs::read(&journal).unwrap();
+    assert!(!bytes.is_empty() && bytes.iter().take(28).all(|b| *b == 0));
+    let snap = f.capture(&f.preview()).unwrap();
+    assert_eq!(snap.database_count, 1);
+    assert_eq!(fs::read(journal).unwrap(), bytes);
+}
+
+#[test]
+fn foreign_corrupt_manifests_never_change_this_clients_inventory_or_health() {
+    let f = Fixture::new();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let manifest = f.path(&snapshot.id).join("manifest.json");
+    let baseline = fs::read(&manifest).unwrap();
+    for foreign in ["claude", "antigravity", "other-flavor"] {
+        let broken = format!("downgrade-{}", uuid::Uuid::new_v4().simple());
+        let dir = f.path(&broken);
+        fs::create_dir(&dir).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&baseline).unwrap();
+        value["snapshot"]["id"] = broken.clone().into();
+        if foreign == "other-flavor" {
+            value["flavor_digest"] = sha256_hex(b"other").into();
+        } else {
+            value["snapshot"]["app"] = foreign.into();
+        }
+        value["snapshot"]["databaseCount"] = 9000.into();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f.saved(), vec![snapshot.clone()]);
+        assert!(f.restore(&broken).is_err());
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_different_disk_case_for_a_known_leaf_is_not_an_escape() {
+    let f = Fixture::new();
+    fs::write(f.home.join("AUTH.JSON"), "synthetic").unwrap();
+    if f.home.join("auth.json").exists() {
+        let preview = f.preview();
+        assert_eq!(preview.file_count, 1);
+        let snapshot = f.capture(&preview).unwrap();
+        fs::write(f.home.join("AUTH.JSON"), "newer").unwrap();
+        f.restore(&snapshot.id).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.home.join("AUTH.JSON")).unwrap(),
+            "synthetic"
+        );
+    }
+}
+
+#[test]
+fn deleting_one_snapshot_needs_explicit_consent_exact_identity_and_verified_payloads() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "live").unwrap();
+    let a = f.capture(&f.preview()).unwrap();
+    let b = f.capture(&f.preview()).unwrap();
+    let remove = |id: &str, yes: bool| {
+        f.manager
+            .delete_downgrade_snapshot_with_vault(APP, id, yes, &f.vault)
+    };
+    assert!(remove(&a.id, false).is_err());
+    assert!(remove("../outside", true).is_err());
+    assert_eq!(f.vault.0.lock().unwrap().len(), 2);
+    let marker = f.path(&a.id).join("unexpected");
+    fs::write(&marker, "user").unwrap();
+    assert!(remove(&a.id, true).is_err());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "user");
+    fs::remove_file(marker).unwrap();
+    let db = f.path(&a.id).join("0.bin");
+    let original = fs::read(&db).unwrap();
+    fs::write(&db, "tampered").unwrap();
+    assert!(remove(&a.id, true).is_err());
+    assert_eq!(f.vault.0.lock().unwrap().len(), 2);
+    fs::write(&db, original).unwrap();
+    let (_, state) = f.manager.shared_state.install_dir_for(&f.home).unwrap();
+    let busy = state.join("active-shared-tx.json");
+    fs::write(&busy, "pending").unwrap();
+    assert!(remove(&a.id, true).is_err());
+    fs::remove_file(busy).unwrap();
+    let health = f
+        .manager
+        .shared_state
+        .base_dir()
+        .join("installation-health/codex.json");
+    fs::create_dir_all(health.parent().unwrap()).unwrap();
+    fs::write(&health, "pending").unwrap();
+    assert!(remove(&a.id, true).is_err());
+    fs::remove_file(health).unwrap();
+    let slot = state.join("connection-codex/current.json");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&slot, "changed generation").unwrap();
+    assert!(f.restore(&a.id).is_err());
+    remove(&a.id, true).unwrap();
+    assert!(!f.path(&a.id).exists());
+    assert_eq!(f.saved(), vec![b.clone()]);
+    assert_eq!(f.vault.0.lock().unwrap().len(), 1);
+    assert_eq!(
+        fs::read_to_string(f.home.join("auth.json")).unwrap(),
+        "live"
+    );
+    assert!(remove(&a.id, true).is_err());
+    fs::remove_file(slot).unwrap();
+    f.restore(&b.id).unwrap();
+}
+
+#[test]
+fn an_interrupted_restore_keeps_its_only_recovery_material() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "before").unwrap();
+    let snap = f.capture(&f.preview()).unwrap();
+    fs::write(f.home.join("config.toml"), "after").unwrap();
+    assert!(
+        tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || f.restore(&snap.id))
+            .is_err()
+    );
+    assert!(f
+        .manager
+        .delete_downgrade_snapshot_with_vault(APP, &snap.id, true, &f.vault)
+        .is_err());
+    assert!(f.saved()[0].restore_pending);
+    assert_eq!(f.vault.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn delete_resumes_only_an_authenticated_receipt_after_losing_the_vault_response() {
+    struct Lost<'a>(&'a MemoryVault);
+    impl CredentialVault for Lost<'_> {
+        fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<::connections::SecretBytes>, ::connections::ConnectionError> {
+            self.0.get(id)
+        }
+        fn put(&self, _: &str, _: &[u8]) -> Result<(), ::connections::ConnectionError> {
+            panic!("deletion must never issue a new key")
+        }
+        fn remove(&self, id: &str) -> Result<(), ::connections::ConnectionError> {
+            self.0.remove(id)?;
+            Err(::connections::ConnectionError::Vault(
+                "lost response".into(),
+            ))
+        }
+    }
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "kept").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let delete = |vault: &dyn CredentialVault| {
+        f.manager
+            .delete_downgrade_snapshot_with_vault(APP, &snapshot.id, true, vault)
+    };
+    let dir = f.path(&snapshot.id);
+    assert!(delete(&Lost(&f.vault)).is_err());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert!(dir.join("delete-intent.json").exists());
+    assert!(f.restore(&snapshot.id).is_err());
+    let file = dir.join("0.bin");
+    let saved = fs::read(&file).unwrap();
+    fs::write(&file, "unexpected replacement").unwrap();
+    assert!(delete(&f.vault).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"unexpected replacement");
+    fs::write(&file, &saved).unwrap();
+    delete(&f.vault).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), b"kept");
+}
+
+#[test]
+fn installation_health_cannot_publish_a_deleted_retiring_or_stale_snapshot() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "before").unwrap();
+    let snap = f.capture(&f.preview()).unwrap();
+    let check = || f.manager.require_available_snapshot(APP, &snap.id);
+    let health = f
+        .manager
+        .shared_state
+        .base_dir()
+        .join("installation-health/codex.json");
+    let guard = f
+        .manager
+        .shared_state
+        .try_acquire_lock(&health, "test", "fixture", "health")
+        .unwrap();
+    check().unwrap();
+    let marker = f.path(&snap.id).join("delete-intent.json");
+    fs::write(&marker, "pending").unwrap();
+    assert!(check().is_err());
+    fs::remove_file(marker).unwrap();
+    let (_, state) = f.manager.shared_state.install_dir_for(&f.home).unwrap();
+    let current = state.join("connection-codex/current.json");
+    fs::create_dir_all(current.parent().unwrap()).unwrap();
+    fs::write(&current, "unrelated generation").unwrap();
+    assert!(check().is_err());
+    fs::remove_file(current).unwrap();
+    check().unwrap();
+    drop(guard);
+    f.manager
+        .delete_downgrade_snapshot_with_vault(APP, &snap.id, true, &f.vault)
+        .unwrap();
+    assert!(check().is_err());
+    assert!(!health.exists());
+}
