@@ -423,3 +423,130 @@ fn claude_partial_catalog_store_handoff_reports_the_degradation_without_failing_
         "{note}"
     );
 }
+
+fn store_version(root: &Path, version: &str) {
+    fs::write(
+        root.join("AppxManifest.xml"),
+        format!(r#"<Package><Identity Name="Claude" Version="{version}" /></Package>"#),
+    )
+    .unwrap();
+}
+
+fn published_version_fixture() -> (tempfile::TempDir, OperationCoordinator, PathBuf, PathBuf) {
+    let (temp, root, owner, source) = handoff_fixture();
+    let copy = root.join("selected");
+    owner
+        .prepare_claude_portable_copy(&source, Some(&copy), &Stopped)
+        .unwrap();
+    (temp, owner, source, copy)
+}
+
+#[test]
+fn claude_version_evidence_exposes_inner_release_and_rejects_source_regression() {
+    let (_temp, root, owner, old) = handoff_fixture();
+    let next = package(&root, "18.35363.3");
+    let copy = root.join("selected");
+    store_version(&old, "2.0.9.0");
+    store_version(&next, "2.0.8.0");
+    let report = owner
+        .prepare_claude_portable_copy(&old, Some(&copy), &Stopped)
+        .unwrap();
+    assert_eq!(report.app_version, "2.0.9.0");
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["applicationVersion"],
+        "18.35363.2"
+    );
+    let before = installer::compute_dir_tree_fingerprint(&copy).unwrap();
+    assert!(owner
+        .sync_claude_portable_from_store_root(&next, &copy, &Stopped)
+        .is_err());
+    assert_eq!(
+        installer::compute_dir_tree_fingerprint(&copy).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn claude_version_evidence_prevents_unconfirmed_same_release_resync_and_package_rollback() {
+    let (_temp, owner, old, copy) = published_version_fixture();
+    let before = installer::compute_dir_tree_fingerprint(&copy).unwrap();
+    store_version(&old, "18.35363.3.0");
+    assert!(owner
+        .sync_claude_portable_from_store_root(&old, &copy, &Stopped)
+        .is_err());
+    assert_eq!(
+        installer::compute_dir_tree_fingerprint(&copy).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn claude_version_evidence_revises_only_a_pinned_newer_wrapper_on_the_same_inner_release() {
+    let (_temp, owner, source, copy) = published_version_fixture();
+    let before = installer::compute_dir_tree_fingerprint(&copy).unwrap();
+    let revision = |version: &str| store_version(&source, version);
+    let try_sync = |version: &str, pkg: Option<&str>, confirmed| {
+        owner.sync_reviewed_claude_portable(&source, version, pkg, confirmed, &Store, &Stopped)
+    };
+    revision("18.35363.3.0");
+    for (app, pkg, confirmed) in [
+        ("18.35363.2", Some("18.35363.3.0"), false),
+        ("18.35363.2", None, true),
+        ("18.35363.2", Some("18.35363.4.0"), true),
+        ("18.35363.3", Some("18.35363.3.0"), true),
+    ] {
+        assert!(!matches!(
+            try_sync(app, pkg, confirmed),
+            Ok(PortableHandoff {
+                sync: InstallStepStatus::Completed,
+                ..
+            })
+        ));
+        assert_eq!(
+            installer::compute_dir_tree_fingerprint(&copy).unwrap(),
+            before
+        );
+    }
+    let approved = try_sync("18.35363.2", Some("18.35363.3.0"), true).unwrap();
+    assert_eq!(approved.sync, InstallStepStatus::Completed, "{approved:?}");
+    assert_eq!(
+        installer::archive::read_appx_manifest_version(&copy).as_deref(),
+        Some("18.35363.3.0")
+    );
+    let installed = installer::compute_dir_tree_fingerprint(&copy).unwrap();
+    for wrapper in ["18.35363.3.0", "18.35363.1.0"] {
+        revision(wrapper);
+        assert!(!matches!(
+            try_sync("18.35363.2", Some(wrapper), true),
+            Ok(PortableHandoff {
+                sync: InstallStepStatus::Completed,
+                ..
+            })
+        ));
+        assert_eq!(
+            installer::compute_dir_tree_fingerprint(&copy).unwrap(),
+            installed
+        );
+    }
+}
+
+#[test]
+fn claude_version_evidence_requires_the_reviewed_copy_to_still_exist_under_lock() {
+    let (_temp, owner, source, copy) = published_version_fixture();
+    let held = copy.with_file_name("moved");
+    fs::rename(&copy, &held).unwrap();
+    let previous = installer::compute_dir_tree_fingerprint(&held).unwrap();
+    let revision = ClaudeSyncReview {
+        application: Some("18.35363.2"),
+        package: Some("18.35363.2.0"),
+        revision: true,
+    };
+    assert!(owner
+        .clone_or_sync_claude_portable(&source, Some(&copy), Some(revision), &Stopped)
+        .is_err());
+    assert!(!copy.exists());
+    assert_eq!(
+        installer::compute_dir_tree_fingerprint(&held).unwrap(),
+        previous
+    );
+}

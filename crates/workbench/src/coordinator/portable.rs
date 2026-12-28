@@ -171,6 +171,10 @@ pub struct RegisteredPortableEntry {
     pub secondary_asar: Option<String>,
     pub exe_path: Option<String>,
     pub registered_at: String,
+    // Optional advisory evidence. Keep malformed/newer evidence isolated
+    // from the legacy path registry and its recovery authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) version_evidence: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -382,13 +386,18 @@ impl OperationCoordinator {
         &self,
         target: &InstallTargetFiles,
     ) -> Result<(), WorkbenchError> {
-        self.persist_registered_portable_installation_at(target, &chrono::Utc::now().to_rfc3339())
+        self.persist_registered_portable_installation_at(
+            target,
+            &chrono::Utc::now().to_rfc3339(),
+            crate::scan::versions::archive_origin(self, target),
+        )
     }
 
     pub(super) fn persist_registered_portable_installation_at(
         &self,
         target: &InstallTargetFiles,
         registered_at: &str,
+        version_evidence: Option<serde_json::Value>,
     ) -> Result<(), WorkbenchError> {
         create_synced_directories(self.shared_state.base_dir())?;
         let lock_path = registry_lock_path(&self.shared_state);
@@ -439,6 +448,7 @@ impl OperationCoordinator {
             secondary_asar: canonical_secondary,
             exe_path: canonical_exe,
             registered_at: registered_at.to_owned(),
+            version_evidence,
         });
 
         write_atomic_json(&reg_path, &reg, "reg-portable")?;
@@ -614,7 +624,15 @@ impl OperationCoordinator {
             } else {
                 electron_state::clear_store_provenance_in_state_dir(lock.install_state_dir())?;
             }
-            self.persist_registered_portable_installation_at(&portable_target, recorded_at)?;
+            self.persist_registered_portable_installation_at(
+                &portable_target,
+                recorded_at,
+                crate::scan::versions::clone_origin(
+                    &portable_target,
+                    Path::new(&record.source_root),
+                    &published.asar_sha256,
+                ),
+            )?;
             let codex_exe_for_host = portable_target.exe_path.clone();
             self.path_guard
                 .register_writable_installation(portable_target)?;

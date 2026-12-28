@@ -38,6 +38,9 @@ pub struct ClaudePortableCloneReport {
     pub secondary_asar_path: Option<String>,
     pub exe_path: String,
     pub app_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub application_version: Option<String>,
     pub copied_file_count: usize,
     pub primary_asar_sha256: String,
     pub secondary_asar_sha256: Option<String>,
@@ -169,6 +172,19 @@ fn detect_claude_app_version_in_root(root: &Path) -> Option<String> {
 
 use crate::download::{InstallStepStatus, PortableHandoff};
 
+#[derive(Clone, Copy, Default)]
+struct ClaudeSyncReview<'a> {
+    application: Option<&'a str>,
+    package: Option<&'a str>,
+    revision: bool,
+}
+
+fn source_changed() -> WorkbenchError {
+    WorkbenchError::precondition(
+        "Claude 商店版或便携副本的应用版本与来源包已变化，请重新核对后再同步。",
+    )
+}
+
 impl OperationCoordinator {
     /// Clone a read-only Windows Store MSIX (or installer) Claude Desktop directory into a
     /// writable managed portable directory, verify dual-ASAR + `Claude.exe` SHA-256 digests,
@@ -179,7 +195,7 @@ impl OperationCoordinator {
         dest_root: Option<&Path>,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
-        self.clone_or_sync_claude_portable(source_root, dest_root, false, probe)
+        self.clone_or_sync_claude_portable(source_root, dest_root, None, probe)
     }
 
     /// Atomically sync an existing registered Claude portable copy from an upgraded Windows Store
@@ -190,7 +206,12 @@ impl OperationCoordinator {
         dest_root: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
-        self.clone_or_sync_claude_portable(source_root, Some(dest_root), true, probe)
+        self.clone_or_sync_claude_portable(
+            source_root,
+            Some(dest_root),
+            Some(ClaudeSyncReview::default()),
+            probe,
+        )
     }
 
     /// Only an explicit portable update may synchronize a Store installation.
@@ -198,6 +219,16 @@ impl OperationCoordinator {
     pub fn sync_claude_portable_from_store(
         &self,
         expected_version: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<String, WorkbenchError> {
+        self.sync_claude_portable_from_store_with_package(expected_version, None, false, probe)
+    }
+
+    pub fn sync_claude_portable_from_store_with_package(
+        &self,
+        expected_version: &str,
+        expected_package_version: Option<&str>,
+        confirm_package_revision: bool,
         probe: &dyn ProcessProbe,
     ) -> Result<String, WorkbenchError> {
         let (version, root) = crate::scan::discover_store_claude_msix_installation(self)
@@ -210,12 +241,23 @@ impl OperationCoordinator {
             ));
         }
         let verifier = self.signature_verifier_for("claude");
-        let result = self.sync_existing_claude_portable_after_store_upgrade(
-            &root,
-            &version,
-            verifier.as_ref(),
-            probe,
-        )?;
+        let result = if expected_package_version.is_none() && !confirm_package_revision {
+            self.sync_existing_claude_portable_after_store_upgrade(
+                &root,
+                &version,
+                verifier.as_ref(),
+                probe,
+            )?
+        } else {
+            self.sync_reviewed_claude_portable(
+                &root,
+                &version,
+                expected_package_version,
+                confirm_package_revision,
+                verifier.as_ref(),
+                probe,
+            )?
+        };
         if result.sync != InstallStepStatus::Completed {
             return Err(WorkbenchError::precondition(result.note.unwrap_or_else(
                 || "未找到可更新的 Claude 便携副本，请重新扫描。".into(),
@@ -236,7 +278,36 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<PortableHandoff, WorkbenchError> {
+        self.sync_reviewed_claude_portable(
+            new_store_root,
+            new_store_version,
+            None,
+            false,
+            sig_verifier,
+            probe,
+        )
+    }
+
+    fn sync_reviewed_claude_portable(
+        &self,
+        new_store_root: &Path,
+        new_store_version: &str,
+        expected_package_version: Option<&str>,
+        confirm_package_revision: bool,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<PortableHandoff, WorkbenchError> {
         let _selection = self.hold_selection("claude")?;
+        if confirm_package_revision && expected_package_version.is_none() {
+            return Err(source_changed());
+        }
+        if let Some(expected) = expected_package_version {
+            if crate::scan::versions::package_identity(new_store_root, "claude")
+                .is_none_or(|s| s.version != expected)
+            {
+                return Err(source_changed());
+            }
+        }
         let selected = self.active_root("claude").filter(|root| !root.read_only);
         let Some(existing_portable) = self
             .load_registered_portable_installations_checked()?
@@ -256,13 +327,15 @@ impl OperationCoordinator {
         let portable_root = PathBuf::from(&existing_portable.install_root);
         self.require_active_root("claude", &portable_root)?;
         let portable_ver = detect_claude_app_version_in_root(&portable_root);
-        let needs_sync = match portable_ver.as_deref() {
-            Some(pv) => matches!(
-                crate::store_upgrade::compare_dotted_versions(pv, new_store_version),
-                Some(std::cmp::Ordering::Less)
-            ),
-            None => false,
+        let expected_order = if confirm_package_revision {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Less
         };
+        let needs_sync = portable_ver
+            .as_deref()
+            .and_then(|v| crate::store_upgrade::compare_dotted_versions(v, new_store_version))
+            == Some(expected_order);
         if !needs_sync {
             return Ok(PortableHandoff::default());
         }
@@ -280,7 +353,17 @@ impl OperationCoordinator {
         let _ = self
             .path_guard
             .register_read_only_root("claude", new_store_root);
-        match self.sync_claude_portable_from_store_root(new_store_root, &portable_root, probe) {
+        let review = ClaudeSyncReview {
+            application: Some(new_store_version),
+            package: expected_package_version,
+            revision: confirm_package_revision,
+        };
+        match self.clone_or_sync_claude_portable(
+            new_store_root,
+            Some(&portable_root),
+            Some(review),
+            probe,
+        ) {
             Ok(sync_report) => {
                 if let Some(language) = language {
                     let synced_target = InstallTargetFiles {
@@ -368,9 +451,10 @@ impl OperationCoordinator {
         &self,
         source_root: &Path,
         dest_root: Option<&Path>,
-        allow_managed_upgrade: bool,
+        review: Option<ClaudeSyncReview<'_>>,
         probe: &dyn ProcessProbe,
     ) -> Result<ClaudePortableCloneReport, WorkbenchError> {
+        let allow_managed_upgrade = review.is_some();
         if cfg!(target_os = "macos") {
             return Err(WorkbenchError::precondition(
                 "macOS 不需要 MSIX 便携克隆；Claude.app 禁止重签注入以保护 Cowork 虚拟化权限。",
@@ -495,6 +579,12 @@ impl OperationCoordinator {
             None,
         )?;
         let had_previous_install = checked_dest.try_exists()?;
+        // A review covers an existing copy. Losing its physical destination
+        // between selection and the lock must not turn a sync into a clone.
+        if review.is_some() && !had_previous_install {
+            return Err(source_changed());
+        }
+        let mut reviewed_application = None;
         if had_previous_install {
             if !allow_managed_upgrade {
                 return Err(WorkbenchError::precondition(format!(
@@ -530,17 +620,46 @@ impl OperationCoordinator {
                     .ok()?
                     .extract_package_version()
             };
+            let requested = review.ok_or_else(source_changed)?;
+            let target_version = version(&src_layout).ok_or_else(source_changed)?;
             let order = version(&current)
-                .zip(version(&src_layout))
-                .and_then(|(old, new)| installer::compare_dotted_versions(&old, &new));
-            if !matches!(
-                order,
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ) {
+                .and_then(|old| installer::compare_dotted_versions(&old, &target_version));
+            let prior_package = crate::scan::versions::claude_portable_origin(
+                self,
+                &checked_dest,
+                &current.primary_asar,
+            )?;
+            let next_package = crate::scan::versions::package_identity(&canonical_source, "claude")
+                .map(|v| v.version);
+            if requested.application.is_some_and(|v| {
+                installer::compare_dotted_versions(v, &target_version)
+                    != Some(std::cmp::Ordering::Equal)
+            }) || requested
+                .package
+                .is_some_and(|v| Some(v) != next_package.as_deref())
+                || (manifest_path.try_exists()? && next_package.as_deref() != Some(&app_version))
+            {
+                return Err(source_changed());
+            }
+            let package_order = prior_package
+                .as_deref()
+                .zip(next_package.as_deref())
+                .and_then(|(old, new)| installer::compare_dotted_versions(old, new));
+            let admitted = if requested.revision {
+                self.require_active_root("claude", &checked_dest)?;
+                requested.package.is_some()
+                    && order == Some(std::cmp::Ordering::Equal)
+                    && package_order == Some(std::cmp::Ordering::Less)
+            } else {
+                order == Some(std::cmp::Ordering::Less)
+                    && (prior_package.is_none() || package_order.is_some_and(|o| !o.is_gt()))
+            };
+            if !admitted {
                 return Err(WorkbenchError::precondition(
-                    "Claude 应用版本较低或无法核对，已保留当前便携副本。",
+                    "Claude 应用版本或来源包较低、无法核对，或尚未确认同版包修订。已保留当前便携副本。",
                 ));
             }
+            reviewed_application = Some(target_version);
         }
 
         // Verify source Claude.exe embedded PE ASAR integrity hash matches app.asar (and ion-dist.asar).
@@ -572,6 +691,10 @@ impl OperationCoordinator {
         }
         let source_digests = src_layout.digests()?;
 
+        let expected_appx = review
+            .and_then(|r| r.package)
+            .map(str::to_owned)
+            .or_else(|| manifest_path.is_file().then(|| app_version.clone()));
         let release = StoreRelease {
             package: &canonical_source,
             payload: &src_layout.payload_root,
@@ -617,7 +740,23 @@ impl OperationCoordinator {
                 Ok(())
             },
             |staging| {
-                if resolve_claude_payload_layout(staging)?.digests()? != source_digests {
+                if expected_appx.as_deref().is_some_and(|expected| {
+                    crate::scan::versions::package_identity(staging, "claude")
+                        .is_none_or(|m| m.version != expected)
+                }) {
+                    return Err(source_changed());
+                }
+                let staged = resolve_claude_payload_layout(staging)?;
+                if let Some(ref expected) = reviewed_application {
+                    if asar_core::open_header(&staged.primary_asar)?
+                        .extract_package_version()
+                        .as_ref()
+                        != Some(expected)
+                    {
+                        return Err(source_changed());
+                    }
+                }
+                if staged.digests()? != source_digests {
                     return Err(WorkbenchError::new(
                         ErrorCode::IntegrityMismatch,
                         "Claude 便携副本复制前后核心文件 SHA-256 不一致，已中止发布。",
@@ -756,7 +895,15 @@ impl OperationCoordinator {
         } else {
             electron_state::clear_store_provenance_in_state_dir(lock.install_state_dir())?;
         }
-        self.persist_registered_portable_installation_at(&portable_target, &recorded_at)?;
+        self.persist_registered_portable_installation_at(
+            &portable_target,
+            &recorded_at,
+            crate::scan::versions::clone_origin(
+                &portable_target,
+                &canonical_source,
+                &staged_primary_sha,
+            ),
+        )?;
         installer::upsert_managed_install(
             &self.shared_state,
             installer::ManagedInstallRecord {
@@ -814,6 +961,10 @@ impl OperationCoordinator {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             app_version,
+            application_version: crate::scan::detect_local_app_version(
+                portable_target.primary_asar.to_str(),
+                None,
+            ),
             copied_file_count,
             primary_asar_sha256: staged_primary_sha.clone(),
             secondary_asar_sha256: staged_secondary_sha.clone(),

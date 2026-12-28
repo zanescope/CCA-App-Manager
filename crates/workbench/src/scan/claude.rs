@@ -5,6 +5,8 @@ use crate::coordinator::{OperationCoordinator, RegisteredPortableEntry};
 #[derive(ts_rs::TS, Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeTrackSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_versions: Vec<ClientVersionInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub capability: Option<ClientCapabilityDescriptor>,
@@ -23,17 +25,12 @@ pub struct ClaudeTrackSnapshot {
 
 pub(super) fn discover(coordinator: &OperationCoordinator) -> (ClaudeInstallation, Vec<PathBuf>) {
     let mut found = detect_claude_installation();
-    let store_roots = if found.install_kind != "msix-store" {
-        let roots = coordinator
-            .signature_verifier_for("claude")
-            .discover_store_package_roots("Claude");
-        if !found.detected && !roots.is_empty() {
-            found = detect_claude_installation_with_registered_store_roots(&roots);
-        }
-        roots
-    } else {
-        Vec::new()
-    };
+    let store_roots = coordinator
+        .signature_verifier_for("claude")
+        .discover_store_package_roots("Claude");
+    if !found.detected && !store_roots.is_empty() {
+        found = detect_claude_installation_with_registered_store_roots(&store_roots);
+    }
     (found, store_roots)
 }
 
@@ -99,20 +96,17 @@ pub(super) fn select(
     } else {
         None
     };
-    let discovered_claude_store_roots: Vec<PathBuf> = if claude.install_kind != "msix-store" {
-        pre_discovered_claude_store_roots.unwrap_or_else(|| {
-            coordinator
-                .signature_verifier_for("claude")
-                .discover_store_package_roots("Claude")
-        })
-    } else {
-        Vec::new()
-    };
+    let discovered_claude_store_roots = pre_discovered_claude_store_roots.unwrap_or_else(|| {
+        coordinator
+            .signature_verifier_for("claude")
+            .discover_store_package_roots("Claude")
+    });
     let (best_claude_msix_root, package_version) =
         newest_store_package(originally_detected_claude_msix_root.iter().chain(
             discovered_claude_store_roots.iter().filter(|root| {
                 let res = root.join("app").join("resources");
-                res.join("app.asar").is_file() || res.join("ion-dist.asar").is_file()
+                originally_detected_claude_msix_root.is_none()
+                    && (res.join("app.asar").is_file() || res.join("ion-dist.asar").is_file())
             }),
         ));
     let claude_msix_app_version = best_claude_msix_root.and_then(|root| {
@@ -213,9 +207,7 @@ pub(super) fn select(
             label: "微软商店版".into(),
             install_root: msix_root.display().to_string(),
             exe_path: exe.is_file().then(|| exe.display().to_string()),
-            app_version: claude_msix_app_version
-                .clone()
-                .or_else(|| claude_msix_package_version.clone()),
+            app_version: claude_msix_app_version.clone(),
             active: use_msix,
         });
     }
@@ -237,6 +229,7 @@ pub(super) fn select(
     Selection {
         snapshot: ClaudeTrackSnapshot {
             capability: None,
+            client_versions: Vec::new(),
             claude,
             claude_install_options,
             claude_msix_install_root,
@@ -286,8 +279,8 @@ pub(crate) fn scan_claude_track(
     preferred: Option<&str>,
 ) -> Result<ClaudeTrackSnapshot, WorkbenchError> {
     let (found, roots) = discover(coordinator);
-    let persisted: Vec<_> = coordinator
-        .load_registered_portable_installations_checked()?
+    let registered = coordinator.load_registered_portable_installations_checked()?;
+    let persisted: Vec<_> = registered
         .iter()
         .filter_map(|e| portable_target(coordinator, e))
         .collect();
@@ -312,6 +305,18 @@ pub(crate) fn scan_claude_track(
         &mut targets,
         persisted.into_iter().chain(official),
         store_roots.into_iter().map(|p| ("claude", p)),
+    );
+    snapshot.client_versions = versions::inventory(
+        coordinator,
+        &roots,
+        &targets,
+        &registered,
+        &[versions::Client {
+            app: crate::TargetApp::Claude,
+            active: claude.install_root.as_deref(),
+            kind: &claude.install_kind,
+            options: &snapshot.claude_install_options,
+        }],
     );
     coordinator
         .path_guard

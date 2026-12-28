@@ -255,7 +255,9 @@ impl ScanDigestCache {
         Ok(digest)
     }
 
-    pub(crate) fn digest(&self, path: &Path) -> asar_core::Result<String> {
+    /// Read-only display and scan evidence only. Never authorize a mutation,
+    /// verify a signature or approve an installer from a cached digest.
+    pub fn digest(&self, path: &Path) -> asar_core::Result<String> {
         let Some(before) = Stamp::read(path) else {
             return asar_core::file_sha256_hex(path);
         };

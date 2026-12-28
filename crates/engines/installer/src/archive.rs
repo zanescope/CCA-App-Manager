@@ -113,9 +113,31 @@ fn parse_appx_manifest_identity(xml: &str) -> Result<AppxIdentity> {
     })
 }
 
+/// Manifest identity is a display fact. No signature or publisher
+/// verification is implied by this bounded, local metadata read.
+pub struct InstalledAppxIdentity {
+    pub name: String,
+    pub version: String,
+    pub architecture: Option<String>,
+}
+
+pub fn read_appx_manifest_identity(install_root: &Path) -> Option<InstalledAppxIdentity> {
+    let root = tx_engine::checked_path(install_root).ok()?;
+    let identity = installed_identity(&root)?;
+    Some(InstalledAppxIdentity {
+        name: identity.name?,
+        version: identity.version,
+        architecture: identity.architecture,
+    })
+}
+
 /// Read only the installed package version for discovery. Partial manifests
 /// can provide a version without establishing the package's identity.
 pub fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
+    Some(installed_identity(install_root)?.version)
+}
+
+fn installed_identity(install_root: &Path) -> Option<AppxIdentity> {
     let path = install_root.join("AppxManifest.xml");
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || fs_guard::metadata_is_link(&meta) || meta.len() > MAX_MANIFEST_BYTES {
@@ -130,8 +152,8 @@ pub fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
     if bytes as u64 > MAX_MANIFEST_BYTES {
         return None;
     }
-    let version = parse_appx_manifest_identity(&xml).ok()?.version;
-    crate::version::is_dotted_version(&version).then_some(version)
+    let identity = parse_appx_manifest_identity(&xml).ok()?;
+    crate::version::is_dotted_version(&identity.version).then_some(identity)
 }
 
 /// Inspect a local `.msix` archive read-only (without unpacking its payload) and extract its

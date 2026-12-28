@@ -5,6 +5,12 @@ pub use capabilities::{ClientCapabilityDescriptor, LaunchRoute, LocalizationRout
 mod claude;
 pub(crate) mod macos;
 mod tracks;
+pub(crate) mod versions;
+pub(crate) use versions::codex_portable_origin;
+pub use versions::ClientVersionInfo;
+#[cfg(test)]
+#[path = "scan/version_tests.rs"]
+mod version_tests;
 pub(crate) use claude::scan_claude_track;
 pub use claude::ClaudeTrackSnapshot;
 
@@ -71,7 +77,14 @@ pub(crate) fn detect_local_app_version(
     primary_asar: Option<&str>,
     install_root: Option<&str>,
 ) -> Option<String> {
-    scan_metadata(primary_asar, install_root, None).0
+    let version = scan_metadata(primary_asar, install_root, None).0;
+    // Preserve the old root-only display reader. An absent or unreadable
+    // application's package number must never fill a live appVersion.
+    if primary_asar.is_none() {
+        version.or_else(|| fallback_version(install_root))
+    } else {
+        version
+    }
 }
 
 // The discovery event must already carry the real portal state. Parse the
@@ -96,10 +109,19 @@ fn scan_metadata(
         _ => false,
     };
     let version = parsed
+        .filter(|_| {
+            !asar.is_some_and(|s| {
+                Path::new(s)
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ion-dist.asar"))
+            })
+        })
         .and_then(|p| p.extract_package_version())
-        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
-        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("unknown"))
-        .or_else(|| fallback_version(root));
+        .and_then(|v| versions::release(&v))
+        .or_else(|| {
+            root.filter(|p| cfg!(target_os = "macos") && p.ends_with(".app"))
+                .and_then(|path| fallback_version(Some(path)))
+        });
     (version, installed)
 }
 
@@ -162,6 +184,8 @@ fn detect_codex_relative_layout(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 #[derive(ts_rs::TS, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllAppsScanReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_versions: Vec<ClientVersionInfo>,
     pub capabilities: Vec<ClientCapabilityDescriptor>,
     pub scanned_at: String,
     pub os: String,
@@ -261,7 +285,7 @@ pub(crate) fn discover_native_claude_installation(
         .app_asar_path
         .as_deref()
         .or(found.frontend_asar_path.as_deref());
-    let version = detect_local_app_version(asar, found.install_root.as_deref());
+    let version = scan_metadata(asar, found.install_root.as_deref(), None).0;
     let is_msix_store = found.install_kind == "msix-store";
     (
         version,
@@ -290,7 +314,7 @@ pub(crate) fn discover_store_claude_msix_installation(
         .app_asar_path
         .as_deref()
         .or(found.frontend_asar_path.as_deref());
-    let version = detect_local_app_version(asar, found.install_root.as_deref())?;
+    let version = scan_metadata(asar, found.install_root.as_deref(), None).0?;
     Some((version, root))
 }
 
@@ -357,19 +381,15 @@ fn scan_all_apps_inner(
                 .as_deref()
                 .and_then(Path::parent);
             let mut codex = detect_codex_installation_in_home(codex_home);
-            let codex_store_roots = if codex.install_kind != "msix-store" {
-                let roots = coordinator
-                    .signature_verifier_for("codex")
-                    .discover_store_package_roots("OpenAI.Codex");
-                if !codex.detected && !roots.is_empty() {
-                    codex = detect_codex_installation_in_home_with_registered_store_roots(
-                        codex_home, &roots,
-                    );
-                }
-                roots
-            } else {
-                Vec::new()
-            };
+            let codex_store_roots = coordinator
+                .signature_verifier_for("codex")
+                .discover_store_package_roots("OpenAI.Codex");
+            if !codex.detected && !codex_store_roots.is_empty() {
+                codex = detect_codex_installation_in_home_with_registered_store_roots(
+                    codex_home,
+                    &codex_store_roots,
+                );
+            }
             let claude = claude.join();
             let antigravity = antigravity.join();
             Ok::<_, WorkbenchError>((
@@ -527,58 +547,57 @@ fn scan_results_inner(
     // so custom portable copies created via IPC survive refreshes and restarts.
     let mut persisted_codex_targets: Vec<InstallTargetFiles> = Vec::new();
     let mut persisted_claude_targets: Vec<InstallTargetFiles> = Vec::new();
-    match coordinator.load_registered_portable_installations_checked() {
-        Ok(entries) => {
-            for entry in entries {
-                if entry.app == "claude" {
-                    if let Some(target) = claude::portable_target(coordinator, &entry) {
-                        persisted_claude_targets.push(target);
-                    }
-                    continue;
-                }
-                if entry.app != "codex" {
-                    continue;
-                }
-                let root = PathBuf::from(&entry.install_root);
-                let asar = PathBuf::from(&entry.primary_asar);
-                // If `registered-installations.json` explicitly binds an executable (e.g. `ChatGPT.exe`),
-                // NEVER silently re-resolve or fall back to an auxiliary binary like `Codex.exe` when
-                // the bound executable disappears! Preserve the exact registered path so launch planning
-                // and mutating flows see the drift/missing-GUI conflict and fail closed.
-                let exe = match entry.exe_path.as_deref() {
-                    Some(recorded) if !recorded.trim().is_empty() => Some(PathBuf::from(recorded)),
-                    _ => resolve_codex_payload_root(&root)
-                        .ok()
-                        .and_then(|payload| resolve_codex_main_exe(&root, &payload))
-                        .or_else(|| resolve_codex_main_exe(&root, &root)),
-                };
-                if !root.is_dir() || !asar.is_file() || exe.is_none() {
-                    continue;
-                }
-                if tx_engine::checked_path(&root).is_err()
-                    || fs_guard::is_symlink_or_reparse(&root).unwrap_or(true)
-                    || coordinator
-                        .path_guard
-                        .reject_read_only_overlap(&root)
-                        .is_err()
-                {
-                    continue;
-                }
-                persisted_codex_targets.push(InstallTargetFiles {
-                    app: "codex".into(),
-                    install_root: root,
-                    primary_asar: asar,
-                    secondary_asar: None,
-                    exe_path: exe,
-                    explicit_app_version: None,
-                });
-            }
-        }
-        Err(corrupt_err) => {
+    let registered = coordinator
+        .load_registered_portable_installations_checked()
+        .unwrap_or_else(|err| {
             codex
                 .notes
-                .push(format!("自定义便携目录清单读取异常：{corrupt_err}"));
+                .push(format!("自定义便携目录清单读取异常：{err}"));
+            Vec::new()
+        });
+    for entry in &registered {
+        if entry.app == "claude" {
+            if let Some(target) = claude::portable_target(coordinator, entry) {
+                persisted_claude_targets.push(target);
+            }
+            continue;
         }
+        if entry.app != "codex" {
+            continue;
+        }
+        let root = PathBuf::from(&entry.install_root);
+        let asar = PathBuf::from(&entry.primary_asar);
+        // If `registered-installations.json` explicitly binds an executable (e.g. `ChatGPT.exe`),
+        // NEVER silently re-resolve or fall back to an auxiliary binary like `Codex.exe` when
+        // the bound executable disappears! Preserve the exact registered path so launch planning
+        // and mutating flows see the drift/missing-GUI conflict and fail closed.
+        let exe = match entry.exe_path.as_deref() {
+            Some(recorded) if !recorded.trim().is_empty() => Some(PathBuf::from(recorded)),
+            _ => resolve_codex_payload_root(&root)
+                .ok()
+                .and_then(|payload| resolve_codex_main_exe(&root, &payload))
+                .or_else(|| resolve_codex_main_exe(&root, &root)),
+        };
+        if !root.is_dir() || !asar.is_file() || exe.is_none() {
+            continue;
+        }
+        if tx_engine::checked_path(&root).is_err()
+            || fs_guard::is_symlink_or_reparse(&root).unwrap_or(true)
+            || coordinator
+                .path_guard
+                .reject_read_only_overlap(&root)
+                .is_err()
+        {
+            continue;
+        }
+        persisted_codex_targets.push(InstallTargetFiles {
+            app: "codex".into(),
+            install_root: root,
+            primary_asar: asar,
+            secondary_asar: None,
+            exe_path: exe,
+            explicit_app_version: None,
+        });
     }
 
     // Track any Codex root that currently has an unfinished publish marker (`dir-publish.json`
@@ -676,19 +695,17 @@ fn scan_results_inner(
     } else {
         None
     };
-    let discovered_codex_store_roots: Vec<PathBuf> = if codex.install_kind != "msix-store" {
-        pre_discovered_codex_store_roots.unwrap_or_else(|| {
-            coordinator
-                .signature_verifier_for("codex")
-                .discover_store_package_roots("OpenAI.Codex")
-        })
-    } else {
-        Vec::new()
-    };
+    let discovered_codex_store_roots = pre_discovered_codex_store_roots.unwrap_or_else(|| {
+        coordinator
+            .signature_verifier_for("codex")
+            .discover_store_package_roots("OpenAI.Codex")
+    });
     let (best_codex_msix_root, codex_msix_package_version) = newest_store_package(
-        originally_detected_msix_root
-            .iter()
-            .chain(&discovered_codex_store_roots),
+        originally_detected_msix_root.iter().chain(
+            discovered_codex_store_roots
+                .iter()
+                .filter(|_| originally_detected_msix_root.is_none()),
+        ),
     );
     let codex_msix_install_root = best_codex_msix_root.map(|p| p.display().to_string());
     // A registered portable copy can take precedence below. Preserve the
@@ -817,6 +834,7 @@ fn scan_results_inner(
             ClaudeTrackSnapshot {
                 mut claude,
                 capability: _,
+                client_versions: _,
                 mut claude_install_options,
                 claude_msix_install_root,
                 claude_msix_package_version,
@@ -946,6 +964,32 @@ fn scan_results_inner(
             .chain(claude_store_roots.into_iter().map(|p| ("claude", p))),
     );
 
+    let client_versions = versions::inventory(
+        coordinator,
+        &roots,
+        &all_targets,
+        &registered,
+        &[
+            versions::Client {
+                app: crate::TargetApp::Codex,
+                active: codex.install_root.as_deref(),
+                kind: &codex.install_kind,
+                options: &codex_install_options,
+            },
+            versions::Client {
+                app: crate::TargetApp::Claude,
+                active: claude.install_root.as_deref(),
+                kind: &claude.install_kind,
+                options: &claude_install_options,
+            },
+            versions::Client {
+                app: crate::TargetApp::Antigravity,
+                active: antigravity.install_root.as_deref(),
+                kind: &antigravity.install_kind,
+                options: &antigravity_install_options,
+            },
+        ],
+    );
     coordinator.path_guard.set_scan(roots, all_targets)?;
     let [(cv, cp), (lv, lp), (av, ap)] = std::thread::scope(|scope| {
         let inputs = [
@@ -1022,6 +1066,7 @@ fn scan_results_inner(
     };
     let mut report = AllAppsScanReport {
         capabilities: Vec::new(),
+        client_versions,
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
