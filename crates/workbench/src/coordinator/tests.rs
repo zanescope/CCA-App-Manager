@@ -193,7 +193,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
 
     // 1. Unauthorized path MUST be rejected before locking or touching disk!
     let err_unauth = coord
-        .execute_guarded_patch(
+        .execute_guarded_archives(
             &target,
             &spec,
             None,
@@ -231,7 +231,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
 
     // 2. Running target process MUST block mutation!
     let err_proc = coord
-        .execute_guarded_patch(&target, &spec, None, &[], "tx-proc", "nope", &sig, &running)
+        .execute_guarded_archives(&target, &spec, None, &[], "tx-proc", "nope", &sig, &running)
         .unwrap_err();
     assert_eq!(err_proc.code, crate::ErrorCode::ProcessRunning);
     assert!(err_proc.message.contains("Claude.exe"));
@@ -240,7 +240,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
 
     // 3. Simulate crash mid-COMMITTING while client stopped.
     let crash_err = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
-        coord.execute_guarded_patch(
+        coord.execute_guarded_archives(
             &target,
             &spec,
             None,
@@ -300,7 +300,7 @@ fn coordinator_enforces_path_guard_process_guard_and_guarded_recovery_end_to_end
     // Simulate Preparing crash from flavor crate::default_flavor_id(), external tampering, then flavor "custom-edition"
     // discovers it, blocks new mutations (including legacy single-file backup!), and resolves manually.
     let _ = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
-        coord.execute_guarded_patch(
+        coord.execute_guarded_archives(
             &target,
             &spec,
             None,
@@ -496,7 +496,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
     let mut spec = AsarPatchSpec::new();
     spec.replace("dist/main.js", "const s = 'v1-zh';".as_bytes().to_vec());
     coord
-        .execute_guarded_patch(
+        .execute_guarded_archives(
             &target_v1,
             &spec,
             None,
@@ -575,7 +575,7 @@ fn tauri_restore_entry_refuses_stale_backup_and_legacy_cca_bak_after_app_upgrade
 
     for _ in 0..2 {
         let err = coord
-            .execute_guarded_patch(
+            .execute_guarded_archives(
                 &target_v2,
                 &spec,
                 None,

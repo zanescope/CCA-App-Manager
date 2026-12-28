@@ -1,3 +1,4 @@
+import { CodexLocaleRecovery } from "./CodexLocaleRecovery";
 import { availableVersion, versionNotice } from "./ClientVersionDetails";
 import { ClientDialogs } from "./ClientDialogs";
 import { useEffect, useId, useRef, useState } from "react";
@@ -10,7 +11,7 @@ import { routeOptions } from "../lifecycle/catalogSources";
 import { hasNoClientUpdate, NO_UPDATE_LABEL } from "../lifecycle/clientUpdates";
 import { DeepCleanSection } from "../lifecycle/DeepCleanSection";
 import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
-import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
+import { CodexArchiveImportSection } from "../lifecycle/CodexArchiveImportSection";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientExtensionsBlock } from "./ClientExtensionsBlock";
@@ -463,6 +464,9 @@ export function SidebarAppManagementPage({
                     actions={actions}
                   />
 
+                  {focusedClient === "codex" && scan?.codex.detected &&
+                    <CodexLocaleRecovery installRoot={scan.codex.installRoot}
+                      privacyMode={privacyMode} resolve={actions.handleLocaleConflict} />}
                   <PackUpdaterCard
                     privacyMode={privacyMode}
                     actions={actions}

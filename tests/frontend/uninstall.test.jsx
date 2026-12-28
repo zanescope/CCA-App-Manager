@@ -12,7 +12,6 @@ import {
   createInitialUninstallState,
   setL4Confirmation,
 } from "../../src/features/lifecycle/uninstallState.ts";
-import { InstallationPage } from "../../src/features/lifecycle/InstallationPage";
 import { ManagedUninstallSection } from "../../src/features/lifecycle/ManagedUninstallSection";
 
 test("system installer records cannot enter the managed portable uninstall flow", () => {
@@ -238,7 +237,7 @@ test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and k
   assert.equal(canExecuteUninstall(state, false), false);
 
   const htmlBeforeConfirm = renderToStaticMarkup(
-    React.createElement(InstallationPage, {
+    React.createElement(ManagedUninstallSection, {
       privacyMode: false,
       lifecycle: makeControllerFromState(state),
     }),
@@ -255,7 +254,7 @@ test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and k
   const confirmedState = setL4Confirmation(state, true);
   assert.equal(canExecuteUninstall(confirmedState, false), true);
   const htmlAfterConfirm = renderToStaticMarkup(
-    React.createElement(InstallationPage, {
+    React.createElement(ManagedUninstallSection, {
       privacyMode: false,
       lifecycle: makeControllerFromState(confirmedState),
     }),
@@ -267,7 +266,7 @@ test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and k
     filesAlreadyDeleted: true,
   });
   const finalizationHtml = renderToStaticMarkup(
-    <InstallationPage privacyMode={false} lifecycle={makeControllerFromState(finalization)} />,
+    <ManagedUninstallSection privacyMode={false} lifecycle={makeControllerFromState(finalization)} />,
   );
   assert.match(finalizationHtml, /文件已删除，待完成后续步骤/);
   assert.doesNotMatch(finalizationHtml, /预计释放/);
@@ -284,7 +283,7 @@ test("Tab 2 renders persisted interrupted L4 plan on fresh default preview and k
   assert.equal(canExecuteUninstall(errState, false), false);
 
   const htmlOnError = renderToStaticMarkup(
-    React.createElement(InstallationPage, {
+    React.createElement(ManagedUninstallSection, {
       privacyMode: false,
       lifecycle: makeControllerFromState(errState),
     }),

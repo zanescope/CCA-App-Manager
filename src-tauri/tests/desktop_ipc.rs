@@ -83,22 +83,35 @@ fn desktop_restore_refuses_stale_backup_after_upgrade() {
 
     let old = fs::read(&asar).unwrap();
     fs::write(asar.with_extension("asar.cca.bak"), &old).unwrap();
-    assert!(invoke("restore_asar_backup").is_err());
+    assert!(invoke("restore_claude_localization").is_err());
     let backup = invoke("create_asar_backup")
         .unwrap()
         .deserialize::<AuditRecord>()
         .unwrap();
     assert_eq!(backup.files.len(), 2);
-    let restore = invoke("restore_asar_backup")
+    let restored = invoke("restore_claude_localization")
         .unwrap()
-        .deserialize::<AuditRecord>()
+        .deserialize::<serde_json::Value>()
+        .unwrap();
+    let restore = invoke("get_audit_logs")
+        .unwrap()
+        .deserialize::<Vec<AuditRecord>>()
+        .unwrap()
+        .into_iter()
+        .find(|r| {
+            r.tx_id
+                .as_deref()
+                .is_some_and(|id| Some(id) == restored["txId"].as_str())
+        })
         .unwrap();
     assert_eq!(restore.files.len(), 2);
 
     install(&asar, &exe, "2.0.0");
     let upgraded = (fs::read(&asar).unwrap(), fs::read(&exe).unwrap());
     assert_ne!(old, upgraded.0);
-    let error = invoke("restore_asar_backup").unwrap_err().to_string();
+    let error = invoke("restore_claude_localization")
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("UnverifiedVersionChange"), "{error}");
     assert_eq!(
         upgraded,

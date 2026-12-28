@@ -556,7 +556,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   const clInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "插件安装");
   expect(clInstall).toBeTruthy();
   await act(async () => clInstall.click());
-  expect(ipc.applyClaudeInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/ClaudePortable/resources/app.asar", true);
+  expect(ipc.applyClaudeInProcessPortal).toHaveBeenCalledExactlyOnceWith("C:/Users/secret-user/ClaudePortable/resources/app.asar");
 
   // Switch single-client focus to Antigravity
   const agSwitch = container.querySelector('[data-client-switch="antigravity"]');
@@ -571,7 +571,7 @@ test("Claude Store portable clone, Claude Code statusLine, and flavor-gated in-p
   const agInstall = [...container.querySelectorAll("button")].find((b) => b.textContent === "插件安装");
   expect(agInstall).toBeTruthy();
   await act(async () => agInstall.click());
-  expect(ipc.applyAntigravityInProcessPortal).toHaveBeenCalledWith("C:/Users/secret-user/Antigravity/resources/app.asar", true);
+  expect(ipc.applyAntigravityInProcessPortal).toHaveBeenCalledExactlyOnceWith("C:/Users/secret-user/Antigravity/resources/app.asar");
 });
 
 test("macOS Portal describes manager previews without Windows injection prompts", async () => {
@@ -1542,6 +1542,10 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
       }),
     ).toBe("官方 MSIX");
 
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "6", ctrlKey: true, bubbles: true }));
+    });
+    expect(container.querySelector(".sidebar-topbar .topbar-title").textContent).toBe("版本管理");
     // Ctrl+5 jumps to Portal tab
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "5", ctrlKey: true, bubbles: true }));
@@ -1554,6 +1558,14 @@ test("Sidebar layout boots from persisted preference, supports portal Ctrl+5 sho
     };
     await switchLayout("切换为悬浮顶栏布局");
     const activeSection = () => container.querySelector('[aria-label="高级工具分类"] [aria-selected="true"]');
+    expect(activeSection().textContent).toBe("快捷入口");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "6", metaKey: true, bubbles: true }));
+    });
+    expect(activeSection().textContent).toBe("版本管理");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "4", ctrlKey: true, bubbles: true }));
+    });
     expect(activeSection().textContent).toBe("快捷入口");
     await act(async () => {
       activeSection().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));

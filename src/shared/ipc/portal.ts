@@ -47,11 +47,9 @@ export async function removeClaudeCodeStatusline(): Promise<ClaudeStatusLineRemo
 
 export async function applyClaudeInProcessPortal(
   asarPath: string,
-  allowModeRelaunch = true,
 ): Promise<ClaudePortalApplyResult> {
   return invokeCommand("apply_claude_in_process_portal", {
     asarPath,
-    allowModeRelaunch,
   });
 }
 
@@ -63,11 +61,9 @@ export async function removeClaudeInProcessPortal(
 
 export async function applyAntigravityInProcessPortal(
   asarPath: string,
-  allowRouteSwitch = true,
 ): Promise<AntigravityPortalApplyResult> {
   return invokeCommand("apply_antigravity_in_process_portal", {
     asarPath,
-    allowRouteSwitch,
   });
 }
 

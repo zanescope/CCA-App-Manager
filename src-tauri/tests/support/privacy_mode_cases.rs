@@ -10,12 +10,8 @@ fn privacy_survives_restart_and_legacy_sidebar_sync_cannot_replace_the_saved_cho
         let (app, view) = fixture.open_with_policy(&[], custom_endpoints);
         let privacy = app.state::<PrivacyMode>();
         assert!(privacy.sidebar_hidden());
-        invoke(
-            &view,
-            "set_portal_sidebar_privacy",
-            json!({"privacyMode":false}),
-        )
-        .unwrap();
+        // A cold sidebar reads the persisted mode, never a renderer-provided value.
+        privacy.read().unwrap();
         assert!(privacy.sidebar_hidden());
         assert_eq!(invoke(&view, "get_privacy_mode", json!({})).unwrap(), true);
         if !custom_endpoints {

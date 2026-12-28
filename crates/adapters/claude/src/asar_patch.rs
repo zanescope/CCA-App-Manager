@@ -930,7 +930,24 @@ mod tests {
             crate::CCA_CLAUDE_PORTAL_BEGIN,
             crate::CCA_CLAUDE_PORTAL_END
         );
-        let merge = crate::portal_patch::preserve_live_preload_portal;
+        // Replay the pinned widget as the second layer, as the production
+        // driver does with an authenticated portal configuration.
+        let merge =
+            |translated: &str, live: &str| -> std::result::Result<String, crate::ClaudeError> {
+                use crate::portal_patch::{render_preload, strip_claude_portal_from_preload};
+                let clean = strip_claude_portal_from_preload(translated)?;
+                let enabled = strip_claude_portal_from_preload(live)? != live;
+                let overlay =
+                    asar_core::AsarOverlay::new(asar_core::parse_asar_bytes(primary.clone())?)
+                        .apply(plan.primary_spec.clone())?;
+                assert_eq!(overlay.view().read_entry_utf8(preload)?, clean);
+                let mut layer = asar_core::AsarPatchSpec::for_archive(overlay.view());
+                layer.replace(
+                    preload,
+                    render_preload(&clean, enabled.then_some("existingWidget();")).into_bytes(),
+                );
+                Ok(overlay.apply(layer)?.view().read_entry_utf8(preload)?)
+            };
         let live = format!("{source}{footer}");
         let result = merge(planned, &live).unwrap();
         assert_eq!(result, format!("{planned}{footer}"));

@@ -205,17 +205,33 @@ fn desktop_ipc_exercises_codex_portable_clone_localize_and_restore() {
     );
     assert_eq!(fs::read_to_string(&config_path).unwrap(), user_cfg);
 
-    // 4. IPC: generic UI restore_asar_backup("codex", ...) restores binary byte-exact & preserves "ja-JP"!
-    let rst_rec: AuditRecord = invoke(
-        "restore_asar_backup",
-        serde_json::json!({
-            "app": "codex",
-            "asarPath": &cloned.asar_path,
-        }),
+    // Exercise the desktop restore command and check its actual durable audit row.
+    let restored: serde_json::Value = invoke(
+        "restore_codex_localization",
+        serde_json::json!({"asarPath": &cloned.asar_path}),
     )
     .unwrap()
     .deserialize()
     .unwrap();
+    let records = invoke("get_audit_logs", serde_json::json!({}))
+        .unwrap()
+        .deserialize::<Vec<AuditRecord>>()
+        .unwrap();
+    assert!(records
+        .iter()
+        .any(|r| r.action == "codex-locale-conflict-preserved"
+            && r.tx_id
+                .as_deref()
+                .is_some_and(|id| Some(id) == restored["journal"]["txId"].as_str())));
+    let rst_rec: AuditRecord = records
+        .into_iter()
+        .find(|r| {
+            r.action == "restore"
+                && r.tx_id
+                    .as_deref()
+                    .is_some_and(|id| Some(id) == restored["journal"]["txId"].as_str())
+        })
+        .unwrap();
     assert_eq!(rst_rec.action, "restore");
     assert_eq!(
         portable_orig_snap,
@@ -452,17 +468,26 @@ fn desktop_ipc_custom_portable_dir_survives_refresh_and_restart() {
         assert_eq!(scan_rep["codex"]["hasBackup"].as_bool(), Some(true));
 
         // Restore using ONLY `scanned_asar` from the fresh post-restart scan!
-        let rst: AuditRecord = run_ipc(
+        let restored: serde_json::Value = run_ipc(
             &webview,
-            "restore_asar_backup",
-            serde_json::json!({
-                "app": "codex",
-                "asarPath": scanned_asar,
-            }),
+            "restore_codex_localization",
+            serde_json::json!({"asarPath": scanned_asar}),
         )
         .unwrap()
         .deserialize()
         .unwrap();
+        let rst: AuditRecord = run_ipc(&webview, "get_audit_logs", serde_json::json!({}))
+            .unwrap()
+            .deserialize::<Vec<AuditRecord>>()
+            .unwrap()
+            .into_iter()
+            .find(|r| {
+                r.action == "restore"
+                    && r.tx_id
+                        .as_deref()
+                        .is_some_and(|id| Some(id) == restored["journal"]["txId"].as_str())
+            })
+            .unwrap();
         assert_eq!(rst.action, "restore");
         assert_eq!(
             orig_snap,

@@ -203,7 +203,7 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
         let (spec, secondary) = project(&target, app, locale)?;
         let content = spec.replacements.len() + spec.insertions.len();
         assert!(content > 0);
-        coord.execute_guarded_patch(
+        coord.execute_guarded_archives(
             &target,
             &spec,
             secondary.as_ref(),

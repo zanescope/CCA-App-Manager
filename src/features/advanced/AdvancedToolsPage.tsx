@@ -1,10 +1,11 @@
+import { LinuxVaultSettings } from "./LinuxVaultSettings";
 import { useEffect, useState, type ReactNode } from "react";
 import type { PrivacyControl } from "../../app/WorkbenchHeader";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { AuditLogPanel } from "../audit/AuditLogPanel";
 import type { AuditController } from "../audit/useAuditLogs";
 import { ClientCompatibilityPanel } from "../lifecycle/ClientCompatibilityPanel";
-import { CodexArchiveImportSection } from "../lifecycle/InstallationPage";
+import { CodexArchiveImportSection } from "../lifecycle/CodexArchiveImportSection";
 import { InstallerCatalogSection } from "../lifecycle/InstallerCatalogSection";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClientPathInspector } from "../localization/ClientPathInspector";
@@ -161,6 +162,7 @@ export function AdvancedToolsPage({
 
       {section === "logs" && (
         <div className="stack-sm audit-section">
+          {lifecycle?.scan?.os === "linux" && <LinuxVaultSettings />}
           <section className="card card-compact privacy-inline-card" aria-label="隐私遮罩设置">
             <div className="row-between">
               <div className="row-wrap">

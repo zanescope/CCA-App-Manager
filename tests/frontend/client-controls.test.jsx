@@ -300,3 +300,54 @@ test("sidebar shows probe details only for the selected build",async()=>{
   await render("2.1");
   expect(node.textContent).not.toContain("已跳过原生菜单");
 });
+
+import { CodexLocaleRecovery } from "../../src/features/localization/CodexLocaleRecovery";
+import { closeConfirmedProcesses } from "../../src/app/closeConfirmedProcesses";
+import { LinuxVaultSettings } from "../../src/features/advanced/LinuxVaultSettings";
+import { formatActionLabel } from "../../src/features/audit/AuditLogPanel";
+
+test("locale recovery binds explicit confirmation to this copy and hides its path", async () => {
+  const resolve=vi.fn();
+  const show=installRoot=><CodexLocaleRecovery privacyMode installRoot={installRoot} resolve={resolve}/>;
+  await act(async()=>root.render(show(path)));
+  await act(async()=>node.querySelector("button").click());
+  expect(document.body.textContent).not.toContain(path);
+  await act(async()=>root.render(show("another")));
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(resolve).not.toHaveBeenCalled();
+  await act(async()=>node.querySelector("button").click());
+  await act(async()=>document.querySelector('[role="alertdialog"] .btn-primary').click());
+  expect(resolve).toHaveBeenCalledExactlyOnceWith("another");
+});
+test("an ambiguous Linux process requires explicit one-use confirmation without closing", async () => {
+  const agent=vi.spyOn(navigator,"userAgent","get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValueOnce("once").mockResolvedValueOnce("");
+    const prompt={client:"codex",clientName:"Codex",installRoot:path,processes:["Codex"]};
+    await act(async()=>root.render(<ProcessCloseController><ProcessCloseSource prompt={prompt}
+      onConfirm={()=>closeConfirmedProcesses(prompt)} onCancel={vi.fn()}/></ProcessCloseController>));
+    expect(ipc.invokeCommand).toHaveBeenCalledExactlyOnceWith("review_linux_process_exit",{app:"codex",installRoot:path});
+    await act(async()=>[...document.querySelectorAll("button")].find(b=>b.textContent.includes("我已确认客户端已退出")).click());
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+    expect(ipc.invokeCommand).toHaveBeenLastCalledWith("review_linux_process_exit",{app:"codex",installRoot:path,ticket:"once"});
+    await closeConfirmedProcesses(prompt);
+    expect(ipc.closeAppProcesses).toHaveBeenCalledExactlyOnceWith("codex",path);
+  } finally {agent.mockRestore();}
+});
+test("Linux local vault activation requires opt-in and shows the resulting mode",async()=>{
+  ipc.invokeCommand.mockResolvedValueOnce("system").mockResolvedValueOnce("local");
+  await act(async()=>root.render(<LinuxVaultSettings/>));
+  const button=node.querySelectorAll("button")[1];
+  expect(button.disabled).toBe(true);
+  await act(async()=>node.querySelector("input").click());
+  expect(ipc.invokeCommand).toHaveBeenCalledExactlyOnceWith("configure_linux_vault",{action:"status"});
+  await act(async()=>button.click());
+  expect(ipc.invokeCommand).toHaveBeenLastCalledWith("configure_linux_vault",{action:"enableLocal"});
+  expect(node.textContent).toContain("已启用本机加密凭据库");
+});
+test("audit display covers historical portal prefixes and current downloads",()=>{
+  expect(formatActionLabel("claude-claude-portal-install")).toBe("安装 Claude 门户");
+  expect(formatActionLabel("codex-store-upgrade")).toContain("升级");
+  expect(formatActionLabel("unknown")).toBe("unknown");
+});

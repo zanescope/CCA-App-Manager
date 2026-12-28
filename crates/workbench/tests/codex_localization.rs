@@ -2077,7 +2077,7 @@ fn shared_config_claim_covers_generic_patch_restore_and_precommit_cancel() {
         let error = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
             if patch {
                 coordinator
-                    .execute_guarded_patch(
+                    .execute_guarded_archives(
                         &a,
                         &Default::default(),
                         None,

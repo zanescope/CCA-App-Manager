@@ -27,6 +27,7 @@ import {
   removeClaudeCodeStatusline,
   removeClaudeInProcessPortal,
   resolveBlockedTransaction,
+  resolveCodexLocaleConflict,
   restoreAntigravityLocalization,
   restoreClaudeLocalization,
   restoreCodexLocalization,
@@ -510,7 +511,7 @@ export function useLocalization({
         actionLabel: `${action}配置插件`,
       },
       async () => {
-        const res = await applyClaudeInProcessPortal(asarPath, true);
+        const res = await applyClaudeInProcessPortal(asarPath);
         setStatusMessage(
           res.alreadyUpToDate
             ? "Claude Desktop 配置插件已是最新。"
@@ -567,7 +568,7 @@ export function useLocalization({
         actionLabel: `${action}配置插件`,
       },
       async () => {
-        const res = await applyAntigravityInProcessPortal(asarPath, true);
+        const res = await applyAntigravityInProcessPortal(asarPath);
         setStatusMessage(
           res.alreadyUpToDate
             ? "Antigravity 配置插件已是最新。"
@@ -627,7 +628,19 @@ export function useLocalization({
     }
   }
 
+  async function handleLocaleConflict(installRoot: string) {
+    try {
+      await resolveCodexLocaleConflict(installRoot, "用户已核对并确认保留当前语言设置");
+    } catch (err) {
+      setStatusMessage(formatFailureBanner("语言冲突处理失败", err));
+      return;
+    }
+    setStatusMessage("已保留当前语言设置并清除旧还原记录。");
+    await refreshAll(true);
+  }
+
   return {
+    handleLocaleConflict,
     asarPreview,
     activePacks: packs.activePacks,
     packLocales: packs.packLocales,

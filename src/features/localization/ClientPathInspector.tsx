@@ -1,3 +1,4 @@
+import { CodexLocaleRecovery } from "./CodexLocaleRecovery";
 import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import type { AllAppsScanReport } from "../../shared/ipc";
@@ -84,6 +85,8 @@ export function ClientPathInspector({
       />
 
       <div className="card-actions">
+        {isCodex && detected && <CodexLocaleRecovery installRoot={installRoot}
+          privacyMode={privacyMode} resolve={actions.handleLocaleConflict} />}
         <BusyButton
           busyKey={`${client}:InspectAsar`}
           className="btn btn-sm"

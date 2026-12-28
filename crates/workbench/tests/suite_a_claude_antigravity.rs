@@ -1768,7 +1768,7 @@ fn guarded_localization_keeps_signing_cancellable_and_cleans_up_failed_preparati
                 let mut primary = asar_core::AsarPatchSpec::new();
                 primary.replace("dist/main.js", b"const label = 'Quit'".to_vec());
                 coordinator
-                    .execute_guarded_patch(
+                    .execute_guarded_archives(
                         &target,
                         &primary,
                         None,

@@ -1274,7 +1274,9 @@ fn desktop_ipc_quit_policy_operation_snapshot_and_codex_portable_launch_plan() {
         )
     };
 
-    // 1. Idle state: operation snapshot is Idle and quit policy returns Allow / Confirm.
+    use tauri::Manager;
+    let coordinator = &app.state::<AppState>().coordinator;
+    // Exercise the operation snapshot IPC and the window-close policy used by the shell.
     let idle_snap: workbench::ActiveOperationSnapshot =
         invoke("get_operation_snapshot", serde_json::json!({}))
             .unwrap()
@@ -1282,31 +1284,17 @@ fn desktop_ipc_quit_policy_operation_snapshot_and_codex_portable_launch_plan() {
             .unwrap();
     assert!(!idle_snap.busy);
     assert_eq!(idle_snap.phase, workbench::OperationPhase::Idle);
-    let allow: workbench::QuitPolicy = invoke(
-        "evaluate_quit_policy",
-        serde_json::json!({ "forceQuit": false, "confirmClose": false }),
-    )
-    .unwrap()
-    .deserialize()
-    .unwrap();
+    let allow: workbench::QuitPolicy = coordinator.evaluate_quit_policy(false, false);
     assert_eq!(allow, workbench::QuitPolicy::Allow);
 
     // 2. Active `Committing` phase: quit policy MUST return `Block` (and forceQuit overrides).
     {
-        use tauri::Manager;
-        let managed_state = app.state::<AppState>();
-        let phase_guard = managed_state.coordinator.operation_tracker.enter(
+        let phase_guard = coordinator.operation_tracker.enter(
             "codex-localize",
             "tx-ipc-commit",
             workbench::OperationPhase::Committing,
         );
-        let blocked: workbench::QuitPolicy = invoke(
-            "evaluate_quit_policy",
-            serde_json::json!({ "forceQuit": false, "confirmClose": false }),
-        )
-        .unwrap()
-        .deserialize()
-        .unwrap();
+        let blocked: workbench::QuitPolicy = coordinator.evaluate_quit_policy(false, false);
         assert!(matches!(
             blocked,
             workbench::QuitPolicy::Block {
@@ -1314,26 +1302,15 @@ fn desktop_ipc_quit_policy_operation_snapshot_and_codex_portable_launch_plan() {
                 ..
             }
         ));
-        let forced: workbench::QuitPolicy = invoke(
-            "evaluate_quit_policy",
-            serde_json::json!({ "forceQuit": true, "confirmClose": true }),
-        )
-        .unwrap()
-        .deserialize()
-        .unwrap();
+        let forced: workbench::QuitPolicy = coordinator.evaluate_quit_policy(true, true);
         assert_eq!(forced, workbench::QuitPolicy::Allow);
         drop(phase_guard);
     }
 
     // 3. `plan_codex_portable_launch` resolves nested `ChatGPT.exe`, detects `requiresBundledCli`,
     //    locates bundled `resources/codex.exe`, and disables Sparkle!
-    let launch_spec: workbench::CodexPortableLaunchSpec = invoke(
-        "plan_codex_portable_launch",
-        serde_json::json!({ "installRoot": dest.display().to_string() }),
-    )
-    .unwrap()
-    .deserialize()
-    .unwrap();
+    let launch_spec: workbench::CodexPortableLaunchSpec =
+        coordinator.plan_codex_portable_launch(&dest).unwrap();
     assert!(launch_spec.requires_bundled_cli);
     assert!(launch_spec.disable_sparkle);
     assert!(launch_spec.clear_registered_core_env);
