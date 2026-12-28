@@ -571,6 +571,15 @@ pub fn unpacked_sidecar_dir(asar_path: &Path) -> PathBuf {
 /// Compute a deterministic SHA-256 tree digest of `<asar>.unpacked` (sorted relative paths,
 /// byte lengths, and file SHA-256s). Returns `Ok(None)` when no `.unpacked` directory exists.
 pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> {
+    unpacked_tree_digest(asar_path, true)
+}
+
+/// Compatibility check for existing v1 receipts. Never use this digest for new snapshots.
+pub fn legacy_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> {
+    unpacked_tree_digest(asar_path, false)
+}
+
+fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<String>> {
     let sidecar = unpacked_sidecar_dir(asar_path);
     match fs::symlink_metadata(&sidecar) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -619,6 +628,26 @@ pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> 
     let mut files = BTreeMap::new();
     let physical = fs::canonicalize(&sidecar)?;
     walk(&physical, &physical, &mut files)?;
+    if normalize {
+        let metadata =
+            |rel: &str| matches!(rel.rsplit('/').next(), Some(".DS_Store" | "Thumbs.db"));
+        if files.keys().any(|p| metadata(p)) {
+            let header = open_header(asar_path)?;
+            files.retain(|rel, (_, hash)| {
+                !metadata(rel)
+                    || hash.starts_with("link:")
+                    || header.entries().iter().any(|e| {
+                        e.unpacked
+                            && (e.relative_path == *rel
+                                || (cfg!(any(windows, target_os = "macos"))
+                                    && e.relative_path.eq_ignore_ascii_case(rel)))
+                    })
+            });
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+    }
     let mut hasher = Sha256Hasher::default();
     for (rel, (len, hash)) in files {
         hasher.update(rel.as_bytes());
@@ -1277,4 +1306,40 @@ mod blockmap_xml_tests {
             Some(false)
         );
     }
+}
+
+#[test]
+fn only_undeclared_desktop_metadata_is_ignored_in_unpacked_digest() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cca-declared-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&tmp).unwrap();
+    let app = tmp.join("app.asar");
+    crate::fixture::AsarFixtureBuilder::new()
+        .with_package_version("demo", "1.0.0")
+        .write_to_disk(&app)
+        .unwrap();
+    let side = unpacked_sidecar_dir(&app);
+    let before = compute_unpacked_tree_digest(&app).unwrap();
+    fs::create_dir_all(side.join("nested")).unwrap();
+    fs::write(side.join("nested/.DS_Store"), "metadata").unwrap();
+    fs::write(side.join("Thumbs.db"), "metadata").unwrap();
+    assert_eq!(compute_unpacked_tree_digest(&app).unwrap(), before);
+    fs::write(side.join("native.node"), "code").unwrap();
+    assert_ne!(compute_unpacked_tree_digest(&app).unwrap(), before);
+    let declared = tmp.join("declared.asar");
+    crate::fixture::AsarFixtureBuilder::new()
+        .add_unpacked_file("Thumbs.db", b"declared".to_vec())
+        .write_to_disk(&declared)
+        .unwrap();
+    let expected = compute_unpacked_tree_digest(&declared).unwrap();
+    fs::write(unpacked_sidecar_dir(&declared).join("Thumbs.db"), "changed").unwrap();
+    assert_ne!(compute_unpacked_tree_digest(&declared).unwrap(), expected);
+    assert!(open_header(&declared)
+        .unwrap()
+        .verify_unpacked_sidecar(&declared)
+        .is_err());
+    fs::remove_dir_all(tmp).unwrap();
 }
