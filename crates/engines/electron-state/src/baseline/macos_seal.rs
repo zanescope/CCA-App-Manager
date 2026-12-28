@@ -7,6 +7,51 @@ use tx_engine::hash::Sha256Hasher;
 use super::CODE_RESOURCES as SEAL;
 const ARCHIVE: &str = "Resources/app.asar";
 
+/// Called only after a successful live official bundle signature check.
+/// A seal preserved in an older backup cannot attest to new bytes.
+pub(super) fn archives_match(
+    target: &InstallTargetFiles,
+    hashes: &BTreeMap<String, String>,
+) -> bool {
+    let Some(files) = fs::read(target.install_root.join(SEAL))
+        .ok()
+        .and_then(|bytes| plist::Value::from_reader(Cursor::new(bytes)).ok())
+        .and_then(|mut value| {
+            value
+                .as_dictionary_mut()?
+                .remove("files2")?
+                .into_dictionary()
+        })
+    else {
+        return false;
+    };
+    let contents = target.install_root.join("Contents");
+    [
+        ("primary_asar", Some(&target.primary_asar)),
+        ("secondary_asar", target.secondary_asar.as_ref()),
+    ]
+    .into_iter()
+    .all(|(role, path)| {
+        let Some(path) = path else {
+            return true;
+        };
+        let Ok(key) = relative_posix(&contents, path) else {
+            return false;
+        };
+        let Some(bytes) = files
+            .get(&key)
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|row| row.get("hash2"))
+            .and_then(plist::Value::as_data)
+        else {
+            return false;
+        };
+        hashes.get(role).is_some_and(|expected| {
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() == *expected
+        })
+    })
+}
+
 pub(super) struct Seal {
     contents: PathBuf,
     files: plist::Dictionary,

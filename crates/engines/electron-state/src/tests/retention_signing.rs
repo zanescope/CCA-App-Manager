@@ -599,6 +599,177 @@ fn commit_gate_denial_after_signing_closes_preparing_wal() {
         .is_empty());
 }
 #[test]
+fn a_signed_executable_without_an_archive_binding_cannot_refresh_a_same_version_baseline() {
+    let b = Bundle::new();
+    let app = b.base.join("pure-asar");
+    let sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "fixture".into(),
+    });
+    let lock = b
+        .shared
+        .try_acquire_lock(&app, "unlocked", "pure-asar", "patch")
+        .unwrap();
+    let setup = |body: &str| {
+        let mut target = setup_synthetic_app(&app, "2.43.0", body, &[1]);
+        target.app = "antigravity".into();
+        target.exe_path = None;
+        target
+    };
+    let initial = setup("original");
+    let before = classify_install_baseline(&initial, &lock.backups_dir(), &sig).unwrap();
+    let active = create_versioned_backup_set(
+        &lock,
+        &initial,
+        &before,
+        BaselineProvenance::VerifiedOfficialBaseline,
+        "stock",
+        false,
+    )
+    .unwrap();
+    let executable = fs::read(app.join("App.exe")).unwrap();
+    let changed = setup("modified");
+    fs::write(app.join("App.exe"), executable).unwrap();
+    asar_core::open_header(&changed.primary_asar)
+        .unwrap()
+        .verify_integrity()
+        .unwrap();
+    let observed = classify_install_baseline(&changed, &lock.backups_dir(), &sig).unwrap();
+    assert_eq!(observed.state, InstallBaselineState::UnknownModified);
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"localized".to_vec());
+    assert!(execute_versioned_asar_patch(
+        &lock,
+        &changed,
+        &spec,
+        None,
+        &[],
+        "blocked",
+        "unlocked",
+        "fixture",
+        &sig,
+        &b.audit
+    )
+    .is_err());
+    assert_eq!(
+        load_active_backup(&lock.backups_dir()).unwrap(),
+        Some(active.clone())
+    );
+    crate::baseline::verify_backup_contents(&lock.backups_dir(), &active).unwrap();
+}
+
+#[test]
+fn interrupted_backup_creation_reclaims_only_the_unpublished_receipt_after_settlement() {
+    let b = Bundle::new();
+    let app = b.base.join("backup-crash");
+    let sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "fixture".into(),
+    });
+    let lock = b
+        .shared
+        .try_acquire_lock(&app, "unlocked", "create", "backup")
+        .unwrap();
+    let backups = lock.backups_dir();
+    let publish = |id: &str, version: &str, prior| {
+        let target = setup_synthetic_app(&app, version, "original", &[1]);
+        let classification = classify_install_baseline(&target, &backups, &sig).unwrap();
+        create_versioned_backup_set(
+            &lock,
+            &target,
+            &classification,
+            BaselineProvenance::VerifiedOfficialBaseline,
+            id,
+            prior,
+        )
+    };
+    publish("a", "1.0", false).unwrap();
+    publish("b", "2.0", true).unwrap();
+    let pointer = backups.join("active.json");
+    let before = fs::read(&pointer).unwrap();
+    // A crash between finalizing the new manifest and advancing active.json.
+    let blocker = tx_engine::tx_scoped_sibling_path(&pointer, "ptr-c", "tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(publish("c", "3.0", true).is_err());
+    fs::remove_dir(blocker).unwrap();
+    let orphan = backups.join("c");
+    assert!(orphan.join("backup-manifest.json").is_file());
+    assert_eq!(fs::read(&pointer).unwrap(), before);
+    let unknown = backups.join("unrelated/files");
+    fs::create_dir_all(&unknown).unwrap();
+    fs::write(unknown.join("notes"), b"keep").unwrap();
+    let marker = lock.install_state_dir().join("portable-staging.json");
+    fs::write(&marker, "pending").unwrap();
+    assert!(collect_archived_backups(&lock, &b.audit).is_err());
+    assert!(orphan.is_dir());
+    fs::remove_file(marker).unwrap();
+    let external = orphan.join("notes");
+    fs::write(&external, "mine").unwrap();
+    let _ = collect_archived_backups(&lock, &b.audit);
+    assert_eq!(fs::read(&external).unwrap(), b"mine");
+    fs::remove_file(external).unwrap();
+    collect_archived_backups(&lock, &b.audit).unwrap();
+    assert!(!orphan.exists());
+    assert!(backups.join("a").is_dir() && backups.join("b").is_dir());
+    assert_eq!(fs::read(&pointer).unwrap(), before);
+    assert_eq!(fs::read(unknown.join("notes")).unwrap(), b"keep");
+    collect_archived_backups(&lock, &b.audit).unwrap();
+}
+
+#[test]
+fn preparing_backup_requires_exact_member_hashes_and_never_retires_a_published_copy() {
+    let b = Bundle::new();
+    let app = b.base.join("backup-preparing");
+    let sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "fixture".into(),
+    });
+    let lock = b
+        .shared
+        .try_acquire_lock(&app, "unlocked", "create", "backup")
+        .unwrap();
+    let backups = lock.backups_dir();
+    let target = setup_synthetic_app(&app, "1.0", "original", &[1]);
+    let classification = classify_install_baseline(&target, &backups, &sig).unwrap();
+    let publish = |id| {
+        create_versioned_backup_set(
+            &lock,
+            &target,
+            &classification,
+            BaselineProvenance::VerifiedOfficialBaseline,
+            id,
+            false,
+        )
+    };
+    fs::create_dir_all(&backups).unwrap();
+    let blocker =
+        tx_engine::tx_scoped_sibling_path(&backups.join("active.json"), "ptr-part", "tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert!(publish("part").is_err());
+    fs::remove_dir(blocker).unwrap();
+    let part = backups.join("part");
+    fs::remove_file(part.join("backup-manifest.json")).unwrap();
+    fs::remove_file(part.join("files/exe.bak")).unwrap();
+    let member = part.join("files/primary_asar.bak");
+    let original = fs::read(&member).unwrap();
+    fs::write(&member, b"unknown").unwrap();
+    collect_archived_backups(&lock, &b.audit).unwrap();
+    assert_eq!(fs::read(&member).unwrap(), b"unknown");
+    fs::write(&member, original).unwrap();
+    collect_archived_backups(&lock, &b.audit).unwrap();
+    assert!(!part.exists());
+    let active = publish("complete").unwrap();
+    let receipt = lock
+        .install_state_dir()
+        .join("backup-preparing/complete.json");
+    tx_engine::write_atomic_json(&receipt, &active, "crash").unwrap();
+    collect_archived_backups(&lock, &b.audit).unwrap();
+    assert!(!receipt.exists());
+    assert_eq!(
+        load_active_backup(&backups).unwrap().as_ref(),
+        Some(&active)
+    );
+    crate::baseline::verify_backup_contents(&backups, &active).unwrap();
+}
+
+#[test]
 fn signed_same_version_repack_refreshes_only_a_settled_baseline_and_keeps_one_predecessor() {
     let b = Bundle::new();
     let app = b.base.join("repack");

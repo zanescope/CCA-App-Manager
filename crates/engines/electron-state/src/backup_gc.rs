@@ -7,6 +7,8 @@ use tx_engine::{AuditRecord, AuditSink, TargetLockGuard};
 
 use crate::baseline::{backup_manifest_path, reject_linked_members};
 use crate::{load_active_backup, BackupSetManifest, InstallStateError, Result};
+mod preparing;
+pub(crate) use preparing::prepare;
 
 #[derive(Serialize, Deserialize)]
 struct PendingDeletion {
@@ -108,6 +110,10 @@ pub fn collect_archived_backups(lock: &TargetLockGuard, audit: &dyn AuditSink) -
     let backups = lock.backups_dir();
     reject_linked_members(state, &backups)?;
     let Some(active) = load_active_backup(&backups)? else {
+        if preparing::has_receipts(lock)? {
+            require_settled_backups(lock)?;
+            preparing::recover(lock, None, None, audit)?;
+        }
         return Ok(());
     };
     if active.root_id != lock.root_id() || active.archived {
@@ -120,6 +126,7 @@ pub fn collect_archived_backups(lock: &TargetLockGuard, audit: &dyn AuditSink) -
     reject_linked_members(state, &intent)?;
     reject_linked_members(&backups, &trash)?;
     let previous = crate::baseline::complete_archive_pointer(&backups, &active)?;
+    preparing::recover(lock, Some(&active), previous.as_deref(), audit)?;
     let mut candidates = archives(lock, &active)?;
     let retained = previous.or_else(|| candidates.last().map(|(_, id)| id.clone()));
     candidates.retain(|(_, id)| Some(id) != retained.as_ref());

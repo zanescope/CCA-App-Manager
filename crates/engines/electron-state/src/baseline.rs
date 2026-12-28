@@ -1374,7 +1374,10 @@ fn classify_baseline(
 
         // A same-version rebuild must be signed, internally consistent, and
         // different from both the original and our last committed output.
-        let repack = signed_replacement && same_layout && bak.app_version == app_version;
+        let repack = signed_replacement
+            && same_layout
+            && bak.app_version == app_version
+            && archive_binding(target, &current_file_hashes)?;
         if repack {
             parsed_primary.verify_integrity()?;
             if let Some(secondary) = &target.secondary_asar {
@@ -1574,10 +1577,9 @@ pub fn create_versioned_backup_set_with_bundle_sync(
         ));
     }
     fs::create_dir_all(&backups_dir)?;
-    fs::create_dir(backups_dir.join(backup_id))?;
-    fs::create_dir(backups_dir.join(backup_id).join("files"))?;
 
     let mut entries = Vec::new();
+    let mut sources = Vec::new();
     let mut store_one = |role: &str,
                          path: &Path,
                          header_sha: Option<String>,
@@ -1585,19 +1587,16 @@ pub fn create_versioned_backup_set_with_bundle_sync(
      -> Result<()> {
         reject_linked_members(&target.install_root, path)?;
         let stored_filename = format!("{role}.bak");
-        let dst = backup_stored_file_path(&backups_dir, backup_id, &stored_filename);
-        let sha = tx_engine::copy_synced_with_hash(path, &dst)?;
-        if let Some(expected_sha) = classification.current_file_hashes.get(role) {
-            if expected_sha != &sha {
-                return Err(InstallStateError::ValidationFailed(format!(
-                    "{role} changed since baseline classification"
-                )));
-            }
+        let sha = if let Some(expected_sha) = classification.current_file_hashes.get(role) {
+            expected_sha.clone()
         } else if require_classified_hash {
             return Err(InstallStateError::ValidationFailed(format!(
                 "{role} missing from baseline classification"
             )));
-        }
+        } else {
+            tx_engine::file_sha256_hex(path)?
+        };
+        sources.push(path.to_path_buf());
         entries.push(BackupFileEntry {
             role: role.to_string(),
             relative_path: relative_posix(&target.install_root, path)?,
@@ -1670,6 +1669,20 @@ pub fn create_versioned_backup_set_with_bundle_sync(
         last_patched_files: BTreeMap::new(),
     };
 
+    let receipt = crate::backup_gc::prepare(lock, &manifest)?;
+    fs::create_dir(backups_dir.join(backup_id))?;
+    fs::create_dir(backups_dir.join(backup_id).join("files"))?;
+    for (file, path) in manifest.files.iter().zip(&sources) {
+        reject_linked_members(&target.install_root, path)?;
+        let dst = backup_stored_file_path(&backups_dir, backup_id, &file.stored_filename);
+        let actual = tx_engine::copy_synced_with_hash(path, &dst)?;
+        if file.original_sha256 != actual {
+            return Err(InstallStateError::ValidationFailed(format!(
+                "{} changed since baseline classification",
+                file.role
+            )));
+        }
+    }
     let manifest_path = backup_manifest_path(&backups_dir, backup_id);
     write_atomic_json(&manifest_path, &manifest, &format!("bak-{backup_id}"))?;
 
@@ -1683,12 +1696,47 @@ pub fn create_versioned_backup_set_with_bundle_sync(
         &ptr,
         &format!("ptr-{backup_id}"),
     )?;
+    // A crash after advancing the pointer leaves the new active backup
+    // protected. The next locked collection can settle its receipt only.
+    fs::remove_file(&receipt)?;
+    tx_engine::sync_parent(&receipt)?;
     if let Some(mut previous) = previous {
         previous.archived = true;
         let path = backup_manifest_path(&backups_dir, &previous.backup_id);
         write_atomic_json(&path, &previous, &format!("archive-{}", previous.backup_id))?;
     }
     Ok(manifest)
+}
+
+// A detached signed launcher (notably Windows Antigravity) does not
+// authenticate a rebuilt ASAR. The PE branch has already verified all
+// embedded header slots. A signed Mac bundle may instead seal its resources.
+fn archive_binding(target: &InstallTargetFiles, hashes: &BTreeMap<String, String>) -> Result<bool> {
+    if target.exe_path.is_some() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !crate::bundle_signing::executable_bundle(&target.install_root) {
+            return Ok(false);
+        }
+        let plist = target.install_root.join("Contents/Info.plist");
+        let seal = target.install_root.join(CODE_RESOURCES);
+        reject_linked_members(&target.install_root, &seal)?;
+        if !seal.is_file() {
+            return Ok(false);
+        }
+        if asar_core::integrity::plist_integrity_entries(&fs::read(plist)?)?.is_some() {
+            // verify_macos_bundle_headers checked both slots earlier.
+            return Ok(true);
+        }
+        Ok(macos_seal::archives_match(target, hashes))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = hashes;
+        Ok(false)
+    }
 }
 
 /// Explicitly accept an `UnverifiedVersionChange` as a new `RecordedLocalInitialBaseline`
