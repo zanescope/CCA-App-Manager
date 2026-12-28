@@ -208,7 +208,11 @@ impl OperationCoordinator {
             if CODEX_SIDEBAR_OWNED_ENTRIES.contains(&rel) {
                 continue;
             }
-            if !(rel.ends_with(".js") || rel.ends_with(".json")) {
+            if !(rel.ends_with(".js")
+                || rel.ends_with(".cjs")
+                || rel.ends_with(".mjs")
+                || rel.ends_with(".json"))
+            {
                 continue;
             }
             if main_chunk.is_some_and(|chunk| chunk == rel)
@@ -225,7 +229,10 @@ impl OperationCoordinator {
                 }
                 continue;
             }
-            if rel == CODEX_SIDEBAR_PRELOAD_ENTRY {
+            if matches!(
+                rel,
+                CODEX_SIDEBAR_PRELOAD_ENTRY | ".vite/build/preload.mjs" | ".vite/build/preload.cjs"
+            ) {
                 if let (Ok(orig_s), Ok(curr_s)) = (
                     orig_asar.read_entry_utf8(rel),
                     curr_asar.read_entry_utf8(rel),

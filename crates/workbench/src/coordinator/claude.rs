@@ -89,14 +89,6 @@ impl OperationCoordinator {
             session.adapter.kind,
             options.locale,
         )?;
-        let choice = self.language_choice(
-            &pack,
-            crate::BrandTitleMode::English,
-            false,
-            options.override_pack_dir.as_deref(),
-            &pack_source_kind,
-        )?;
-
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
@@ -115,6 +107,14 @@ impl OperationCoordinator {
             plan.secondary_spec.take(),
         )?;
         let (archives, _) = driver.keep_plugin(layers, &sink)?;
+        let choice = self.language_choice(
+            &pack,
+            crate::BrandTitleMode::English,
+            false,
+            options.override_pack_dir.as_deref(),
+            &pack_source_kind,
+        )?;
+
         if archives.unchanged() {
             plan.total_stats.already_localized_count += plan.total_stats.replaced_count;
             plan.total_stats.replaced_count = 0;

@@ -196,11 +196,29 @@ impl OperationCoordinator {
         let lock = &session.locks.install;
         let target = &session.target;
         let _shared_claim = self.claim_for_writes(&session, extra_writes)?;
+        let check = |path: &Path, spec: &AsarPatchSpec| -> Result<_, WorkbenchError> {
+            Ok(
+                archive_guard::checked_overlay(asar_core::open_header(path)?, spec.clone())?
+                    .into_spec(),
+            )
+        };
+        let primary = check(&target.primary_asar, primary_spec)?;
+        let secondary = secondary_spec
+            .map(|spec| {
+                check(
+                    target
+                        .secondary_asar
+                        .as_deref()
+                        .ok_or_else(|| WorkbenchError::precondition("缺少受改副包。"))?,
+                    spec,
+                )
+            })
+            .transpose()?;
         let patch = execute_versioned_asar_patch_with_precommit(
             lock,
             target,
-            primary_spec,
-            secondary_spec,
+            &primary,
+            secondary.as_ref(),
             extra_writes,
             None,
             session.adapter.bundle_sync,

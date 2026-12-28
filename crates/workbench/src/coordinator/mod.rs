@@ -42,10 +42,10 @@ use tx_engine::sha256_hex;
 
 // Re-translation must start from this build's authenticated English archive. The
 // transaction still backs up and checks the *live* bytes, including existing edits.
-struct TranslationInput {
-    path: PathBuf,
-    original_sha: String,
-    live_sha: String,
+pub(crate) struct TranslationInput {
+    pub(crate) path: PathBuf,
+    pub(crate) original_sha: String,
+    pub(crate) live_sha: String,
 }
 
 impl TranslationInput {
@@ -55,11 +55,20 @@ impl TranslationInput {
         role: &str,
         live: &Path,
     ) -> Result<Self, WorkbenchError> {
+        Self::from_backup(lock.backups_dir(), lock.root_id(), app, role, live)
+    }
+
+    pub(crate) fn from_backup(
+        dir: PathBuf,
+        root_id: &str,
+        app: &str,
+        role: &str,
+        live: &Path,
+    ) -> Result<Self, WorkbenchError> {
         let live_sha = tx_engine::file_sha256_hex(live)?;
-        let dir = lock.backups_dir();
         let active = load_active_backup(&dir)?.filter(|b| {
             !b.archived
-                && b.root_id == lock.root_id()
+                && b.root_id == root_id
                 && b.app == app
                 && b.last_patched_files.get(role) == Some(&live_sha)
         });
@@ -112,6 +121,7 @@ mod claude_portal;
 mod claude_runtime;
 pub(crate) use claude_portal::has_coexisting_claude_localization;
 pub use claude_runtime::{ClaudeRuntimeRequest, ClaudeRuntimeStatus};
+pub(crate) mod archive_guard;
 mod claude_statusline;
 mod code_cache;
 mod composition;

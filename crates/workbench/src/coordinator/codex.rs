@@ -540,14 +540,6 @@ impl OperationCoordinator {
             session.adapter.kind,
             options.locale,
         )?;
-        let choice = self.language_choice(
-            &pack,
-            crate::BrandTitleMode::English,
-            options.patch_config_toml,
-            options.override_pack_dir.as_deref(),
-            &pack_source_kind,
-        )?;
-
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
@@ -577,6 +569,14 @@ impl OperationCoordinator {
 
         let layers = driver.layers(std::mem::take(&mut plan.spec), None)?;
         let (archives, _) = driver.keep_plugin(layers, &sink)?;
+        let choice = self.language_choice(
+            &pack,
+            crate::BrandTitleMode::English,
+            options.patch_config_toml,
+            options.override_pack_dir.as_deref(),
+            &pack_source_kind,
+        )?;
+
         if archives.unchanged() && input.path != target.primary_asar {
             if plan.i18n_gate.status == adapter_codex::I18nGateStatus::Patched {
                 plan.i18n_gate.status = adapter_codex::I18nGateStatus::AlreadyEnabled;

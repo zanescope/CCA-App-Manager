@@ -167,6 +167,14 @@ impl<'a> ClientDriver<'a> {
             (None, None, None) => None,
             _ => return Err(WorkbenchError::precondition("副包角色与当前安装不一致。")),
         };
+        // Retaining one layer during removal can still generate new executable
+        // bytes. Only byte-exact restores and unchanged archives are exempt.
+        if std::iter::once(&primary)
+            .chain(secondary.iter())
+            .any(|p| matches!(p.action(), electron_state::ArchiveAction::RepackStock(_)))
+        {
+            archive_guard::check_host(self.target)?;
+        }
         Ok(Archives {
             primary,
             secondary,
@@ -335,6 +343,8 @@ impl TranslationInput {
                 "规划期间原始备份已变化。",
             ));
         }
+        let overlay =
+            archive_guard::checked_overlay(open_header(&self.path)?, overlay.into_spec())?;
         let plan = ArchivePlan::new(live, self.original_sha.clone(), overlay)?;
         if plan.live_digest() != self.live_sha {
             return Err(WorkbenchError::new(

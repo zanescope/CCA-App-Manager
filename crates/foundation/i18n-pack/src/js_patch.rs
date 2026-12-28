@@ -165,6 +165,42 @@ fn encode_js_string(value: &str, quote: char) -> Option<String> {
     Some(out)
 }
 
+/// Validate the emitted bytes under the original loader, never by trying a
+/// more permissive fallback after a parse error. Browser module chunks with
+/// ambiguous .js names retain the module syntax detected in the stock text.
+pub fn validate_archive_script(
+    path: &str,
+    package_module: Option<bool>,
+    original: Option<&str>,
+    emitted: &str,
+) -> bool {
+    let mut allocator = Allocator::default();
+    let kind = match path.rsplit('.').next() {
+        Some("mjs") => SourceType::mjs(),
+        Some("cjs") => SourceType::cjs(),
+        _ if package_module == Some(true) => SourceType::mjs(),
+        _ if package_module == Some(false) => SourceType::cjs(),
+        _ => {
+            let pre = Parser::new(
+                &allocator,
+                original.unwrap_or(emitted),
+                SourceType::unambiguous(),
+            )
+            .parse();
+            if pre.program.source_type.is_module() {
+                SourceType::mjs()
+            } else {
+                SourceType::cjs()
+            }
+        }
+    };
+    allocator.reset();
+    let post = Parser::new(&allocator, emitted, kind).parse();
+    !post.fatal_error
+        && post.diagnostics.is_empty()
+        && post.program.source_type.is_module() == kind.is_module()
+        && (kind.is_module() || !has_esm_syntax(&post.program))
+}
 fn parse_js<'a>(allocator: &'a Allocator, source: &'a str) -> Option<Program<'a>> {
     for source_type in [
         SourceType::mjs().with_jsx(true),

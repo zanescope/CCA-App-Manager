@@ -224,14 +224,6 @@ impl OperationCoordinator {
             session.adapter.kind,
             options.locale,
         )?;
-        let choice = self.language_choice(
-            &pack,
-            options.brand_title_mode,
-            false,
-            options.override_pack_dir.as_deref(),
-            &pack_source_kind,
-        )?;
-
         session.phase.checkpoint()?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let sig_verifier_owned = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
@@ -247,6 +239,14 @@ impl OperationCoordinator {
         )?;
         let layers = driver.layers(std::mem::take(&mut plan.spec), None)?;
         let (archives, _) = driver.keep_plugin(layers, &sink)?;
+        let choice = self.language_choice(
+            &pack,
+            options.brand_title_mode,
+            false,
+            options.override_pack_dir.as_deref(),
+            &pack_source_kind,
+        )?;
+
         plan.already_up_to_date = archives.unchanged();
         let cache_roots = options
             .cache_data_roots

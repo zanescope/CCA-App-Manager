@@ -270,6 +270,16 @@ impl OperationCoordinator {
         } else {
             target.clone()
         };
+        if matches!(
+            operation,
+            InstallMutation::Localize(_)
+                | InstallMutation::Patch
+                | InstallMutation::CodexSidebarInstall
+                | InstallMutation::ClaudePortalInstall
+                | InstallMutation::AntigravityPortalInstall
+        ) {
+            archive_guard::check_host(&target)?;
+        }
         // A signed rule can veto an installation, including the upgrade handoff.
         // It can never authorize a target, bypass baseline checks or block removal.
         match operation {
