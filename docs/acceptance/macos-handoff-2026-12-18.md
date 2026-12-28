@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[本次审查追加验证](#phase-3-审查后追加验证)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本轮从 `d359ba1` 进入 Phase 3，代码和测试截至 `e37563123e67e8b527cb8c60a980c684b577af37`。代码和测试的提交链见 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md)，后续里程碑提交只增加验收文档。未推送。本地交接件名为 `CCA-App-Manager-phase-3-macos-source.tar.gz`，附同名 `.sha256`，由验收提交导出，包含本交接文档。先在独立目录核对文件摘要，再解包。若通过已有本地 Git 副本接收，记录实际提交并核实与上述代码提交的差异仅限验收文档。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本次复核以 Phase 3 里程碑 `7c5d3e2` 为基线，代码和测试截至 `6eafb7ec33d4cd248d39b1675977ca323267a7dd`。参阅 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md)，后续里程碑提交只增加验收文档。未推送。本地交接件名为 `CCA-App-Manager-phase-3-review-macos-source.tar.gz`，附同名 `.sha256`，由验收提交导出，包含本交接文档。先在独立目录核对文件摘要，再解包。若通过已有本地 Git 副本接收，记录实际提交并核实与上述代码提交的差异仅限验收文档。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-phase-3-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-phase-3-macos-source.tar.gz
-cd CCA-App-Manager-phase-3
+shasum -a 256 -c CCA-App-Manager-phase-3-review-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-phase-3-review-macos-source.tar.gz
+cd CCA-App-Manager-phase-3-review
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -176,6 +176,22 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 | B1–B4 | 用隔离夹具分别去掉核心入口、增加同名 .jsc、修改 CSP 或静态 SRI、迁移 ESM、改动单条 ICU 标签。在未授权写入时比对前后摘要及管理器状态目录，确认无新意图、备份、凭据、修补文件。对照未触及的三方 SRI、可重算本地 SRI 和可选菜单字节码。 |
 | B1–B4 | 仅用已存在的测试快照或自动化夹具核对 L0 精确命中、L1 完整通过、L2 跳过明细、过期确认及负面禁令。两套布局对已安装且有备份的 L2 副本均可完整还原。保留插件与完整还原分别验证。 |
 | C1–C4、E3 | 使用合成目录让 state_5.sqlite 和 state_6.sqlite 并存，含 WAL、SHM、嵌套 sqlite 目录和 JSONL。活动代次按数字选择。同代两种布局都核验。校验中出现更新代次需重新预览。旧事务仍按原收据处理。升级添加 updatedAt 时只读识别应通过，未知代理、鉴权和 Header 仍阻断。 |
+
+### Phase 3 审查后追加验证
+
+本轮以 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 为增量。沿用 Q30 统计与前面的隔离要求。先在源码目录执行以下定向测试，实机回执另记平台、架构和所选安装。
+
+```sh
+cargo test --locked --no-fail-fast -p connections -p adapter-codex -p adapter-claude -p adapter-antigravity -p workbench -p asar-core --lib --test switch --test semantic --test phase3_semantics -- agy_review
+node --test scripts/test-codex-usage.mjs
+```
+
+| 对应原编号 | 追加判据 |
+|---|---|
+| A2、B6、B7 | 在可识别的同版双副本之间往返切换。汉化等级不应随插件单独失败而下降，旧侧栏未核验时不授权写入。更换同一根下的归档后须重新检查。检查插件时主窗口保持响应。 |
+| B2–B4 | 用合成归档验证 ESM 具名别名、命名空间和 CJS 解构。需要 CommonJS 主进程接口的门户遇到 ESM 主入口时拒写。保留 .cjs 及原生语言设置路径。真实签名包的原有限制不变。 |
+| B3、B5 | 在合成双包中让主包响应策略锁定副包内联脚本摘要，确认预探测和提交均拒绝，备份及原件不变。对照不相关 CSP、可重算本地 SRI、无法定位且命中旧摘要的自定义协议、同分包短消息与多处歧义。 |
+| B4、C2–C4 | 以模拟数据在选中网关和元数据记录加入时间戳，核对 Tab 3 的线路与模型。未知鉴权和代理字段仍拒绝。补测大小写不同的 Finder 元数据、声明的外置文件及软链接。 |
 
 ### 需要独立测试虚拟机的项目
 
