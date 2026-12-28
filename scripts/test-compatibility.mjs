@@ -288,6 +288,49 @@ test("signer uses client version precedence and closed non-overlapping selector 
   assert.equal(isStableVersion("v2.1+build-5"),true);
 });
 
+test("offline staging rejects mixed package/build evidence without changing legacy labels",t=>{
+  const {cwd,env,run}=publisher(t);
+  env.CCA_COMPATIBILITY_URL="https://fixtures.example.test/channel/compatibility.json";
+  fs.writeFileSync(path.join(cwd,"release.json"),JSON.stringify({schemaVersion:1,flavorId:"test",
+    revision:40,rules:[],expiresAt:new Date(Date.now()+86400000).toISOString()}));
+  const row={id:"codex-desktop",platform:"windows-x64",kind:"desktop",installerKind:"native-installer",
+    version:"26.1218.42000",appVersion:"26.1218.42000",packageVersion:"26.1218.5800.0",packageFormat:"msix",
+    sha256:"a".repeat(64),sizeBytes:41,sources:[{kind:"official",priority:1,url:"https://fixtures.example.test/Client.msix"}]};
+  const stage=changes=>{
+    const payload=JSON.stringify({schemaVersion:1,publishedAt:"2026-12-25T00:00:00Z",apps:[{...row,...changes}]});
+    fs.writeFileSync(path.join(cwd,"catalog.json"),payload);
+    const dest=crypto.randomUUID();
+    const result=run("stage","release.json",dest,"--catalog","catalog.json");
+    if (result.status===0)assert.equal(fs.readFileSync(path.join(cwd,dest,"40/catalog.json"),"utf8"),payload);
+    return result.status;
+  };
+  assert.equal(stage({}),0);
+  assert.equal(stage({version:row.packageVersion}),0);
+  assert.notEqual(stage({version:"26.1218.5801.0",appVersion:"26.1218.5801.0"}),0);
+  assert.notEqual(stage({appVersion:"26.1216.41000"}),0);
+  assert.notEqual(stage({packageFormat:"zip"}),0);
+});
+
+test("a package label cannot mask duplicate or prerelease application versions in a signed history", t => {
+  const {cwd,env,run}=publisher(t);
+  env.CCA_COMPATIBILITY_URL="https://fixtures.example.test/channel/compatibility.json";
+  fs.writeFileSync(path.join(cwd,"release.json"),JSON.stringify({schemaVersion:1,flavorId:"test",
+    revision:43,rules:[],expiresAt:new Date(Date.now()+86400000).toISOString()}));
+  const row=(appVersion,packageVersion,digest)=>({
+    id:"codex-desktop",platform:"windows-x64",kind:"desktop",installerKind:"native-installer",
+    version:packageVersion,appVersion,packageVersion,packageFormat:"msix",sha256:digest.repeat(64),
+    sizeBytes:41,sources:[{kind:"official",priority:1,url:"https://fixtures.example.test/"+digest+".msix"}]
+  });
+  function stage(second){
+    const apps=[row("26.1218.42000","26.1218.5800.0","a"),second];
+    fs.writeFileSync(path.join(cwd,"catalog.json"),JSON.stringify({schemaVersion:1,publishedAt:"2026-12-25T00:00:00Z",apps}));
+    return run("stage","release.json",crypto.randomUUID(),"--catalog","catalog.json").status;
+  }
+  assert.equal(stage(row("26.1217.42000","26.1217.5800.0","b")),0);
+  assert.notEqual(stage(row("26.1218.42000","26.1218.5799.0","b")),0);
+  assert.notEqual(stage(row("26.1218.42000-rc.2","26.1218.5799.0","b")),0);
+});
+
 test("a disposable signed catalog pins five distinct stable releases per desktop and platform", async t => {
   const {buildCatalogArtifacts}=await import("../mirror-kit/scripts/lib/catalog.mjs");
   const {ALLOWED_PLATFORMS}=await import("../mirror-kit/scripts/lib/catalog-entry.mjs");

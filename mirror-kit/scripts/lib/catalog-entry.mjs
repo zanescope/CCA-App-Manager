@@ -1,8 +1,56 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { parseVersion, compareVersions, isStableVersion } from "./client-version.mjs";
 export const ALLOWED_APP_KINDS = new Set(["desktop", "cli"]);
 export const ALLOWED_INSTALLER_KINDS = new Set(["portable-zip", "native-installer", "cli-binary"]);
 export const ALLOWED_PLATFORMS = new Set(["windows-x64", "windows-arm64", "macos-arm64", "macos-x64", "linux-x64", "linux-arm64"]);
 export const SHA256_RE = /^[0-9a-fA-F]{64}$/;
+
+const storeFormats = new Set(["msix", "msixbundle", "appx", "appxbundle"]);
+const formats = {
+  windows: new Set(["zip", "exe", "msi", ...storeFormats]),
+  macos: new Set(["zip", "dmg", "pkg"]),
+  linux: new Set(["zip", "deb", "rpm", "appimage"]),
+};
+
+export function packageFormatOf(location) {
+  if (!location) return;
+  const url = URL.canParse(location) ? new URL(location) : null;
+  let path = url ? url.pathname : location;
+  if (url?.hostname === "api.gitcode.com") path = path.replace(/\/download$/, "");
+  const ext = /\.([a-z0-9]+)$/i.exec(path)?.[1].toLowerCase();
+  return Object.values(formats).some(set => set.has(ext)) ? ext : undefined;
+}
+
+// Metadata is optional, never inferred from a version's component count.
+// Check explicit declarations both when constructing a mirror and before
+// an independently supplied catalog can reach the offline signer.
+export function packageMetadata(raw) {
+  const { appVersion, packageVersion, packageFormat, kind, installerKind, version, platform } = raw;
+  const declared = [appVersion, packageVersion].filter(v => v !== undefined);
+  if (kind !== "desktop" && !declared.length && packageFormat === undefined) return {};
+  const locations = [raw.fileName, raw.objectKey, ...(raw.sources ?? []).map(s => s.url)];
+  const extensions = new Set(locations.map(packageFormatOf).filter(Boolean));
+  const allowed = formats[platform.split("-")[0]];
+  const inferred = extensions.size === 1 ? [...extensions][0] : undefined;
+  const format = packageFormat === undefined && allowed?.has(inferred) ? inferred : packageFormat;
+  const store = storeFormats.has(format) || [...extensions].some(ext => storeFormats.has(ext));
+  const codexStore = store && platform.startsWith("windows-") && ["codex-desktop", "codex"].includes(raw.id);
+  const legacyLabel = /^[vV]?\d+(?:\.\d+){3}$/.test(version) ? packageVersion : appVersion;
+  if (kind !== "desktop" || declared.some(v => typeof v !== "string" || v !== v.trim() ||
+      v.length > 128 || !parseVersion(v)) || (declared.length && !declared.includes(version)) ||
+      (declared.length && codexStore && legacyLabel !== version) ||
+      (format !== undefined && (!allowed?.has(format) ||
+        [...extensions].some(ext => ext !== format) || (installerKind === "portable-zip" && format !== "zip"))) ||
+      (packageVersion !== undefined && store &&
+        (!/^\d+(?:\.\d+){3}$/.test(packageVersion) || packageVersion.split(".").some(n => Number(n) > 65535)))) {
+    throw new Error("Inconsistent desktop package metadata for " + raw.id);
+  }
+  return {
+    ...(appVersion && {appVersion}),
+    ...(packageVersion && {packageVersion}),
+    ...(format && {packageFormat: format}),
+  };
+}
 
 // Both the standalone generator and mirror builder must emit the same slots.
 export function catalogEntry(raw, seenSlots) {
@@ -39,6 +87,7 @@ export function catalogEntry(raw, seenSlots) {
     installerKind,
     sizeBytes,
     sha256,
+    ...packageMetadata({...raw, kind, platform, installerKind, version}),
     sources: [],
   };
   if (raw.releaseNotesUrl) appEntry.releaseNotesUrl = String(raw.releaseNotesUrl).trim();
@@ -90,4 +139,21 @@ export function catalogSource(src, index, defaultKind, id, redirectHosts) {
   };
   if (src.regionHint) source.regionHint = String(src.regionHint).trim();
   return source;
+}
+
+// Staging and publishing must agree on which releases occupy the five slots.
+// The v1 lookup key and the declared application release are separate axes.
+export function acceptDesktopRelease(histories, entry) {
+  if (entry.kind !== "desktop") return true;
+  const key = entry.id + ":" + entry.platform;
+  const prior = histories.get(key) ?? [];
+  const stable = [entry.version, entry.appVersion, entry.packageVersion]
+    .every(value => value === undefined || isStableVersion(value));
+  if (!stable || prior.length >= 5 || prior.some(item =>
+    item.sha256.toLowerCase() === entry.sha256.toLowerCase() ||
+    compareVersions(item.version, entry.version) === 0 ||
+    (item.appVersion && entry.appVersion && compareVersions(item.appVersion, entry.appVersion) === 0))) return false;
+  prior.push(entry);
+  histories.set(key, prior);
+  return true;
 }

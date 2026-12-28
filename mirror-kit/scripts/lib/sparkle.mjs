@@ -79,5 +79,7 @@ export function parseSparkleAppcast(xmlText) {
     });
   }
 
-  return items.sort((a, b) => compareVersions(b.version, a.version));
+  return items.sort((a, b) => compareVersions(b.version, a.version) ||
+    Number(isStableVersion(b.buildVersion)) - Number(isStableVersion(a.buildVersion)) ||
+    compareVersions(b.buildVersion, a.buildVersion) || 0);
 }

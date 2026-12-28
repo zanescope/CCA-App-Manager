@@ -207,6 +207,105 @@ test("catalog reorders imported histories, filters prereleases and notes incompl
   assert.equal(result.catalogSha256, sha(result.catalogJson));
 });
 
+test("catalog package metadata retains legacy labels without inferring a marketing version",()=>{
+  const entry=(version,extra={})=>({
+    id:"codex-desktop",kind:"desktop",platform:"windows-x64",installerKind:"native-installer",
+    fileName:"Codex-"+version+"-windows-x64.msix",version,sha256:sha(version),sizeBytes:512,...extra,
+  });
+  const active=entry("26.1218.42000",{appVersion:"26.1218.42000",packageVersion:"26.1218.5800.0",packageFormat:"msix"});
+  const legacy=entry("26.1217.52222");
+  const packageOnly=entry("26.1216.5400.0",{packageVersion:"26.1216.5400.0",packageFormat:"msix"});
+  const build=entries=>buildCatalogArtifacts({entries,githubRepo:"test/repo"}).manifest;
+  const output=build([active,legacy,packageOnly]);
+  assert.equal(output.schemaVersion,1);
+  const [first,second,third]=output.apps;
+  assert.deepEqual([first.version,first.appVersion,first.packageVersion,first.packageFormat],
+    [active.version,active.appVersion,active.packageVersion,"msix"]);
+  assert.equal(second.version,legacy.version);
+  assert.ok(!Object.hasOwn(second,"appVersion") && !Object.hasOwn(second,"packageVersion"));
+  assert.equal(third.version,packageOnly.version);
+  assert.equal(third.packageVersion,packageOnly.version);
+  assert.ok(!Object.hasOwn(third,"appVersion"));
+  const labeled={...active,version:active.packageVersion};
+  assert.equal(build([labeled]).apps[0].version,active.packageVersion);
+  assert.throws(()=>build([{...labeled,appVersion:"26.1218.5801.0",version:"26.1218.5801.0"}]));
+  for(const bad of [{appVersion:"26.1217.3"},{packageVersion:"26.1218.65536.0"},
+    {packageVersion:"26.1218.5800"},{packageFormat:"zip"},{packageFormat:"msi"},
+    {packageFormat:"MSIX"},{packageFormat:"unknown"},{packageFormat:null}])
+    assert.throws(()=>build([{...active,...bad}]));
+});
+
+test("a newer package revision cannot outrank a newer application or occupy another history slot",()=>{
+  const slot="codex-desktop:windows-x64";
+  const entry=(appVersion,build)=>({
+    id:"codex-desktop",kind:"desktop",platform:"windows-x64",installerKind:"native-installer",
+    fileName:"Codex-"+build+".msix",version:appVersion,appVersion,packageFormat:"msix",
+    packageVersion:"26.1218."+build+".0",msixPackageVersion:"26.1218."+build+".0",
+    sha256:sha(String(build)),sizeBytes:512,
+  });
+  const latest=entry("26.1218.42000",1000);
+  const others=[entry("26.1218.41000",1100),entry("26.1218.41000",1200),entry("26.1218.40000",1050),
+    entry("26.1218.30000",950),entry("26.1218.20000",900),entry("26.1218.10000",850)];
+  const {manifest}=buildCatalogArtifacts({entries:[latest],history:{[slot]:others},githubRepo:"test/repo"});
+  assert.deepEqual(manifest.apps.map(r=>r.appVersion),[latest.appVersion,...others.slice(1,5).map(r=>r.appVersion)]);
+  assert.equal(manifest.apps[1].packageVersion,"26.1218.1200.0");
+  assert.equal(manifest.apps[1].sha256,sha("1200"));
+});
+
+test("legacy Windows Codex histories preserve same-day order when the counters are incomparable",()=>{
+  const versions=["26.1218.5800.0","26.1218.42000","26.1217.9000.0","26.1219.5500.0","26.1217.9100.0"];
+  const entries=versions.map(version=>({
+    id:"codex-desktop",kind:"desktop",platform:"windows-x64",installerKind:"native-installer",
+    fileName:"Codex-"+version+".msix",version,sha256:sha(version),sizeBytes:512,
+  }));
+  const {manifest}=buildCatalogArtifacts({entries,githubRepo:"test/repo"});
+  assert.deepEqual(manifest.apps.map(r=>r.version),[versions[3],versions[0],versions[1],versions[4],versions[2]]);
+  assert.ok(manifest.apps.every(row=>!Object.hasOwn(row,"appVersion")&&!Object.hasOwn(row,"packageVersion")));
+});
+
+
+test("a verified MSIX revision replaces the catalog slot without overwriting the previous object",async t=>{
+  const outDir=temporary(t);
+  const [codex]=JSON.parse(fs.readFileSync(path.join(root,"mirror-kit/upstream-sources.example.json"),"utf8")).targets;
+  const appVersion="26.1218.42000";
+  const probe=(build,previousState)=>runProbeCycle({config:{targets:[codex]},outDir,previousState,
+    fetchImpl:async(url,init)=>{
+      if(url===codex.versionFeedUrl)return Response.json({packageIdentity:"OpenAI.Codex",
+        storeProductId:codex.systemProductId,buildVersion:build,releaseVersion:appVersion});
+      assert.equal(url,codex.url);
+      return new Response(init.method==="HEAD"?null:build,{headers:{
+        "x-ms-meta-package_identity":"OpenAI.Codex","x-ms-meta-architecture":"x64",
+        "x-ms-meta-package_version":build,"content-length":String(build.length),etag:'"'+build+'"',
+      }});
+    }});
+  const prior=await probe("26.1218.5800.0");
+  const next=await probe("26.1218.5801.0",prior.state);
+  assert.equal(next.changed.length,1);
+  assert.notEqual(next.changed[0].objectKey,prior.changed[0].objectKey);
+  assert.equal(fs.readFileSync(prior.changed[0].localPath,"utf8"),"26.1218.5800.0");
+  const output=buildCatalogArtifacts({entries:Object.values(next.state.entries),history:next.state.history,githubRepo:"test/repo"});
+  assert.equal(output.manifest.apps.length,1);
+  const [row]=output.manifest.apps;
+  assert.deepEqual([row.version,row.appVersion,row.packageVersion,row.packageFormat],
+    [appVersion,appVersion,"26.1218.5801.0","msix"]);
+  assert.equal(row.sha256,sha("26.1218.5801.0"));
+});
+
+test("Sparkle distinguishes app labels and builds, selecting only the newest build of the same app", async t=>{
+  const outDir=temporary(t);
+  const appcast='<rss><channel>'+[
+    ['5.3','110'],['5.3','115'],['5.2','120'],[null,'4'],
+  ].map(([label,build])=>'<item><enclosure '+(label?'sparkle:shortVersionString="'+label+'" ':'')+
+    'sparkle:version="'+build+'" url="/'+build+'.zip"/></item>').join("")+'</channel></rss>';
+  const response=await runProbeCycle({config:{targets:[target]},outDir,
+    fetchImpl:async url=>new Response(url===target.appcastUrl?appcast:url)});
+  const {manifest}=buildCatalogArtifacts({entries:Object.values(response.state.entries),
+    history:response.state.history,githubRepo:"test/repo"});
+  assert.deepEqual(manifest.apps.map(r=>[r.version,r.appVersion,r.packageVersion,r.packageFormat]),[
+    ["5.3","5.3","115","zip"],["5.2","5.2","120","zip"],["4",undefined,"4","zip"],
+  ]);
+});
+
 test("an expired historical Sparkle asset cannot erase the current release or block older valid items", async t => {
   const outDir = temporary(t);
   const xml = [3, 2, 1].map(n => '<item><enclosure url="/' + n + '" sparkle:version="' + n + '"/></item>').join("");

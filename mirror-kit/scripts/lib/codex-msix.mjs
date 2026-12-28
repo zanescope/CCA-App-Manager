@@ -13,6 +13,7 @@ function packageMetadata(response, architecture) {
       header("x-ms-meta-package_identity") !== "OpenAI.Codex" ||
       header("x-ms-meta-architecture") !== architecture ||
       !/^\d+(?:\.\d+){3}$/.test(packageVersion ?? "") ||
+      packageVersion.split(".").some(value => Number(value) > 65535) ||
       !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
       !/^"[^"]+"$/.test(etag ?? "")) {
     throw new IntegrityError(`Invalid Codex offline MSIX metadata for ${architecture} (HTTP ${response.status})`);
@@ -41,7 +42,9 @@ export async function resolveCodexMsix(target, fetchImpl, readVersionFeed) {
       // The optional release label is unnecessary when the package version is known.
     }
   }
-  return { url: target.url, version, msix, expectedSizeBytes: msix.sizeBytes, releaseNotesUrl: target.releaseNotesUrl };
+  return { url: target.url, version, msix, packageVersion: msix.packageVersion, packageFormat: "msix",
+    ...(version !== msix.packageVersion && {appVersion:version}),
+    expectedSizeBytes: msix.sizeBytes, releaseNotesUrl: target.releaseNotesUrl };
 }
 
 export function checkCodexMsixDownload(response, expected) {

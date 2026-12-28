@@ -104,6 +104,171 @@ pub struct VerifiedCatalog {
     pub manifest: CatalogManifest,
     pub manifest_sha256: String,
     pub provenance: ManifestProvenance,
+    // Kept out of CatalogAppEntry: version and the legacy slot key remain
+    // unchanged. Metadata is read only from the same digest-checked bytes.
+    packages: std::collections::BTreeMap<String, CatalogPackageMetadata>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPackageMetadata {
+    #[serde(
+        default,
+        deserialize_with = "declared",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub app_version: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "declared",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_version: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "declared",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub package_format: Option<String>,
+}
+
+// An omitted declaration is distinct from a broken null, duplicate or
+// non-string declaration. Serde's struct reader also rejects duplicate keys.
+fn declared<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+struct PackageRows {
+    apps: Vec<CatalogPackageMetadata>,
+}
+
+fn compatible_format(platform: &str, format: &str) -> bool {
+    match format {
+        "zip" => true,
+        "msix" | "msixbundle" | "appx" | "appxbundle" | "exe" | "msi" => {
+            platform.starts_with("windows-")
+        }
+        "dmg" | "pkg" => platform.starts_with("macos-"),
+        "deb" | "rpm" | "appimage" => platform.starts_with("linux-"),
+        _ => false,
+    }
+}
+
+fn source_format(source: &CatalogSource) -> Option<String> {
+    let url = url::Url::parse(&source.url).ok()?;
+    let mut parts = url.path_segments()?;
+    let name = match parts.next_back()? {
+        "download" if url.host_str() == Some("api.gitcode.com") => parts.next_back()?,
+        name => name,
+    };
+    let format = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    matches!(
+        format.as_str(),
+        "zip"
+            | "msix"
+            | "msixbundle"
+            | "appx"
+            | "appxbundle"
+            | "exe"
+            | "msi"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "appimage"
+    )
+    .then_some(format)
+}
+
+impl CatalogPackageMetadata {
+    fn empty(&self) -> bool {
+        self.app_version.is_none()
+            && self.package_version.is_none()
+            && self.package_format.is_none()
+    }
+
+    fn validate(&self, entry: &CatalogAppEntry) -> Result<()> {
+        if self.empty() {
+            return Ok(());
+        }
+        let invalid = || {
+            InstallerError::InvalidManifest(format!(
+                "条目 {} 的应用版本、安装包版本或格式与清单不一致",
+                entry.id
+            ))
+        };
+        let versions = [self.app_version.as_deref(), self.package_version.as_deref()];
+        if entry.kind != CatalogAppKind::Desktop
+            || versions.iter().flatten().any(|v| {
+                v.trim() != *v || v.len() > 128 || crate::compare_dotted_versions(v, v).is_none()
+            })
+            || (versions.iter().any(Option::is_some)
+                && !versions.contains(&Some(entry.version.as_str())))
+        {
+            return Err(invalid());
+        }
+        let formats = entry
+            .sources
+            .iter()
+            .filter_map(source_format)
+            .collect::<std::collections::BTreeSet<_>>();
+        if let Some(format) = &self.package_format {
+            if !compatible_format(&entry.platform, format)
+                || formats.iter().any(|ext| ext != format)
+                || (entry.installer_kind == InstallerKind::PortableZip && format != "zip")
+            {
+                return Err(invalid());
+            }
+        }
+        let store = self
+            .package_format
+            .iter()
+            .chain(formats.iter())
+            .any(|format| {
+                matches!(
+                    format.as_str(),
+                    "msix" | "msixbundle" | "appx" | "appxbundle"
+                )
+            });
+        if store
+            && entry.platform.starts_with("windows-")
+            && matches!(entry.id.as_str(), "codex-desktop" | "codex")
+            && versions.iter().any(Option::is_some)
+        {
+            // Old readers display a four-part Codex label as an MSIX
+            // version. A supplied label cannot contradict that convention.
+            let label = entry
+                .version
+                .strip_prefix(['v', 'V'])
+                .unwrap_or(&entry.version);
+            let package_label = label.split('.').count() == 4
+                && label
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let expected = if package_label {
+                self.package_version.as_ref()
+            } else {
+                self.app_version.as_ref()
+            };
+            if expected != Some(&entry.version) {
+                return Err(invalid());
+            }
+        }
+        if store
+            && self.package_version.as_deref().is_some_and(|version| {
+                version.split('.').count() != 4
+                    || version.split('.').any(|part| {
+                        !part.bytes().all(|b| b.is_ascii_digit()) || part.parse::<u16>().is_err()
+                    })
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 pub fn validate_manifest_structure(manifest: &CatalogManifest) -> Result<()> {
@@ -204,19 +369,175 @@ pub fn verify_and_parse_manifest(
 
     let manifest: CatalogManifest = serde_json::from_slice(raw_bytes)?;
     validate_manifest_structure(&manifest)?;
+    let observed = serde_json::from_slice::<PackageRows>(raw_bytes)?.apps;
+    let mut packages = std::collections::BTreeMap::new();
+    for (entry, metadata) in manifest.apps.iter().zip(observed) {
+        metadata.validate(entry)?;
+        let key = sha256_hex(&serde_json::to_vec(entry)?);
+        if packages.get(&key).is_some_and(|prior| prior != &metadata) {
+            return Err(InstallerError::InvalidManifest(
+                "同一安装包存在冲突的版本信息".into(),
+            ));
+        }
+        packages.insert(key, metadata);
+    }
 
     Ok(VerifiedCatalog {
         manifest,
         manifest_sha256: actual_sha,
         provenance,
+        packages,
     })
 }
 
 impl VerifiedCatalog {
+    /// Look up the original catalog row before selecting/reordering mirrors.
+    /// A reconstructed entry with changed sources, platform or digest cannot
+    /// borrow another artifact's version evidence.
+    pub fn package_metadata(&self, entry: &CatalogAppEntry) -> Option<&CatalogPackageMetadata> {
+        let key = sha256_hex(&serde_json::to_vec(entry).ok()?);
+        self.packages.get(&key).filter(|m| !m.empty())
+    }
+
     pub fn find_entry(&self, app_id: &str, platform: &str) -> Option<&CatalogAppEntry> {
         self.manifest
             .apps
             .iter()
             .find(|a| a.id == app_id && a.platform == platform)
+    }
+}
+
+#[cfg(test)]
+mod package_metadata_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn sample() -> Value {
+        json!({
+            "schemaVersion":1,"publishedAt":"2026-12-25T00:00:00Z",
+            "apps":[{
+                "id":"codex-desktop","version":"26.1218.42000","kind":"desktop",
+                "platform":"windows-x64","installerKind":"native-installer",
+                "sha256":"ab".repeat(32),"sizeBytes":1024,
+                "sources":[{"kind":"mirror","url":"https://mirror.example.test/Codex-windows-x64.msix"}]
+            }]
+        })
+    }
+
+    fn verified(value: &Value) -> Result<VerifiedCatalog> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        verify_and_parse_manifest(
+            &bytes,
+            "fixture",
+            None,
+            &CatalogTrustPolicy {
+                expected_manifest_sha256: Some(sha256_hex(&bytes)),
+                require_pinned_digest: true,
+            },
+        )
+    }
+
+    #[test]
+    fn original_catalog_projection_keeps_the_exact_v1_label_and_ignores_extensions() {
+        let original = sample();
+        let before: CatalogManifest = serde_json::from_value(original.clone()).unwrap();
+        let mut extended = original.clone();
+        extended["apps"][0]["appVersion"] = json!("26.1218.42000");
+        extended["apps"][0]["packageVersion"] = json!("26.1218.5800.0");
+        extended["apps"][0]["packageFormat"] = json!("msix");
+        extended["apps"][0]["futureField"] = json!({"nested":true});
+        // This is the unchanged schema-v1 parser shipped in previous managers.
+        assert_eq!(
+            serde_json::from_value::<CatalogManifest>(extended.clone()).unwrap(),
+            before
+        );
+        let parsed = verified(&extended).unwrap();
+        assert_eq!(parsed.manifest, before);
+        assert!(verified(&original)
+            .unwrap()
+            .package_metadata(&before.apps[0])
+            .is_none());
+        let metadata = parsed.package_metadata(&before.apps[0]).unwrap();
+        assert_eq!(metadata.app_version.as_deref(), Some("26.1218.42000"));
+        assert_eq!(metadata.package_version.as_deref(), Some("26.1218.5800.0"));
+        assert_eq!(metadata.package_format.as_deref(), Some("msix"));
+        let mut different = before.apps[0].clone();
+        different.platform = "windows-arm64".into();
+        assert!(parsed.package_metadata(&different).is_none());
+        different = before.apps[0].clone();
+        different.sha256 = "cd".repeat(32);
+        assert!(parsed.package_metadata(&different).is_none());
+        different = before.apps[0].clone();
+        different.sources[0].url = "https://mirror.example.test/other.msix".into();
+        assert!(parsed.package_metadata(&different).is_none());
+        assert_ne!(
+            parsed.manifest_sha256,
+            verified(&original).unwrap().manifest_sha256
+        );
+        assert!(verify_and_parse_manifest(
+            &serde_json::to_vec(&original).unwrap(),
+            "fixture",
+            None,
+            &CatalogTrustPolicy {
+                expected_manifest_sha256: Some(parsed.manifest_sha256),
+                require_pinned_digest: true
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn windows_codex_keeps_legacy_package_and_application_labels_unambiguous() {
+        let mut input = sample();
+        let app = "26.1218.42000";
+        let package = "26.1218.5800.0";
+        input["apps"][0]["packageVersion"] = json!(package);
+        input["apps"][0]["appVersion"] = json!(app);
+        input["apps"][0]["packageFormat"] = json!("msix");
+        for label in [app, package] {
+            input["apps"][0]["version"] = json!(label);
+            let parsed = verified(&input).unwrap();
+            let row = &parsed.manifest.apps[0];
+            assert_eq!(row.version, label);
+            let meta = parsed.package_metadata(row).unwrap();
+            assert_eq!(meta.app_version.as_deref(), Some(app));
+            assert_eq!(meta.package_version.as_deref(), Some(package));
+        }
+        input["apps"][0]["appVersion"] = json!("26.1218.5801.0");
+        input["apps"][0]["version"] = json!("26.1218.5801.0");
+        assert!(verified(&input).is_err());
+        input["apps"][0]["version"] = json!(package);
+        input["apps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("appVersion");
+        let parsed = verified(&input).unwrap();
+        assert!(parsed
+            .package_metadata(&parsed.manifest.apps[0])
+            .unwrap()
+            .app_version
+            .is_none());
+    }
+
+    #[test]
+    fn inconsistent_extended_versions_and_formats_are_rejected_even_with_a_valid_pin() {
+        for extension in [
+            json!({"appVersion":"26.1219.42000","packageVersion":"26.1218.5800.0"}),
+            json!({"appVersion":"26.1218.42000","packageVersion":"26.1218.0","packageFormat":"msix"}),
+            json!({"appVersion":"26.1218.42000","packageVersion":"26.1218.65536.0","packageFormat":"msix"}),
+            json!({"appVersion":"not-a-version"}),
+            json!({"packageFormat":"MSIX"}),
+            json!({"packageFormat":"zip"}),
+            json!({"packageFormat":"dmg"}),
+            json!({"packageFormat":"unknown"}),
+            json!({"packageFormat":null}),
+        ] {
+            let mut input = sample();
+            input["apps"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(extension.as_object().unwrap().clone());
+            assert!(verified(&input).is_err(), "{extension}");
+        }
     }
 }

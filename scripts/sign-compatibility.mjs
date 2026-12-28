@@ -10,7 +10,7 @@ import { isIP } from "node:net";
 import { pathToFileURL } from "node:url";
 import { apps, locales, parseUniqueJson } from "./pack-schema.mjs";
 import { channel, policy, isPreviousPayload } from "./compatibility-identity.mjs";
-import { ALLOWED_PLATFORMS, catalogEntry, catalogSource, SHA256_RE } from "../mirror-kit/scripts/lib/catalog-entry.mjs";
+import { ALLOWED_PLATFORMS, catalogEntry, catalogSource, SHA256_RE, acceptDesktopRelease } from "../mirror-kit/scripts/lib/catalog-entry.mjs";
 
 const domain = "CCA compatibility feed v1\n";
 const limit = 256 * 1024;
@@ -111,8 +111,10 @@ function collectCatalog(bytes) {
   check(Array.isArray(redirects) && redirects.every(host => typeof host === "string" &&
     /^[a-z0-9.-]+$/i.test(host) && !host.includes("..")), "Expected exact catalog redirect hosts");
   const seen = new Set();
+  const histories = new Map();
   for (const app of catalog.apps) {
     const entry = catalogEntry(app, seen);
+    check(acceptDesktopRelease(histories, entry), "Expected at most five distinct stable desktop versions per platform");
     check(Array.isArray(app.sources) && app.sources.length && !Object.hasOwn(app, "localFile"),
       "Expected a published installer catalog, not its input configuration");
     app.sources.forEach((source, i) => {

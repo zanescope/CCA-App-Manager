@@ -770,6 +770,9 @@ test("msstore strategy resolves signed Store MSIX via DisplayCatalog + FE3 and v
     });
     assert.equal(res.changed.length, 1);
     assert.equal(res.changed[0].version, "26.1209.21633");
+    assert.equal(res.changed[0].appVersion, "26.1209.21633");
+    assert.equal(res.changed[0].packageVersion, "26.1209.2433.0");
+    assert.equal(res.changed[0].packageFormat, "msix");
     assert.equal(res.changed[0].sha256, msixSha256);
     assert.equal(res.changed[0].systemProductId, "9PLM9XGG6VKS");
   } finally {
@@ -874,6 +877,9 @@ test("Windows Codex probes OpenAI offline MSIX and only uses the exact build's a
   assert.throws(() => pendingReleaseFiles(first.changed, [{ ...existing, digest: null }]), /Refusing to overwrite/);
   for (const entry of first.changed) {
     assert.equal(entry.version, release);
+    assert.equal(entry.appVersion, release);
+    assert.equal(entry.packageVersion, build);
+    assert.equal(entry.packageFormat, "msix");
     assert.equal(entry.msixPackageVersion, build);
     assert.equal(entry.sha256, sha256(fs.readFileSync(entry.localPath)));
   }
@@ -882,6 +888,11 @@ test("Windows Codex probes OpenAI offline MSIX and only uses the exact build's a
   assert.equal(downloads, 2);
   const stale = await probe();
   assert.ok(stale.changed.every(x => x.version === build), "unknown release must use the real MSIX package version");
+  for (const item of stale.changed) {
+    assert.equal(item.packageVersion, build);
+    assert.equal(item.packageFormat, "msix");
+    assert.ok(!Object.hasOwn(item, "appVersion"));
+  }
   feedBuild = build;
   const relabeled = await probe(stale.state);
   assert.deepEqual(relabeled.state.history["codex-desktop:windows-x64"], [], "one artifact must not appear under two labels");

@@ -9,8 +9,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { apps, locales, parseUniqueJson } from "./pack-schema.mjs";
 import { channel, policy, isPreviousPayload } from "./compatibility-identity.mjs";
-import { addReleaseHosts, catalogEntry, catalogSource } from "../mirror-kit/scripts/lib/catalog-entry.mjs";
-import { compareVersions, isStableVersion } from "../mirror-kit/scripts/lib/client-version.mjs";
+import { addReleaseHosts, catalogEntry, catalogSource, acceptDesktopRelease } from "../mirror-kit/scripts/lib/catalog-entry.mjs";
 
 const [mode, workspace] = process.argv.slice(2);
 const dir = path.resolve(workspace);
@@ -112,15 +111,8 @@ function checkCatalog() {
     const entry = catalogEntry(app, slots);
     assert.ok(!Object.hasOwn(app, "localFile") && Array.isArray(app.sources) && app.sources.length,
       "Expected published mirror sources");
-    if (entry.kind === "desktop") {
-      const key = entry.id + ":" + entry.platform;
-      const prior = histories.get(key) ?? [];
-      assert.ok(isStableVersion(entry.version) && prior.length < 5 &&
-        prior.every(item => item.sha256 !== entry.sha256 && compareVersions(item.version, entry.version) !== 0),
+    assert.ok(acceptDesktopRelease(histories, entry),
       "Expected at most five distinct stable desktop versions per platform");
-      prior.push(entry);
-      histories.set(key, prior);
-    }
     for (const [index, src] of app.sources.entries()) {
       catalogSource(src, index, "mirror", entry.id);
       assert.ok(typeof src.kind === "string" && allowedSource(src.url, entry, mirrors),

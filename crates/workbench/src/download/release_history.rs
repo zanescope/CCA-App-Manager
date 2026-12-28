@@ -86,6 +86,50 @@ fn newest_first(rows: &mut [&CatalogAppEntry]) {
 /// Keep the signed bytes and the source selection intact. Only the desktop
 /// projection is bounded. A pinned catalog never gains unsigned candidates.
 pub(super) fn window(entries: &[CatalogAppEntry]) -> Vec<&CatalogAppEntry> {
+    project(entries, None)
+}
+
+pub(super) fn catalog_window(catalog: &installer::VerifiedCatalog) -> Vec<&CatalogAppEntry> {
+    let entries = &catalog.manifest.apps;
+    if !entries
+        .iter()
+        .any(|entry| catalog.package_metadata(entry).is_some())
+    {
+        return window(entries);
+    }
+    project(entries, Some(catalog))
+}
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    entry: &'a CatalogAppEntry,
+    app: Option<&'a str>,
+    package: Option<&'a str>,
+}
+
+impl Candidate<'_> {
+    fn compare_revision(&self, other: &Self) -> Ordering {
+        match (self.package, other.package) {
+            (Some(a), Some(b)) => compare_dotted_versions(b, a).unwrap_or(Ordering::Equal),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        }
+    }
+
+    fn duplicates(&self, other: &Self) -> bool {
+        self.entry.sha256.eq_ignore_ascii_case(&other.entry.sha256)
+            || compare_dotted_versions(&self.entry.version, &other.entry.version)
+                == Some(Ordering::Equal)
+            || self
+                .app
+                .zip(other.app)
+                .is_some_and(|(a, b)| compare_dotted_versions(a, b) == Some(Ordering::Equal))
+    }
+}
+
+fn project<'a>(
+    entries: &'a [CatalogAppEntry],
+    catalog: Option<&'a installer::VerifiedCatalog>,
+) -> Vec<&'a CatalogAppEntry> {
     let mut projected = Vec::new();
     let mut by_track = std::collections::BTreeMap::<_, Vec<&CatalogAppEntry>>::new();
     for entry in entries {
@@ -100,12 +144,41 @@ pub(super) fn window(entries: &[CatalogAppEntry]) -> Vec<&CatalogAppEntry> {
     }
     for (_, mut rows) in by_track {
         newest_first(&mut rows);
-        let mut chosen: Vec<&CatalogAppEntry> = Vec::new();
-        for row in rows {
-            if chosen.iter().any(|seen| {
-                seen.sha256.eq_ignore_ascii_case(&row.sha256)
-                    || compare_dotted_versions(&seen.version, &row.version) == Some(Ordering::Equal)
-            }) {
+        let mut candidates: Vec<_> = rows
+            .into_iter()
+            .map(|entry| {
+                let metadata = catalog.and_then(|c| c.package_metadata(entry));
+                Candidate {
+                    entry,
+                    app: metadata.and_then(|m| m.app_version.as_deref()),
+                    package: metadata.and_then(|m| m.package_version.as_deref()),
+                }
+            })
+            .filter(|r| {
+                r.app.is_none_or(installer::is_stable_version)
+                    && r.package.is_none_or(installer::is_stable_version)
+            })
+            .collect();
+        if candidates.iter().all(|row| row.package.is_some()) {
+            candidates.sort_by(Candidate::compare_revision);
+        }
+        // Keep unknown application labels in their existing slots. A shell
+        // revision can only break a tie between equal, proven applications.
+        let mut known: Vec<_> = candidates
+            .iter()
+            .filter_map(|row| row.app.map(|app| (app, *row)))
+            .collect();
+        known.sort_by(|(av, a), (bv, b)| {
+            compare_dotted_versions(bv, av)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.compare_revision(b))
+        });
+        for (dst, (_, source)) in candidates.iter_mut().filter(|r| r.app.is_some()).zip(known) {
+            *dst = source;
+        }
+        let mut chosen: Vec<Candidate<'_>> = Vec::new();
+        for row in candidates {
+            if chosen.iter().any(|seen| seen.duplicates(&row)) {
                 continue;
             }
             chosen.push(row);
@@ -113,11 +186,10 @@ pub(super) fn window(entries: &[CatalogAppEntry]) -> Vec<&CatalogAppEntry> {
                 break;
             }
         }
-        projected.extend(chosen);
+        projected.extend(chosen.into_iter().map(|row| row.entry));
     }
     projected
 }
-
 fn desktop(entry: &CatalogAppEntry) -> bool {
     entry.kind == CatalogAppKind::Desktop
         && matches!(
@@ -184,9 +256,17 @@ fn archived(entry: &CatalogAppEntry, release: &Release) -> Option<CatalogAppEntr
 }
 
 fn with_history(original: &CatalogManifest, releases: &[Release]) -> CatalogManifest {
+    with_bound_history(original, releases, &[])
+}
+
+fn with_bound_history(
+    original: &CatalogManifest,
+    releases: &[Release],
+    declared: &[bool],
+) -> CatalogManifest {
     let mut expanded = original.clone();
     let mut history = Vec::new();
-    for entry in &mut expanded.apps {
+    for (index, entry) in expanded.apps.iter_mut().enumerate() {
         if !singleton(original, entry) {
             continue;
         }
@@ -200,7 +280,8 @@ fn with_history(original: &CatalogManifest, releases: &[Release]) -> CatalogMani
         let mut unique: Vec<CatalogAppEntry> = Vec::new();
         for older in candidates {
             if older.sha256.eq_ignore_ascii_case(&entry.sha256) {
-                if older.size_bytes == entry.size_bytes
+                if !declared.get(index).copied().unwrap_or(false)
+                    && older.size_bytes == entry.size_bytes
                     && entry.id == "codex-desktop"
                     && entry.platform.starts_with("windows-")
                     && entry.version.matches('.').count() == 2
@@ -269,7 +350,30 @@ fn encode_expanded(
             if !desktop(prior) || prior.id != next.id || prior.platform != next.platform {
                 return None;
             }
-            *row = serde_json::to_value(next).ok()?;
+            if !prior.sha256.eq_ignore_ascii_case(&next.sha256)
+                || prior.size_bytes != next.size_bytes
+            {
+                return None;
+            }
+            if prior.version == next.version {
+                row["sources"] = serde_json::to_value(&next.sources).ok()?;
+            } else if row.get("appVersion").is_some() || row.get("packageVersion").is_some() {
+                // A historical same-digest alias cannot rename a package
+                // whose original release evidence is already explicit.
+                let mut sources = prior.sources.clone();
+                for source in next.sources.iter().filter(|s| s.kind == "official") {
+                    if !sources.contains(source) {
+                        sources.push(source.clone());
+                    }
+                }
+                row["sources"] = serde_json::to_value(sources).ok()?;
+            } else {
+                // Keep optional format and extension fields of the same
+                // artifact when only its legacy label was corrected.
+                row["version"] = serde_json::to_value(&next.version).ok()?;
+                row["sources"] = serde_json::to_value(&next.sources).ok()?;
+                row.as_object_mut()?.remove("releaseNotesUrl");
+            }
         }
     }
     for added in &expanded.apps[original.apps.len()..] {
@@ -305,11 +409,29 @@ pub(super) async fn expand(
         .ok()
         .and_then(|(bytes, _)| serde_json::from_slice::<Vec<Release>>(&bytes).ok())
         .unwrap_or_default();
-    let expanded = with_history(catalog, &releases);
+    Ok(expanded_source(raw, catalog, &releases))
+}
+
+fn expanded_source(raw: &str, catalog: &CatalogManifest, releases: &[Release]) -> Option<String> {
+    // Protect the original label before calculating which releases are
+    // older. Restoring it only during encoding would have already lost
+    // every intermediate release above a historical same-digest alias.
+    let data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let declared: Vec<_> = data
+        .get("apps")?
+        .as_array()?
+        .iter()
+        .map(|entry| entry.get("appVersion").is_some() || entry.get("packageVersion").is_some())
+        .collect();
+    let expanded = if declared.contains(&true) {
+        with_bound_history(catalog, releases, &declared)
+    } else {
+        with_history(catalog, releases)
+    };
     if expanded == *catalog {
-        return Ok(None);
+        return None;
     }
-    Ok(encode_expanded(raw, catalog, &expanded))
+    encode_expanded(raw, catalog, &expanded)
 }
 
 #[cfg(test)]
@@ -370,6 +492,110 @@ mod tests {
             5
         );
         assert_eq!(chosen.len(), 7);
+    }
+
+    #[test]
+    fn catalog_window_ranks_verified_applications_before_package_builds_and_keeps_latest_revision()
+    {
+        let mut source = serde_json::to_value(catalog()).unwrap();
+        let base = source["apps"][0].clone();
+        let rows = [
+            ("26.1218.41000", "26.1218.9600.0", "a"),
+            ("26.1218.41000", "26.1218.9700.0", "b"),
+            ("26.1218.42000", "26.1218.9000.0", "c"),
+            ("26.1218.40000", "26.1218.9800.0", "d"),
+            ("26.1218.39000", "26.1218.9200.0", "e"),
+            ("26.1218.38000", "26.1218.9300.0", "f"),
+            ("26.1218.37000", "26.1218.9400.0", "1"),
+        ]
+        .map(|(app, package, digest)| {
+            let mut row = base.clone();
+            row["version"] = package.into();
+            row["appVersion"] = app.into();
+            row["packageVersion"] = package.into();
+            row["packageFormat"] = "msix".into();
+            row["sha256"] = digest.repeat(64).into();
+            row
+        });
+        source["apps"] = serde_json::json!(rows);
+        let verified = verify_and_parse_manifest(
+            &serde_json::to_vec(&source).unwrap(),
+            PUBLIC_CATALOG,
+            None,
+            &CatalogTrustPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog_window(&verified)
+                .iter()
+                .map(|r| &r.sha256[..1])
+                .collect::<Vec<_>>(),
+            ["c", "b", "d", "e", "f"]
+        );
+    }
+
+    #[test]
+    fn an_old_digest_alias_cannot_hide_intermediate_releases_after_dual_version_publication() {
+        let catalog = catalog();
+        let mut raw = serde_json::to_value(&catalog).unwrap();
+        raw["apps"][0]["appVersion"] = "2.10.0".into();
+        raw["apps"][0]["packageVersion"] = "2.10.5100.0".into();
+        raw["apps"][0]["packageFormat"] = "msix".into();
+        let releases = [
+            ("2.5.0", "a"),
+            ("2.6.0", "b"),
+            ("2.7.0", "c"),
+            ("2.8.0", "d"),
+            ("2.9.0", "e"),
+        ]
+        .map(|(v, hash)| release("codex", v, hash));
+        let result = expanded_source(&raw.to_string(), &catalog, &releases).unwrap();
+        let parsed = verify_and_parse_manifest(
+            result.as_bytes(),
+            PUBLIC_CATALOG,
+            None,
+            &CatalogTrustPolicy::default(),
+        )
+        .unwrap();
+        let versions = catalog_window(&parsed)
+            .into_iter()
+            .filter(|e| e.id == "codex-desktop")
+            .map(|e| e.version.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(versions, ["2.10.0", "2.9.0", "2.8.0", "2.7.0", "2.6.0"]);
+        assert_eq!(
+            parsed
+                .package_metadata(&parsed.manifest.apps[0])
+                .unwrap()
+                .package_version
+                .as_deref(),
+            Some("2.10.5100.0")
+        );
+    }
+
+    #[test]
+    fn history_projection_preserves_package_metadata_only_for_the_original_bytes() {
+        let original = catalog();
+        let mut raw = serde_json::to_value(&original).unwrap();
+        raw["apps"][0]["appVersion"] = "2.10.0".into();
+        raw["apps"][0]["packageVersion"] = "2.10.5100.0".into();
+        raw["apps"][0]["packageFormat"] = "msix".into();
+        let expanded = with_history(&original, &[release("codex", "2.9.0", "d")]);
+        let encoded = encode_expanded(&raw.to_string(), &original, &expanded).unwrap();
+        let parsed = verify_and_parse_manifest(
+            encoded.as_bytes(),
+            PUBLIC_CATALOG,
+            None,
+            &CatalogTrustPolicy::default(),
+        )
+        .unwrap();
+        let metadata = parsed.package_metadata(&parsed.manifest.apps[0]).unwrap();
+        assert_eq!(metadata.package_version.as_deref(), Some("2.10.5100.0"));
+        let older = parsed.manifest.apps.last().unwrap();
+        assert!(parsed
+            .package_metadata(older)
+            .is_none_or(|m| m.package_version.is_none() && m.app_version.is_none()));
+        assert_eq!(older.version, "2.9.0");
     }
 
     #[test]

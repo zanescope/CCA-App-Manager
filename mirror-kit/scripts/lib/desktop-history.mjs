@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { compareVersions, isStableVersion } from "./client-version.mjs";
+import { compareVersions, isStableVersion, parseVersion } from "./client-version.mjs";
 
 export const DESKTOP_LIMIT = 5;
 export const slotOf = entry => entry.id + ":" + entry.platform;
+const revision = entry => entry.packageVersion ?? entry.msixPackageVersion;
+const sameApp = (a, b) => a.appVersion && b.appVersion && compareVersions(a.appVersion, b.appVersion) === 0;
 
 // Prefer the established label of an identical binary. Codex can expose a
 // four-part package number before its application release label is known.
@@ -10,10 +12,14 @@ export function stableHistory(entries, limit = DESKTOP_LIMIT) {
   const seen = new Set();
   const releases = [];
   for (const entry of entries) {
-    if (!isStableVersion(entry.version)) continue;
+    if (!isStableVersion(entry.version) ||
+        (entry.appVersion !== undefined && !isStableVersion(entry.appVersion)) ||
+        (entry.packageVersion !== undefined && !isStableVersion(entry.packageVersion))) continue;
     const digest = entry.sha256.toLowerCase();
     if (seen.has(digest)) continue;
-    if (releases.some(other => other.version === entry.version)) {
+    if (releases.some(other => other.version === entry.version &&
+        !(sameApp(other,entry) && other.packageVersion && entry.packageVersion &&
+          compareVersions(other.packageVersion,entry.packageVersion) !== 0))) {
       throw new Error("Conflicting bytes for a published desktop version");
     }
     seen.add(digest);
@@ -21,14 +27,39 @@ export function stableHistory(entries, limit = DESKTOP_LIMIT) {
   }
   // Partial legacy histories may lack package metadata. Only compare package
   // numbers when all entries have them, keeping the sort transitive.
-  const byPackage = releases.every(item => isStableVersion(item.msixPackageVersion));
-  releases.sort((a, b) =>
-    (byPackage && compareVersions(b.msixPackageVersion, a.msixPackageVersion)) ||
-    compareVersions(b.version, a.version));
+  const byPackage = releases.every(item => isStableVersion(revision(item)));
+  const days = new Map(), schemes = new Map();
+  if (!byPackage) {
+    for (const item of releases) {
+      if (item.id !== "codex-desktop" || !item.platform.startsWith("windows-") ||
+          (item.installerKind !== "native-installer" && !item.systemProductId)) continue;
+      const { nums } = parseVersion(item.version);
+      if (nums.length !== 3 && nums.length !== 4) continue;
+      const day = nums[0] + "." + nums[1];
+      if (!schemes.has(day)) schemes.set(day, new Set());
+      schemes.get(day).add(nums.length);
+      days.set(item, day);
+    }
+  }
+  releases.sort((a, b) => {
+    if (byPackage) return compareVersions(revision(b), revision(a)) || compareVersions(b.version, a.version);
+    const day = days.get(a);
+    if (day && day === days.get(b) && schemes.get(day).size > 1) return 0;
+    return compareVersions(b.version, a.version);
+  });
+  // Keep unknown application labels in their previous positions. A package
+  // build counter is not comparable to an application release counter.
+  const known = releases.filter(item => item.appVersion);
+  known.sort((a,b) => compareVersions(b.appVersion, a.appVersion) ||
+    Number(isStableVersion(revision(b))) - Number(isStableVersion(revision(a))) ||
+    compareVersions(revision(b), revision(a)) || 0);
+  let next = 0;
   const result = [];
-  for (const release of releases) {
+  for (const candidate of releases) {
     if (result.length >= limit) break;
-    if (!result.some(other => compareVersions(release.version, other.version) === 0)) result.push(release);
+    const release = candidate.appVersion ? known[next++] : candidate;
+    if (!result.some(other => sameApp(release, other) ||
+        compareVersions(release.version, other.version) === 0)) result.push(release);
   }
   return result;
 }

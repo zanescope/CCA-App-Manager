@@ -28,6 +28,7 @@ import { pathToFileURL } from "node:url";
 
 import { parseSparkleAppcast } from "./lib/sparkle.mjs";
 import { sanitizeObjectKey } from "./lib/catalog.mjs";
+import { packageFormatOf, packageMetadata } from "./lib/catalog-entry.mjs";
 import { checkCodexMsixDownload, resolveCodexMsix } from "./lib/codex-msix.mjs";
 import { resolveMsStorePackageDownload } from "./lib/msstore.mjs";
 import { archiveEntry, DESKTOP_LIMIT, slotOf, stableHistory } from "./lib/desktop-history.mjs";
@@ -148,6 +149,8 @@ async function sparkleCandidates(target, options) {
     const url = validateUpstreamUrl(new URL(item.url, feed.url), options).href;
     releases.push({
       url, version: item.version, expectedSizeBytes: item.length, expectedSha256: null,
+      ...(item.shortVersion && {appVersion:item.version}),
+      ...(isStableVersion(item.buildVersion) && {packageVersion:item.buildVersion.trim()}),
       etag: item.edSignature, releaseNotesUrl: item.releaseNotesUrl || target.releaseNotesUrl || null,
     });
     // Bound even a feed consisting entirely of duplicate binaries.
@@ -219,7 +222,11 @@ export async function resolveUpstreamCandidate(target, { fetchImpl, allowLocalTe
         const feedRelease = String(getByDotPath(feedJson, target.releaseVersionPath) || "").trim();
         // Only adopt the marketing/app.asar releaseVersion when the feed's buildVersion matches
         // the exact Store MSIX package version — prevents mislabeling a package when feeds drift.
-        if (feedBuild && feedRelease && feedBuild === resolved.packageVersion) {
+        const codex = target.id === "codex-desktop";
+        if (feedBuild === resolved.packageVersion && isStableVersion(feedRelease) &&
+            (!codex || (/^\d+\.\d+\.\d+$/.test(feedRelease) &&
+              (!feedJson.packageIdentity || feedJson.packageIdentity === "OpenAI.Codex") &&
+              (!feedJson.storeProductId || feedJson.storeProductId === productId)))) {
           version = feedRelease;
         }
       } catch {
@@ -236,6 +243,9 @@ export async function resolveUpstreamCandidate(target, { fetchImpl, allowLocalTe
       allowTrustedDeliveryHttp: resolved.allowTrustedDeliveryHttp,
       deliveryOnly: true,
       msixPackageVersion: resolved.packageVersion,
+      packageVersion:resolved.packageVersion,
+      packageFormat:packageFormatOf(resolved.fileName),
+      ...(version !== resolved.packageVersion && {appVersion:version}),
       etag: resolved.packageFullName,
       releaseNotesUrl: target.releaseNotesUrl || null,
     };
@@ -298,6 +308,7 @@ export async function resolveUpstreamCandidate(target, { fetchImpl, allowLocalTe
     return {
       url: validUrl,
       version: parsed.version,
+      ...(target.kind==="desktop" && {appVersion:parsed.version}),
       expectedSizeBytes: Number.isSafeInteger(chosen.size) && chosen.size > 0 ? chosen.size : null,
       expectedSha256: null,
       expectedSha512: chosen.sha512 ? String(chosen.sha512).trim() : null,
@@ -410,6 +421,8 @@ export function buildCanonicalArtifactNames(target, version, upstreamUrl) {
 
 function matchesCandidate(entry, candidate, appcast) {
   return entry.version === candidate.version &&
+    (!candidate.appVersion || entry.appVersion === candidate.appVersion) &&
+    (!candidate.packageVersion || entry.packageVersion === candidate.packageVersion) &&
     (appcast ? (!candidate.etag || entry.sparkleSignature === candidate.etag) : entry.upstreamUrl === candidate.url) &&
     (!candidate.msix || (entry.msixPackageVersion === candidate.msix.packageVersion && entry.etag === candidate.msix.etag)) &&
     (!candidate.expectedSizeBytes || entry.sizeBytes === candidate.expectedSizeBytes) &&
@@ -418,14 +431,35 @@ function matchesCandidate(entry, candidate, appcast) {
 
 async function syncCandidate(target, candidate, snapshots, { dryRun, outDir, maxBytes, fetchImpl, allowLocalTest }) {
   const slotKey = slotOf(target);
-  const { fileName, objectKey, releaseTag } = buildCanonicalArtifactNames(target, candidate.version, candidate.url);
+  let { fileName, objectKey, releaseTag } = buildCanonicalArtifactNames(target, candidate.version, candidate.url);
+  let evidence;
+  try {
+    evidence = packageMetadata({
+      ...target, version:candidate.version, fileName, objectKey,
+      appVersion:candidate.appVersion, packageVersion:candidate.packageVersion,
+      packageFormat:candidate.packageFormat,
+    });
+  } catch {
+    throw new IntegrityError("Inconsistent package evidence for " + slotKey);
+  }
+  // Rebuilt packages may share an application label. Do not overwrite
+  // the old immutable mirror object when publishing a distinct revision.
+  const prior = snapshots.find(row => row.version === candidate.version);
+  const priorRevision = prior?.packageVersion ?? prior?.msixPackageVersion;
+  if (priorRevision && evidence.packageVersion && priorRevision !== evidence.packageVersion &&
+      prior.appVersion === evidence.appVersion && evidence.appVersion) {
+    const suffix = "-pkg-" + evidence.packageVersion.replace(/[^A-Za-z0-9._-]/g, "-");
+    fileName = fileName.replace(/(?=\.[^.]+$|$)/, suffix);
+    objectKey = sanitizeObjectKey(objectKey.slice(0,objectKey.lastIndexOf("/")+1) + fileName);
+  }
   const fields = {
     id: target.id, kind: target.kind, platform: target.platform, version: candidate.version,
-    installerKind: target.installerKind, fileName, objectKey, releaseTag,
+    installerKind: target.installerKind, fileName, objectKey, releaseTag, ...evidence,
   };
   if (dryRun) return { ...fields, upstreamUrl: candidate.url, dryRun: true };
   const localPath = path.join(outDir, ...objectKey.split("/"));
-  const published = snapshots.find(entry => entry.version === candidate.version || entry.objectKey === objectKey);
+  const published = snapshots.find(entry => entry.objectKey === objectKey ||
+    (entry.version === candidate.version && (!priorRevision || !evidence.packageVersion || priorRevision === evidence.packageVersion)));
   if (candidate.allowTrustedDeliveryHttp && !candidate.expectedSha256 && !candidate.expectedSha1Base64) {
     throw new IntegrityError("Refusing unverified HTTP delivery download without digest for " + slotKey);
   }
@@ -494,6 +528,8 @@ export async function runProbeCycle({
         if (candidate.msix && candidate.version === candidate.msix.packageVersion &&
             prev?.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag) {
           candidate.version = prev.version;
+          if (prev.appVersion) candidate.appVersion=prev.appVersion;
+          else if (candidate.version!==candidate.packageVersion) delete candidate.packageVersion;
         }
         const known = (appcast ? snapshots : [prev]).find(item => item && matchesCandidate(item, candidate, appcast));
         if (known) {
