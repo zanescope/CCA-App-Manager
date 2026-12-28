@@ -527,3 +527,74 @@ fn linked_second_database_sidecar_stops_db_only_plan_before_first_write() {
     assert_eq!(state(&first, "original").as_deref(), Some(OFFICIAL));
     assert_eq!(state(&second, "original").as_deref(), Some(OFFICIAL));
 }
+
+#[test]
+fn evolving_schema_selects_highest_numeric_database_in_both_layouts_and_preserves_old_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let old = db_at(&home.join("state_5.sqlite"));
+    let legacy = dir.path().join("legacy");
+    let (old_plan, _) = prepare(&home, &legacy, OFFICIAL, API, None).unwrap();
+    apply(&home, &legacy, &old_plan).unwrap();
+    let active = db_at(&home.join("state_6.sqlite"));
+    let nested = db_at(&home.join("sqlite/state_6.sqlite"));
+    let ignored = db_at(&home.join("state_06.sqlite"));
+    rollback(&home, &legacy, &old_plan).unwrap();
+    let history = file(&home, "sessions/rollout-active.jsonl", LONG_HEADER);
+    let token = preview(&home, OFFICIAL, API, None).unwrap();
+    let work = dir.path().join("new");
+    let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
+    assert_eq!(plan.fingerprint(), token);
+    assert_eq!(plan.database_change_count(), 4);
+    apply(&home, &work, &plan).unwrap();
+    for db in [&active, &nested] {
+        assert_eq!(state(db, "original").as_deref(), Some(API));
+    }
+    for db in [&old, &ignored] {
+        assert_eq!(state(db, "original").as_deref(), Some(OFFICIAL));
+    }
+    assert_eq!(provider(&history), Some(API.into()));
+    rollback(&home, &work, &plan).unwrap();
+    let later = db_at(&home.join("sqlite/state_12.sqlite"));
+    assert!(apply(&home, &work, &plan).is_err());
+    assert_eq!(state(&later, "original").as_deref(), Some(OFFICIAL));
+    assert_eq!(state(&active, "original").as_deref(), Some(OFFICIAL));
+    let work = dir.path().join("latest");
+    let (plan, _) = prepare(&home, &work, OFFICIAL, API, None).unwrap();
+    assert_eq!(plan.database_change_count(), 2);
+    apply(&home, &work, &plan).unwrap();
+    assert_eq!(state(&later, "original").as_deref(), Some(API));
+    assert_eq!(state(&active, "original").as_deref(), Some(OFFICIAL));
+}
+
+#[test]
+fn malformed_newest_database_never_causes_a_write_to_an_obsolete_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let old = db_at(&home.join("state_5.sqlite"));
+    fs::write(home.join("state_6.sqlite"), b"unknown format").unwrap();
+    assert!(preview(&home, OFFICIAL, API, None).is_err());
+    assert_eq!(state(&old, "original").as_deref(), Some(OFFICIAL));
+}
+
+#[test]
+fn state_upgrade_carries_protected_and_nullable_origins_to_the_newest_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let old = db_at(&home.join("state_5.sqlite"));
+    let out = dir.path().join("forward");
+    let (plan, origin) = prepare(&home, &out, OFFICIAL, API, None).unwrap();
+    apply(&home, &out, &plan).unwrap();
+    // The upgraded client copied rows after the switch, including a row
+    // owned by the other slot and a previously NULL provider.
+    let active = home.join("state_6.sqlite");
+    old.backup("main", &active, None).unwrap();
+    let db = Connection::open(&active).unwrap();
+    let back = dir.path().join("return");
+    let (plan, _) = prepare(&home, &back, API, OFFICIAL, Some(&origin)).unwrap();
+    apply(&home, &back, &plan).unwrap();
+    assert_eq!(state(&db, "omitted"), None);
+    assert_eq!(state(&db, "original").as_deref(), Some(OFFICIAL));
+    assert_eq!(state(&db, "already").as_deref(), Some(API));
+    assert_eq!(state(&old, "original").as_deref(), Some(API));
+}

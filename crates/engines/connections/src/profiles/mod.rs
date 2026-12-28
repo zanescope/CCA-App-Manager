@@ -447,3 +447,11 @@ fn base_url_without_v1(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests;
+
+// Read-only recognition only. A control-shaped value is never metadata.
+fn host_timestamp(key: &str, text: Option<&str>, number: Option<u64>) -> bool {
+    matches!(key, "updatedAt" | "createdAt")
+        && (number.is_some()
+            || text
+                .is_some_and(|s| !s.is_empty() && s.len() <= 64 && !s.contains(char::is_control)))
+}

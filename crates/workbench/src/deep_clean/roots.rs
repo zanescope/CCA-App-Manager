@@ -1559,8 +1559,8 @@ pub fn collect_protected_summaries(
                         dot.join("archived_sessions"),
                         dot.join("history.jsonl"),
                         dot.join("session_index.jsonl"),
-                        dot.join("state_5.sqlite"),
-                    ]),
+                    ]) || connections::history::active_databases(&dot)
+                        .is_ok_and(|dbs| !dbs.is_empty()),
                 });
             }
         }

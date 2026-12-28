@@ -80,8 +80,25 @@ impl CodexRoute {
 }
 
 fn gateway(item: &Item) -> Result<CodexGateway, ProfileError> {
+    read_gateway(item, false)
+}
+
+fn host_metadata(k: &str, v: &Item) -> bool {
+    super::host_timestamp(
+        k,
+        v.as_str(),
+        v.as_integer().and_then(|n| u64::try_from(n).ok()),
+    )
+}
+
+fn read_gateway(item: &Item, recognize_metadata: bool) -> Result<CodexGateway, ProfileError> {
     let entry = table(Some(item))?.ok_or(ProfileError::Invalid(CONFIG))?;
-    if entry.len() != 5 {
+    if entry
+        .iter()
+        .filter(|(k, v)| !recognize_metadata || !host_metadata(k, v))
+        .count()
+        != 5
+    {
         return Err(ProfileError::Conflict(CONFIG));
     }
     let string = |key| {
@@ -135,7 +152,7 @@ pub(crate) fn codex_live_route(
     };
     let gateway = table(doc.get(PROVIDERS))?
         .and_then(|t| t.get(CODEX_PROVIDER_ID))
-        .map(gateway)
+        .map(|item| read_gateway(item, true))
         .transpose()?;
     Ok(CodexRoute {
         model_provider: string("model_provider")?,
@@ -306,15 +323,16 @@ pub(crate) fn codex_probe_route(
     if doc.get("model_provider").and_then(Item::as_str) != Some(CODEX_PROVIDER_ID)
         || gateway.get("wire_api").and_then(Item::as_str) != Some("responses")
         || gateway.get("requires_openai_auth").and_then(Item::as_bool) != Some(false)
-        || gateway.iter().any(|(k, _)| {
-            !matches!(
-                k,
-                "name"
-                    | "base_url"
-                    | "wire_api"
-                    | "requires_openai_auth"
-                    | "experimental_bearer_token"
-            )
+        || gateway.iter().any(|(k, v)| {
+            !host_metadata(k, v)
+                && !matches!(
+                    k,
+                    "name"
+                        | "base_url"
+                        | "wire_api"
+                        | "requires_openai_auth"
+                        | "experimental_bearer_token"
+                )
         })
     {
         return Ok(None);
@@ -612,4 +630,42 @@ pub(super) fn official(
     result.insert(AUTH.into(), restored.map(<[u8]>::to_vec));
     official_history_provider(&result)?;
     Ok(result)
+}
+
+#[test]
+fn readonly_codex_route_ignores_host_timestamps_but_not_controls() {
+    let doc = |extra: &str| {
+        format!(
+            r#"model_provider = "cca_managed"
+[model_providers.cca_managed]
+name = "Example"
+wire_api = "responses"
+base_url = "https://example.invalid/v1"
+requires_openai_auth = false
+experimental_bearer_token = "test-only"
+{extra}
+"#
+        )
+    };
+    for extra in [
+        "updatedAt = 1730010100",
+        "updatedAt = \"2026-12-28T08:00:00Z\"",
+    ] {
+        let data = doc(extra).into_bytes();
+        let files = ProfileFiles::from([(CONFIG.to_string(), Some(data.clone()))]);
+        assert!(codex_probe_route(Some(&data)).unwrap().is_some());
+        assert!(codex_live_route(&files, true).unwrap().gateway.is_some());
+        assert_eq!(file(&files, CONFIG).unwrap().unwrap(), data);
+        assert!(gateway(&document(Some(&data)).unwrap()[PROVIDERS][CODEX_PROVIDER_ID]).is_err());
+    }
+    for extra in [
+        "updatedAt = { proxy = true }",
+        "http_headers = {}",
+        "env_key = 'other'",
+        "proxy = 'bad'",
+        "auth = {}",
+    ] {
+        let data = doc(extra);
+        assert!(codex_probe_route(Some(data.as_bytes())).unwrap().is_none());
+    }
 }

@@ -439,9 +439,10 @@ impl ConnectionEngine<'_> {
             action: SYNC_HISTORY_ACTION.into(),
             tx_id: Some(tx),
             root_id: Some(scope.id.clone()),
-            target_path: scope
-                .home
-                .join("state_5.sqlite")
+            target_path: history::active_databases(&scope.home)
+                .ok()
+                .and_then(|paths| paths.into_iter().next())
+                .map_or_else(|| scope.home.clone(), |name| scope.home.join(name))
                 .to_string_lossy()
                 .into_owned(),
             before_sha256: None,

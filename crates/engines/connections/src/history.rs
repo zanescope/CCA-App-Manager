@@ -91,6 +91,8 @@ pub struct HistoryPlan {
     fingerprint: String,
     transaction_tag: String,
     backup_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_databases: Option<Vec<String>>,
 }
 
 impl HistoryPlan {
@@ -111,6 +113,26 @@ impl HistoryPlan {
     }
 }
 
+/// Highest schema generation across root and nested SQLite layouts.
+/// Used by the protected-data summary even when no rollouts exist.
+pub fn active_databases(home: &Path) -> Result<Vec<String>> {
+    database::active(home)
+}
+
+impl HistoryOrigin {
+    fn previous_database(&self, name: &str) -> Option<&Origin<Option<String>>> {
+        let (generation, nested) = database::generation(name)?;
+        self.databases
+            .iter()
+            .filter_map(|(key, origin)| {
+                let (prior, layout) = database::generation(key)?;
+                (prior <= generation && layout == nested).then_some((prior, origin))
+            })
+            .max_by_key(|(version, _)| *version)
+            .map(|(_, origin)| origin)
+    }
+}
+
 /// Read-only count of local Codex threads matching vs mismatched against `active` provider.
 pub fn summarize(home: &Path, active: &str, other: &str) -> Result<HistorySummary> {
     if active.is_empty() || other.is_empty() || active == other {
@@ -118,7 +140,7 @@ pub fn summarize(home: &Path, active: &str, other: &str) -> Result<HistorySummar
     }
     let mut matching = BTreeSet::new();
     let mut mismatched = BTreeSet::new();
-    for name in database::NAMES {
+    for name in active_databases(home)?.iter().map(String::as_str) {
         let path = scoped_path(home, Path::new(name))?;
         if !path.try_exists()? {
             continue;
@@ -354,13 +376,21 @@ fn collect(
     }
     // Reject linked session trees before making any private database snapshots.
     let rollout_paths = rollout::files(home)?;
-    let mut plan = HistoryPlan::default();
-    for name in database::NAMES {
+    let active = active_databases(home)?;
+    let mut plan = HistoryPlan {
+        active_databases: Some(active.clone()),
+        ..Default::default()
+    };
+    for name in active.iter().map(String::as_str) {
         let path = scoped_path(home, Path::new(name))?;
         if !path.try_exists()? {
             continue;
         }
-        let rows = origin.databases.entry(name.to_string()).or_default();
+        let inherited = origin.previous_database(name).cloned().unwrap_or_default();
+        let rows = origin
+            .databases
+            .entry(name.to_string())
+            .or_insert(inherited);
         let (changes, backup) = database::plan(
             &path,
             work,
@@ -368,7 +398,7 @@ fn collect(
             &mut database::Migration {
                 from,
                 to,
-                previous: previous.map(|p| p.databases.get(name)),
+                previous: previous.map(|p| p.previous_database(name)),
                 origin: rows,
             },
         )?;
@@ -519,8 +549,17 @@ fn execute(home: &Path, work: &Path, plan: &HistoryPlan, forward: bool) -> Resul
     if !plan.rollouts.is_empty() && tx_engine::validate_id(&plan.transaction_tag).is_err() {
         return Err(HistoryError::Format);
     }
+    if forward {
+        if let Some(expected) = &plan.active_databases {
+            if &active_databases(home)? != expected
+                || plan.databases.keys().any(|db| !expected.contains(db))
+            {
+                return Err(HistoryError::Conflict);
+            }
+        }
+    }
     for db in plan.databases.keys() {
-        if !database::NAMES.contains(&db.as_str()) {
+        if database::generation(db).is_none() {
             return Err(HistoryError::UnsafePath);
         }
         if forward {

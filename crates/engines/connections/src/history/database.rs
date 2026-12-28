@@ -12,7 +12,59 @@ use rusqlite::{
 
 use super::{deny_link, scoped_path, Change, HistoryError, Origin, Result};
 
-pub(super) const NAMES: [&str; 2] = ["state_5.sqlite", "sqlite/state_5.sqlite"];
+// Old receipts contain exact relative paths. Accept only the canonical
+// decimal spelling in the two managed directories, never an arbitrary path
+// provided by a journal. A corrupt highest generation is not a reason to
+// write the previous one.
+pub(super) fn generation(name: &str) -> Option<(u64, bool)> {
+    let nested = name.starts_with("sqlite/");
+    let file = name.strip_prefix("sqlite/").unwrap_or(name);
+    let digits = file.strip_prefix("state_")?.strip_suffix(".sqlite")?;
+    if digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits.parse().ok()?, nested))
+}
+
+pub(super) fn active(home: &Path) -> Result<Vec<String>> {
+    let mut newest = 0;
+    let mut found = Vec::new();
+    for sub in ["", "sqlite"] {
+        let dir = scoped_path(home, Path::new(sub))?;
+        if !dir.try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Some(file) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some((version, false)) = generation(&file) else {
+                continue;
+            };
+            if version < newest {
+                continue;
+            }
+            if version > newest {
+                found.clear();
+                newest = version;
+            }
+            found.push(if sub.is_empty() {
+                file
+            } else {
+                format!("sqlite/{file}")
+            });
+        }
+    }
+    for name in &found {
+        let path = scoped_path(home, Path::new(name))?;
+        if !fs::metadata(&path)?.is_file() {
+            return Err(HistoryError::UnsafePath);
+        }
+        check_sidecars(&path)?;
+    }
+    Ok(found)
+}
 
 pub(super) struct Migration<'a> {
     pub from: &'a str,
@@ -78,12 +130,15 @@ fn readonly(path: &Path) -> Result<Connection> {
 }
 
 pub(super) fn backup_path(work: &Path, name: &str) -> Result<PathBuf> {
-    let file = match name {
-        "state_5.sqlite" => "history/root.sqlite",
-        "sqlite/state_5.sqlite" => "history/nested.sqlite",
-        _ => return Err(HistoryError::UnsafePath),
+    let (version, nested) = generation(name).ok_or(HistoryError::UnsafePath)?;
+    let layout = if nested { "nested" } else { "root" };
+    // Existing v5 backup paths must remain readable during interrupted recovery.
+    let file = if version == 5 {
+        format!("history/{layout}.sqlite")
+    } else {
+        format!("history/{layout}-{version}.sqlite")
     };
-    scoped_path(work, Path::new(file))
+    scoped_path(work, Path::new(&file))
 }
 
 fn save_backup(source: &Connection, dst: &Path, deadline: Option<Instant>) -> Result<()> {
@@ -129,7 +184,7 @@ pub(super) fn recover_thread_provider(
     rollout: &Path,
     settle_header: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    if !NAMES.contains(&name) {
+    if generation(name).is_none() {
         return Err(HistoryError::UnsafePath);
     }
     let unique = super::rollout::unique_thread_path(
@@ -150,8 +205,8 @@ pub(super) fn recover_thread_provider(
     let provider = thread_binding(&tx, id, full)?.ok_or(HistoryError::Conflict)?;
     // A second layout may have appeared after the interruption. Never
     // rewrite a shared header if another row could own it, even on an alias.
-    for other in NAMES.into_iter().filter(|other| *other != name) {
-        let path = scoped_path(home, Path::new(other))?;
+    for other in active(home)?.into_iter().filter(|other| other != name) {
+        let path = scoped_path(home, Path::new(&other))?;
         if path.try_exists()? {
             let db = readonly(&path)?;
             db.busy_timeout(Duration::from_millis(100))?;
@@ -221,7 +276,8 @@ pub(super) fn update_thread(
         }
     };
     let mut selected = None;
-    for name in NAMES {
+    let candidates = active(home)?;
+    for name in candidates.iter().map(String::as_str) {
         super::check_deadline(Some(deadline))?;
         let path = scoped_path(home, Path::new(name))?;
         if !path.try_exists()? {
@@ -240,6 +296,9 @@ pub(super) fn update_thread(
         snapshot.commit()?;
     }
     let name = selected.ok_or(HistoryError::Conflict)?;
+    if active(home)? != candidates {
+        return Err(HistoryError::Conflict);
+    }
     super::check_deadline(Some(deadline))?;
     let path = scoped_path(home, Path::new(name))?;
     check_sidecars(&path)?;

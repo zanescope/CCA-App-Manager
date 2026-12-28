@@ -239,17 +239,18 @@ pub(crate) fn desktop_probe_route(
             .get("inferenceGatewayAuthScheme")
             .and_then(Value::as_str)
             != Some("bearer")
-        || gateway.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "inferenceProvider"
-                    | "deploymentMode"
-                    | "inferenceCredentialKind"
-                    | "inferenceGatewayAuthScheme"
-                    | "inferenceGatewayBaseUrl"
-                    | "inferenceGatewayApiKey"
-                    | "inferenceModels"
-            )
+        || gateway.iter().any(|(key, v)| {
+            !super::host_timestamp(key, v.as_str(), v.as_u64())
+                && !matches!(
+                    key.as_str(),
+                    "inferenceProvider"
+                        | "deploymentMode"
+                        | "inferenceCredentialKind"
+                        | "inferenceGatewayAuthScheme"
+                        | "inferenceGatewayBaseUrl"
+                        | "inferenceGatewayApiKey"
+                        | "inferenceModels"
+                )
         })
     {
         return Ok(None);
@@ -843,4 +844,47 @@ pub(super) fn official(
     }
     validate_official_with_entry(client, &out, applied_entry)?;
     Ok(out)
+}
+
+#[test]
+fn readonly_claude_route_ignores_host_timestamps_but_not_controls() {
+    let mut source = ProfileFiles::from([
+        (
+            DESKTOP.into(),
+            Some(json!({"deploymentMode":"3p"}).to_string().into_bytes()),
+        ),
+        (
+            META.into(),
+            Some(
+                json!({"appliedId":ID,"entries":[{"id":ID,"name":"Example"}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ),
+    ]);
+    let base = json!({"inferenceProvider":"gateway","deploymentMode":"3p","inferenceCredentialKind":"static",
+        "inferenceGatewayAuthScheme":"bearer","inferenceGatewayBaseUrl":"https://example.invalid/v1","inferenceGatewayApiKey":"test-only"});
+    for (name, value, valid) in [
+        ("updatedAt", json!("2026-12-28T08:00:00Z"), true),
+        ("updatedAt", json!(1730010100), true),
+        ("updatedAt", json!({"proxy":"bad"}), false),
+        ("inferenceGatewayHeaders", json!({}), false),
+        ("proxy", json!("x"), false),
+        ("auth", json!(true), false),
+    ] {
+        let mut obj = base.clone();
+        obj[name] = value;
+        source.insert(GATEWAY.into(), Some(obj.to_string().into_bytes()));
+        let before = source.clone();
+        assert_eq!(
+            desktop_probe_route(&source).unwrap().is_some(),
+            valid,
+            "{name}"
+        );
+        assert!(source == before);
+        assert!(!same_gateway(
+            obj.as_object().unwrap(),
+            base.as_object().unwrap()
+        ));
+    }
 }
