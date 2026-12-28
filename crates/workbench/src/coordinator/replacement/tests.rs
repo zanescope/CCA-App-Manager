@@ -1,7 +1,9 @@
 use super::*;
 use crate::coordinator::connections::tests::MemoryVault;
 use crate::{audit_store::AuditStore, path_guard::PathGuard, SignatureVerifierRegistry};
-use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+use asar_core::fixture::{
+    build_synthetic_host_pe as build_synthetic_electron_exe, AsarFixtureBuilder,
+};
 use std::sync::Arc;
 
 struct Idle;
@@ -390,4 +392,98 @@ fn register_zip(
         )
         .unwrap();
     (entry, sha, file)
+}
+
+#[test]
+fn legacy_registered_portable_review_is_read_only_and_rechecks_the_image_binding() {
+    let (_temp, base, _config, dest, coord) = portable_fixture();
+    let archive = base.join("installed.zip");
+    fs::write(&archive, package("3.0.5")).unwrap();
+    let options = CodexArchiveInstallOptions {
+        defer_relocalize: true,
+        ..Default::default()
+    };
+    coord
+        .install_or_update_codex_portable_from_archive(&archive, &dest, &options, &Official, &Idle)
+        .unwrap();
+    let records = coord.shared_state.base_dir().join("managed-installs.json");
+    fs::remove_file(&records).unwrap();
+    let reg = coord
+        .shared_state
+        .base_dir()
+        .join("registered-installations.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    old["entries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("versionEvidence");
+    let original = serde_json::to_vec(&old).unwrap();
+    fs::write(&reg, &original).unwrap();
+    let (entry, sha, _) = register_zip(&coord, &base, "3.0.2", "prior.zip", &package("3.0.2"));
+    let preview = || {
+        coord.preview_catalog_replacement(
+            ReplacementRequest {
+                app_id: entry.id.clone(),
+                version: entry.version.clone(),
+                sha256: sha.clone(),
+                install_root: dest.display().to_string(),
+                file_name: "prior.zip".into(),
+                track: ReplacementTrack::Portable,
+            },
+            &Idle,
+        )
+    };
+    let ticket = preview().unwrap();
+    assert!(ticket.downgrade);
+    assert!(!records.exists());
+    assert_eq!(fs::read(&reg).unwrap(), original);
+    fs::write(dest.join("Codex.exe"), b"unverified").unwrap();
+    assert!(preview().is_err());
+    assert!(coord
+        .apply_review(
+            &ticket.confirmation,
+            (true, true, false),
+            None,
+            &Idle,
+            |_| panic!("not native"),
+            &MemoryVault::default()
+        )
+        .is_err());
+    assert!(!records.exists());
+}
+
+#[test]
+fn plain_zip_with_opposite_host_cpu_is_rejected_before_publication() {
+    let (_temp, base, _config, dest, coord) = portable_fixture();
+    let path = base.join("wrong.zip");
+    let (asar, h) = AsarFixtureBuilder::new()
+        .with_package_version("codex-desktop", "3.0.5")
+        .add_text("dist/main.js", "const app = 1;")
+        .build_bytes()
+        .unwrap();
+    let mut exe = build_synthetic_electron_exe(&[("app.asar", &h)]);
+    let other: u16 = if cfg!(target_arch = "aarch64") {
+        0x8664
+    } else {
+        0xaa64
+    };
+    exe[132..134].copy_from_slice(&other.to_le_bytes());
+    let bytes = installer::build_zip_from_files(&BTreeMap::from([
+        ("Codex.exe".to_owned(), exe),
+        ("resources/app.asar".to_owned(), asar),
+    ]))
+    .unwrap();
+    fs::write(&path, bytes).unwrap();
+    let result = coord.install_or_update_codex_portable_from_archive(
+        &path,
+        &dest,
+        &CodexArchiveInstallOptions {
+            defer_relocalize: true,
+            ..Default::default()
+        },
+        &Official,
+        &Idle,
+    );
+    assert!(result.is_err());
+    assert!(!dest.exists());
 }

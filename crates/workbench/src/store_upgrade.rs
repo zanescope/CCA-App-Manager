@@ -77,6 +77,15 @@ pub trait StoreUpgradeDriver: Send + Sync {
     fn query_installed_store_codex(&self) -> Result<Option<InstalledStorePackage>, WorkbenchError>;
     fn verify_msix_publisher(&self, msix_path: &Path) -> Result<(), WorkbenchError>;
     fn install_msix_via_appx(&self, msix_path: &Path) -> Result<(), WorkbenchError>;
+    /// Keep existing drivers usable. The Windows driver supplies the exact
+    /// deployment process on timeout for normal updates as well as reviews.
+    fn install_msix_with_owner(
+        &self,
+        path: &Path,
+        _owner: &mut Option<(u32, u64)>,
+    ) -> Result<(), WorkbenchError> {
+        self.install_msix_via_appx(path)
+    }
     /// Separate dispatch so a normal update can never request a downgrade.
     fn replace_verified_msix(
         &self,
@@ -91,12 +100,24 @@ pub trait StoreUpgradeDriver: Send + Sync {
 }
 
 pub(crate) fn windows_package_target() -> &'static str {
-    match std::env::consts::ARCH {
+    match crate::installer_trust::system_architecture() {
         "aarch64" => "windows-arm64",
         "x86_64" => "windows-x64",
         _ => "unsupported",
     }
 }
+pub(crate) fn accepts_codex_host(abi: binary_inspect::PeAbi) -> bool {
+    use binary_inspect::PeAbi;
+    matches!(
+        (windows_package_target(), abi),
+        ("windows-x64", PeAbi::X64)
+            | (
+                "windows-arm64",
+                PeAbi::Arm64 | PeAbi::Arm64Ec | PeAbi::Arm64X
+            )
+    )
+}
+
 pub(crate) fn matches_package_architecture(declared: Option<&str>, platform: &str) -> bool {
     let expected = match platform {
         "windows-x64" => "x64",
@@ -116,9 +137,7 @@ pub(crate) fn checked_package_version(
         return Ok(None);
     };
     let identity = inspect_msix_manifest_identity(path)?;
-    if identity.architecture.is_some()
-        && !matches_package_architecture(identity.architecture.as_deref(), platform)
-    {
+    if !matches_package_architecture(identity.architecture.as_deref(), platform) {
         return Err(WorkbenchError::new(
             ErrorCode::IntegrityMismatch,
             "MSIX 包架构与所选下载平台不一致。",
@@ -139,14 +158,30 @@ pub(crate) fn codex_msix_package_version(path: &Path) -> Option<String> {
     Some(identity.version)
 }
 
-/// Use the same bounded ASAR reader as install preflight. A catalog release
-/// can point at a valid, signed MSIX containing a different Electron release.
+/// A bounded OS pipe connects the existing CRC-checked ZIP reader to the
+/// ASAR index and digest reader. Nothing is materialized on disk in preview.
+pub(crate) fn inspect_codex_payload(
+    path: &Path,
+) -> Result<(installer::MsixManifestIdentity, String), WorkbenchError> {
+    std::thread::scope(|scope| {
+        let (reader, mut writer) = std::io::pipe()?;
+        let task = std::thread::Builder::new()
+            .name("msix-payload".into())
+            .spawn_scoped(scope, move || {
+                asar_core::parser::read_streamed_package_version(reader)
+            })?;
+        let manifest = installer::archive::inspect_msix_with_app_asar(path, &mut writer);
+        drop(writer);
+        let parsed = task.join().map_err(|_| invalid_review())?;
+        let identity = manifest?;
+        let version = parsed?;
+        validate_codex_catalog_version(&version)?;
+        Ok((identity, version))
+    })
+}
+
 pub(crate) fn archived_codex_app_version(path: &Path) -> Option<String> {
-    let mut temp = tempfile::NamedTempFile::new().ok()?;
-    installer::archive::inspect_msix_with_app_asar(path, temp.as_file_mut()).ok()?;
-    let version = detect_local_app_version(temp.path().to_str(), None)?;
-    validate_codex_catalog_version(&version).ok()?;
-    Some(version)
+    inspect_codex_payload(path).ok().map(|(_, version)| version)
 }
 
 pub(crate) fn cached_codex_store_versions(
@@ -338,20 +373,32 @@ fn escape_ps_single_quoted_path(raw: &str) -> Result<String, WorkbenchError> {
     Ok(out)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn build_elevated_add_appx_encoded_command(
     msix_path: &Path,
     expected_sha256: &str,
-    error_log_path: &Path,
+    forbidden_output: &Path,
 ) -> Result<String, WorkbenchError> {
-    appx_command(msix_path, expected_sha256, error_log_path, false)
+    // Keep the legacy path regression: no user-selected output path
+    // may be present in the elevated command, even when it has quotes.
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let encoded = appx_command(msix_path, expected_sha256, false)?;
+    let needle: Vec<_> = escape_ps_single_quoted_path(&clean_windows_msix_path(forbidden_output))?
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(!STANDARD
+        .decode(&encoded)
+        .unwrap()
+        .windows(needle.len())
+        .any(|window| window == needle));
+    Ok(encoded)
 }
 
 #[cfg(any(windows, test))]
 fn appx_command(
     msix_path: &Path,
     expected_sha256: &str,
-    error_log_path: &Path,
     replacement: bool,
 ) -> Result<String, WorkbenchError> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -366,12 +413,10 @@ fn appx_command(
         ));
     }
     let clean_msix = escape_ps_single_quoted_path(&clean_windows_msix_path(msix_path))?;
-    let clean_err = escape_ps_single_quoted_path(&clean_windows_msix_path(error_log_path))?;
     let script = format!(
         "$ErrorActionPreference = 'Stop'; \
          $msix = '{clean_msix}'; \
          $expectedSha = '{expected_sha256}'; \
-         $errFile = '{clean_err}'; \
          try {{ \
            $utlMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1'; \
            $appxMod = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\Modules\\Appx\\Appx.psd1'; \
@@ -384,7 +429,6 @@ fn appx_command(
          }} catch {{ \
            $hr = $_.Exception.HResult; \
            if (($_ | Out-String) -match '0x(8[0-9a-fA-F]{{7}})') {{ $hr = [Convert]::ToInt32($Matches[1],16) }}; \
-           ($_ | Out-String) | Set-Content -LiteralPath $errFile -Encoding UTF8 -Force -ErrorAction SilentlyContinue; \
            if (!$hr) {{ exit 1 }}; exit $hr \
          }}"
     );
@@ -717,6 +761,13 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
     }
 
     fn install_msix_via_appx(&self, msix_path: &Path) -> Result<(), WorkbenchError> {
+        self.install_msix_with_owner(msix_path, &mut None)
+    }
+    fn install_msix_with_owner(
+        &self,
+        msix_path: &Path,
+        owner: &mut Option<(u32, u64)>,
+    ) -> Result<(), WorkbenchError> {
         // A silent application update must never perform a package-only
         // revision. Recheck both axes immediately before the OS handoff.
         if let Some(current) = self.query_installed_store_codex()? {
@@ -724,7 +775,7 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
             let package = codex_msix_package_version(msix_path).ok_or_else(invalid_review)?;
             require_ordinary_upgrade(&current, &app, &package)?;
         }
-        deploy_windows_package(msix_path, false, &mut None)
+        deploy_windows_package(msix_path, false, owner)
     }
     fn replace_verified_msix(
         &self,
@@ -764,15 +815,7 @@ fn deploy_windows_package(
     let mut run_elevated =
         |fallback_output: Option<(&str, Option<i32>)>| -> Result<(), WorkbenchError> {
             let expected_sha = file_sha256_hex(msix_path)?;
-            let err_temp = tempfile::Builder::new()
-                .prefix("cca-appx-elev-")
-                .suffix(".log")
-                .tempfile()?;
-            let encoded = if replacement {
-                appx_command(msix_path, &expected_sha, err_temp.path(), true)?
-            } else {
-                build_elevated_add_appx_encoded_command(msix_path, &expected_sha, err_temp.path())?
-            };
+            let encoded = appx_command(msix_path, &expected_sha, replacement)?;
             match win32_appx::run_elevated_powershell(&ps_exe, &encoded, ELEVATED_APPX_TIMEOUT_MS) {
                 win32_appx::ElevatedRunOutcome::Completed(0) => Ok(()),
                 win32_appx::ElevatedRunOutcome::UserCancelled => Err(WorkbenchError::new(
@@ -802,14 +845,10 @@ fn deploy_windows_package(
                     }
                 }
                 win32_appx::ElevatedRunOutcome::Completed(code) => {
-                    let elev_err = fs::read_to_string(err_temp.path()).unwrap_or_default();
-                    let effective = if !elev_err.trim().is_empty() {
-                        elev_err.as_str()
-                    } else if let Some((raw, _)) = fallback_output {
-                        raw
-                    } else {
-                        ""
-                    };
+                    // Once the elevated process ran, only its exit code
+                    // describes the final attempt. Never mix a previous
+                    // non-elevated access denial into HRESULT classification.
+                    let effective=if code==1 {fallback_output.map_or("",|(raw,_)|raw)}else{""};
                     Err(classify_appx_install_failure(
                         effective,
                         Some(code),
@@ -995,11 +1034,7 @@ pub(crate) fn review_store_package(
     digest: &str,
     installed: InstalledStorePackage,
 ) -> Result<StoreReview, WorkbenchError> {
-    let mut asar = Vec::new();
-    let identity = installer::archive::inspect_msix_with_app_asar(archive, &mut asar)?;
-    let release = asar_core::parse_asar_bytes(asar)?
-        .extract_package_version()
-        .ok_or_else(invalid_review)?;
+    let (identity, release) = inspect_codex_payload(archive)?;
     let current = installed
         .app_version
         .as_deref()
@@ -1086,20 +1121,30 @@ impl OperationCoordinator {
             };
             // For a same-version reinstall, the old registration by itself
             // cannot prove that the elevated process has released the alias.
-            match receipt.owner {
-                Some((pid, start)) if installer::process_identity::may_be_running(pid, start) => {
-                    continue
+            if let Some((pid, start)) = receipt.owner {
+                if pid == 0 || start == 0 || installer::process_identity::may_be_running(pid, start)
+                {
+                    continue;
                 }
-                None if receipt.already_present => continue,
-                _ => {}
+                // Process exit releases only the checked staging artifact.
+                // It proves neither installation success nor client health.
+            } else {
+                if receipt.already_present {
+                    continue;
+                }
+                let Some(installed) = driver.query_installed_store_codex()? else {
+                    continue;
+                };
+                if installed.name != CODEX_STORE_PACKAGE_NAME
+                    || installed.package_version != receipt.package_version
+                    || receipt.app_version.is_some() && receipt.app_version != installed.app_version
+                {
+                    continue;
+                }
             }
-            let Some(installed) = driver.query_installed_store_codex()? else {
-                continue;
-            };
             let alias = tx_engine::checked_path(&root.join("ChatGPT.msix"))?;
-            if installed.name != CODEX_STORE_PACKAGE_NAME
-                || installed.package_version != receipt.package_version
-                || receipt.app_version.is_some() && receipt.app_version != installed.app_version
+            if !tx_engine::is_sha256_hex(&receipt.digest)
+                || codex_msix_package_version(&alias).as_ref() != Some(&receipt.package_version)
                 || !alias.is_file()
                 || !file_sha256_hex(&alias)?.eq_ignore_ascii_case(&receipt.digest)
                 || fs::read_dir(&root)?.count() != 2
@@ -1139,11 +1184,7 @@ fn inspect_selected_package(
     selected: &str,
 ) -> Result<(String, String), WorkbenchError> {
     validate_codex_catalog_version(selected)?;
-    let mut temp = tempfile::NamedTempFile::new()?;
-    let identity = installer::archive::inspect_msix_with_app_asar(path, temp.as_file_mut())?;
-    let app_version =
-        detect_local_app_version(temp.path().to_str(), None).ok_or_else(invalid_review)?;
-    validate_codex_catalog_version(&app_version)?;
+    let (identity, app_version) = inspect_codex_payload(path)?;
     if !matches_package_architecture(identity.architecture.as_deref(), windows_package_target()) {
         return Err(WorkbenchError::new(
             ErrorCode::IntegrityMismatch,
@@ -1268,6 +1309,18 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         review: Option<&StoreReview>,
     ) -> Result<CodexStoreUpgradeResult, WorkbenchError> {
+        let mut owner = None;
+        self.deploy_store_tracked(options, driver, probe, review, &mut owner)
+    }
+
+    pub(crate) fn deploy_store_tracked(
+        &self,
+        options: &CodexStoreUpgradeOptions,
+        driver: &dyn StoreUpgradeDriver,
+        probe: &dyn ProcessProbe,
+        review: Option<&StoreReview>,
+        timed_out_owner: &mut Option<(u32, u64)>,
+    ) -> Result<CodexStoreUpgradeResult, WorkbenchError> {
         validate_store_product_id(options.store_product_id.as_deref())?;
         let archive = options.archive_path.as_deref().ok_or_else(|| {
             WorkbenchError::precondition("请先下载所选版本的 Codex MSIX 离线安装包。")
@@ -1379,10 +1432,11 @@ impl OperationCoordinator {
                 let result = if let Some(proof) = review {
                     driver.replace_verified_msix(archive, proof, &mut owner)
                 } else {
-                    driver.install_msix_via_appx(archive)
+                    driver.install_msix_with_owner(archive, &mut owner)
                 };
                 if let Err(error) = result {
                     if error.code == ErrorCode::Timeout {
+                        *timed_out_owner = owner;
                         if let Some(temp) = temporary.take() {
                             let retained = temp.keep();
                             let pending = PendingAppx {
@@ -1509,6 +1563,7 @@ mod tests {
         error: Option<ErrorCode>,
         reject_signature: bool,
         appx_calls: Mutex<usize>,
+        timeout_owner: Option<(u32, u64)>,
     }
     impl StoreUpgradeDriver for MockDriver {
         fn verify_msix_publisher(&self, path: &Path) -> Result<(), WorkbenchError> {
@@ -1525,6 +1580,14 @@ mod tests {
             &self,
         ) -> Result<Option<InstalledStorePackage>, WorkbenchError> {
             Ok(self.installed.lock().unwrap().clone())
+        }
+        fn install_msix_with_owner(
+            &self,
+            path: &Path,
+            owner: &mut Option<(u32, u64)>,
+        ) -> Result<(), WorkbenchError> {
+            *owner = self.timeout_owner;
+            self.install_msix_via_appx(path)
         }
         fn replace_verified_msix(
             &self,
@@ -1627,6 +1690,26 @@ mod tests {
         assert_eq!(
             tx_engine::file_sha256_hex(&root.join("resources/app.asar")).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn export_requires_declared_architecture_even_for_a_known_package_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unknown.msix");
+        let bytes = installer::build_zip_from_files(&BTreeMap::from([(
+            "AppxManifest.xml".into(),
+            br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2770.0" /></Package>"#
+                .to_vec(),
+        )]))
+        .unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(codex_msix_package_version(&path).as_deref(), Some(PACKAGE));
+        assert_eq!(
+            checked_package_version(&path, "windows-x64")
+                .unwrap_err()
+                .code,
+            ErrorCode::IntegrityMismatch
         );
     }
 
@@ -1767,7 +1850,7 @@ mod tests {
             .unwrap();
         assert_eq!(*driver.appx_calls.lock().unwrap(), 2);
         for force in [true, false] {
-            let encoded = appx_command(file, sha, Path::new("log"), force).unwrap();
+            let encoded = appx_command(file, sha, force).unwrap();
             let bytes = STANDARD.decode(encoded).unwrap();
             let (units, remaining) = bytes.as_chunks::<2>();
             assert!(remaining.is_empty(), "incomplete UTF-16 code unit");
@@ -1813,6 +1896,51 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Timeout);
         assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 0);
         assert!(cache.is_file());
+    }
+
+    #[test]
+    fn exited_deployer_settles_only_its_unchanged_staging_even_if_installation_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let mut selected = options(tmp.path(), RELEASE);
+        let cache = tmp.path().join("download.verified");
+        fs::rename(selected.archive_path.as_ref().unwrap(), &cache).unwrap();
+        selected.archive_path = Some(cache.clone());
+        let pid = std::process::id();
+        let birth = installer::process_identity::creation_time(pid).unwrap();
+        let driver = MockDriver {
+            timeout_owner: Some((pid, birth)),
+            error: Some(ErrorCode::Timeout),
+            ..Default::default()
+        };
+        assert_eq!(
+            coord
+                .upgrade_codex_msix_store_with_driver(&selected, &driver, &IdleProbe)
+                .unwrap_err()
+                .code,
+            ErrorCode::Timeout
+        );
+        let downloads = coord.shared_state.base_dir().join("downloads");
+        let dir = fs::read_dir(downloads)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().is_dir())
+            .unwrap()
+            .path();
+        let marker = dir.join("pending-appx.json");
+        let mut pending: PendingAppx = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(pending.owner, Some((pid, birth)));
+        fs::write(&marker, serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 0);
+        pending.owner = Some((pid, birth.saturating_sub(1).max(1)));
+        fs::write(&marker, serde_json::to_vec(&pending).unwrap()).unwrap();
+        let extra = dir.join("not-owned");
+        fs::write(&extra, "user").unwrap();
+        assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 0);
+        fs::remove_file(extra).unwrap();
+        assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 1);
+        assert!(!dir.exists() && cache.is_file());
+        assert!(driver.installed.lock().unwrap().is_none());
     }
 
     #[test]
@@ -2161,6 +2289,8 @@ mod tests {
         assert!(!script.contains(r"\\?\"));
         assert!(script.contains(r"C:\Users\O''Brien‘‘Test\Downloads\ChatGPT.msix"));
         assert!(script.contains("Get-FileHash -LiteralPath $msix -Algorithm SHA256"));
+        assert!(!script.contains("Set-Content") && !script.contains("$errFile"));
+        assert!(script.contains("exit $hr"));
         assert!(script.contains("Add-AppxPackage -Path $msix -ErrorAction Stop"));
 
         assert!(build_elevated_add_appx_encoded_command(

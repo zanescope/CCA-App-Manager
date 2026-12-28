@@ -16,7 +16,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use adapter_codex::read_current_locale_override;
-use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+use asar_core::fixture::{
+    build_synthetic_host_pe as build_synthetic_electron_exe, AsarFixtureBuilder,
+};
 use electron_state::{
     load_active_backup, CodeSignatureStatus, ConservativeDefaultSignatureVerifier,
     InstallBaselineState, SharedStateRoot, SignatureVerifier,

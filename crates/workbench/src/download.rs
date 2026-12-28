@@ -30,6 +30,7 @@ use crate::{
 const MAX_CATALOG_MANIFEST_BYTES: usize = 512 * 1024;
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 20;
 
+pub(crate) mod metadata;
 pub(crate) mod package_cache;
 mod release_history;
 mod route_history;
@@ -932,16 +933,7 @@ impl OperationCoordinator {
             .download_catalog_entry(&entry, &catalog.manifest.allowed_redirect_hosts, &guard)
             .await?;
         if let Some(declared) = catalog.package_metadata(&entry) {
-            if entry.platform.starts_with("windows-")
-                && crate::installer_trust::desktop_client(&entry.id) == Some("codex")
-            {
-                let package =
-                    crate::store_upgrade::checked_package_version(&artifact.path, platform)?;
-                let app = package
-                    .as_ref()
-                    .and_then(|_| crate::store_upgrade::archived_codex_app_version(&artifact.path));
-                check_package_metadata(Some(declared), package.as_deref(), app.as_deref())?;
-            }
+            metadata::inspect(&artifact.path, &entry, Some(declared), true)?;
         }
         Ok(artifact.path)
     }
@@ -1112,36 +1104,35 @@ impl OperationCoordinator {
                 routes,
             )
             .await?;
-        let is_codex_msix_candidate = single_source_entry.platform.starts_with("windows")
-            && single_source_entry.kind == CatalogAppKind::Desktop
-            && crate::installer_trust::desktop_client(&single_source_entry.id.to_ascii_lowercase())
-                == Some("codex")
+        let legacy_msix_candidate = single_source_entry.kind == CatalogAppKind::Desktop
             && (single_source_entry.installer_kind == InstallerKind::NativeInstaller
                 || single_source_entry.system_product_id.is_some()
                 || inferred_extension == ".msix");
-        let msix_package_version = if is_codex_msix_candidate {
-            crate::store_upgrade::checked_package_version(
-                &artifact.path,
-                &single_source_entry.platform,
-            )?
-        } else {
-            None
-        };
-        let msix_app_version = msix_package_version
-            .as_ref()
-            .and_then(|_| crate::store_upgrade::archived_codex_app_version(&artifact.path));
-        if is_codex_msix_candidate {
-            check_package_metadata(
-                declared,
-                msix_package_version.as_deref(),
-                msix_app_version.as_deref(),
-            )?;
-        }
-        let export_version = if is_codex_msix_candidate {
+        let metadata::Inspection {
+            codex_msix_candidate,
+            msix_package_version,
+            msix_app_version,
+            zip_release,
+        } = metadata::inspect(
+            &artifact.path,
+            &single_source_entry,
+            declared,
+            legacy_msix_candidate,
+        )?;
+        let export_version = if codex_msix_candidate {
             msix_package_version.as_deref()
         } else {
             Some(single_source_entry.version.as_str())
         };
+        // A validated declaration also covers opaque download endpoints.
+        // In particular never give a bundle or APPX the .exe fallback.
+        let declared_extension = declared.and_then(|m| m.package_format.as_deref()).map(|f| {
+            if f == "appimage" {
+                ".AppImage".to_owned()
+            } else {
+                format!(".{f}")
+            }
+        });
         let preferred_name = build_export_filename(
             &single_source_entry.id,
             export_version,
@@ -1149,7 +1140,7 @@ impl OperationCoordinator {
             if msix_package_version.is_some() {
                 ".msix"
             } else {
-                inferred_extension
+                declared_extension.as_deref().unwrap_or(inferred_extension)
             },
         );
         let (file_name, exported_path) = match downloads_dir {
@@ -1205,6 +1196,7 @@ impl OperationCoordinator {
             ),
             app_version: msix_app_version
                 .clone()
+                .or(zip_release)
                 .or_else(|| declared.and_then(|m| m.app_version.clone())),
             package_version: msix_package_version
                 .clone()
@@ -1652,7 +1644,7 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         let archive = installer::build_zip_from_files(&std::collections::BTreeMap::from([(
             "AppxManifest.xml".to_owned(),
-            br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2770.0" /></Package>"#
+            br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2770.0" ProcessorArchitecture="x64" /></Package>"#
                 .to_vec(),
         )]))
         .unwrap();

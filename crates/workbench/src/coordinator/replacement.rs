@@ -147,10 +147,18 @@ impl Health {
             let (version, root) = c.discover_native_target(client, track.as_deref())?;
             if let Some(p) = root {
                 if !self.accepts_root(&tx_engine::checked_path(&p)?) {
-                    return Err(changed());
+                    return if action == DesktopHandoffAction::DismissReviewed {
+                        Ok(None)
+                    } else {
+                        Err(changed())
+                    };
                 }
             } else if version.is_some() || self.source.try_exists()? {
-                return Err(changed());
+                return if action == DesktopHandoffAction::DismissReviewed {
+                    Ok(None)
+                } else {
+                    Err(changed())
+                };
             }
             Ok(version)
         };
@@ -385,15 +393,31 @@ impl OperationCoordinator {
         self.check_update_target(name, Some(&req.install_root), portable)?;
         let active = self.require_active_root(name, Path::new(&req.install_root))?;
         let source = active.path;
-        if portable
-            && (active.read_only
-                || !self.list_managed_installations()?.iter().any(|r| {
-                    r.app_id == name
-                        && r.install_method == installer::InstallerKind::PortableZip
-                        && tx_engine::checked_path(&r.install_root).is_ok_and(|p| p == source)
-                }))
-        {
-            return Err(changed());
+        if portable {
+            if active.read_only {
+                return Err(changed());
+            }
+            let records = self.list_managed_installations()?;
+            let mut owners = records
+                .iter()
+                .filter(|r| tx_engine::checked_path(&r.install_root).is_ok_and(|p| p == source));
+            if let Some(record) = owners.next() {
+                if owners.next().is_some()
+                    || record.app_id != name
+                    || record.install_method != installer::InstallerKind::PortableZip
+                {
+                    return Err(changed());
+                }
+            } else {
+                let (_, hash) = tx_engine::canonical_install_root_id(&source)?;
+                let id = format!("codex-portable-{}", &hash[..12]);
+                if name != "codex"
+                    || records.iter().any(|r| r.install_id == id)
+                    || self.legacy_codex_record(&source, &id)?.is_none()
+                {
+                    return Err(changed());
+                }
+            }
         }
         let (from, previous_digest) = core_image(self, app, &source)?;
         let archive = tx_engine::checked_path(
@@ -437,16 +461,32 @@ impl OperationCoordinator {
             from_package_version = crate::scan::codex_portable_origin(self, &source)?;
             to_package_version = store_upgrade::codex_msix_package_version(&archive);
             if req.file_name.to_ascii_lowercase().ends_with(".msix") {
-                let mut asar = Vec::new();
-                let package = installer::archive::inspect_msix_with_app_asar(&archive, &mut asar)?;
-                to = asar_core::parse_asar_bytes(asar)?
-                    .extract_package_version()
-                    .ok_or_else(changed)?;
+                let (package, release) = store_upgrade::inspect_codex_payload(&archive)?;
+                if !package.name.eq_ignore_ascii_case("OpenAI.Codex")
+                    || !package.has_signature
+                    || !package.has_blockmap
+                    || !store_upgrade::matches_package_architecture(
+                        package.architecture.as_deref(),
+                        store_upgrade::windows_package_target(),
+                    )
+                {
+                    return Err(changed());
+                }
+                to = release;
                 store_upgrade::check_codex_version(
                     &entry.version,
                     Some(&package.version),
                     Some(&to),
                 )?;
+            } else if req.file_name.to_ascii_lowercase().ends_with(".zip") {
+                let actual = crate::download::metadata::zip_application_version(&archive)?
+                    .ok_or_else(changed)?;
+                store_upgrade::check_codex_version(
+                    &entry.version,
+                    to_package_version.as_deref(),
+                    Some(&actual),
+                )?;
+                to = actual;
             }
         }
         if !installer::is_stable_version(&to) {
@@ -590,12 +630,13 @@ impl OperationCoordinator {
         app: TargetApp,
         confirmation: &str,
     ) -> Result<bool, WorkbenchError> {
+        let _selection = self.hold_selection(app.as_str())?;
         let _lease = self.health_lock(app)?;
         let Some(health) = self.replacement_health(app)? else {
             return Ok(false);
         };
         health.ready(confirmation)?;
-        health.settle_native(self, DesktopHandoffAction::Abandon)?;
+        health.settle_native(self, DesktopHandoffAction::DismissReviewed)?;
         fs::remove_file(self.health_path(app.as_str())?)?;
         Ok(true)
     }
@@ -770,16 +811,25 @@ impl OperationCoordinator {
         if self.pending_install_health(plan.app.as_str())? {
             return Err(changed());
         }
+        // Snapshot deletion takes the same health lock. Validate after
+        // acquiring it so a retiring snapshot cannot back a new deployment.
+        if let Some(id) = status.snapshot_id.as_deref() {
+            self.require_available_snapshot(plan.app, id)?;
+        }
         let pid = std::process::id();
         let started = installer::process_identity::creation_time(pid).ok_or_else(changed)?;
+        let target_root_id = if cfg!(target_os = "macos") && native.is_some() {
+            Some(crate::installer_trust::native_root_id(&review.source)?)
+        } else {
+            None
+        };
         let mut health = Health {
             owner: Some((pid, started)),
             native: native.as_ref().map(|_| NativeReceipt {
                 tx_id: id.to_owned(),
                 digest: request.sha256.clone(),
                 previous: review.l1.is_none().then(|| plan.from_version.clone()),
-                target_root_id: cfg!(target_os = "macos")
-                    .then(|| tx_engine::sha256_hex(review.source.as_os_str().as_encoded_bytes())),
+                target_root_id,
             }),
             status: status.clone(),
             flavor: self.flavor_id.clone(),
@@ -796,6 +846,7 @@ impl OperationCoordinator {
         tx_engine::create_synced_directories(path.parent().ok_or_else(changed)?)?;
         tx_engine::write_atomic_json(&path, &health, id)?;
         drop(lease);
+        let mut deployment_owner = None;
         let result = (|| -> Result<(), WorkbenchError> {
             // From this point even an interrupted installer leaves a visible
             // health handoff. Clearing it explicitly never removes the snapshot.
@@ -828,11 +879,12 @@ impl OperationCoordinator {
                         catalog_version: Some(request.version.clone()),
                         store_product_id: None,
                     };
-                    self.deploy_store_package(
+                    self.deploy_store_tracked(
                         &options,
                         &WindowsStoreUpgradeDriver,
                         probe,
                         Some(msix),
+                        &mut deployment_owner,
                     )?;
                 }
                 ReplacementTrack::Native => {
@@ -875,7 +927,7 @@ impl OperationCoordinator {
         {
             return Err(changed());
         }
-        health.owner = None;
+        health.owner = deployment_owner;
         tx_engine::write_atomic_json(&path, &health, &tx_engine::next_tx_id("handoff"))?;
         result?;
         Ok(status)
