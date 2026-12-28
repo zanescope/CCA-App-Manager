@@ -1405,6 +1405,20 @@ impl OperationCoordinator {
                         "安装包不是有效的 Codex 便携目录：{e}"
                     ))
                 })?;
+            let identity = installer::archive::read_appx_manifest_identity(staging_dir);
+            if let Some(identity) = identity.as_ref() {
+                if !identity.name.eq_ignore_ascii_case("OpenAI.Codex")
+                    || ((identity.architecture.is_some() || verified_msix.is_some())
+                        && !crate::store_upgrade::matches_package_architecture(
+                            identity.architecture.as_deref(),
+                            crate::store_upgrade::windows_package_target(),
+                        ))
+                {
+                    return Err(InstallerError::IntegrityMismatch(
+                        "便携包的 MSIX 身份或架构与 Codex 目标不符。".into(),
+                    ));
+                }
+            }
             if from_catalog || options.app_version.is_some() {
                 let package = installer::archive::read_appx_manifest_version(staging_dir);
                 if let Some(selected) = options.app_version.as_deref() {
@@ -1417,26 +1431,61 @@ impl OperationCoordinator {
                 }
                 if let Some(permit) = approval {
                     permit
-                        .verify_portable(&validated_dest, &validated.app_version, &imported.sha256)
+                        .verify_portable(
+                            &validated_dest,
+                            &validated.app_version,
+                            package.as_deref(),
+                            &imported.sha256,
+                        )
                         .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 } else {
                     let roots = self
                         .codex_portable_roots()
                         .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                     crate::store_upgrade::check_codex_portable_roots(
+                        self,
                         &roots,
                         Some(&validated.app_version),
-                        package.as_deref().filter(|_| {
-                            options
-                                .app_version
-                                .as_deref()
-                                .is_some_and(|v| v.split('.').count() == 4)
-                        }),
+                        package.as_deref(),
                     )
                     .map_err(|e| InstallerError::PreconditionFailed(e.message))?;
                 }
             }
             if approval.is_none() {
+                if validated_dest.is_dir() {
+                    if let Some(target_package) =
+                        installer::archive::read_appx_manifest_version(staging_dir)
+                    {
+                        if let Some(prior) =
+                            crate::scan::codex_portable_origin(self, &validated_dest)
+                                .map_err(|e| InstallerError::Hook(Box::new(e)))?
+                        {
+                            if from_catalog
+                                && crate::store_upgrade::detect_codex_app_version_in_root(
+                                    &validated_dest,
+                                )
+                                .is_some_and(|v| {
+                                    installer::compare_dotted_versions(&v, &validated.app_version)
+                                        == Some(std::cmp::Ordering::Equal)
+                                })
+                                && installer::compare_dotted_versions(&prior, &target_package)
+                                    == Some(std::cmp::Ordering::Less)
+                            {
+                                return Err(InstallerError::PreconditionFailed(
+                                    "应用版本相同，请先核对并确认来源包修订。".into(),
+                                ));
+                            }
+                            if !matches!(
+                                installer::compare_dotted_versions(&prior, &target_package),
+                                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                            ) {
+                                return Err(InstallerError::PreconditionFailed(
+                                    "便携副本的来源包较新，请先预览并确认回退。".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 crate::store_upgrade::ensure_no_portable_downgrade(
                     &validated_dest,
                     &validated.app_version,

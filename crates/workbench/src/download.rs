@@ -19,8 +19,7 @@ use tx_engine::{file_sha256_hex, is_sha256_hex, next_tx_id, AuditRecord, TargetL
 use url::Url;
 
 use crate::store_upgrade::{
-    cached_codex_store_versions, codex_msix_package_version, CodexStorePackageVersions,
-    WindowsStoreUpgradeDriver,
+    cached_codex_store_versions, CodexStorePackageVersions, WindowsStoreUpgradeDriver,
 };
 use crate::{
     coordinator::OperationCoordinator,
@@ -61,6 +60,17 @@ pub struct CatalogArtifactSummary {
     pub id: String,
     pub kind: CatalogAppKind,
     pub platform: String,
+    // Keep the original catalog key intact for v1 callers. Never derive
+    // a payload version by truncating a package number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub package_format: Option<String>,
     pub version: String,
     pub installer_kind: InstallerKind,
     pub size_bytes: u64,
@@ -99,6 +109,17 @@ pub struct CachedCatalogArtifact {
 pub struct CatalogDownloadResult {
     pub actions: CatalogInstallActions,
     pub app_id: String,
+    // Keep the original catalog key intact for v1 callers. Never derive
+    // a payload version by truncating a package number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub package_format: Option<String>,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -441,13 +462,53 @@ fn sanitize_filename_segment(raw: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod artifact_format_tests;
+
+// GitCode's release API names the attachment before a final /download.
+// Other opaque endpoints must not derive an executable suffix from a
+// directory, query string or an unrelated path on the same host.
+fn artifact_source_name(url: &Url) -> Option<&str> {
+    let last = url.path_segments()?.next_back()?;
+    if last != "download" {
+        return Some(last);
+    }
+    if url.scheme() != "https"
+        || url.host_str() != Some("api.gitcode.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let parts: Vec<_> = url.path_segments()?.take(11).collect();
+    let ["api", "v5", "repos", owner, repo, "releases", tag, "attach_files", file, "download"] =
+        parts.as_slice()
+    else {
+        return None;
+    };
+    [owner, repo, tag, file]
+        .iter()
+        .all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+        .then_some(*file)
+}
+
 pub(crate) fn infer_artifact_extension(
     source_url: &str,
     installer_kind: InstallerKind,
     platform: &str,
 ) -> &'static str {
     if let Ok(url) = Url::parse(source_url) {
-        if let Some(last) = url.path_segments().and_then(|mut segs| segs.next_back()) {
+        if let Some(last) = artifact_source_name(&url) {
             let lower = last.to_ascii_lowercase();
             for ext in [
                 ".tar.gz",
@@ -588,14 +649,38 @@ pub(crate) fn export_verified_to_downloads(
     ))
 }
 
+// v1 labels may be checked against the real package after download.
+// New explicit declarations must also agree with both inspected identities.
+fn check_package_metadata(
+    declared: Option<&installer::manifest::CatalogPackageMetadata>,
+    package: Option<&str>,
+    app: Option<&str>,
+) -> Result<(), WorkbenchError> {
+    let Some(meta) = declared else { return Ok(()) };
+    if meta.package_format.as_deref() == Some("msix") && package.is_none()
+        || package.is_some() && meta.package_format.as_deref().is_some_and(|f| f != "msix")
+        || meta
+            .package_version
+            .as_deref()
+            .is_some_and(|v| Some(v) != package)
+        || (package.is_some() && meta.app_version.as_deref().is_some_and(|v| Some(v) != app))
+    {
+        return Err(WorkbenchError::new(
+            ErrorCode::IntegrityMismatch,
+            "安装包实测应用版本、MSIX 包版本或格式与目录声明不符，已停止导出。",
+        ));
+    }
+    Ok(())
+}
+
 fn select_catalog_entry(
-    entries: Vec<CatalogAppEntry>,
+    entries: &[CatalogAppEntry],
     app_id: &str,
     version: &str,
     platform: &str,
 ) -> Result<CatalogAppEntry, WorkbenchError> {
     let mut matches = entries
-        .into_iter()
+        .iter()
         .filter(|a| a.id == app_id && a.version == version && a.platform == platform);
     let entry = matches
         .next()
@@ -605,7 +690,7 @@ fn select_catalog_entry(
             "清单包含多个匹配所选应用、版本与平台的条目。",
         ));
     }
-    Ok(entry)
+    Ok(entry.clone())
 }
 
 fn catalog_download_operation_kind(app_id: &str) -> String {
@@ -751,37 +836,48 @@ impl OperationCoordinator {
             }
         }
         self.catalog_evidence.remember_manifest(&verified)?;
-        let apps = release_history::window(&verified.manifest.apps)
+        let apps = release_history::catalog_window(&verified)
             .into_iter()
-            .map(|entry| CatalogArtifactSummary {
-                actions: crate::installer_trust::catalog_actions(entry, &verified.provenance, None),
-                id: entry.id.clone(),
-                kind: entry.kind,
-                platform: entry.platform.clone(),
-                version: entry.version.clone(),
-                installer_kind: entry.installer_kind,
-                size_bytes: entry.size_bytes,
-                sha256: entry.sha256.to_ascii_lowercase(),
-                release_notes_url: entry.release_notes_url.clone(),
-                system_product_id: entry.system_product_id.clone(),
-                binary_name: entry.binary_name.clone(),
-                sources: entry
-                    .sources
-                    .iter()
-                    .map(|src| {
-                        let host = Url::parse(&src.url)
-                            .ok()
-                            .and_then(|u| u.host_str().map(String::from))
-                            .unwrap_or_else(|| "unknown".into());
-                        CatalogSourceInfo {
-                            kind: src.kind.clone(),
-                            region_hint: src.region_hint.clone(),
-                            priority: src.priority,
-                            host,
-                            url: src.url.clone(),
-                        }
-                    })
-                    .collect(),
+            .map(|entry| {
+                let declared = verified.package_metadata(entry);
+                CatalogArtifactSummary {
+                    app_version: declared.and_then(|m| m.app_version.clone()),
+                    package_version: declared.and_then(|m| m.package_version.clone()),
+                    package_format: declared.and_then(|m| m.package_format.clone()),
+                    actions: crate::installer_trust::declared_actions(
+                        entry,
+                        &verified.provenance,
+                        None,
+                        declared,
+                    ),
+                    id: entry.id.clone(),
+                    kind: entry.kind,
+                    platform: entry.platform.clone(),
+                    version: entry.version.clone(),
+                    installer_kind: entry.installer_kind,
+                    size_bytes: entry.size_bytes,
+                    sha256: entry.sha256.to_ascii_lowercase(),
+                    release_notes_url: entry.release_notes_url.clone(),
+                    system_product_id: entry.system_product_id.clone(),
+                    binary_name: entry.binary_name.clone(),
+                    sources: entry
+                        .sources
+                        .iter()
+                        .map(|src| {
+                            let host = Url::parse(&src.url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(String::from))
+                                .unwrap_or_else(|| "unknown".into());
+                            CatalogSourceInfo {
+                                kind: src.kind.clone(),
+                                region_hint: src.region_hint.clone(),
+                                priority: src.priority,
+                                host,
+                                url: src.url.clone(),
+                            }
+                        })
+                        .collect(),
+                }
             })
             .collect::<Vec<_>>();
 
@@ -831,10 +927,22 @@ impl OperationCoordinator {
             OperationPhase::Preparing,
         )?;
         let catalog = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
-        let entry = select_catalog_entry(catalog.manifest.apps, app_id, version, platform)?;
+        let entry = select_catalog_entry(&catalog.manifest.apps, app_id, version, platform)?;
         let (artifact, _lock) = self
             .download_catalog_entry(&entry, &catalog.manifest.allowed_redirect_hosts, &guard)
             .await?;
+        if let Some(declared) = catalog.package_metadata(&entry) {
+            if entry.platform.starts_with("windows-")
+                && crate::installer_trust::desktop_client(&entry.id) == Some("codex")
+            {
+                let package =
+                    crate::store_upgrade::checked_package_version(&artifact.path, platform)?;
+                let app = package
+                    .as_ref()
+                    .and_then(|_| crate::store_upgrade::archived_codex_app_version(&artifact.path));
+                check_package_metadata(Some(declared), package.as_deref(), app.as_deref())?;
+            }
+        }
         Ok(artifact.path)
     }
 
@@ -960,7 +1068,8 @@ impl OperationCoordinator {
         )?;
         let parsed = self.catalog_evidence.recheck(catalog, manifest_sha256)?;
         let mut single_source_entry =
-            select_catalog_entry(parsed.manifest.apps, app_id, version, platform)?;
+            select_catalog_entry(&parsed.manifest.apps, app_id, version, platform)?;
+        let declared = parsed.package_metadata(&single_source_entry);
 
         let candidates = single_source_entry.sources.clone();
         let chosen_source: CatalogSource =
@@ -1010,9 +1119,24 @@ impl OperationCoordinator {
             && (single_source_entry.installer_kind == InstallerKind::NativeInstaller
                 || single_source_entry.system_product_id.is_some()
                 || inferred_extension == ".msix");
-        let msix_package_version = is_codex_msix_candidate
-            .then(|| codex_msix_package_version(&artifact.path))
-            .flatten();
+        let msix_package_version = if is_codex_msix_candidate {
+            crate::store_upgrade::checked_package_version(
+                &artifact.path,
+                &single_source_entry.platform,
+            )?
+        } else {
+            None
+        };
+        let msix_app_version = msix_package_version
+            .as_ref()
+            .and_then(|_| crate::store_upgrade::archived_codex_app_version(&artifact.path));
+        if is_codex_msix_candidate {
+            check_package_metadata(
+                declared,
+                msix_package_version.as_deref(),
+                msix_app_version.as_deref(),
+            )?;
+        }
         let export_version = if is_codex_msix_candidate {
             msix_package_version.as_deref()
         } else {
@@ -1041,10 +1165,11 @@ impl OperationCoordinator {
             None => (preferred_name, None),
         };
         if exported_path.is_some() && single_source_entry.kind == CatalogAppKind::Desktop {
-            self.catalog_evidence.remember_download(
+            self.catalog_evidence.record_download(
                 &file_name,
                 &single_source_entry,
                 parsed.provenance.clone(),
+                declared.cloned(),
             )?;
         }
         // The downloader strips query/fragment tickets and labels cache hits "local-cache".
@@ -1072,16 +1197,26 @@ impl OperationCoordinator {
         })?;
 
         Ok(CatalogDownloadResult {
-            actions: crate::installer_trust::catalog_actions(
+            actions: crate::installer_trust::declared_actions(
                 &single_source_entry,
                 &parsed.provenance,
                 Some(&file_name),
+                declared,
             ),
+            app_version: msix_app_version
+                .clone()
+                .or_else(|| declared.and_then(|m| m.app_version.clone())),
+            package_version: msix_package_version
+                .clone()
+                .or_else(|| declared.and_then(|m| m.package_version.clone())),
+            package_format: if msix_package_version.is_some() {
+                Some("msix".into())
+            } else {
+                declared.and_then(|m| m.package_format.clone())
+            },
             app_id: single_source_entry.id,
             version: single_source_entry.version,
-            msix_app_version: msix_package_version
-                .as_ref()
-                .and_then(|_| crate::store_upgrade::archived_codex_app_version(&artifact.path)),
+            msix_app_version,
             msix_package_version,
             platform: single_source_entry.platform,
             installer_kind: single_source_entry.installer_kind,
@@ -1445,6 +1580,68 @@ mod tests {
             .unwrap();
         assert_eq!(res2.file_name, "claude-desktop-1.2.0-windows-x64-2.exe");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn declared_dual_versions_must_match_the_checked_package_before_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("AppxManifest.xml".into(),br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2770.0" ProcessorArchitecture="x64" /></Package>"#.to_vec());
+        let (asar, _) = asar_core::fixture::AsarFixtureBuilder::new()
+            .with_package_version("codex-desktop", "26.1209.32027")
+            .build_bytes()
+            .unwrap();
+        files.insert("app/resources/app.asar".into(), asar);
+        let archive = installer::build_zip_from_files(&files).unwrap();
+        let digest = tx_engine::sha256_hex(&archive);
+        fs::write(downloads.join(format!("{digest}.verified")), &archive).unwrap();
+        let owner = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(root),
+            PathGuard::empty(),
+            AuditStore::open(temp.path().join("audit.jsonl")),
+            crate::default_flavor_id(),
+        );
+        let out = temp.path().join("export");
+        for (app, pkg, platform, valid) in [
+            ("26.1209.32027", "26.1209.2770.0", "windows-arm64", false),
+            ("26.1209.32028", "26.1209.2770.0", "windows-x64", false),
+            ("26.1209.32027", "26.1209.2771.0", "windows-x64", false),
+            ("26.1209.32027", "26.1209.2770.0", "windows-x64", true),
+        ] {
+            let catalog=serde_json::json!({
+                "schemaVersion":1, "publishedAt":"2026-12-12T00:00:00Z", "apps":[{
+                    "id":"codex-desktop","kind":"desktop","platform":platform,"installerKind":"native-installer",
+                    "version":pkg,"appVersion":app,"packageVersion":pkg,"packageFormat":"msix",
+                    "sizeBytes":archive.len(),"sha256":digest,
+                    "sources":[{"kind":"official","url":"https://example.invalid/client.msix"}]
+                }]
+            }).to_string();
+            let result = owner
+                .download_and_stage_catalog_artifact(
+                    &catalog,
+                    &tx_engine::sha256_hex(catalog.as_bytes()),
+                    "codex-desktop",
+                    pkg,
+                    platform,
+                    None,
+                    None,
+                    Some(&out),
+                )
+                .await;
+            if !valid {
+                assert_eq!(result.unwrap_err().code, ErrorCode::IntegrityMismatch);
+                assert!(!out.exists());
+            } else {
+                let dto = serde_json::to_value(result.unwrap()).unwrap();
+                assert_eq!(dto["version"], pkg);
+                assert_eq!(dto["appVersion"], app);
+                assert_eq!(dto["packageVersion"], pkg);
+                assert_eq!(dto["packageFormat"], "msix");
+            }
+        }
     }
 
     #[tokio::test]

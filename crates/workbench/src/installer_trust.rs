@@ -23,10 +23,51 @@ use installer::{
     CatalogAppEntry, ManifestProvenance, NativeExecOutcome, NativeInstallerDriver, VerifiedCatalog,
 };
 
+use installer::manifest::CatalogPackageMetadata;
+
+#[derive(Clone)]
+pub(crate) struct DownloadEvidence {
+    pub entry: CatalogAppEntry,
+    pub provenance: ManifestProvenance,
+    pub declared: Option<CatalogPackageMetadata>,
+}
+
+impl DownloadEvidence {
+    pub fn application(&self) -> Option<&str> {
+        declared_application(&self.entry, self.declared.as_ref())
+    }
+}
+
+// A native installer may report a platform build number alongside the
+// application release. A package-only record is insufficient for launch.
+fn declared_application<'a>(
+    entry: &'a CatalogAppEntry,
+    meta: Option<&'a CatalogPackageMetadata>,
+) -> Option<&'a str> {
+    match meta {
+        Some(m) if m.app_version.is_some() => m.app_version.as_deref(),
+        Some(m) if m.package_version.is_some() => None,
+        _ => Some(&entry.version),
+    }
+}
+
+pub(crate) fn declared_actions(
+    entry: &CatalogAppEntry,
+    provenance: &ManifestProvenance,
+    name: Option<&str>,
+    meta: Option<&CatalogPackageMetadata>,
+) -> CatalogInstallActions {
+    let mut actions = catalog_actions(entry, provenance, name);
+    if declared_application(entry, meta).is_none() {
+        actions.native = false;
+    }
+    actions
+}
+
 #[derive(Default)]
 pub(crate) struct CatalogEvidence {
     manifests: Mutex<BTreeMap<String, ManifestProvenance>>,
-    downloads: Mutex<BTreeMap<String, (CatalogAppEntry, ManifestProvenance)>>,
+    downloads: Mutex<BTreeMap<String, DownloadEvidence>>,
 }
 
 fn unavailable() -> WorkbenchError {
@@ -73,18 +114,16 @@ impl CatalogEvidence {
         let downloads = self.downloads.lock().map_err(|_| unavailable())?;
         downloads
             .iter()
-            .find(|(name, (entry, provenance))| {
-                let actions = catalog_actions(entry, provenance, Some(name));
-                (actions.portable || actions.store) && entry.sha256.eq_ignore_ascii_case(digest)
+            .find(|(name, record)| {
+                let actions = catalog_actions(&record.entry, &record.provenance, Some(name));
+                (actions.portable || actions.store)
+                    && record.entry.sha256.eq_ignore_ascii_case(digest)
             })
-            .map(|(_, (_, provenance))| provenance.clone())
+            .map(|(_, record)| record.provenance.clone())
             .ok_or_else(unavailable)
     }
 
-    pub(crate) fn reviewed_entry(
-        &self,
-        name: &str,
-    ) -> Result<(CatalogAppEntry, ManifestProvenance), WorkbenchError> {
+    pub(crate) fn reviewed_entry(&self, name: &str) -> Result<DownloadEvidence, WorkbenchError> {
         self.downloads
             .lock()
             .map_err(|_| unavailable())?
@@ -93,17 +132,35 @@ impl CatalogEvidence {
             .ok_or_else(unavailable)
     }
 
+    #[cfg(test)]
     pub fn remember_download(
         &self,
         name: &str,
         entry: &CatalogAppEntry,
         provenance: ManifestProvenance,
     ) -> Result<(), WorkbenchError> {
+        self.record_download(name, entry, provenance, None)
+    }
+
+    pub(crate) fn record_download(
+        &self,
+        name: &str,
+        entry: &CatalogAppEntry,
+        provenance: ManifestProvenance,
+        declared: Option<CatalogPackageMetadata>,
+    ) -> Result<(), WorkbenchError> {
         let mut entries = self.downloads.lock().map_err(|_| unavailable())?;
         if entries.len() >= 128 {
             entries.clear();
         }
-        entries.insert(name.to_owned(), (entry.clone(), provenance));
+        entries.insert(
+            name.to_owned(),
+            DownloadEvidence {
+                entry: entry.clone(),
+                provenance,
+                declared,
+            },
+        );
         Ok(())
     }
 }
@@ -257,6 +314,10 @@ pub(crate) fn verify_windows_installer(
             let identity =
                 installer::inspect_msix_manifest_identity(file).map_err(|_| untrusted())?;
             if !identity.name.eq_ignore_ascii_case("OpenAI.Codex")
+                || !crate::store_upgrade::matches_package_architecture(
+                    identity.architecture.as_deref(),
+                    crate::store_upgrade::windows_package_target(),
+                )
                 || !identity.has_signature
                 || !identity
                     .publisher
@@ -496,14 +557,11 @@ impl OperationCoordinator {
         approval: Option<&crate::coordinator::replacement::Approval>,
     ) -> Result<VerifiedInstallerLaunchResult, WorkbenchError> {
         let client = desktop_client(app_id).ok_or_else(unavailable)?;
-        let (entry, provenance) = self
-            .catalog_evidence
-            .downloads
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&file.file_name)
-            .cloned()
-            .ok_or_else(unavailable)?;
+        let record = self.catalog_evidence.reviewed_entry(&file.file_name)?;
+        let application = record.application().ok_or_else(unavailable)?.to_owned();
+        let DownloadEvidence {
+            entry, provenance, ..
+        } = record;
         if entry.id != app_id
             || !catalog_actions(&entry, &provenance, Some(&file.file_name)).native
             || !entry.sha256.eq_ignore_ascii_case(&file.sha256)
@@ -520,19 +578,19 @@ impl OperationCoordinator {
         #[cfg(windows)]
         let expected = {
             let version = verify_windows_installer(&file.path, client)?;
-            if compare_dotted_versions(&version, &entry.version) != Some(Ordering::Equal) {
+            if compare_dotted_versions(&version, &application) != Some(Ordering::Equal) {
                 return Err(WorkbenchError::new(
                     ErrorCode::IntegrityMismatch,
                     format!(
                         "所选版本 v{} 与已签名安装包的产品版本 v{version} 不符，已停止安装。",
-                        entry.version
+                        application
                     ),
                 ));
             }
             version
         };
         #[cfg(not(windows))]
-        let expected = entry.version.clone();
+        let expected = application;
         let _selection = self.hold_selection(client)?;
         let mut driver = DesktopInstaller {
             coordinator: self,

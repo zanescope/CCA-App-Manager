@@ -90,6 +90,43 @@ pub trait StoreUpgradeDriver: Send + Sync {
     }
 }
 
+pub(crate) fn windows_package_target() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "windows-arm64",
+        "x86_64" => "windows-x64",
+        _ => "unsupported",
+    }
+}
+pub(crate) fn matches_package_architecture(declared: Option<&str>, platform: &str) -> bool {
+    let expected = match platform {
+        "windows-x64" => "x64",
+        "windows-arm64" => "arm64",
+        _ => return false,
+    };
+    declared.is_some_and(|value| value.eq_ignore_ascii_case(expected))
+}
+
+// Package inspection is independent of the machine serving a download. A
+// foreign target is a valid download, never a host installation permit.
+pub(crate) fn checked_package_version(
+    path: &Path,
+    platform: &str,
+) -> Result<Option<String>, WorkbenchError> {
+    let Some(version) = codex_msix_package_version(path) else {
+        return Ok(None);
+    };
+    let identity = inspect_msix_manifest_identity(path)?;
+    if identity.architecture.is_some()
+        && !matches_package_architecture(identity.architecture.as_deref(), platform)
+    {
+        return Err(WorkbenchError::new(
+            ErrorCode::IntegrityMismatch,
+            "MSIX 包架构与所选下载平台不一致。",
+        ));
+    }
+    Ok(Some(version))
+}
+
 pub(crate) fn codex_msix_package_version(path: &Path) -> Option<String> {
     let identity = inspect_msix_manifest_identity(path).ok()?;
     let mut version_parts = identity.version.split('.');
@@ -169,9 +206,7 @@ pub(crate) fn detect_codex_app_version_in_root(root: &Path) -> Option<String> {
     let payload =
         adapter_codex::resolve_codex_payload_root(root).unwrap_or_else(|_| root.to_path_buf());
     let asar = payload.join("resources").join("app.asar");
-    let asar_str = asar.is_file().then(|| asar.to_string_lossy().into_owned());
-    let root_str = root.to_string_lossy().into_owned();
-    detect_local_app_version(asar_str.as_deref(), Some(&root_str))
+    detect_local_app_version(Some(asar.to_str()?), None)
 }
 
 #[cfg(any(windows, test))]
@@ -682,6 +717,13 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
     }
 
     fn install_msix_via_appx(&self, msix_path: &Path) -> Result<(), WorkbenchError> {
+        // A silent application update must never perform a package-only
+        // revision. Recheck both axes immediately before the OS handoff.
+        if let Some(current) = self.query_installed_store_codex()? {
+            let app = archived_codex_app_version(msix_path).ok_or_else(invalid_review)?;
+            let package = codex_msix_package_version(msix_path).ok_or_else(invalid_review)?;
+            require_ordinary_upgrade(&current, &app, &package)?;
+        }
         deploy_windows_package(msix_path, false, &mut None)
     }
     fn replace_verified_msix(
@@ -696,7 +738,11 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
         {
             return Err(invalid_review());
         }
-        deploy_windows_package(path, true, owner)
+        let needs_force =
+            compare_dotted_versions(&review.installed.package_version, &review.package_version)
+                .ok_or_else(invalid_review)?
+                != Ordering::Less;
+        deploy_windows_package(path, needs_force, owner)
     }
 }
 
@@ -899,21 +945,42 @@ pub struct StoreReview {
 }
 
 impl StoreReview {
+    pub(crate) fn source_package_version(&self) -> &str {
+        &self.installed.package_version
+    }
+
     pub(crate) fn comparison_versions(&self) -> (&str, &str) {
         let from = self
             .installed
             .app_version
             .as_deref()
             .expect("validated package");
-        if compare_dotted_versions(from, &self.app_version) == Some(Ordering::Equal)
-            && compare_dotted_versions(&self.installed.package_version, &self.package_version)
-                == Some(Ordering::Greater)
+        rollback_axis(
+            from,
+            &self.app_version,
+            Some(&self.installed.package_version),
+            Some(&self.package_version),
+        )
+    }
+}
+
+/// v1 snapshots store a single strictly decreasing pair. A shell rollback
+/// is still a rollback even if the embedded application has not changed.
+pub(crate) fn rollback_axis<'a>(
+    from: &'a str,
+    to: &'a str,
+    current: Option<&'a str>,
+    target: Option<&'a str>,
+) -> (&'a str, &'a str) {
+    if compare_dotted_versions(from, to) == Some(Ordering::Equal) {
+        if let Some(pair) = current
+            .zip(target)
+            .filter(|(a, b)| compare_dotted_versions(a, b) == Some(Ordering::Greater))
         {
-            (&self.installed.package_version, &self.package_version)
-        } else {
-            (from, &self.app_version)
+            return pair;
         }
     }
+    (from, to)
 }
 
 fn invalid_review() -> WorkbenchError {
@@ -941,15 +1008,8 @@ pub(crate) fn review_store_package(
         .package_family_name
         .as_deref()
         .ok_or_else(invalid_review)?;
-    let cpu = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        _ => return Err(invalid_review()),
-    };
-    let arch = identity
-        .architecture
-        .as_ref()
-        .is_some_and(|v| v.eq_ignore_ascii_case(cpu));
+    let arch =
+        matches_package_architecture(identity.architecture.as_deref(), windows_package_target());
     if !arch
         || !identity.has_signature
         || !identity.has_blockmap
@@ -965,10 +1025,12 @@ pub(crate) fn review_store_package(
         return Err(invalid_review());
     }
     check_codex_version(selected, Some(&identity.version), Some(&release))?;
-    let shell = compare_dotted_versions(&installed.package_version, &identity.version)
+    compare_dotted_versions(&installed.package_version, &identity.version)
         .ok_or_else(invalid_review)?;
+    // A newer shell may still contain an older application. Only the reviewed
+    // path may reinstall, revise a package, or restore an older payload.
     let app = compare_dotted_versions(current, &release).ok_or_else(invalid_review)?;
-    if shell.is_lt() || app.is_lt() {
+    if app.is_lt() {
         return Err(invalid_review());
     }
     Ok(StoreReview {
@@ -1053,19 +1115,41 @@ impl OperationCoordinator {
     }
 }
 
+#[cfg(any(test, windows))]
+fn require_ordinary_upgrade(
+    current: &InstalledStorePackage,
+    app: &str,
+    package: &str,
+) -> Result<(), WorkbenchError> {
+    if compare_dotted_versions(
+        current.app_version.as_deref().ok_or_else(invalid_review)?,
+        app,
+    ) != Some(Ordering::Less)
+        || compare_dotted_versions(&current.package_version, package) != Some(Ordering::Less)
+    {
+        return Err(WorkbenchError::precondition(
+            "应用或 MSIX 包未升级，请重新核对版本并使用确认操作。",
+        ));
+    }
+    Ok(())
+}
+
 fn inspect_selected_package(
     path: &Path,
     selected: &str,
-) -> Result<(String, Option<String>), WorkbenchError> {
+) -> Result<(String, String), WorkbenchError> {
     validate_codex_catalog_version(selected)?;
-    let (identity, app_version) = if selected.split('.').count() == 4 {
-        (inspect_msix_manifest_identity(path)?, None)
-    } else {
-        let mut temp = tempfile::NamedTempFile::new()?;
-        let identity = installer::archive::inspect_msix_with_app_asar(path, temp.as_file_mut())?;
-        let app_version = detect_local_app_version(temp.path().to_str(), None);
-        (identity, app_version)
-    };
+    let mut temp = tempfile::NamedTempFile::new()?;
+    let identity = installer::archive::inspect_msix_with_app_asar(path, temp.as_file_mut())?;
+    let app_version =
+        detect_local_app_version(temp.path().to_str(), None).ok_or_else(invalid_review)?;
+    validate_codex_catalog_version(&app_version)?;
+    if !matches_package_architecture(identity.architecture.as_deref(), windows_package_target()) {
+        return Err(WorkbenchError::new(
+            ErrorCode::IntegrityMismatch,
+            "无法确认 MSIX 包架构适用于本机。",
+        ));
+    }
     if !identity.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
         || !identity.has_blockmap
         || !identity.has_signature
@@ -1080,7 +1164,7 @@ fn inspect_selected_package(
             "安装包不是有效的 Codex MSIX。",
         ));
     }
-    check_codex_version(selected, Some(&identity.version), app_version.as_deref())?;
+    check_codex_version(selected, Some(&identity.version), Some(&app_version))?;
     Ok((identity.version, app_version))
 }
 
@@ -1099,16 +1183,17 @@ fn ensure_not_older(current: &str, next: &str) -> Result<(), WorkbenchError> {
 /// A versioned destination must still respect the active portable installation.
 /// A registered system package is never a portable update target.
 pub(crate) fn check_codex_portable_roots(
+    owner: &OperationCoordinator,
     roots: &[PathBuf],
     target_app: Option<&str>,
     target_package: Option<&str>,
 ) -> Result<(), WorkbenchError> {
     for root in roots.iter().filter(|root| root.is_dir()) {
-        let installed_package = installer::archive::read_appx_manifest_version(root);
-        let installed_app = codex_msix_app_version(root);
+        let installed_package = crate::scan::codex_portable_origin(owner, root)?;
+        let installed_app = detect_codex_app_version_in_root(root);
         let packages = installed_package.as_deref().zip(target_package);
         let releases = installed_app.as_deref().zip(target_app);
-        if packages.is_none() && releases.is_none() {
+        if releases.is_none() {
             return Err(WorkbenchError::precondition(
                 "无法核对 Codex 版本，已停止安装，仅支持下载。",
             ));
@@ -1250,24 +1335,20 @@ impl OperationCoordinator {
         if let Some(review) = review {
             if before.as_ref() != Some(&review.installed)
                 || review.package_version != target
-                || review.app_version
-                    != archived_codex_app_version(archive).ok_or_else(invalid_review)?
+                || review.app_version != target_app
                 || !review.digest.eq_ignore_ascii_case(expected)
             {
                 return Err(invalid_review());
             }
-        } else if let Some((current, next)) = before
-            .as_ref()
-            .and_then(|pkg| pkg.app_version.as_deref())
-            .zip(target_app.as_deref())
-        {
-            ensure_not_older(current, next)?;
+        } else if let Some(installed) = &before {
+            let current = installed
+                .app_version
+                .as_deref()
+                .ok_or_else(invalid_review)?;
+            ensure_not_older(current, &target_app)?;
         }
         let before_pkg_version = before.as_ref().map(|p| p.package_version.clone());
-        let before_version = before
-            .as_ref()
-            .and_then(|p| p.app_version.clone())
-            .or_else(|| before_pkg_version.clone());
+        let before_version = before.as_ref().and_then(|p| p.app_version.clone());
         let order = before
             .as_ref()
             .map(|installed| {
@@ -1309,9 +1390,7 @@ impl OperationCoordinator {
                                 owner,
                                 digest: expected.to_owned(),
                                 package_version: target.clone(),
-                                app_version: review
-                                    .map(|r| r.app_version.clone())
-                                    .or_else(|| target_app.clone()),
+                                app_version: Some(target_app.clone()),
                             };
                             tx_engine::write_atomic_json(
                                 &retained.join("pending-appx.json"),
@@ -1332,6 +1411,7 @@ impl OperationCoordinator {
         };
         if !after.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
             || after.package_version != target
+            || after.app_version.as_deref() != Some(&target_app)
             || review.is_some_and(|r| {
                 after.app_version.as_ref() != Some(&r.app_version)
                     || after.package_family_name != r.installed.package_family_name
@@ -1354,14 +1434,20 @@ impl OperationCoordinator {
             _ => format!("MSIX v{target}"),
         };
         let summary = if method == CodexStoreUpgradeMethod::AlreadyUpToDate {
-            format!("本机已安装所选 Codex 版本（{detail}），无需重复安装。")
+            format!("本机已安装 Codex v{target_app}（{detail}），无需重复安装。")
         } else {
-            let action = if before_version.is_some() {
-                "更新"
-            } else {
-                "安装"
+            let action = match before_version
+                .as_deref()
+                .and_then(|v| compare_dotted_versions(v, &target_app))
+            {
+                Some(Ordering::Greater) => "回退",
+                Some(Ordering::Equal) if order == Some(Ordering::Equal) => "重装",
+                Some(Ordering::Equal) if order == Some(Ordering::Greater) => "包回退",
+                Some(Ordering::Equal) => "包修订",
+                Some(Ordering::Less) => "更新",
+                None => "安装",
             };
-            format!("Codex 官方离线{action}完成（{detail}）。")
+            format!("Codex v{target_app} 官方离线{action}完成（{detail}）。")
         };
         let _ = self.audit_store.try_push(AuditRecord {
             timestamp: Utc::now().to_rfc3339(),
@@ -1379,7 +1465,7 @@ impl OperationCoordinator {
         Ok(CodexStoreUpgradeResult {
             method,
             before_version,
-            after_version: after.app_version.or_else(|| Some(target.clone())),
+            after_version: after.app_version,
             before_package_version: before_pkg_version,
             after_package_version: Some(target),
             store_install_root: Some(store_root),
@@ -1512,6 +1598,109 @@ mod tests {
             expected_sha256: Some(sha),
             catalog_version: Some(selected.into()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_three_part_label_must_not_hide_a_portable_package_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("portable");
+        fs::create_dir_all(root.join("resources")).unwrap();
+        fs::write(
+            root.join("AppxManifest.xml"),
+            br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2771.0" /></Package>"#,
+        )
+        .unwrap();
+        asar_core::fixture::AsarFixtureBuilder::new()
+            .with_package_version("codex", RELEASE)
+            .write_to_disk(&root.join("resources/app.asar"))
+            .unwrap();
+        let before = tx_engine::file_sha256_hex(&root.join("resources/app.asar")).unwrap();
+        assert!(ensure_no_portable_downgrade(&root, RELEASE).is_ok());
+        assert!(check_codex_portable_roots(
+            &make_coordinator(temp.path()),
+            std::slice::from_ref(&root),
+            Some(RELEASE),
+            Some(PACKAGE)
+        )
+        .is_err());
+        assert_eq!(
+            tx_engine::file_sha256_hex(&root.join("resources/app.asar")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn codex_package_without_a_readable_payload_is_not_a_release() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("AppxManifest.xml"),
+            br#"<Package><Identity Name="OpenAI.Codex" Version="26.1209.2770.0" /></Package>"#,
+        )
+        .unwrap();
+        assert!(detect_codex_app_version_in_root(dir.path()).is_none());
+    }
+
+    fn transition_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/client_version_governance.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn four_part_selection_cannot_mask_a_payload_downgrade_or_unknown_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let selected = options(tmp.path(), PACKAGE);
+        for app in [Some("26.1212.42001".to_string()), None] {
+            let mut before = installed("26.1209.2769.0");
+            before.app_version = app;
+            let driver = MockDriver {
+                installed: Mutex::new(Some(before)),
+                next: Some(installed(PACKAGE)),
+                ..Default::default()
+            };
+            assert!(coord
+                .upgrade_codex_msix_store_with_driver(&selected, &driver, &IdleProbe)
+                .is_err());
+            assert_eq!(*driver.appx_calls.lock().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn reviewed_transition_tracks_both_identities_for_either_legacy_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, digest) = make_msix_fixture(dir.path(), PACKAGE);
+        let data = transition_vectors();
+        assert_eq!(data["codexTarget"]["appVersion"], RELEASE);
+        assert_eq!(data["codexTarget"]["packageVersion"], PACKAGE);
+        for row in data["codexTransitions"].as_array().unwrap() {
+            let mut before = installed(row["packageVersion"].as_str().unwrap());
+            before.package_family_name = Some("OpenAI.Codex_fixture".into());
+            before.app_version = row["appVersion"].as_str().map(str::to_owned);
+            let decision = row["decision"].as_str().unwrap();
+            assert_eq!(
+                require_ordinary_upgrade(&before, RELEASE, PACKAGE).is_ok(),
+                decision == "upgrade",
+                "{row}"
+            );
+            for selected in [PACKAGE, RELEASE] {
+                let review = review_store_package(&file, selected, &digest, before.clone());
+                match decision {
+                    "same" | "package-revision" | "downgrade" => {
+                        let review = review.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                        let (from, to) = review.comparison_versions();
+                        assert_eq!(
+                            compare_dotted_versions(from, to) == Some(Ordering::Greater),
+                            decision == "downgrade",
+                            "{row}"
+                        );
+                    }
+                    "conflict" | "upgrade" | "unknown" => assert!(review.is_err(), "{row}"),
+                    unexpected => panic!("invalid transition {unexpected}"),
+                }
+            }
         }
     }
 

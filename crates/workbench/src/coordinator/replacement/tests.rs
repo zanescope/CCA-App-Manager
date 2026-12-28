@@ -25,6 +25,10 @@ impl SignatureVerifier for Official {
 }
 
 fn package(version: &str) -> Vec<u8> {
+    package_with_origin(version, None)
+}
+
+fn package_with_origin(version: &str, origin: Option<&str>) -> Vec<u8> {
     let (asar,hash)=AsarFixtureBuilder::new()
         .with_package_version("codex-desktop",version)
         .add_text("dist/main.js",r#"const statsig = { get: (key, fallback) => fallback };
@@ -32,39 +36,22 @@ const i18nEnabled = statsig.get("enable_i18n", false);
 const menuTemplate = [{ label: "New Thread" },{ label: "Open Folder..." },{ label: "Quit Codex" }];"#)
         .add_text("dist/renderer.js", "export const title = 'Settings';")
         .build_bytes().unwrap();
-    let files = BTreeMap::from([
+    let mut files = BTreeMap::from([
         (
             "Codex.exe".to_owned(),
             build_synthetic_electron_exe(&[("app.asar", &hash)]),
         ),
         ("resources/app.asar".to_owned(), asar),
     ]);
+    if let Some(origin) = origin {
+        files.insert("AppxManifest.xml".into(),format!(r#"<Package><Identity Name="OpenAI.Codex" Version="{origin}" ProcessorArchitecture="x64" /></Package>"#).into_bytes());
+    }
     installer::build_zip_from_files(&files).unwrap()
 }
 
 #[test]
 fn managed_portable_replacement_cycle_requires_consent_and_preserves_snapshot() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let config = base.join("profile/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, "model = 'fixture'\n").unwrap();
-    let dest = base.join("apps/Codex");
-    fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    let guard = PathGuard::empty();
-    guard.allow_root(dest.parent().unwrap()).unwrap();
-    guard.allow_root(config.parent().unwrap()).unwrap();
-    let coord = OperationCoordinator::new(
-        SharedStateRoot::with_base_dir(base.join("shared")),
-        guard,
-        AuditStore::open(base.join("audit.jsonl")),
-        "fixture",
-    )
-    .with_signature_verifiers(
-        SignatureVerifierRegistry::conservative()
-            .with_verifier_override("codex", Arc::new(Official)),
-    )
-    .with_codex_config_path(config.clone());
+    let (_temp, base, config, dest, coord) = portable_fixture();
     let vault = MemoryVault::default();
     let latest = base.join("current.zip");
     fs::write(&latest, package("3.0.5")).unwrap();
@@ -100,40 +87,8 @@ fn managed_portable_replacement_cycle_requires_consent_and_preserves_snapshot() 
     );
     let previous = fs::read(&config).unwrap();
     let bytes = package("3.0.2");
-    let sha = sha256_hex(&bytes);
-    let cache = base.join("shared/downloads");
-    fs::create_dir_all(&cache).unwrap();
-    fs::write(cache.join(format!("{sha}.verified")), &bytes).unwrap();
-    let entry = installer::CatalogAppEntry {
-        id: "codex-desktop".into(),
-        kind: installer::CatalogAppKind::Desktop,
-        platform: crate::installer_trust::host_platform(),
-        version: "3.0.2".into(),
-        installer_kind: installer::InstallerKind::PortableZip,
-        size_bytes: bytes.len() as u64,
-        sha256: sha.clone(),
-        release_notes_url: None,
-        system_product_id: None,
-        binary_name: None,
-        sources: vec![installer::CatalogSource {
-            url: "https://example.test/client.zip".into(),
-            priority: 0,
-            kind: "mirror".into(),
-            region_hint: None,
-        }],
-    };
     let name = "verified-3.0.2.zip";
-    coord
-        .catalog_evidence
-        .remember_download(
-            name,
-            &entry,
-            installer::ManifestProvenance::TrustedPinnedDigest {
-                source_label: "test".into(),
-                manifest_sha256: "a".repeat(64),
-            },
-        )
-        .unwrap();
+    let (entry, sha, _file) = register_zip(&coord, &base, "3.0.2", name, &bytes);
     let request = |track| ReplacementRequest {
         app_id: entry.id.clone(),
         version: entry.version.clone(),
@@ -273,4 +228,166 @@ fn managed_portable_replacement_cycle_requires_consent_and_preserves_snapshot() 
     assert!(coord
         .confirm_replacement_health(TargetApp::Codex, &sibling, &other.confirmation, true, &Idle)
         .unwrap());
+}
+
+fn portable_fixture() -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    OperationCoordinator,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let config = base.join("profile/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "model = 'fixture'\n").unwrap();
+    let dest = base.join("apps/Codex");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let guard = PathGuard::empty();
+    guard.allow_root(dest.parent().unwrap()).unwrap();
+    guard.allow_root(config.parent().unwrap()).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "fixture",
+    )
+    .with_signature_verifiers(
+        SignatureVerifierRegistry::conservative()
+            .with_verifier_override("codex", Arc::new(Official)),
+    )
+    .with_codex_config_path(config.clone());
+    (temp, base, config, dest, coord)
+}
+
+#[test]
+fn explicit_application_label_must_not_overwrite_a_newer_portable_source_package() {
+    let (_temp, base, _config, dest, coord) = portable_fixture();
+    let archive = base.join("profile.zip");
+    let options = CodexArchiveInstallOptions {
+        app_version: Some("3.0.5".into()),
+        defer_relocalize: true,
+        ..Default::default()
+    };
+    let install = || {
+        coord.install_or_update_codex_portable_from_archive(
+            &archive, &dest, &options, &Official, &Idle,
+        )
+    };
+    fs::write(&archive, package_with_origin("3.0.5", Some("3.0.6.0"))).unwrap();
+    install().unwrap();
+    let before = fs::read(dest.join("AppxManifest.xml")).unwrap();
+    fs::write(&archive, package_with_origin("3.0.5", Some("3.0.4.0"))).unwrap();
+    assert!(install().is_err());
+    assert_eq!(fs::read(dest.join("AppxManifest.xml")).unwrap(), before);
+}
+
+#[test]
+fn portable_catalog_package_revision_needs_a_distinct_review_and_no_snapshot() {
+    let (_temp, base, _config, dest, coord) = portable_fixture();
+    let archive = base.join("original.zip");
+    fs::write(&archive, package_with_origin("3.0.5", Some("3.0.5.0"))).unwrap();
+    let opts = CodexArchiveInstallOptions {
+        app_version: Some("3.0.5".into()),
+        defer_relocalize: true,
+        ..Default::default()
+    };
+    coord
+        .install_or_update_codex_portable_from_archive(&archive, &dest, &opts, &Official, &Idle)
+        .unwrap();
+    let bytes = package_with_origin("3.0.5", Some("3.0.6.0"));
+    let name = "revision.zip";
+    let (entry, sha, file) = register_zip(&coord, &base, "3.0.5", name, &bytes);
+    assert!(coord
+        .install_or_update_codex_portable_from_archive(&file, &dest, &opts, &Official, &Idle)
+        .is_err());
+    let preview = coord
+        .preview_catalog_replacement(
+            ReplacementRequest {
+                app_id: entry.id.clone(),
+                version: entry.version.clone(),
+                file_name: name.into(),
+                sha256: sha,
+                install_root: dest.display().to_string(),
+                track: ReplacementTrack::Portable,
+            },
+            &Idle,
+        )
+        .unwrap();
+    assert!(!preview.downgrade && preview.snapshot.is_none());
+    assert_eq!(
+        preview.packages.from_package_version.as_deref(),
+        Some("3.0.5.0")
+    );
+    assert_eq!(
+        preview.packages.to_package_version.as_deref(),
+        Some("3.0.6.0")
+    );
+    let status = coord
+        .apply_review(
+            &preview.confirmation,
+            (true, false, false),
+            None,
+            &Idle,
+            |_| panic!("native launch"),
+            &MemoryVault::default(),
+        )
+        .unwrap();
+    let scan = crate::scan::scan_all_apps_discovery_only(&coord).unwrap();
+    let copy = scan
+        .client_versions
+        .iter()
+        .find(|row| row.app == TargetApp::Codex && row.active)
+        .unwrap();
+    assert_eq!(copy.package_format.as_deref(), Some("zip"));
+    assert_eq!(copy.source_package_version.as_deref(), Some("3.0.6.0"));
+    assert_eq!(status.from_version, status.to_version);
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &status.confirmation, true, &Idle)
+        .unwrap());
+}
+
+fn register_zip(
+    coord: &OperationCoordinator,
+    base: &Path,
+    version: &str,
+    name: &str,
+    bytes: &[u8],
+) -> (installer::CatalogAppEntry, String, PathBuf) {
+    let sha = sha256_hex(bytes);
+    let cache = base.join("shared/downloads");
+    fs::create_dir_all(&cache).unwrap();
+    let file = cache.join(format!("{sha}.verified"));
+    fs::write(&file, bytes).unwrap();
+    let entry = installer::CatalogAppEntry {
+        id: "codex-desktop".into(),
+        kind: installer::CatalogAppKind::Desktop,
+        platform: crate::installer_trust::host_platform(),
+        version: version.into(),
+        installer_kind: installer::InstallerKind::PortableZip,
+        size_bytes: bytes.len() as u64,
+        sha256: sha.clone(),
+        release_notes_url: None,
+        system_product_id: None,
+        binary_name: None,
+        sources: vec![installer::CatalogSource {
+            url: "https://example.test/revision.zip".into(),
+            priority: 0,
+            kind: "mirror".into(),
+            region_hint: None,
+        }],
+    };
+    coord
+        .catalog_evidence
+        .remember_download(
+            name,
+            &entry,
+            installer::ManifestProvenance::TrustedPinnedDigest {
+                source_label: "test".into(),
+                manifest_sha256: "a".repeat(64),
+            },
+        )
+        .unwrap();
+    (entry, sha, file)
 }

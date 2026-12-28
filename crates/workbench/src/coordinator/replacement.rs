@@ -38,12 +38,25 @@ pub struct ReplacementRequest {
     pub track: ReplacementTrack,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementPackages {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from_package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub to_package_version: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplacementPreview {
     pub app: TargetApp,
     pub from_version: String,
     pub to_version: String,
+    #[serde(flatten)]
+    pub packages: ReplacementPackages,
     pub track: ReplacementTrack,
     pub downgrade: bool,
     pub requires_l1: bool,
@@ -57,6 +70,8 @@ pub struct ReplacementStatus {
     pub app: TargetApp,
     pub from_version: String,
     pub to_version: String,
+    #[serde(flatten)]
+    pub packages: ReplacementPackages,
     pub track: ReplacementTrack,
     pub downgrade: bool,
     pub snapshot_id: Option<String>,
@@ -265,6 +280,7 @@ impl Approval {
         &self,
         dest: &Path,
         version: &str,
+        package: Option<&str>,
         digest: &str,
     ) -> Result<(), WorkbenchError> {
         if !matches!(
@@ -272,6 +288,7 @@ impl Approval {
             ReplacementTrack::Portable | ReplacementTrack::Separate
         ) || self.destination != dest
             || self.preview.to_version != version
+            || self.preview.packages.to_package_version.as_deref() != package
             || !self.request.sha256.eq_ignore_ascii_case(digest)
         {
             return Err(changed());
@@ -286,6 +303,14 @@ impl Approval {
         let app = self.preview.app;
         c.require_active_root(app.as_str(), &self.source)?;
         if core_image(c, app, &self.source)?.1 != self.previous_digest {
+            return Err(changed());
+        }
+        if matches!(
+            self.preview.track,
+            ReplacementTrack::Portable | ReplacementTrack::Separate
+        ) && crate::scan::codex_portable_origin(c, &self.source)?
+            != self.preview.packages.from_package_version
+        {
             return Err(changed());
         }
         c.downgrade_clients_closed(app, probe)?;
@@ -335,13 +360,14 @@ impl OperationCoordinator {
         confirmation: String,
     ) -> Result<Ticket, WorkbenchError> {
         use ReplacementTrack::*;
-        let (entry, provenance) = self.catalog_evidence.reviewed_entry(&req.file_name)?;
+        let evidence = self.catalog_evidence.reviewed_entry(&req.file_name)?;
+        let entry = &evidence.entry;
         let name = desktop_client(&req.app_id).ok_or_else(changed)?;
         let app = ClientAdapter::for_install(name)?.kind;
         if self.pending_install_health(name)? {
             return Err(WorkbenchError::precondition("请先核对上次安装结果。"));
         }
-        let actions = catalog_actions(&entry, &provenance, Some(&req.file_name));
+        let actions = catalog_actions(entry, &evidence.provenance, Some(&req.file_name));
         if entry.id != req.app_id
             || entry.version != req.version
             || !entry.sha256.eq_ignore_ascii_case(&req.sha256)
@@ -369,7 +395,7 @@ impl OperationCoordinator {
         {
             return Err(changed());
         }
-        let (mut from, previous_digest) = core_image(self, app, &source)?;
+        let (from, previous_digest) = core_image(self, app, &source)?;
         let archive = tx_engine::checked_path(
             &self
                 .shared_state
@@ -383,8 +409,14 @@ impl OperationCoordinator {
         {
             return Err(changed());
         }
-        let mut to = entry.version.clone();
+        let mut to = if req.track == Native {
+            evidence.application().ok_or_else(changed)?.to_owned()
+        } else {
+            entry.version.clone()
+        };
         let mut msix = None;
+        let mut from_package_version = None;
+        let mut to_package_version = None;
         if req.track == Store {
             let current = WindowsStoreUpgradeDriver
                 .query_installed_store_codex()?
@@ -396,12 +428,14 @@ impl OperationCoordinator {
             }
             let planned =
                 store_upgrade::review_store_package(&archive, &req.version, &req.sha256, current)?;
-            let (prior, next) = planned.comparison_versions();
-            from = prior.to_owned();
-            to = next.to_owned();
+            to = planned.app_version.clone();
+            from_package_version = Some(planned.source_package_version().to_owned());
+            to_package_version = Some(planned.package_version.clone());
             msix = Some(planned);
         } else if portable {
             store_upgrade::validate_codex_catalog_version(&req.version)?;
+            from_package_version = crate::scan::codex_portable_origin(self, &source)?;
+            to_package_version = store_upgrade::codex_msix_package_version(&archive);
             if req.file_name.to_ascii_lowercase().ends_with(".msix") {
                 let mut asar = Vec::new();
                 let package = installer::archive::inspect_msix_with_app_asar(&archive, &mut asar)?;
@@ -433,7 +467,20 @@ impl OperationCoordinator {
         } else {
             source.clone()
         };
-        let order = compare_dotted_versions(&from, &to).ok_or_else(changed)?;
+        // The preview and the receipt describe the application. The v1
+        // snapshot is bound to the axis that actually requires rollback.
+        let (prior, next) = msix
+            .as_ref()
+            .map(StoreReview::comparison_versions)
+            .unwrap_or_else(|| {
+                store_upgrade::rollback_axis(
+                    &from,
+                    &to,
+                    from_package_version.as_deref(),
+                    to_package_version.as_deref(),
+                )
+            });
+        let order = compare_dotted_versions(prior, next).ok_or_else(changed)?;
         if order.is_lt() {
             return Err(WorkbenchError::precondition(
                 "目标版本较新，请使用正常升级入口。",
@@ -441,7 +488,7 @@ impl OperationCoordinator {
         }
         let downgrade = order.is_gt();
         let snapshot = if downgrade {
-            Some(self.preview_downgrade_snapshot(app, &from, &to, probe)?)
+            Some(self.preview_downgrade_snapshot(app, prior, next, probe)?)
         } else {
             None
         };
@@ -485,6 +532,10 @@ impl OperationCoordinator {
             app,
             from_version: from,
             to_version: to,
+            packages: ReplacementPackages {
+                from_package_version,
+                to_package_version,
+            },
             track: req.track,
             downgrade,
             requires_l1: l1.is_some(),
@@ -582,6 +633,15 @@ impl OperationCoordinator {
                 return Err(changed());
             }
         } else {
+            if matches!(
+                h.status.track,
+                ReplacementTrack::Portable | ReplacementTrack::Separate
+            ) && h.status.packages.to_package_version.is_some()
+                && crate::scan::codex_portable_origin(self, &root.path)?
+                    != h.status.packages.to_package_version
+            {
+                return Err(changed());
+            }
             if !h.accepts_root(&root.path) {
                 return Err(changed());
             }
@@ -681,8 +741,8 @@ impl OperationCoordinator {
             let result = self.create_downgrade_snapshot_with_commit_gate(
                 super::downgrade::CaptureRequest {
                     app: plan.app,
-                    from_version: &plan.from_version,
-                    to_version: &plan.to_version,
+                    from_version: &snapshot.from_version,
+                    to_version: &snapshot.to_version,
                     confirmation: &snapshot.confirmation,
                     confirmed: accept_data_risk,
                 },
@@ -700,6 +760,7 @@ impl OperationCoordinator {
             app: plan.app,
             from_version: plan.from_version.clone(),
             to_version: plan.to_version.clone(),
+            packages: plan.packages.clone(),
             track: plan.track,
             downgrade: plan.downgrade,
             snapshot_id: snapshot,
