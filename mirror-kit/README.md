@@ -45,9 +45,14 @@ flowchart LR
 Windows Codex 的 `codex-msix` 目标从 [OpenAI 官方离线部署文档](https://learn.chatgpt.com/docs/enterprise/windows-deployment)列出的 x64 和 Arm64 地址获取原包。已有镜像仓升级时，请同步 `scripts/`（含 `lib/`）及镜像工作流模板，将配置中旧的 Windows Codex 目标替换为示例里的两条 `codex-msix` 记录，保留原有 `state/manifest-state.json`。
 
 - 每次探测都检查包标识、架构、包版本、大小与 ETag。只有版本源的构建号匹配时才采用应用版本，否则沿用已确定的同一包版本标签或使用四段 MSIX 包版本。下载期间文件发生变化时会停止本轮同步。
-- `entries` 继续记录当前版本，`history` 按客户端和平台保存之前的安装包。配置项 `desktopVersionLimit` 默认为 5，包含当前版本。旧状态可直接读取，历史记录随新版本的同步逐步积累。命令行工具和 Claude Code 运行组件沿用单版策略。
-- `catalog.json` 沿用原有格式，同一客户端和平台先列出当前版本，再按最近同步顺序列出历史版本。历史包仅使用按版本归档的镜像路径，启用 `--include-official-fallback` 也不会把滚动更新的官方直链写入历史项。
+- `entries` 记录当前版本，`history` 按客户端和平台保存之前的安装包。`desktopVersionLimit` 可设为 1 到 5，默认 5，包含当前版本。Sparkle 每次从新到旧选取稳定版完整包，跳过增量包、预发布通道和重复内容。每次最多检查 20 个候选，归档链接返回 404 或 410 时继续检查更旧版本。只提供当前包的其他上游随每次同步积累历史。命令行工具和 Claude Code 运行组件沿用单版策略。
+- `catalog.json` 保持 `schemaVersion: 1`。每个客户端和平台按版本从新到旧列出最多五个稳定版，忽略同版本别名和相同 SHA-256。全部具备 MSIX 包版本的记录按包版本排序。某个平台不足五版时，顶层可选的 `desktopHistory` 数组列出其 `id`、`platform`、`available`、`limit` 和 `note`。历史包仅使用按版本归档的镜像路径，启用 `--include-official-fallback` 也不会把滚动更新的官方直链写入历史项。
 - 请保留清单中引用的 Release 附件和存储对象。若删除旧文件或迁移镜像，请同步调整 `history` 后重建清单。已记录的同版本文件摘要变化时，探测器会停止，以免覆盖旧包。
+- 探测器逐跳检查 HTTPS 地址，并在建立连接时验证解析出的全部地址。仅允许有摘要的 Microsoft Store 交付请求使用指定交付主机的 HTTP 地址。元数据每次限 2 MiB，Store 数据限 4 MiB，下载超时 15 分钟，单包最大 2 GiB。临时网络错误写入结果的 `failed`，保留原槽位并继续其他目标。全部失败、离线 MSIX 架构或摘要校验异常时返回错误。
+
+### 兼容源的镜像授权
+
+管理器的兼容预检默认仅接受指定 GitHub 镜像仓。若需要 GitCode 或 Worker 分发，需在管理器仓库单独设置与镜像构建端一致的 `MIRROR_GITCODE_REPO` 或 `MIRROR_WORKER_BASE_URL`。使用国内对象存储跳转时，还需设置 `CN_S3_ENDPOINT`、`CN_S3_BUCKET` 和 `CN_S3_ADDRESSING_STYLE`，寻址方式默认 `virtual-host`。脚本验证仓库、路径和精确跳转主机。修改上述配置不会启用签发。仅在首次预检的兼容清单地址返回 404 时，本地预览序号 1，已有签名的资源缺失仍会中止。
 
 ## 快速部署步骤
 

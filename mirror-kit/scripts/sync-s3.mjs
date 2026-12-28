@@ -31,6 +31,7 @@ import { pathToFileURL } from "node:url";
 import { measureArtifact } from "./lib/artifact.mjs";
 import { sanitizeObjectKey } from "./lib/catalog.mjs";
 import { signS3Request } from "./lib/sigv4.mjs";
+import { closeResponse } from "./lib/upstream-http.mjs";
 
 export async function uploadFileToS3({
   filePath,
@@ -74,7 +75,10 @@ export async function uploadFileToS3({
     const headResp = await fetchImpl(signedHead.url, {
       method: "HEAD",
       headers: signedHead.headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(45_000),
     });
+    await closeResponse(headResp);
     if (headResp.ok) {
       const remoteLen = Number.parseInt(headResp.headers.get("content-length") || "", 10);
       const remoteSha = (headResp.headers.get("x-amz-meta-sha256") || "").trim().toLowerCase();
@@ -121,14 +125,13 @@ export async function uploadFileToS3({
       body,
       duplex: "half",
       redirect: "error",
+      signal: AbortSignal.timeout(15 * 60_000),
     });
   } finally {
     body.destroy();
   }
-  if (!putResp.ok) {
-    const errBody = await putResp.text().catch(() => "");
-    throw new Error(`S3 PUT failed (${putResp.status}) for ${fullKey}: ${errBody.slice(0, 300)}`);
-  }
+  await closeResponse(putResp);
+  if (!putResp.ok) throw new Error("S3 PUT failed (" + putResp.status + ") for " + fullKey);
 
   return { uploaded: true, skipped: false, key: fullKey, sizeBytes, sha256 };
 }

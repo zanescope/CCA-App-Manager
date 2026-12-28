@@ -3,6 +3,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { compareVersions, isStableVersion } from "./client-version.mjs";
+export { compareVersions };
+
 function decodeXmlEntities(text) {
   return String(text || "")
     .replace(/&amp;/g, "&")
@@ -31,38 +34,23 @@ function extractTagText(xml, tagName) {
   return raw ? decodeXmlEntities(raw) : null;
 }
 
-export function compareVersions(a, b) {
-  const partsA = String(a || "")
-    .split(/[^0-9]+/)
-    .filter(Boolean)
-    .map((n) => Number.parseInt(n, 10));
-  const partsB = String(b || "")
-    .split(/[^0-9]+/)
-    .filter(Boolean)
-    .map((n) => Number.parseInt(n, 10));
-  const len = Math.max(partsA.length, partsB.length);
-  for (let i = 0; i < len; i += 1) {
-    const na = partsA[i] ?? 0;
-    const nb = partsB[i] ?? 0;
-    if (na !== nb) return na - nb;
-  }
-  return String(a || "").localeCompare(String(b || ""));
-}
 
 /**
  * Parse all full-package items from a Sparkle appcast XML string, sorted newest-first.
  */
 export function parseSparkleAppcast(xmlText) {
-  const text = String(xmlText || "");
+  const text = String(xmlText || "").replace(/<!--[\s\S]*?-->/g, "");
   const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   const items = [];
   let itemMatch;
 
   while ((itemMatch = itemRe.exec(text)) !== null) {
     const bodyWithoutDeltas = itemMatch[1].replace(/<sparkle:deltas\b[^>]*>[\s\S]*?<\/sparkle:deltas>/gi, "");
-    const enclosureMatch = bodyWithoutDeltas.match(/<enclosure\b([^>]*?)\/?>/i);
-    if (!enclosureMatch) continue;
-    const attrs = parseAttributes(enclosureMatch[1]);
+    const channel = extractTagText(bodyWithoutDeltas, "sparkle:channel");
+    if (channel && !/^stable$/i.test(channel)) continue;
+    const attrs = Array.from(bodyWithoutDeltas.matchAll(/<enclosure\b([^>]*?)\/?>/gi), m => parseAttributes(m[1]))
+      .find(item => !item["sparkle:deltaFrom"] && (!item["sparkle:os"] || /^(macos|osx)$/i.test(item["sparkle:os"])));
+    if (!attrs) continue;
     const url = attrs.url?.trim();
     if (!url) continue;
 
@@ -75,7 +63,8 @@ export function parseSparkleAppcast(xmlText) {
       extractTagText(bodyWithoutDeltas, "sparkle:version") ||
       "";
     const version = (shortVersion || buildVersion || "").trim();
-    const lengthRaw = attrs.length ? Number.parseInt(attrs.length, 10) : null;
+    if (!isStableVersion(version)) continue;
+    const lengthRaw = /^\d+$/.test(attrs.length) ? Number(attrs.length) : null;
 
     items.push({
       version,

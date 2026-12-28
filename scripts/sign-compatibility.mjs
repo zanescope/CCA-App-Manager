@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import crypto from "node:crypto";
+import { compareVersions, parseVersion } from "../mirror-kit/scripts/lib/client-version.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { isIP } from "node:net";
@@ -58,7 +59,7 @@ function validate(release, allowExpired = false) {
   check(Array.isArray(release.rules), "Expected a rules array");
   const seen = new Set();
   for (const rule of release.rules) {
-    keys(rule, ["app", "platform", "version", "asarSha256", "secondaryAsarSha256", "localization", "plugin", "verified", "pluginRevision", "minimumManagerVersion"]);
+    keys(rule, ["app", "platform", "version", "minVersion", "maxVersion", "asarSha256", "secondaryAsarSha256", "localization", "plugin", "verified", "pluginRevision", "minimumManagerVersion"]);
     check(apps.includes(rule.app), "Unknown client");
     check(rule.platform === undefined || ALLOWED_PLATFORMS.has(rule.platform), "Unknown platform");
     if (rule.secondaryAsarSha256 !== undefined) {
@@ -67,12 +68,14 @@ function validate(release, allowExpired = false) {
     }
     check(!rule.verified || !rule.platform?.startsWith("macos-") || rule.asarSha256,
       "A verified macOS rule requires the reviewed ASAR digest");
-    for (const field of ["version", "minimumManagerVersion"]) {
+    for (const field of ["version", "minimumManagerVersion", "minVersion", "maxVersion"]) {
       const v = rule[field];
       if (v === undefined) continue;
-      check(typeof v === "string" && v.length <= 64 && /^\d+(\.\d+){0,3}$/.test(v) &&
-        v.split(".").every(part => Number.isSafeInteger(Number(part))), "Invalid " + field);
+      check(typeof v === "string" && v === v.trim() && v.length <= 64 && parseVersion(v)?.nums.length <= 4, "Invalid " + field);
     }
+    check(!rule.version || (!rule.minVersion && !rule.maxVersion), "Use an exact version or a range");
+    if (rule.minVersion && rule.maxVersion)
+      check(compareVersions(rule.minVersion, rule.maxVersion) !== 1, "Reversed version range");
     if (rule.asarSha256 !== undefined) {
       check(typeof rule.asarSha256 === "string" && SHA256_RE.test(rule.asarSha256), "Invalid archive digest");
     }
@@ -81,7 +84,7 @@ function validate(release, allowExpired = false) {
     }
     check(!rule.verified || rule.version || rule.asarSha256, "A verified rule requires an exact version or SHA-256");
     check(rule.pluginRevision === undefined || positiveInt(rule.pluginRevision), "Invalid pluginRevision");
-    const selector = [rule.app, rule.platform, rule.version, rule.asarSha256?.toLowerCase(), rule.secondaryAsarSha256?.toLowerCase()].join("/");
+    const selector = [rule.app, rule.platform, rule.version, rule.minVersion, rule.maxVersion, rule.asarSha256?.toLowerCase(), rule.secondaryAsarSha256?.toLowerCase()].join("/");
     check(!seen.has(selector), "Duplicate rule for " + selector);
     seen.add(selector);
   }

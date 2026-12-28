@@ -51,6 +51,8 @@ export async function dispatchAllTargets(env, fetchImpl = globalThis.fetch) {
     const url = `https://api.github.com/repos/${target.repo}/actions/workflows/${encodeURIComponent(target.workflow)}/dispatches`;
     const resp = await fetchImpl(url, {
       method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(45_000),
       headers: {
         Accept: "application/vnd.github+json",
         Authorization: `Bearer ${token}`,
@@ -63,6 +65,7 @@ export async function dispatchAllTargets(env, fetchImpl = globalThis.fetch) {
         ...(Object.keys(target.inputs).length > 0 ? { inputs: target.inputs } : {}),
       }),
     });
+    await resp.body?.cancel?.().catch(() => {});
     results.push({
       repo: target.repo,
       workflow: target.workflow,

@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import crypto from "node:crypto";
+import { archiveEntry, DESKTOP_LIMIT, slotOf, stableHistory } from "./desktop-history.mjs";
+import { validateUpstreamUrl } from "./upstream-http.mjs";
 
 import { ALLOWED_APP_KINDS, ALLOWED_INSTALLER_KINDS, ALLOWED_PLATFORMS, SHA256_RE, catalogEntry, catalogSource, addReleaseHosts } from "./catalog-entry.mjs";
 export { ALLOWED_APP_KINDS, ALLOWED_INSTALLER_KINDS, ALLOWED_PLATFORMS, SHA256_RE, catalogEntry, catalogSource };
@@ -12,12 +14,9 @@ export { ALLOWED_APP_KINDS, ALLOWED_INSTALLER_KINDS, ALLOWED_PLATFORMS, SHA256_R
 export function normalizeBaseUrl(rawUrl) {
   const trimmed = String(rawUrl || "").trim();
   if (!trimmed) return null;
-  const parsed = new URL(trimmed);
-  if (parsed.protocol !== "https:") {
-    throw new Error(`Mirror base URL must use https://: ${trimmed}`);
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new Error(`Mirror base URL must not include credentials, query, or fragment: ${trimmed}`);
+  const parsed = validateUpstreamUrl(trimmed);
+  if (parsed.search || trimmed.includes("#")) {
+    throw new Error("Mirror base URL must not include query or fragment.");
   }
   return parsed.toString().replace(/\/+$/, "");
 }
@@ -42,11 +41,13 @@ export function extractHost(rawUrl) {
 
 export function computeCnS3RedirectHost({ cnS3Endpoint, cnS3Bucket, cnS3AddressingStyle = "virtual-host" }) {
   if (!cnS3Endpoint || !cnS3Bucket) return null;
-  const parsed = new URL(String(cnS3Endpoint).trim());
-  if (parsed.protocol !== "https:") {
-    throw new Error(`CN S3 endpoint must use https://: ${cnS3Endpoint}`);
-  }
+  const parsed = validateUpstreamUrl(cnS3Endpoint);
   const bucket = String(cnS3Bucket).trim();
+  if (!["path", "virtual-host"].includes(cnS3AddressingStyle) ||
+      !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) || bucket.includes("..") ||
+      parsed.search || parsed.port || parsed.hostname.includes(":")) {
+    throw new Error("Invalid CN S3 redirect configuration.");
+  }
   return cnS3AddressingStyle === "path" ? parsed.hostname.toLowerCase() : `${bucket}.${parsed.hostname.toLowerCase()}`;
 }
 
@@ -83,7 +84,12 @@ export function buildCatalogArtifacts({
   const redirectHosts = new Set();
   for (const h of extraAllowedRedirectHosts) {
     const trimmed = String(h || "").trim().toLowerCase();
-    if (trimmed) redirectHosts.add(trimmed);
+    if (!trimmed) continue;
+    if (!/^[a-z0-9.-]+$/.test(trimmed) || trimmed.includes("..") ||
+        validateUpstreamUrl("https://" + trimmed).hostname !== trimmed) {
+      throw new Error("Expected an exact public redirect host");
+    }
+    redirectHosts.add(trimmed);
   }
   const cnRedirectHost = computeCnS3RedirectHost({
     cnS3Endpoint,
@@ -95,31 +101,41 @@ export function buildCatalogArtifacts({
   }
 
   const seenSlots = new Set();
-  const seenDesktopPackages = new Set();
   const apps = [];
   const checksumRows = [];
-
-  const records = entries.flatMap(current => {
-    if (current.kind !== "desktop") return [current];
-    const archives = history[`${current.id}:${current.platform}`] ?? [];
-    const available = archives.filter(archive => {
-      if (archive.id !== current.id || archive.platform !== current.platform || archive.kind !== current.kind) {
-        throw new Error(`Unexpected history entry for ${current.id}:${current.platform}`);
+  const records = [];
+  const slots = new Map();
+  const desktopHistory = [];
+  for (const item of entries) {
+    if (item.kind !== "desktop") {
+      records.push(item);
+      continue;
+    }
+    const key = slotOf(item);
+    if (!slots.has(key)) slots.set(key, []);
+    slots.get(key).push(item);
+  }
+  for (const [key, active] of slots) {
+    const { id, platform } = active[0];
+    const available = (history[key] ?? []).filter(archive => {
+      if (archive.id !== id || archive.platform !== platform || archive.kind !== "desktop") {
+        throw new Error("Unexpected history entry for " + key);
       }
       return (cleanWorkerBase && archive.objectKey) || ((cleanGithubRepo || cleanGitcodeRepo) && archive.fileName);
     });
-    // Never attach a rolling /latest or temporary upstream URL to a historical version.
-    return [current, ...available.map(({ sources, upstreamUrl, ...archive }) => archive)];
-  });
+    const stable = stableHistory([...active, ...available.map(archiveEntry)]);
+    if (!stable.length) throw new Error("No stable desktop release for " + key);
+    if (stable.length < DESKTOP_LIMIT) {
+      desktopHistory.push({
+        id, platform, available: stable.length, limit: DESKTOP_LIMIT,
+        note: "此平台当前可用的不同稳定版本不足五个，已列出全部可用版本。",
+      });
+    }
+    records.push(...stable);
+  }
   for (const raw of records) {
     const appEntry = catalogEntry({ ...raw, sizeBytes: Number(raw.sizeBytes) }, seenSlots);
     const { id, version, platform, sha256, sources } = appEntry;
-    if (appEntry.kind === "desktop") {
-      // An older record may name this very MSIX by package version instead of release version.
-      const key = `${id}:${platform}:${sha256}`;
-      if (seenDesktopPackages.has(key)) continue;
-      seenDesktopPackages.add(key);
-    }
     const fileName = String(raw.fileName || "").trim();
     const objectKey = raw.objectKey ? sanitizeObjectKey(raw.objectKey) : null;
     const releaseTag = String(raw.releaseTag || `${id}-${version}`).trim();
@@ -129,7 +145,9 @@ export function buildCatalogArtifacts({
     // Explicit custom sources provided directly on the entry take priority if caller specifies them
     if (Array.isArray(raw.sources) && raw.sources.length > 0) {
       for (const [index, src] of raw.sources.entries()) {
-        sources.push(catalogSource(src, index, "mirror", id, redirectHosts));
+        const source = catalogSource(src, index, "mirror", id, redirectHosts);
+        validateUpstreamUrl(source.url);
+        sources.push(source);
       }
     } else {
       // Track 2: Self-hosted Cloudflare Worker geo-routed mirror (CN -> OSS/COS 302, global -> R2)
@@ -163,7 +181,7 @@ export function buildCatalogArtifacts({
       }
       // Optional direct official upstream fallback URL
       if (includeOfficialFallback && raw.upstreamUrl) {
-        const parsed = new URL(String(raw.upstreamUrl).trim());
+        const parsed = validateUpstreamUrl(raw.upstreamUrl, { allowTrustedDeliveryHttp: true });
         if (parsed.protocol === "https:") {
           sources.push({
             kind: "official",
@@ -186,14 +204,14 @@ export function buildCatalogArtifacts({
     checksumRows.push(`${sha256}  ${objectKey || fileName || `${id}-${version}-${platform}`}`);
   }
 
-  // Keep the active release first, then the snapshots in reverse sync order. Codex package
-  // and app versions use different build numbering, so a lexical version sort is incorrect.
+  // The stable sort retains the per-slot release order above.
   apps.sort((a, b) => a.id.localeCompare(b.id) || a.platform.localeCompare(b.platform));
   checksumRows.sort();
 
   const manifest = {
     schemaVersion: 1,
     publishedAt,
+    ...(desktopHistory.length ? { desktopHistory } : {}),
     ...(redirectHosts.size > 0 ? { allowedRedirectHosts: [...redirectHosts].sort() } : {}),
     apps,
   };

@@ -59,7 +59,7 @@ test("only an authenticated pinned predecessor can move to the default channel",
   // signing key, production envelope or network request is used by this test.
   for (const name of ["scripts/compatibility-identity.mjs", "scripts/pack-schema.mjs",
     "scripts/publish-compatibility.mjs", "scripts/sign-compatibility.mjs",
-    "mirror-kit/scripts/lib/catalog-entry.mjs", "compatibility/policy.json"]) {
+    "mirror-kit/scripts/lib/catalog-entry.mjs", "mirror-kit/scripts/lib/client-version.mjs", "compatibility/policy.json"]) {
     fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
     fs.copyFileSync(path.join(root, name), path.join(cwd, name));
   }
@@ -254,5 +254,59 @@ test("the current three-client regional pack snapshot stages and verifies offlin
   for (const { filename, sha256 } of JSON.parse(data).files) {
     const pack = fs.readFileSync(path.join(packs, filename));
     assert.equal(crypto.createHash("sha256").update(pack).digest("hex"), sha256);
+  }
+});
+
+test("signer uses client version precedence and closed non-overlapping selector syntax",async t=>{
+  const {cwd,run}=publisher(t);
+  const rules=[{app:"codex",minVersion:"1.0.0-beta",maxVersion:"1.0.0-rc.10",minimumManagerVersion:"1.1-rc.2",plugin:false}];
+  const verify=rules=>{
+    const payload={schemaVersion:1,flavorId:"fixture",revision:1,expiresAt:new Date(Date.now()+86400000).toISOString(),rules};
+    fs.writeFileSync(path.join(cwd,"release.json"),JSON.stringify(payload));
+    return run("sign","release.json","fixture-"+crypto.randomUUID()+".json");
+  };
+  const signed=verify(rules);
+  assert.equal(signed.status,0,signed.stderr);
+  for(const invalid of [{version:"1.1"},{minVersion:"1.0.0-rc.11"},{minVersion:"0.0.1.1.1"},{maxVersion:"1..2"},{verified:true}])
+    assert.notEqual(verify([{...rules[0], ...invalid}]).status,0);
+  const {compareVersions,isStableVersion}=await import("../mirror-kit/scripts/lib/client-version.mjs");
+  const cases=JSON.parse(fs.readFileSync(new URL("../tests/fixtures/client_versions.json",import.meta.url)));
+  for (const [a,b,order] of cases) assert.equal(compareVersions(a,b),order,a+" / "+b);
+  assert.equal(isStableVersion("2.1-rc.1"),false);
+  assert.equal(isStableVersion("v2.1+build-5"),true);
+});
+
+test("a disposable signed catalog pins five distinct stable releases per desktop and platform", async t => {
+  const {buildCatalogArtifacts}=await import("../mirror-kit/scripts/lib/catalog.mjs");
+  const {ALLOWED_PLATFORMS}=await import("../mirror-kit/scripts/lib/catalog-entry.mjs");
+  const {cwd, env, run}=publisher(t);
+  const entries=[];
+  for (const platform of ALLOWED_PLATFORMS) for (const app of apps) {
+    for (const version of ["3.0.6-beta.1","3.0.5","3.0.4","3.0.3","3.0.2","3.0.1","3.0.0"]) {
+      const id=app+"-desktop";
+      const fileName=[app,platform,version].join("-")+".zip";
+      entries.push({id,platform,version,fileName,kind:"desktop",installerKind:"native-installer",
+        sizeBytes:11,sha256:crypto.createHash("sha256").update(fileName).digest("hex")});
+    }
+  }
+  const {manifest,catalogJson,catalogSha256}=buildCatalogArtifacts({entries,githubRepo:"fixture/desktop"});
+  assert.equal(manifest.apps.length,ALLOWED_PLATFORMS.size*apps.length*5);
+  env.CCA_COMPATIBILITY_URL="https://fixtures.example.test/channel/compatibility.json";
+  fs.writeFileSync(path.join(cwd,"catalog.json"),catalogJson);
+  fs.writeFileSync(path.join(cwd,"input.json"),JSON.stringify({schemaVersion:1,flavorId:"test",revision:42,
+    rules:[{app:"codex",minVersion:"3.0.3-rc.1",maxVersion:"3.0.4",plugin:false}],
+    expiresAt:new Date(Date.now()+86400000).toISOString()}));
+  const stage=run("stage","input.json","output","--catalog","catalog.json");
+  assert.equal(stage.status,0,stage.stderr);
+  const check=run("verify","output/compatibility.json");
+  assert.equal(check.status,0,check.stderr);
+  const payload=JSON.parse(JSON.parse(fs.readFileSync(path.join(cwd,"output/compatibility.json"))).payload);
+  assert.equal(payload.catalogSha256,catalogSha256);
+  const staged=fs.readFileSync(path.join(cwd,"output/42/catalog.json"));
+  assert.equal(staged.toString(),catalogJson);
+  for (const platform of ALLOWED_PLATFORMS) for (const app of apps) {
+    const rows=JSON.parse(staged).apps.filter(e=>e.platform===platform && e.id===app+"-desktop");
+    assert.deepEqual(rows.map(e=>e.version),["3.0.5","3.0.4","3.0.3","3.0.2","3.0.1"]);
+    assert.equal(new Set(rows.map(e=>e.sha256)).size,5);
   }
 });

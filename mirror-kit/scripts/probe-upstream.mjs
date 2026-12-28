@@ -29,50 +29,13 @@ import { pathToFileURL } from "node:url";
 import { parseSparkleAppcast } from "./lib/sparkle.mjs";
 import { sanitizeObjectKey } from "./lib/catalog.mjs";
 import { checkCodexMsixDownload, resolveCodexMsix } from "./lib/codex-msix.mjs";
-import { isTrustedMsDeliveryHost, resolveMsStorePackageDownload } from "./lib/msstore.mjs";
+import { resolveMsStorePackageDownload } from "./lib/msstore.mjs";
+import { archiveEntry, DESKTOP_LIMIT, slotOf, stableHistory } from "./lib/desktop-history.mjs";
+import { compareVersions, isStableVersion } from "./lib/client-version.mjs";
+import { checkContentLength, closeResponse, fetchMetadata, IntegrityError, openUpstream, validateUpstreamUrl } from "./lib/upstream-http.mjs";
+export { validateUpstreamUrl };
 
-const MAX_METADATA_BYTES = 2 * 1024 * 1024;
-const MAX_REDIRECT_HOPS = 6;
-const DEFAULT_MAX_INSTALLER_BYTES = 2 * 1024 * 1024 * 1024;
-
-function isPrivateOrLoopbackHost(hostname) {
-  const lower = hostname.toLowerCase();
-  if (lower === "localhost" || lower === "::1" || lower.endsWith(".local") || lower.endsWith(".internal")) {
-    return true;
-  }
-  const ipv4 = lower.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-  }
-  return false;
-}
-
-export function validateUpstreamUrl(
-  rawUrl,
-  { allowLocalTest = false, allowTrustedDeliveryHttp = false } = {},
-) {
-  const parsed = new URL(String(rawUrl || "").trim());
-  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-  const allowedHttp =
-    parsed.protocol === "http:" &&
-    ((allowLocalTest && isLoopback) ||
-      (allowTrustedDeliveryHttp && isTrustedMsDeliveryHost(parsed.hostname)));
-  if (parsed.protocol !== "https:" && !allowedHttp) {
-    throw new Error(`Upstream URL must use https://: ${rawUrl}`);
-  }
-  if (!allowLocalTest && isPrivateOrLoopbackHost(parsed.hostname)) {
-    throw new Error(`Refusing private or loopback upstream host: ${parsed.hostname}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error(`Refusing credentials in upstream URL: ${parsed.origin}`);
-  }
-  return parsed;
-}
+const DEFAULT_MAX_INSTALLER_BYTES = 2 * 1024 ** 3;
 
 function getByDotPath(obj, dotPath) {
   if (!dotPath) return undefined;
@@ -172,24 +135,29 @@ export function parseElectronUpdaterYaml(yamlText) {
   return { version, files };
 }
 
-async function fetchBoundedText(urlStr, { fetchImpl = globalThis.fetch, allowLocalTest = false } = {}) {
-  const valid = validateUpstreamUrl(urlStr, { allowLocalTest });
-  const resp = await fetchImpl(valid.toString(), {
-    method: "GET",
-    redirect: "manual",
-    headers: { "User-Agent": "cca-mirror-prober/1.0" },
-  });
-  if (!resp.ok) {
-    throw new Error(`Metadata fetch failed (${resp.status}) for ${valid.origin}${valid.pathname}`);
-  }
-  const text = await resp.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_METADATA_BYTES) {
-    throw new Error(`Metadata response exceeded ${MAX_METADATA_BYTES} bytes.`);
-  }
-  return text;
+async function fetchBoundedText(url, options) {
+  return (await fetchMetadata(url, options)).text;
 }
 
-export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.fetch, allowLocalTest = false } = {}) {
+async function sparkleCandidates(target, options) {
+  const feed = await fetchMetadata(target.appcastUrl, options);
+  const items = parseSparkleAppcast(feed.text);
+  const releases = [];
+  for (const item of items) {
+    if (releases.some(other => compareVersions(other.version, item.version) === 0)) continue;
+    const url = validateUpstreamUrl(new URL(item.url, feed.url), options).href;
+    releases.push({
+      url, version: item.version, expectedSizeBytes: item.length, expectedSha256: null,
+      etag: item.edSignature, releaseNotesUrl: item.releaseNotesUrl || target.releaseNotesUrl || null,
+    });
+    // Bound even a feed consisting entirely of duplicate binaries.
+    if (releases.length === DESKTOP_LIMIT * 4) break;
+  }
+  if (!releases.length) throw new Error("Sparkle appcast contained zero stable full installers for " + target.id);
+  return releases;
+}
+
+export async function resolveUpstreamCandidate(target, { fetchImpl, allowLocalTest = false } = {}) {
   const strategy = target.strategy;
 
   if (strategy === "codex-msix") {
@@ -197,33 +165,14 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
   }
 
   if (strategy === "http-redirect") {
-    let current = validateUpstreamUrl(target.probeUrl, { allowLocalTest }).toString();
-    let finalResp = null;
-    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-      // Initial redirect endpoints (such as Anthropic's latest/redirect) may reject HEAD with 405,
-      // while the resolved CDN asset URL should always be probed via HEAD to avoid downloading twice.
-      const method = hop === 0 ? target.probeMethod || "GET" : "HEAD";
-      const resp = await fetchImpl(current, {
-        method,
-        redirect: "manual",
-        headers: { "User-Agent": "cca-mirror-prober/1.0" },
-      });
-      if (resp.status >= 300 && resp.status < 400) {
-        const location = resp.headers.get("location");
-        await resp.body?.cancel?.().catch(() => {});
-        if (!location) throw new Error(`Redirect response ${resp.status} missing Location header.`);
-        current = validateUpstreamUrl(new URL(location, current).toString(), { allowLocalTest }).toString();
-        continue;
-      }
-      if (!resp.ok) {
-        await resp.body?.cancel?.().catch(() => {});
-        throw new Error(`Upstream probe returned HTTP ${resp.status} for ${target.id}`);
-      }
-      await resp.body?.cancel?.().catch(() => {});
-      finalResp = resp;
-      break;
-    }
-    if (!finalResp) throw new Error(`Too many redirects probing ${target.id}`);
+    // Some initial redirect endpoints reject HEAD. Subsequent probes must
+    // still use HEAD so the installer body is downloaded only once.
+    const method = target.probeMethod || "GET";
+    if (!["GET", "HEAD"].includes(method)) throw new Error("Invalid upstream probe method");
+    const { url: current, response: finalResp } = await openUpstream(target.probeUrl, {
+      fetchImpl, allowLocalTest, method, headAfterRedirect: true,
+    });
+    await closeResponse(finalResp);
 
     const disposition = finalResp.headers.get("content-disposition") || "";
     const version =
@@ -232,7 +181,7 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
       target.fallbackVersion ||
       null;
     if (!version) {
-      throw new Error(`Could not extract version from resolved URL for ${target.id}: ${current}`);
+      throw new Error("Could not extract version from resolved URL for " + target.id);
     }
     const contentLength = Number.parseInt(finalResp.headers.get("content-length") || "", 10);
     return {
@@ -246,31 +195,17 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
   }
 
   if (strategy === "sparkle-appcast") {
-    const xml = await fetchBoundedText(target.appcastUrl, { fetchImpl, allowLocalTest });
-    const items = parseSparkleAppcast(xml);
-    if (items.length === 0) {
-      throw new Error(`Sparkle appcast contained zero downloadable items for ${target.id}`);
-    }
-    const newest = items[0];
-    const validUrl = validateUpstreamUrl(newest.url, { allowLocalTest }).toString();
-    if (!newest.version) {
-      throw new Error(`Sparkle item missing version for ${target.id}`);
-    }
-    return {
-      url: validUrl,
-      version: newest.version,
-      expectedSizeBytes: newest.length,
-      expectedSha256: null,
-      etag: newest.edSignature || null,
-      releaseNotesUrl: newest.releaseNotesUrl || target.releaseNotesUrl || null,
-    };
+    return (await sparkleCandidates(target, { fetchImpl, allowLocalTest }))[0];
   }
 
   if (strategy === "msstore") {
     const productId = target.productId || target.systemProductId;
+    const architecture = /^windows-(x64|arm64)$/.exec(target.platform)?.[1];
+    if (!architecture || (target.architecture && target.architecture.toLowerCase() !== architecture)) {
+      throw new IntegrityError("Microsoft Store architecture does not match target platform");
+    }
     const resolved = await resolveMsStorePackageDownload({
-      productId,
-      architecture: target.architecture || (String(target.platform || "").includes("arm64") ? "arm64" : "x64"),
+      productId, architecture,
       market: target.market || "US",
       languages: target.languages || "en-us",
       fetchImpl,
@@ -299,6 +234,8 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
       expectedSha512: null,
       expectedSha1Base64: resolved.expectedSha1Base64,
       allowTrustedDeliveryHttp: resolved.allowTrustedDeliveryHttp,
+      deliveryOnly: true,
+      msixPackageVersion: resolved.packageVersion,
       etag: resolved.packageFullName,
       releaseNotesUrl: target.releaseNotesUrl || null,
     };
@@ -319,12 +256,8 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
     // `buildVersionPath`, refuse to stamp the newer feed version onto the stale binary.
     if (!target.urlPath && target.staticUrl) {
       try {
-        const headResp = await fetchImpl(validUrl, {
-          method: "HEAD",
-          redirect: "manual",
-          headers: { "User-Agent": "cca-mirror-prober/1.0" },
-        });
-        await headResp.body?.cancel?.().catch(() => {});
+        const { response: headResp } = await openUpstream(validUrl, { fetchImpl, allowLocalTest, method: "HEAD" });
+        await closeResponse(headResp);
         const blobPkgVer = headResp.headers?.get?.("x-ms-meta-package_version")?.trim();
         const feedBuildVer = target.buildVersionPath
           ? String(getByDotPath(json, target.buildVersionPath) || "").trim()
@@ -350,8 +283,8 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
   }
 
   if (strategy === "electron-updater-yml") {
-    const rawText = await fetchBoundedText(target.feedUrl, { fetchImpl, allowLocalTest });
-    const parsed = parseElectronUpdaterYaml(rawText);
+    const { text, url } = await fetchMetadata(target.feedUrl, { fetchImpl, allowLocalTest });
+    const parsed = parseElectronUpdaterYaml(text);
     if (!parsed.version || parsed.files.length === 0) {
       throw new Error(`electron-updater YAML missing version or files for ${target.id}`);
     }
@@ -360,7 +293,7 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
     if (!chosen || !chosen.url) {
       throw new Error(`electron-updater YAML had no matching file for ${target.id}`);
     }
-    const resolvedUrl = new URL(chosen.url, target.feedUrl).toString();
+    const resolvedUrl = new URL(chosen.url, url).toString();
     const validUrl = validateUpstreamUrl(resolvedUrl, { allowLocalTest }).toString();
     return {
       url: validUrl,
@@ -391,95 +324,60 @@ export async function resolveUpstreamCandidate(target, { fetchImpl = globalThis.
   throw new Error(`Unsupported probe strategy '${strategy}' for target ${target.id}`);
 }
 
-export async function downloadAndHashFile(
-  urlStr,
-  destPath,
-  {
-    fetchImpl = globalThis.fetch,
-    allowLocalTest = false,
-    allowTrustedDeliveryHttp = false,
-    maxBytes = DEFAULT_MAX_INSTALLER_BYTES,
-    msix,
-    validate,
-  } = {},
-) {
-  let current = validateUpstreamUrl(urlStr, { allowLocalTest, allowTrustedDeliveryHttp }).toString();
-  let resp = null;
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-    const candidate = await fetchImpl(current, {
-      method: "GET",
-      redirect: msix ? "error" : "manual",
-      headers: { "User-Agent": "cca-mirror-prober/1.0", ...(msix ? { "If-Match": msix.etag } : {}) },
-    });
-    if (msix) {
-      try {
-        checkCodexMsixDownload(candidate, msix);
-      } catch (error) {
-        await candidate.body?.cancel?.().catch(() => {});
-        throw error;
-      }
-    }
-    if (candidate.status >= 300 && candidate.status < 400) {
-      const location = candidate.headers.get("location");
-      if (!location) throw new Error(`Download redirect ${candidate.status} missing Location header.`);
-      current = validateUpstreamUrl(new URL(location, current).toString(), {
-        allowLocalTest,
-        allowTrustedDeliveryHttp,
-      }).toString();
-      continue;
-    }
-    if (!candidate.ok || !candidate.body) {
-      throw new Error(`Upstream download failed with HTTP ${candidate.status}`);
-    }
-    resp = candidate;
-    break;
+export async function downloadAndHashFile(url, destPath, {
+  fetchImpl, allowLocalTest = false, allowTrustedDeliveryHttp = false, deliveryOnly = false,
+  maxBytes = DEFAULT_MAX_INSTALLER_BYTES, msix, validate,
+} = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > DEFAULT_MAX_INSTALLER_BYTES) {
+    throw new Error("Invalid maxBytes ceiling");
   }
-  if (!resp) throw new Error("Too many redirects while downloading upstream installer.");
-
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tempPath = `${destPath}.part`;
+  const signal = AbortSignal.timeout(15 * 60_000);
+  const { response, url: finalUrl } = await openUpstream(url, {
+    fetchImpl, allowLocalTest, allowTrustedDeliveryHttp, signal,
+    deliveryOnly: deliveryOnly || allowTrustedDeliveryHttp,
+    redirect: msix ? "error" : "manual",
+    headers: msix ? { "If-Match": msix.etag } : {},
+  });
+  const tempPath = destPath + "." + crypto.randomUUID() + ".part";
   const hasher256 = crypto.createHash("sha256");
   const hasher512 = crypto.createHash("sha512");
   const hasher1 = crypto.createHash("sha1");
   let sizeBytes = 0;
-
   try {
-    const nodeStream = Readable.fromWeb(resp.body);
-    const out = fs.createWriteStream(tempPath);
-    nodeStream.on("data", (chunk) => {
-      sizeBytes += chunk.length;
-      if (sizeBytes > maxBytes) {
-        nodeStream.destroy(new Error(`Upstream installer exceeded maxBytes ceiling (${maxBytes}).`));
-        return;
+    if (msix) checkCodexMsixDownload(response, msix);
+    checkContentLength(response, maxBytes);
+    if (!response.body) throw new Error("Missing upstream installer body");
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    await pipeline(Readable.fromWeb(response.body), async function* (source) {
+      for await (const chunk of source) {
+        sizeBytes += chunk.byteLength;
+        if (sizeBytes > maxBytes) throw new Error("Upstream installer exceeded maxBytes ceiling");
+        hasher256.update(chunk);
+        hasher512.update(chunk);
+        hasher1.update(chunk);
+        yield chunk;
       }
-      hasher256.update(chunk);
-      hasher512.update(chunk);
-      hasher1.update(chunk);
-    });
-    await pipeline(nodeStream, out);
+    }, fs.createWriteStream(tempPath, { flags: "wx" }), { signal });
+    const declared = response.headers.get("content-length");
+    if (!sizeBytes || (declared !== null && Number(declared) !== sizeBytes)) {
+      throw new IntegrityError("Truncated or empty upstream installer");
+    }
     const downloaded = {
-      finalUrl: current,
-      sizeBytes,
-      sha256: hasher256.digest("hex"),
-      sha512Base64: hasher512.digest("base64"),
-      sha1Base64: hasher1.digest("base64"),
+      finalUrl, sizeBytes, sha256: hasher256.digest("hex"),
+      sha512Base64: hasher512.digest("base64"), sha1Base64: hasher1.digest("base64"),
     };
-    validate?.(downloaded);
+    await validate?.(downloaded);
     fs.renameSync(tempPath, destPath);
     return downloaded;
-  } catch (err) {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // ignore cleanup errors
-    }
-    throw err;
+  } finally {
+    await closeResponse(response);
+    fs.rmSync(tempPath, { force: true });
   }
 }
 
 function validateDownload(downloaded, candidate, slotKey, published) {
   if (candidate.expectedSizeBytes && downloaded.sizeBytes !== candidate.expectedSizeBytes) {
-    throw new Error(`Size mismatch for ${slotKey}: expected ${candidate.expectedSizeBytes}, got ${downloaded.sizeBytes}`);
+    throw new IntegrityError(`Size mismatch for ${slotKey}: expected ${candidate.expectedSizeBytes}, got ${downloaded.sizeBytes}`);
   }
   for (const [algorithm, actual, expected] of [
     ["SHA-256", downloaded.sha256, candidate.expectedSha256],
@@ -487,11 +385,11 @@ function validateDownload(downloaded, candidate, slotKey, published) {
     ["SHA-1", downloaded.sha1Base64, candidate.expectedSha1Base64],
   ]) {
     if (expected && actual !== expected) {
-      throw new Error(`${algorithm} mismatch for ${slotKey}: expected ${expected}, got ${actual}`);
+      throw new IntegrityError(`${algorithm} mismatch for ${slotKey}: expected ${expected}, got ${actual}`);
     }
   }
   if (published && published.sha256.toLowerCase() !== downloaded.sha256) {
-    throw new Error(`Refusing to overwrite published desktop installer ${slotKey} ${candidate.version} with different bytes.`);
+    throw new IntegrityError(`Refusing to overwrite published desktop installer ${slotKey} ${candidate.version} with different bytes.`);
   }
 }
 
@@ -510,139 +408,150 @@ export function buildCanonicalArtifactNames(target, version, upstreamUrl) {
   return { fileName, objectKey, releaseTag };
 }
 
+function matchesCandidate(entry, candidate, appcast) {
+  return entry.version === candidate.version &&
+    (appcast ? (!candidate.etag || entry.sparkleSignature === candidate.etag) : entry.upstreamUrl === candidate.url) &&
+    (!candidate.msix || (entry.msixPackageVersion === candidate.msix.packageVersion && entry.etag === candidate.msix.etag)) &&
+    (!candidate.expectedSizeBytes || entry.sizeBytes === candidate.expectedSizeBytes) &&
+    (!candidate.expectedSha256 || entry.sha256 === candidate.expectedSha256);
+}
+
+async function syncCandidate(target, candidate, snapshots, { dryRun, outDir, maxBytes, fetchImpl, allowLocalTest }) {
+  const slotKey = slotOf(target);
+  const { fileName, objectKey, releaseTag } = buildCanonicalArtifactNames(target, candidate.version, candidate.url);
+  const fields = {
+    id: target.id, kind: target.kind, platform: target.platform, version: candidate.version,
+    installerKind: target.installerKind, fileName, objectKey, releaseTag,
+  };
+  if (dryRun) return { ...fields, upstreamUrl: candidate.url, dryRun: true };
+  const localPath = path.join(outDir, ...objectKey.split("/"));
+  const published = snapshots.find(entry => entry.version === candidate.version || entry.objectKey === objectKey);
+  if (candidate.allowTrustedDeliveryHttp && !candidate.expectedSha256 && !candidate.expectedSha1Base64) {
+    throw new IntegrityError("Refusing unverified HTTP delivery download without digest for " + slotKey);
+  }
+  const downloaded = await downloadAndHashFile(candidate.url, localPath, {
+    fetchImpl, allowLocalTest, maxBytes, msix: candidate.msix,
+    allowTrustedDeliveryHttp: candidate.allowTrustedDeliveryHttp, deliveryOnly: candidate.deliveryOnly,
+    validate: result => validateDownload(result, candidate, slotKey, published),
+  });
+  return {
+    ...fields, localPath, sizeBytes: downloaded.sizeBytes, sha256: downloaded.sha256,
+    upstreamUrl: downloaded.finalUrl,
+    ...(candidate.msix ? { msixPackageVersion: candidate.msix.packageVersion, etag: candidate.msix.etag } : {}),
+    ...(candidate.msixPackageVersion ? { msixPackageVersion: candidate.msixPackageVersion } : {}),
+    ...(target.strategy === "sparkle-appcast" && candidate.etag ? { sparkleSignature: candidate.etag } : {}),
+    ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
+    ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
+    ...(target.binaryName ? { binaryName: target.binaryName } : {}),
+    ...(target.id === "claude-code-runtime" && target.claudeCodeRelease
+      ? { claudeCodeRelease: target.claudeCodeRelease } : {}),
+    syncedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+  };
+}
+
 export async function runProbeCycle({
-  config,
-  previousState = { entries: {} },
-  outDir,
-  dryRun = false,
-  filterId = "",
-  filterPlatform = "",
-  fetchImpl = globalThis.fetch,
-  allowLocalTest = false,
+  config, previousState = { entries: {} }, outDir, dryRun = false, filterId = "", filterPlatform = "",
+  fetchImpl, allowLocalTest = false,
 }) {
-  const nextEntries = { ...(previousState?.entries || {}) };
+  const entries = { ...(previousState?.entries || {}) };
   const history = { ...(previousState?.history || {}) };
-  const limit = config.desktopVersionLimit ?? 5;
-  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("desktopVersionLimit must be a positive integer.");
+  const limit = config.desktopVersionLimit ?? DESKTOP_LIMIT;
+  const maxBytes = config.maxInstallerBytes ?? DEFAULT_MAX_INSTALLER_BYTES;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > DESKTOP_LIMIT) {
+    throw new Error("desktopVersionLimit must be an integer between 1 and 5.");
+  }
   const changed = [];
   const unchanged = [];
   const skipped = [];
-
+  const failed = [];
+  const failures = [];
+  const options = { dryRun, outDir, maxBytes, fetchImpl, allowLocalTest };
   for (const target of config.targets || []) {
+    const { id, platform } = target;
     if (target.enabled === false) {
-      skipped.push({ id: target.id, platform: target.platform, reason: "disabled" });
+      skipped.push({ id, platform, reason: "disabled" });
       continue;
     }
-    if (filterId && target.id !== filterId) {
-      continue;
+    if ((filterId && id !== filterId) || (filterPlatform && platform !== filterPlatform)) continue;
+    const slotKey = slotOf(target);
+    const prev = entries[slotKey];
+    const desktop = target.kind === "desktop";
+    const appcast = desktop && target.strategy === "sparkle-appcast";
+    const snapshots = desktop ? [prev, ...(history[slotKey] ?? [])].filter(Boolean) : [];
+    const updates = [];
+    try {
+      const candidates = appcast ? await sparkleCandidates(target, options) : [await resolveUpstreamCandidate(target, options)];
+      for (const candidate of candidates) {
+        if (desktop && !isStableVersion(candidate.version)) {
+          skipped.push({ id, platform, reason: "not-stable" });
+          continue;
+        }
+        if (appcast) {
+          const best = stableHistory([...updates, ...snapshots], limit);
+          if (best.length === limit && compareVersions(candidate.version, best.at(-1).version) < 0) break;
+        }
+        // A temporary feed outage must not relabel a previously identified package.
+        if (candidate.msix && candidate.version === candidate.msix.packageVersion &&
+            prev?.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag) {
+          candidate.version = prev.version;
+        }
+        const known = (appcast ? snapshots : [prev]).find(item => item && matchesCandidate(item, candidate, appcast));
+        if (known) {
+          unchanged.push({ slotKey, version: known.version, sha256: known.sha256 });
+          continue;
+        }
+        let update;
+        try {
+          update = await syncCandidate(target, candidate, snapshots, options);
+        } catch (error) {
+          // A revoked old URL must not invalidate the newest package. Never
+          // downgrade the active slot on a failed probe of the newest item.
+          if (!appcast || candidate === candidates[0] || ![404, 410].includes(error.status)) throw error;
+          failed.push({ slotKey, version: candidate.version, reason: "archive-unavailable" });
+          continue;
+        }
+        if (dryRun) {
+          changed.push({ slotKey, ...update });
+          if (appcast && changed.filter(item => item.slotKey === slotKey).length === limit) break;
+          continue;
+        }
+        // A bootstrapper may carry different labels. Only a verified MSIX
+        // package number can independently attest a change in release label.
+        if (!candidate.msix && [...updates, ...snapshots].some(item =>
+          item.version !== candidate.version && item.sha256.toLowerCase() === update.sha256)) {
+          skipped.push({ id, platform, reason: "unchanged-package-different-version" });
+          continue;
+        }
+        updates.push(update);
+      }
+      if (!updates.length) continue;
+      const records = updates.map(({ localPath, ...record }) => record);
+      const ranked = appcast ? stableHistory([...records, ...snapshots], limit) : records;
+      const current = ranked[0];
+      if (desktop && (snapshots.length || ranked.length > 1)) {
+        const rest = appcast ? ranked.slice(1) : stableHistory(snapshots.filter(entry =>
+          compareVersions(entry.version, current.version) !== 0 && entry.sha256.toLowerCase() !== current.sha256
+        ), limit - 1);
+        history[slotKey] = rest.map(archiveEntry);
+      }
+      entries[slotKey] = current;
+      for (const item of updates) changed.push({ slotKey, ...item });
+    } catch (error) {
+      failures.push(error);
+      failed.push({ slotKey, reason: error instanceof IntegrityError ? "integrity" : "upstream-unavailable" });
     }
-    if (filterPlatform && target.platform !== filterPlatform) {
-      continue;
-    }
-
-    const slotKey = `${target.id}:${target.platform}`;
-    const prev = nextEntries[slotKey];
-    const snapshots = target.kind === "desktop" ? [prev, ...(history[slotKey] || [])].filter(Boolean) : [];
-    const candidate = await resolveUpstreamCandidate(target, { fetchImpl, allowLocalTest });
-    // Keep an established release label when the optional feed is temporarily ahead or offline.
-    if (candidate.msix && candidate.version === candidate.msix.packageVersion &&
-        prev?.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag) {
-      candidate.version = prev.version;
-    }
-
-    const alreadySynced =
-      prev &&
-      prev.version === candidate.version &&
-      prev.upstreamUrl === candidate.url &&
-      (!candidate.msix || (prev.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag)) &&
-      (!candidate.expectedSizeBytes || prev.sizeBytes === candidate.expectedSizeBytes) &&
-      (!candidate.expectedSha256 || prev.sha256 === candidate.expectedSha256);
-
-    if (alreadySynced) {
-      unchanged.push({ slotKey, version: candidate.version, sha256: prev.sha256 });
-      continue;
-    }
-
-    const { fileName, objectKey, releaseTag } = buildCanonicalArtifactNames(target, candidate.version, candidate.url);
-    if (dryRun) {
-      changed.push({
-        slotKey,
-        id: target.id,
-        platform: target.platform,
-        version: candidate.version,
-        upstreamUrl: candidate.url,
-        fileName,
-        objectKey,
-        releaseTag,
-        dryRun: true,
-      });
-      continue;
-    }
-
-    const localPath = path.join(outDir, ...objectKey.split("/"));
-    const published = snapshots.find(entry => entry.version === candidate.version || entry.objectKey === objectKey);
-    const requireDigest = Boolean(candidate.allowTrustedDeliveryHttp);
-    if (requireDigest && !candidate.expectedSha256 && !candidate.expectedSha1Base64) {
-      throw new Error(`Refusing unverified HTTP delivery download without digest for ${slotKey}`);
-    }
-    const downloaded = await downloadAndHashFile(candidate.url, localPath, {
-      fetchImpl,
-      allowLocalTest,
-      allowTrustedDeliveryHttp: Boolean(candidate.allowTrustedDeliveryHttp),
-      maxBytes: config.maxInstallerBytes || DEFAULT_MAX_INSTALLER_BYTES,
-      msix: candidate.msix,
-      validate: result => validateDownload(result, candidate, slotKey, published),
-    });
-    // A rolling URL may lag its feed or serve one bootstrapper for multiple releases.
-    // Keep the known version unless the MSIX metadata independently identifies the build.
-    if (!candidate.msix && snapshots.some(entry =>
-      entry.version !== candidate.version && entry.sha256.toLowerCase() === downloaded.sha256
-    )) {
-      skipped.push({ id: target.id, platform: target.platform, reason: "unchanged-package-different-version" });
-      continue;
-    }
-
-    const stateRecord = {
-      id: target.id,
-      kind: target.kind,
-      platform: target.platform,
-      version: candidate.version,
-      installerKind: target.installerKind,
-      sizeBytes: downloaded.sizeBytes,
-      sha256: downloaded.sha256,
-      fileName,
-      objectKey,
-      releaseTag,
-      upstreamUrl: downloaded.finalUrl,
-      ...(candidate.msix ? { msixPackageVersion: candidate.msix.packageVersion, etag: candidate.msix.etag } : {}),
-      ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
-      ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
-      ...(target.binaryName ? { binaryName: target.binaryName } : {}),
-      ...(target.id === "claude-code-runtime" && target.claudeCodeRelease
-        ? { claudeCodeRelease: target.claudeCodeRelease } : {}),
-      syncedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-    };
-    if (snapshots.length > 0) {
-      // A rolling upstream URL can now serve a different package. Retain only immutable mirror locations.
-      history[slotKey] = snapshots
-        .filter(entry => entry.version !== stateRecord.version && entry.sha256.toLowerCase() !== stateRecord.sha256)
-        .slice(0, limit - 1)
-        .map(({ upstreamUrl, sources, ...archive }) => archive);
-    }
-    nextEntries[slotKey] = stateRecord;
-    changed.push({ slotKey, ...stateRecord, localPath });
   }
 
+  // Report transient per-target failures without discarding independent
+  // successes. Broken package identity or immutable history still fails CI.
+  const integrity = failures.find(error => error instanceof IntegrityError);
+  if (integrity) throw integrity;
+  if (failures.length && !changed.length && !unchanged.length) throw failures[0];
   return {
     state: {
-      schemaVersion: 1,
-      updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-      entries: nextEntries,
-      history,
+      schemaVersion: 1, updatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"), entries, history,
     },
-    changed,
-    unchanged,
-    skipped,
+    changed, unchanged, skipped, failed,
   };
 }
 
@@ -699,6 +608,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
         changedCount: result.changed.length,
         unchangedCount: result.unchanged.length,
         skippedCount: result.skipped.length,
+        failedCount: result.failed.length,
+        failed: result.failed,
         changed: result.changed,
       },
       null,

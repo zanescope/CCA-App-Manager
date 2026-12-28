@@ -2,6 +2,8 @@
 // OpenAI publishes a rolling, Store-signed offline MSIX for each Windows architecture.
 // The update feed and the CDN can legitimately be on different builds.
 
+import { closeResponse, IntegrityError, openUpstream } from "./upstream-http.mjs";
+
 function packageMetadata(response, architecture) {
   const header = name => response.headers.get(name)?.trim();
   const packageVersion = header("x-ms-meta-package_version");
@@ -13,7 +15,7 @@ function packageMetadata(response, architecture) {
       !/^\d+(?:\.\d+){3}$/.test(packageVersion ?? "") ||
       !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
       !/^"[^"]+"$/.test(etag ?? "")) {
-    throw new Error(`Invalid Codex offline MSIX metadata for ${architecture} (HTTP ${response.status})`);
+    throw new IntegrityError(`Invalid Codex offline MSIX metadata for ${architecture} (HTTP ${response.status})`);
   }
   return { architecture, packageVersion, sizeBytes, etag };
 }
@@ -24,12 +26,9 @@ export async function resolveCodexMsix(target, fetchImpl, readVersionFeed) {
       target.url !== `https://persistent.oaistatic.com/codex-app-prod/ChatGPT-${architecture}.msix`) {
     throw new Error("Expected the official Codex offline MSIX URL for the selected Windows platform.");
   }
-  const head = await fetchImpl(target.url, {
-    method: "HEAD",
-    redirect: "error",
-    headers: { "User-Agent": "cca-mirror-prober/1.0" },
-  });
-  const msix = packageMetadata(head, architecture);
+  const { response } = await openUpstream(target.url, { fetchImpl, method: "HEAD", redirect: "error" });
+  await closeResponse(response);
+  const msix = packageMetadata(response, architecture);
   let version = msix.packageVersion;
   if (target.versionFeedUrl) {
     try {
@@ -49,6 +48,6 @@ export function checkCodexMsixDownload(response, expected) {
   const actual = packageMetadata(response, expected.architecture);
   if (actual.etag !== expected.etag || actual.packageVersion !== expected.packageVersion ||
       actual.sizeBytes !== expected.sizeBytes) {
-    throw new Error("Codex offline MSIX changed during download. Retry the probe.");
+    throw new IntegrityError("Codex offline MSIX changed during download. Retry the probe.");
   }
 }

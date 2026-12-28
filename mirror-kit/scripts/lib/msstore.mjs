@@ -4,6 +4,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { compareVersions } from "./client-version.mjs";
+import { fetchMetadata, isTrustedMsDeliveryHost, validateUpstreamUrl } from "./upstream-http.mjs";
+export { isTrustedMsDeliveryHost };
+
 const DISPLAY_CATALOG_BASE = "https://displaycatalog.mp.microsoft.com/v7.0/products";
 const FE3_ENDPOINT = "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx";
 const FE3_SECURED_ENDPOINT = "https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx/secured";
@@ -27,10 +31,6 @@ function escapeXml(text) {
     .replace(/'/g, "&apos;");
 }
 
-export function isTrustedMsDeliveryHost(hostname) {
-  const lower = String(hostname || "").toLowerCase();
-  return lower === "dl.delivery.mp.microsoft.com" || lower.endsWith(".dl.delivery.mp.microsoft.com");
-}
 
 export function parsePackageFullNameVersion(packageFullName) {
   // Format: <Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>
@@ -67,22 +67,11 @@ function buildSoapEnvelope({ action, to, messageId, created, expires, body }) {
 
 async function postSoap(url, action, messageId, body, { created, expires, fetchImpl }) {
   const envelope = buildSoapEnvelope({ action, to: url, messageId, created, expires, body });
-  const resp = await fetchImpl(url, {
-    method: "POST",
-    redirect: "manual",
-    headers: {
-      "Content-Type": "application/soap+xml; charset=utf-8",
-      "User-Agent": "cca-mirror-prober/1.0",
-    },
+  const { text } = await fetchMetadata(url, {
+    limit: MAX_XML_BYTES, fetchImpl, method: "POST", redirect: "error",
+    headers: { "Content-Type": "application/soap+xml; charset=utf-8" },
     body: envelope,
   });
-  if (!resp.ok) {
-    throw new Error(`FE3 SOAP request failed (${resp.status}) for ${action}`);
-  }
-  const text = await resp.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_XML_BYTES) {
-    throw new Error(`FE3 SOAP response exceeded ${MAX_XML_BYTES} bytes.`);
-  }
   return text;
 }
 
@@ -115,7 +104,7 @@ export function parseFe3SyncUpdates(rawXml) {
     const sizeRaw = extractXmlAttr(attrs, "Size");
     const identifier = extractXmlAttr(attrs, "InstallerSpecificIdentifier");
     if (!fileName || !digest) continue;
-    const sizeBytes = Number.parseInt(sizeRaw || "", 10);
+    const sizeBytes = /^\d+$/.test(sizeRaw) ? Number(sizeRaw) : null;
     let sha256Hex = null;
     if (digestAlgorithm.toUpperCase() === "SHA256") {
       sha256Hex = Buffer.from(digest, "base64").toString("hex");
@@ -158,35 +147,34 @@ export async function fetchDisplayCatalogPackage({
   architecture = "x64",
   market = "US",
   languages = "en-us",
-  fetchImpl = globalThis.fetch,
+  fetchImpl,
 }) {
   const cleanId = String(productId || "").trim().toUpperCase();
   if (!/^[A-Z0-9]{12}$/.test(cleanId)) {
     throw new Error(`Invalid Microsoft Store productId: ${productId}`);
   }
   const url = `${DISPLAY_CATALOG_BASE}?bigIds=${encodeURIComponent(cleanId)}&market=${encodeURIComponent(market)}&languages=${encodeURIComponent(languages)}&MS-CV=DGU1mcuYo0WMMp+F.1`;
-  const resp = await fetchImpl(url, {
-    method: "GET",
-    redirect: "manual",
-    headers: { "User-Agent": "cca-mirror-prober/1.0" },
-  });
-  if (!resp.ok) {
-    throw new Error(`DisplayCatalog fetch failed (${resp.status}) for ${cleanId}`);
+  const wantArch = String(architecture).toLowerCase();
+  if (!["arm64", "x64"].includes(wantArch)) throw new Error("Invalid Microsoft Store architecture");
+  const { text } = await fetchMetadata(url, { limit: MAX_XML_BYTES, fetchImpl, redirect: "error" });
+  const products = JSON.parse(text)?.Products ?? [];
+  const product = products.find(item => String(item.ProductId).toUpperCase() === cleanId)
+    ?? (products.length === 1 && !products[0].ProductId ? products[0] : null);
+  const matching = [];
+  for (const { Sku: sku } of product?.DisplaySkuAvailabilities ?? []) {
+    for (const pkg of sku?.Properties?.Packages ?? []) {
+      const arches = (pkg.Architectures ?? []).map(a => String(a).toLowerCase());
+      const arch = pkg.PackageFullName?.split("_")[2]?.toLowerCase();
+      const format = String(pkg.PackageFormat || "msix");
+      if (!/^(msix|appx)(bundle)?$/i.test(format) || !parsePackageFullNameVersion(pkg.PackageFullName)) continue;
+      if (arch !== wantArch && arch !== "neutral") continue;
+      if (!arches.includes(wantArch) && !arches.includes("neutral")) continue;
+      matching.push({ pkg, sku, exact: arch === wantArch, msix: /^msix/i.test(format) });
+    }
   }
-  const data = await resp.json();
-  const product = data?.Products?.[0];
-  const sku = product?.DisplaySkuAvailabilities?.[0]?.Sku;
-  const packages = sku?.Properties?.Packages || [];
-  const wantArch = String(architecture || "x64").toLowerCase();
-
-  const matching = packages.filter((pkg) => {
-    const arches = (pkg.Architectures || []).map((a) => String(a).toLowerCase());
-    return arches.includes(wantArch) || arches.includes("neutral");
-  });
-  const chosen =
-    matching.find((p) => /^msix/i.test(String(p.PackageFormat || ""))) ||
-    matching[0] ||
-    null;
+  matching.sort((a, b) => Number(b.exact) - Number(a.exact) || Number(b.msix) - Number(a.msix)
+    || compareVersions(parsePackageFullNameVersion(b.pkg.PackageFullName), parsePackageFullNameVersion(a.pkg.PackageFullName)));
+  const { pkg: chosen, sku } = matching[0] ?? {};
   if (!chosen) {
     throw new Error(`No Microsoft Store package found for ${cleanId} (${architecture})`);
   }
@@ -216,7 +204,7 @@ export async function resolveMsStorePackageDownload({
   architecture = "x64",
   market = "US",
   languages = "en-us",
-  fetchImpl = globalThis.fetch,
+  fetchImpl,
   now = new Date(),
 }) {
   const catalogPkg = await fetchDisplayCatalogPackage({
@@ -281,20 +269,15 @@ export async function resolveMsStorePackageDownload({
     throw new Error(`FE3 SyncUpdates returned no downloadable packages for ${productId}`);
   }
 
-  const targetFile =
-    files.find(
-      (f) =>
-        f.identifier &&
-        f.identifier.toLowerCase() === catalogPkg.packageFullName.toLowerCase(),
-    ) ||
-    files.find(
-      (f) =>
-        f.identifier &&
-        f.identifier.toLowerCase().includes(catalogPkg.packageVersion.toLowerCase()) &&
-        /\.(?:msix|msixbundle|appx|appxbundle)$/i.test(f.fileName),
-    ) ||
-    files.find((f) => /\.(?:msix|msixbundle)$/i.test(f.fileName)) ||
-    null;
+  // FE3 can list dependencies and both architectures under the same version.
+  // Neither a version substring nor the first .msix establishes its identity.
+  const matches = files.filter(file =>
+    file.identifier?.toLowerCase() === catalogPkg.packageFullName.toLowerCase() &&
+    /\.(?:msix|msixbundle|appx|appxbundle)$/i.test(file.fileName));
+  const targetFile = matches[0];
+  if (matches.some(item => item.digest !== targetFile.digest || item.sizeBytes !== targetFile.sizeBytes)) {
+    throw new Error("Ambiguous Microsoft Store package metadata");
+  }
 
   if (!targetFile) {
     throw new Error(`FE3 SyncUpdates did not contain matching MSIX entry for ${catalogPkg.packageFullName}`);
@@ -325,15 +308,15 @@ export async function resolveMsStorePackageDownload({
     throw new Error(`FE3 GetExtendedUpdateInfo2 missing FileLocation for ${catalogPkg.packageFullName}`);
   }
 
-  const parsedUrl = new URL(matchedLocation.url);
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    throw new Error(`Unsupported FE3 delivery URL protocol: ${parsedUrl.protocol}`);
+  const parsedUrl = validateUpstreamUrl(matchedLocation.url, { allowTrustedDeliveryHttp: true });
+  if (!isTrustedMsDeliveryHost(parsedUrl.hostname) || parsedUrl.port) {
+    throw new Error("Refusing unexpected Microsoft Store delivery host");
   }
-  if (!isTrustedMsDeliveryHost(parsedUrl.hostname)) {
-    throw new Error(`Refusing unexpected Microsoft Store delivery host: ${parsedUrl.hostname}`);
-  }
-  if (!targetFile.sha256Hex && !targetFile.sha1Base64) {
-    throw new Error(`FE3 file metadata missing cryptographic digest for ${catalogPkg.packageFullName}`);
+  if (!targetFile.sizeBytes ||
+      (!targetFile.sha256Hex && !targetFile.sha1Base64) ||
+      (targetFile.sha256Hex !== null && !/^[a-f0-9]{64}$/.test(targetFile.sha256Hex)) ||
+      (targetFile.sha1Base64 !== null && !/^[A-Za-z0-9+/]{27}=$/.test(targetFile.sha1Base64))) {
+    throw new Error("FE3 file metadata missing valid size or cryptographic digest");
   }
 
   return {
