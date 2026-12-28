@@ -1,0 +1,21 @@
+{
+  "base": "84e3ecc",
+  "samples": [
+    { "app": "codex", "channel": "store", "appVersion": "26.1209.32027", "packageVersion": "26.1209.2770.0" },
+    { "app": "codex", "channel": "portable", "appVersion": "26.1201.41126", "sourcePackageVersion": "26.1201.5006.0" },
+    { "app": "claude", "channel": "store", "appVersion": "18.35363.2", "packageVersion": "18.35363.2.0" },
+    { "app": "claude", "channel": "portable", "appVersion": "18.35363.2", "sourcePackageVersion": "18.35363.2.0" },
+    { "app": "antigravity", "channel": "native", "appVersion": "2.40.0" }
+  ],
+  "codexTarget": { "appVersion": "26.1209.32027", "packageVersion": "26.1209.2770.0" },
+  "codexTransitions": [
+    { "appVersion": "26.1201.41126", "packageVersion": "26.1201.5006.0", "decision": "upgrade" },
+    { "appVersion": "26.1209.32027", "packageVersion": "26.1209.2769.0", "decision": "package-revision" },
+    { "appVersion": "26.1209.32027", "packageVersion": "26.1209.2770.0", "decision": "same" },
+    { "appVersion": "26.1209.32027", "packageVersion": "26.1209.2771.0", "decision": "downgrade" },
+    { "appVersion": "26.1212.42001", "packageVersion": "26.1209.2769.0", "decision": "downgrade" },
+    { "appVersion": "26.1212.42001", "packageVersion": "26.1212.8412.0", "decision": "downgrade" },
+    { "appVersion": "26.1201.41126", "packageVersion": "26.1212.8412.0", "decision": "conflict" },
+    { "appVersion": null, "packageVersion": "26.1209.2769.0", "decision": "unknown" }
+  ]
+}
