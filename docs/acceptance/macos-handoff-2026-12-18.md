@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[本轮审查修复](#phase-21-审查修复复验)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本轮可执行代码和测试的提交为 `207ca8bcc137cad3a8c0011496c4c6899e59a9fb`，审查基线为 `6e4b7e4`，后续验收提交只增加文档。未推送。本地交接件名为 `CCA-App-Manager-phase-2.1-review-macos-source.tar.gz`，附同名 `.sha256`，由验收提交导出，包含本交接文档。先在独立目录核对文件摘要，再解包。若通过已有本地 Git 副本接收，记录实际提交并核实与上述代码提交的差异仅限验收文档。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮从 `d359ba1` 进入 Phase 3，代码和测试截至 `e37563123e67e8b527cb8c60a980c684b577af37`。代码和测试的提交链见 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md)，后续里程碑提交只增加验收文档。未推送。本地交接件名为 `CCA-App-Manager-phase-3-macos-source.tar.gz`，附同名 `.sha256`，由验收提交导出，包含本交接文档。先在独立目录核对文件摘要，再解包。若通过已有本地 Git 副本接收，记录实际提交并核实与上述代码提交的差异仅限验收文档。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-phase-2.1-review-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-phase-2.1-review-macos-source.tar.gz
-cd CCA-App-Manager-phase-2.1-review
+shasum -a 256 -c CCA-App-Manager-phase-3-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-phase-3-macos-source.tar.gz
+cd CCA-App-Manager-phase-3
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -151,6 +151,35 @@ cargo test --locked -p cca-app-manager --test ipc_contract
 | C2、C4、E3 | 仅用合成配置、测试凭据库及可丢弃快照。模拟选中 Claude 3P 配置库变更、SQLite 非空 WAL、PERSIST 零头、删除中断和恢复中断。 | 不重组不同代凭据，保留无关新增项。快照删除逐份确认。未决恢复或仍被安装引用的快照必须保留。 |
 
 Apple Silicon 需要分别记录原生和转译进程，Intel 另行取证。核对目录目标架构与管理器自更新架构的区别，不用转译测试替代 Intel 真机。真实钥匙串、用户安装、重启和删除仅在原文允许的隔离环境操作。不得在日用会话以临时主目录启动原厂 Claude。原厂 DMG 只读格式检查不能替代挂载后核实签名和包内应用版本。
+
+## Phase 3 语义适配与预探测复验
+
+以 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和本轮源码为准。保持 Q30 原 29 项编号和结果，15 项本机通过、14 项部分验证。以下项目等待新的 macOS 实测回执。Windows 离线样本与交叉编译只说明对应测试范围。
+
+### 当前账户的只读回归
+
+在独立源码目录运行。测试只用临时合成数据或只读副本，关闭自动恢复与在线同步后再做手工扫描。不得在日用账户借临时 `HOME` 或 `CFFIXED_USER_HOME` 启动原厂 Claude，不访问真实钥匙串、模型、会话和登录态。不要将原始包、账号、路径或凭据连同验收记录交回。
+
+```sh
+cargo test --locked -p workbench --lib -- compatibility:: coordinator::archive_guard::
+cargo test --locked -p connections --test history
+cargo test --locked -p asar-core --lib only_undeclared_desktop_metadata
+cargo test --locked -p adapter-antigravity -p adapter-codex -p adapter-claude --features i18n-pack/traditional
+node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/frontend --maxWorkers=2 tests/frontend/client-controls.test.jsx tests/frontend/client-compatibility.test.jsx
+```
+
+| 原编号 | 操作与判据 |
+|---|---|
+| A1–A4 | 在 Apple Silicon 和 Intel 分别记录 CPU、系统、构建配置、源码提交、客户端包内版本和 CFBundleVersion。对 /Applications 和用户 Applications 的同版副本切换，核对两种布局中的探测结果跟随物理根。切换后旧报告不得短暂授权另一份安装。 |
+| B1–B4 | 从只读副本记录主副归档头和文件摘要、外置树、Info.plist、宿主及物理 Framework 的完整性槽。检查已开启完整性校验却缺少匹配槽时拒写，受保护的签名包继续保留原有限制。未声明的 .DS_Store 不应改变受管判定。声明的原生模块、链接和签名仍须通过原检查。 |
+| B1–B4、D1–D4 | 对每端最近五个不同应用版本分别核对简中、台湾繁中、香港繁中。Codex 保留原生菜单与外部语言设置路径。Claude 分别核对主包、ion-dist.asar、官方繁体键与 launcher.js。Antigravity 验主窗、辅助窗、菜单及正文保护区。macOS 不支持的插件入口保持禁用。缺少原包或受系统保护的操作逐项记为待验或拒写。 |
+| B1–B4 | 用隔离夹具分别去掉核心入口、增加同名 .jsc、修改 CSP 或静态 SRI、迁移 ESM、改动单条 ICU 标签。在未授权写入时比对前后摘要及管理器状态目录，确认无新意图、备份、凭据、修补文件。对照未触及的三方 SRI、可重算本地 SRI 和可选菜单字节码。 |
+| B1–B4 | 仅用已存在的测试快照或自动化夹具核对 L0 精确命中、L1 完整通过、L2 跳过明细、过期确认及负面禁令。两套布局对已安装且有备份的 L2 副本均可完整还原。保留插件与完整还原分别验证。 |
+| C1–C4、E3 | 使用合成目录让 state_5.sqlite 和 state_6.sqlite 并存，含 WAL、SHM、嵌套 sqlite 目录和 JSONL。活动代次按数字选择。同代两种布局都核验。校验中出现更新代次需重新预览。旧事务仍按原收据处理。升级添加 updatedAt 时只读识别应通过，未知代理、鉴权和 Header 仍阻断。 |
+
+### 需要独立测试虚拟机的项目
+
+仅在可整体回滚、与个人数据隔离的测试系统中执行真实客户端启动、重启和恢复。每次使用同一来源的原版和独立可写副本。记录首次启动与重新打开后的画面、菜单、输入区、门户是否可用及授权状态。对可写且受支持的副本验证组件共存和移除顺序，逐个比对还原前后的主包、副包、程序、Info.plist、Framework、原生模块与签名。任一核心检查失败均应保留原件，并单列错误和可恢复性。完成后把摘要与现场结论追加到 [macOS 实测记录](macos-acceptance-2026-12-20.md)，区分夹具、实机、未验证三类结果。
 
 ## 一、拿到真实样本后才能定下来的改动
 

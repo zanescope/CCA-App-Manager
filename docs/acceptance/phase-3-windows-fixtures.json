@@ -1,0 +1,493 @@
+[
+  {
+    "app": "antigravity",
+    "label": "2.41.1",
+    "packageSha": "18a2027706dbf7f556fbfaea71ad50f1cc8cb9508d4b10d3b2ae698a9f8f053e",
+    "version": "2.41.1",
+    "asar": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+    "hostSha256": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "b20e1c7871d8c2206321cd6d8dc3b583d1a19214fa15020c14e40e7623c5c90d",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-TW": {
+        "combinedHeader": "0b7a2aa9cb5a10b9b403392eaf84817513a851feb45fb2109bba3f36cfc111b8",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-HK": {
+        "combinedHeader": "21a1a7ee578d4081fb607ee46c52e6628dbcf6bc65b0706d61c9d834f52babdb",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      }
+    }
+  },
+  {
+    "app": "antigravity",
+    "label": "2.41.3",
+    "packageSha": "1771ecc8581d98149a490ba0602afbd772009c3a761420d106a4bd6a53a5bf3f",
+    "version": "2.41.3",
+    "asar": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+    "hostSha256": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "5fb4607d09e0c8830b2100930cb1806c081a7cbf189b34058ebcdb8ea8640aa4",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-TW": {
+        "combinedHeader": "bf36d72bb2257dae0d043c16729aff8d7d227e76a6d91ad9489248f05ba9c339",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-HK": {
+        "combinedHeader": "359fd09c3cf70bfd36fd027ae8527e3edf826c7c97cd69c43fb13b16d81e1a20",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      }
+    }
+  },
+  {
+    "app": "antigravity",
+    "label": "2.42.0",
+    "packageSha": "6f166f858139d01d7bcc1bd42a495e0279dcca3837d1bee5853347f22798e587",
+    "version": "2.42.0",
+    "asar": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+    "hostSha256": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "2dbb115bd39228a0d7ddc2ebf07bc33920b7b88b66402efb227155d415935067",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-TW": {
+        "combinedHeader": "779c63e99b29bce463b0fc7650221783dfb985e5653d424ce196bf1d70899ea2",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-HK": {
+        "combinedHeader": "57733f68bbfa711f0799fb606cd50f54d2379876e542053469b4f6007a1bd95d",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      }
+    }
+  },
+  {
+    "app": "antigravity",
+    "label": "2.43.0",
+    "packageSha": "828623bfa7abcf536e19dfc695cc586e05b50552138cc5b2c9ea1f2bc6f5c3b8",
+    "version": "2.43.0",
+    "asar": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+    "hostSha256": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "0b6aa4a6ec0ebe0fc052dfd267443dd85d95b83d2efc2661dd34ca7290492c14",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-TW": {
+        "combinedHeader": "539ae71dee7fc6f5965c4c73129bfea25283bb3fda26040733255af8722b981f",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-HK": {
+        "combinedHeader": "1d610ce44a003010f1b4b2d526db28b18381bf4f9bc5b97039f851986bf7d67b",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      }
+    }
+  },
+  {
+    "app": "antigravity",
+    "label": "2.43.1",
+    "packageSha": "51fb9863b2837c00d2d2c636af2fa8d2ea643c8157fbbb4d0095cb8b27864210",
+    "version": "2.43.1",
+    "asar": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+    "hostSha256": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "1a306dea775a6556ff8f916d7d27865d97ae6daea73cdf709d2f375e8c4283d3",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-TW": {
+        "combinedHeader": "10b86a18539bb9e309e8e391e90c9e695d3a458d835accd1fe9d1770435df043",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      },
+      "zh-HK": {
+        "combinedHeader": "7e6ae8799deefef60def83dc925af3a926765df0fadbed7dcf97ed74351ac24e",
+        "primaryEdits": 13,
+        "byteExactRestore": true
+      }
+    }
+  },
+  {
+    "app": "claude",
+    "label": "19.39161.1",
+    "packageSha": "32a7a42d655ccaf7e7abbba881df82996b3b0889548901b0021c859ba70ac661",
+    "version": "19.39161.1",
+    "asar": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+    "ion-dist.asar": "fbde8ef6b62bad3df5a09267f746415938d04856322853b6d8b4b5323573c5d9",
+    "hostSha256": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "cd3ac0a17737b11736996c0a5939ae6d1c28989350e5dd9b085d16809922a023",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": []
+      },
+      "zh-TW": {
+        "combinedHeader": "4c1caa85b5f4263471dd1683b76c9d9b2ab372d2a446f43113e15f529891dddc",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": []
+      },
+      "zh-HK": {
+        "combinedHeader": "c576347195c11035b4718e27250d5d4cf2bc76351a075fe729a01ed049b36ed2",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": []
+      }
+    }
+  },
+  {
+    "app": "claude",
+    "label": "19.39161.7",
+    "packageSha": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e",
+    "version": "19.39161.7",
+    "asar": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+    "ion-dist.asar": "67497e0e350dbd8f2d9237e9058f795e884371095d5f9736222025bcd72563bc",
+    "hostSha256": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "81192613aa2ed42545ab8f2939170de82b34b1b2c7610e62016f622968127904",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": []
+      },
+      "zh-TW": {
+        "combinedHeader": "20aa29fa48b9592dbd6ca3a3b2eba4c92951fcc76cd63448b56deba9e2b6bbde",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": []
+      },
+      "zh-HK": {
+        "combinedHeader": "003177012ee04a9ffa6db8c82285105496d2330a17b342c7fe2ddf67854b2a52",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": []
+      }
+    }
+  },
+  {
+    "app": "claude",
+    "label": "19.56994.1",
+    "packageSha": "25817dfdeafd689a40493114b60b689381502b8226921aafe5e0b618b007b881",
+    "version": "19.56994.1",
+    "asar": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+    "ion-dist.asar": "cf1d3f961577952701e818d5e715c6e8609d8c7bec80b1ba6b53ec7ce57ebd14",
+    "hostSha256": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "53c31f60b3be874351bf342c301830a5319bc44cf0e240f865f07fd955434473",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      },
+      "zh-TW": {
+        "combinedHeader": "e0d3c18dcc35630f023c84fb1599e9385f1bf00d7b973c5edd68541df7f5b9c3",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      },
+      "zh-HK": {
+        "combinedHeader": "19ed72b266e5ff33d255797128d311b245dd33b15197eb7e22c674b02c37f8bf",
+        "primaryEdits": 21,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      }
+    }
+  },
+  {
+    "app": "claude",
+    "label": "20.3155.1",
+    "packageSha": "cf6de227d08983f21944e3df51c447c1789e523f9f5f5ca0bf7205ad8d5ae93a",
+    "version": "20.3155.1",
+    "asar": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+    "ion-dist.asar": "cc74b20d42e9ddb2e95aaa9f503b03ecae2824388c10fcfc847da0e26d40a1d5",
+    "hostSha256": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "d3c3949ddfbe5ad5083812b6a7a3c4678fb2eaaea59a6bd3332aa14da24a8752",
+        "primaryEdits": 20,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      },
+      "zh-TW": {
+        "combinedHeader": "16c4a8301f365a2e91d3d7ed5a8622f5df07ad49accc101c5a08c5d1a032c40c",
+        "primaryEdits": 20,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      },
+      "zh-HK": {
+        "combinedHeader": "d13e5e88803f1a2ec25f55ca961545e2f9ddc70c0fda1585ea5495e37704cc01",
+        "primaryEdits": 20,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      }
+    }
+  },
+  {
+    "app": "claude",
+    "label": "20.3155.2",
+    "packageSha": "fd408f79ae6d99b78b8c94f72dae60e0659f48206fd4bb484dba632a8642b689",
+    "version": "20.3155.2",
+    "asar": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+    "ion-dist.asar": "89566774c8b0ef89cde2a8d37f8e95672ce6ef09e20ee206eac4c4ac82968024",
+    "hostSha256": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0",
+    "baseline": "RecordedLocalInitialBaseline",
+    "readOnlyRecheck": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "7d79fd9a4c89e35fb2d068bd1f091f28a09643e7d545ea81b9073883c5cbff38",
+        "primaryEdits": 20,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      },
+      "zh-TW": {
+        "combinedHeader": "8df66cdac0589639ee0f57346dc3e25d496dda73f05e33e576c0f62425c7e353",
+        "primaryEdits": 20,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      },
+      "zh-HK": {
+        "combinedHeader": "a6b250ebf931a1b6b826edbc24ffb22b7ec2f6a29721bce839f579e57380eb2e",
+        "primaryEdits": 20,
+        "byteExactRestore": true,
+        "portalDegraded": [],
+        "languageNotes": [
+          "i18n-unavailable:i18n/en-US.json"
+        ]
+      }
+    }
+  },
+  {
+    "app": "codex",
+    "label": "26.1209.41427",
+    "packageSha": "1aa8ffb21f9fe42cacc6070af23359938aa4dab2279f2e13c923f5caa6850127",
+    "version": "26.1209.32027",
+    "asar": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+    "webview.asar": "a0b78111fb6ffdc3f998a984f60bf9cbd2556241514114af857d818872d86c60",
+    "hostSha256": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "5ad01b7a1b6ab47649fdce0bfe69df7bc4dfa67892fbbb890b321ee6be09df6e",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 96,
+        "degraded": [
+          "有 5 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ]
+      },
+      "zh-TW": {
+        "combinedHeader": "538165250aa04c9ff86aedad979939328c260c98592d696d707f28f968683092",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 96,
+        "degraded": [
+          "有 5 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ]
+      },
+      "zh-HK": {
+        "combinedHeader": "89dc0aa78389684764803575431add3ff2409d0ece00e657af3a413d150d1682",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 96,
+        "degraded": [
+          "有 5 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ]
+      }
+    }
+  },
+  {
+    "app": "codex",
+    "label": "26.1212.21740",
+    "packageSha": "acf98c4b5fa75cecbb9ff401aaba4aa614f68a4e3051180e232f4e411c91e198",
+    "version": "26.1212.21740",
+    "asar": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+    "webview.asar": "825a89cdfadfcff02b55afcb20c02e34811df5fae83bcd4024f3335b729c9b13",
+    "hostSha256": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "b9c0dfd30154773591ffbec318a18ca4fc5b25710cd3659ba4978585ede57186",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 100,
+        "degraded": [
+          "有 5 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ]
+      },
+      "zh-TW": {
+        "combinedHeader": "32cf711511c9010742bb9869fd8184f6767dfc6f9366d3810b9b5d802089f5bc",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 100,
+        "degraded": [
+          "有 5 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ]
+      },
+      "zh-HK": {
+        "combinedHeader": "6ef91a03f6a1edd42af7161cb91ebfdebab150fe8997ae3c677bf273f99a34b3",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 100,
+        "degraded": [
+          "有 5 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ]
+      }
+    }
+  },
+  {
+    "app": "codex",
+    "label": "26.1212.42035",
+    "packageSha": "44aa7d35e7a6928e7f3a3a759a69848625e2742db0e32cb11a4a6eeb1bf2c317",
+    "version": "26.1212.32238",
+    "asar": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "webview.asar": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da",
+    "hostSha256": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "4932cf3a0f21dd7b6183791adb52cb9b608a4de61383a09ad949465df84b6c9a",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 101,
+        "degraded": []
+      },
+      "zh-TW": {
+        "combinedHeader": "51c88003f0fc9b1ad2f47e284fa047fe1e53a8a3b0eeaf93e8f8671d525879c8",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 101,
+        "degraded": []
+      },
+      "zh-HK": {
+        "combinedHeader": "f6e2c5f69df353a5de740abfd71ef4e8896ed99e990ac266cd9246cccb8c1b84",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 101,
+        "degraded": []
+      }
+    }
+  },
+  {
+    "app": "codex",
+    "label": "26.1215.22330",
+    "packageSha": "f853968f4fcf54fe6cc72d693ca633fe8094de921d8fea47cff51d6234b31cce",
+    "version": "26.1212.42035",
+    "asar": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+    "webview.asar": "56c3386c2bbb5d8015575e4c6ace10b08e363d3872567bee1f64871c615332fb",
+    "hostSha256": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "b2edbe440a8c8c9a383199dac0c6a70951d5b6101ee433186b8dbebac2e9cb25",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 101,
+        "degraded": []
+      },
+      "zh-TW": {
+        "combinedHeader": "e9554450b9695b08c8f5497e63e875c907f4e8fe4e4f7cd6ace75ef5b6c5a985",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 101,
+        "degraded": []
+      },
+      "zh-HK": {
+        "combinedHeader": "6b961459fae8b18c266b5cb5db2f5808ff30ad67d11dc3c150b26695f9683c02",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 101,
+        "degraded": []
+      }
+    }
+  },
+  {
+    "app": "codex",
+    "label": "26.1218.51550",
+    "packageSha": "c784cd8f3c195f21e593a54f6b918727a4b257af7b148655e08d5ada595d0bf4",
+    "version": "26.1215.22330",
+    "asar": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+    "webview.asar": "dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce",
+    "hostSha256": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3",
+    "baseline": "VerifiedOfficialBaseline",
+    "regions": {
+      "zh-CN": {
+        "combinedHeader": "7567dd6ae95496e982116f15e483ba16f9546fd62f38a55384d5b09fadd5c037",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 95,
+        "degraded": []
+      },
+      "zh-TW": {
+        "combinedHeader": "a94e44bee0f856a7f882b9d37f1ca0902f1cf59e1a35a6d8e446f9d37c1277bd",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 95,
+        "degraded": []
+      },
+      "zh-HK": {
+        "combinedHeader": "36b3f2b10c56e948e9fd2286fd14c2983586fa7927165ef4183971a495706c29",
+        "primaryEdits": 11,
+        "byteExactRestore": true,
+        "labels": 95,
+        "degraded": []
+      }
+    }
+  }
+]
