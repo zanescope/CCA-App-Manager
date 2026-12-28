@@ -175,6 +175,27 @@ pub fn build_synthetic_electron_exe(slots: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+/// Non-runnable PE32+ fixture carrying the host CPU and the same Electron
+/// resource markers. It is never signed or executed by a test.
+pub fn build_synthetic_host_pe(slots: &[(&str, &str)]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 512];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[60..64].copy_from_slice(&128u32.to_le_bytes());
+    bytes[128..132].copy_from_slice(b"PE\0\0");
+    let cpu: u16 = if cfg!(target_arch = "aarch64") {
+        0xaa64
+    } else {
+        0x8664
+    };
+    bytes[132..134].copy_from_slice(&cpu.to_le_bytes());
+    bytes[134..136].copy_from_slice(&1u16.to_le_bytes());
+    bytes[148..150].copy_from_slice(&112u16.to_le_bytes());
+    bytes[152..154].copy_from_slice(&0x20bu16.to_le_bytes());
+    bytes[212..216].copy_from_slice(&512u32.to_le_bytes());
+    bytes.extend_from_slice(&build_synthetic_electron_exe(slots));
+    bytes
+}
+
 /// Build a synthetic binary (`bplist00`) macOS `Info.plist` containing `CFBundleIdentifier` and
 /// `ElectronAsarIntegrity` SHA-256 entries for deterministic cross-platform `.app` bundle tests.
 pub fn build_binary_info_plist(bundle_id: &str, integrity_pairs: &[(&str, &str)]) -> Vec<u8> {

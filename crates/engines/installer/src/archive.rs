@@ -163,7 +163,7 @@ pub fn inspect_msix_manifest_identity(archive_path: &Path) -> Result<MsixManifes
 }
 
 /// Read the manifest and stream only app/resources/app.asar to a caller-owned
-/// temporary file. The application release can differ from the MSIX version.
+/// sink. The application release can differ from the MSIX version.
 pub fn inspect_msix_with_app_asar(
     archive_path: &Path,
     output: &mut dyn Write,
@@ -171,13 +171,49 @@ pub fn inspect_msix_with_app_asar(
     inspect_msix(archive_path, Some(output))
 }
 
-fn inspect_msix(
+/// Match only the physical desktop roots. A helper or sidecar can carry an
+/// independent Electron release, and a portable ZIP can contain an old APPX
+/// manifest left by the packing process.
+fn desktop_asar(name: &str) -> bool {
+    [
+        "resources/app.asar",
+        "app/resources/app.asar",
+        "Codex.app/Contents/Resources/app.asar",
+        "ChatGPT.app/Contents/Resources/app.asar",
+        "Claude.app/Contents/Resources/app.asar",
+        "Antigravity.app/Contents/Resources/app.asar",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Return false for valid ZIP distributions without a known desktop root.
+pub fn stream_desktop_zip_asar(path: &Path, output: &mut dyn Write) -> Result<bool> {
+    Ok(inspect_entries(path, Probe::DesktopZip, Some(output))?.found_asar)
+}
+
+#[derive(Clone, Copy)]
+enum Probe {
+    DesktopZip,
+    Msix,
+    Bundle,
+}
+
+struct InspectedEntries {
+    manifest: Option<Vec<u8>>,
+    has_blockmap: bool,
+    has_signature: bool,
+    found_asar: bool,
+}
+
+fn inspect_entries(
     archive_path: &Path,
+    probe: Probe,
     mut app_asar: Option<&mut dyn Write>,
-) -> Result<MsixManifestIdentity> {
+) -> Result<InspectedEntries> {
     if fs_guard::is_symlink_or_reparse(archive_path)? {
         return Err(InstallerError::UnsafePath(format!(
-            "拒绝读取符号链接 MSIX 归档: {}",
+            "拒绝读取符号链接 ZIP 归档: {}",
             archive_path.display()
         )));
     }
@@ -200,26 +236,35 @@ fn inspect_msix(
         };
         count += 1;
         if count > DEFAULT_MAX_EXTRACT_FILES as u64 || count > archive.entries_hint() {
-            return Err(invalid("MSIX 条目计数无效或超过安全上限"));
+            return Err(invalid("ZIP 条目计数无效或超过安全上限"));
         }
         let Ok(name) = std::str::from_utf8(header.file_path().as_bytes()) else {
             continue;
         };
+        let name = name.replace('\\', "/");
         let read_asar = app_asar.is_some()
-            && (name.eq_ignore_ascii_case("app/resources/app.asar")
-                || name.eq_ignore_ascii_case(r"app\resources\app.asar"));
+            && match probe {
+                Probe::Msix => name.eq_ignore_ascii_case("app/resources/app.asar"),
+                Probe::DesktopZip => desktop_asar(&name),
+                Probe::Bundle => false,
+            };
+        let read_manifest = match probe {
+            Probe::Msix => name.eq_ignore_ascii_case("AppxManifest.xml"),
+            Probe::Bundle => name.eq_ignore_ascii_case("AppxMetadata/AppxBundleManifest.xml"),
+            Probe::DesktopZip => false,
+        };
         if name.eq_ignore_ascii_case("AppxBlockMap.xml") {
             has_blockmap = true;
         } else if name.eq_ignore_ascii_case("AppxSignature.p7x") {
             has_signature = true;
-        } else if read_asar || name.eq_ignore_ascii_case("AppxManifest.xml") {
+        } else if read_asar || read_manifest {
             let limit = if read_asar {
                 1024 * 1024 * 1024
             } else {
                 MAX_MANIFEST_BYTES
             };
             if (read_asar && found_asar) || (!read_asar && manifest_bytes.is_some()) {
-                return Err(invalid(format!("MSIX 包含重复的 {name}")));
+                return Err(invalid(format!("ZIP 包含重复的 {name}")));
             }
             if header.uncompressed_size_hint() > limit || header.mode().is_symlink() {
                 return Err(invalid(format!("{name} 不是普通文件或体积超过安全上限")));
@@ -252,7 +297,29 @@ fn inspect_msix(
         }
     }
 
-    if app_asar.is_some() && !found_asar {
+    if count == 0 || count != archive.entries_hint() || entries.next_offset() > directory_end {
+        return Err(invalid("ZIP 中央目录计数或边界无效"));
+    }
+    Ok(InspectedEntries {
+        manifest: manifest_bytes,
+        has_blockmap,
+        has_signature,
+        found_asar,
+    })
+}
+
+fn inspect_msix(
+    archive_path: &Path,
+    app_asar: Option<&mut dyn Write>,
+) -> Result<MsixManifestIdentity> {
+    let required = app_asar.is_some();
+    let InspectedEntries {
+        manifest: manifest_bytes,
+        has_blockmap,
+        has_signature,
+        found_asar,
+    } = inspect_entries(archive_path, Probe::Msix, app_asar)?;
+    if required && !found_asar {
         return Err(invalid(
             "MSIX 缺少 app/resources/app.asar，无法核对应用版本",
         ));
@@ -272,6 +339,59 @@ fn inspect_msix(
         has_blockmap,
         has_signature,
         requires_admin_install: identity.requires_admin_install,
+    })
+}
+
+/// Only outer bundle claims. No nested package or signature is attested.
+pub struct AppxBundleIdentity {
+    pub name: String,
+    pub version: String,
+    pub architectures: Vec<String>,
+}
+
+pub fn inspect_appx_bundle_identity(path: &Path) -> Result<AppxBundleIdentity> {
+    let bytes = inspect_entries(path, Probe::Bundle, None)?
+        .manifest
+        .ok_or_else(|| invalid("缺少 AppxBundleManifest.xml"))?;
+    let malformed = || invalid("AppxBundleManifest.xml 身份或应用包声明无效");
+    let xml = std::str::from_utf8(&bytes).map_err(|_| malformed())?;
+    let doc = roxmltree::Document::parse(xml).map_err(|_| malformed())?;
+    let bundle = doc.root_element();
+    if !bundle.has_tag_name("Bundle") {
+        return Err(malformed());
+    }
+    let child = |name: &str| {
+        let mut nodes = bundle.children().filter(|node| {
+            node.has_tag_name(name) && node.tag_name().namespace() == bundle.tag_name().namespace()
+        });
+        let first = nodes.next().ok_or_else(malformed)?;
+        if nodes.next().is_some() {
+            return Err(malformed());
+        }
+        Ok(first)
+    };
+    let identity = child("Identity")?;
+    let attr = |name: &str| {
+        identity
+            .attribute(name)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(malformed)
+    };
+    let architectures = child("Packages")?
+        .children()
+        .filter(|package| {
+            package.has_tag_name("Package")
+                && package.tag_name().namespace() == bundle.tag_name().namespace()
+                && package.attribute("Type") == Some("application")
+        })
+        .filter_map(|package| package.attribute("Architecture").map(str::to_owned))
+        .collect();
+    Ok(AppxBundleIdentity {
+        name: attr("Name")?,
+        version: attr("Version")?,
+        architectures,
     })
 }
 

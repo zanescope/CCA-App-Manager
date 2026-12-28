@@ -211,6 +211,90 @@ fn indexed_archive(
     })
 }
 
+/// Validate a sequential ASAR without retaining its payload or creating a
+/// scratch file. The caller (MSIX reader) also checks container length and CRC.
+pub fn read_streamed_package_version(mut input: impl Read) -> Result<String> {
+    const HEADER_LIMIT: usize = 64 * 1024 * 1024;
+    const PACKAGE_LIMIT: usize = 8 * 1024 * 1024;
+    let invalid = || AsarError::InvalidArchive("invalid streamed application archive".into());
+    let (header_size, raw, header) = read_header(&mut input, HEADER_LIMIT)?;
+    let padding = header_size.checked_sub(8 + raw.len()).ok_or_else(invalid)?;
+    drop(raw);
+    let mut entries = Vec::new();
+    collect_entries(&header, "", false, &mut entries)?;
+    drop(header);
+    entries.retain(|e| e.offset.is_some());
+    entries.sort_by_key(|e| (e.offset, e.size));
+    let mut package = None;
+    let mut cursor = 0;
+    let skip = |reader: &mut dyn Read, count: usize| -> Result<()> {
+        if io::copy(&mut reader.take(count as u64), &mut io::sink())? != count as u64 {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    skip(&mut input, padding)?;
+    for entry in entries {
+        let offset = entry.offset.ok_or_else(invalid)?;
+        skip(&mut input, offset.checked_sub(cursor).ok_or_else(invalid)?)?;
+        let mut member = (&mut input).take(entry.size as u64);
+        if entry.relative_path == "package.json" {
+            if entry.size > PACKAGE_LIMIT || package.is_some() {
+                return Err(invalid());
+            }
+            let mut body = Vec::with_capacity(entry.size);
+            copy_verified(&entry, &mut member, &mut body)?;
+            package = Some(body);
+        } else {
+            copy_verified(&entry, &mut member, &mut io::sink())?;
+        }
+        cursor = offset.checked_add(entry.size).ok_or_else(invalid)?;
+    }
+    io::copy(&mut input, &mut io::sink())?;
+    let data: Value = serde_json::from_slice(&package.ok_or_else(invalid)?)?;
+    data.get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(invalid)
+}
+
+#[test]
+fn streamed_release_matches_full_parser_and_checks_every_payload_range() {
+    let (bytes, _) = crate::fixture::AsarFixtureBuilder::new()
+        .with_package_version("demo", "2.0.3")
+        .add_text("a.js", "before")
+        .add_text("z.js", "after")
+        .build_bytes()
+        .unwrap();
+    let conventional = parse_asar_bytes(bytes.clone())
+        .unwrap()
+        .extract_package_version()
+        .unwrap();
+    assert_eq!(
+        read_streamed_package_version(bytes.as_slice()).unwrap(),
+        conventional
+    );
+    assert!(read_streamed_package_version(&bytes[..bytes.len() - 1]).is_err());
+    let mut changed = bytes;
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(read_streamed_package_version(changed.as_slice()).is_err());
+    let body = br#"{"version":"24.4"}"#;
+    let header = encode_asar_header(
+        &serde_json::json!({"files":{
+            "filler":{"offset":"0","size":32*1024*1024},
+            "package.json":{"offset":(32*1024*1024).to_string(),"size":body.len()}
+        }})
+        .to_string(),
+    );
+    let stream = header
+        .as_slice()
+        .chain(io::repeat(0).take(32 * 1024 * 1024))
+        .chain(body.as_slice());
+    assert_eq!(read_streamed_package_version(stream).unwrap(), "24.4");
+}
+
 pub fn parse_asar_bytes(data: Vec<u8>) -> Result<ParsedAsar> {
     let len = data.len();
     let header = read_header(&mut data.as_slice(), len)?;

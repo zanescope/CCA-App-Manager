@@ -1375,3 +1375,55 @@ fn reviewed_abandon_distinguishes_cancellation_from_a_completed_async_downgrade(
         );
     }
 }
+
+#[test]
+fn reviewed_manual_dismissal_releases_exact_pending_or_review_intent_without_claiming_another_installation(
+) {
+    use installer::native_installer::{
+        settle_reviewed_desktop_handoff, DesktopHandoffAction, ReviewedDesktopHandoff,
+    };
+    for (prior, observed, state) in [
+        (None, Some("3.0"), "pending"),
+        (Some("3.0"), Some("7.0"), "needs-manual-review"),
+        (Some("3.0"), None, "pending"),
+    ] {
+        let fixture = NativeFixture::new();
+        let launch = ReviewedDriver::new("3.0", NativeExecOutcome::LostExitStatus);
+        assert!(fixture.launch(&launch, "reviewed", b"approved").is_err());
+        let mut intent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&fixture.marker).unwrap()).unwrap();
+        intent["state"] = serde_json::json!(state);
+        intent["previousVersion"] = serde_json::json!(prior);
+        fs::write(&fixture.marker, serde_json::to_vec(&intent).unwrap()).unwrap();
+        let sha = sha256_hex(b"approved");
+        let settle = |tx| {
+            settle_reviewed_desktop_handoff(
+                &fixture.shared,
+                "fixture",
+                &fixture.audit,
+                &ReviewedDesktopHandoff {
+                    client: "claude",
+                    tx_id: tx,
+                    installer_sha256: &sha,
+                    expected_version: "2.0",
+                    previous_version: prior,
+                    target_root_id: None,
+                },
+                DesktopHandoffAction::DismissReviewed,
+                || Ok(observed.map(str::to_owned)),
+            )
+        };
+        assert!(settle("wrong").is_err());
+        assert!(fixture.marker.is_file());
+        assert!(settle("reviewed").unwrap());
+        assert!(!fixture.marker.exists());
+        assert!(get_managed_install(&fixture.shared, "claude-native")
+            .unwrap()
+            .is_none());
+        assert_eq!(fixture.audit.snapshot().len(), 1);
+        assert_eq!(
+            fixture.audit.snapshot()[0].action,
+            "native-app-handoff-cancelled"
+        );
+    }
+}

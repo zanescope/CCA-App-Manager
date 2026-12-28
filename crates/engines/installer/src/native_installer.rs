@@ -259,6 +259,9 @@ pub struct ReviewedDesktopHandoff<'a> {
 pub enum DesktopHandoffAction {
     Confirm,
     Abandon,
+    /// Explicit user dismissal of a superseded, precisely bound request.
+    /// This never uninstalls or takes ownership of a different build.
+    DismissReviewed,
 }
 
 fn changed_handoff() -> InstallerError {
@@ -356,10 +359,21 @@ pub fn settle_reviewed_desktop_handoff(
     if read()? != intent {
         return Err(changed_handoff());
     }
-    if action == DesktopHandoffAction::Abandon
-        && intent.state == NativeIntentState::Pending
-        && same_previous(observed.as_deref(), intent.previous_version.as_deref())
-    {
+    let unchanged = same_previous(observed.as_deref(), intent.previous_version.as_deref());
+    let expected_installed = observed
+        .as_deref()
+        .is_some_and(|v| same_version(v, &intent.expected_version));
+    let cancelled = match action {
+        DesktopHandoffAction::Confirm => false,
+        DesktopHandoffAction::Abandon => intent.state == NativeIntentState::Pending && unchanged,
+        DesktopHandoffAction::DismissReviewed => {
+            intent.state != NativeIntentState::Completed
+                && (unchanged
+                    || !expected_installed
+                    || intent.state == NativeIntentState::NeedsManualReview)
+        }
+    };
+    if cancelled {
         audit
             .append_idempotent(AuditRecord {
                 timestamp: Utc::now().to_rfc3339(),
@@ -381,10 +395,7 @@ pub fn settle_reviewed_desktop_handoff(
         remove_intent(&path)?;
         return Ok(true);
     }
-    if !observed
-        .as_deref()
-        .is_some_and(|v| same_version(v, &intent.expected_version))
-    {
+    if !expected_installed {
         return Err(changed_handoff());
     }
     verify_managed_install_binding(
