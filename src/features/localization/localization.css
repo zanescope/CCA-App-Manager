@@ -549,11 +549,6 @@
   border: 1px solid var(--border-subtle);
 }
 
-.extension-accent {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-strong);
-}
-
 /* =============================================================================
    Style 2 (Sidebar): Unified App Management Cards, Hero & Per-Client Sub-Tabs
    ============================================================================= */

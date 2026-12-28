@@ -18,9 +18,6 @@ export function runtimeCatalogUrl(source: DownloadSourceProfile): string {
 export const DEFAULT_REPO_I18N_PACKS_MANIFEST_URL =
   "https://raw.githubusercontent.com/zanescope/CCA-App-Manager/main/crates/foundation/i18n-pack/packs/manifest.json";
 
-export const DEFAULT_MANAGER_RELEASE_PAGE_URL =
-  "https://github.com/zanescope/CCA-App-Manager/releases";
-
 export const DEFAULT_MANAGER_UPDATE_URL =
   "https://api.github.com/repos/zanescope/CCA-App-Manager/releases/latest";
 

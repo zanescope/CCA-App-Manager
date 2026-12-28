@@ -154,12 +154,6 @@ export async function closeAppProcesses(
   });
 }
 
-export async function planCodexPortableLaunch(
-  installRoot: string,
-): Promise<CodexPortableLaunchSpec> {
-  return invokeCommand("plan_codex_portable_launch", { installRoot });
-}
-
 export async function launchCodexPortable(
   installRoot: string,
 ): Promise<CodexPortableLaunchSpec> {

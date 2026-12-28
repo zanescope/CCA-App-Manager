@@ -823,30 +823,6 @@ pub fn strip_claude_portal_from_preload(source: &str) -> Result<String> {
     strip_claude_portal_sentinels(source, false)
 }
 
-/// A language plan is derived from the authenticated backup. A portal installed
-/// afterwards is owned by the live client, even if the backup has an older one.
-pub fn preserve_live_preload_portal(planned: &str, live: &str) -> Result<String> {
-    let mut clean = strip_claude_portal_from_preload(planned)?;
-    let Some((_, footer)) = live.split_once(CCA_CLAUDE_PORTAL_BEGIN) else {
-        if live.contains(CCA_CLAUDE_PORTAL_END) {
-            return Err(ClaudeError::InvalidPack(
-                "Claude 线路组件缺少起始标记".into(),
-            ));
-        }
-        return Ok(clean);
-    };
-    if footer.contains(CCA_CLAUDE_PORTAL_BEGIN)
-        || footer.matches(CCA_CLAUDE_PORTAL_END).count() != 1
-        || !footer.trim_end().ends_with(CCA_CLAUDE_PORTAL_END)
-    {
-        return Err(ClaudeError::InvalidPack("Claude 线路组件边界异常".into()));
-    }
-    clean.push('\n');
-    clean.push_str(CCA_CLAUDE_PORTAL_BEGIN);
-    clean.push_str(footer);
-    Ok(clean)
-}
-
 pub fn strip_claude_portal_from_launcher(source: &str) -> Result<String> {
     strip_claude_portal_sentinels(source, true)
 }

@@ -154,32 +154,6 @@ fn plan_antigravity(
     })
 }
 
-impl AntigravityAsarPatchPlan {
-    pub fn preserve_active_portal(
-        &mut self,
-        live: &std::path::Path,
-        sink: &asar_core::ReplacementSink<'_>,
-    ) -> Result<()> {
-        let archive = asar_core::open_header(live)?;
-        for path in [self.preload_entry_path.as_str(), "dist/main.js"] {
-            if let Some(payload) = self.spec.replacements.get(path) {
-                let source = String::from_utf8(payload.read_bytes()?)
-                    .map_err(|_| AntigravityError::CorruptSentinelBlock(path.into()))?;
-                let updated = crate::portal_patch::preserve_portal(
-                    path,
-                    &source,
-                    &archive.read_entry_utf8(path)?,
-                )?;
-                if updated != source {
-                    self.spec
-                        .replace_output(path.to_owned(), updated.into_bytes(), sink)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 struct AnchoredPreload {
     path: String,
     source: String,

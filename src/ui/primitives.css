@@ -112,12 +112,6 @@ svg {
   background: var(--button-primary-pressed);
 }
 
-.btn-secondary-lg {
-  min-height: var(--control-min-height);
-  padding: 0 18px;
-  font-size: 14px;
-}
-
 .btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -212,8 +206,6 @@ svg {
 .seg-tab:focus-visible,
 .subtab-item:focus-visible,
 .seg button:focus-visible,
-.mode-option:focus-visible,
-.preset-chip:focus-visible,
 .model-chip:focus-visible,
 .utility-icon-btn:focus-visible,
 .notice-dismiss:focus-visible,
@@ -297,12 +289,6 @@ svg {
   background: var(--bg-well);
   box-shadow: var(--shadow-well-inset);
   max-width: 100%;
-}
-
-.segmented-well--full {
-  display: grid;
-  width: 100%;
-  align-self: stretch;
 }
 
 /* Clean underline sub-tab bar (clearly subordinate to top floating dock pills) */
@@ -1045,73 +1031,7 @@ pre {
   color: var(--text-primary);
 }
 
-/* Chips, Danger Zone & Audit Utilities */
-.preset-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 12px;
-}
-
-.preset-label {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  margin-right: 4px;
-}
-
-.preset-chip {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    background-color 140ms var(--ease-out-expo),
-    border-color 140ms var(--ease-out-expo),
-    color 140ms var(--ease-out-expo);
-}
-
-.preset-chip:hover:not(:disabled) {
-  background: var(--bg-subtle);
-  color: var(--text-primary);
-}
-
-.preset-chip.active {
-  background: var(--brand-primary);
-  border-color: var(--brand-primary);
-  color: var(--text-on-primary);
-}
-
-.preset-chip:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.danger-zone {
-  margin-top: 12px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  background: var(--danger-bg);
-  border: 1px solid var(--danger-border);
-}
-
-.danger-zone-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 8px;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--danger);
-}
-
+/* Model chips and audit utilities */
 .model-chip-list {
   display: flex;
   flex-wrap: wrap;
@@ -1169,25 +1089,6 @@ pre {
   color: var(--text-secondary);
 }
 
-.empty-state-box {
-  padding: 24px 20px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  border: 1px dashed var(--border-subtle);
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-}
-
-.empty-state-box p {
-  margin: 0;
-  max-width: 480px;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
 .dropzone-box {
   padding: 14px 16px;
   border-radius: var(--radius-md);
@@ -1239,7 +1140,6 @@ pre {
 .stack-xs { display: flex; flex-direction: column; gap: 8px; }
 .stack-sm { display: flex; flex-direction: column; gap: 12px; }
 .stack-md { display: flex; flex-direction: column; gap: 16px; }
-.stack-lg { display: flex; flex-direction: column; gap: 20px; }
 .row-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .row-between { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .divider-top { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-subtle); }
@@ -1250,16 +1150,11 @@ pre {
 .mt-xs { margin-top: 8px; }
 .mb-xs { margin-bottom: 6px; }
 .mt-sm { margin-top: 12px; }
-.mt-md { margin-top: 16px; }
 .mb-0 { margin-bottom: 0; }
 .mb-sm { margin-bottom: 12px; }
-.mb-md { margin-bottom: 16px; }
-.min-w-0 { min-width: 0; }
 .flex-1-min { min-width: 0; flex: 1; }
-.full-width { width: 100%; }
 .text-ok { color: var(--success); }
 .text-warn { color: var(--warning); }
-.text-muted { color: var(--text-secondary); }
 .extension-title { font-weight: 600; font-size: 13.5px; color: var(--text-primary); }
 .section-heading-sm { font-weight: 700; font-size: 14px; color: var(--text-primary); }
 .kpi-hash { display: block; margin-top: 3px; }

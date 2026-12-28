@@ -28,13 +28,12 @@ use asar_core::AsarPatchSpec;
 use electron_state::{
     accept_unverified_version_as_local_baseline_with_bundle_sync, classify_install_baseline,
     create_versioned_backup_set_with_bundle_sync, discover_pending_journals_readonly,
-    execute_versioned_asar_patch_with_precommit, execute_versioned_restore_with_precommit,
-    load_active_backup, load_journal_under_lock, recover_journal_under_lock,
-    reread_and_finalize_under_lock, resolve_blocked_journal_manually_under_lock,
-    tx_scoped_sibling_path, AuditFileRecord, AuditRecord, BackupSetManifest,
-    BaselineClassification, BaselineProvenance, CrashPoint, InstallBaselineState,
-    InstallTargetFiles, RecoveryOutcome, SharedStateRoot, SignatureVerifier, StagedFileWrite,
-    TargetLockGuard, TxJournal, TxState, VersionedPatchResult,
+    execute_versioned_restore_with_precommit, load_active_backup, load_journal_under_lock,
+    recover_journal_under_lock, reread_and_finalize_under_lock,
+    resolve_blocked_journal_manually_under_lock, tx_scoped_sibling_path, AuditFileRecord,
+    AuditRecord, BackupSetManifest, BaselineClassification, BaselineProvenance, CrashPoint,
+    InstallBaselineState, InstallTargetFiles, RecoveryOutcome, SharedStateRoot, SignatureVerifier,
+    StagedFileWrite, TargetLockGuard, TxJournal, TxState, VersionedPatchResult,
 };
 use i18n_pack::{PackLocale, TargetApp};
 use serde::{Deserialize, Serialize};

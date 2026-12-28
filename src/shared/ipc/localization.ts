@@ -110,10 +110,6 @@ export async function createAsarBackup(app: string, asarPath: string): Promise<A
   return invokeCommand("create_asar_backup", { app, asarPath });
 }
 
-export async function restoreAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
-  return invokeCommand("restore_asar_backup", { app, asarPath });
-}
-
 export async function acceptUnverifiedVersion(
   app: string,
   asarPath: string,

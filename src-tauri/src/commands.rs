@@ -19,9 +19,9 @@ use workbench::{
     CodexPortableCloneReport, CodexPortableLaunchSpec, CodexStoreUpgradeOptions,
     CodexStoreUpgradeResult, ConfigHealthReport, DeepCleanExecutionReport, DeepCleanPlan,
     DeepCleanSelection, FetchedCatalogManifest, IpcError, LaunchDesktopAppReport,
-    ManagedInstallRecord, ModelsCheckReport, PackLocale, QuitPolicy, RecoveryOutcome,
-    RemotePackSyncReport, TargetApp, TxJournal, UninstallExecutionReport, UninstallPlan,
-    UninstallSelection, VerifiedInstallerLaunchResult, CCA_STATUSLINE_MARKER,
+    ManagedInstallRecord, ModelsCheckReport, PackLocale, RecoveryOutcome, RemotePackSyncReport,
+    TargetApp, TxJournal, UninstallExecutionReport, UninstallPlan, UninstallSelection,
+    VerifiedInstallerLaunchResult, CCA_STATUSLINE_MARKER,
 };
 
 use crate::codex_sidebar::{installation_assets, installation_policy, CodexSidebarReviews};
@@ -297,14 +297,12 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
             }
             TargetApp::Claude => apply_claude_in_process_portal(
                 asar.to_owned(),
-                None,
                 self.state.clone(),
                 self.connections.clone(),
             )
             .map(|_| ()),
             TargetApp::Antigravity => apply_antigravity_in_process_portal(
                 asar.to_owned(),
-                None,
                 self.state.clone(),
                 self.connections.clone(),
             )
@@ -516,29 +514,6 @@ pub fn create_asar_backup(
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
             state.process_probe.as_ref(),
-        )
-        .map_err(Into::into)
-}
-
-#[tauri::command(async)]
-pub fn restore_asar_backup(
-    app: String,
-    asar_path: String,
-    state: State<'_, AppState>,
-    connections: State<'_, ConnectionIpcState>,
-) -> IpcResult<AuditRecord> {
-    let verifier = state.coordinator.signature_verifier_for(&app);
-    state
-        .coordinator
-        .execute_versioned_restore_with_gateway(
-            &app,
-            &PathBuf::from(&asar_path),
-            verifier.as_ref(),
-            state.process_probe.as_ref(),
-            Some((
-                &connections.flavor.endpoint_policy(),
-                connections.vault.as_ref(),
-            )),
         )
         .map_err(Into::into)
 }
@@ -1621,28 +1596,6 @@ pub fn get_operation_snapshot(state: State<'_, AppState>) -> ActiveOperationSnap
     state.coordinator.operation_snapshot().for_display()
 }
 
-#[tauri::command]
-pub fn evaluate_quit_policy(
-    force_quit: Option<bool>,
-    confirm_close: Option<bool>,
-    state: State<'_, AppState>,
-) -> QuitPolicy {
-    state
-        .coordinator
-        .evaluate_quit_policy(force_quit.unwrap_or(false), confirm_close.unwrap_or(false))
-}
-
-#[tauri::command(async)]
-pub fn plan_codex_portable_launch(
-    install_root: String,
-    state: State<'_, AppState>,
-) -> IpcResult<CodexPortableLaunchSpec> {
-    state
-        .coordinator
-        .plan_codex_portable_launch(&PathBuf::from(&install_root))
-        .map_err(Into::into)
-}
-
 #[tauri::command(async)]
 pub fn launch_codex_portable(
     install_root: String,
@@ -1940,21 +1893,6 @@ pub fn set_privacy_mode(
     privacy: State<'_, workbench::PrivacyMode>,
 ) -> IpcResult<()> {
     privacy.set(privacy_mode).map_err(Into::into)
-}
-
-// Older renderers push a session flag at startup. They do not have permission
-// to replace a newer user's persisted preference with their default false.
-#[tauri::command(async)]
-pub fn set_portal_sidebar_privacy(
-    privacy_mode: bool,
-    privacy: State<'_, workbench::PrivacyMode>,
-) -> IpcResult<()> {
-    if privacy_mode {
-        privacy.reset_sidebar();
-    } else {
-        privacy.read()?;
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -2985,13 +2923,12 @@ fn format_safe_statusline_command(exe: &std::path::Path) -> Result<String, Workb
 #[tauri::command(async)]
 pub fn apply_antigravity_in_process_portal(
     asar_path: String,
-    _allow_route_switch: Option<bool>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<AntigravityPortalApplyResult> {
     #[cfg(not(any(cca_client_portal, test)))]
     {
-        let _ = (asar_path, _allow_route_switch, state, connections);
+        let _ = (asar_path, state, connections);
         Err(portal::unavailable())
     }
     #[cfg(any(cca_client_portal, test))]
@@ -3074,13 +3011,12 @@ pub fn remove_claude_code_statusline(
 #[tauri::command(async)]
 pub fn apply_claude_in_process_portal(
     asar_path: String,
-    _allow_mode_relaunch: Option<bool>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ClaudePortalApplyResult> {
     #[cfg(not(any(cca_client_portal, test)))]
     {
-        let _ = (asar_path, _allow_mode_relaunch, state, connections);
+        let _ = (asar_path, state, connections);
         Err(portal::unavailable())
     }
     #[cfg(any(cca_client_portal, test))]

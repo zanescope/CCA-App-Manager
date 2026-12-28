@@ -1,10 +1,7 @@
 //! Structural plan for the in-process Windows Codex account sidebar.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
-use asar_core::{
-    integrity::read_embedded_asar_hash_file, open_header, AsarPatchSpec, ParsedAsar,
-    ReplacementSink,
-};
+use asar_core::{integrity::read_embedded_asar_hash_file, open_header, AsarPatchSpec, ParsedAsar};
 use serde::Serialize;
 use std::{fs, io::ErrorKind, path::Path};
 use url::{Host, Url};
@@ -1579,27 +1576,6 @@ pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, Sideb
     Ok(spec)
 }
 
-fn extract_connection_sentinel_block(live_main: &str) -> Result<Option<String>, SidebarError> {
-    const CONN_MARKER: &str =
-        "/* CCA_CODEX_PORTAL_BEGIN */,require(\"./cca-account-portal.cjs\").install(";
-    let Some(start) = live_main.find(CONN_MARKER) else {
-        return Ok(None);
-    };
-    let tail = &live_main[start..];
-    let Some(end_rel) = tail.find(CCA_CODEX_PORTAL_END) else {
-        return Err(SidebarError::InvalidLayout);
-    };
-    Ok(Some(
-        tail[..end_rel + CCA_CODEX_PORTAL_END.len()].to_owned(),
-    ))
-}
-
-fn has_windows_menu_sentinel_block(live_main: &str) -> bool {
-    live_main.contains(
-        "/* CCA_CODEX_PORTAL_BEGIN */require(\"./cca-account-portal.cjs\").withWindowsMenu(",
-    )
-}
-
 fn extract_preload_sentinel_block(live_preload: &str) -> Result<Option<String>, SidebarError> {
     let Some(start) = live_preload.find(CCA_CODEX_PORTAL_BEGIN) else {
         return Ok(None);
@@ -1620,75 +1596,6 @@ fn extract_preload_sentinel_block(live_preload: &str) -> Result<Option<String>, 
         suffix_end += 1;
     }
     Ok(Some(live_preload[prefix_start..suffix_end].to_owned()))
-}
-
-/// Preserve an active v3 Codex account sidebar when re-planning localization from the original
-/// English backup archive, so localization and the config plugin cleanly coexist in both orders.
-pub fn preserve_active_codex_sidebar_in_plan(
-    live_asar: &Path,
-    spec: &mut AsarPatchSpec,
-    sink: &ReplacementSink<'_>,
-) -> Result<(), SidebarError> {
-    let live = open_header(live_asar)?;
-    let Some(marker) = read_install_marker(&live)? else {
-        return Ok(());
-    };
-    if marker.removed == Some(true) {
-        return Ok(());
-    }
-    if marker.schema_version < 3 {
-        return Err(SidebarError::LegacySidebarRequiresRemoval);
-    }
-    let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
-
-    if let Some(planned_payload) = spec.replacements.get(&main_chunk) {
-        let planned_bytes = planned_payload.read_bytes()?;
-        let mut planned_main =
-            String::from_utf8(planned_bytes).map_err(|_| SidebarError::InvalidLayout)?;
-        planned_main = strip_codex_portal_inline_sentinels(&planned_main)?;
-        let live_main = live.read_entry_utf8(&main_chunk)?;
-        let conn_block =
-            extract_connection_sentinel_block(&live_main)?.ok_or(SidebarError::InvalidLayout)?;
-        let anchors = parse_sidebar_anchors(&planned_main)?.ok_or(SidebarError::InvalidLayout)?;
-        let conn_anchor = anchors.connection_anchor;
-        planned_main = replace_anchor(
-            &planned_main,
-            &conn_anchor,
-            &format!("{conn_anchor}{conn_block}"),
-        )?;
-        if has_windows_menu_sentinel_block(&live_main) {
-            let wm = anchors.windows_menu.ok_or(SidebarError::InvalidLayout)?;
-            planned_main = replace_anchor(&planned_main, &wm.call_anchor, &menu_replacement(&wm))?;
-        }
-        spec.replace_output(&main_chunk, planned_main.into_bytes(), sink)?;
-    }
-
-    if let Some(host) = spec.replacements.get(APP_SERVER_HOST) {
-        let layout = inspect_sidebar_layout_in_parsed(&live)?;
-        let main = live.read_entry_utf8(&main_chunk)?;
-        let (raw, _) = installed_binding(&main, &connection_prefix(&layout))?;
-        let flags: InstalledFlags = serde_json::from_str(raw)?;
-        let source =
-            String::from_utf8(host.read_bytes()?).map_err(|_| SidebarError::InvalidLayout)?;
-        let next = model_host_source(&source, flags.wants_host())?;
-        if next != source {
-            spec.replace_output(APP_SERVER_HOST, next.into_bytes(), sink)?;
-        }
-    }
-    let entry = crate::preload::Preload::resolve(&live).ok_or(SidebarError::InvalidLayout)?;
-    if let Some(planned_preload_payload) = spec.replacements.get(entry.path) {
-        let live_preload = live.read_entry_utf8(entry.path)?;
-        if let Some(block) = extract_preload_sentinel_block(&live_preload)? {
-            let planned_bytes = planned_preload_payload.read_bytes()?;
-            let planned_str =
-                String::from_utf8(planned_bytes).map_err(|_| SidebarError::InvalidLayout)?;
-            let clean = strip_codex_portal_preload_sentinels(&planned_str)?;
-            let merged = format!("{clean}{block}");
-            spec.replace_output(entry.path, merged.into_bytes(), sink)?;
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

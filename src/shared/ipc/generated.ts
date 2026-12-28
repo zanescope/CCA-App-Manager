@@ -449,9 +449,9 @@ export interface IpcCommands {
   abandon_catalog_replacement: { args: { app: TargetApp; confirmation: string }; result: boolean };
   accept_unverified_version: { args: { app: string; asarPath: string }; result: AcceptUnverifiedVersionReport };
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
-  apply_antigravity_in_process_portal: { args: { asarPath: string; allowRouteSwitch?: boolean | null }; result: AntigravityPortalApplyResult };
+  apply_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalApplyResult };
   apply_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineApplyResult };
-  apply_claude_in_process_portal: { args: { asarPath: string; allowModeRelaunch?: boolean | null }; result: ClaudePortalApplyResult };
+  apply_claude_in_process_portal: { args: { asarPath: string }; result: ClaudePortalApplyResult };
   apply_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction; confirmation: string }; result: TxJournal };
   balance_window_active: { args: Record<string, never>; result: boolean };
   cancel_operation: { args: { operationId: string }; result: CancelOutcome };
@@ -482,7 +482,6 @@ export interface IpcCommands {
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
   download_manager_update: { args: { downloadUrl: string; fileName: string; expectedSizeBytes: number; expectedSha256: string; mirrorPrefix?: string | null }; result: ManagerUpdateDownloadResult };
   estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
-  evaluate_quit_policy: { args: { forceQuit?: boolean | null; confirmClose?: boolean | null }; result: QuitPolicy };
   execute_deep_clean: { args: { app: TargetApp; expectedPlanDigest: string; cleanSelection: DeepCleanSelection }; result: DeepCleanExecutionReport };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
@@ -524,7 +523,6 @@ export interface IpcCommands {
   open_cc_switch_default_apps: { args: Record<string, never>; result: null };
   open_manager_release_url: { args: { url?: string | null }; result: null };
   open_repository_url: { args: Record<string, never>; result: null };
-  plan_codex_portable_launch: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
   prepare_claude_runtime: { args: { request: ClaudeRuntimeRequest }; result: ClaudeRuntimeStatus };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
@@ -547,7 +545,6 @@ export interface IpcCommands {
   resolve_blocked_transaction: { args: { installRoot: string; txId: string; resolutionNote: string }; result: TxJournal };
   resolve_codex_locale_conflict: { args: { installRoot: string; resolutionNote: string }; result: AuditRecord };
   restore_antigravity_localization: { args: { asarPath: string; clearCaches?: boolean | null }; result: AntigravityRestoreResult };
-  restore_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   restore_claude_localization: { args: { asarPath: string }; result: TxJournal };
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   restore_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmation: string; confirmed: boolean }; result: DowngradeSnapshot };
@@ -559,7 +556,6 @@ export interface IpcCommands {
   save_scan_summary: { args: Record<string, never>; result: null };
   scan_all_apps: { args: { manual?: boolean | null; onDiscovery?: Channel<AllAppsScanReport> | null }; result: AllAppsScanReport };
   set_cc_switch_import_enabled: { args: { enabled: boolean }; result: null };
-  set_portal_sidebar_privacy: { args: { privacyMode: boolean }; result: null };
   set_privacy_mode: { args: { privacyMode: boolean }; result: null };
   stage_connection_provider: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: StagedProviderPreview };
   sync_claude_portable_from_store: { args: { expectedVersion: string; expectedInstallRoot?: string | null }; result: string };

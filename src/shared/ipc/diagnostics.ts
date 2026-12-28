@@ -115,16 +115,6 @@ export async function getOperationSnapshot(): Promise<ActiveOperationSnapshot> {
   return invokeCommand("get_operation_snapshot");
 }
 
-export async function evaluateQuitPolicy(
-  forceQuit = false,
-  confirmClose = false,
-): Promise<QuitPolicy> {
-  if (!isTauriRuntime()) {
-    return { decision: "allow" };
-  }
-  return invokeCommand("evaluate_quit_policy", { forceQuit, confirmClose });
-}
-
 export async function listenQuitBlocked(
   onBlocked: (policy: BlockedQuitPolicy) => void,
 ): Promise<() => void> {
