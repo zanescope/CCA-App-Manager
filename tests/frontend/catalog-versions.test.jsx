@@ -1178,3 +1178,94 @@ test("cached or downloaded mismatched Codex MSIX offers explicit actual-version 
     expectedSha256: "b".repeat(64),
   }));
 });
+
+test("a four-part compatibility label never replaces the application release in either catalog view", async () => {
+  const appVersion = "26.1209.32027";
+  const packageVersion = "26.1209.2770.0";
+  const release = { ...entry("codex", packageVersion, "a"), appVersion, packageVersion, packageFormat: "msix" };
+  ipc.fetchCatalogManifest.mockResolvedValue({ ...manifest(), apps: [release], rawCatalog: JSON.stringify({ apps: [release] }) });
+  await open();
+  const compact = card("codex");
+  expect(compact.querySelector(".catalog-version-trigger").textContent).toBe("v" + appVersion);
+  expect(compact.textContent).toContain("MSIX 包 v" + packageVersion);
+  await click(compact.querySelector(".catalog-version-trigger"));
+  const row = dialog().querySelector(".catalog-version");
+  expect(row.querySelector(".catalog-version-number").textContent).toBe("v" + appVersion);
+  expect(row.querySelector("input").value).toBe(packageVersion);
+  expect(row.textContent).toContain("MSIX 包 v" + packageVersion);
+  const details = dialog().querySelector("details.catalog-package-details");
+  expect(details.textContent).toContain("SHA-256");
+  expect(details.textContent).toContain(release.sha256);
+  expect(details.textContent).toContain("x64");
+  expect(details.textContent).toContain("签名");
+});
+
+test("a package-only MSIX row marks the payload unknown without authorizing automatic replacement", async () => {
+  const packageVersion = "26.1222.1234.0";
+  const release = { ...entry("codex", packageVersion, "a"), packageVersion, packageFormat: "msix" };
+  ipc.fetchCatalogManifest.mockResolvedValue({ ...manifest(), apps: [release], rawCatalog: JSON.stringify({ apps: [release] }) });
+  await openPicker("codex", "26.1209.32027");
+  const row = dialog().querySelector(".catalog-version");
+  expect(row.querySelector(".catalog-version-number").textContent).toBe("应用版本待核实");
+  expect(row.textContent).toContain("MSIX 包 v" + packageVersion);
+  expect(button(dialog(), "设为目标版本")).toBeUndefined();
+  expect(button(dialog(), "下载并更新")).toBeUndefined();
+});
+
+test.each(["step", "sidebar"])("%s highlights the app release and separates each physical copy's package source", async layout => {
+  const report = codexCopies(false);
+  const [system, portable] = ["msix-store", "portable"].map(kind => report.codexInstallOptions.find(item => item.installKind === kind));
+  report.clientVersions = [
+    { ...system, app: "codex", channel: "store", appSource: "asar", evidence: "known",
+      appVersion: "26.1209.32027", packageVersion: "26.1209.2770.0", architecture: "x64", packageFormat: "msix" },
+    { ...portable, app: "codex", channel: "portable", appSource: "asar", evidence: "known",
+      appVersion: "26.1201.41126", sourcePackageVersion: "26.1201.5006.0", architecture: "x64" },
+  ];
+  ipc.scanAllApps.mockResolvedValue(report);
+  await act(async () => root.render(layout === "sidebar" ? <Harness sidebar="codex" /> : <Harness step />));
+  if (layout === "step") await click(container.querySelector('[data-client-switch="codex"]'));
+  const panel = container.querySelector(".client-version-details");
+  expect(panel).toBeTruthy();
+  expect(panel.querySelector("summary").textContent).toContain("MSIX 包 v26.1209.2770.0");
+  expect(panel.querySelector("tr[aria-current=true]").textContent).toContain("v26.1209.32027");
+  expect(panel.querySelectorAll("tbody tr")).toHaveLength(2);
+  expect(panel.textContent).toContain("来源包 v26.1201.5006.0");
+  expect(panel.textContent).not.toContain("C:/Store");
+  expect(container.querySelector("[data-app-version]").textContent).toContain("v26.1209.32027");
+});
+
+test("missing asar release never displays a normalized package or inferred value as application version", async () => {
+  const report = scan("codex", "26.1209.2770");
+  report.clientVersions = [{ ...report.codex, app: "codex", track: "system", active: true,
+    channel: "store", appVersion: null, appSource: "unknown", evidence: "packageOnly",
+    packageVersion: "26.1209.2770.0", packageFormat: "msix" }];
+  ipc.scanAllApps.mockResolvedValue(report);
+  await act(async () => root.render(<Harness sidebar="codex" />));
+  expect(container.querySelector("[data-app-version]").textContent).toContain("应用版本待核实");
+  expect(container.querySelector(".client-version-details summary").textContent).toContain("MSIX 包 v26.1209.2770.0");
+});
+
+test("same-app Claude portable sync requires explicit confirmation of the physical source package", async () => {
+  const local = scan("claude", "19.9903.1");
+  const portable = { label: "便携副本", track: "store", installKind: "portable", installRoot: "C:/portable", appVersion: "19.9903.1", active: true };
+  const store = { label: "微软商店版", track: "msix", installKind: "msix-store", installRoot: "C:/store", appVersion: "19.9903.1", active: false };
+  Object.assign(local.claude, portable);
+  local.claudeInstallOptions = [store, portable];
+  local.claudeMsixAppVersion = store.appVersion;
+  local.claudeMsixPackageVersion = "19.9903.3.0";
+  local.claudeMsixInstallRoot = store.installRoot;
+  local.clientVersions = [
+    { ...store, app: "claude", channel: "store", packageVersion: "19.9903.3.0", appSource: "asar", evidence: "known" },
+    { ...portable, app: "claude", channel: "portable", sourcePackageVersion: "19.9903.2.0", appSource: "asar", evidence: "known" },
+  ];
+  ipc.scanAllApps.mockResolvedValue(local);
+  ipc.syncClaudePortableFromStore.mockResolvedValue("OK");
+  await act(async () => root.render(<Harness step />));
+  await click(button(container, "版本选择"));
+  expect(button(container, "一键更新")).toBeUndefined();
+  await click(button(dialog(), "核对安装包修订"));
+  expect(ipc.syncClaudePortableFromStore).not.toHaveBeenCalled();
+  expect(dialog().textContent).toContain("19.9903.2.0 → 19.9903.3.0");
+  await click(button(dialog(), "确认同步修订"));
+  expect(ipc.syncClaudePortableFromStore).toHaveBeenCalledExactlyOnceWith("19.9903.1", "C:/portable", "19.9903.3.0", true);
+});

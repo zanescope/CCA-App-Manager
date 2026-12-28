@@ -1,3 +1,4 @@
+import { ClientVersionDetails, availableVersion, versionNotice } from "./ClientVersionDetails";
 import { ClientDialogs } from "./ClientDialogs";
 import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useId, useRef, useState } from "react";
@@ -127,12 +128,10 @@ export function LocalizationPage({
   const detected = detectedByClient[focusedClient];
   const isLocalized = isClientLocalized(focusedClient, scan);
 
-  const { active, target, targetLabel, updateInfo, cached, canInstall } = clientInstallView(lifecycle, focusedClient);
-  const localVersion = target && updateInfo?.inAppVersion && !/^\d+(\.\d+){3}$/.test(target.version)
-    ? updateInfo.inAppVersion
-    : updateInfo?.remoteEntry ? updateInfo.localVersion : installedClientVersion(focusedClient, scan);
-  const inAppVersion = updateInfo?.inAppVersion ?? (focusedClient === "codex" &&
-    scan?.codex.installKind === "msix-store" ? scan.codexMsixAppVersion : null);
+  const { active, targetLabel, updateInfo, cached, canInstall } = clientInstallView(lifecycle, focusedClient);
+  const localVersion = installedClientVersion(focusedClient, scan);
+  const nextVersion = availableVersion(updateInfo);
+  const notice = versionNotice(updateInfo);
   const needsUpdate = updateInfo?.status === "update-available";
   const updateCached = Boolean(needsUpdate && cached);
   const installDetected = updateInfo?.remoteEntry ? updateInfo.installed : detected;
@@ -276,23 +275,16 @@ export function LocalizationPage({
                 </span>
               )}
               {!targetLabel && step1Done && (
-                <span className="step-summary step-summary--truncate"
-                  data-dual-version={inAppVersion && inAppVersion !== localVersion ? "true" : undefined}
-                  title={inAppVersion && inAppVersion !== localVersion
-                    ? `MSIX 包 v${localVersion}（应用内版本 ${inAppVersion}）`
-                    : updateInfo?.versionNote ?? undefined}>
-                  {channelLabel && inAppVersion && inAppVersion !== localVersion
-                    ? channelLabel : (channelLabel ? channelLabel + " · " : "") + "已安装"}{localVersion ? ` v${localVersion}` : ""}
-                  {hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
-                  {inAppVersion && inAppVersion !== localVersion
-                    ? `（应用内 ${inAppVersion}）`
-                    : ""}
+                <span className="step-summary step-summary--truncate" data-app-version={localVersion ?? ""}
+                  title={updateInfo?.versionNote ?? undefined}>
+                  {channelLabel && channelLabel + " · "}{localVersion ? `已安装 v${localVersion}` : "应用版本待核实"}
+                  {!notice && hasNoClientUpdate(updateInfo?.status) ? ` · ${NO_UPDATE_LABEL}` : ""}
                 </span>
               )}
               {!targetLabel && needsUpdate && (
                 <span className={`status-badge ${updateCached ? "status-ok" : "status-warn"}`}>
-                  {channelLabel && channelLabel + " · "}{updateInfo?.latestVersion
-                    ? `v${updateInfo.latestVersion} ${updateCached ? "已下载" : "可用"}`
+                  {channelLabel && channelLabel + " · "}{nextVersion
+                    ? `${nextVersion} ${updateCached ? "已下载" : "可用"}`
                     : "MSIX 版本待校验"}
                 </span>
               )}
@@ -337,8 +329,8 @@ export function LocalizationPage({
                   className="btn btn-primary step-cta-btn"
                   title={
                     targetLabel ?? (needsUpdate
-                      ? updateCached && updateInfo?.latestVersion
-                        ? `本地已缓存 v${updateInfo.latestVersion}，更新前会刷新清单`
+                      ? updateCached && nextVersion
+                        ? `本地已缓存 ${nextVersion}，更新前会刷新清单`
                         : focusedClient === "claude" && active?.channel === "portable" ? "从本机商店版同步到便携版" : "刷新安装包清单并更新"
                       : focusedClient === "codex" && scan?.os === "windows"
                         ? "默认使用最新的官方离线 MSIX，指定版本请点「版本选择」"
@@ -364,6 +356,7 @@ export function LocalizationPage({
               </div>
             )}
           </div>
+          <ClientVersionDetails client={focusedClient} scan={scan} update={updateInfo} />
         </section>
 
         {/* Step 2: Interface Localization */}

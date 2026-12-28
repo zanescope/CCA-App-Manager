@@ -196,6 +196,10 @@ export function useLifecycle({
       generation,
       scan: {
         ...scan,
+        clientVersions: [
+          ...(scan.clientVersions ?? []).filter(entry => entry.app !== "claude"),
+          ...(snapshot.clientVersions ?? []).filter(entry => entry.app === "claude"),
+        ],
         capabilities: [
           ...(scan.capabilities ?? []).filter(entry => entry.app !== "claude"),
           ...(snapshot.capability ? [snapshot.capability] : []),

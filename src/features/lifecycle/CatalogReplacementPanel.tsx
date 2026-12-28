@@ -1,3 +1,4 @@
+import { compareVersions } from "./clientUpdates";
 import { useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { formatBytes } from "../../shared/format";
@@ -13,10 +14,12 @@ function ReplacementDecision({ flow }: { flow: CatalogReplacement }) {
   const replace = decision.kind === "replace" ? decision.value : null;
   const versions = decision.kind === "replace" ? decision.versions : undefined;
   const snapshot = decision.kind === "restore" ? decision.value : replace?.snapshot;
+  const revision = replace && !replace.downgrade && replace.fromPackageVersion && replace.toPackageVersion &&
+    compareVersions(replace.fromPackageVersion, replace.toPackageVersion) === -1;
   const title = decision.kind === "abandon" ? "取消启动确认" : decision.kind === "restore" ? "恢复回退快照" :
-    replace?.track === "separate" ? "并列安装" : replace?.downgrade ? "回退版本" : "同版重装";
+    replace?.track === "separate" ? "并列安装" : replace?.downgrade ? "回退版本" : revision ? "安装包修订" : "同版重装";
   const button = decision.kind === "abandon" ? "确认取消" : decision.kind === "restore" ? "确认恢复快照" :
-    replace?.track === "separate" ? "确认并列安装" : replace?.downgrade ? "确认回退" : "确认重装";
+    replace?.track === "separate" ? "确认并列安装" : replace?.downgrade ? "确认回退" : revision ? "确认安装修订" : "确认重装";
   return (
     <ModalDialog role="alertdialog" title={title} onClose={flow.cancel} closable={!busy}
       className="catalog-replacement-dialog"
@@ -28,9 +31,13 @@ function ReplacementDecision({ flow }: { flow: CatalogReplacement }) {
       </>}>
       <div className="stack-sm">
         {versions ? <>
-          <strong>MSIX 包 v{versions.fromPackage} → v{versions.toPackage}</strong>
-          <span>客户端 v{versions.fromApp} → v{versions.toApp}</span>
-        </> : <strong>v{value.fromVersion} → v{value.toVersion}</strong>}
+          <strong>客户端 v{versions.fromApp} → v{versions.toApp}</strong>
+          <span>MSIX 包 v{versions.fromPackage} → v{versions.toPackage}</span>
+        </> : <>
+          <strong>{replace ? "应用版本" : "版本记录"} v{value.fromVersion} → v{value.toVersion}</strong>
+          {replace?.toPackageVersion && <span>来源包 {replace.fromPackageVersion ? "v" + replace.fromPackageVersion : "未知"} → v{replace.toPackageVersion}</span>}
+        </>}
+        {revision && <p>应用版本不变，只更新安装包修订。完成后请核对启动结果。</p>}
         {replace && (
           <>
             <p>{replace.track === "separate" ? "安装到独立目录，保留现有便携副本。各版本仍可能共用用户数据。" :
@@ -72,7 +79,8 @@ export function CatalogReplacementPanel({ flow }: { flow: CatalogReplacement }) 
     <div className="stack-sm catalog-replacement-panel">
       {pending && (
         <div className="surface-muted stack-sm" role="status">
-          <strong>等待启动确认 · v{pending.fromVersion} → v{pending.toVersion}</strong>
+          <strong>等待启动确认 · {pending.track === "store" && !pending.toPackageVersion && pending.fromVersion.split(".").length === 4 ? "MSIX 包 " : ""}v{pending.fromVersion} → v{pending.toVersion}</strong>
+          {pending.toPackageVersion && <span>{pending.track === "store" ? "MSIX 包" : "来源包"} {pending.fromPackageVersion ? "v" + pending.fromPackageVersion : "未知"} → v{pending.toPackageVersion}</span>}
           <p>完成安装后，请{pending.track === "separate" ? "先选中新安装的便携副本，再" : ""}启动客户端，确认可正常使用后完全关闭。
             请重新扫描并确认。{flow.recoveryHint}</p>
           <div className="row-wrap">
@@ -98,7 +106,7 @@ export function CatalogReplacementPanel({ flow }: { flow: CatalogReplacement }) 
         <div className="inline-tip text-warn" role="alert">{snapshots?.[0].damagedCount} 份快照无法读取，已保留原文件。仍可预览其他快照。</div>}
       {snapshots?.map(item => (
         <div className="row-between" key={item.id}>
-          <span className="inline-tip">{item.restorePending && "恢复未完成 · "}v{item.fromVersion} → v{item.toVersion} ·
+          <span className="inline-tip">{item.restorePending && "恢复未完成 · "}{item.app === "codex" && item.fromVersion.split(".").length === 4 && item.toVersion.split(".").length === 4 ? "包版本记录 " : ""}v{item.fromVersion} → v{item.toVersion} ·
             {" "}{new Date(item.createdAt).toLocaleString()} · {formatBytes(item.totalBytes)}</span>
           <BusyButton busyKey="catalog:replacement:restore" className="btn btn-sm" disabled={busy}
             onAction={() => flow.previewRestore(item.id)}>预览恢复</BusyButton>

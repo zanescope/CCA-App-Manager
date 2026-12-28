@@ -1,12 +1,17 @@
 import { compareParsedVersions, compareVersions, isStableVersion, parseVersion } from "../../../mirror-kit/scripts/lib/client-version.mjs";
 export { compareVersions };
-import { activeInstallation, isPortableCopy } from "./activeInstallation";
+import { activeInstallation, clientVersionEvidence, isPortableCopy, sameInstallationRoot } from "./activeInstallation";
+import {
+  catalogIsMsix, catalogMismatch, catalogVersions, decideVersion, packageNumber, type VersionDecision,
+} from "./versionDecision";
+export { catalogVersions, clientVersionEvidence, type VersionDecision };
 import { cleanDisplayPath } from "../../shared/format";
 import type {
   AllAppsScanReport,
   CachedCatalogArtifact,
   CatalogArtifactSummary,
   CatalogDownloadResult,
+  ClientVersionInfo,
   FetchedCatalogManifest,
   ManagedInstallRecord,
 } from "../../shared/ipc";
@@ -31,8 +36,7 @@ export const VERSION_MISMATCH_LABEL = "安装包与清单版本不符，请重�
 // Keep this exact comparison in sync with check_codex_version in the installer.
 export function mismatchedCodexVersion(entry: CatalogArtifactSummary, pkg?: string, app?: string) {
   if (!isCodexStoreCatalogEntry(entry)) return;
-  const actual = isPackageVersion(entry.version) ? pkg : app;
-  return actual && actual !== entry.version ? actual : undefined;
+  return catalogMismatch(entry, pkg, app);
 }
 
 export interface VerifiedActualCodexInstall {
@@ -59,43 +63,26 @@ export function verifiedActualCodexInstall(
     return null;
   }
   const matchedDownload = matchesCatalogDownload(entry, downloaded) ? downloaded : undefined;
-  const pkgVer =
-    matchedDownload?.msixPackageVersion ?? cached?.codexStoreVersions?.cachedPackageVersion ?? null;
-  const appVer =
-    matchedDownload?.msixAppVersion ?? cached?.codexStoreVersions?.cachedAppVersion ?? null;
-  const mismatched = mismatchedCodexVersion(entry, pkgVer ?? undefined, appVer ?? undefined);
-  if (!mismatched) return null;
-  const actions = matchedDownload ? matchedDownload.actions : entry.actions;
-
-  if (mode === "portable") {
-    if (!entry.actions?.portable || !actions?.portable || !appVer) return null;
-    const local = clientInstallations("codex", scan, cached).portable;
-    if (!local) {
-      return { targetVersion: appVer, status: "not-installed" };
-    }
-    if (!local.version || compareVersions(local.version, appVer) !== -1) {
-      return null;
-    }
-    return { targetVersion: appVer, status: "update-available" };
-  }
-
-  if (!entry.actions?.store || !actions?.store || !pkgVer) return null;
-  const targetVersion = isPackageVersion(entry.version) ? pkgVer : (appVer ?? pkgVer);
-  const local = clientInstallations("codex", scan, cached).system;
-  if (!local) {
-    return { targetVersion, status: "not-installed" };
-  }
-  if (local.packageVersion && compareVersions(local.packageVersion, pkgVer) !== -1) {
-    return null;
-  }
-  if (local.version && appVer && compareVersions(local.version, appVer) !== -1) {
-    return null;
-  }
-  const confirmedNewer =
-    (Boolean(local.packageVersion) && compareVersions(local.packageVersion, pkgVer) === -1) ||
-    (Boolean(local.version && appVer) && compareVersions(local.version, appVer) === -1);
-  if (!confirmedNewer) return null;
-  return { targetVersion, status: "update-available" };
+  const evidence = cached && findCachedCatalogArtifact(entry, [cached]);
+  // A stale or contradictory inspection must not supply half of an actual
+  // version pair for a different file. Recheck both values after download.
+  const inspected = evidence?.codexStoreVersions;
+  const pkgVer = matchedDownload ? matchedDownload.msixPackageVersion : inspected?.cachedPackageVersion;
+  const appVer = matchedDownload ? matchedDownload.msixAppVersion : inspected?.cachedAppVersion;
+  if (!appVer || !pkgVer || !mismatchedCodexVersion(entry, pkgVer, appVer)) return null;
+  if (inspected && (inspected.cachedPackageVersion !== pkgVer ||
+      (inspected.cachedAppVersion && inspected.cachedAppVersion !== appVer))) return null;
+  const action = mode === "portable" ? "portable" : "store";
+  if (!entry.actions?.[action] || (matchedDownload && !matchedDownload.actions?.[action])) return null;
+  const local = clientInstallations("codex", scan, evidence)[mode];
+  const decision = decideVersion(local, {
+    appVersion: appVer, packageVersion: pkgVer, needsPackage: mode === "system", sha256: entry.sha256,
+  });
+  if (!decision.canAutoInstall) return null;
+  return {
+    targetVersion: mode === "system" && isPackageVersion(entry.version) ? pkgVer : appVer,
+    status: local ? "update-available" : "not-installed",
+  };
 }
 
 export function hasNoClientUpdate(status?: ClientUpdateStatus | null): boolean {
@@ -114,6 +101,7 @@ export interface ClientUpdateInfo {
   status: ClientUpdateStatus;
   hasBackup: boolean;
   versionNote?: string | null;
+  decision: VersionDecision;
 }
 
 export interface ClientUpdateEvalOptions {
@@ -189,11 +177,7 @@ function matchesDesktopClientEntry(
 }
 
 export function isCodexStoreCatalogEntry(entry: CatalogArtifactSummary): boolean {
-  return (
-    entry.platform.startsWith("windows") &&
-    matchesDesktopClientEntry("codex", entry) &&
-    (entry.actions?.store || entry.installerKind === "native-installer" || Boolean(entry.systemProductId))
-  );
+  return matchesDesktopClientEntry("codex", entry) && catalogIsMsix(entry);
 }
 
 export function findCachedCatalogArtifact(
@@ -279,7 +263,7 @@ const CLIENT_LABELS: Record<ClientKey, string> = {
 };
 
 function isPackageVersion(version: string): boolean {
-  return /^[vV]?\d+(\.\d+){3}$/.test(version.trim());
+  return packageNumber(version);
 }
 
 export type CatalogInstallMode = "system" | "portable";
@@ -294,6 +278,51 @@ export interface ClientInstallation {
   kind: string;
   root?: string | null;
   packageVersion?: string | null;
+  sourcePackageVersion?: string | null;
+  sourceAppVersion?: string | null;
+  artifactSha256?: string | null;
+  evidence?: ClientVersionInfo["evidence"];
+  packageFormat?: string | null;
+}
+
+function withEvidence(
+  result: Partial<Record<InstallationChannel, ClientInstallation>>,
+  client: ClientKey,
+  scan: AllAppsScanReport,
+) {
+  const versions = scan.clientVersions?.filter(row => row.app === client);
+  if (!versions?.length) return result;
+  const active = clientVersionEvidence(scan, client);
+  const channelOf = (row: ClientVersionInfo): InstallationChannel => row.channel === "portable" ? "portable" :
+    row.channel === "store" && client === "claude" ? "store" : "system";
+  const selected = scan[client];
+  const activeChannel = selected.detected ? (isPortableCopy(selected.installKind ?? "") ? "portable" :
+    selected.installKind === "msix-store" && client === "claude" ? "store" : "system") : null;
+  for (const channel of ["system", "portable", "store"] as const) {
+    const prior = result[channel];
+    const isActive = activeChannel === channel;
+    const matches = versions.filter(row => !row.active && channelOf(row) === channel &&
+      (!prior?.root || sameInstallationRoot(scan, prior.root, row.installRoot)) &&
+      (clientVersionEvidence(scan, client, row.track) === row ||
+        (row.channel === "store" && sameInstallationRoot(scan, row.installRoot,
+          client === "claude" ? scan.claudeMsixInstallRoot : scan.codexMsixInstallRoot))));
+    const evidence = isActive ? active && channelOf(active) === channel ? active : undefined
+      : matches.length === 1 ? matches[0] : undefined;
+    if (!evidence) {
+      if (prior) result[channel] = {
+        kind: prior.kind, root: isActive ? selected.installRoot : prior.root, version: null, evidence: "unknown",
+      };
+      continue;
+    }
+    result[channel] = {
+      version: evidence.evidence === "known" && evidence.appSource !== "unknown" ? evidence.appVersion : null,
+      kind: evidence.installKind, root: evidence.installRoot, evidence: evidence.evidence,
+      packageFormat: evidence.packageFormat, artifactSha256: evidence.artifactSha256,
+      packageVersion: evidence.packageVersion, sourcePackageVersion: evidence.sourcePackageVersion,
+    };
+  }
+  if (client === "claude" && result.portable) result.portable.sourceAppVersion = result.store?.version ?? null;
+  return result;
 }
 
 // The active launch/localization path may point at a different copy. An absent
@@ -307,7 +336,8 @@ export function clientInstallations(client: ClientKey, scan: AllAppsScanReport |
       client === "claude" && kind === "msix-store" ? "store" : "system";
     result[channel] = { version: active.appVersion?.trim() || null, root: active.installRoot, kind };
   }
-  if (scan?.os !== "windows") return result;
+  if (!scan) return result;
+  if (scan.os !== "windows") return withEvidence(result, client, scan);
   if (client === "claude") {
     for (const option of scan.claudeInstallOptions ?? []) {
       const channel = option.installKind === "portable" ? "portable" :
@@ -336,36 +366,72 @@ export function clientInstallations(client: ClientKey, scan: AllAppsScanReport |
       result.system = { kind: "msix-store", version: app ?? fallback, packageVersion,
         root: scan.codexMsixInstallRoot ?? result.system?.root };
     }
-    if (result.portable) result.portable.packageVersion = scan.codexPortablePackageVersion;
+    if (result.portable) {
+      result.portable.packageVersion = scan.codexPortablePackageVersion;
+      result.portable.sourcePackageVersion = scan.codexPortablePackageVersion;
+    }
   }
-  return result;
+  return withEvidence(result, client, scan);
 }
 
-/** Newest first. When the two Codex version schemes overlap on the same day,
- * keep catalog order instead of comparing an app build with a package build. */
+// The initial list sort has no information about the other rows. Keep
+// every Codex day together. The full group below can safely decide whether
+// counters within a day share a scheme.
 export function compareCatalogReleases(a: CatalogArtifactSummary, b: CatalogArtifactSummary): number {
+  const group = a.id.localeCompare(b.id) || a.platform.localeCompare(b.platform);
+  if (group) return group;
   const left = parseVersion(a.version);
   const right = parseVersion(b.version);
   if (!left || !right) return Number(Boolean(right)) - Number(Boolean(left));
-  if (isCodexStoreCatalogEntry(a) && isCodexStoreCatalogEntry(b) &&
-      isPackageVersion(a.version) !== isPackageVersion(b.version) &&
-      left.nums[0] === right.nums[0] && left.nums[1] === right.nums[1]) return 0;
+  if (matchesDesktopClientEntry("codex", a) && a.platform.startsWith("windows-")) {
+    return right.nums[0] - left.nums[0] || (right.nums[1] ?? 0) - (left.nums[1] ?? 0);
+  }
   return compareParsedVersions(right, left);
 }
 
 export function stableCatalogEntry(entry: CatalogArtifactSummary) {
-  return entry.kind !== "desktop" || isStableVersion(entry.version);
+  return entry.kind !== "desktop" || (isStableVersion(entry.version) &&
+    (entry.appVersion === undefined || isStableVersion(entry.appVersion)) &&
+    (entry.packageVersion === undefined || isStableVersion(entry.packageVersion)));
 }
 
-// A cached legacy catalog can contain aliases or a longer history. Project
-// each installation channel independently, retaining the original objects
-// and bytes used for download verification.
+function compareRevision(a: CatalogArtifactSummary, b: CatalogArtifactSummary) {
+  return Number(Boolean(b.packageVersion)) - Number(Boolean(a.packageVersion)) ||
+    compareVersions(b.packageVersion, a.packageVersion) || 0;
+}
+
+// Use the same two passes as release_history::project and desktop-history:
+// sort labels once with a group-wide rule, then replace only the slots whose
+// application version was explicitly supplied. A shell is never an app.
 export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
   if (entries[0]?.kind !== "desktop") return entries;
+  const rows = entries.filter(stableCatalogEntry);
+  const schemes = new Map<string, Set<number>>();
+  const days = new Map<CatalogArtifactSummary, string>();
+  for (const item of rows) {
+    const parts = parseVersion(item.version)!.nums;
+    const day = parts[0] + "." + parts[1];
+    days.set(item, day);
+    if (isCodexStoreCatalogEntry(item) && (parts.length === 3 || parts.length === 4)) {
+      if (!schemes.has(day)) schemes.set(day, new Set());
+      schemes.get(day)!.add(parts.length);
+    }
+  }
+  rows.sort((a, b) => {
+    const day = days.get(a)!;
+    if (day === days.get(b) && schemes.get(day)?.size === 2) return 0;
+    return compareVersions(b.version, a.version) ?? 0;
+  });
+  if (rows.every(item => item.packageVersion)) rows.sort(compareRevision);
+  const known = rows.filter(item => item.appVersion)
+    .sort((a, b) => compareVersions(b.appVersion, a.appVersion) || compareRevision(a, b));
+  let index = 0;
   const result: CatalogArtifactSummary[] = [];
-  for (const item of entries.filter(stableCatalogEntry).sort(compareCatalogReleases)) {
-    if (result.some(other => other.sha256.toLowerCase() === item.sha256.toLowerCase() ||
-      compareVersions(other.version, item.version) === 0)) continue;
+  for (const row of rows) {
+    const item = row.appVersion ? known[index++] : row;
+    if (result.some(other => (item.sha256 && other.sha256?.toLowerCase() === item.sha256.toLowerCase()) ||
+      compareVersions(other.version, item.version) === 0 ||
+      compareVersions(other.appVersion, item.appVersion) === 0)) continue;
     result.push(item);
     if (result.length === 5) break;
   }
@@ -374,16 +440,22 @@ export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
 
 export function projectCatalog(manifest: FetchedCatalogManifest): FetchedCatalogManifest {
   const groups = new Map<string, CatalogArtifactSummary[]>();
+  const slot = (entry: CatalogArtifactSummary) => entry.id + ":" + entry.platform;
   for (const entry of manifest.apps) {
     if (entry.kind !== "desktop") continue;
-    const slot = entry.id + ":" + entry.platform;
-    const group = groups.get(slot);
+    const key = slot(entry);
+    const group = groups.get(key);
     if (group) group.push(entry);
-    else groups.set(slot, [entry]);
+    else groups.set(key, [entry]);
   }
-  const visible = new Set([...groups.values()].flatMap(visibleCatalogReleases));
-  const apps = manifest.apps.filter(entry => entry.kind !== "desktop" || visible.has(entry));
-  return apps.length === manifest.apps.length ? manifest : { ...manifest, apps };
+  for (const [key, entries] of groups) groups.set(key, visibleCatalogReleases(entries));
+  const apps: CatalogArtifactSummary[] = [];
+  for (const entry of manifest.apps) {
+    const next = entry.kind === "desktop" ? groups.get(slot(entry))?.shift() : entry;
+    if (next) apps.push(next);
+  }
+  return apps.length === manifest.apps.length && apps.every((item, i) => item === manifest.apps[i])
+    ? manifest : { ...manifest, apps };
 }
 
 export function selectClientCatalogEntry(
@@ -392,18 +464,14 @@ export function selectClientCatalogEntry(
   platform: CatalogPlatform,
   mode?: CatalogInstallMode,
 ): CatalogArtifactSummary | null {
-  let best: CatalogArtifactSummary | null = null;
-  for (const entry of catalog?.apps ?? []) {
-    if (entry.platform !== platform || !matchesDesktopClientEntry(client, entry) || !stableCatalogEntry(entry)) continue;
-    if (mode && !supportsInstallMode(entry, mode)) continue;
-    if (!mode && client === "codex" && platform.startsWith("windows-") &&
-        best && Boolean(entry.actions?.store) !== Boolean(best.actions?.store)) {
-      if (entry.actions?.store) best = entry;
-      continue;
-    }
-    if (!best || compareCatalogReleases(entry, best) < 0) best = entry;
+  let candidates = (catalog?.apps ?? []).filter(entry =>
+    entry.platform === platform && matchesDesktopClientEntry(client, entry) && stableCatalogEntry(entry) &&
+    (!mode || supportsInstallMode(entry, mode)));
+  if (!mode && client === "codex" && platform.startsWith("windows-") && candidates.some(entry => entry.actions?.store)) {
+    candidates = candidates.filter(entry => entry.actions?.store);
   }
-  return best;
+  const releases = visibleCatalogReleases(candidates);
+  return releases.find(item => item.appVersion) ?? releases[0] ?? null;
 }
 
 export function normalizePathForCompare(raw: string | null | undefined): string {
@@ -414,6 +482,27 @@ export function normalizePathForCompare(raw: string | null | undefined): string 
     .toLowerCase();
 }
 
+function decisionStatus(decision: VersionDecision): ClientUpdateStatus {
+  switch (decision.kind) {
+    case "upgrade": return "update-available";
+    case "install": return "not-installed";
+    case "downgrade": return "ahead";
+    case "mismatch": return "version-mismatch";
+    case "unknown": return "unknown-local-version";
+    case "conflict": return "no-newer-mirror-package";
+    case "unavailable": return "not-in-catalog";
+    default: return "up-to-date";
+  }
+}
+
+export function claudePortableDecision(scan: AllAppsScanReport | null) {
+  const { portable, store } = clientInstallations("claude", scan);
+  return decideVersion(portable, store && {
+    appVersion: store.version, packageVersion: store.packageVersion ?? null,
+    sha256: store.artifactSha256, conflict: store.evidence === "conflict",
+  } || null);
+}
+
 export function evaluateClientUpdate(
   client: ClientKey,
   scan: AllAppsScanReport | null,
@@ -421,7 +510,9 @@ export function evaluateClientUpdate(
   platform: CatalogPlatform,
   options?: ClientUpdateEvalOptions,
 ): ClientUpdateInfo {
-  const preferredMode = options?.installModes?.[client];
+  const selected = clientVersionEvidence(scan, client);
+  const preferredMode = options?.installModes?.[client] ??
+    (selected?.channel === "portable" ? "portable" : undefined);
   const remoteEntry = selectClientCatalogEntry(client, catalog, platform, preferredMode);
   const mode = preferredMode ?? (remoteEntry ? defaultInstallMode(remoteEntry) :
     isPortableCopy(scan?.[client]?.installKind ?? "") ? "portable" : "system");
@@ -521,6 +612,26 @@ export function evaluateClientUpdate(
     status = "version-mismatch";
     versionNote = VERSION_MISMATCH_LABEL;
   }
+  const versions = remoteEntry ? catalogVersions(remoteEntry, cached, download) : null;
+  const modern = Boolean(local?.evidence || remoteEntry?.appVersion || remoteEntry?.packageVersion || remoteEntry?.packageFormat);
+  const inspected = remoteEntry && matchesCatalogDownload(remoteEntry, download) ? download : null;
+  const bound = remoteEntry && local?.root && scan ? options?.managedInstalls?.find(record =>
+    clientKeyForAppId(record.appId) === client && (record.installMethod === "portable-zip") === (mode === "portable") &&
+    record.version === local.version && sameInstallationRoot(scan, record.installRoot, local.root)) : null;
+  const decision = decideVersion(local, versions && remoteEntry ? {
+    ...versions,
+    sha256: remoteEntry.sha256,
+    installedDigest: bound?.artifactSha256,
+    needsPackage: isCodexStoreEntry && mode === "system" && (modern || Boolean(inspected?.msixAppVersion)) &&
+      Boolean(versions.packageVersion || inspected || !local?.packageVersion),
+    incomplete: Boolean(modern && isCodexStoreEntry && inspected &&
+      (!inspected.msixAppVersion || !inspected.msixPackageVersion)),
+  } : null);
+  if (remoteEntry && (modern || decision.kind === "mismatch" || decision.kind === "package-revision" ||
+      decision.kind === "repack" || (decision.kind === "downgrade" && decision.targetAppVersion && decision.targetPackageVersion))) {
+    status = decisionStatus(decision);
+    versionNote = decision.note;
+  }
   const combinedVersionNote =
     versionNote ??
     (inAppVersion && installedPackageVersion
@@ -532,11 +643,12 @@ export function evaluateClientUpdate(
     displayName: CLIENT_LABELS[client],
     installed,
     installKind,
-    localVersion,
-    inAppVersion,
-    latestVersion,
+    localVersion: modern ? decision.localAppVersion : localVersion,
+    inAppVersion: modern ? null : inAppVersion,
+    latestVersion: modern ? decision.targetAppVersion : latestVersion,
     remoteEntry,
     status,
+    decision,
     hasBackup,
     versionNote: combinedVersionNote,
   };
@@ -564,8 +676,13 @@ export function evaluateCatalogEntry(
 ): ClientUpdateInfo | null {
   const client = clientKeyForAppId(entry.id);
   if (!client || entry.kind !== "desktop" || !scan || !isCurrentHostPlatform(scan, entry.platform)) return null;
+  const downloadedArtifacts = matchesCatalogDownload(entry, downloaded)
+    ? { [catalogItemKey(entry.id, entry.version, entry.platform)]: downloaded } : options?.downloadedArtifacts;
   const info = evaluateClientUpdate(client, scan, { apps: [entry] }, entry.platform as CatalogPlatform,
-    { ...options, installModes: { [client]: mode } });
+    { ...options, downloadedArtifacts, installModes: { [client]: mode } });
+  if (entry.appVersion || entry.packageVersion || entry.packageFormat || scan.clientVersions?.some(row => row.app === client)) {
+    return info;
+  }
   const cached = findCachedCatalogArtifact(entry, options?.cachedArtifacts);
   const status = catalogTargetStatus(entry, scan, info.status, mode, cached) ?? info.status;
   if (status === "version-mismatch" || (matchesCatalogDownload(entry, downloaded) &&
@@ -602,14 +719,14 @@ export function evaluateAllClientUpdates(
     if (client === "claude" && active.channel !== "system") {
       const portable = active.channel === "portable";
       const from = portable ? clientInstallations(client, scan).store?.version : null;
-      const cmp = compareVersions(active.appVersion, from);
-      const status = !from ? "not-in-catalog" : cmp === null ? "unknown-local-version" :
-        cmp < 0 ? "update-available" : cmp > 0 ? "ahead" : "up-to-date";
+      const decision = portable ? claudePortableDecision(scan) :
+        decideVersion(clientInstallations(client, scan).store, null);
+      const status = decisionStatus(decision);
       return { ...info, installed: true, installKind: active.installKind, localVersion: active.appVersion,
-        inAppVersion: null, latestVersion: from ?? null, remoteEntry: null, status,
+        inAppVersion: null, latestVersion: from ?? null, remoteEntry: null, status, decision,
         versionNote: !portable ? "微软商店版请在 Microsoft Store 检查更新" :
           !from ? "未检测到可用的本机商店版，无法同步便携版" :
-          cmp === null ? "无法核对便携版版本，请重新扫描" : "更新来源为本机微软商店版" };
+          decision.note ?? "更新来源为本机微软商店版" };
     }
     return active.ambiguousInstaller
       ? { ...info, versionNote: "安装程序无法指定用户版或系统版，仅支持下载" }
@@ -620,7 +737,7 @@ export function evaluateAllClientUpdates(
   const antigravity = current("antigravity");
   const byClient: Record<ClientKey, ClientUpdateInfo> = { codex, claude, antigravity };
   const availableUpdates = [codex, claude, antigravity].filter(
-    (item) => item.status === "update-available",
+    (item) => item.status === "update-available" && item.decision.canAutoInstall,
   );
   return {
     byClient,

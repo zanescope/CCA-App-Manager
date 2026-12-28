@@ -272,7 +272,7 @@ function CatalogContent({
             {target !== undefined && targetClient && (
               <button type="button" className="btn btn-text"
                 disabled={busyAction || loading}
-                title={target ? `取消目标 v${target.version}，改为跟随最新可用版本` : "清除异常记录，跟随最新可用版本"}
+                title={target ? `取消目标${target.info?.decision?.targetAppVersion ? " v" + target.info.decision.targetAppVersion : "版本"}，改为跟随最新可用版本` : "清除异常记录，跟随最新可用版本"}
                 onClick={() => {
                   lifecycle.clearCatalogTarget(targetClient);
                   onInstall?.();

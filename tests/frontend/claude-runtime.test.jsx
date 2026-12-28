@@ -185,3 +185,36 @@ test.each(["19.2", "19.3.0.0"])("runtime prompt only suggests an actual upgrade 
   await act(async () => runtime.openClaudeRuntimeDialog());
   expect(document.querySelector('[role="dialog"]').textContent).not.toContain("下载源最新清单");
 });
+
+test("Claude runtime activation cannot be unlocked by a newer package on another installation", async () => {
+  const active = { ...detected("1.0.0"), claudeMsixPackageVersion: "9.0.0" };
+  await render(active);
+  await act(async () => runtime.afterInstall("2.0.0", true));
+  await render({ ...active });
+  expect(prepareClaudeRuntime).not.toHaveBeenCalled();
+  await render({ ...detected(null), claudeMsixPackageVersion: "9.0.0" });
+  expect(prepareClaudeRuntime).not.toHaveBeenCalled();
+  await render({ ...detected("2.0.0"), claudeMsixPackageVersion: "9.0.0" });
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+});
+
+test("Claude runtime refresh checks the exact selected application release, not the package version", async () => {
+  await render({ ...detected("1.0.0"), claudeMsixPackageVersion: "2.0.0" });
+  await act(async () => runtime.handleClaudeRuntime());
+  expect(deps.catalog.catalogForInstall).toHaveBeenCalledOnce();
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+});
+
+test("Claude runtime waits for an active, consistent physical version row", async () => {
+  const base = detected("2.0.0");
+  const family = { ...base, os: "windows", claude: { ...base.claude, installKind: "official-installer", installRoot: "C:/Claude" } };
+  const row = { active: true, app: "claude", installRoot: "C:/Claude", installKind: "official-installer", appVersion: "2.0.0", evidence: "known", appSource: "asar" };
+  await render(family);
+  await act(async () => runtime.afterInstall("2.0.0", true));
+  for (const changed of [{ active: false }, { installRoot: "C:/other" }, { evidence: "conflict" }, { appSource: "unknown" }]) {
+    await render({ ...family, clientVersions: [{ ...row, ...changed }] });
+    expect(prepareClaudeRuntime).not.toHaveBeenCalled();
+  }
+  await render({ ...family, clientVersions: [row] });
+  expect(prepareClaudeRuntime).toHaveBeenCalledOnce();
+});

@@ -1,3 +1,5 @@
+import { clientVersionEvidence } from "../lifecycle/activeInstallation";
+import { compareVersions } from "../../../mirror-kit/scripts/lib/client-version.mjs";
 import type { LocalizationController } from "./useLocalization";
 import { clientCapabilities } from "../../shared/clientCapabilities";
 import type { AllAppsScanReport, ClientCompatibility, CodexLocalizeResult, CompatibilityReport, TargetApp } from "../../shared/ipc";
@@ -95,13 +97,24 @@ export function formatClientInstallKindTooltip(client: ClientKey, scan: AllAppsS
 }
 
 export function installedClientVersion(client: ClientKey, scan: AllAppsScanReport | null): string | null {
-  if (client === "codex" && scan?.codex?.installKind === "msix-store") {
-    return scan.codexMsixPackageVersion ?? null;
+  const row = scan?.[client];
+  if (!scan || !row?.detected) return null;
+  const evidence = clientVersionEvidence(scan, client);
+  if (scan.clientVersions?.some(item => item.app === client)) {
+    return evidence?.evidence === "known" && evidence.appSource !== "unknown" ? evidence.appVersion : null;
   }
-  if (client === "claude" && scan?.claude?.installKind === "msix-store") {
-    return scan.claude.appVersion ?? scan.claudeMsixPackageVersion ?? null;
+  // Old reports could copy a normalized AppX identity into appVersion.
+  if (row.installKind === "msix-store") {
+    const codex = client === "codex";
+    const inner = codex ? scan.codexMsixAppVersion : scan.claudeMsixAppVersion;
+    if (inner) return inner;
+    // Before version evidence was available Codex could report an exported
+    // package label in the generic field. Preserve it only as a diagnostic.
+    if (codex && scan.codexMsixPackageVersion) return null;
+    const pkg = codex ? scan.codexMsixPackageVersion : scan.claudeMsixPackageVersion;
+    if (pkg && compareVersions(pkg, row.appVersion) === 0) return null;
   }
-  return scan?.[client]?.appVersion ?? null;
+  return row.appVersion ?? null;
 }
 
 export function firstDetectedClient(scan: AllAppsScanReport | null): ClientKey {

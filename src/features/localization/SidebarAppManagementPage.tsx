@@ -1,3 +1,4 @@
+import { availableVersion, versionNotice } from "./ClientVersionDetails";
 import { ClientDialogs } from "./ClientDialogs";
 import { useEffect, useId, useRef, useState } from "react";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
@@ -104,6 +105,7 @@ export function SidebarAppManagementPage({
     }
   }, [requestedSubTab, focusedClient, onRequestedSubTabHandled]);
 
+  const antigravityVersion = installedClientVersion("antigravity", scan);
   const claudeVersion = installedClientVersion("claude", scan);
   const codexVersion = installedClientVersion("codex", scan);
   const clients: Array<{
@@ -125,7 +127,7 @@ export function SidebarAppManagementPage({
       kindTooltip: formatClientInstallKindTooltip("claude", scan),
       subLeft: claudeVersion
         ? `v${claudeVersion}`
-        : scan?.claude.cliDetected
+        : scan?.claude.detected ? "应用版本待核实" : scan?.claude.cliDetected
           ? "Code 已就绪"
           : "Code 未检测",
       subRight:
@@ -146,7 +148,7 @@ export function SidebarAppManagementPage({
       kindTooltip: formatClientInstallKindTooltip("codex", scan),
       subLeft: codexVersion
         ? `v${codexVersion}`
-        : scan?.codex.cliDetected
+        : scan?.codex.detected ? "应用版本待核实" : scan?.codex.cliDetected
           ? "CLI 已就绪"
           : "CLI 未检测",
       subRight:
@@ -162,12 +164,12 @@ export function SidebarAppManagementPage({
       id: "antigravity",
       shortName: "Antigravity",
       detected: Boolean(scan?.antigravity.detected),
-      version: scan?.antigravity.appVersion ?? null,
+      version: antigravityVersion ?? null,
       kindLabel: formatClientInstallKind("antigravity", scan),
       kindTooltip: formatClientInstallKindTooltip("antigravity", scan),
-      subLeft: scan?.antigravity.appVersion
-        ? `v${scan.antigravity.appVersion}`
-        : `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
+      subLeft: antigravityVersion
+        ? `v${antigravityVersion}`
+        : scan?.antigravity.detected ? "应用版本待核实" : `缓存 ${scan?.antigravity.cacheDirsFound ?? 0} 处`,
       subRight:
         isBackupPending("antigravity", scan)
           ? "校验中"
@@ -302,9 +304,10 @@ export function SidebarAppManagementPage({
                   </span>
                   <span className="switcher-name">{c.shortName}</span>
                 </span>
-                {upd?.status === "update-available" ? (
+                {versionNotice(upd) ? <span className="status-badge status-warn">{versionNotice(upd)}</span>
+                  : upd?.status === "update-available" ? (
                   <span className="status-badge status-warn">
-                    {upd.latestVersion ? `可更新 v${upd.latestVersion}` : "MSIX 版本待校验"}
+                    {availableVersion(upd) ? "可更新 " + availableVersion(upd) : "应用版本待核实"}
                   </span>
                 ) : (
                   <span
@@ -317,7 +320,7 @@ export function SidebarAppManagementPage({
               </div>
               <div className="switcher-meta">
                 <span className={c.version ? "mono" : undefined}>{c.subLeft}</span>
-                <span>{hasNoClientUpdate(upd?.status) ? NO_UPDATE_LABEL : c.subRight}</span>
+                <span>{!versionNotice(upd) && hasNoClientUpdate(upd?.status) ? NO_UPDATE_LABEL : c.subRight}</span>
               </div>
             </button>
           );
@@ -431,7 +434,7 @@ export function SidebarAppManagementPage({
                     <div className="overview-tile">
                       <span className="overview-tile-label">已安装版本</span>
                       <span className={`overview-tile-value ${focusedMeta.version ? "mono" : ""}`}>
-                        {focusedMeta.version ? `v${focusedMeta.version}` : "待检测"}
+                        {focusedMeta.version ? `v${focusedMeta.version}` : focusedMeta.detected ? "待核实" : "待检测"}
                       </span>
                     </div>
                     <div className="overview-tile">

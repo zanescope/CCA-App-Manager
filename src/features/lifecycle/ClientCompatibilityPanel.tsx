@@ -4,7 +4,7 @@ import { maskSensitive } from "../../shared/privacy";
 import { ClientBrandLogo, RefreshIcon, ShieldIcon } from "../../ui/Icons";
 import { resolveConfigPluginOption, useAutoInstallPlugin } from "../connections/configPlugin";
 import { toConnectionClient } from "../connections/clientIdentity";
-import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER, currentCompatibility, type ClientKey } from "../localization/clientMetadata";
+import { CLIENT_DISPLAY_NAMES, CLIENT_ORDER, currentCompatibility, installedClientVersion, type ClientKey } from "../localization/clientMetadata";
 import type { CompatibilityController } from "./useClientCompatibility";
 
 const recognition: Record<string, string> = {
@@ -41,14 +41,14 @@ function ClientRow({ app, scan, client, privacyMode }: {
   privacyMode: boolean;
 }) {
   const detected = scan?.[app]?.detected;
-  const version = detected && (client?.version || scan?.[app]?.appVersion);
+  const version = detected && installedClientVersion(app, scan);
   const name = CLIENT_DISPLAY_NAMES[app];
   return (
     <li className="compatibility-row" aria-label={name}>
       <div className="compatibility-identity">
         <ClientBrandLogo client={app} size={17} />
         <strong>{name}</strong>
-        {version && <span className="mono">v{version}</span>}
+        {detected && <span className="mono">{version ? "v" + version : "应用版本待核实"}</span>}
       </div>
       {client ? (
         <>

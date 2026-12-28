@@ -16,7 +16,7 @@ import {
 import { resolveFailure } from "../../shared/errorCopy";
 import { maskSensitive } from "../../shared/privacy";
 import { useCopyFeedback } from "../../shared/useCopyFeedback";
-import { isMacOs } from "../localization/clientMetadata";
+import { installedClientVersion, isMacOs } from "../localization/clientMetadata";
 import { ClientBrandLogo } from "../../ui/Icons";
 import { handleTabListKeyDown } from "../../ui/tabNavigation";
 import { portalBusyKey as buildPortalBusyKey, toConnectionClient } from "./clientIdentity";
@@ -210,7 +210,8 @@ export function ClientPortalPage({
     if (!scan) return null;
     const app = scan[id];
     const detected = Boolean(app.detected);
-    const ver = app.appVersion ? `v${app.appVersion}` : "";
+    const release = installedClientVersion(id, scan);
+    const ver = release ? `v${release}` : "应用版本待核实";
     const plugin = scan.os !== "windows" ? "" : app.portalInstalled ? "配置插件已装" : "未装配置插件";
     const meta = !detected ? "未安装" : [ver, plugin].filter(Boolean).join(" · ") || "已安装";
     return { detected, meta };

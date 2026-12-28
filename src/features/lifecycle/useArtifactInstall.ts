@@ -31,6 +31,7 @@ import {
   clientKeyForAppId,
   compareVersions,
   clientInstallations,
+  claudePortableDecision,
   defaultInstallMode,
   evaluateCatalogEntry,
   type CatalogInstallMode,
@@ -39,7 +40,7 @@ import {
   hasNoClientUpdate,
   isCurrentHostPlatform,
   matchesCatalogDownload,
-  mismatchedCodexVersion,
+  catalogVersions,
   verifiedActualCodexInstall,
   VERSION_MISMATCH_LABEL,
   NO_UPDATE_LABEL,
@@ -106,11 +107,14 @@ export function useArtifactInstall(deps: {
   function currentEntryStatus(entry: CatalogArtifactSummary, downloaded?: CatalogDownloadResult, mode?: CatalogInstallMode) {
     const current = latest.current;
     const key = catalogItemKey(entry.id, entry.version, entry.platform);
-    return evaluateCatalogEntry(entry, current.scan, {
+    const info = evaluateCatalogEntry(entry, current.scan, {
       managedInstalls: current.managedInstalls,
       confirmedUpToDateShas: current.catalog.confirmedUpToDateShas,
       cachedArtifacts: current.catalog.cacheSnapshot.current,
-    }, downloaded ?? current.catalog.downloadedArtifacts[key], mode)?.status;
+    }, downloaded ?? current.catalog.downloadedArtifacts[key], mode);
+    if (info && !info.decision.canAutoInstall &&
+        (info.status === "not-installed" || info.status === "update-available")) return "unknown-local-version";
+    return info?.status;
   }
   const [archivePath, setArchivePath] = useState("");
   const [destRoot, setDestRoot] = useState("");
@@ -145,8 +149,11 @@ export function useArtifactInstall(deps: {
     const failurePrefix = `准备 ${name} 运行目录失败`;
     const execute = async () => {
       const report = await prepare(sourceRoot);
-      if (client === "claude") runtime.afterInstall(report.appVersion, true);
-      setStatusMessage(`已准备 ${name} 本地运行目录（v${report.appVersion}）。`, { scope: client });
+      const application = client === "codex" ? report.appVersion :
+        "applicationVersion" in report ? report.applicationVersion : null;
+      if (client === "claude" && application) runtime.afterInstall(application, true);
+      const label = application ? "v" + application : "应用版本待核实";
+      setStatusMessage(`已准备 ${name} 本地运行目录（${label}）。`, { scope: client });
       await refreshAll();
     };
     beginBusy(client);
@@ -170,17 +177,23 @@ export function useArtifactInstall(deps: {
     }
   }
 
-  async function handleClaudePortableUpdate(expectedVersion: string) {
+  async function handleClaudePortableUpdate(expectedVersion: string, confirmPackageRevision = false) {
+    const initial = claudePortableDecision(scan);
     const current = () => {
-      const copies = clientInstallations("claude", latest.current.scan);
+      const next = claudePortableDecision(latest.current.scan);
       return unchanged("claude") && !installRestriction(scan, "claude", "portable") &&
-        copies.store?.version === expectedVersion &&
-        compareVersions(copies.portable?.version, expectedVersion) === -1;
+        initial.kind === (confirmPackageRevision ? "package-revision" : "upgrade") &&
+        next.kind === initial.kind && next.targetAppVersion === expectedVersion &&
+        initial.targetPackageVersion === next.targetPackageVersion &&
+        initial.sourcePackageVersion === next.sourcePackageVersion &&
+        initial.localAppVersion === next.localAppVersion;
     };
     const execute = async () => {
       if (!current()) return;
       const root = selectedRoot("claude", "portable");
-      const message = await syncClaudePortableFromStore(expectedVersion, ...(root ? [root] : []));
+      const message = initial.targetPackageVersion || confirmPackageRevision
+        ? await syncClaudePortableFromStore(expectedVersion, root, initial.targetPackageVersion ?? undefined, confirmPackageRevision)
+        : await syncClaudePortableFromStore(expectedVersion, ...(root ? [root] : []));
       await refreshAll(true);
       setStatusMessage(message, { scope: "claude", persist: true });
     };
@@ -342,9 +355,10 @@ export function useArtifactInstall(deps: {
       const key = catalogItemKey(result.appId, result.version, result.platform);
       catalog.setDownloadedArtifacts((prev) => ({ ...prev, [key]: result }));
       void catalog.refreshCachedArtifacts();
-      const actual = mismatchedCodexVersion(entry, result.msixPackageVersion, result.msixAppVersion);
+      const actual = catalogVersions(entry, findCachedCatalogArtifact(entry, catalog.cacheSnapshot.current), result).mismatch;
       if (actual) {
-        setStatusMessage(`已下载，实际版本 v${actual}。${VERSION_MISMATCH_LABEL}。`, { ...noticeOpts, level: "warning" });
+        const label = actual === result.msixPackageVersion ? "MSIX 包" : "应用版本";
+        setStatusMessage(`已下载，实测${label} v${actual}。${VERSION_MISMATCH_LABEL}。`, { ...noticeOpts, level: "warning" });
       } else {
         setStatusMessage(`已下载 ${result.fileName}。`, noticeOpts);
       }
@@ -504,10 +518,12 @@ export function useArtifactInstall(deps: {
           : NO_UPDATE_LABEL, scopeOpt);
         return;
       }
+      // Inspection can enable a later action, never retroactive consent.
+      const inspectOnly = targetStatus === "unknown-local-version";
       const portable = mode === "portable";
       const result = await tasks.track({
         sourceId: catalog.activeDownloadSource.id, manualNode: params.manualNode,
-        ...(client && isCurrentHostPlatform(scan, params.entry.platform)
+        ...(!inspectOnly && client && isCurrentHostPlatform(scan, params.entry.platform)
           ? { mode, installation: installationKey(scan, client) } : {}),
       }, params.entry, {
         catalog: params.catalog,
@@ -551,7 +567,7 @@ export function useArtifactInstall(deps: {
         setStatusMessage("安装包已下载。该版本不高于当前版本，已停止安装。", scopeOpt);
         return;
       }
-      const actions = catalogInstallActions(params.entry, verifiedStatus, result);
+      const actions = catalogInstallActions(params.entry, inspectOnly ? "unknown-local-version" : verifiedStatus, result);
       const installStillAllowed = () => {
         if (!stillCurrent()) return false;
         const status = currentEntryStatus(params.entry, result, mode);
@@ -634,7 +650,8 @@ export function useArtifactInstall(deps: {
       await refreshAuditLogs(() => true);
       if (!stillCurrent()) return;
       const manual = client === "codex" && result.platform.startsWith("windows-")
-        ? `该文件不支持所选的${portable ? "便携安装" : "官方离线安装"}，请重新选择安装包或下载源。`
+        ? inspectOnly || verifiedStatus === "unknown-local-version" ? "请核对应用和安装包版本后重新选择操作。"
+        : `该文件不支持所选的${portable ? "便携安装" : "官方离线安装"}，请重新选择安装包或下载源。`
         : isMacOs(scan?.os) && client && /\.zip$/i.test(result.fileName)
           ? "请核对发布者，在访达中解压并将 .app 拖入「应用程序」手动安装，然后点击「重新扫描」。"
           : "当前平台、来源或版本条件不支持自动安装，请核对后再手动安装。";
@@ -795,7 +812,7 @@ export function useArtifactInstall(deps: {
     const active = activeInstallation(scan, client);
     if (client === "claude" && active && active.channel !== "system") {
       const from = clientInstallations("claude", scan).store?.version;
-      if (active.channel === "portable" && from && compareVersions(active.appVersion, from) === -1) {
+      if (active.channel === "portable" && from && claudePortableDecision(scan).kind === "upgrade") {
         return handleClaudePortableUpdate(from);
       }
       setStatusMessage(active.channel === "store" ? "请在 Microsoft Store 检查 Claude 商店版更新。" :
@@ -877,6 +894,7 @@ export function useArtifactInstall(deps: {
     const entry = findCatalogEntry(catalog.fetchedCatalog, task);
     const status = entry && currentEntryStatus(entry, undefined, task.mode);
     if (status === "version-mismatch") return VERSION_MISMATCH_LABEL;
+    if (status === "unknown-local-version") return "缺少可核对的版本信息，本次仅继续下载。";
     if (hasNoClientUpdate(status)) {
       return "本机已安装相同或更高版本，只能下载。";
     }
@@ -924,7 +942,7 @@ export function useArtifactInstall(deps: {
         ...delivery, manualNode: Boolean(node) };
       const status = currentEntryStatus(entry, undefined, mode);
       if (mode && supportsInstallMode(entry, mode) && isCurrentHostPlatform(scan, entry.platform) &&
-          !installRestriction(scan, client, mode) && status !== "version-mismatch" && !hasNoClientUpdate(status)) {
+          !installRestriction(scan, client, mode) && (status === "not-installed" || status === "update-available")) {
         await handleInstallOrUpdateCatalogArtifact({ ...common, entry, installMode: mode });
       } else {
         if (mode) setStatusMessage("当前副本或版本不满足安装条件，本次仅继续下载。", { scope: client, level: "warning" });

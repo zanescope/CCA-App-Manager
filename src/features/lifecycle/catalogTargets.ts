@@ -33,7 +33,8 @@ export function loadCatalogTargets(scan: AllAppsScanReport | null = null): Saved
     try {
       const active = activeInstallation(scan, client);
       if (client === "claude" && active && active.channel !== "system") continue;
-      const scoped = window.localStorage.getItem(storageKey(client, targetSlot(scan, client)));
+      const slot = targetSlot(scan, client);
+      const scoped = window.localStorage.getItem(storageKey(client, slot));
       if (scoped !== null) {
         if (scoped !== "latest") {
           const target = decodeTarget(client, scoped);
@@ -42,7 +43,7 @@ export function loadCatalogTargets(scan: AllAppsScanReport | null = null): Saved
         continue;
       }
       // A legacy pin is eligible only for its own delivery method.
-      if (active && isPortableTrack(active.track)) continue;
+      if (slot.includes(".") || (active && isPortableTrack(active.track))) continue;
       const raw = window.localStorage.getItem(storageKey(client));
       if (raw === null) continue;
       const target = decodeTarget(client, raw);

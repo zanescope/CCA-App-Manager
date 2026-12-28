@@ -3,7 +3,7 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 import { isCurrentHostPlatform } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
-import { formatClientInstallKind, isClientLocalized, type ClientKey } from "./clientMetadata";
+import { formatClientInstallKind, isClientLocalized, installedClientVersion, type ClientKey } from "./clientMetadata";
 import { PackUpdaterDialog } from "./PackUpdaterDialog";
 import { MissingPackDialog } from "./MissingPackDialog";
 import { UnverifiedVersionDialog } from "./UnverifiedVersionDialog";
@@ -28,7 +28,7 @@ export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, s
     {lifecycle && <ClaudeRuntimeDialog open={Boolean(lifecycle.claudeRuntimeDialogOpen)}
       busy={Boolean(lifecycle.busyByClient?.claude ?? lifecycle.busyAction)}
       activeCopyLabel={formatClientInstallKind("claude", scan)}
-      activeVersion={scan?.claude.appVersion ?? scan?.claudeMsixPackageVersion}
+      activeVersion={installedClientVersion("claude", scan)}
       catalogDesktopVersion={lifecycle.fetchedCatalog?.apps.find(
         item => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
       )?.version ?? null}
@@ -37,7 +37,7 @@ export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, s
       onClose={() => lifecycle.closeClaudeRuntimeDialog?.()} />}
     {showRecovery && <UnverifiedVersionDialog
       prompt={actions.unverifiedVersionPrompt}
-      detectedVersion={actions.unverifiedVersionPrompt ? scan?.[actions.unverifiedVersionPrompt.client]?.appVersion : null}
+      detectedVersion={actions.unverifiedVersionPrompt ? installedClientVersion(actions.unverifiedVersionPrompt.client, scan) : null}
       onConfirm={actions.confirmAcceptUnverifiedVersion} onCancel={actions.dismissUnverifiedVersionPrompt} />}
     {showRecovery && <MissingPackDialog actions={actions} privacyMode={privacyMode} />}
   </>;

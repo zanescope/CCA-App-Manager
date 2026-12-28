@@ -1,3 +1,4 @@
+import { ClientVersionDetails, availableVersion, versionNotice } from "./ClientVersionDetails";
 import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useState, type RefObject } from "react";
 import { useFlavor } from "../../app/FlavorContext";
@@ -73,6 +74,10 @@ export function SidebarClientHeroCard({
   const localVersion = installedClientVersion(client, scan);
   const { active, target, targetLabel, updateInfo, cached, canInstall } = clientInstallView(lifecycle, client);
 
+  const nextVersion = availableVersion(updateInfo);
+  const legacyPackage = !scan?.clientVersions?.length && isCodex && scan?.codex.installKind === "msix-store"
+    ? scan.codexMsixPackageVersion : null;
+  const notice = versionNotice(updateInfo);
   const title = isCodex
     ? "Codex Desktop / CLI"
     : isClaude
@@ -151,18 +156,13 @@ export function SidebarClientHeroCard({
               >
                 {formatClientInstallKind(client, scan)}
               </span>
-              {detected && localVersion && (
-                <span
-                  className="status-badge status-missing mono"
-                  title={
-                    updateInfo?.inAppVersion && updateInfo.inAppVersion !== localVersion
-                      ? `MSIX 包 v${localVersion}（应用内版本 ${updateInfo.inAppVersion}）`
-                      : updateInfo?.versionNote ?? `当前已安装版本：v${localVersion}`
-                  }
-                >
-                  v{localVersion}
+              {detected && (
+                <span className="status-badge status-missing mono" data-app-version={localVersion ?? ""}
+                  title={legacyPackage && scan?.codex.appVersion ? "旧扫描版本 " + scan.codex.appVersion : updateInfo?.versionNote ?? "当前应用版本"}>
+                  {localVersion ? "v" + localVersion : "应用版本待核实"}
                 </span>
               )}
+              {legacyPackage && <span className="inline-tip">MSIX 包 v{legacyPackage}</span>}
               {targetLabel && (
                 <span className={`status-badge ${canInstall || updateInfo?.status === "up-to-date" ? "status-ok" : "status-warn"}`}>
                   {targetLabel}
@@ -171,12 +171,12 @@ export function SidebarClientHeroCard({
               {!targetLabel && updateInfo?.status === "update-available" && (
                 <span
                   className="status-badge status-warn"
-                  title={updateInfo.latestVersion ? `发现新版本 v${updateInfo.latestVersion}` : "MSIX 版本待校验"}
+                  title={nextVersion ? `发现新版本 ${nextVersion}` : "MSIX 版本待校验"}
                 >
-                  {updateInfo.latestVersion ? `可更新 v${updateInfo.latestVersion}` : "待校验"}
+                  {nextVersion ? `可更新 ${nextVersion}` : "待校验"}
                 </span>
               )}
-              {!targetLabel && hasNoClientUpdate(updateInfo?.status) && (
+              {!targetLabel && !notice && hasNoClientUpdate(updateInfo?.status) && (
                 <span className="status-badge status-ok" title={updateInfo?.versionNote ?? undefined}>
                   {NO_UPDATE_LABEL}
                 </span>
@@ -253,16 +253,17 @@ export function SidebarClientHeroCard({
         </div>
       </div>
 
+      <ClientVersionDetails client={client} scan={scan} update={updateInfo} />
       {lifecycle && canInstall && (updateInfo?.status === "update-available" ||
         (target && updateInfo?.status === "not-installed")) && (
         <div className="banner sidebar-update-banner mt-sm" data-level="warning" role="status">
           <div className="row-wrap flex-1-min">
             <span>
               <strong>{updateInfo.displayName}</strong>{" "}
-              {target || updateInfo.latestVersion
-                ? <span className="mono">v{target?.version ?? updateInfo.latestVersion}</span>
+              {nextVersion
+                ? <span className="mono">{nextVersion}</span>
                 : "安装包版本待校验"}
-              {updateInfo.localVersion ? `（当前 v${updateInfo.localVersion}）` : ""}
+              {localVersion ? `（当前 v${localVersion}）` : ""}
               {isClaude && active?.channel === "portable" ? " · 从本机微软商店版同步到当前便携目录。" : <>{cached
                 ? " · 本机已缓存安装包"
                 : activeSourceLabel

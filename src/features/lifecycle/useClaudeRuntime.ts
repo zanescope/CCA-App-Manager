@@ -4,6 +4,7 @@ import { prepareClaudeRuntime, type AllAppsScanReport } from "../../shared/ipc";
 import { formatFailureBanner } from "../../shared/errorCopy";
 import type { InstallerCatalogState } from "./useInstallerCatalog";
 import { compareVersions } from "./clientUpdates";
+import { clientVersionEvidence } from "./activeInstallation";
 
 export type ClaudeRuntimeMode = "prepare" | "offline" | "export";
 type Mode = ClaudeRuntimeMode;
@@ -34,7 +35,12 @@ export function useClaudeRuntime({
   const [lastNotice, setLastNotice] = useState<string | null>(null);
   const waitingForScan = useRef<AllAppsScanReport | null>(null);
   const busy = useRef(false);
-  const version = scan?.claude?.appVersion ?? scan?.claudeMsixPackageVersion;
+  const active = clientVersionEvidence(scan, "claude");
+  // Runtime pins belong to the selected application. A coexisting Store
+  // registration and a portable copy's source package are separate releases.
+  const version = scan?.clientVersions?.some(entry => entry.app === "claude")
+    ? active?.evidence === "known" && active.appSource !== "unknown" ? active.appVersion : null
+    : scan?.claude?.appVersion;
   const asarPath = scan?.claude?.appAsarPath;
   function remember(next: TrackedInstall) {
     setTracked(next);
@@ -60,7 +66,7 @@ export function useClaudeRuntime({
       if (mode !== "offline" && source && (
         !manifest?.apps.some(entry => entry.id === "claude-code-runtime") ||
         !manifest.apps.some(entry => entry.id === "claude-desktop" &&
-          [version, scan?.claudeMsixPackageVersion].some(v => compareVersions(v, entry.version) === 0))
+          compareVersions(version, entry.appVersion ?? (entry.packageVersion ? null : entry.version)) === 0)
       )) {
         const refreshed = await catalog.catalogForInstall(source, "claude", "runtime");
         if (refreshed.terminalFailure) return;
@@ -101,7 +107,7 @@ export function useClaudeRuntime({
     if (!scan || scan === waitingForScan.current || !asarPath || !version || busy.current) return;
     if (scan.backupCheckPending || scan.macosPendingHandoffs?.includes("claude")) return;
     if (tracked.expected) {
-      if (![version, scan.claudeMsixPackageVersion].some(v => (compareVersions(v, tracked.expected) ?? -1) >= 0)) return;
+      if ((compareVersions(version, tracked.expected) ?? -1) < 0) return;
     } else if (!tracked.prepared || (compareVersions(version, tracked.prepared) ?? 0) <= 0) return;
     // Failed transfers are not receipts. Keep the last successful version on disk
     // and suppress repeated automatic attempts on the same physical copy in memory.

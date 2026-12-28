@@ -220,7 +220,7 @@ export function useInstallerCatalog(deps: {
     const info = evaluateCatalogEntry(entry, scan, {
       managedInstalls, confirmedUpToDateShas, cachedArtifacts: cacheSnapshot.current,
     }, downloaded, installMode);
-    if (!info || (info.status !== "not-installed" && info.status !== "update-available")) return false;
+    if (!info?.decision.canAutoInstall || (info.status !== "not-installed" && info.status !== "update-available")) return false;
     const active = activeInstallation(scan, info.client);
     if (active && (active.channel !== installMode || active.ambiguousInstaller)) return false;
     updateTarget(info.client, { id, platform, version, sha256, installMode });
@@ -426,6 +426,10 @@ export function useInstallerCatalog(deps: {
         const clientsWithoutUpdates = Object.values(summary.byClient).filter((item) =>
           hasNoClientUpdate(item.status),
         );
+        const notices = Object.values(summary.byClient)
+          .filter(item => item.decision.note && (item.remoteEntry?.appVersion || item.remoteEntry?.packageVersion ||
+            scan?.clientVersions?.some(row => row.app === item.client)))
+          .map(item => item.displayName + " · " + item.decision.note);
         if (summary.availableCount > 0) {
           const names = summary.availableUpdates
             .map((item) =>
@@ -437,6 +441,8 @@ export function useInstallerCatalog(deps: {
           setStatusMessage(
             `检查完成${srcTag}。发现 ${summary.availableCount} 个更新候选（${names}）。`,
           );
+        } else if (notices.length > 0) {
+          setStatusMessage(notices.join(" "));
         } else if (clientsWithoutUpdates.length > 0) {
           const names = clientsWithoutUpdates.map((item) => item.displayName).join("、");
           setStatusMessage(`检查完成${srcTag}。${names} ${NO_UPDATE_LABEL}。`);
@@ -492,9 +498,9 @@ export function useInstallerCatalog(deps: {
       installModes: installModes(targetsRef.current), managedInstalls, cachedArtifacts: cacheSnapshot.current,
     }).byClient[client];
     const active = activeInstallation(scan, client);
-    const result = info.status === "update-available" ? (info.latestVersion ? "可更新至 v" + info.latestVersion : "有更新，安装前将核对包版本")
+    const result = info.decision.note ?? (info.status === "update-available" ? (info.latestVersion ? "可更新至 v" + info.latestVersion : "有更新，安装前将核对包版本")
       : info.status === "version-mismatch" ? info.versionNote
-      : hasNoClientUpdate(info.status) ? NO_UPDATE_LABEL : "暂无可用的更新包";
+      : hasNoClientUpdate(info.status) ? NO_UPDATE_LABEL : "暂无可用的更新包");
     setStatusMessage([info.displayName, active?.label, result].filter(Boolean).join(" · "), { scope: client });
   }
 

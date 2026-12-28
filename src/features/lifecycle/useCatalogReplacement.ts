@@ -10,8 +10,8 @@ import {
 import { activeInstallation, installationKey, installRestriction, isPortableCopy } from "./activeInstallation";
 import { catalogItemKey } from "./catalogSources";
 import {
-  catalogDelivery, clientKeyForAppId, compareVersions, evaluateCatalogEntry, findCachedCatalogArtifact,
-  isCurrentHostPlatform, matchesCatalogDownload, mismatchedCodexVersion, normalizePathForCompare,
+  catalogDelivery, clientKeyForAppId, compareVersions, evaluateCatalogEntry,
+  isCodexStoreCatalogEntry, isCurrentHostPlatform, matchesCatalogDownload, normalizePathForCompare,
   stableCatalogEntry, supportsInstallMode,
   type CatalogInstallMode,
 } from "./clientUpdates";
@@ -24,16 +24,11 @@ type Decision =
   | { kind: "abandon"; value: ReplacementStatus }
   | { kind: "restore"; value: DowngradeSnapshotPreview; id: string };
 
-function sameOrOlder(installed?: string | null, candidate?: string | null) {
-  const order = compareVersions(installed, candidate);
-  return order === 0 || order === 1;
-}
-
 function storeVersions(lifecycle: LifecycleController, entry: CatalogArtifactSummary, file: CatalogDownloadResult) {
-  const { scan, cachedArtifacts } = lifecycle;
-  const cached = findCachedCatalogArtifact(entry, cachedArtifacts)?.codexStoreVersions;
-  const fromPackage = scan?.codexMsixPackageVersion ?? cached?.installedPackageVersion;
-  const fromApp = scan?.codexMsixAppVersion ?? scan?.codex.appVersion;
+  const { scan, cachedArtifacts, managedInstalls } = lifecycle;
+  const decision = evaluateCatalogEntry(entry, scan, { cachedArtifacts, managedInstalls }, file, "system")?.decision;
+  const fromPackage = decision?.localPackageVersion;
+  const fromApp = decision?.localAppVersion;
   const { msixPackageVersion: toPackage, msixAppVersion: toApp } = file;
   return fromPackage && toPackage && fromApp && toApp ? { fromPackage, toPackage, fromApp, toApp } : undefined;
 }
@@ -53,12 +48,19 @@ function replacementTrack(
   const selected = scan[client];
   const options = scan[`${client}InstallOptions`];
   const active = activeInstallation(scan, client);
-  if (!selected.detected || !selected.installRoot || !selected.appVersion) return;
+  if (!selected.detected || !selected.installRoot) return;
   if (options?.length && (options.filter(option => option.active).length !== 1 ||
     !active || active.installRoot !== selected.installRoot || active.channel !== mode)) return;
   const inspected = downloaded ?? lifecycle.downloadedArtifacts?.[catalogItemKey(entry.id, entry.version, entry.platform)];
-  const status = evaluateCatalogEntry(entry, scan, { cachedArtifacts, managedInstalls }, inspected, mode)?.status;
-  if (status !== "up-to-date" && status !== "ahead") return;
+  const status = evaluateCatalogEntry(entry, scan, { cachedArtifacts, managedInstalls }, inspected, mode);
+  if (!status || (status.status !== "up-to-date" && status.status !== "ahead")) return;
+  // The legacy package-only rollback button first downloads and inspects the
+  // exact file. It is never authority to preview or apply the uninspected package.
+  const inspectOldPackage = !downloaded && status.status === "ahead" &&
+    status.decision.kind === "unknown" && !status.decision.targetAppVersion &&
+    Boolean(status.decision.localAppVersion) && !entry.packageVersion && !entry.appVersion &&
+    isCodexStoreCatalogEntry(entry);
+  if (!status.decision.canReplace && !inspectOldPackage) return;
   const portable = isPortableCopy(selected.installKind);
   if (portable !== (mode === "portable")) return;
   if (portable && !managedInstalls.some(record => record.appId === client && record.installMethod === "portable-zip" &&
@@ -68,24 +70,9 @@ function replacementTrack(
   if (!entry.actions[track] || (track !== "native" && !codexWindows)) return;
   if (downloaded && (!matchesCatalogDownload(entry, downloaded) || !downloaded.actions?.[track] ||
     !downloaded.exportedPath || !downloaded.fileName)) return;
-  if (!codexWindows) return sameOrOlder(selected.appVersion, entry.version) ? track : undefined;
-  // A pure ZIP has no AppX identity. The backend checks the app.asar in
-  // isolated staging before publishing a portable copy.
-  if (portable && entry.installerKind === "portable-zip" &&
-    (!downloaded || /\.zip$/i.test(downloaded.fileName))) {
-    return sameOrOlder(selected.appVersion, entry.version) ? track : undefined;
-  }
-
-  const versions = findCachedCatalogArtifact(entry, cachedArtifacts)?.codexStoreVersions;
-  const installedPackage = portable ? scan.codexPortablePackageVersion : scan.codexMsixPackageVersion ?? versions?.installedPackageVersion;
-  const installedApp = portable ? selected.appVersion : scan.codexMsixAppVersion ?? selected.appVersion;
-  const packageLabel = /^[vV]?\d+(\.\d+){3}$/.test(entry.version);
-  if (!sameOrOlder(packageLabel ? installedPackage : installedApp, entry.version)) return;
-  if (downloaded) {
-    const { msixAppVersion, msixPackageVersion } = downloaded;
-    if (mismatchedCodexVersion(entry, msixPackageVersion, msixAppVersion) ||
-      !sameOrOlder(installedApp, msixAppVersion) ||
-      !msixPackageVersion || ((!portable || packageLabel) && !sameOrOlder(installedPackage, msixPackageVersion))) return;
+  if (downloaded && codexWindows && (isCodexStoreCatalogEntry(entry) || /\.msix$/i.test(downloaded.fileName))) {
+    if (!downloaded.msixAppVersion || !downloaded.msixPackageVersion) return;
+    if (track === "store" && !status.decision.localPackageVersion) return;
   }
   return track;
 }
@@ -221,7 +208,23 @@ export function useCatalogReplacement(app: TargetApp | undefined, lifecycle: Lif
       const value = await previewCatalogReplacement({
         appId: entry.id, version: entry.version, sha256: file.sha256, fileName: file.fileName, installRoot: root, track,
       });
-      if (!fresh() || value.app !== app || value.track !== track || !value.confirmation) {
+      const checked = evaluateCatalogEntry(entry, scan, { cachedArtifacts: lifecycle.cachedArtifacts,
+        managedInstalls: lifecycle.managedInstalls }, file, mode)?.decision;
+      const pairMatches = (from?: string | null, to?: string | null) =>
+        compareVersions(value.fromVersion, from) === 0 && compareVersions(value.toVersion, to) === 0;
+      // Dual-version receipts always identify the application in from/to.
+      // Old Store receipts could instead label package-only downgrades by AppX.
+      const dual = value.fromPackageVersion != null || value.toPackageVersion != null;
+      const fromPackage = track === "portable" || track === "separate"
+        ? checked?.sourcePackageVersion ?? checked?.localPackageVersion : checked?.localPackageVersion;
+      const appMatches = pairMatches(checked?.localAppVersion, checked?.targetAppVersion);
+      const matches = dual ? appMatches &&
+        (value.fromPackageVersion ?? null) === (fromPackage ?? null) &&
+        (value.toPackageVersion ?? null) === (checked?.targetPackageVersion ?? null)
+        : appMatches || (track === "store" && pairMatches(fromPackage, checked?.targetPackageVersion));
+      if (!fresh() || value.app !== app || value.track !== track || !value.confirmation ||
+          !checked?.canReplace || !matches || value.downgrade !== checked.requiresDowngradeConsent ||
+          (value.downgrade && !value.snapshot?.confirmation)) {
         discard(value.confirmation);
         if (fresh()) setError("安装目标已变化，请重新预览。");
         return;

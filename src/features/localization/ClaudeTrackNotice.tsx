@@ -3,7 +3,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import { cleanDisplayPath } from "../../shared/format";
 import type { AllAppsScanReport, ClientInstallTrack } from "../../shared/ipc";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
-import { isPortableTrack } from "../lifecycle/activeInstallation";
+import { clientVersionEvidence, isPortableTrack } from "../lifecycle/activeInstallation";
 import type { LocalizationController } from "./useLocalization";
 
 interface ClaudeTrackNoticeProps {
@@ -60,7 +60,12 @@ export function ClaudeTrackNotice({
   const activeMacCopy = mac && scan.macosPendingHandoffs?.includes(client)
     ? options.find((option) => option.active)
     : undefined;
-  const showVersions = new Set(options.map(item => item.appVersion)).size > 1;
+  const releaseFor = (track: string, fallback?: string | null) => {
+    if (!scan.clientVersions?.some(row => row.app === client)) return fallback;
+    const version = clientVersionEvidence(scan, client, track);
+    return version?.evidence === "known" ? version.appVersion : null;
+  };
+  const showVersions = new Set(options.map(item => releaseFor(item.track, item.appVersion))).size > 1;
 
   async function switchTrack(track: ClientInstallTrack | null, settings = false) {
     setDismissedByClient(prev => ({ ...prev, [client]: false }));
@@ -125,7 +130,8 @@ export function ClaudeTrackNotice({
         >
           {options.map((opt) => {
             const track = toChannelTrack(opt.track, opt.installKind);
-            const versionText = opt.appVersion ? ` v${opt.appVersion}` : "";
+            const version = releaseFor(opt.track, opt.appVersion);
+            const versionText = version ? ` v${version}` : " · 版本待核实";
             const safeRoot = privacyMode || !opt.installRoot ? "" : cleanDisplayPath(opt.installRoot);
             const label = opt.label;
             const pillTitle = `${label}${versionText}${safeRoot ? " · " + safeRoot : ""}`;

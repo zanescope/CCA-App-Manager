@@ -10,7 +10,7 @@ import {
   catalogItemKey, isGitHubHostedUrl, type CatalogPlatform, type DownloadSourceProfile,
 } from "./catalogSources";
 import {
-  catalogInstallActions, catalogVersionForDisplay, clientKeyForAppId, clientInstallations, compareVersions,
+  catalogInstallActions, catalogVersions, clientKeyForAppId, clientInstallations, claudePortableDecision,
   defaultInstallMode, supportsInstallMode, type CatalogInstallMode, type InstallationChannel,
   evaluateCatalogEntry, findCachedCatalogArtifact, findCatalogEntry, isCodexStoreCatalogEntry, isCurrentHostPlatform,
   matchesCatalogDownload, mismatchedCodexVersion, selectClientCatalogEntry, catalogDelivery, verifiedActualCodexInstall,
@@ -57,7 +57,15 @@ function updateFor(lifecycle: LifecycleController, entry: CatalogArtifactSummary
 }
 
 function restriction(lifecycle: LifecycleController, entry: CatalogArtifactSummary, mode: CatalogInstallMode) {
-  const status = updateFor(lifecycle, entry, mode)?.status;
+  const info = updateFor(lifecycle, entry, mode);
+  const status = info?.status;
+  switch (info?.decision?.kind) {
+    case "package-revision": return "有安装包修订";
+    case "repack": return "同版安装包已变化";
+    case "conflict": return "版本方向冲突，仅可下载";
+    case "unknown":
+      if (status === "unknown-local-version" || (isCodexStoreCatalogEntry(entry) && !info.decision.targetAppVersion)) return "版本待核实";
+  }
   if (status === "version-mismatch") {
     const download = downloadFor(lifecycle, entry);
     const versions = findCachedCatalogArtifact(entry, lifecycle.cachedArtifacts)?.codexStoreVersions;
@@ -71,20 +79,46 @@ function restriction(lifecycle: LifecycleController, entry: CatalogArtifactSumma
   return null;
 }
 
-function versionLabel(lifecycle: LifecycleController, entry: CatalogArtifactSummary, showRelease = false) {
+function versionLabel(lifecycle: LifecycleController, entry: CatalogArtifactSummary) {
   const cached = findCachedCatalogArtifact(entry, lifecycle.cachedArtifacts);
-  const version = catalogVersionForDisplay(entry, cached, downloadFor(lifecycle, entry)?.msixPackageVersion);
-  const msix = isCodexStoreCatalogEntry(entry);
-  if (msix && showRelease) {
-    return {
-      label: "v" + entry.version,
-      note: version ? (version === entry.version ? null : "MSIX v" + version) : "MSIX 版本待校验",
-    };
+  const download = downloadFor(lifecycle, entry);
+  const version = catalogVersions(entry, cached, download);
+  if (!entry.appVersion && version.packageVersion && !download?.msixAppVersion &&
+    !cached?.codexStoreVersions?.cachedAppVersion && isCodexStoreCatalogEntry(entry)) {
+    version.appVersion = null;
   }
+  const msix = isCodexStoreCatalogEntry(entry);
   return {
-    label: msix && !version ? entry.version : "v" + (version ?? entry.version),
-    note: msix && !version ? "MSIX 版本待校验" : msix && version !== entry.version ? "清单 " + entry.version : null,
+    ...version,
+    label: version.appVersion ? "v" + version.appVersion : "应用版本待核实",
+    note: version.packageVersion
+      ? (msix || version.packageFormat === "msix" ? "MSIX 包 v" : "安装包 v") + version.packageVersion
+      : msix ? "MSIX 版本待校验" : null,
   };
+}
+
+function PackageDetails({ entry, version, catalog, privacyMode }: {
+  entry: CatalogArtifactSummary;
+  version: ReturnType<typeof versionLabel>;
+  catalog: FetchedCatalogManifest;
+  privacyMode: boolean;
+}) {
+  const date = new Date(catalog.publishedAt);
+  return <details className="catalog-package-details">
+    <summary>安装包详情</summary>
+    <dl>
+      <dt>应用版本</dt><dd>{version.appVersion ?? "待核实"}</dd>
+      {version.packageVersion && <><dt>包版本</dt><dd>{version.packageVersion}</dd></>}
+      <dt>平台与格式</dt><dd>{entry.platform} · {version.packageFormat?.toUpperCase() ?? packageLabel(entry)}</dd>
+      <dt>目录标签</dt><dd>{entry.version}</dd>
+      {Number.isFinite(date.getTime()) && <><dt>目录发布时间</dt><dd>{date.toLocaleString()}</dd></>}
+      <dt>下载来源</dt><dd>{Array.from(new Set(entry.sources.map(item => privacyMode
+        ? item.kind === "official" ? "官方源" : "镜像源" : item.host))).join("、") || "未提供"}</dd>
+      <dt>目录摘要</dt><dd>{catalog.pinned ? "已匹配独立固定摘要" : "未固定"}</dd>
+      <dt>安装包签名</dt><dd>此处未验证发布者签名</dd>
+      <dt>SHA-256</dt><dd className="mono">{entry.sha256}</dd>
+    </dl>
+  </details>;
 }
 
 const CHANNELS: Record<ClientKey, { key: InstallationChannel; label: string }[]> = {
@@ -119,16 +153,20 @@ function InstallationChannels({ client, local, channel, onChange, busy, entries 
       {options.map(({ key, label }) => {
         const copy = local[key];
         const selected = key === channel;
-        const version = copy?.version ? "v" + copy.version : copy ? "版本待核对" : "未安装";
+        const version = copy?.version ? "v" + copy.version : copy ? "应用版本待核实" : "未安装";
+        const originPackage = copy?.sourcePackageVersion ?? (key === "portable" ? copy?.packageVersion : null);
+        const packageText = originPackage ? "来源包 v" + originPackage :
+          copy?.packageVersion ? (copy.kind === "msix-store" ? "MSIX 包 v" : "安装包 v") + copy.packageVersion : null;
         const versionId = id + "-" + key;
         const content = (
           <>
             <span className="catalog-channel-name">{label}</span>
             <span className="catalog-channel-version" id={versionId}>{version}</span>
+            {packageText && <span className="catalog-channel-package">{packageText}</span>}
             {selected && <CheckIcon size={15} />}
           </>
         );
-        const title = copy?.packageVersion ? "MSIX 包 v" + copy.packageVersion : undefined;
+        const title = packageText ?? undefined;
         return options.length === 1 ? (
           <div key={key} className="catalog-channel" title={title}>{content}</div>
         ) : (
@@ -181,7 +219,7 @@ export function CatalogVersionCard(props: Props) {
   const choice = onChooseVersion && localDesktop ? target : draft ?? (channel === defaultMode ? target : undefined);
   const selected = choice === null || (onChooseVersion && target?.invalid) ? undefined :
     choice ? findCatalogEntry({ ...catalog, apps: visible }, { id, platform, ...choice }) : visible[0];
-  const summary = onChooseVersion && selected && versionLabel(lifecycle, selected, mode === "portable");
+  const summary = onChooseVersion && selected && versionLabel(lifecycle, selected);
   const downloadOnly = selected && !onChooseVersion && restriction(lifecycle, selected, mode);
   const showChannels = !onChooseVersion && windows && desktop;
   const allBlocked = !onChooseVersion && visible.length > 0 && visible.every(entry => restriction(lifecycle, entry, mode));
@@ -259,7 +297,7 @@ export function CatalogVersionCard(props: Props) {
   );
 }
 
-function VersionList({ entries, lifecycle, catalog, source, name, selected, busy, mode, onInstall, replacement }: Props & {
+function VersionList({ entries, lifecycle, catalog, source, name, selected, busy, mode, onInstall, replacement, privacyMode }: Props & {
   mode: CatalogInstallMode;
   name: string;
   selected?: CatalogArtifactSummary;
@@ -272,7 +310,9 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
     <>
       <div className="catalog-versions" role="radiogroup" aria-label={"选择 " + name + " 版本"}>
         {visible.map((entry, index) => {
-          const { label, note } = versionLabel(lifecycle, entry, true);
+          const version = versionLabel(lifecycle, entry);
+          const { label, note } = version;
+          const decision = updateFor(lifecycle, entry, mode)?.decision;
           const blocked = restriction(lifecycle, entry, mode);
           const client = clientKeyForAppId(entry.id);
           const target = client && lifecycle.catalogTargets?.[client];
@@ -300,7 +340,7 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                     : index === 0 && entries.length > 1 && <span className="status-badge status-missing">最新</span>}
                   {isTarget && <span className="status-badge status-ok">目标</span>}
                   {lifecycle.isCatalogArtifactCached?.(entry) && <span className="status-badge status-ok">已下载</span>}
-                  {note && (selected === entry || (blocked && note.startsWith("MSIX v"))) &&
+                  {note && (selected === entry || version.packageVersion) &&
                     <span className="inline-tip">{note}</span>}
                 </span>
                 <span className="inline-tip">{packageLabel(entry)} · {formatBytes(entry.sizeBytes)}</span>
@@ -314,6 +354,8 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                       disabled={busy || replacement.busy || !delivery.selectedSourceUrl}
                       onAction={() => replacement.start(entry, mode, track)}>
                       {track === "separate" ? "并列安装" :
+                        decision?.kind === "package-revision" ? "应用包修订" :
+                        decision?.kind === "repack" ? "重装新包" :
                         updateFor(lifecycle, entry, mode)?.status === "up-to-date" ? "同版重装" : "回退"}
                     </BusyButton>
                   ))}
@@ -341,7 +383,7 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                     </BusyButton>
                   ) : !actualCodex && (
                     <BusyButton busyKey={"catalog:Download:" + itemKey} className="btn btn-text"
-                      title={`仅下载 ${name} ${entry.version}`}
+                      title={`仅下载 ${name} ${label}`}
                       disabled={busy || !delivery.selectedSourceUrl || !lifecycle.handleDownloadCatalogArtifact}
                       onAction={() => lifecycle.handleDownloadCatalogArtifact({
                         catalog: catalog.rawCatalog, manifestSha256: catalog.manifestSha256, ...delivery,
@@ -350,6 +392,7 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                   )}
                 </div>
               )}
+              {entry.kind === "desktop" && <PackageDetails entry={entry} catalog={catalog} version={version} privacyMode={privacyMode} />}
             </div>
           );
         })}
@@ -366,18 +409,38 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
 }
 
 function ClaudePortableSource({ lifecycle, busy, onInstall }: Pick<Props, "lifecycle" | "onInstall"> & { busy: boolean }) {
+  const [review, setReview] = useState<string | null>(null);
   const { store, portable } = clientInstallations("claude", lifecycle.scan);
   const restriction = installRestriction(lifecycle.scan, "claude", "portable");
   if (restriction) return <span className="inline-tip">{restriction}</span>;
-  const canSync = !portable || compareVersions(portable.version, store?.version) === -1;
+  const sync = claudePortableDecision(lifecycle.scan);
+  const canSync = sync.canAutoInstall;
   if (!store?.root || !store.version) {
     return <span className="inline-tip">便携副本需要本机已安装的 Claude 微软商店版。官网安装程序不包含便携包。</span>;
   }
+  const revision = sync.kind === "package-revision" && portable?.sourcePackageVersion &&
+    store.packageVersion && portable.root && lifecycle.scan?.clientVersions?.length;
+  const identity = JSON.stringify([portable?.root, store.root, store.version, portable?.sourcePackageVersion, store.packageVersion]);
   return (
     <div className="row-between">
       <span className="inline-tip">从本机微软商店版 v{store.version} 创建或更新便携副本
-        {!canSync && (portable?.version ? " · 没有更高版本" : " · 无法核对便携版版本")}
+        {!canSync && (sync.note ? " · " + sync.note : portable?.version ? " · 没有更高版本" : " · 无法核对便携版版本")}
       </span>
+      {revision && (review !== identity ? (
+        <button type="button" className="btn btn-sm" disabled={busy}
+          onClick={() => setReview(identity)}>核对安装包修订</button>
+      ) : (
+        <div className="row-wrap" role="group" aria-label="确认更新 Claude 便携来源包">
+          <span className="inline-tip">应用仍为 v{store.version}。来源包 {portable.sourcePackageVersion} → {store.packageVersion}，只同步当前便携副本。</span>
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setReview(null)}>取消</button>
+          <BusyButton busyKey="claude:ClaudePortableClone" className="btn btn-sm btn-primary" disabled={busy}
+            onAction={() => {
+              setReview(null);
+              onInstall?.();
+              return lifecycle.handleClaudePortableUpdate(store.version!, true);
+            }}>确认同步修订</BusyButton>
+        </div>
+      ))}
       {canSync && (
         <BusyButton busyKey="claude:ClaudePortableClone" className="btn btn-primary btn-sm" disabled={busy}
           onAction={() => {
@@ -405,7 +468,10 @@ function PackageActions({
   const actions = catalogInstallActions(app, status, downloaded);
   const active = client && activeInstallation(scan, client);
   const restriction = client && installRestriction(scan, client, installMode);
-  const installable = !restriction && (installMode === "portable" ? actions.portable : msix ? actions.store : actions.native);
+  const reviewOnly = update?.decision && !update.decision.canAutoInstall &&
+    (app.appVersion || app.packageVersion || app.packageFormat || scan?.clientVersions?.length ||
+      (isCodexStoreCatalogEntry(app) && !update.decision.targetAppVersion));
+  const installable = !restriction && !reviewOnly && (installMode === "portable" ? actions.portable : msix ? actions.store : actions.native);
   const cached = findCachedCatalogArtifact(app, lifecycle.cachedArtifacts);
   const actualCodex = !installable && !restriction
     ? verifiedActualCodexInstall(app, scan, installMode, cached, downloaded)
@@ -429,7 +495,7 @@ function PackageActions({
         <span className="inline-tip" role="status">
           {status === "version-mismatch"
             ? (actualCodex ? `${update.versionNote}（包内实测 v${actualCodex.targetVersion}，可按实测版本安装）` : update.versionNote)
-            : restriction || (status === "ahead" ? "已安装更高版本。请在版本选择中查看可用操作。" : status === "up-to-date" ? "当前版本已安装。" :
+            : restriction || update.decision?.note || (status === "ahead" ? "已安装更高版本。请在版本选择中查看可用操作。" : status === "up-to-date" ? "当前版本已安装。" :
               status === "no-newer-mirror-package" ? "该安装包未高于已安装版本。" : "此版本仅支持下载。")}
         </span>
       )}
@@ -453,7 +519,7 @@ function PackageActions({
         <div className="card-actions mt-0">
           {installable && client && (!active || active.channel === installMode) && !onChooseVersion && lifecycle.confirmCatalogTarget && (
             <button type="button" className="btn btn-sm" disabled={busy || !selectedSourceUrl}
-              title={`将 v${app.version} 用于${status === "update-available" ? "一键更新" : "一键安装"}`}
+              title={`将 ${versionLabel(lifecycle, app).label} 用于${status === "update-available" ? "一键更新" : "一键安装"}`}
               onClick={() => {
                 if (lifecycle.confirmCatalogTarget(app, installMode)) onInstall?.();
               }}>设为目标版本</button>
@@ -485,7 +551,7 @@ function PackageActions({
           {installable && (
             <BusyButton busyKey={"catalog:InstallOrUpdate:" + itemKey} className="btn btn-primary btn-sm"
               disabled={busy || !selectedSourceUrl}
-              title={label + " " + name + " " + app.version}
+              title={label + " " + name + " " + versionLabel(lifecycle, app).label}
               onAction={() => {
                 onInstall?.();
                 return downloaded && actions.native
