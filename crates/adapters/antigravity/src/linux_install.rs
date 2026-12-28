@@ -103,6 +103,17 @@ pub fn kind(root: &Path) -> &'static str {
     )
 }
 
+pub(crate) fn include_mounts(
+    candidates: &mut Vec<PathBuf>,
+    mounts: impl IntoIterator<Item = PathBuf>,
+) {
+    for mount in mounts {
+        if !candidates.contains(&mount) {
+            candidates.push(mount);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn appimages() -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt;
@@ -163,5 +174,22 @@ fn mount_flags_and_component_boundaries_override_portable_labels() {
     assert_eq!(
         classify(Path::new("/home/a"), mounts, false, true),
         "linux-system"
+    );
+}
+
+#[test]
+fn every_distinct_appimage_survives_alongside_the_system_installation() {
+    let mut roots = vec![PathBuf::from("/opt/Antigravity")];
+    let mounts = [
+        "/tmp/.mount_AG1",
+        "/tmp/.mount_AG2",
+        "/tmp/.mount_AG1",
+        "/opt/Antigravity",
+    ]
+    .map(PathBuf::from);
+    include_mounts(&mut roots, mounts);
+    assert_eq!(
+        roots,
+        ["/opt/Antigravity", "/tmp/.mount_AG1", "/tmp/.mount_AG2"].map(PathBuf::from)
     );
 }

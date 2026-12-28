@@ -24,6 +24,9 @@ const PROGID_BY_CLIENT: Record<ClientKey, { scheme: string; progid: string }> = 
 
 function toChannelTrack(track: string, kind: string): ClientInstallTrack | null {
   if (kind === "portable" && isPortableTrack(track)) return track;
+  if (kind === "linux-appimage" && /^linux-appimage-[0-9a-f]{64}$/.test(track)) {
+    return track as ClientInstallTrack;
+  }
   switch (track) {
     case "official": case "store": case "msix": case "portable":
     case "system": case "windows-user": case "windows-user-alt": case "windows-system":

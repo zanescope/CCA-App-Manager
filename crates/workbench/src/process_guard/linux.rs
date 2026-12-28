@@ -24,15 +24,22 @@ fn desktop(comm: &str, argv: &[u8]) -> Option<&'static str> {
         .is_some_and(|n| {
             n.eq_ignore_ascii_case(app) || n.eq_ignore_ascii_case(&format!("{name}-desktop"))
         });
-    let packaged = location
-        && (parent.starts_with("/opt")
-            || parent.starts_with("/usr/share")
-            || parent.starts_with("/usr/lib")
-            || parent
-                .components()
-                .any(|part| part.as_os_str().to_string_lossy().starts_with(".mount_"))
-            || parent.ends_with(format!(".local/share/{app}"))
-            || parent.ends_with(format!(".local/opt/{app}")));
+    let mounted_app = app == "Antigravity"
+        && executable.starts_with('/')
+        && parent
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.starts_with(".mount_") && v.len() > 7);
+    let packaged = mounted_app
+        || location
+            && (parent.starts_with("/opt")
+                || parent.starts_with("/usr/share")
+                || parent.starts_with("/usr/lib")
+                || parent
+                    .components()
+                    .any(|part| part.as_os_str().to_string_lossy().starts_with(".mount_"))
+                || parent.ends_with(format!(".local/share/{app}"))
+                || parent.ends_with(format!(".local/opt/{app}")));
     let evidence = args.into_iter().any(|arg| {
         let arg = arg.to_ascii_lowercase();
         (arg.starts_with("--user-data-dir=") && arg.ends_with(&format!("/{name}")))
@@ -235,4 +242,23 @@ fn system_probe_refreshes_linux_review_scope() {
         .unwrap()
         .iter()
         .all(|name| !name.is_empty()));
+}
+
+#[test]
+fn direct_mounted_appimage_is_desktop_evidence_even_without_a_named_parent() {
+    assert_eq!(
+        desktop(
+            "antigravity",
+            b"/tmp/.mount_App009/antigravity\0--type=renderer"
+        ),
+        Some("Antigravity")
+    );
+    assert_eq!(
+        desktop("antigravity", b"/tmp/.mount_App009/chrome\0--type=renderer"),
+        None
+    );
+    assert_eq!(
+        desktop("claude", b"/tmp/.mount_App009/claude\0--print"),
+        None
+    );
 }

@@ -185,7 +185,16 @@ pub(super) fn select_antigravity(
                 },
             )
         };
-        if Some(track) == preferred {
+        let (track, label) = if track == "linux-appimage" {
+            let id = tx_engine::sha256_hex(root.as_bytes());
+            (
+                format!("linux-appimage-{id}"),
+                format!("{label} · {}", &id[..8]),
+            )
+        } else {
+            (track.to_owned(), label.to_owned())
+        };
+        if Some(track.as_str()) == preferred {
             selected = Some(copy.clone());
         }
         let exe = Path::new(root).join(if linux {
@@ -194,8 +203,8 @@ pub(super) fn select_antigravity(
             "Antigravity.exe"
         });
         options.push(ClaudeInstallOption {
-            track: track.into(),
-            label: label.into(),
+            track,
+            label,
             install_kind: copy.install_kind.clone(),
             install_root: root.clone(),
             exe_path: exe.is_file().then(|| exe.display().to_string()),
@@ -492,4 +501,31 @@ mod tests {
         assert_eq!(current.install_root, Some(machine.display().to_string()));
         assert!(Path::new(current.asar_path.as_deref().unwrap()).starts_with(&machine));
     }
+}
+
+#[test]
+fn appimage_selection_is_bound_to_the_mount_instead_of_enumeration_order() {
+    let image = |path: &str| {
+        serde_json::from_value::<AntigravityInstallation>(serde_json::json!({
+            "detected":true,"installKind":"linux-appimage","installRoot":path,"asarPath":null,
+            "hasBackup":false,"cacheDirsFound":0,"notes":[]
+        }))
+        .unwrap()
+    };
+    let a = image("/tmp/.mount_One");
+    let b = image("/tmp/.mount_Two");
+    let mut current = a.clone();
+    let rows = select_antigravity(&mut current, vec![b.clone()], None);
+    assert_ne!(rows[0].track, rows[1].track);
+    assert_ne!(rows[0].label, rows[1].label);
+    let requested = rows[1].track.as_str();
+    assert!(crate::claude_protocol::client_track("antigravity", requested).is_ok());
+    assert!(crate::claude_protocol::client_track("codex", requested).is_err());
+    assert!(crate::claude_protocol::client_track("antigravity", "linux-appimage-invalid").is_err());
+    let reversed = select_antigravity(&mut current, vec![b.clone()], Some(requested));
+    assert_eq!(current.install_root, b.install_root);
+    assert!(reversed[1].active);
+    let again = select_antigravity(&mut current, vec![a], Some(requested));
+    assert_eq!(again[0].track, requested);
+    assert!(again[0].active);
 }

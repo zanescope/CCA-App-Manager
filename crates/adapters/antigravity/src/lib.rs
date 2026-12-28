@@ -351,11 +351,7 @@ pub fn detect_antigravity_installations() -> (AntigravityInstallation, Vec<Antig
             candidates.push(home.join(".local/share/Antigravity"));
             candidates.push(home.join(".local/opt/Antigravity"));
         }
-        if let Some(mount) = linux_install::appimages().into_iter().next() {
-            if !candidates.contains(&mount) {
-                candidates.push(mount);
-            }
-        }
+        linux_install::include_mounts(&mut candidates, linux_install::appimages());
         let mut copies = candidates.into_iter().filter_map(|root| {
             if !is_real_non_link_dir(&root) {
                 return None;

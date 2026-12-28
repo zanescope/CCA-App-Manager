@@ -198,11 +198,14 @@ fn track_file(app: &str) -> Result<&'static str, WorkbenchError> {
 }
 
 pub(crate) fn client_track<'a>(app: &str, raw: &'a str) -> Result<&'a str, WorkbenchError> {
-    if app == "codex"
-        && raw.strip_prefix("portable-").is_some_and(|id| {
-            tx_engine::is_sha256_hex(id) && !id.bytes().any(|b| b.is_ascii_uppercase())
-        })
-    {
+    let physical_id = match app {
+        "codex" => raw.strip_prefix("portable-"),
+        "antigravity" => raw.strip_prefix("linux-appimage-"),
+        _ => None,
+    };
+    if physical_id.is_some_and(|id| {
+        tx_engine::is_sha256_hex(id) && !id.bytes().any(|b| b.is_ascii_uppercase())
+    }) {
         return Ok(raw);
     }
     standard_track(app, raw)

@@ -11,7 +11,11 @@ import { ClientLocalizationCard } from "../../src/features/localization/ClientLo
 import { ClientDialogs } from "../../src/features/localization/ClientDialogs";
 import { localizationAction } from "../../src/features/localization/clientMetadata";
 import { useLocalization } from "../../src/features/localization/useLocalization";
-
+import { CodexLocaleRecovery } from "../../src/features/localization/CodexLocaleRecovery";
+import { closeConfirmedProcesses } from "../../src/app/closeConfirmedProcesses";
+import { LinuxVaultSettings } from "../../src/features/advanced/LinuxVaultSettings";
+import { formatActionLabel } from "../../src/features/audit/AuditLogPanel";
+import { ClaudeTrackNotice } from "../../src/features/localization/ClaudeTrackNotice";
 vi.mock("../../src/shared/ipc");
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let node, root, controller;
@@ -301,10 +305,6 @@ test("sidebar shows probe details only for the selected build",async()=>{
   expect(node.textContent).not.toContain("已跳过原生菜单");
 });
 
-import { CodexLocaleRecovery } from "../../src/features/localization/CodexLocaleRecovery";
-import { closeConfirmedProcesses } from "../../src/app/closeConfirmedProcesses";
-import { LinuxVaultSettings } from "../../src/features/advanced/LinuxVaultSettings";
-import { formatActionLabel } from "../../src/features/audit/AuditLogPanel";
 
 test("locale recovery binds explicit confirmation to this copy and hides its path", async () => {
   const resolve=vi.fn();
@@ -350,4 +350,23 @@ test("audit display covers historical portal prefixes and current downloads",()=
   expect(formatActionLabel("claude-claude-portal-install")).toBe("安装 Claude 门户");
   expect(formatActionLabel("codex-store-upgrade")).toContain("升级");
   expect(formatActionLabel("unknown")).toBe("unknown");
+});
+
+
+test("two mounted AppImages offer different physical destinations without exposing their paths", async () => {
+  const options=["a","b"].map((letter,i)=>({
+    track:"linux-appimage-"+letter.repeat(64), label:"只读 AppImage · "+letter.repeat(8),
+    installKind:"linux-appimage", installRoot:"/tmp/.mount_Private"+letter, appVersion:"1.0", active:i===0,
+  }));
+  const change=vi.fn();
+  const data={os:"linux",antigravity:{detected:true,installKind:"linux-appimage"},antigravityInstallOptions:options};
+  await act(async()=>root.render(<BusyProvider><ClaudeTrackNotice inline privacyMode client="antigravity"
+    scan={data} actions={{handleSyncClientProtocol:change}} /></BusyProvider>));
+  const buttons=node.querySelectorAll(".claude-track-pill");
+  expect(buttons).toHaveLength(2);
+  expect(buttons[0].disabled).toBe(true);
+  expect(buttons[1].disabled).toBe(false);
+  expect(node.innerHTML).not.toContain(".mount_Private");
+  await act(async()=>buttons[1].click());
+  expect(change).toHaveBeenCalledExactlyOnceWith("antigravity",options[1].track,false);
 });
