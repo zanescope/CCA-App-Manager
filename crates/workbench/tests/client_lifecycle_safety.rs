@@ -129,23 +129,38 @@ impl StoreUpgradeDriver for MockDriver {
     }
 }
 
-fn make_msix_fixture(dir: &Path, version: &str) -> (PathBuf, String) {
+fn host_package_cpu() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+// A Store build number and the release embedded in the ASAR are independent.
+// The mock must return the payload the package actually contains.
+fn make_msix_fixture(
+    dir: &Path,
+    version: &str,
+    application: &str,
+    cpu: Option<&str>,
+) -> (PathBuf, String) {
+    let attribute = cpu
+        .map(|value| format!(r#" ProcessorArchitecture="{value}""#))
+        .unwrap_or_default();
     let mut files = BTreeMap::new();
     files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
     files.insert(
             "AppxManifest.xml".into(),
             format!(
-                r#"<?xml version="1.0"?><Package><Identity Name="OpenAI.Codex" Version="{version}" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /></Package>"#
+                r#"<?xml version="1.0"?><Package><Identity Name="OpenAI.Codex" Version="{version}"{attribute} Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /></Package>"#
             )
             .into_bytes(),
         );
     files.insert("AppxBlockMap.xml".into(), b"<BlockMap/>".to_vec());
     files.insert("AppxSignature.p7x".into(), b"sig".to_vec());
     let (asar, _) = AsarFixtureBuilder::new()
-        .with_package_version(
-            "codex-desktop",
-            version.strip_suffix(".0").unwrap_or(version),
-        )
+        .with_package_version("codex-desktop", application)
         .build_bytes()
         .unwrap();
     files.insert("app/resources/app.asar".into(), asar);
@@ -172,8 +187,8 @@ fn drv(before: Option<InstalledStorePackage>, next: Option<InstalledStorePackage
         appx_calls: Mutex::new(0),
     }
 }
-fn offline_package(dir: &Path, version: &str) -> CodexStoreUpgradeOptions {
-    let (archive, digest) = make_msix_fixture(dir, version);
+fn offline_package(dir: &Path, version: &str, application: &str) -> CodexStoreUpgradeOptions {
+    let (archive, digest) = make_msix_fixture(dir, version, application, Some(host_package_cpu()));
     CodexStoreUpgradeOptions {
         archive_path: Some(archive),
         expected_sha256: Some(digest),
@@ -283,7 +298,7 @@ fn offline_msix_checks_only_the_system_version_and_preserves_portable() {
         build_synthetic_codex_install(&src.join("app"), target, CODEX_SYNTHETIC_MAIN_JS);
         let d = drv(Some(pkg(&src, "1.0.0")), Some(pkg(&src, target)));
         let result = c.upgrade_codex_msix_store_with_driver(
-            &offline_package(dir.path(), &format!("{target}.0")),
+            &offline_package(dir.path(), &format!("{target}.0"), target),
             &d,
             &StaticProbe(vec![]),
         );
@@ -312,7 +327,7 @@ fn appx_success_needs_package_readback() {
     let d = drv(None, None);
     let r = c
         .upgrade_codex_msix_store_with_driver(
-            &offline_package(dir.path(), "2.0.0.0"),
+            &offline_package(dir.path(), "2.0.0.0", "2.0.0"),
             &d,
             &StaticProbe(vec![]),
         )
@@ -495,7 +510,7 @@ fn store_checks_running_alternate_gui_before_appx() {
     let d = drv(Some(pkg(&src, "1.0.0")), None);
     let err = c
         .upgrade_codex_msix_store_with_driver(
-            &offline_package(dir.path(), "2.0.0.0"),
+            &offline_package(dir.path(), "2.0.0.0", "2.0.0"),
             &d,
             &Probe(gui),
         )
@@ -528,6 +543,53 @@ fn detection_distinguishes_other_cli_from_desktop() {
     );
 }
 #[test]
+fn legacy_package_label_cannot_authorize_a_missing_cpu_wrong_cpu_or_hidden_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = make_coordinator(dir.path());
+    let mut current = pkg(dir.path(), "26.1201.41126");
+    current.package_version = "26.1201.5006.0".into();
+    let mut reported = current.clone();
+    let target = "26.1201.5007.0";
+    reported.package_version = target.into();
+    let opposite = if host_package_cpu() == "x64" {
+        "arm64"
+    } else {
+        "x64"
+    };
+    for (cpu, release, expected) in [
+        (
+            None,
+            "26.1201.41126",
+            workbench::ErrorCode::IntegrityMismatch,
+        ),
+        (
+            Some(opposite),
+            "26.1201.41126",
+            workbench::ErrorCode::IntegrityMismatch,
+        ),
+        (
+            Some(host_package_cpu()),
+            "26.1201.5007",
+            workbench::ErrorCode::PreconditionFailed,
+        ),
+    ] {
+        let (archive, digest) = make_msix_fixture(dir.path(), target, release, cpu);
+        let opts = CodexStoreUpgradeOptions {
+            archive_path: Some(archive),
+            expected_sha256: Some(digest),
+            catalog_version: Some(target.into()),
+            ..Default::default()
+        };
+        let driver = drv(Some(current.clone()), Some(reported.clone()));
+        let failure = c
+            .upgrade_codex_msix_store_with_driver(&opts, &driver, &StaticProbe(vec![]))
+            .unwrap_err();
+        assert_eq!(failure.code, expected);
+        assert_eq!(*driver.appx_calls.lock().unwrap(), 0);
+    }
+}
+
+#[test]
 fn offline_msix_compares_package_versions_without_mixing_app_releases() {
     let dir = tempfile::tempdir().unwrap();
     let c = make_coordinator(dir.path());
@@ -536,7 +598,7 @@ fn offline_msix_compares_package_versions_without_mixing_app_releases() {
     let mut next = current.clone();
     next.package_version = "26.1201.5007.0".into();
     let d = drv(Some(current), Some(next));
-    let opts = offline_package(dir.path(), "26.1201.5007.0");
+    let opts = offline_package(dir.path(), "26.1201.5007.0", "26.1201.41126");
     for expected in [
         CodexStoreUpgradeMethod::MirrorMsixAppx,
         CodexStoreUpgradeMethod::AlreadyUpToDate,
@@ -735,7 +797,11 @@ fn failed_offline_install_does_not_replace_a_localized_portable() {
     let mut d = drv(None, None);
     d.appx_err = Some("unavailable".into());
     let err = c
-        .upgrade_codex_msix_store_with_driver(&offline_package(dir.path(), "4.0.0.0"), &d, &p)
+        .upgrade_codex_msix_store_with_driver(
+            &offline_package(dir.path(), "4.0.0.0", "4.0.0"),
+            &d,
+            &p,
+        )
         .unwrap_err();
     assert_eq!(err.message, "unavailable");
     assert_eq!(*d.appx_calls.lock().unwrap(), 1);
@@ -845,7 +911,7 @@ fn codex_msix_install_and_store_clone_ignore_sandbox_service_and_external_cli() 
     let d = drv(None, Some(pkg(&src, "4.0.0")));
     let res = c
         .upgrade_codex_msix_store_with_driver(
-            &offline_package(dir.path(), "4.0.0.0"),
+            &offline_package(dir.path(), "4.0.0.0", "4.0.0"),
             &d,
             &non_conflicting,
         )
@@ -857,7 +923,7 @@ fn codex_msix_install_and_store_clone_ignore_sandbox_service_and_external_cli() 
     let blocked_drv = drv(None, Some(pkg(&src, "4.0.0")));
     let err = c
         .upgrade_codex_msix_store_with_driver(
-            &offline_package(dir.path(), "4.0.0.0"),
+            &offline_package(dir.path(), "4.0.0.0", "4.0.0"),
             &blocked_drv,
             &conflicting,
         )

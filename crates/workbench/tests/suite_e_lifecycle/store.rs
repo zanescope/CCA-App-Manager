@@ -2269,8 +2269,15 @@ fn official_codex_opc_msix_archive_install_persists_provenance_recovers_and_clea
         );
     let (asar_bytes, header_sha) = asar_builder.build_bytes().unwrap();
     let chatgpt_exe = build_synthetic_electron_exe(&[("app.asar", &header_sha)]);
-    let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
-<Package><Identity Name="OpenAI.Codex" Version="26.1201.5006.0" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /><Applications><Application Id="App" Executable="app/ChatGPT.exe" /></Applications></Package>"#;
+    let cpu = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<Package><Identity Name="OpenAI.Codex" Version="26.1201.5006.0" ProcessorArchitecture="{cpu}" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /><Applications><Application Id="App" Executable="app/ChatGPT.exe" /></Applications></Package>"#
+    );
     let blockmap_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256">
