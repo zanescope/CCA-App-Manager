@@ -196,3 +196,11 @@ test("wait for usage rows and manage action, leave regular text and editors alon
   await win.happyDOM.waitUntilComplete();
   assert.equal(visible.textContent, "Resets in 4d 19h");
 });
+
+test("traditional manage actions identify the usage popover without changing the action", t => {
+  for (const action of ["管理使用量","管理使用情況"]) {
+    const { document } = mount(t, { html: popover.replace("管理用量", action), translations: usageLabels("zh-TW") });
+    assert.equal(document.querySelector('[role="menuitem"]').textContent, action);
+    assert.doesNotMatch(document.body.textContent, /Weekly limit|47% left/);
+  }
+});

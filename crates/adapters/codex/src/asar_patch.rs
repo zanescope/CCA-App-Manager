@@ -108,18 +108,28 @@ pub fn plan_codex_asar_file(
     pack: &LocalizationPack,
     sink: &asar_core::ReplacementSink<'_>,
 ) -> Result<CodexAsarPatchPlan> {
-    let mut plan = plan_codex(pack, sink, || Ok(asar_core::open_header(path)?))?;
-    // Standalone planners see the complete application directory. During
-    // replay the stock ASAR may be a backup elsewhere; the workbench passes
-    // the live sibling explicitly to adapt_split_renderer in that case.
+    // A detached backup cannot authorize its own neighboring Webview.
     if path.file_name().is_some_and(|name| name == "app.asar")
         && !path
             .ancestors()
             .any(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("app")))
         && path.with_file_name("webview.asar").try_exists()?
     {
-        crate::adapt_split_renderer(path, path, pack, &mut plan, sink)?;
+        return plan_codex_for_installation(path, path, pack, sink);
     }
+    plan_codex(pack, sink, || Ok(asar_core::open_header(path)?))
+}
+
+/// One planning pass over authenticated stock, resolving the paired renderer
+/// only relative to the active installation. The adapter owns .app handling.
+pub fn plan_codex_for_installation(
+    stock: &Path,
+    live: &Path,
+    pack: &LocalizationPack,
+    sink: &asar_core::ReplacementSink<'_>,
+) -> Result<CodexAsarPatchPlan> {
+    let mut plan = plan_codex(pack, sink, || Ok(asar_core::open_header(stock)?))?;
+    crate::adapt_split_renderer(stock, live, pack, &mut plan, sink)?;
     Ok(plan)
 }
 

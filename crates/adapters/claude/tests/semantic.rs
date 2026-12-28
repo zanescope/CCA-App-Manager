@@ -218,3 +218,60 @@ fn esm_aliased_electron_bridge_supports_reinstall_and_strip() {
         source
     );
 }
+
+#[test]
+fn agy_review_merged_chunks_keep_prior_edits_and_count_all_gated_candidates() {
+    let entry = ".vite/build/index.chunk-combined.js";
+    let second = ".vite/build/index.chunk-other.js";
+    let gated = r#"const d={"secret:lc4wm2":"Restart Claude"};function messages(){return {messages:d,gates:[]}}exports.gatedMessagesFor=messages;"#;
+    let pack = builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+    for duplicate in [false, true] {
+        let mut app = AsarFixtureBuilder::new();
+        app.add_text(
+            entry,
+            format!(r#"const m=[{{label:"Quit Claude"}}];{gated}"#),
+        );
+        if duplicate {
+            app.add_text(second, gated);
+        }
+        let plan =
+            build_claude_asar_patch_plan(&app.build_bytes().unwrap().0, None, &pack).unwrap();
+        let js =
+            String::from_utf8(plan.primary_spec.replacements[entry].read_bytes().unwrap()).unwrap();
+        assert!(!js.contains("Quit Claude"));
+        assert_eq!(
+            plan.patched_primary_entries
+                .iter()
+                .filter(|p| p.as_str() == entry)
+                .count(),
+            1
+        );
+        if duplicate {
+            assert!(!plan.primary_spec.replacements.contains_key(second));
+            assert!(plan
+                .analysis_degradations
+                .iter()
+                .any(|d| d.ends_with(":ambiguous")));
+            assert!(js.contains("Restart Claude"));
+        } else {
+            assert!(js.contains(&pack.json_catalog["secret:lc4wm2"]));
+            assert_eq!(js.matches("CCA_CLAUDE_GATED_V1").count(), 1);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn agy_review_esm_launcher_cannot_gain_an_unbound_require() {
+    let mut app = AsarFixtureBuilder::new();
+    app.add_text("package.json", r#"{"type":"module"}"#)
+        .add_text(".vite/build/launcher.js", r#"require("./index.pre.js");"#)
+        .add_text(
+            ".vite/build/mainView.mjs",
+            r#"import {contextBridge} from "electron";contextBridge.exposeInMainWorld("api",{});"#,
+        );
+    let config =
+        serde_json::from_value(serde_json::json!({"brandName":"Fixture","allowModeRelaunch":true}))
+            .unwrap();
+    assert!(build_claude_portal_patch_plan(&app.build_bytes().unwrap().0, &config).is_err());
+}

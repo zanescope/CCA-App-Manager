@@ -954,7 +954,7 @@ pub fn inspect_sidebar_layout_in_parsed(
             || entry.is_symlink
             || entry.offset.is_none()
             || !rel.starts_with(".vite/build/")
-            || !(rel.ends_with(".js") || rel.ends_with(".cjs"))
+            || !(rel.ends_with(".js") || rel.ends_with(".cjs") || rel.ends_with(".mjs"))
             || rel == preload.path
             || rel.contains("/cca-")
         {
@@ -970,7 +970,7 @@ pub fn inspect_sidebar_layout_in_parsed(
         let Some(anchors) = parse_sidebar_anchors(&clean)? else {
             continue;
         };
-        if found.is_some() {
+        if found.is_some() || !portal_compat::commonjs_host(parsed, rel, &clean) {
             return Err(SidebarError::InvalidLayout);
         }
         found = Some((rel.to_owned(), anchors));
@@ -1322,6 +1322,9 @@ fn model_host_update(parsed: &ParsedAsar, enabled: bool) -> Result<Option<String
     }
     let raw = parsed.read_entry_utf8(APP_SERVER_HOST)?;
     let next = model_host_source(&raw, enabled)?;
+    if enabled && next != raw && !portal_compat::commonjs_host(parsed, APP_SERVER_HOST, &raw) {
+        return Err(SidebarError::InvalidLayout);
+    }
     Ok((next != raw).then_some(next))
 }
 
@@ -2068,6 +2071,33 @@ mod tests {
             format!("{main}\nlet broken = ;"),
         ] {
             assert!(parse_sidebar_anchors(&unsafe_source).is_err());
+        }
+    }
+
+    #[test]
+    fn agy_review_esm_bootstrap_rejects_unbound_cjs_injections() {
+        for path in [".vite/build/bootstrap.js", ".vite/build/bootstrap.mjs"] {
+            let archive = asar_core::fixture::AsarFixtureBuilder::new()
+                .add_text("package.json", r#"{"version":"31.0.0","type":"module"}"#)
+                .add_text(
+                    path,
+                    r#"this.appServerConnectionRegistry.addConnection("local",R);"#,
+                )
+                .add_text(PRELOAD, "export const ready=true;")
+                .build_bytes()
+                .unwrap()
+                .0;
+            let stock = asar_core::parse_asar_bytes(archive).unwrap();
+            let policy = AccountSidebarPolicy::fixture(29311).unwrap();
+            let assets = AccountSidebarAssets {
+                main: b"module.exports={};",
+                preload: include_bytes!("account_portal/preload.js"),
+                route_switch: None,
+            };
+            assert!(
+                plan_on_view(&stock, &policy, assets, None, None).is_err(),
+                "{path}"
+            );
         }
     }
 

@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 pub use asar_patch::{
     build_codex_asar_patch_spec, patch_i18n_gate_source, patch_js_menu_literals,
-    plan_codex_asar_file, CodexAsarPatchPlan, I18nGateResult, I18nGateStatus, JsLiteralPatchStats,
+    plan_codex_asar_file, plan_codex_for_installation, CodexAsarPatchPlan, I18nGateResult,
+    I18nGateStatus, JsLiteralPatchStats,
 };
 mod split_renderer;
 pub use launch::{

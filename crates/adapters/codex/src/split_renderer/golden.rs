@@ -69,9 +69,16 @@ fn phase3_codex_release_golden() {
             assert!(!super::inventory::shadowed(&stock, super::PRELOAD));
             let mut preload = stock.read_entry_utf8(super::PRELOAD).unwrap();
             let usage = crate::native_menu::preload_messages("ui.usage.", &pack, &pack).unwrap();
+            // The reference archive predates the additional regional action
+            // names. Normalize only this reviewed literal, retaining the
+            // original preload, whole header and all entry hash assertions.
+            let today = include_str!("../usage_menu.js");
+            let extended = "管理用量|管理使用量|管理使用情况|管理使用情況|Manage usage";
+            assert_eq!(today.matches(extended).count(), 1);
+            let archived = today.replacen(extended, "管理用量|Manage usage", 1);
             preload.push_str(&format!(
                 "\n;({})({});\n",
-                include_str!("../usage_menu.js"),
+                archived,
                 serde_json::to_string(&usage).unwrap()
             ));
             preload.push_str(&format!(

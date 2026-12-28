@@ -366,10 +366,7 @@ fn inject_preload(
     module: bool,
 ) -> Result<String> {
     let clean = strip_claude_portal_from_preload(source)?;
-    if !portal_compat::valid_preload(&clean, true)
-        && !parsed_js(&oxc_allocator::Allocator::default(), &clean)
-            .is_some_and(|js| crate::syntax::imported_bridge(&clean, &js))
-    {
+    if !portal_compat::valid_preload(&clean, true) {
         return Err(ClaudeError::InvalidPack(
             "mainView.js 缺少 contextBridge 入口特征。".into(),
         ));
@@ -422,7 +419,13 @@ fn portal_entries(parsed: &ParsedAsar) -> Result<(String, String)> {
             .read_entry_utf8(path)
             .map_err(|_| ClaudeError::InvalidPack(format!("无法读取 {path}")))
     };
-    Ok((read(CLAUDE_LAUNCHER_ENTRY)?, read(preload)?))
+    let launcher = read(CLAUDE_LAUNCHER_ENTRY)?;
+    if !portal_compat::commonjs_host(parsed, CLAUDE_LAUNCHER_ENTRY, &launcher) {
+        return Err(ClaudeError::InvalidPack(
+            "当前主进程加载器不能安全使用门户所需的 CommonJS 接口。".into(),
+        ));
+    }
+    Ok((launcher, read(preload)?))
 }
 
 /// Preflight the same mandatory launch and renderer surfaces as the planner.

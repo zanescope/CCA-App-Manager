@@ -165,6 +165,9 @@ fn encode_js_string(value: &str, quote: char) -> Option<String> {
     Some(out)
 }
 
+mod module_guard;
+pub use module_guard::calls_module_export;
+
 /// Validate the emitted bytes under the original loader, never by trying a
 /// more permissive fallback after a parse error. Browser module chunks with
 /// ambiguous .js names retain the module syntax detected in the stock text.
@@ -177,6 +180,7 @@ pub fn validate_archive_script(
     let mut allocator = Allocator::default();
     let kind = match path.rsplit('.').next() {
         Some("mjs") => SourceType::mjs(),
+        Some("classic") => SourceType::script(),
         Some("cjs") => SourceType::cjs(),
         _ if package_module == Some(true) => SourceType::mjs(),
         _ if package_module == Some(false) => SourceType::cjs(),
@@ -199,7 +203,11 @@ pub fn validate_archive_script(
     !post.fatal_error
         && post.diagnostics.is_empty()
         && post.program.source_type.is_module() == kind.is_module()
-        && (kind.is_module() || !has_esm_syntax(&post.program))
+        && if kind.is_module() {
+            module_guard::no_extra_globals(original, &post.program)
+        } else {
+            !has_esm_syntax(&post.program)
+        }
 }
 fn parse_js<'a>(allocator: &'a Allocator, source: &'a str) -> Option<Program<'a>> {
     for source_type in [

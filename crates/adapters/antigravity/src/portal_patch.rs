@@ -355,7 +355,7 @@ fn language_hooks(source: &str) -> Result<LanguageHooks> {
     }
     let options = match start.params.items.get(2).map(|arg| &arg.pattern) {
         Some(BindingPattern::BindingIdentifier(id)) => id.name.to_string(),
-        None => "options".into(),
+        None => "arguments[2]".into(),
         _ => return Err(missing()),
     };
     let capture = body
@@ -808,6 +808,17 @@ fn validate_config(config: &AntigravityPortalConfig) -> Result<()> {
     Ok(())
 }
 
+fn commonjs_sources(parsed: &ParsedAsar) -> Result<(String, String)> {
+    let read = |path: &str| -> Result<String> {
+        let source = read_text_entry(parsed, path)?;
+        if !portal_compat::commonjs_host(parsed, path, &source) {
+            return Err(AntigravityError::PortalAnchorMissing(path.to_string()));
+        }
+        Ok(source)
+    };
+    Ok((read(LANGUAGE_SERVER_ENTRY)?, read(MAIN_ENTRY)?))
+}
+
 fn plan_antigravity_portal_with(
     config: &AntigravityPortalConfig,
     sink: &asar_core::ReplacementSink<'_>,
@@ -816,8 +827,7 @@ fn plan_antigravity_portal_with(
     validate_config(config)?;
     let parsed = open()?;
     let (preload_entry, preload_orig) = crate::preload_resolver::resolve_preload_entry(&parsed)?;
-    let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
-    let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
+    let (ls_orig, main_orig) = commonjs_sources(&parsed)?;
 
     let preload_next =
         patch_resolved_preload(&parsed, &preload_entry, &preload_orig, Some(config))?;
@@ -884,8 +894,7 @@ fn probe_archive(
         validate_config(expected)?;
     }
     let (preload_entry, preload) = crate::preload_resolver::resolve_preload_entry(parsed)?;
-    let ls = read_text_entry(parsed, LANGUAGE_SERVER_ENTRY)?;
-    let main = read_text_entry(parsed, MAIN_ENTRY)?;
+    let (ls, main) = commonjs_sources(parsed)?;
     let next_ls = patch_language_server(&ls)?;
     let damaged =
         || AntigravityError::CorruptSentinelBlock("Antigravity 配置插件文件或标记不完整。".into());

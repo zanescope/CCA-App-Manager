@@ -54,7 +54,7 @@ function localizeCodexUsage(labels) {
     if (!menu.isConnected || menu.closest(skip) || !menu.querySelector("span.tabular-nums")) return [];
     const actions = [...menu.querySelectorAll('[role="menuitem"],[data-menu-row-content]')]
       .filter(el => el.closest(menuSelector) === menu && !el.closest(skip));
-    if (actions.some(el => /^(管理用量|Manage usage)$/.test(el.textContent.trim()))) return [menu];
+    if (actions.some(el => /^(管理用量|管理使用量|管理使用情况|管理使用情況|Manage usage)$/.test(el.textContent.trim()))) return [menu];
     // The account menu has a Usage heading followed by detail rows. Only
     // translate those rows, never other account actions or workspace names.
     if (!actions.some(el => /^(用量|使用情况|使用情況|使用量|Usage)$/.test(el.textContent.trim()))) return [];

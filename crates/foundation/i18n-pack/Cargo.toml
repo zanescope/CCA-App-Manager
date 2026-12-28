@@ -17,6 +17,7 @@ ts-rs.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_parser.workspace = true
+oxc_semantic = { version = "=0.160.0", default-features = false }
 oxc_span.workspace = true
 oxc_syntax.workspace = true
 sha2.workspace = true

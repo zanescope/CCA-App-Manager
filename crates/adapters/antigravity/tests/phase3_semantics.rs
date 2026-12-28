@@ -286,3 +286,50 @@ fn hashed_js_preload_honors_nearest_module_scope_and_remains_discoverable() {
     let metadata = adapter_antigravity::probe_antigravity_asar(&file).unwrap();
     assert!(metadata.valid && metadata.has_preload);
 }
+
+#[test]
+fn agy_review_preload_aliases_are_bound_to_electron() {
+    for (path,source) in [
+        ("preload.mjs","import {contextBridge as b} from 'electron'; b.exposeInMainWorld('electronNative',{});"),
+        ("preload.mjs","import * as runtime from 'electron/renderer'; runtime.contextBridge.exposeInMainWorld('electronNative',{});"),
+        ("preload.cjs","const {contextBridge: b}=require('electron'); b.exposeInMainWorld('electronNative',{});")
+    ]{
+        let make=|s:&str|shell(&MAIN.replace("preload.js",path),&format!("dist/{path}"),s,LS).build_bytes().unwrap().0;
+        let bytes=make(source);
+        let plan=build_antigravity_portal_patch_plan(&bytes,&config()).unwrap();
+        assert!(plan.touched_entries.iter().any(|p|p.ends_with(path)));
+        let invalid=make(&source.replace("'electron'","'elsewhere'").replace("'electron/renderer'","'elsewhere'"));
+        assert!(build_antigravity_portal_patch_plan(&invalid,&config()).is_err());
+    }
+}
+
+#[test]
+fn agy_review_short_parameter_list_does_not_capture_a_later_options_binding() {
+    let source = LS
+        .replace(
+            "startLanguageServer(port,csrf,options={})",
+            "startLanguageServer(port,csrf)",
+        )
+        .replace("const env =", "const options = {}; const env =");
+    let bytes = shell(MAIN, "dist/preload.js", UI, &source)
+        .build_bytes()
+        .unwrap()
+        .0;
+    let plan = build_antigravity_portal_patch_plan(&bytes, &config()).unwrap();
+    let updated = String::from_utf8(
+        plan.spec.replacements["dist/languageServer.js"]
+            .read_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(updated.contains("typeof arguments[2] === 'object'"));
+    assert!(!updated.contains("typeof options ==="));
+}
+
+#[test]
+fn agy_review_esm_main_cannot_install_commonjs_hooks() {
+    let mut app = shell(MAIN, "dist/preload.js", UI, LS);
+    app.add_text("dist/package.json", r#"{"type":"module"}"#);
+    let bytes = app.build_bytes().unwrap().0;
+    assert!(build_antigravity_portal_patch_plan(&bytes, &config()).is_err());
+}

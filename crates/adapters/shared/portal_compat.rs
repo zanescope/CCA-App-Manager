@@ -49,14 +49,59 @@ pub(super) fn valid_preload(source: &str, require_bridge: bool) -> bool {
     if !require_bridge {
         return !js.program.body.is_empty();
     }
-    has_tokens(
-        &js.tokens,
-        source,
-        &["contextBridge", ".", "exposeInMainWorld", "("],
-    )
+    has_tokens(&js.tokens, source, &[".", "exposeInMainWorld", "("])
+        && i18n_pack::js_patch::calls_module_export(
+            &js.program,
+            &["electron", "electron/renderer"],
+            "contextBridge",
+            "exposeInMainWorld",
+        )
 }
 
 pub(super) fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
+}
+
+/// Main-process hooks use the CommonJS wrapper. Do not infer its presence
+/// from the spelling of a call to require in a module.
+pub(super) fn commonjs_host(archive: &asar_core::ParsedAsar, path: &str, source: &str) -> bool {
+    if path.ends_with(".cjs") {
+        return true;
+    }
+    if !path.ends_with(".js") {
+        return false;
+    }
+    let mut dir = path;
+    loop {
+        let parent = dir.rsplit_once('/').map(|(dir, _)| dir);
+        let manifest = parent.map_or_else(
+            || "package.json".to_owned(),
+            |dir| format!("{dir}/package.json"),
+        );
+        if let Some(entry) = archive.entry(&manifest) {
+            if !embedded(archive, &manifest) || entry.size > 2 * 1024 * 1024 {
+                return false;
+            }
+            let Ok(bytes) = archive.read_entry_bytes(&manifest) else {
+                return false;
+            };
+            let Ok(package) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return false;
+            };
+            match package["type"].as_str() {
+                Some("module") => return false,
+                Some("commonjs") => return true,
+                _ => break,
+            }
+        }
+        let Some(parent) = parent else {
+            break;
+        };
+        dir = parent;
+    }
+    if !source.contains("import") && !source.contains("export") {
+        return true;
+    }
+    parsed_js(&Allocator::default(), source).is_some_and(|p| !p.program.source_type.is_module())
 }

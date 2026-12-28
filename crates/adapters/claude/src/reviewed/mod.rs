@@ -255,6 +255,16 @@ impl<'a> Script<'a> {
     }
 }
 
+// The offsets of every candidate belong to this view. Re-open the same
+// staged bytes for application, including file-backed replacements.
+fn current(archive: &ParsedAsar, spec: &asar_core::AsarPatchSpec, name: &str) -> Result<String> {
+    if let Some(payload) = spec.replacements.get(name) {
+        return String::from_utf8(payload.read_bytes()?)
+            .map_err(|_| ClaudeError::InvalidPack("前序改写生成的脚本编码无效。".into()));
+    }
+    Ok(archive.read_entry_utf8(name)?)
+}
+
 pub(super) fn apply(
     archive: &ParsedAsar,
     secondary: bool,
@@ -270,7 +280,6 @@ pub(super) fn apply(
         if entry.unpacked
             || entry.is_symlink
             || entry.size > 32 * 1024 * 1024
-            || target.spec.replacements.contains_key(name)
             || !(name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs"))
             || !(if secondary {
                 name.starts_with("assets/")
@@ -280,8 +289,11 @@ pub(super) fn apply(
         {
             continue;
         }
-        let Ok(source) = archive.read_entry_utf8(name) else {
-            continue;
+        let source = match current(archive, target.spec, name) {
+            Ok(source) => source,
+            // Preserve the original optional scan for unreadable stock.
+            Err(_) if !target.spec.replacements.contains_key(name) => continue,
+            Err(error) => return Err(error),
         };
         if source.contains(DISPLAY) || source.contains(GATED) {
             continue;
@@ -345,7 +357,7 @@ pub(super) fn apply(
             target.diagnostics.push("reviewed:overlap".into());
             continue;
         }
-        let mut source = archive.read_entry_utf8(name)?;
+        let mut source = current(archive, target.spec, name)?;
         for edit in edits.iter().rev() {
             source.replace_range(edit.start..edit.end, &edit.value);
         }
@@ -360,7 +372,9 @@ pub(super) fn apply(
         target
             .spec
             .replace_output(name, source.into_bytes(), target.sink)?;
-        target.patched_entries.push(name.into());
+        if !target.patched_entries.iter().any(|p| p == name) {
+            target.patched_entries.push(name.into());
+        }
         target.stats.replaced_count += edits.len();
     }
     Ok(())
@@ -425,5 +439,52 @@ fn adjacent_objects_are_not_dialog_evidence() {
             count,
             "{source}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn agy_review_display_group_composes_at_shifted_offsets_and_requires_uniqueness() {
+    let path = ".vite/build/merged.js";
+    let body = r#"show({title:"File Access Request",message:format(name)});"#;
+    let staged = format!("const label='已改写且长度不同';{body}");
+    let words = BTreeMap::from([("File Access Request".to_owned(), "文件访问请求".to_owned())]);
+    for duplicate in [false, true] {
+        let mut fixture = asar_core::fixture::AsarFixtureBuilder::new();
+        fixture.add_text(path, format!("const label='A';{body}"));
+        if duplicate {
+            fixture.add_text(".vite/build/other.js", body);
+        }
+        let archive = asar_core::parse_asar_bytes(fixture.build_bytes().unwrap().0).unwrap();
+        let mut spec = asar_core::AsarPatchSpec::for_archive(&archive);
+        spec.replace(path, staged.as_bytes().to_vec());
+        let mut edited = vec![path.to_string()];
+        let mut stats = Default::default();
+        let mut diagnostics = Vec::new();
+        apply(
+            &archive,
+            false,
+            &words,
+            &BTreeMap::new(),
+            &mut JsonCatalogTarget {
+                spec: &mut spec,
+                stats: &mut stats,
+                patched_entries: &mut edited,
+                diagnostics: &mut diagnostics,
+                sink: &asar_core::memory_replacement,
+            },
+        )
+        .unwrap();
+        let updated = String::from_utf8(spec.replacements[path].read_bytes().unwrap()).unwrap();
+        assert_eq!(edited, vec![path]);
+        assert_eq!(spec.replacements.len(), 1);
+        if duplicate {
+            assert_eq!(updated, staged);
+            assert!(diagnostics.iter().any(|v| v == "reviewed:0:ambiguous"));
+        } else {
+            assert!(updated.contains("文件访问请求") && updated.contains("已改写且长度不同"));
+            assert_eq!(updated.matches(DISPLAY).count(), 1);
+            assert!(diagnostics.is_empty());
+        }
     }
 }
