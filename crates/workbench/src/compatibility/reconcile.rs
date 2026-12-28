@@ -69,13 +69,16 @@ struct Probe {
 }
 
 impl RecoveryPlugin {
-    fn native_module(&self) -> Result<Option<(String, Option<String>)>, WorkbenchError> {
+    pub fn expected(&self) -> ExpectedPlugin<'_> {
         match self {
             Self::Claude(config) => ExpectedPlugin::Claude(config),
             Self::Antigravity(config) => ExpectedPlugin::Antigravity(config),
             Self::Codex(assets, policy) => ExpectedPlugin::Codex(*assets, policy),
         }
-        .native_module()
+    }
+
+    fn native_module(&self) -> Result<Option<(String, Option<String>)>, WorkbenchError> {
+        self.expected().native_module()
     }
 
     fn fingerprint(&self) -> Result<String, WorkbenchError> {
@@ -163,59 +166,85 @@ fn probe_plugin(
     }
 }
 
+#[derive(Clone, Default)]
+struct ProbeReport {
+    plugin: Option<Probe>,
+    language_failed: bool,
+    skipped: Vec<String>,
+}
+
+struct Review<'a> {
+    baseline: &'a electron_state::BaselineClassification,
+    host: &'a str,
+    policy: Policy,
+    pack: Option<&'a i18n_pack::LocalizationPack>,
+    intent: &'a Intent,
+    plugin: Option<&'a RecoveryPlugin>,
+    native: &'a Option<(String, Option<String>)>,
+    plugin_enabled: bool,
+}
+
 fn probe_stamp(
     run: &Run<'_>,
     target: &InstallTargetFiles,
     version: &str,
     root_id: &str,
-    expected: Option<&RecoveryPlugin>,
-    native: &Option<(String, Option<String>)>,
-    intent: &Intent,
+    review: &Review<'_>,
 ) -> Result<String, WorkbenchError> {
-    let app = crate::client_adapter::ClientAdapter::for_install(&target.app)?.kind;
-    let pack = if let Some(snapshot) = &intent.custom_snapshot {
-        language::restore_pack(run.coordinator, app, snapshot)
-            .ok()
-            .map(|_| snapshot.sha256.clone())
-    } else {
-        intent.language.as_ref().and_then(|choice| {
-            run.coordinator
-                .resolve_localization_pack(None, app, choice.locale)
-                .ok()
-                .and_then(|(pack, _)| pack.fingerprint_sha256().ok())
-        })
-    };
-    let archive = |path: &Path| -> Result<_, WorkbenchError> {
-        let digest = tx_engine::file_sha256_hex(path)?;
-        let unpacked = asar_core::compute_unpacked_tree_digest(path)?;
-        Ok((digest, unpacked))
-    };
-    let webview = if app == TargetApp::Codex {
-        adapter_codex::account_portal::sidebar_webview_sha256(&target.primary_asar)
-            .map_err(|_| WorkbenchError::precondition("无法检查 Codex Webview。"))?
+    let webview = if target.app == "codex" {
+        let path = target.primary_asar.with_file_name("webview.asar");
+        if path.try_exists()? {
+            Some((
+                adapter_codex::account_portal::sidebar_webview_sha256(&target.primary_asar)?,
+                asar_core::compute_unpacked_tree_digest(&path)?,
+            ))
+        } else {
+            None
+        }
     } else {
         None
     };
+    let baseline = review.baseline;
+    let backup = baseline
+        .active_backup
+        .as_ref()
+        .map(|b| (&b.backup_id, &b.last_patched_files, &b.files));
+    let policy = review.policy;
     let stamp = serde_json::to_vec(&(
         root_id,
         version,
-        archive(&target.primary_asar)?,
-        target.secondary_asar.as_deref().map(archive).transpose()?,
+        (
+            &baseline.current_file_hashes,
+            &baseline.current_header_hashes,
+            &baseline.unpacked_tree_digest,
+            &baseline.signature_status,
+            &baseline.state,
+            backup,
+        ),
         webview,
-        target
-            .exe_path
-            .as_deref()
-            .map(tx_engine::file_sha256_hex)
-            .transpose()?,
+        review.host,
         (
             std::env::consts::ARCH,
             std::env::consts::OS,
             env!("CARGO_PKG_VERSION"),
         ),
-        (intent, pack, &run.feed.manifest_sha256),
         (
-            expected.map(RecoveryPlugin::fingerprint).transpose()?,
-            native,
+            review.intent,
+            review.pack.map(|p| p.fingerprint_sha256()).transpose()?,
+            &run.feed.manifest_sha256,
+        ),
+        (
+            review.plugin_enabled,
+            review.plugin.map(RecoveryPlugin::fingerprint).transpose()?,
+            review.native,
+            run.plugins.native_addon().map(tx_engine::sha256_hex),
+        ),
+        (
+            policy.exact,
+            policy.localization,
+            policy.plugin,
+            policy.revision,
+            policy.verified,
         ),
         (
             run.feed.revision,
@@ -229,11 +258,66 @@ fn probe_stamp(
     Ok(tx_engine::sha256_hex(&stamp))
 }
 
+fn summarize_skips(skipped: &[String]) -> Vec<String> {
+    // Only stable, localized labels cross IPC. Archive paths, translation
+    // keys and parser diagnostics can contain identifying strings.
+    let mut labels = std::collections::BTreeSet::new();
+    for raw in skipped {
+        // The dependency inventory also lists unparsed assets (images, native
+        // executables and vendor compile caches). These are not edits. A
+        // bytecode refusal from an actual enhancement has its own group ID.
+        if let Some((path, reason)) = raw.rsplit_once(':') {
+            if matches!(
+                reason,
+                "unreadable"
+                    | "unpacked"
+                    | "symlink"
+                    | "size_budget_bounded_imports"
+                    | "size_budget_exceeded"
+            ) && !matches!(
+                path.rsplit('.').next(),
+                Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "json")
+            ) {
+                continue;
+            }
+        }
+        let group = if raw.contains("model_hooks") || raw.contains("模型") {
+            "模型选择"
+        } else if raw.contains("token_count") {
+            "输入用量统计"
+        } else if raw.contains("subscription") {
+            "订阅状态"
+        } else if raw.contains("reviewed") {
+            "审阅提示"
+        } else if raw.contains("secret") || raw.contains("gated") {
+            "短消息翻译"
+        } else if raw.contains("usage") || raw.contains("用量") {
+            "用量菜单"
+        } else if raw.contains("菜单") || raw.contains("windows_menu") {
+            "原生菜单"
+        } else if raw.contains("i18n") || raw.contains("ICU") {
+            "部分界面译文"
+        } else if raw.contains("renderer") || raw.contains("渲染") {
+            "渲染界面增强"
+        } else {
+            "部分脚本翻译"
+        };
+        let reason = if raw.contains("bytecode") || raw.contains("字节码") || raw.contains(".jsc")
+        {
+            "（存在编译字节码）"
+        } else {
+            ""
+        };
+        labels.insert(format!("{group}{reason}"));
+    }
+    labels.into_iter().collect()
+}
+
 #[derive(Default)]
 pub(super) struct RunState {
     expiry: Option<ExpiryProof>,
     versions: HashMap<TargetApp, (String, Option<String>)>,
-    probes: HashMap<TargetApp, (String, Option<Probe>)>,
+    probes: HashMap<TargetApp, (String, ProbeReport)>,
     retry: HashMap<TargetApp, (String, Instant)>,
 }
 
@@ -276,6 +360,8 @@ impl RunState {
                     .and_then(|c| c.instance_id.clone()),
                 version,
                 preferred_locale: None,
+                probe_level: None,
+                skipped_enhancements: None,
                 match_kind: "unknown".into(),
                 localization: "unknown".into(),
                 plugin: "unsupported".into(),
@@ -373,23 +459,88 @@ impl RunState {
         let stale_module = module
             .as_ref()
             .is_some_and(|(expected, actual)| actual.as_ref() != Some(expected));
-        let stamp = probe_stamp(run, &target, version, &root_id, expected, &module, &intent)?;
-        let probe = if enabled && policy.plugin && requested.is_ok() {
-            if let Some((_, result)) = self.probes.get(&app).filter(|(key, _)| key == &stamp) {
-                *result
-            } else {
-                let result = probe_plugin(app, &target.primary_asar, run.plugins, expected).map(
-                    |mut result| {
-                        result.outdated |= result.installed && stale_module;
-                        result
-                    },
-                );
-                self.probes.insert(app, (stamp.clone(), result));
-                result
-            }
+        let plugin_enabled = enabled && policy.plugin && requested.is_ok();
+        let verifier = coord.signature_verifier_for(&target.app);
+        let baseline = coord.inspect_baseline(&target, verifier.as_ref())?;
+        let host = crate::coordinator::archive_guard::host_fingerprint(&target);
+        let pack = policy
+            .localization
+            .then(|| probe::pack(coord, app, &intent))
+            .flatten();
+        let review = Review {
+            baseline: &baseline,
+            host: host.as_deref().unwrap_or("invalid"),
+            policy,
+            pack: pack.as_ref().map(|(p, _)| p),
+            intent: &intent,
+            plugin: expected,
+            native: &module,
+            plugin_enabled,
+        };
+        let stamp = probe_stamp(run, &target, version, &root_id, &review)?;
+        let eligible = host.is_ok()
+            && !matches!(
+                baseline.state,
+                InstallBaselineState::UnknownModified
+                    | InstallBaselineState::UpgradeIncomplete
+                    | InstallBaselineState::UnverifiedVersionChange
+            );
+        // Even on a cache hit, independently verify the active backup. A
+        // manifest digest is not evidence that its stored files still exist.
+        let inputs = if eligible {
+            probe::Inputs::read(coord, &target, &baseline).ok()
         } else {
             None
         };
+        let projected = if let Some(inputs) = inputs.as_ref() {
+            if let Some((_, report)) = self.probes.get(&app).filter(|(key, _)| key == &stamp) {
+                report.clone()
+            } else {
+                let mut report = ProbeReport::default();
+                let language = pack
+                    .as_ref()
+                    .and_then(|(pack, brand)| inputs.probe_localization(pack, *brand).ok());
+                report.language_failed = pack.is_some() && language.is_none();
+                if let Some((_, skipped)) = &language {
+                    report.skipped.extend_from_slice(skipped);
+                }
+                if plugin_enabled {
+                    let live = probe_plugin(app, &target.primary_asar, run.plugins, expected);
+                    let native_ok=run.plugins.native_addon().is_none_or(|bytes|{
+                        (module.is_none() && !matches!(expected,Some(RecoveryPlugin::Codex(assets,_)) if assets.route_switch.is_some()))
+                            ||coord.validate_portal_native(&target.app,&target.primary_asar,bytes).is_ok()
+                    });
+                    let plan = expected
+                        .map(|config| {
+                            let mut skipped = inputs.probe_plugin(config.expected(), None)?;
+                            if let Some((overlay, _)) = &language {
+                                skipped
+                                    .extend(inputs.probe_plugin(config.expected(), Some(overlay))?);
+                            }
+                            Ok::<_, WorkbenchError>(skipped)
+                        })
+                        .transpose();
+                    if let Ok(skips) = plan {
+                        if native_ok {
+                            report.skipped.extend(skips.unwrap_or_default());
+                            report.plugin = live.map(|mut result| {
+                                result.outdated |= result.installed && stale_module;
+                                result
+                            });
+                        }
+                    }
+                }
+                self.probes.insert(app, (stamp.clone(), report.clone()));
+                report
+            }
+        } else {
+            self.probes.remove(&app);
+            ProbeReport {
+                language_failed: policy.localization,
+                ..Default::default()
+            }
+        };
+        let probe = projected.plugin;
         let has_plugin = client.marked || probe.is_some_and(|p| p.installed);
         // Legacy marks describe what is installed, but cannot establish
         // consent to replay a plugin or infer the user's original locale.
@@ -442,6 +593,46 @@ impl RunState {
         } else if enabled && probe.is_none() && !legacy_codex {
             status.message = Some("无法唯一识别插件入口，请保留原文件并等待适配。".into());
         }
+        let unsupported = projected.language_failed;
+        let skipped = summarize_skips(&projected.skipped);
+        status.probe_level = Some(
+            if status.match_kind == "blocked" {
+                "blocked"
+            } else if unsupported
+                || (probe.is_none() && (!policy.localization || (enabled && policy.plugin)))
+            {
+                "unsupported"
+            } else if policy.localization && pack.is_none() {
+                "unavailable"
+            } else if !skipped.is_empty() {
+                "L2"
+            } else if policy.exact {
+                "L0"
+            } else {
+                "L1"
+            }
+            .to_owned(),
+        );
+        status.skipped_enhancements = (!skipped.is_empty()).then_some(skipped);
+        if unsupported && !legacy_codex {
+            status.localization =
+                if baseline.state == InstallBaselineState::UnverifiedVersionChange
+                    && host.is_ok()
+                    && intent.language.is_some()
+                {
+                    "deferred"
+                } else {
+                    "unsupported"
+                }
+                .into();
+            status.explain(if host.is_err() {
+                "无法同步客户端归档完整性校验，已停止修改。"
+            } else if inputs.is_none() {
+                "安装基线或原版备份无法核验，请先检查当前安装。"
+            } else {
+                "汉化入口或脚本完整性未通过预探测，保留原版。"
+            });
+        }
         let newer = |old: &str| compare_dotted_versions(version, old) == Some(Ordering::Greater);
         let replacement = handoff.is_some();
         let custom = intent.custom_language.as_ref().filter(|old| {
@@ -476,6 +667,7 @@ impl RunState {
         };
         let language = desired.filter(|l| {
             policy.localization
+                && (!unsupported || legacy_codex)
                 && (newer(&l.version)
                     || (replacement && !translated)
                     || (intent.custom_language.is_none()

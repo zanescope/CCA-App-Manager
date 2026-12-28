@@ -1,3 +1,4 @@
+import { ProbeStatus } from "./ProbeStatus";
 import { ClientVersionDetails, availableVersion, versionNotice } from "./ClientVersionDetails";
 import { LastChecked } from "../lifecycle/LastChecked";
 import { useEffect, useState, type RefObject } from "react";
@@ -68,7 +69,8 @@ export function SidebarClientHeroCard({
   const isClaude = client === "claude";
   const isAg = client === "antigravity";
 
-  const language = localizationAction(client, scan, actions, currentCompatibility(client, scan, lifecycle?.compatibility?.report));
+  const compatibility = currentCompatibility(client, scan, lifecycle?.compatibility?.report);
+  const language = localizationAction(client, scan, actions, compatibility);
   const { detected, installRoot, asarPath, hasBackup, isLocalized, autoPortable, switchToPortable, canBackup, localizationHint } = language;
 
   const localVersion = installedClientVersion(client, scan);
@@ -182,6 +184,7 @@ export function SidebarClientHeroCard({
                 </span>
               )}
             </div>
+            <ProbeStatus result={compatibility} restore={{ client, language, busy: clientBusy }} />
             <div className="client-hero-sub">
               {!(client === "claude" && active && active.channel !== "system") &&
                 <LastChecked at={lifecycle?.lastCheckedAt} />}

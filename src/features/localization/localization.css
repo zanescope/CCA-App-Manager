@@ -1049,3 +1049,13 @@ dialog.language-reference::backdrop { background: rgb(0 0 0 / 0.38); }
   user-select: text;
 }
 .language-reference-list dd { margin: 0; font-weight: 500; }
+
+.client-probe {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

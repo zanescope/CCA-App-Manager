@@ -1,3 +1,4 @@
+import { SidebarClientHeroCard } from "../../src/features/localization/SidebarClientHeroCard";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -271,4 +272,31 @@ test("same-frame busy admission cannot consume the pending process confirmation"
   await act(async () => release());
   await act(async () => node.querySelector(".btn-primary").click());
   expect(confirm).toHaveBeenCalledTimes(1);
+});
+
+test.each(["L0","L1","L2"])("main language card shows scoped %s results with explicit full restore on skips",async level=>{
+  const actions={ handleRestore:vi.fn(), handleDisableLanguage:vi.fn() };
+  const compatibility={app:"codex", probeLevel:level, skippedEnhancements: level==="L2"?["原生菜单","用量菜单"]:undefined};
+  await act(async()=>root.render(<ClientLocalizationCard client="codex" actions={actions} scan={scan} compatibility={compatibility} stepState="done" />));
+  expect(node.textContent).toContain(level);
+  if(level==="L2"){
+    expect(node.textContent).toContain("已跳过原生菜单、用量菜单");
+    expect(node.textContent).toContain("关闭汉化");
+    const restore=[...node.querySelectorAll("button")].find(b=>b.textContent==="一键完整还原");
+    await act(async()=>restore.click());
+    expect(actions.handleRestore).toHaveBeenCalledExactlyOnceWith("codex",path,scanned.installRoot);
+    expect(actions.handleDisableLanguage).not.toHaveBeenCalled();
+  }
+});
+
+test("sidebar shows probe details only for the selected build",async()=>{
+  const compatibility={app:"codex",version:"2.0",probeLevel:"L2",skippedEnhancements:["原生菜单"]};
+  const render=version=>act(async()=>root.render(
+    <SidebarClientHeroCard client="codex" actions={{}} lifecycle={{compatibility:{report:{clients:[{...compatibility,version}]}}}}
+      privacyMode={false} scan={scan} handleCodexPortableClone={vi.fn()} />));
+  await render("2.0");
+  expect(node.textContent).toContain("已跳过原生菜单");
+  expect(node.textContent).toContain("一键完整还原");
+  await render("2.1");
+  expect(node.textContent).not.toContain("已跳过原生菜单");
 });

@@ -1,3 +1,4 @@
+import { ProbeStatus } from "../localization/ProbeStatus";
 import { useFlavor } from "../../app/FlavorContext";
 import type { AllAppsScanReport, ClientCompatibility } from "../../shared/ipc";
 import { maskSensitive } from "../../shared/privacy";
@@ -53,12 +54,12 @@ function ClientRow({ app, scan, client, privacyMode }: {
       {client ? (
         <>
           <div className="compatibility-match">
-            <span>{recognition[client.matchKind] ?? recognition.unknown}</span>
+            {client.probeLevel ? <ProbeStatus result={client} /> : <span>{recognition[client.matchKind] ?? recognition.unknown}</span>}
             {client.pluginRevision > 0 && <span className="inline-tip">插件规则 r{client.pluginRevision}</span>}
           </div>
           <div className="row-wrap">
             <FeatureStatus name="汉化" status={
-              client.localization === "available" && client.matchKind !== "verified" ? "checkOnApply" : client.localization
+              !client.probeLevel && client.localization === "available" && client.matchKind !== "verified" ? "checkOnApply" : client.localization
             } />
             <FeatureStatus name="配置插件" status={client.plugin} />
           </div>

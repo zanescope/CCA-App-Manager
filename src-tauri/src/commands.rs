@@ -196,6 +196,17 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
         }
     }
 
+    fn native_addon(&self) -> Option<&[u8]> {
+        #[cfg(all(windows, cca_codex_route_switch))]
+        {
+            Some(PORTAL_NATIVE)
+        }
+        #[cfg(not(all(windows, cca_codex_route_switch)))]
+        {
+            None
+        }
+    }
+
     fn codex_assets(&self) -> Option<workbench::AccountSidebarAssets<'_>> {
         installation_assets()
     }
@@ -239,7 +250,16 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
         self.state
             .coordinator
             .check_plugin_target(app.as_str(), path)?;
-        install_portal_native(&self.state, &self.connections, app.as_str(), path)
+        let plugin = self
+            .recovery_plugin(app)?
+            .ok_or_else(|| WorkbenchError::precondition("未启用当前客户端的配置插件。"))?;
+        install_portal_native(
+            &self.state,
+            &self.connections,
+            app.as_str(),
+            path,
+            plugin.expected(),
+        )
     }
 
     fn finish_recovery(&self, app: TargetApp) {
@@ -420,7 +440,20 @@ pub fn inspect_config_plugin(
         };
         let _selection = state.coordinator.hold_selection(app)?;
         state.coordinator.check_plugin_target(app, path)?;
-        let inspect = |plugin| {
+        let inspect = |plugin: ExpectedPlugin<'_>| {
+            #[cfg(all(windows, cca_codex_route_switch))]
+            {
+                let addon = matches!(plugin,ExpectedPlugin::Codex(assets,_) if assets.route_switch.is_some())
+                    || pinned_balance_helper(&connections)?.is_some();
+                if addon
+                    && state
+                        .coordinator
+                        .validate_portal_native(app, path, PORTAL_NATIVE)
+                        .is_err()
+                {
+                    return Ok(workbench::ConfigPluginAction::Blocked);
+                }
+            }
             state
                 .coordinator
                 .inspect_config_plugin(path, plugin)
@@ -600,8 +633,16 @@ fn apply_checked_codex_sidebar(
                 .confirmation
         }
     };
-    if policy.is_some() {
-        install_portal_native(state, connections, "codex", asar)?;
+    if let Some(policy) = policy.as_ref() {
+        let assets = installation_assets()
+            .ok_or_else(|| WorkbenchError::precondition("未包含侧栏资源。"))?;
+        install_portal_native(
+            state,
+            connections,
+            "codex",
+            asar,
+            workbench::compatibility::ExpectedPlugin::Codex(assets, policy),
+        )?;
     }
     state.coordinator.apply_codex_account_sidebar(
         asar,
@@ -2704,6 +2745,7 @@ fn install_portal_native(
     connections: &ConnectionIpcState,
     app: &str,
     asar: &std::path::Path,
+    expected: workbench::compatibility::ExpectedPlugin<'_>,
 ) -> Result<(), WorkbenchError> {
     let Some((file, _)) = pinned_balance_helper(connections)? else {
         return Ok(());
@@ -2713,10 +2755,11 @@ fn install_portal_native(
         state
             .coordinator
             .validate_portal_native(app, asar, PORTAL_NATIVE)?;
+        state.coordinator.preflight_config_plugin(asar, expected)?;
         publish_portal_native(std::path::Path::new(&file), PORTAL_NATIVE)?;
     }
     #[cfg(not(all(windows, cca_codex_route_switch)))]
-    let _ = (state, app, asar, file);
+    let _ = (state, app, asar, file, expected);
     Ok(())
 }
 
@@ -2857,6 +2900,7 @@ pub fn apply_antigravity_in_process_portal(
             &connections,
             "antigravity",
             std::path::Path::new(&asar_path),
+            workbench::compatibility::ExpectedPlugin::Antigravity(&config),
         )?;
         let result = state.coordinator.apply_antigravity_portal_config(
             &PathBuf::from(&asar_path),
@@ -2944,6 +2988,7 @@ pub fn apply_claude_in_process_portal(
             &connections,
             "claude",
             std::path::Path::new(&asar_path),
+            workbench::compatibility::ExpectedPlugin::Claude(&config),
         )?;
         let result = state.coordinator.apply_claude_portal_config(
             &PathBuf::from(&asar_path),

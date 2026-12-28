@@ -5,6 +5,7 @@ use crate::{
     AccountSidebarAssets, AccountSidebarPolicy, AntigravityPortalConfig, ClaudePortalConfig,
 };
 
+#[derive(Clone, Copy)]
 pub enum ExpectedPlugin<'a> {
     Claude(&'a ClaudePortalConfig),
     Antigravity(&'a AntigravityPortalConfig),
@@ -66,6 +67,43 @@ impl ConfigPluginAction {
 }
 
 impl OperationCoordinator {
+    /// Check the same stock, overlay, bytecode, SRI and ABI boundaries before
+    /// the host publishes any native module. Policy and content are verified
+    /// again under the installation lock; this method has no write authority.
+    pub fn preflight_config_plugin(
+        &self,
+        asar: &Path,
+        expected: ExpectedPlugin<'_>,
+    ) -> Result<(), WorkbenchError> {
+        let app = match expected {
+            ExpectedPlugin::Claude(_) => "claude",
+            ExpectedPlugin::Antigravity(_) => "antigravity",
+            ExpectedPlugin::Codex(..) => "codex",
+        };
+        self.check_plugin_target(app, asar)?;
+        let target = self.resolve_install_target_from_asar(app, asar)?;
+        policy::enforce(self, &target, true)?;
+        crate::coordinator::archive_guard::check_host(&target)?;
+        let verifier = self.signature_verifier_for(app);
+        let baseline = self.inspect_baseline(&target, verifier.as_ref())?;
+        use electron_state::InstallBaselineState::*;
+        if matches!(
+            baseline.state,
+            UnknownModified | UnverifiedVersionChange | UpgradeIncomplete
+        ) {
+            return Err(WorkbenchError::precondition(
+                "无法核验原版，请先检查当前安装。",
+            ));
+        }
+        let inputs = probe::Inputs::read(self, &target, &baseline)?;
+        let language = self
+            .active_language(&target, &baseline.app_version)?
+            .map(|(pack, brand)| inputs.probe_localization(&pack, brand))
+            .transpose()?;
+        inputs.probe_plugin(expected, language.as_ref().map(|(view, _)| view))?;
+        Ok(())
+    }
+
     pub fn inspect_config_plugin(
         &self,
         asar: &Path,
@@ -96,6 +134,7 @@ impl OperationCoordinator {
         if !policy.plugin {
             return Ok(Blocked);
         }
+        self.preflight_config_plugin(asar, expected)?;
         let recorded = preferences::read::<Intent>(&preferences::key(self, &target)?)?
             .plugin
             .map(|p| p.revision);

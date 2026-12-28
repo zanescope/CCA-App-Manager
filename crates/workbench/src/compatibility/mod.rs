@@ -6,6 +6,7 @@ pub use config_plugin::{ConfigPluginAction, ExpectedPlugin};
 mod language;
 mod policy;
 mod preferences;
+mod probe;
 mod reconcile;
 mod recovery;
 
@@ -60,6 +61,13 @@ pub struct ClientCompatibility {
     #[ts(optional)]
     pub preferred_locale: Option<PackLocale>,
     pub match_kind: String,
+    /// Structural review of this physical copy. Absent until an eligible scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub probe_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub skipped_enhancements: Option<Vec<String>>,
     pub localization: String,
     pub plugin: String,
     pub plugin_revision: u32,
@@ -180,6 +188,10 @@ pub enum RecoveryPlugin {
 /// The host owns the compiled flavor, endpoint allowlists and plugin assets.
 pub trait PluginHost {
     fn enabled(&self, app: TargetApp) -> bool;
+    /// Compiled bytes only. This must never deploy the addon during a scan.
+    fn native_addon(&self) -> Option<&[u8]> {
+        None
+    }
     fn codex_assets(&self) -> Option<crate::AccountSidebarAssets<'_>> {
         None
     }

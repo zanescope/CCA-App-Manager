@@ -1,3 +1,4 @@
+import { ProbeStatus } from "./ProbeStatus";
 import { useEffect, useState } from "react";
 import { ClientLanguageAction, languageMenu } from "./ClientActions";
 import { useBusyAction } from "../../shared/BusyButton";
@@ -68,6 +69,7 @@ export function ClientLocalizationCard({
               <CheckIcon size={14} />
             </span>
             <h3 className="step-heading">汉化增强</h3>
+            <ProbeStatus result={compatibility} restore={{ client, language, busy: switching }} />
             <span className="step-summary">{backupPending ? "校验中…" : client === "codex" ? "已应用汉化补丁" : "已完成汉化"}</span>
             {localizationHint ? <span className="inline-tip text-warn">{localizationHint}</span> : targetLocale}
           </div>
@@ -99,6 +101,7 @@ export function ClientLocalizationCard({
             2
           </span>
           <h3 className="step-heading">汉化增强</h3>
+            <ProbeStatus result={compatibility} restore={{ client, language, busy: switching }} />
           {localizationHint ? <span className="inline-tip text-warn">{localizationHint}</span> : targetLocale ?? (!detected ? (
             <span className="step-summary">完成第 1 步后可用</span>
           ) : backupPending ? (

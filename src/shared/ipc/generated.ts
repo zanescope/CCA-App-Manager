@@ -139,7 +139,11 @@ export type ClientCompatibility = { app: string, instanceId?: string, version?: 
 /**
  * An explicit choice saved for this physical installation.
  */
-preferredLocale?: PackLocale, matchKind: string, localization: string, plugin: string, pluginRevision: number, message?: string, };
+preferredLocale?: PackLocale, matchKind: string,
+/**
+ * Structural review of this physical copy. Absent until an eligible scan.
+ */
+probeLevel?: string, skippedEnhancements?: Array<string>, localization: string, plugin: string, pluginRevision: number, message?: string, };
 
 export type ClientPortal = { portalId: string, displayName: string, badgeIconDataUrl: string | null, allowedPortalHosts: Array<string>, defaultOptIn: boolean, clients: PortalClients, presentations: PortalPresentations, requestedHostPlacements: Array<PortalHostPlacement>, statusEnabled: boolean, balanceEnabled: boolean, codexInProcessSidebar: boolean, claudeAppMcpUrl: string | null, claudeAppOAuth?: ClaudeAppOAuth, antigravityAppMcpUrl: string | null, antigravityAppOAuth?: AntigravityAppOAuth, actions: Array<PortalAction>, };
 

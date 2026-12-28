@@ -184,6 +184,8 @@ impl Fixture {
             instance_id: None,
             version: Some(version.into()),
             preferred_locale: None,
+            probe_level: None,
+            skipped_enhancements: None,
             match_kind: "unknown".into(),
             localization: "unknown".into(),
             plugin: "unknown".into(),
@@ -597,6 +599,8 @@ const menuTemplate = [{ label: "New Thread" },{ label: "Open Folder..." },{ labe
         instance_id: None,
         version: Some(version.into()),
         preferred_locale: None,
+        probe_level: None,
+        skipped_enhancements: None,
         match_kind: "unknown".into(),
         localization: "unknown".into(),
         plugin: "unknown".into(),
@@ -790,6 +794,8 @@ fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_depl
                 instance_id: None,
                 version: Some(version.into()),
                 preferred_locale: None,
+                probe_level: None,
+                skipped_enhancements: None,
                 match_kind: "unknown".into(),
                 localization: "unknown".into(),
                 plugin: "unknown".into(),
@@ -1058,6 +1064,8 @@ fn native_preparation_failure_commits_language_only_and_preserves_plugin_intent(
         instance_id: None,
         version: Some("2.41.1".into()),
         preferred_locale: None,
+        probe_level: None,
+        skipped_enhancements: None,
         match_kind: "unknown".into(),
         localization: "unknown".into(),
         plugin: "unknown".into(),
@@ -1925,4 +1933,286 @@ fn claude_partial_catalog_notice_survives_automatic_locale_recovery() {
         notice.contains("部分汉化") && notice.contains("主词库"),
         "{notice}"
     );
+}
+
+#[test]
+fn same_version_fuse_change_blocks_archive_before_writes_and_invalidates_probe() {
+    let mut f = Fixture::fresh();
+    let path = f.target.primary_asar.clone();
+    let before = fs::read(&path).unwrap();
+    let (changed, initial) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(initial.localization, "available");
+    let exe = f.target.install_root.join("Antigravity.exe");
+    fs::write(&exe, b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX\x01\x0500001").unwrap();
+    let (changed, unsafe_build) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(unsafe_build.localization, "unsupported");
+    assert!(f
+        .coord
+        .execute_guarded_antigravity_localize(
+            &f.target,
+            &AntigravityLocalizeOptions::default(),
+            &tx_engine::next_tx_id("test"),
+            &Signed,
+            &Processes(false)
+        )
+        .is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(!preferences::key(&f.coord, &f.target).unwrap().exists());
+    fs::write(&exe, b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX\x01\x0500000").unwrap();
+    assert_eq!(f.inspect("2.38.0", false).1.localization, "available");
+}
+
+#[test]
+fn changed_core_with_bytecode_or_bad_javascript_cannot_enter_patch_transaction() {
+    for (bytecode, code) in [(true, "let x=1;"), (false, "function {")] {
+        let f = Fixture::fresh();
+        let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+        builder
+            .with_package_version("antigravity", "200.82.170")
+            .add_file("main.cjs", b"let x=0;".to_vec());
+        if bytecode {
+            builder.add_file("main.jsc", b"cached".to_vec());
+        }
+        builder.write_to_disk(&f.target.primary_asar).unwrap();
+        let mut spec = asar_core::AsarPatchSpec::new();
+        spec.replace("main.cjs", code.as_bytes().to_vec());
+        let before = fs::read(&f.target.primary_asar).unwrap();
+        let result = f.coord.execute_guarded_patch(
+            &f.target,
+            &spec,
+            None,
+            &[],
+            &tx_engine::next_tx_id("test"),
+            "test",
+            &Signed,
+            &Processes(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&f.target.primary_asar).unwrap(), before);
+    }
+}
+
+#[test]
+fn level_zero_requires_fresh_archive_evidence_and_unknown_versions_are_unbounded() {
+    let mut f = Fixture::fresh();
+    f.upgrade("301.7.940");
+    let before = fs::read(&f.target.primary_asar).unwrap();
+    let digest = tx_engine::sha256_hex(&before);
+    let proof = |f: &mut Fixture| {
+        let (changed, status) = f.inspect("301.7.940", false);
+        assert!(!changed);
+        status.probe_level.unwrap()
+    };
+    assert_eq!(proof(&mut f), "L1");
+    f.feed.revision = 11;
+    f.feed.rules.push(
+        serde_json::from_value(
+            serde_json::json!({"app":"antigravity","version":"301.7.940","verified":true}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(proof(&mut f), "L1");
+    f.feed.rules[0].asar_sha256 = Some(digest);
+    f.feed.rules[0].platform = Some(crate::installer_trust::host_platform());
+    assert_eq!(proof(&mut f), "L0");
+    f.feed.expired = true;
+    assert_eq!(proof(&mut f), "L1");
+    f.feed.rules[0].localization = false;
+    f.feed.rules[0].plugin = false;
+    assert_eq!(proof(&mut f), "blocked");
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), before);
+    assert!(!preferences::key(&f.coord, &f.target).unwrap().exists());
+}
+
+#[test]
+fn optional_menu_bytecode_is_reported_without_persisting_a_default_language_or_untrusted_path() {
+    let mut f = Fixture::fresh();
+    let path = &f.target.primary_asar;
+    let bytes = fs::read(path).unwrap();
+    let mut spec = asar_core::AsarPatchSpec::new();
+    spec.insert("dist/desktopHost/main.js", b"// desktop".to_vec())
+        .insert("dist/mcpAppViews.js", b"// views".to_vec())
+        .insert("dist/menu.js", b"const m={label:'New Window'};".to_vec())
+        .insert("dist/menu.jsc", b"cached".to_vec());
+    let initial = asar_core::patch_asar_with_spec(bytes, &spec).unwrap().bytes;
+    fs::write(path, &initial).unwrap();
+    let before = asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap();
+    let (changed, result) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(result.probe_level.as_deref(), Some("L2"), "{result:?}");
+    assert_eq!(
+        result.skipped_enhancements.unwrap(),
+        vec!["原生菜单（存在编译字节码）"]
+    );
+    assert_eq!(
+        asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap(),
+        before
+    );
+    let (changed, again) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(again.probe_level.as_deref(), Some("L2"));
+    assert_eq!(
+        asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn a_localized_sri_script_can_share_its_entry_with_a_portal_without_a_second_rehash() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut f = Fixture::fresh();
+    let archive = &f.target.primary_asar;
+    let input = fs::read(archive).unwrap();
+    let old = asar_core::open_header(archive)
+        .unwrap()
+        .read_entry_bytes("dist/preload.js")
+        .unwrap();
+    let sri = STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, &old));
+    let html = format!(r#"<script src="/dist/preload.js" integrity="sha256-{sri}"></script>"#);
+    let mut spec = asar_core::AsarPatchSpec::new();
+    spec.insert("index.html", html.into_bytes());
+    let initial = asar_core::patch_asar_with_spec(input, &spec).unwrap().bytes;
+    fs::write(archive, &initial).unwrap();
+    let host = Host(&f.coord);
+    let plugin = host
+        .recovery_plugin(TargetApp::Antigravity)
+        .unwrap()
+        .unwrap();
+    let baseline = f.coord.inspect_baseline(&f.target, &Signed).unwrap();
+    let inputs = probe::Inputs::read(&f.coord, &f.target, &baseline).unwrap();
+    let (pack, brand) = probe::pack(&f.coord, TargetApp::Antigravity, &Intent::default()).unwrap();
+    let (language, _) = inputs.probe_localization(&pack, brand).unwrap();
+    inputs
+        .probe_plugin(plugin.expected(), Some(&language))
+        .unwrap();
+    assert_eq!(fs::read(archive).unwrap(), initial);
+    f.localize();
+    let updated = asar_core::open_header(&f.target.primary_asar).unwrap();
+    let changed = updated.read_entry_bytes("dist/preload.js").unwrap();
+    let final_hash = STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, &changed));
+    assert!(updated
+        .read_entry_utf8("index.html")
+        .unwrap()
+        .contains(&final_hash));
+    assert_ne!(sri, final_hash);
+    let (changed, report) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(report.localization, "installed");
+}
+
+#[cfg(windows)]
+#[test]
+fn switched_fuse_blocks_repacking_a_retained_plugin_but_keeps_exact_restore_available() {
+    let f = Fixture::fresh();
+    let path = &f.target.primary_asar;
+    let original = fs::read(path).unwrap();
+    f.localize();
+    f.install();
+    let combined = fs::read(path).unwrap();
+    fs::write(
+        f.target.install_root.join("Antigravity.exe"),
+        b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX\x01\x0500001",
+    )
+    .unwrap();
+    assert!(f
+        .coord
+        .disable_client_language(TargetApp::Antigravity, path, &Processes(false))
+        .is_err());
+    assert_eq!(fs::read(path).unwrap(), combined);
+    f.coord
+        .execute_guarded_restore(
+            &f.target,
+            &[],
+            &tx_engine::next_tx_id("test"),
+            &Signed,
+            &Processes(false),
+        )
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn same_version_without_a_core_entry_or_with_a_shadowed_core_never_records_success() {
+    let mut f = Fixture::fresh();
+    let path = f.target.primary_asar.clone();
+    let original = fs::read(&path).unwrap();
+    let mut missing = asar_core::fixture::AsarFixtureBuilder::new();
+    missing
+        .with_package_version("antigravity", "2.38.0")
+        .add_text("dist/elsewhere.js", "const label='New Window';");
+    let mut spec = asar_core::AsarPatchSpec::new();
+    spec.insert("dist/preload.jsc", b"opaque".to_vec());
+    let shadowed = asar_core::patch_asar_with_spec(original.clone(), &spec)
+        .unwrap()
+        .bytes;
+    for input in [missing.build_bytes().unwrap().0, shadowed] {
+        fs::write(&path, input).unwrap();
+        let before = asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap();
+        let client = Client {
+            app: TargetApp::Antigravity,
+            version: Some("2.38.0"),
+            kind: "native",
+            path: path.to_str(),
+            localized: false,
+            backed: false,
+            marked: false,
+        };
+        let mut status = ClientCompatibility {
+            app: "antigravity".into(),
+            instance_id: None,
+            version: Some("2.38.0".into()),
+            preferred_locale: None,
+            match_kind: "unknown".into(),
+            probe_level: None,
+            skipped_enhancements: None,
+            localization: "unknown".into(),
+            plugin: "unknown".into(),
+            plugin_revision: 0,
+            message: None,
+        };
+        let run = Run {
+            coordinator: &f.coord,
+            process: &Processes(false),
+            plugins: &Host(&f.coord),
+            feed: &f.feed,
+            settings: Settings::default(),
+        };
+        assert!(!f
+            .state
+            .check_client(&run, &client, &path, &mut status)
+            .unwrap());
+        assert_eq!(status.probe_level.as_deref(), Some("unsupported"));
+        assert_eq!(status.localization, "unsupported");
+        assert_eq!(
+            asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap(),
+            before
+        );
+    }
+    fs::write(path, original).unwrap();
+    assert_eq!(
+        f.inspect("2.38.0", false).1.probe_level.as_deref(),
+        Some("L1")
+    );
+}
+
+#[test]
+fn dependency_inventory_cannot_downgrade_an_untouched_script_or_leak_its_name() {
+    let mut skipped = vec![
+        "app.asar/compile-cache/index.pre.js.x64.jsc:unreadable".into(),
+        "app.asar/compile-cache/main.jsc:size_budget_exceeded".into(),
+        "app.asar/resources/bundled-skills/usage.skill:unreadable".into(),
+        "app.asar/node_modules/plugin.node:unpacked".into(),
+        "ion-dist.asar/images/movie.mov:unreadable".into(),
+    ];
+    assert!(summarize_skips(&skipped).is_empty());
+    skipped.push("model_hooks:bytecode".into());
+    skipped.push("i18n-unavailable:i18n/en-US.json".into());
+    skipped.push("用量菜单的译文参数不完整，保留原版".into());
+    let labels = summarize_skips(&skipped);
+    assert_eq!(labels.len(), 3);
+    for item in ["模型选择（存在编译字节码）", "部分界面译文", "用量菜单"] {
+        assert!(labels.iter().any(|s| s == item));
+    }
 }

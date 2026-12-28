@@ -79,6 +79,7 @@ pub(super) struct Policy {
     pub localization: bool,
     pub plugin: bool,
     pub verified: bool,
+    pub exact: bool,
     pub revision: u32,
     pub upgrade_manager: bool,
 }
@@ -97,6 +98,7 @@ impl Policy {
             localization: !upgrade_manager && rule.is_none_or(|r| r.localization),
             plugin: !upgrade_manager && rule.is_none_or(|r| r.plugin),
             verified: rule.is_some_and(|r| r.verified),
+            exact: false,
             revision: rule.and_then(|r| r.plugin_revision).unwrap_or(1),
             upgrade_manager,
         }
@@ -187,8 +189,17 @@ impl Policy {
             secondary.as_deref(),
         );
         let mut policy = Self::for_rule(rule.as_ref());
-        policy.verified =
-            rule.is_some_and(|r| r.reviewed_for(&platform, target.secondary_asar.is_some()));
+        policy.verified = rule
+            .as_ref()
+            .is_some_and(|r| r.reviewed_for(&platform, target.secondary_asar.is_some()));
+        policy.exact = policy.verified
+            && !feed.expired
+            && !feed.pending_assets
+            && feed.revision > 0
+            && rule.as_ref().is_some_and(|r| {
+                r.asar_sha256.is_some()
+                    && (target.secondary_asar.is_none() || r.secondary_asar_sha256.is_some())
+            });
         let matches = |expected: Option<&str>, actual: Option<&str>| {
             expected.is_none_or(|hash| actual.is_some_and(|value| value.eq_ignore_ascii_case(hash)))
         };
