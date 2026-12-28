@@ -203,6 +203,16 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
         let (spec, secondary) = project(&target, app, locale)?;
         let content = spec.replacements.len() + spec.insertions.len();
         assert!(content > 0);
+        // Capture each final virtual archive before the coordinator rebinds
+        // the sources. A successful restore alone cannot prove the installed
+        // JavaScript and header matched the actual projection.
+        let mut projections = Vec::new();
+        for (path, layer) in std::iter::once((&target.primary_asar, &spec))
+            .chain(target.secondary_asar.iter().zip(secondary.iter()))
+        {
+            let view = AsarOverlay::new(open_header(path)?).apply(layer.clone())?;
+            projections.push((path, layer, view.view().header_sha256()));
+        }
         coord.execute_guarded_archives(
             &target,
             &spec,
@@ -213,6 +223,15 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
             verifier.as_ref(),
             &Isolated,
         )?;
+        for (path, layer, header) in projections {
+            let archive = open_header(path)?;
+            assert_eq!(archive.header_sha256(), header);
+            for (entry, bytes) in layer.replacements.iter().chain(&layer.insertions) {
+                let planned = bytes.read_bytes()?;
+                let installed = archive.read_entry_bytes(entry)?;
+                assert!(planned == installed, "projection mismatch for {entry}");
+            }
+        }
         let patched = open_header(&target.primary_asar)?;
         patched.verify_integrity()?;
         let projected = patched.header_sha256();

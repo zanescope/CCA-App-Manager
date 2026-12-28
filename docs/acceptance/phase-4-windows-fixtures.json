@@ -1,0 +1,452 @@
+[
+  {
+    "app": "antigravity",
+    "version": "2.41.1",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "87c61ee0baabf34dc9fdff6a98ecde73345b020d1dd932881268534e5d370571",
+    "stock": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+    "host": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.41.1",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "faca68274ddc3f6a9ede87f81f3db622335dbb497c6ba1874e015bed2c347d47",
+    "stock": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+    "host": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.41.1",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "57ac95a72fe48f778edcb00e26e56ca762780530f17742e4ee7e4c395d21596f",
+    "stock": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+    "host": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.41.3",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "4b9d3777e751e8507d51176fec139e28aeabc6ec0e036ed2d4f4ef8a3bddafc2",
+    "stock": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+    "host": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.41.3",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "f84fc75e942e1943b9cb0270695436b12f0fd0099fd9524dd1e8f3a1c5f868d9",
+    "stock": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+    "host": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.41.3",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "91bbe0f5bdc82faf78014fedeaba0ad0f3e8a000b436bfe302aa53cda74acae5",
+    "stock": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+    "host": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.42.0",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "124bb8d6dad3fcbe1b4276bfa62caed7eecec1e6cfc47083aeae9e9ec6f764a0",
+    "stock": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+    "host": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.42.0",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "5c6fc61059e403301a4805559d02128785e7334c9b207226bc7cc7004b016f43",
+    "stock": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+    "host": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.42.0",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "ce02ddc095b60edbe7feead0b6ce281069ae80503a1f4626ae8ebef890c76542",
+    "stock": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+    "host": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.43.0",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "46c78241b5ffe34faceeaac991746fcbd582b2f210b19ba51c4d904ac86e96a7",
+    "stock": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+    "host": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.43.0",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "f42c0f4c51e7899bcc21ce719d20a1bf50885b3de2cde369f55efa62d4f08587",
+    "stock": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+    "host": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.43.0",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "f521a33df8124d90341fff750499e6a30629b50506fe87075fa86cf424aa8fee",
+    "stock": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+    "host": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.43.1",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "0a03b4f28ae71135238ba94f67c0a1463cfec2403ed59a52b6ab0940b7f1e4d4",
+    "stock": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+    "host": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.43.1",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "153b0276825fbed9cfbc04fb1311978574ef2ffe575f347eacf7d4f9a2024eef",
+    "stock": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+    "host": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf"
+  },
+  {
+    "app": "antigravity",
+    "version": "2.43.1",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 13,
+    "combinedHeader": "21387e5b35e95d048593d214dc9eca6f0cf08e49646a8192591f9f022bb0cb13",
+    "stock": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+    "host": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf"
+  },
+  {
+    "app": "claude",
+    "version": "19.39161.1",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "78baf521356130ba3d6c8674aa0e13c5a05db1fbc8a5ffc27f1f382873bb4d1b",
+    "stock": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+    "host": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d"
+  },
+  {
+    "app": "claude",
+    "version": "19.39161.1",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "881bc6a16b80af1a226e60c545aee428b29c0ba5505e3859bca25172a56c84a1",
+    "stock": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+    "host": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d"
+  },
+  {
+    "app": "claude",
+    "version": "19.39161.1",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "2d33ca322b0da23e030ee0203baa063f3f9bc7ef26f86bc12a3a783672ececa8",
+    "stock": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+    "host": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d"
+  },
+  {
+    "app": "claude",
+    "version": "19.39161.7",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "aa5c80fc8f7cdb054444bd205ac93ed84fec3f94a2201bf47a965cfc5935f1a7",
+    "stock": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+    "host": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d"
+  },
+  {
+    "app": "claude",
+    "version": "19.39161.7",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "869cf8b73f9491d267a0768ec64aba74f61930adcff448db69778676ef8193ab",
+    "stock": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+    "host": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d"
+  },
+  {
+    "app": "claude",
+    "version": "19.39161.7",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "cd7633ee3f544335ea00453279c76ed76d1c97d570546eaf3fe4c22af18ea178",
+    "stock": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+    "host": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d"
+  },
+  {
+    "app": "claude",
+    "version": "19.56994.1",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "b1cd61e606e236f6cf03749e360df52a9943693ae5e227cf87afac9590fe8cff",
+    "stock": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+    "host": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236"
+  },
+  {
+    "app": "claude",
+    "version": "19.56994.1",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "5e3442f7c75062468a58dfcda2da00104facb8682ff302cb4d0996e412a6dc9c",
+    "stock": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+    "host": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236"
+  },
+  {
+    "app": "claude",
+    "version": "19.56994.1",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 21,
+    "combinedHeader": "7db42151f0847348626487ac4f2806adf5350eb2bd7bd47f199d3deb8c256b6f",
+    "stock": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+    "host": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236"
+  },
+  {
+    "app": "claude",
+    "version": "20.3155.1",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 20,
+    "combinedHeader": "db84eea67906a653cb24f376ba3a4e73cf3f739c22c73ab1e149ceff5b6b5c9f",
+    "stock": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+    "host": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f"
+  },
+  {
+    "app": "claude",
+    "version": "20.3155.1",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 20,
+    "combinedHeader": "59bd312f6a2de20c482d01bdea6e01988e439d6fd406a4813aec883632a41380",
+    "stock": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+    "host": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f"
+  },
+  {
+    "app": "claude",
+    "version": "20.3155.1",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 20,
+    "combinedHeader": "6c9aff452aaec94afc5d868f15658be53b110601f93da0c07208573402fb5f41",
+    "stock": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+    "host": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f"
+  },
+  {
+    "app": "claude",
+    "version": "20.3155.2",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 20,
+    "combinedHeader": "4f10a2498d20ee83dab9a565531169502f993910f8752449db5900db8d92598c",
+    "stock": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+    "host": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0"
+  },
+  {
+    "app": "claude",
+    "version": "20.3155.2",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 20,
+    "combinedHeader": "6c1944aaea3ceb4d9f005e8497f19d566c8ac8f36382bc548482273f88ff354f",
+    "stock": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+    "host": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0"
+  },
+  {
+    "app": "claude",
+    "version": "20.3155.2",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 20,
+    "combinedHeader": "4c7d2e4fcf997270d213d5f2105a4df6521384855967e1df5626dc2179cd0947",
+    "stock": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+    "host": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0"
+  },
+  {
+    "app": "codex",
+    "version": "26.1209.32027",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "9343bc0dea2039670c9ec8a3857218891da7750a6204b57938bbd006e734e0b9",
+    "stock": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+    "host": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00"
+  },
+  {
+    "app": "codex",
+    "version": "26.1209.32027",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "0e0b12c55071f2197ad4a5cf0c94d6094bc53d7c7d92bafb1bb7164d0f31209e",
+    "stock": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+    "host": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00"
+  },
+  {
+    "app": "codex",
+    "version": "26.1209.32027",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "dc43c02ece45e9b8b9ba6003bda437f581939d918b335391359d6b1e614a0da5",
+    "stock": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+    "host": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.21740",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "1f492ca01e882d2197a50fb07e429538e02aabc1393cf2f3fb9b41ea3e0b0f27",
+    "stock": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+    "host": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.21740",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "09bb4d0a4400670d57665d6eba048fa9359c3ad50814ac7e7a09a77ce0802d6b",
+    "stock": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+    "host": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.21740",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "c2040d5d9816e3d643ba69cc10f2d60ca4a09bf953921f22bbc332c3945989b5",
+    "stock": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+    "host": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.32238",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "ae47e8ef587c4181bae997b66a7acc3595365100c02790e6c9217b9265537032",
+    "stock": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "host": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.32238",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "08ac79de40a8bab9af895917f997414695329735d2e170023014038cd226f5a3",
+    "stock": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "host": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.32238",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "37365be320c8d8668198b13bfc5c002cb4ffb4828db3cd2a34703db7be764105",
+    "stock": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "host": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.42035",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "fe36b69ce92cea141cf873071b9d4fb412085384fb671aafe071c9639db10cd2",
+    "stock": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+    "host": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.42035",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "73ae83ab4c68792502291d60833ee3d7f9c51e8c1aa67c9dced3b253cba6739f",
+    "stock": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+    "host": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71"
+  },
+  {
+    "app": "codex",
+    "version": "26.1212.42035",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "c9187af3168f6443e7e2e8bb0219ea565487d04da537e0a1b3273b2995199d2f",
+    "stock": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+    "host": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71"
+  },
+  {
+    "app": "codex",
+    "version": "26.1215.22330",
+    "locale": "zh-CN",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "ed20c37eabee33a38cbecfa30ee69ed757651e30f5bd2653d70583b33d39cf88",
+    "stock": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+    "host": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3"
+  },
+  {
+    "app": "codex",
+    "version": "26.1215.22330",
+    "locale": "zh-TW",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "be4df6182508267708c3f33d77a33f20543b5851825d86c331dc27581d69f2c5",
+    "stock": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+    "host": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3"
+  },
+  {
+    "app": "codex",
+    "version": "26.1215.22330",
+    "locale": "zh-HK",
+    "baseline": "VerifiedOfficialBaseline",
+    "primaryEdits": 11,
+    "combinedHeader": "1074c7bfab6b4367fb1a47bc144ee6e74642a08944e319e40bc958d6f838ed0d",
+    "stock": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+    "host": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3"
+  }
+]
