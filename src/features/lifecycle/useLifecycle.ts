@@ -299,8 +299,22 @@ export function useLifecycle({
     maybePromptProcessClose,
   });
 
+  const replacing = useRef(new Set<ClientKey>());
+  async function runReplacement(client: ClientKey, action: () => Promise<void>) {
+    if (replacing.current.has(client) || isClientBusy(client) || scanning || scan?.backupCheckPending) return;
+    replacing.current.add(client);
+    beginBusy(client);
+    try {
+      await action();
+    } finally {
+      replacing.current.delete(client);
+      endBusy(client);
+    }
+  }
+
   return {
     scan,
+    runReplacement,
     compatibility,
     managedInstalls,
     configHealth,

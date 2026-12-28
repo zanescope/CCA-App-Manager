@@ -294,6 +294,32 @@ button.catalog-channel {
 .catalog-version {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+}
+
+.catalog-blocked-actions {
+  gap: 6px;
+  padding: 4px 10px;
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+
+.catalog-replacement-panel {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+  font-size: 13px;
+}
+
+.catalog-replacement-dialog p,
+.catalog-replacement-panel p {
+  margin: 0;
+  line-height: 1.65;
+}
+
+@container workspace (max-width: 540px) {
+  .catalog-version > label:has(input:disabled) {
+    flex-basis: 100%;
+  }
 }
 
 .catalog-version > label {

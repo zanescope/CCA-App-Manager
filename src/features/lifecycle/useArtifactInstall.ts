@@ -349,6 +349,7 @@ export function useArtifactInstall(deps: {
         setStatusMessage(`已下载 ${result.fileName}。`, noticeOpts);
       }
       await refreshAuditLogs(current);
+      if (current()) return result;
     } catch (err) {
       if (current()) setStatusMessage(formatFailureBanner("下载安装包失败", err), noticeOpts);
     } finally {

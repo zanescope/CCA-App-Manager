@@ -2,26 +2,39 @@ import type { AllAppsScanReport } from "../../shared/ipc";
 import { clientCapabilities } from "../../shared/clientCapabilities";
 import type { ClientKey } from "../localization/clientMetadata";
 
+export function isPortableTrack(track: string): track is `portable-${string}` {
+  return /^portable-[a-f0-9]{64}$/.test(track);
+}
+
+// The Linux adapter uses "linux-portable" for discovered Antigravity
+// installations, including packages managed by the distribution.
+export function isPortableCopy(kind: string) {
+  return kind !== "linux-portable" && kind.endsWith("portable");
+}
+
 // The native scanner resolves the installation. A webview must never invent a
 // path from a label, and a saved download target must not select an installation.
 export function activeInstallation(scan: AllAppsScanReport | null, client: ClientKey) {
-  if (!scan || !["windows", "macos"].includes(scan.os) || !scan[client]?.detected) return undefined;
+  if (!scan || !["windows", "macos", "linux"].includes(scan.os) || !scan[client]?.detected) return undefined;
   const options = scan[`${client}InstallOptions`];
   const active = options?.find(item => item.active);
   if (!active) return undefined;
-  const track = active.installKind === "portable" ? "portable"
+  const namedPortable = client === "codex" && active.installKind === "portable" && isPortableTrack(active.track);
+  const track = active.installKind === "portable" && !namedPortable ? "portable"
     : active.installKind === "msix-store" ? (client === "claude" ? "msix" : "system") : active.track;
-  const channel: "portable" | "store" | "system" = track === "portable" ? "portable" : track === "msix" ? "store" : "system";
+  const channel: "portable" | "store" | "system" = namedPortable || track === "portable" ? "portable" : track === "msix" ? "store" : "system";
   const shared = options?.some(other => !other.active && (client !== "claude" ||
     (other.installKind === "msix-store") === (active.installKind === "msix-store"))) ?? false;
   return {
     ...active, track, channel, shared,
     key: JSON.stringify([client, track, active.installRoot, active.appVersion]),
-    label: active.installKind === "portable" ? "便携版" : active.label,
+    label: track === "portable" ? "便携版" : active.label,
     multiple: (options?.length ?? 0) > 1,
     // Scope-less vendor installers cannot choose between two installations.
-    ambiguousInstaller: clientCapabilities(scan, client)?.ambiguousInstaller ??
-      (scan.os === "windows" && client === "antigravity" && (options?.length ?? 0) > 1),
+    ambiguousInstaller: (scan.os === "linux" && client === "antigravity" &&
+      ((options?.length ?? 0) > 1 || !["linux-opt", "linux-system"].includes(track))) ||
+      (clientCapabilities(scan, client)?.ambiguousInstaller ??
+        (scan.os === "windows" && client === "antigravity" && (options?.length ?? 0) > 1)),
   } as const;
 }
 

@@ -3,6 +3,7 @@ import { BusyButton } from "../../shared/BusyButton";
 import { cleanDisplayPath } from "../../shared/format";
 import type { AllAppsScanReport, ClientInstallTrack } from "../../shared/ipc";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
+import { isPortableTrack } from "../lifecycle/activeInstallation";
 import type { LocalizationController } from "./useLocalization";
 
 interface ClaudeTrackNoticeProps {
@@ -22,6 +23,7 @@ const PROGID_BY_CLIENT: Record<ClientKey, { scheme: string; progid: string }> = 
 };
 
 function toChannelTrack(track: string, kind: string): ClientInstallTrack | null {
+  if (kind === "portable" && isPortableTrack(track)) return track;
   switch (track) {
     case "official": case "store": case "msix": case "portable":
     case "system": case "windows-user": case "windows-user-alt": case "windows-system":

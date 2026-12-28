@@ -15,12 +15,13 @@ const featureLabels: Record<string, string> = {
   installed: "已启用", available: "可用", unsupported: "暂不支持", blocked: "受限",
   outdated: "可更新", damaged: "需修复", deferred: "等待恢复", restored: "已恢复",
   failed: "恢复失败", unknown: "待核实", checkOnApply: "应用时校验",
+  pendingAssets: "等待词库", withNotice: "已应用，有提示",
 };
 
 function FeatureStatus({ name, status }: { name: string; status: string }) {
   const tone = ["damaged", "failed", "blocked"].includes(status)
     ? "status-danger"
-    : ["deferred", "outdated"].includes(status)
+    : ["deferred", "outdated", "withNotice"].includes(status)
       ? "status-warn"
       : ["installed", "restored"].includes(status) ? "status-ok" : "status-missing";
   return <span className={`status-badge ${tone}`}>{name} · {featureLabels[status] ?? featureLabels.unknown}</span>;

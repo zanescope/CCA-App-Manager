@@ -3198,3 +3198,66 @@ test.each([
   expect(button("中文对照")).toBeUndefined();
   expect(button("一键汉化").disabled).toBe(true);
 });
+
+test("Claude reports partial translations for missing Ion catalogs in both localization paths", async () => {
+  let actions;
+  const onStatus = vi.fn();
+  const refreshAll = vi.fn();
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll });
+    return null;
+  }
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  const stats = { replacedCount: 7, skippedTrapCount: 23, alreadyLocalizedCount: 0 };
+  ipc.localizeClaude.mockResolvedValueOnce({
+    totalStats: stats, ionCatalogUnavailable: true, skippedMessageCount: 2,
+  });
+  await act(async () => actions.handleLocalizeClaude("app.asar", "C:/Claude"));
+  const [regular, regularOptions] = onStatus.mock.lastCall;
+  expect(regular).toContain("部分汉化");
+  expect(regular).toContain("主词库");
+  expect(regular).toContain("替换 7 处");
+  expect(regular).toContain("2 条消息");
+  expect(regular).not.toContain("汉化完成");
+  expect(regularOptions).toMatchObject({ level: "warning", persist: true });
+  expect(refreshAll).toHaveBeenCalledTimes(1);
+
+  ipc.prepareClaudePortableCopy.mockResolvedValueOnce({
+    primaryAsarPath: "portable/app.asar", secondaryAsarPath: "portable/ion-dist.asar",
+    appVersion: "2.13.7", destRoot: "C:/ClaudePortable",
+  });
+  ipc.localizeClaude.mockResolvedValueOnce({
+    totalStats: { ...stats, replacedCount: 0 }, ionCatalogUnavailable: true,
+  });
+  await act(async () => actions.handleOneClickLocalizeMsixClaude("C:/ClaudeStore"));
+  const [portable, portableOptions] = onStatus.mock.lastCall;
+  expect(portable).toContain("部分汉化");
+  expect(portable).toContain("v2.13.7");
+  expect(portable).toContain("主词库");
+  expect(portable).not.toContain("汉化完成");
+  expect(portableOptions).toMatchObject({ level: "warning", persist: true });
+  expect(ipc.localizeClaude).toHaveBeenLastCalledWith("portable/ion-dist.asar", { locale: "zh-CN" });
+  expect(refreshAll).toHaveBeenLastCalledWith(true);
+});
+
+test("Claude reports skipped message arguments separately and ignores normal structural skips", async () => {
+  let actions;
+  const onStatus = vi.fn();
+  function Harness() {
+    actions = useLocalization({ onStatus, refreshAll: vi.fn() });
+    return null;
+  }
+  await act(async () => root.render(<BusyProvider><Harness /></BusyProvider>));
+  const stats = { replacedCount: 8, skippedTrapCount: 14, alreadyLocalizedCount: 1 };
+  ipc.localizeClaude.mockResolvedValueOnce({ totalStats: stats });
+  await act(async () => actions.handleLocalizeClaude("app.asar"));
+  expect(onStatus).toHaveBeenLastCalledWith("Claude 汉化完成（替换 8 处文案）。");
+  ipc.localizeClaude.mockResolvedValueOnce({ totalStats: stats, skippedMessageCount: 3 });
+  await act(async () => actions.handleLocalizeClaude("app.asar"));
+  const [message, options] = onStatus.mock.lastCall;
+  expect(message).toContain("3 条消息");
+  expect(message).toContain("保留原文");
+  expect(message).not.toContain("部分汉化");
+  expect(message).not.toContain("主词库");
+  expect(options).toMatchObject({ level: "warning", persist: true });
+});

@@ -42,6 +42,7 @@ import {
   isCodexStoreCatalogEntry,
   matchesCatalogDownload,
   NO_UPDATE_LABEL,
+  projectCatalog,
   selectClientCatalogEntry,
   supportsInstallMode,
   type CatalogInstallMode,
@@ -132,7 +133,9 @@ export function useInstallerCatalog(deps: {
     () => activeDownloadSource && loadCachedCatalogManifest(activeDownloadSource.id, activeDownloadSource),
     [],
   );
-  const fetchedCatalogRef = useRef(initialCachedManifest?.manifest ?? null);
+  const initialCatalog = useMemo(() => initialCachedManifest && projectCatalog(initialCachedManifest.manifest),
+    [initialCachedManifest]);
+  const fetchedCatalogRef = useRef(initialCatalog ?? null);
   const [fetchedCatalog, setFetchedCatalog] = useState<FetchedCatalogManifest | null>(
     () => fetchedCatalogRef.current,
   );
@@ -331,8 +334,8 @@ export function useInstallerCatalog(deps: {
       const cached = loadCachedCatalogManifest(activeDownloadSource.id, activeDownloadSource);
       if (cached) {
         catalogKey.current = activeSourceKey;
-        fetchedCatalogRef.current = cached.manifest;
-        setFetchedCatalog(cached.manifest);
+        fetchedCatalogRef.current = projectCatalog(cached.manifest);
+        setFetchedCatalog(fetchedCatalogRef.current);
         setCheckedAt(cached.checkedAt);
       }
     }
@@ -393,7 +396,7 @@ export function useInstallerCatalog(deps: {
       });
       // A catalog selects the package. Retrying it must preserve the original
       // trust anchor and manifest URL even in automatic download mode.
-      const manifest = await fetch().catch(async (error: unknown) => {
+      const response = await fetch().catch(async (error: unknown) => {
         const { code } = resolveFailure(error);
         if (!current() || (code !== "network" && code !== "timeout")) throw error;
         if (!background) setStatusMessage("获取版本清单中断，正在重试当前线路…", statusScope ? { scope: statusScope } : undefined);
@@ -402,6 +405,7 @@ export function useInstallerCatalog(deps: {
         return fetch();
       });
       if (!current()) return superseded;
+      const manifest = projectCatalog(response);
       catalogKey.current = activeSourceKey;
       fetchedCatalogRef.current = manifest;
       setFetchedCatalog(manifest);

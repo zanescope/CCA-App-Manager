@@ -7,6 +7,7 @@ import {
   applyClaudeCodeStatusline,
   applyClaudeInProcessPortal,
   type ClaudeInstallTrack,
+  type ClaudeLocalizeResult,
   type ClientInstallTrack,
   type ClaudeProtocolApplyResult,
   configureClaudeProtocolHandler,
@@ -154,10 +155,14 @@ export function useLocalization({
       ...prompt, busyKey: `${client}:Localize${CLIENT_DISPLAY_NAMES[client]}`,
       actionLabel: "重新汉化", failurePrefix: "应用词库失败",
     }, async () => {
-      if (client === "codex") await localizeCodex(asarPath, options);
-      else if (client === "claude") await localizeClaude(asarPath, options);
-      else await localizeAntigravity(asarPath, { ...options, brandTitleMode: "english", clearCaches: true });
-      setStatusMessage(`${CLIENT_DISPLAY_NAMES[client]} 已应用所选词库，请再次执行原操作。`);
+      const success = `${CLIENT_DISPLAY_NAMES[client]} 已应用所选词库，请再次执行原操作。`;
+      if (client === "claude") {
+        reportClaudeLanguage(await localizeClaude(asarPath, options), undefined, success);
+      } else {
+        if (client === "codex") await localizeCodex(asarPath, options);
+        else await localizeAntigravity(asarPath, { ...options, brandTitleMode: "english", clearCaches: true });
+        setStatusMessage(success);
+      }
       await refreshAll(true);
     });
   }
@@ -238,6 +243,22 @@ export function useLocalization({
     );
   }
 
+  function reportClaudeLanguage(result: ClaudeLocalizeResult, portableVersion?: string, packApplied?: string) {
+    const version = portableVersion ? `v${portableVersion}，` : "";
+    const skipped = result.skippedMessageCount ?? 0;
+    if (!result.ionCatalogUnavailable && !skipped) {
+      setStatusMessage(packApplied ?? `Claude 汉化完成（${version}替换 ${result.totalStats.replacedCount} 处文案）。`);
+      return;
+    }
+    const outcome = result.ionCatalogUnavailable ? "仅完成部分汉化" : "已应用汉化";
+    const reason = result.ionCatalogUnavailable ? "未能加载前端主词库，部分界面可能仍显示英文。" : "";
+    const mismatches = skipped ? `${skipped} 条消息参数不匹配，已保留原文。` : "";
+    setStatusMessage(
+      `Claude ${outcome}（${version}替换 ${result.totalStats.replacedCount} 处文案）。${reason}${mismatches}${packApplied ? "请再次执行原操作。" : ""}`,
+      { level: "warning", persist: true },
+    );
+  }
+
   async function handleLocalizeClaude(asarPath: string | null, installRoot?: string | null) {
     if (!asarPath) return;
     await runRecoverableAction(
@@ -250,7 +271,7 @@ export function useLocalization({
       },
       async () => {
         const res = await localizeClaude(asarPath, { locale: packLocales.claude });
-        setStatusMessage(`Claude 汉化完成（替换 ${res.totalStats.replacedCount} 处文案）。`);
+        reportClaudeLanguage(res);
         await refreshAll();
       },
     );
@@ -275,7 +296,7 @@ export function useLocalization({
         const targetAsar = report.secondaryAsarPath ?? report.primaryAsarPath;
         const executeLocalizeOnly = async () => {
           const res = await localizeClaude(targetAsar, { locale: packLocales.claude });
-          setStatusMessage(`Claude 汉化完成（v${report.appVersion}，替换 ${res.totalStats.replacedCount} 处文案）。`);
+          reportClaudeLanguage(res, report.appVersion);
           await refreshAll(true);
         };
         await runRecoverableAction(

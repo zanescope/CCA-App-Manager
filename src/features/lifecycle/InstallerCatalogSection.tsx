@@ -14,9 +14,11 @@ import {
   type CatalogPlatform,
 } from "./catalogSources";
 import { CustomSourceForm } from "./CustomSourceForm";
-import { clientKeyForAppId, compareCatalogReleases } from "./clientUpdates";
+import { clientKeyForAppId, compareCatalogReleases, stableCatalogEntry } from "./clientUpdates";
 import { targetSlot } from "./activeInstallation";
 import { CatalogVersionCard } from "./CatalogVersionCard";
+import { CatalogReplacementPanel } from "./CatalogReplacementPanel";
+import { useCatalogReplacement } from "./useCatalogReplacement";
 import type { LifecycleController } from "./useLifecycle";
 
 interface InstallerCatalogSectionProps {
@@ -146,6 +148,10 @@ function CatalogContent({
   const selectedPlatform = platform ?? detectedPlatform;
   const targetClient = picker && ("client" in picker ? picker.client : clientKeyForAppId(picker.appId));
   const target = targetClient && selectedPlatform === detectedPlatform ? lifecycle.catalogTargets?.[targetClient] : undefined;
+  const replacement = useCatalogReplacement(
+    targetClient && selectedPlatform === detectedPlatform ? targetClient : undefined,
+    lifecycle,
+  );
 
   const routeChanged = useRef(false);
   const routeFetch = useBusyAction("catalog:Fetch");
@@ -175,7 +181,7 @@ function CatalogContent({
   const visibleApps = useMemo(() => {
     const groups = new Map<string, CatalogArtifactSummary[]>();
     for (const app of fetchedCatalog?.apps ?? []) {
-      if (app.platform !== selectedPlatform) continue;
+      if (app.platform !== selectedPlatform || !stableCatalogEntry(app)) continue;
       if (picker && ("appId" in picker
         ? app.id !== picker.appId
         : app.kind !== "desktop" || clientKeyForAppId(app.id) !== picker.client)) continue;
@@ -342,6 +348,7 @@ function CatalogContent({
                 catalog={fetchedCatalog}
                 source={activeSource}
                 lifecycle={lifecycle}
+                replacement={replacement}
                 privacyMode={privacyMode}
                 onChooseVersion={onChooseVersion && (name => onChooseVersion({
                   appId: entries[0].id, name, platform: selectedPlatform,
@@ -351,6 +358,7 @@ function CatalogContent({
             ))}
           </div>
         )}
+        <CatalogReplacementPanel flow={replacement} />
       </div>
     </div>
   );

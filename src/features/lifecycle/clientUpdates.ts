@@ -1,4 +1,6 @@
-import { activeInstallation } from "./activeInstallation";
+import { compareParsedVersions, compareVersions, isStableVersion, parseVersion } from "../../../mirror-kit/scripts/lib/client-version.mjs";
+export { compareVersions };
+import { activeInstallation, isPortableCopy } from "./activeInstallation";
 import { cleanDisplayPath } from "../../shared/format";
 import type {
   AllAppsScanReport,
@@ -126,69 +128,6 @@ export interface AllClientUpdatesSummary {
   byClient: Record<ClientKey, ClientUpdateInfo>;
   availableUpdates: ClientUpdateInfo[];
   availableCount: number;
-}
-
-interface ParsedVersion {
-  nums: number[];
-  prerelease: string | null;
-}
-
-function parseVersion(raw: string | null | undefined): ParsedVersion | null {
-  if (!raw) return null;
-  const match = /^[vV]?(\d+(?:\.\d+)*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.exec(raw.trim());
-  if (!match) return null;
-  const [, core, prerelease = null] = match;
-  const nums = core.split(".").map((seg) => Number.parseInt(seg, 10));
-  if (nums.some((n) => !Number.isSafeInteger(n))) return null;
-  return { nums, prerelease };
-}
-
-/**
- * Compare two numeric version strings (ignoring leading `v`, `+build` metadata, and trailing `.0`
- * padding such as MSIX 4-part `18.35363.2.0` vs 3-part `18.35363.2`).
- * Returns `-1` when `local < remote`, `0` when equal, `1` when `local > remote`, or `null` if unparseable.
- */
-export function compareVersions(
-  local: string | null | undefined,
-  remote: string | null | undefined,
-): -1 | 0 | 1 | null {
-  const a = parseVersion(local);
-  const b = parseVersion(remote);
-  return a && b ? compareParsedVersions(a, b) : null;
-}
-
-function compareParsedVersions(a: ParsedVersion, b: ParsedVersion): -1 | 0 | 1 {
-  const maxLen = Math.max(a.nums.length, b.nums.length);
-  for (let i = 0; i < maxLen; i += 1) {
-    const na = a.nums[i] ?? 0;
-    const nb = b.nums[i] ?? 0;
-    if (na < nb) return -1;
-    if (na > nb) return 1;
-  }
-  if (a.prerelease === b.prerelease) return 0;
-  if (a.prerelease === null) return 1;
-  if (b.prerelease === null) return -1;
-  const aParts = a.prerelease.split(".");
-  const bParts = b.prerelease.split(".");
-  const pLen = Math.max(aParts.length, bParts.length);
-  for (let i = 0; i < pLen; i += 1) {
-    const sa = aParts[i];
-    const sb = bParts[i];
-    if (sa === undefined) return -1;
-    if (sb === undefined) return 1;
-    const aNum = /^\d+$/.test(sa);
-    const bNum = /^\d+$/.test(sb);
-    if (aNum !== bNum) return aNum ? -1 : 1;
-    if (aNum) {
-      const x = sa.replace(/^0+/, "");
-      const y = sb.replace(/^0+/, "");
-      if (x.length !== y.length) return x.length < y.length ? -1 : 1;
-      if (x !== y) return x < y ? -1 : 1;
-    } else if (sa !== sb) {
-      return sa < sb ? -1 : 1;
-    }
-  }
-  return 0;
 }
 
 export function isCurrentHostPlatform(
@@ -364,7 +303,7 @@ export function clientInstallations(client: ClientKey, scan: AllAppsScanReport |
   const active = scan?.[client];
   if (active?.detected) {
     const kind = active.installKind || "native";
-    const channel = kind.endsWith("portable") ? "portable" :
+    const channel = isPortableCopy(kind) ? "portable" :
       client === "claude" && kind === "msix-store" ? "store" : "system";
     result[channel] = { version: active.appVersion?.trim() || null, root: active.installRoot, kind };
   }
@@ -414,6 +353,39 @@ export function compareCatalogReleases(a: CatalogArtifactSummary, b: CatalogArti
   return compareParsedVersions(right, left);
 }
 
+export function stableCatalogEntry(entry: CatalogArtifactSummary) {
+  return entry.kind !== "desktop" || isStableVersion(entry.version);
+}
+
+// A cached legacy catalog can contain aliases or a longer history. Project
+// each installation channel independently, retaining the original objects
+// and bytes used for download verification.
+export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
+  if (entries[0]?.kind !== "desktop") return entries;
+  const result: CatalogArtifactSummary[] = [];
+  for (const item of entries.filter(stableCatalogEntry).sort(compareCatalogReleases)) {
+    if (result.some(other => other.sha256.toLowerCase() === item.sha256.toLowerCase() ||
+      compareVersions(other.version, item.version) === 0)) continue;
+    result.push(item);
+    if (result.length === 5) break;
+  }
+  return result;
+}
+
+export function projectCatalog(manifest: FetchedCatalogManifest): FetchedCatalogManifest {
+  const groups = new Map<string, CatalogArtifactSummary[]>();
+  for (const entry of manifest.apps) {
+    if (entry.kind !== "desktop") continue;
+    const slot = entry.id + ":" + entry.platform;
+    const group = groups.get(slot);
+    if (group) group.push(entry);
+    else groups.set(slot, [entry]);
+  }
+  const visible = new Set([...groups.values()].flatMap(visibleCatalogReleases));
+  const apps = manifest.apps.filter(entry => entry.kind !== "desktop" || visible.has(entry));
+  return apps.length === manifest.apps.length ? manifest : { ...manifest, apps };
+}
+
 export function selectClientCatalogEntry(
   client: ClientKey,
   catalog: Pick<FetchedCatalogManifest, "apps"> | null,
@@ -422,7 +394,7 @@ export function selectClientCatalogEntry(
 ): CatalogArtifactSummary | null {
   let best: CatalogArtifactSummary | null = null;
   for (const entry of catalog?.apps ?? []) {
-    if (entry.platform !== platform || !matchesDesktopClientEntry(client, entry)) continue;
+    if (entry.platform !== platform || !matchesDesktopClientEntry(client, entry) || !stableCatalogEntry(entry)) continue;
     if (mode && !supportsInstallMode(entry, mode)) continue;
     if (!mode && client === "codex" && platform.startsWith("windows-") &&
         best && Boolean(entry.actions?.store) !== Boolean(best.actions?.store)) {
@@ -452,7 +424,7 @@ export function evaluateClientUpdate(
   const preferredMode = options?.installModes?.[client];
   const remoteEntry = selectClientCatalogEntry(client, catalog, platform, preferredMode);
   const mode = preferredMode ?? (remoteEntry ? defaultInstallMode(remoteEntry) :
-    scan?.[client]?.installKind?.endsWith("portable") ? "portable" : "system");
+    isPortableCopy(scan?.[client]?.installKind ?? "") ? "portable" : "system");
   const catalogVersion = remoteEntry?.version?.trim() || null;
   const isCodexStoreEntry = remoteEntry !== null && isCodexStoreCatalogEntry(remoteEntry);
   const cached = remoteEntry ? findCachedCatalogArtifact(remoteEntry, options?.cachedArtifacts) : undefined;

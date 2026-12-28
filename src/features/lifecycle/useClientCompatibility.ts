@@ -8,6 +8,12 @@ const FOCUS_COOLDOWN_MS = 60_000;
 
 type Options = Parameters<typeof reconcileClientCompatibility>[0];
 
+function manualProblem(options?: Options) {
+  if (options?.forceSync) return "上次手动同步未完成，请重试。";
+  if (options?.confirmExpiredRevision) return "上次恢复确认未完成，请核对最新兼容规则。";
+  return options ? "未能应用兼容设置，请重试。" : "兼容性检查未完成，请重新检测。";
+}
+
 export function useClientCompatibility(
   generation: number,
   busy: boolean,
@@ -19,15 +25,19 @@ export function useClientCompatibility(
   const [error, setError] = useState("");
   const mounted = useRef(false);
   const running = useRef(false);
+  // Retain only a public notice, never the obsolete installation report,
+  // option values, or an affirmative one-time recovery decision.
+  const lastManualProblem = useRef("");
   const checked = useRef(0);
   const refreshDue = useRef(0);
   const lastFinished = useRef(0);
   const ready = generation > 0 && !busy && isTauriRuntime();
   const latest = useRef({ generation, ready, refresh, getMirrorPrefix });
   latest.current = { generation, ready, refresh, getMirrorPrefix };
-  const waitingForFirstSync = report?.configured === true && report.syncEnabled && report.revision === 0;
+  const waitingForFirstSync = report?.configured === true && report.syncEnabled &&
+    (report.revision === 0 || report.pendingAssets === true);
 
-  const check = useCallback(async (options?: Options) => {
+  const check = useCallback(async (options?: Options, manual = false) => {
     if (running.current || !mounted.current || !latest.current.ready) return;
     const requested = latest.current.generation;
     checked.current = requested;
@@ -38,12 +48,27 @@ export function useClientCompatibility(
         options && "mirrorPrefix" in options
           ? options.mirrorPrefix
           : latest.current.getMirrorPrefix?.() ?? null;
-      const effectiveOptions = mirrorPrefix
+      const effectiveOptions = mirrorPrefix && !options?.confirmExpiredRevision
         ? { ...(options ?? {}), mirrorPrefix }
         : options;
       const next = await reconcileClientCompatibility(effectiveOptions);
-      if (!mounted.current || latest.current.generation !== requested || !next) return;
-      setReport(next);
+      if (!mounted.current || !next) return;
+      if (manual) {
+        // A failed forced sync can resolve with the verified cache instead
+        // of rejecting the IPC. An ordinary scanner pass is not a retry.
+        const incomplete = options?.forceSync && (next.pendingAssets || next.expired ||
+          (next.configured && !next.revision) || next.warning?.startsWith("同步失败"));
+        lastManualProblem.current = incomplete ? manualProblem(options) : "";
+      }
+      if (latest.current.generation !== requested) {
+        if (manual && lastManualProblem.current) setError(lastManualProblem.current);
+        return;
+      }
+      // Preserve feedback across coalesced checks without making a valid
+      // fresh report look unusable to the automatic recovery policy.
+      setReport(!manual && lastManualProblem.current
+        ? { ...next, warning: [next.warning, lastManualProblem.current].filter(Boolean).join(" ") }
+        : next);
       setError("");
       // This refresh updates the normal scan and audit views. It must not queue
       // another reconciliation, even when the native report says changed again.
@@ -54,8 +79,9 @@ export function useClientCompatibility(
         else refreshDue.current = requested;
       }
     } catch {
-      if (mounted.current && latest.current.generation === requested) {
-        setError(options ? "未能应用兼容设置，请重试。" : "兼容性检查未完成，请重新检测。");
+      if (mounted.current && (manual || latest.current.generation === requested)) {
+        if (manual) lastManualProblem.current = manualProblem(options);
+        setError(lastManualProblem.current || "兼容性检查未完成，请重新检测。");
       }
     } finally {
       running.current = false;
@@ -78,8 +104,8 @@ export function useClientCompatibility(
     };
   }, [check]);
 
-  // A first launch may precede Wi-Fi or VPN setup. Retry only an empty
-  // channel, without forcing a download or changing the user's settings.
+  // Retry an empty channel or unfinished assets without forcing a download
+  // or changing the user's settings. Never retry an explicit confirmation.
   useEffect(() => {
     if (!ready) return;
     // Keep a single timer. The fourth cold retry and the ordinary first
@@ -124,7 +150,8 @@ export function useClientCompatibility(
     }
   }, [ready, pending, generation, check]);
 
-  return { report, pending, error, check, disabled: !ready || pending };
+  const checkNow = useCallback((options?: Options) => check(options, true), [check]);
+  return { report, pending, error, check: checkNow, disabled: !ready || pending };
 }
 
 export type CompatibilityController = ReturnType<typeof useClientCompatibility>;

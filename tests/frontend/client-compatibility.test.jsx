@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import * as ipc from "../../src/shared/ipc";
 import { ClientCompatibilityPanel } from "../../src/features/lifecycle/ClientCompatibilityPanel";
+import { CompatibilityExpiryBanner } from "../../src/features/lifecycle/CompatibilityExpiryBanner";
 import { saveCachedCatalogManifest, signedCatalogSource } from "../../src/features/lifecycle/catalogSources";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
 import { currentCompatibility, localizationAction } from "../../src/features/localization/clientMetadata";
@@ -33,11 +34,12 @@ function App({ privacy = false }) {
   lifecycle = useLifecycle({
     onStatus: notice, getStatusGeneration: () => 0, clearOwnedStatus: () => {}, refreshAuditLogs: async () => {},
   });
-  return <ClientCompatibilityPanel
+  return <><CompatibilityExpiryBanner controller={lifecycle.compatibility} scan={lifecycle.scan} />
+  <ClientCompatibilityPanel
     controller={lifecycle.compatibility}
     scan={lifecycle.scan}
     privacyMode={privacy}
-  />;
+  /></>;
 }
 
 function render(props = {}) {
@@ -86,6 +88,37 @@ test("a completed scan reconciles once, then refreshes restored state without an
   await act(async () => lifecycle.refreshAll(true));
   expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
   expect(ipc.scanAllApps).toHaveBeenCalledTimes(4);
+});
+
+test("same-version compatibility results remain bound to the current physical installation", () => {
+  const active = { app:"codex", installRoot:scan.codex.installRoot, installKind:"portable", version:"2", instanceId:"physical-a" };
+  const fresh = { ...scan, capabilities:[active] };
+  const result = { ...report, clients:[{ ...client,instanceId:"physical-a" }] };
+  expect(currentCompatibility("codex",fresh,result)?.message).toBe(client.message);
+  expect(currentCompatibility("codex",{ ...fresh, capabilities:[{ ...active,instanceId:"physical-b" }] },result)).toBeUndefined();
+  expect(currentCompatibility("codex",{ ...fresh,codex:{ ...fresh.codex,installRoot:"C:/other" } },result)).toBeUndefined();
+  expect(currentCompatibility("codex",fresh,report)).toBeUndefined();
+});
+
+test("an expired snapshot never confirms on mount or refresh and requires an explicit revision-bound action", async () => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, expired:true });
+  await render();
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(1);
+  expect(ipc.reconcileClientCompatibility.mock.calls[0][0]?.confirmExpiredRevision).toBeUndefined();
+  expect(container.textContent).toContain("禁用规则仍然有效");
+  await act(async () => button("仅本次确认恢复").click());
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({confirmExpiredRevision:12});
+  await act(async () => button("重新检查").click());
+  expect(ipc.reconcileClientCompatibility.mock.calls.at(-1)[0]?.confirmExpiredRevision).toBeUndefined();
+});
+
+test("an expired veto floor permits explicit recovery with a retained pack after an interrupted asset download",async()=>{
+  ipc.reconcileClientCompatibility.mockResolvedValue({...report,expired:true,pendingAssets:true,revision:6,
+    warning:"仍可使用上次验证的词库 r5。"});
+  await render();
+  expect(button("仅本次确认恢复")).toBeTruthy();
+  await act(async()=>button("仅本次确认恢复").click());
+  expect(ipc.reconcileClientCompatibility).toHaveBeenLastCalledWith({confirmExpiredRevision:6});
 });
 
 test("the overview compares all three installations and excludes obsolete or removed client reports", async () => {
@@ -231,6 +264,65 @@ test("a slow result for an old install is ignored and repeated scans coalesce", 
   expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(2);
   expect(lifecycle.compatibility.report.revision).toBe(12);
   expect(ipc.scanAllApps).toHaveBeenCalledTimes(3);
+});
+
+test.each(["rejected", "cached-warning"])("a scan cannot erase a %s manual sync failure or adopt its obsolete report", async result => {
+  await render();
+  const click = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(click.promise)
+    .mockResolvedValue({ ...report, revision: 14, clients: [] });
+  await act(async () => button("立即同步").click());
+  const updated = { ...scan, codex: { ...scan.codex, installRoot: "C:/new", appVersion: "3" } };
+  ipc.scanAllApps.mockResolvedValue(updated);
+  await act(async () => lifecycle.refreshAll(true));
+  await act(async () => lifecycle.refreshAll(true));
+  await act(async () => {
+    if (result === "rejected") click.reject(new Error("C:/private/obsolete"));
+    else click.resolve({
+      ...report, changed: true, revision: 1, warning: "同步失败，继续使用有效的已签名缓存。",
+      clients: [{ ...client, message: "C:/private/obsolete" }],
+    });
+  });
+  expect(lifecycle.compatibility.report.revision).toBe(14);
+  expect(lifecycle.compatibility.report.clients).toEqual([]);
+  expect(container.textContent).not.toContain("C:/private");
+  expect(container.textContent).toContain("手动同步未完成");
+  expect(ipc.reconcileClientCompatibility).toHaveBeenCalledTimes(3);
+  expect(ipc.reconcileClientCompatibility.mock.calls.filter(([arg]) => arg?.forceSync)).toHaveLength(1);
+  expect(ipc.scanAllApps).toHaveBeenCalledTimes(3);
+  await act(async () => button("立即同步").click());
+  expect(container.textContent).not.toContain("手动同步未完成");
+  expect(notice).not.toHaveBeenCalled();
+});
+
+test("an overlapping scan reports an expired-revision confirmation failure without replaying consent", async () => {
+  ipc.reconcileClientCompatibility.mockResolvedValue({ ...report, expired: true });
+  await render();
+  const answer = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(answer.promise)
+    .mockResolvedValue({ ...report, revision: 15, expired: false });
+  await act(async () => button("仅本次确认恢复").click());
+  await act(async () => lifecycle.refreshAll(true));
+  await act(async () => answer.reject(new Error("stale revision")));
+  expect(ipc.reconcileClientCompatibility.mock.calls.filter(([arg]) => arg?.confirmExpiredRevision)).toEqual([
+    [{ confirmExpiredRevision: 12 }],
+  ]);
+  expect(lifecycle.compatibility.report.revision).toBe(15);
+  expect(button("仅本次确认恢复")).toBeUndefined();
+  expect(container.textContent).toContain("上次恢复确认未完成");
+  expect(lifecycle.compatibility.error).toBe("");
+  await act(async () => button("重新检查").click());
+  expect(container.textContent).not.toContain("上次恢复确认未完成");
+});
+
+test("an obsolete automatic failure cannot be misreported as a manual failure", async () => {
+  const old = Promise.withResolvers();
+  ipc.reconcileClientCompatibility.mockReturnValueOnce(old.promise);
+  await render();
+  await act(async () => lifecycle.refreshAll(true));
+  await act(async () => old.reject(new Error("old failure")));
+  expect(lifecycle.compatibility.report.revision).toBe(12);
+  expect(container.textContent).not.toMatch(/未完成|old failure/);
 });
 
 test("a background restore finishing during a new manual scan never cancels the scan", async () => {
@@ -481,4 +573,18 @@ test.each(["codex", "claude", "antigravity"])("%s restrictions only affect the m
   expect(action.canLocalize).toBe(false);
   expect(action.canRestore).toBe(true);
   expect(localizationAction(app, installed, {}, { ...blocked, localization: "available", plugin: "blocked" }).canLocalize).toBe(true);
+});
+
+test("Claude background localization keeps partial catalog warnings visible after applying the archive", async () => {
+  ipc.scanAllApps.mockResolvedValue({
+    ...scan, claude: { detected: true, installKind: "native", appVersion: "2", appAsarPath: "C:/Claude/app.asar" },
+  });
+  const message = "Claude 仅完成部分汉化，未能加载前端主词库。";
+  ipc.reconcileClientCompatibility.mockResolvedValue({
+    ...report, clients: [{ ...client, app: "claude", localization: "withNotice", plugin: "available", message }],
+  });
+  await render();
+  expect(container.textContent).toContain("汉化 · 已应用，有提示");
+  expect(container.textContent).toContain(message);
+  expect(container.querySelector(".status-warn")?.textContent).toContain("已应用，有提示");
 });

@@ -19,6 +19,8 @@ export function currentCompatibility(
   const status = report?.clients.find(entry => entry.app === client);
   // A new installation may have been discovered before its checks completed.
   if (status?.version && info.appVersion && status.version !== info.appVersion) return;
+  const current = clientCapabilities(scan, client);
+  if (current?.instanceId !== status?.instanceId) return;
   return status;
 }
 

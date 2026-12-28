@@ -14,8 +14,10 @@ import {
   defaultInstallMode, supportsInstallMode, type CatalogInstallMode, type InstallationChannel,
   evaluateCatalogEntry, findCachedCatalogArtifact, findCatalogEntry, isCodexStoreCatalogEntry, isCurrentHostPlatform,
   matchesCatalogDownload, mismatchedCodexVersion, selectClientCatalogEntry, catalogDelivery, verifiedActualCodexInstall,
+  visibleCatalogReleases,
 } from "./clientUpdates";
 import type { LifecycleController } from "./useLifecycle";
+import type { CatalogReplacement } from "./useCatalogReplacement";
 
 interface Props {
   entries: CatalogArtifactSummary[];
@@ -23,6 +25,7 @@ interface Props {
   source: DownloadSourceProfile;
   lifecycle: LifecycleController;
   privacyMode: boolean;
+  replacement?: CatalogReplacement;
   onChooseVersion?: (name: string) => void;
   onInstall?: () => void;
 }
@@ -171,8 +174,8 @@ export function CatalogVersionCard(props: Props) {
     entries.map(entry => findCachedCatalogArtifact(entry, lifecycle.cachedArtifacts)).find(item => item?.codexStoreVersions)) : {};
   // A native .exe can never install a Store or portable copy. Keep download-only
   // packages visible in their own channel, including unsupported host formats.
-  const visible = !windows ? entries : channel === "store" ? [] : entries.filter(entry =>
-    supportsInstallMode(entry, mode) || (mode === "system" && !entry.actions?.portable));
+  const visible = visibleCatalogReleases(!windows ? entries : channel === "store" ? [] : entries.filter(entry =>
+    supportsInstallMode(entry, mode) || (mode === "system" && !entry.actions?.portable)));
   // Browsing another installation must not carry over an unconfirmed release.
   const draft = lifecycle.catalogChoices?.[id + ":" + platform + ":" + mode + ":" + (desktop ? targetSlot(lifecycle.scan, desktop) : "")];
   const choice = onChooseVersion && localDesktop ? target : draft ?? (channel === defaultMode ? target : undefined);
@@ -183,6 +186,7 @@ export function CatalogVersionCard(props: Props) {
   const showChannels = !onChooseVersion && windows && desktop;
   const allBlocked = !onChooseVersion && visible.length > 0 && visible.every(entry => restriction(lifecycle, entry, mode));
   const mismatch = visible.some(entry => updateFor(lifecycle, entry, mode)?.status === "version-mismatch");
+  const replaceable = visible.some(entry => props.replacement?.choices(entry, mode).length);
   return (
     <section className={onChooseVersion ? "catalog-item-card catalog-item-card--compact" : "catalog-item-card"} aria-label={name}>
       <div className="row-between">
@@ -221,7 +225,8 @@ export function CatalogVersionCard(props: Props) {
       {showChannels && visible.length > 0 && (
         <div className="catalog-context inline-tip" role="status">
           {mismatch ? "清单标称版本与包内实测不一致，不能设为自动更新目标；高于本机的已下载包可按实测版本直接安装。" :
-            allBlocked ? "当前来源没有更高版本，仅可下载" : installationHint(showChannels, channel)}
+            allBlocked ? (replaceable ? "当前来源没有更高版本。可单独预览重装或回退。" :
+              "当前来源没有更高版本，仅可下载") : installationHint(showChannels, channel)}
           {showChannels === "codex" && channel === "system" && local.system?.packageVersion &&
             " · 本机 MSIX v" + local.system.packageVersion}
         </div>
@@ -254,7 +259,7 @@ export function CatalogVersionCard(props: Props) {
   );
 }
 
-function VersionList({ entries, lifecycle, catalog, source, name, selected, busy, mode, onInstall }: Props & {
+function VersionList({ entries, lifecycle, catalog, source, name, selected, busy, mode, onInstall, replacement }: Props & {
   mode: CatalogInstallMode;
   name: string;
   selected?: CatalogArtifactSummary;
@@ -301,7 +306,17 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
                 <span className="inline-tip">{packageLabel(entry)} · {formatBytes(entry.sizeBytes)}</span>
               </label>
               {blocked && (
-                <div className="row-wrap">
+                <div className="row-wrap catalog-blocked-actions">
+                  {replacement?.choices(entry, mode).map(track => (
+                    <BusyButton key={track} busyKey={"catalog:Replace:" + itemKey + ":" + track}
+                      className="btn btn-sm"
+                      title="下载并核验安装包，预览后再确认"
+                      disabled={busy || replacement.busy || !delivery.selectedSourceUrl}
+                      onAction={() => replacement.start(entry, mode, track)}>
+                      {track === "separate" ? "并列安装" :
+                        updateFor(lifecycle, entry, mode)?.status === "up-to-date" ? "同版重装" : "回退"}
+                    </BusyButton>
+                  ))}
                   {actualCodex && actualLabel && lifecycle.handleInstallActualCodexArtifact && (
                     <BusyButton busyKey={"catalog:InstallActual:" + itemKey} className="btn btn-primary btn-sm"
                       disabled={busy || !delivery.selectedSourceUrl}
@@ -339,6 +354,9 @@ function VersionList({ entries, lifecycle, catalog, source, name, selected, busy
           );
         })}
       </div>
+      {entries[0]?.kind === "desktop" && entries.length < 5 && (
+        <div className="inline-tip">当前来源仅有 {entries.length} 个稳定版本，已列出此平台和安装方式的全部可用版本。</div>
+      )}
       {entries.length > 5 && (
         <button type="button" className="btn btn-text catalog-expand" aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}>{expanded ? "收起历史版本" : "显示全部版本"}</button>
@@ -411,7 +429,7 @@ function PackageActions({
         <span className="inline-tip" role="status">
           {status === "version-mismatch"
             ? (actualCodex ? `${update.versionNote}（包内实测 v${actualCodex.targetVersion}，可按实测版本安装）` : update.versionNote)
-            : restriction || (status === "ahead" ? "已安装更高版本，此版本仅可下载。" : status === "up-to-date" ? "当前版本已安装。" :
+            : restriction || (status === "ahead" ? "已安装更高版本。请在版本选择中查看可用操作。" : status === "up-to-date" ? "当前版本已安装。" :
               status === "no-newer-mirror-package" ? "该安装包未高于已安装版本。" : "此版本仅支持下载。")}
         </span>
       )}

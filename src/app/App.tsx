@@ -9,6 +9,7 @@ import { CONNECTION_REFRESH_EVENT } from "../features/connections/clientIdentity
 import { AdvancedToolsPage } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
+import { CompatibilityExpiryBanner } from "../features/lifecycle/CompatibilityExpiryBanner";
 import { isMacOs } from "../features/localization/clientMetadata";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { MissingPackDialog } from "../features/localization/MissingPackDialog";
@@ -218,6 +219,7 @@ function Workbench() {
         onRecoverPending={localization.handleRecoverPending}
         onResolveBlocked={localization.handleResolveBlocked}
       />
+      <CompatibilityExpiryBanner controller={lifecycle.compatibility} scan={lifecycle.scan} />
     </>
   );
 

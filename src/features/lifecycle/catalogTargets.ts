@@ -1,5 +1,5 @@
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { activeInstallation, targetSlot } from "./activeInstallation";
+import { activeInstallation, isPortableTrack, targetSlot } from "./activeInstallation";
 import { CLIENT_ORDER, type ClientKey } from "../localization/clientMetadata";
 import { SHA256_RE, SUPPORTED_CATALOG_PLATFORMS } from "./catalogSources";
 import { clientKeyForAppId, type CatalogInstallMode, type CatalogSelection } from "./clientUpdates";
@@ -42,6 +42,7 @@ export function loadCatalogTargets(scan: AllAppsScanReport | null = null): Saved
         continue;
       }
       // A legacy pin is eligible only for its own delivery method.
+      if (active && isPortableTrack(active.track)) continue;
       const raw = window.localStorage.getItem(storageKey(client));
       if (raw === null) continue;
       const target = decodeTarget(client, raw);
