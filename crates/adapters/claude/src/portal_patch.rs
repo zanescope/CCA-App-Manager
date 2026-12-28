@@ -398,8 +398,14 @@ fn inject_preload(
     } else {
         format!("{PORTAL_WIDGET_JS}\n{preload}")
     };
-    let block = PORTAL_MARKER.wrap(&injected, adapter_shared::Edges::Leading);
-    Ok(format!("{clean}{block}"))
+    Ok(render_preload(&clean, Some(&injected)))
+}
+pub(crate) fn render_preload(clean: &str, payload: Option<&str>) -> String {
+    let mut text = clean.to_owned();
+    if let Some(payload) = payload {
+        text.push_str(&PORTAL_MARKER.wrap(payload, adapter_shared::Edges::Leading));
+    }
+    text
 }
 
 fn portal_entries(parsed: &ParsedAsar) -> Result<(String, String)> {
@@ -499,17 +505,29 @@ pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePorta
     let (launcher, preload) = portal_entries(parsed)?;
     patch_launcher(&launcher)?;
     preload_for(parsed, view_entry(parsed)?, &preload, None)?;
-    Ok(surface_report(parsed, &launcher, &preload))
+    Ok(surface_report(parsed, &launcher, &preload, true))
 }
 
-fn surface_report(parsed: &ParsedAsar, launcher: &str, preload: &str) -> ClaudePortalSurfaceReport {
+fn surface_report(
+    parsed: &ParsedAsar,
+    launcher: &str,
+    preload: &str,
+    diagnostics: bool,
+) -> ClaudePortalSurfaceReport {
     let mut matched_chunks = Vec::new();
     for entry in parsed.entries() {
         if entry.unpacked || entry.is_symlink {
             continue;
         }
         let rel = entry.relative_path.as_str();
-        if !rel.starts_with(".vite/build/") || !rel.ends_with(".js") {
+        // Detailed diagnostics may examine every chunk. Installation needs
+        // only the entry chunk named by the launcher or the stock index chunk.
+        if !rel.starts_with(".vite/build/")
+            || !rel.ends_with(".js")
+            || (!diagnostics
+                && !rel.starts_with(".vite/build/index.chunk-")
+                && !launcher.contains(rel.trim_start_matches(".vite/build/")))
+        {
             continue;
         }
         let Ok(src) = parsed.read_entry_utf8(rel) else {
@@ -609,7 +627,7 @@ fn plan_claude_portal_with(
     let launcher_next = patch_launcher(&launcher_orig)?;
     let view = view_entry(&parsed)?;
     let preload_next = preload_for(&parsed, view, &preload_orig, Some(&validated))?;
-    let report = surface_report(&parsed, &launcher_orig, &preload_orig);
+    let report = surface_report(&parsed, &launcher_orig, &preload_orig, false);
 
     let config_bytes = serde_json::to_vec_pretty(&validated)
         .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
@@ -795,6 +813,13 @@ pub fn plan_claude_portal_strip_file(
 }
 
 pub fn strip_claude_portal_from_preload(source: &str) -> Result<String> {
+    if PORTAL_MARKER.contains(source)
+        && (source.matches(CCA_CLAUDE_PORTAL_BEGIN).count() != 1
+            || source.matches(CCA_CLAUDE_PORTAL_END).count() != 1
+            || !source.trim_end().ends_with(CCA_CLAUDE_PORTAL_END))
+    {
+        return Err(ClaudeError::InvalidPack("Claude 线路组件边界异常".into()));
+    }
     strip_claude_portal_sentinels(source, false)
 }
 

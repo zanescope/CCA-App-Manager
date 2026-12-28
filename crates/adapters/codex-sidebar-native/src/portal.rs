@@ -247,15 +247,21 @@ impl BuildFlavor {
     }
 }
 
-pub(super) fn antigravity_credential_flavor() -> Option<String> {
-    let (flavor, _): (BuildFlavor, Account) =
-        serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/policy.json"))).ok()?;
-    (flavor.client_portal?.clients.antigravity
-        && !flavor.flavor_id.is_empty()
-        && !flavor
-            .flavor_id
-            .eq_ignore_ascii_case(workbench::default_flavor_id()))
-    .then_some(flavor.flavor_id)
+pub(super) fn antigravity_credential_flavor() -> Option<&'static str> {
+    static FLAVOR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FLAVOR
+        .get_or_init(|| {
+            let (flavor, _): (BuildFlavor, Account) =
+                serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/policy.json")))
+                    .ok()?;
+            (flavor.client_portal?.clients.antigravity
+                && !flavor.flavor_id.is_empty()
+                && !flavor
+                    .flavor_id
+                    .eq_ignore_ascii_case(workbench::default_flavor_id()))
+            .then_some(flavor.flavor_id)
+        })
+        .as_deref()
 }
 
 // The only local source is a previously confirmed native slot. Setup and

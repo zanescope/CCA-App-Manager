@@ -118,12 +118,16 @@ macro_rules! node_exports {
     ($(fn $name:ident($($arg:ident: $typ:ty),* $(,)?) -> c_int;)*) => {$(
         unsafe fn $name($($arg: $typ),*) -> c_int {
             use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            type Api = unsafe extern "C" fn($($typ),*) -> c_int;
+            static FUNCTION: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
+            if let Some(call)=FUNCTION.get() {return unsafe {call($($arg),*)};}
             let symbol = concat!(stringify!($name), "\0");
             for module in [ptr::null(), windows_sys::w!("chrome.dll"), windows_sys::w!("node.dll")] {
                 let host = unsafe { GetModuleHandleW(module) };
                 if host.is_null() {continue;}
                 if let Some(address) = unsafe { GetProcAddress(host, symbol.as_ptr()) } {
                     let call: unsafe extern "C" fn($($typ),*) -> c_int = unsafe { std::mem::transmute(address) };
+                    let _=FUNCTION.set(call);
                     return unsafe { call($($arg),*) };
                 }
             }
@@ -235,7 +239,7 @@ unsafe extern "C" fn read_credential(env: Handle, info: Handle) -> Handle {
         let input = unsafe { read_request(env, info) }?;
         let route: connections::vault::GatewayCredential = serde_json::from_slice(&input).ok()?;
         let flavor = crate::portal::antigravity_credential_flavor()?;
-        route.read(&flavor).ok()
+        route.read(flavor).ok()
     })
     .ok()
     .flatten();

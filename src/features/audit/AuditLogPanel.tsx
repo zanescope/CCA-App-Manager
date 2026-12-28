@@ -1,3 +1,4 @@
+import labels from "../../../crates/workbench/src/audit_actions.json";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { BusyButton } from "../../shared/BusyButton";
 import { AuditRecord } from "../../shared/ipc";
@@ -26,33 +27,11 @@ const APP_FILTER_LABELS: Record<AppFilter, string> = {
   antigravity: "Antigravity",
 };
 
-const ACTION_LABELS: Record<string, string> = {
-  scan_all_apps: "环境扫描",
-  scan: "环境扫描",
-  localize_codex: "汉化 Codex",
-  localize_claude: "汉化 Claude",
-  localize_antigravity: "汉化 Antigravity",
-  backup_asar: "版本备份",
-  restore_asar: "还原备份",
-  connection_switch: "应用接口配置",
-  connection_recover: "恢复接口配置",
-  verify_models: "接口核验",
-  verify_evidence: "深度核验",
-  deep_clean: "残留清理",
-  managed_uninstall: "便携副本卸载",
-  codex_portable_clone: "准备 Codex 运行目录",
-  claude_portable_clone: "准备 Claude 运行目录",
-  codex_archive_install: "导入 Codex 离线包",
-  i18n_pack_sync: "同步远程词库",
-  i18n_pack_clear: "清除手动词库覆盖",
-  manager_update_download: "下载管理器安装包",
-  launch_manager_installer: "启动管理器安装程序",
-};
-
 const PAGE_SIZE = 100;
 
-function formatActionLabel(action: string): string {
-  return ACTION_LABELS[action] ?? action;
+export function formatActionLabel(action: string): string {
+  const key = action.replace(/^claude-claude-portal-/, "claude-portal-");
+  return Object.hasOwn(labels, key) ? labels[key as keyof typeof labels] : action;
 }
 
 function formatAuditTime(timestamp: string): string {

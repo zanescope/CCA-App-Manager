@@ -1,6 +1,7 @@
 //! Durable JSONL ledger. A stable sibling lock serializes rotation, WAL replay and legacy upgrades.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+mod index;
 mod segments;
 
 pub(crate) use segments::BoundedAuditTail;
@@ -25,9 +26,10 @@ const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 pub struct AuditStore {
     log_path: PathBuf,
     rotate_bytes: u64,
+    index: std::sync::Mutex<index::LedgerIndex>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Tail {
     valid_len: u64,
     needs_newline: bool,
@@ -52,6 +54,13 @@ fn scan(
     active: bool,
     mut visit: impl FnMut(AuditRecord) -> io::Result<()>,
 ) -> io::Result<Tail> {
+    scan_offsets(file, active, |row, _| visit(row))
+}
+fn scan_offsets(
+    file: &File,
+    active: bool,
+    mut visit: impl FnMut(AuditRecord, u64) -> io::Result<()>,
+) -> io::Result<Tail> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut tail = Tail::default();
@@ -62,7 +71,7 @@ fn scan(
         }
         let complete = line.last() == Some(&b'\n');
         match parse_line(&line, complete || !active)? {
-            Some(record) => visit(record)?,
+            Some(record) => visit(record, tail.valid_len)?,
             None if !line.iter().all(u8::is_ascii_whitespace) => return Ok(tail),
             None => {}
         }
@@ -147,6 +156,7 @@ impl AuditStore {
         Self {
             log_path,
             rotate_bytes: ROTATE_BYTES,
+            index: Default::default(),
         }
     }
 
@@ -534,15 +544,34 @@ impl AuditStore {
             }
             Ok(())
         };
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         // Non-transaction events are independent appends. WAL replay must search every
         // segment, even when there is already a full match in the active file.
         if record.tx_id.is_some() {
             for (_, _, archive) in segments::archives(&self.log_path)? {
-                scan(&segments::open_file(&archive)?, false, &mut inspect)?;
+                let file = segments::open_file(&archive)?;
+                index.inspect(
+                    &archive,
+                    &file,
+                    false,
+                    electron_state::FileStamp::read(&archive),
+                    record.tx_id.as_deref(),
+                    &mut inspect,
+                )?;
             }
         }
+        // Windows stamps require an unshared writer. Sample before opening
+        // for write and again after closing, with the ledger lock held.
+        let stamp = electron_state::FileStamp::read(&self.log_path);
         let mut active = self.active_writer()?;
-        let tail = scan(&active, true, inspect)?;
+        let tail = index.inspect(
+            &self.log_path,
+            &active,
+            true,
+            stamp,
+            record.tx_id.as_deref(),
+            &mut inspect,
+        )?;
         if legacy {
             drop(active);
             write_atomic_json(&self.upgrade_path(), record, "audit-upgrade")?;
@@ -559,7 +588,9 @@ impl AuditStore {
             write_event(&mut active, record)?;
         }
         active.sync_all()?;
+        let len = active.metadata()?.len();
         drop(active);
+        index.synced(&self.log_path, (!found).then_some(record), len);
         sync_parent(&self.log_path)?;
         self.rotate_if_needed()
     }
@@ -664,6 +695,36 @@ mod tests {
     }
 
     #[test]
+    fn repeated_appends_index_segments_and_revalidate_after_external_replacement() {
+        let path = temp_log(&tx_engine::next_tx_id("indexed"));
+        let store = AuditStore::open(path.clone());
+        let mut row = event();
+        store.try_push(row.clone()).unwrap();
+        segments::rotate(&path).unwrap();
+        let archive = segments::archives(&path).unwrap().pop().unwrap().2;
+        let started = std::time::Instant::now();
+        for i in 0..100 {
+            row.tx_id = Some(format!("entry-{i}"));
+            store.try_push(row.clone()).unwrap();
+        }
+        eprintln!("100 indexed durable appends {:?}", started.elapsed());
+        let scanned = store.index.lock().unwrap().rebuilds;
+        assert!(scanned <= 4, "unexpected full scans {scanned}");
+        store.try_push(event()).unwrap();
+        assert_eq!(store.index.lock().unwrap().rebuilds, scanned);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 100);
+        let original = fs::read(&archive).unwrap();
+        let mut damaged = original.clone();
+        damaged[0] = b'?';
+        fs::write(&archive, damaged).unwrap();
+        assert!(store.try_push(row.clone()).is_err());
+        fs::write(&archive, original).unwrap();
+        store.try_push(row).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 100);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     #[ignore = "child process of audit_replay_across_processes"]
     fn child_persist_audit() {
         struct ExitAfterSync(AuditStore);
@@ -722,6 +783,7 @@ mod tests {
         let rotating = AuditStore {
             log_path: path.clone(),
             rotate_bytes: 1,
+            index: Default::default(),
         };
         for i in 0..2 {
             let mut filler = event();
@@ -897,6 +959,7 @@ mod tests {
         let rotating = AuditStore {
             log_path: path.clone(),
             rotate_bytes: 1,
+            index: Default::default(),
         };
         assert_eq!(rotating.clear().unwrap(), 0);
         for i in 0..3 {

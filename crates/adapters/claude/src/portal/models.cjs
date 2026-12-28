@@ -20,7 +20,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   const issued = new WeakMap();
   const published = new WeakMap();
   const keyId = key => require("node:crypto").createHash("sha256").update(key).digest("hex");
-  const usesHandbackOverride = route => family(route?.model.name) === "gpt";
+  const usesHandbackOverride = route => route?.kind === "gpt";
   // Keep the schema as data. Mask comments, template literals and quoted
   // descriptions so example code inside them cannot declare capabilities.
   if (typeof schema === "string") {
@@ -106,7 +106,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     }
     if (has1m && limit && kind === "claude") model.supports1m = limit >= 1000000;
     const limitedEffort = kind !== "claude" && (row.thinking===false || row.declaredEfforts || row.efforts.length>0);
-    return {model, limit, key:row.key, limitedEffort};
+    return {model, kind, limit, key:row.key, limitedEffort};
   }
   async function groups(input, trusted) {
     const primary = active?.primary;
@@ -243,8 +243,9 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     } catch { /* preserve native discovery on failure */ }
   }
   function allows(id) {
-    if (!family(id) || family(id) === "claude") return false;
-    if (active) return active.routes.has(id);
+    const kind = active ? active.routes.get(id)?.kind : family(id);
+    if (!kind || kind === "claude") return false;
+    if (active) return true;
     const saved=profile()?.inferenceModels;
     return Array.isArray(saved) && saved.some(m=>m?.name===id);
   }
@@ -255,7 +256,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     if (!active || start?.permissionModeSource !== "auto_default" ||
         start.permissionModeFromSettings || start.permissionModeFromParent) return false;
     const id = bare(start.model || active.models[0]?.name);
-    return active.routes.has(id) && family(id) === "gpt";
+    return active.routes.get(id)?.kind === "gpt";
   }
   function target(id) {
     const route=active.routes.get(id);
@@ -280,7 +281,7 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
     for (const field of fields) env[field] = route.key;
     // Let the SDK deliver the child result directly. The separate handback
     // can leave the GPT parent waiting after the child has already finished.
-    if (family(route.model.name) === "gpt") env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK ??= "1";
+    if (usesHandbackOverride(route)) env.CLAUDE_CODE_DISABLE_SUBAGENT_HANDBACK ??= "1";
     if (route.key!==active.primary && env.ANTHROPIC_CUSTOM_HEADERS!=null) {
       if (typeof env.ANTHROPIC_CUSTOM_HEADERS!=="string")
         throw Error("无法确认自定义请求头中的密钥分组。");

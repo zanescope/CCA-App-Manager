@@ -390,7 +390,9 @@ pub(crate) fn inspect_config_health_with_preloaded_tail(
                     break;
                 }
                 let path = entry.path();
-                if !path.is_dir() {
+                if !entry.file_type().is_ok_and(|m| m.is_dir())
+                    || fs_guard::is_symlink_or_reparse(&path).unwrap_or(true)
+                {
                     continue;
                 }
                 let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -399,7 +401,25 @@ pub(crate) fn inspect_config_health_with_preloaded_tail(
                 if dir_name.starts_with('.')
                     || matches!(
                         dir_name,
-                        "codex-locale" | "codex-plugins" | "i18n-packs" | "native-products"
+                        "codex-locale"
+                            | "codex-plugins"
+                            | "i18n-packs"
+                            | "native-products"
+                            | "client-compatibility"
+                            | "codex-native-mcp"
+                            | "custom-packs"
+                            | "deep-clean-recovery"
+                            | "downloads"
+                            | "flavors"
+                            | "import-staging"
+                            | "installation-health"
+                            | "linux-vault"
+                            | "protocol-backups"
+                            | "shared-user-path-resource"
+                            | "shortcut-backups"
+                            | "scan-cache"
+                            | "portal-probe-schedule"
+                            | "connection-return-journals"
                     )
                     || visited_state_dirs.contains(dir_name)
                 {
@@ -463,6 +483,48 @@ mod tests {
     use crate::audit_store::AuditStore;
     use crate::path_guard::PathGuard;
     use tx_engine::SharedStateRoot;
+
+    #[test]
+    fn services_do_not_hide_old_installation_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let base = dir.join("shared");
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.clone()),
+            PathGuard::empty(),
+            AuditStore::open(dir.join("audit.jsonl")),
+            crate::default_flavor_id(),
+        );
+        let marker = |name: &str| {
+            let root = base.join(name);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("portable-staging.json"), b"{}").unwrap();
+        };
+        for service in [
+            "custom-packs",
+            "linux-vault",
+            "portal-probe-schedule",
+            "scan-cache",
+            "client-compatibility",
+            "flavors",
+        ] {
+            marker(service);
+        }
+        assert_eq!(
+            inspect_config_health(&coord).status,
+            ConfigHealthStatus::Healthy
+        );
+        marker("legacy-installation");
+        assert_eq!(
+            inspect_config_health(&coord).status,
+            ConfigHealthStatus::Degraded
+        );
+        assert_eq!(
+            fs::read(base.join("legacy-installation/portable-staging.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!dir.join("audit.jsonl").exists());
+    }
 
     #[test]
     fn config_health_detects_corrupt_registries_and_backups_without_overwriting_them() {

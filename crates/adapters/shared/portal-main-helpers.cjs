@@ -880,7 +880,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
 
   // Presentation only. Compute a tier from the visible catalog after
   // protocol filtering and credential resolution. Never sort the route map.
-  function modelSections(rows,client) {
+  const productLines = new Map();
+  function productIndex(client) {
+    if (productLines.has(client)) return productLines.get(client);
     const vendors={
       codex:["gpt","claude","gemini"],claude:["claude","gpt","gemini"],
       antigravity:["gemini","claude","gpt"],
@@ -888,7 +890,16 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
     const series={claude:["fable","opus","sonnet","haiku"],
       gpt:["astra","sol","terra","luna","codex","pro","mini","nano"],
       gemini:["neon","carbon","helium","hydrogen","pro","flash","flash-lite"]};
+    const ranks=new Map(vendors.map((vendor,i)=>[vendor,{
+      vendor:i,lines:new Map(series[vendor].map((line,rank)=>[line,rank])),
+    }]));
     const natural=new Intl.Collator("en",{numeric:true,sensitivity:"base"});
+    const index={ranks,natural};
+    productLines.set(client,index);
+    return index;
+  }
+  function modelSections(rows,client) {
+    const {ranks,natural}=productIndex(client);
     const entries=rows.map((row,index)=>{
       const raw=String(row.id || "").toLowerCase();
       const bare=raw.replace(/\[1m\]$/,"");
@@ -896,11 +907,11 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
       const name=id.replace(/-20\d\d-?\d\d-?\d\d$/,"");
       const date=id.slice(name.length).replaceAll("-","");
       const match=/^(?:claude-(fable|opus|sonnet|haiku)-|(gpt|gemini)-)(\d+(?:[.-]\d+)*)(?:-(.+))?$/.exec(name);
-      if (!match) return {row,index,vendor:vendors.length,old:true};
+      if (!match) return {row,index,vendor:ranks.size,old:true};
       const brand=match[1]?"claude":match[2], line=match[1] || match[4] || "";
-      const rank=series[brand].indexOf(line);
-      return {row,index,vendor:vendors.indexOf(brand),brand,line,name,date,
-        rank:rank<0?series[brand].length:rank,version:match[3].split(/[.-]/).map(Number),
+      const {vendor,lines}=ranks.get(brand);
+      return {row,index,vendor,brand,line,name,date,
+        rank:lines.get(line) ?? lines.size,version:match[3].split(/[.-]/).map(Number),
         variant:bare!==raw || !!(match[1] && match[4]),old:row.disabled || row.section==="deprecated"};
     });
     entries.sort((a,b)=>{

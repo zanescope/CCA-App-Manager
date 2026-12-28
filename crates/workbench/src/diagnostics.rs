@@ -28,42 +28,6 @@ pub const MAX_AUDIT_TAIL_BYTES: usize = 16 * 1024;
 const MAX_DIAGNOSTIC_AUDIT_EVENTS: usize = 60;
 const MAX_DIAGNOSTIC_ROOTS: usize = 32;
 
-const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
-    "scan",
-    "backup",
-    "backup_gc_planned",
-    "backup_gc",
-    "localize",
-    "restore",
-    "portable-clone",
-    "launch-portable",
-    "resolve-locale-conflict",
-    "verify-models",
-    "verify-evidence",
-    "app-install",
-    "app-update",
-    "app-uninstall",
-    "cli-install",
-    "cli-update",
-    "native-app-install",
-    "uninstall-locale-revert",
-    "crash-recovery-rollback",
-    "crash-recovery-finalize",
-    "manual-resolution",
-    "localize-refused",
-    "restore-refused",
-    "backup-refused",
-    "i18n-pack-sync",
-    "i18n-pack-clear",
-    "claude-portal-install",
-    "claude-portal-remove",
-    "antigravity-portal-install",
-    "antigravity-portal-remove",
-    "statusline-install",
-    "statusline-remove",
-    "codex-native-mcp-install",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticRootSummary {
@@ -151,8 +115,15 @@ pub fn scrub_diagnostics_text(input: &str) -> String {
 }
 
 fn sanitize_action_token(action: &str) -> String {
-    if ALLOWED_AUDIT_ACTIONS.contains(&action) {
-        action.to_string()
+    static LABELS: std::sync::LazyLock<std::collections::BTreeMap<&str, &str>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("audit_actions.json")).expect("checked action labels")
+        });
+    let action = action
+        .strip_prefix("claude-claude-portal-")
+        .map_or_else(|| action.to_owned(), |tail| format!("claude-portal-{tail}"));
+    if LABELS.contains_key(action.as_str()) {
+        action
     } else {
         "other".to_string()
     }
@@ -161,7 +132,7 @@ fn sanitize_action_token(action: &str) -> String {
 fn sanitize_app_token(app: &str) -> String {
     match app {
         "codex" | "claude" | "claude-code" | "antigravity" | "i18n-packs" | "verifier"
-        | "system" => app.to_string(),
+        | "system" | "manager" | "catalog" | "connections" | "codex-cli" => app.to_string(),
         _ => "other".to_string(),
     }
 }
@@ -647,4 +618,23 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+}
+
+#[test]
+fn diagnostics_only_allow_known_ledger_tokens() {
+    for id in [
+        "codex-store-upgrade",
+        "deep_clean_execute",
+        "backup_gc_planned",
+        "launch_manager_installer",
+        "switch",
+        "download_catalog_artifact",
+    ] {
+        assert_eq!(sanitize_action_token(id), id);
+    }
+    assert_eq!(
+        sanitize_action_token("claude-claude-portal-install"),
+        "claude-portal-install"
+    );
+    assert_eq!(sanitize_action_token("claude-unknown"), "other");
 }
