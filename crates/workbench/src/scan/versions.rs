@@ -536,58 +536,101 @@ pub(super) fn inventory(
     registered: &[RegisteredPortableEntry],
     clients: &[Client<'_>],
 ) -> Vec<ClientVersionInfo> {
-    let mut rows = Vec::new();
-    for client in clients {
-        let app = client.app.as_str();
-        let active = client.active.map(Path::new).map(normalized_scan_path_key);
-        let mut seen = HashSet::new();
-        let options = client.options;
-        for (path, read_only) in roots
-            .iter()
-            .filter(|r| r.app == app)
-            .map(|r| (r.path.as_path(), r.read_only))
-            .chain(
-                options
-                    .iter()
-                    .map(|o| (Path::new(&o.install_root), o.install_kind == "msix-store")),
-            )
-        {
-            let key = normalized_scan_path_key(path);
-            if !seen.insert(key.clone()) {
-                continue;
+    // Only these three display inventories are independent. Joining in
+    // input order preserves the selected copy and the public row order.
+    if clients.len() == 3 {
+        return std::thread::scope(|scope| {
+            let workers = clients
+                .iter()
+                .map(|client| {
+                    scope.spawn(move || {
+                        inventory_for_client(owner, roots, targets, registered, client)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut rows = Vec::new();
+            for worker in workers {
+                rows.extend(
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
             }
-            let matches = |p: &Path| normalized_scan_path_key(p) == key;
-            let option = options.iter().find(|o| matches(Path::new(&o.install_root)));
-            let selected = active.as_ref() == Some(&key);
-            let kind = if selected {
-                client.kind
-            } else if let Some(o) = option {
-                o.install_kind.as_str()
-            } else if read_only {
-                "msix-store"
-            } else {
-                "portable"
-            };
-            let target = targets
+            rows
+        });
+    }
+    clients
+        .iter()
+        .flat_map(|client| inventory_for_client(owner, roots, targets, registered, client))
+        .collect()
+}
+
+fn inventory_for_client(
+    owner: &OperationCoordinator,
+    roots: &[DetectedRoot],
+    targets: &[InstallTargetFiles],
+    registered: &[RegisteredPortableEntry],
+    client: &Client<'_>,
+) -> Vec<ClientVersionInfo> {
+    // Scope keys to one scan. The same path is often present in the
+    // active selection, the option list, the targets and the registry.
+    // Never reuse this comparison key for permissions or file proofs.
+    let mut keys = std::collections::HashMap::<std::ffi::OsString, String>::new();
+    let mut normalize = |p: &Path| {
+        keys.entry(p.as_os_str().to_owned())
+            .or_insert_with(|| normalized_scan_path_key(p))
+            .clone()
+    };
+    let mut rows = Vec::new();
+    let app = client.app.as_str();
+    let active = client.active.map(Path::new).map(&mut normalize);
+    let mut seen = HashSet::new();
+    let options = client.options;
+    for (path, read_only) in roots
+        .iter()
+        .filter(|r| r.app == app)
+        .map(|r| (r.path.as_path(), r.read_only))
+        .chain(
+            options
                 .iter()
-                .find(|t| t.app == app && matches(&t.install_root));
-            let registration = registered
-                .iter()
-                .rev()
-                .find(|entry| entry.app == app && matches(Path::new(&entry.install_root)));
-            rows.push(
-                Candidate {
-                    app: client.app,
-                    path,
-                    kind,
-                    option,
-                    target,
-                    registration,
-                    active: selected,
-                }
-                .version(owner),
-            );
+                .map(|o| (Path::new(&o.install_root), o.install_kind == "msix-store")),
+        )
+    {
+        let key = normalize(path);
+        if !seen.insert(key.clone()) {
+            continue;
         }
+        let mut matches = |p: &Path| normalize(p) == key;
+        let option = options.iter().find(|o| matches(Path::new(&o.install_root)));
+        let selected = active.as_ref() == Some(&key);
+        let kind = if selected {
+            client.kind
+        } else if let Some(o) = option {
+            o.install_kind.as_str()
+        } else if read_only {
+            "msix-store"
+        } else {
+            "portable"
+        };
+        let target = targets
+            .iter()
+            .find(|t| t.app == app && matches(&t.install_root));
+        let registration = registered
+            .iter()
+            .rev()
+            .find(|entry| entry.app == app && matches(Path::new(&entry.install_root)));
+        rows.push(
+            Candidate {
+                app: client.app,
+                path,
+                kind,
+                option,
+                target,
+                registration,
+                active: selected,
+            }
+            .version(owner),
+        );
     }
     rows
 }
