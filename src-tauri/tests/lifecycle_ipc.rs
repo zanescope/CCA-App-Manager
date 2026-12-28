@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+use asar_core::fixture::{
+    build_synthetic_electron_exe, build_synthetic_host_pe, AsarFixtureBuilder,
+};
 use cca_app_manager_lib::audit_store::AuditStore;
 use cca_app_manager_lib::coordinator::{
     CodexArchiveInstallResult, OperationCoordinator, RelocalizeHandoffStatus,
@@ -50,7 +52,7 @@ fn make_codex_zip(out_zip: &Path, version: &str) {
         .add_text("dist/main.js", CODEX_JS);
     let header_sha = builder.write_to_disk(&asar_path).unwrap();
     let asar_bytes = fs::read(&asar_path).unwrap();
-    let exe_bytes = build_synthetic_electron_exe(&[("app.asar", &header_sha)]);
+    let exe_bytes = build_synthetic_host_pe(&[("app.asar", &header_sha)]);
     let _ = fs::remove_dir_all(&stage);
 
     let mut files = BTreeMap::new();
@@ -141,6 +143,28 @@ fn desktop_ipc_exercises_codex_archive_install_managed_list_and_tiered_uninstall
             .deserialize()
             .unwrap();
     assert!(empty_list.is_empty());
+
+    // A valid ASAR integrity marker alone is not a CPU identity. Keep
+    // the original marker-only fixture as an explicit refusal case.
+    let unknown = downloads.join("unidentified.zip");
+    let (asar, hash) = AsarFixtureBuilder::new()
+        .with_package_version("codex-desktop", "1.4.0")
+        .add_text("dist/main.js", CODEX_JS)
+        .build_bytes()
+        .unwrap();
+    let files = BTreeMap::from([
+        ("resources/app.asar".to_owned(), asar),
+        (
+            "Codex.exe".to_owned(),
+            build_synthetic_electron_exe(&[("app.asar", &hash)]),
+        ),
+    ]);
+    fs::write(&unknown, build_zip_from_files(&files).unwrap()).unwrap();
+    let rejected=invoke("import_local_codex_archive",serde_json::json!({
+        "archivePath":unknown,"destRoot":dest,"autoRelocalize":true,"acceptUnverifiedUpgrade":false,
+    })).unwrap_err();
+    assert_eq!(rejected["code"], "integrity_mismatch");
+    assert!(!dest.exists());
 
     // 2. Import local Codex archive & auto-localize via IPC
     let installed: CodexArchiveInstallResult = invoke(
@@ -364,7 +388,7 @@ fn make_codex_zip_custom(out_zip: &Path, version: &str, extra_comment: &str, nes
         .add_text("dist/main.js", &main_js);
     let header_sha = builder.write_to_disk(&asar_path).unwrap();
     let asar_bytes = fs::read(&asar_path).unwrap();
-    let exe_bytes = build_synthetic_electron_exe(&[("app.asar", &header_sha)]);
+    let exe_bytes = build_synthetic_host_pe(&[("app.asar", &header_sha)]);
     let _ = fs::remove_dir_all(&stage);
 
     let mut files = BTreeMap::new();
