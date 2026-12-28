@@ -9,6 +9,7 @@ const levels: Record<string, string> = {
   unsupported: "未通过预探测",
   blocked: "受兼容规则限制",
   unavailable: "词库待确认",
+  legacy: "旧版侧栏待核验",
 };
 
 export function ProbeStatus({ result, restore }: {

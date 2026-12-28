@@ -417,8 +417,22 @@ fn claude_portal_config(
     })
 }
 
-#[tauri::command(async)]
-pub fn inspect_config_plugin(
+#[tauri::command]
+pub async fn inspect_config_plugin<R: tauri::Runtime>(
+    client: PortalClient,
+    asar_path: String,
+    webview: tauri::Webview<R>,
+) -> IpcResult<workbench::ConfigPluginAction> {
+    use tauri::Manager;
+    let handle = webview.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_config_plugin_blocking(client, asar_path, handle.state(), handle.state())
+    })
+    .await
+    .map_err(|_| WorkbenchError::precondition("配置插件检查任务未完成。"))?
+}
+
+fn inspect_config_plugin_blocking(
     client: PortalClient,
     asar_path: String,
     state: State<'_, AppState>,

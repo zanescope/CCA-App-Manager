@@ -171,6 +171,7 @@ struct ProbeReport {
     plugin: Option<Probe>,
     language_failed: bool,
     skipped: Vec<String>,
+    plugin_skipped: Vec<String>,
 }
 
 struct Review<'a> {
@@ -317,7 +318,7 @@ fn summarize_skips(skipped: &[String]) -> Vec<String> {
 pub(super) struct RunState {
     expiry: Option<ExpiryProof>,
     versions: HashMap<TargetApp, (String, Option<String>)>,
-    probes: HashMap<TargetApp, (String, ProbeReport)>,
+    probes: HashMap<(TargetApp, String), (String, ProbeReport, Instant)>,
     retry: HashMap<TargetApp, (String, Instant)>,
 }
 
@@ -492,8 +493,14 @@ impl RunState {
         } else {
             None
         };
+        let cache_key = (app, root_id.clone());
         let projected = if let Some(inputs) = inputs.as_ref() {
-            if let Some((_, report)) = self.probes.get(&app).filter(|(key, _)| key == &stamp) {
+            if let Some((_, report, used)) = self
+                .probes
+                .get_mut(&cache_key)
+                .filter(|(key, _, _)| key == &stamp)
+            {
+                *used = Instant::now();
                 report.clone()
             } else {
                 let mut report = ProbeReport::default();
@@ -522,7 +529,7 @@ impl RunState {
                         .transpose();
                     if let Ok(skips) = plan {
                         if native_ok {
-                            report.skipped.extend(skips.unwrap_or_default());
+                            report.plugin_skipped = summarize_skips(&skips.unwrap_or_default());
                             report.plugin = live.map(|mut result| {
                                 result.outdated |= result.installed && stale_module;
                                 result
@@ -530,11 +537,27 @@ impl RunState {
                         }
                     }
                 }
-                self.probes.insert(app, (stamp.clone(), report.clone()));
+                // A second installation must not evict the first. Keep only
+                // one generation per physical copy and bound retired roots.
+                const MAX_PROBES: usize = 12;
+                if self.probes.len() >= MAX_PROBES && !self.probes.contains_key(&cache_key) {
+                    if let Some(oldest) = self
+                        .probes
+                        .iter()
+                        .min_by_key(|(_, (_, _, used))| *used)
+                        .map(|(key, _)| key.clone())
+                    {
+                        self.probes.remove(&oldest);
+                    }
+                }
+                self.probes.insert(
+                    cache_key.clone(),
+                    (stamp.clone(), report.clone(), Instant::now()),
+                );
                 report
             }
         } else {
-            self.probes.remove(&app);
+            self.probes.remove(&cache_key);
             ProbeReport {
                 language_failed: policy.localization,
                 ..Default::default()
@@ -591,18 +614,23 @@ impl RunState {
         } else if !policy.localization || (enabled && !policy.plugin) {
             status.message = Some(policy.blocked_message().into());
         } else if enabled && probe.is_none() && !legacy_codex {
-            status.message = Some("无法唯一识别插件入口，请保留原文件并等待适配。".into());
+            status.message = Some("配置插件未通过预探测，已暂停插件安装。".into());
+        } else if !projected.plugin_skipped.is_empty() {
+            status.message = Some(format!(
+                "配置插件已跳过{}",
+                projected.plugin_skipped.join("、")
+            ));
         }
         let unsupported = projected.language_failed;
         let skipped = summarize_skips(&projected.skipped);
         status.probe_level = Some(
-            if status.match_kind == "blocked" {
+            if !policy.localization {
                 "blocked"
-            } else if unsupported
-                || (probe.is_none() && (!policy.localization || (enabled && policy.plugin)))
-            {
+            } else if legacy_codex && unsupported && host.is_ok() {
+                "legacy"
+            } else if unsupported {
                 "unsupported"
-            } else if policy.localization && pack.is_none() {
+            } else if pack.is_none() {
                 "unavailable"
             } else if !skipped.is_empty() {
                 "L2"
@@ -960,7 +988,7 @@ impl RunState {
             self.retry.remove(&app);
         }
         if changed {
-            self.probes.remove(&app);
+            self.probes.remove(&cache_key);
             if let Some(receipt) = handoff {
                 // A veto can suppress one request entirely. The missing
                 // layer still belongs to the original approved installation.

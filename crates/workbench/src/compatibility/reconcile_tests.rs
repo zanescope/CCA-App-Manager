@@ -810,6 +810,7 @@ fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_depl
         let feed = CompatibilityFeed::default();
         assert!(adapter_codex::account_portal::probe_plugin(&archive).is_err());
         assert_eq!(inspect(&feed, false).plugin, "damaged");
+        assert_eq!(inspect(&feed, false).probe_level.as_deref(), Some("legacy"));
         assert!(!key.exists());
         preferences::update(&key, |intent: &mut Intent| {
             intent.plugin = Some(Plugin {
@@ -1666,7 +1667,12 @@ fn probe_cache_changes_with_unpacked_bytes_and_channel_freshness() {
         assert!(!f.inspect("2.38.0", false).0);
         f.state
             .probes
-            .get(&TargetApp::Antigravity)
+            .get(&(
+                TargetApp::Antigravity,
+                tx_engine::canonical_install_root_id(&f.target.install_root)
+                    .unwrap()
+                    .1,
+            ))
             .unwrap()
             .0
             .clone()
@@ -2215,4 +2221,133 @@ fn dependency_inventory_cannot_downgrade_an_untouched_script_or_leak_its_name() 
     for item in ["模型选择（存在编译字节码）", "部分界面译文", "用量菜单"] {
         assert!(labels.iter().any(|s| s == item));
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn agy_review_plugin_failure_does_not_change_language_level_or_allow_install() {
+    let mut f = Fixture::fresh();
+    let input = fs::read(&f.target.primary_asar).unwrap();
+    let mut spec = asar_core::AsarPatchSpec::new();
+    spec.replace(
+        "dist/languageServer.js",
+        b"export const newer = true;".to_vec(),
+    );
+    fs::write(
+        &f.target.primary_asar,
+        asar_core::patch_asar_with_spec(input, &spec).unwrap().bytes,
+    )
+    .unwrap();
+    let (changed, status) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(status.localization, "available");
+    assert_eq!(status.plugin, "unsupported");
+    assert_eq!(status.probe_level.as_deref(), Some("L1"));
+}
+
+#[test]
+fn agy_review_cache_keeps_distinct_physical_installs() {
+    let mut a = Fixture::fresh();
+    let mut b = Fixture::fresh();
+    a.inspect("2.38.0", false);
+    std::mem::swap(&mut a.state, &mut b.state);
+    b.inspect("2.38.0", false);
+    assert_eq!(b.state.probes.len(), 2);
+    let id = tx_engine::canonical_install_root_id(&a.target.install_root)
+        .unwrap()
+        .1;
+    let key = (TargetApp::Antigravity, id);
+    let stamp = b.state.probes[&key].0.clone();
+    std::mem::swap(&mut a.state, &mut b.state);
+    a.inspect("2.38.0", false);
+    assert_eq!(a.state.probes.len(), 2);
+    assert_eq!(a.state.probes[&key].0, stamp);
+    a.upgrade("2.40.0");
+    a.inspect("2.40.0", false);
+    assert_ne!(a.state.probes[&key].0, stamp);
+}
+
+#[test]
+fn agy_review_cross_archive_csp_blocks_before_backup_or_publication() {
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("Claude");
+    fs::create_dir_all(root.join("resources")).unwrap();
+    let primary = root.join("resources/app.asar");
+    let secondary = root.join("resources/ion-dist.asar");
+    let exe = root.join("Claude.exe");
+    let body = "const locales=['en-US','de-DE'];";
+    let digest = STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, body.as_bytes()));
+    let app = AsarFixtureBuilder::new()
+        .with_package_version("claude", "88.0.0")
+        .add_text(
+            "headers.cjs",
+            format!("headers('Content-Security-Policy', \"script-src 'sha256-{digest}'\");"),
+        )
+        .write_to_disk(&primary)
+        .unwrap();
+    let ion = AsarFixtureBuilder::new()
+        .add_text("index.html", format!("<script>{body}</script>"))
+        .write_to_disk(&secondary)
+        .unwrap();
+    fs::write(
+        &exe,
+        build_synthetic_electron_exe(&[("app.asar", &app), ("ion-dist.asar", &ion)]),
+    )
+    .unwrap();
+    let target = InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root.clone(),
+        primary_asar: primary,
+        secondary_asar: Some(secondary),
+        exe_path: Some(exe),
+        explicit_app_version: None,
+    };
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("state")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    );
+    let mut spec = asar_core::AsarPatchSpec::new();
+    spec.replace(
+        "index.html",
+        format!("<script>{}</script>", body.replace("de-DE", "zh-HK")).into_bytes(),
+    );
+    let before = asar_core::fixture::snapshot_dir_sha256(&root, false).unwrap();
+    let baseline = coord.inspect_baseline(&target, &Signed).unwrap();
+    let inputs = probe::Inputs::read(&coord, &target, &baseline).unwrap();
+    let pack = i18n_pack::builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+    let err = inputs
+        .probe_localization(&pack, BrandTitleMode::English)
+        .err()
+        .unwrap();
+    assert!(err.message.contains("完整性"), "{err:?}");
+    let result = coord.execute_guarded_patch(
+        &target,
+        &asar_core::AsarPatchSpec::new(),
+        Some(&spec),
+        &[],
+        &tx_engine::next_tx_id("review"),
+        "fixture",
+        &Signed,
+        &Processes(false),
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        asar_core::fixture::snapshot_dir_sha256(&root, false).unwrap(),
+        before
+    );
+    assert!(coord
+        .inspect_baseline(&target, &Signed)
+        .unwrap()
+        .active_backup
+        .is_none());
 }
