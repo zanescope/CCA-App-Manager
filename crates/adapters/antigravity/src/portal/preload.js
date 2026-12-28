@@ -220,9 +220,9 @@
       const aria = (el.getAttribute('aria-label') || '').trim();
       const title = (el.getAttribute('title') || '').trim();
       const matchesLabel =
-        /^(?:Settings|设置)$/i.test(txt) ||
-        /^(?:Settings|设置)$/i.test(aria) ||
-        /^(?:Settings|设置)$/i.test(title);
+        /^(?:Settings|设置|設定|設置)$/i.test(txt) ||
+        /^(?:Settings|设置|設定|設置)$/i.test(aria) ||
+        /^(?:Settings|设置|設定|設置)$/i.test(title);
       if (!matchesLabel) continue;
       if (!helpers.isElementVisible(el)) continue;
       const rect = el.getBoundingClientRect();

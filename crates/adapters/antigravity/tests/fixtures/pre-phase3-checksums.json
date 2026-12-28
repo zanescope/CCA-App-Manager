@@ -1,0 +1,242 @@
+{
+  "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396": {
+    "cn": {
+      "archive": "a9116babcf908b0291b669681ecbb1dbc5517a2331d8506049a84d4cd8e7d178",
+      "header": "f7dfd8a016198743b8c38da8490f28e8f6f3047997673a35407abefa212569c4",
+      "scripts": {
+        "dist/cablev2.js": "a9900249681f6737dfc38e345405cecb7f03ffeb6b11bd429fa1821fc812b7be",
+        "dist/computer/desktopTrayController.js": "94598dbf27804b3ed47474fe423eb3918c7fcc6344f1390a71f4d1f0845a409d",
+        "dist/deviceChooser.js": "0e76a9a9d44351ae331d30248e454f5ada6ec15638d9f895477b3174727a187b",
+        "dist/ipcHandlers.js": "6746b3cbb68e056ff9e4688cba34b184e8feb74c6b72d545a2d453fb295b1036",
+        "dist/main.js": "9b2f0815d390e78998262b99527fd65bdf6f42cc3f37a83847688665f079ffb3",
+        "dist/menu.js": "17bcf2ad5b8cef2fa72e4a1c2d1170f7eb5551053bf87f09057a53a1347dd208",
+        "dist/preload.js": "a37366bc21ee31535a201201f389b3d9d21586d3dd931f1fc9e58e304be7be7f",
+        "dist/remote/remoteManager.js": "9a307bab9dfa86b73051c96f057cb9c3acb13fc9263a8bf4729e3884c18970d7",
+        "dist/updater.js": "ce6e66e5363483a24ed71ae29de7d14d9a610e6e5b0494ed18c075826e5fecc3",
+        "dist/webauthn.js": "cc5eae25eca291aebaea00c2f9d99b83e26e252ff60b385e752a11d3187d9aa8",
+        "dist/webviewPopupSecurity.js": "e38c083870857b7f77828da0d769e1b8a0d363521427355ac7c435c7c2e5e2dc"
+      }
+    },
+    "header": "b4e59d97dd322015f7ee003631bd46b2c50601186b964430dcd46a26eee19e77",
+    "hk": {
+      "archive": "101558dc38bf17648468f2ed593b7470aebe4d1c3d5f5256043cc4b0ae249ec7",
+      "header": "dcb485f41cfdea0607439de4cbfc17655ff0bfa572a54868ae595a92da6fe247",
+      "scripts": {
+        "dist/cablev2.js": "8f0d8415d9d7cd887c03e86a0f92f94f86482bce1d406d424a283bd2032e7c61",
+        "dist/computer/desktopTrayController.js": "ccd732b99c6caea4d4a7bf9516d1ca54d95183e941c39428de7d992822803a95",
+        "dist/deviceChooser.js": "60ad36a0545ee160ded71cb086c00d181c2c346047cf0b6c0322c5d4e3366354",
+        "dist/ipcHandlers.js": "c7bf05a196feff171e3a57548513cab886699ee9476eb085e6a60250f9e04952",
+        "dist/main.js": "4854ff9b12bcbec023055d9f85e3a5fff9602e234aace260a20869d232f47e7d",
+        "dist/menu.js": "94ef8847872f9a89d21932e3a7b6c806b4097d0c4c7c824f6a5f7fcbce167edf",
+        "dist/preload.js": "0c3572d0a488f82d328c45459095d5c6420a656d76ced016e9b9dbd69bcc530c",
+        "dist/remote/remoteManager.js": "65787602f2ce9402ed126103c94be86dcc0b9138bf2238787716062ad39089e8",
+        "dist/updater.js": "e7c077a45a1bff9e97e40062149ed120c66166470b170527e4cde71a9bdbc465",
+        "dist/webauthn.js": "7438dd8f47dc5a60e1b07e75d288caf24ee8e0d3b7f74205b582a930ea8e85a2",
+        "dist/webviewPopupSecurity.js": "dbb675d8838b919e24663b42058fd00056355e69e6455a225d664ae72e052d94"
+      }
+    },
+    "portal": {
+      "archive": "c05f64745a7adf4763ee7df9d559273b7a426b9406e3417515e0cf53d95df583",
+      "header": "370578a82dfc50b8d6f1ff1d172c3712e0a4865d4f9987d6e63f4fcdf8091179",
+      "scripts": {
+        "dist/cca-ag-portal.cjs": "28ccc31b69d05b8e469dda7ef4d781c0622ad34a8f69e6e642255b8e20565bc6",
+        "dist/languageServer.js": "4674dce102fcc4060ffd123d6acaa1f54478a07c79b765aa8acfc5b80a282bb0",
+        "dist/main.js": "596185540daa051d2a8c4b62a21f0c3d62e1cb39433f19409539e9c49c456958",
+        "dist/preload.js": "4a28fb715acb5c4cb066074d3ec59ac52c72a47ea4e5bd236fda5142c514843b"
+      }
+    },
+    "tw": {
+      "archive": "993ef95fea18fc6b264f9d63025e2905fea1b6d1dbfaf72b713942e9609ef71f",
+      "header": "9f2b1b1dee0bfdfe56e6e7da6d68ff57fdb254ce05e72b0b5b8ac43c47519eb4",
+      "scripts": {
+        "dist/cablev2.js": "09b7524b8cd229132eafa70837009745c86d84d3164c7290fc93b9706eb6d652",
+        "dist/computer/desktopTrayController.js": "cd7dcebd50dae7f99f186b1abf064d2279e9708d1a7d95e11d49dc41775fb638",
+        "dist/deviceChooser.js": "60ad36a0545ee160ded71cb086c00d181c2c346047cf0b6c0322c5d4e3366354",
+        "dist/ipcHandlers.js": "c7bf05a196feff171e3a57548513cab886699ee9476eb085e6a60250f9e04952",
+        "dist/main.js": "4854ff9b12bcbec023055d9f85e3a5fff9602e234aace260a20869d232f47e7d",
+        "dist/menu.js": "026e7d49baee35675ee077d6a083cc46566b707f8bf2634f37892a5b854b5239",
+        "dist/preload.js": "cc8d472099fcc9d9872a198b1d1e511b1ad0722659767d01e357952b1d907123",
+        "dist/remote/remoteManager.js": "ef52f787689a535ba060cbc0f598c38983555c978919a1d2e23bd267fe6886ca",
+        "dist/updater.js": "e7c077a45a1bff9e97e40062149ed120c66166470b170527e4cde71a9bdbc465",
+        "dist/webauthn.js": "45748ac50cfe681f16b96b4c84eee7b7705a2499c46d08f1e9c800300facbc7d",
+        "dist/webviewPopupSecurity.js": "dbb675d8838b919e24663b42058fd00056355e69e6455a225d664ae72e052d94"
+      }
+    },
+    "version": "2.40.0"
+  },
+  "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f": {
+    "cn": {
+      "archive": "d4e70fd5cc7f970b51da3e1c73977ec44dbb10adbc90eee43ea1fa0d6cac2dcd",
+      "header": "792b22fb0478227493c040db07d6a865139d331db77d959ae56fe178abe1ea72",
+      "scripts": {
+        "dist/preload.js": "0ba3e3409eda7d54bafbb9e774fa928bf67f6b373ff7d4962432741e583e8e3d"
+      }
+    },
+    "header": "46821a905622ba47d052f0f236db628fe6001009ea02a60b484a8a7522a68bdd",
+    "hk": {
+      "archive": "3819749ade4bd3a51ade4eb38c97e7be55abc9d304c8301afdba7611d9b6be8c",
+      "header": "139209b654028f9cc414ad234cd211da3fd47c53e58247cc432f529af3695975",
+      "scripts": {
+        "dist/preload.js": "eaf552eebcae74fbc2ce2b60652bf96c0f1df0a089c34c735043d21c5b8bbb0d"
+      }
+    },
+    "portal": {
+      "archive": "c9122d54a14fdc0609f59c7944438475fafac872a50551dd5727444322fd8f73",
+      "header": "4e42896a3a7bb48c5882c51d632ac48dbb686ee93418f3953ed286d6fbd8ec57",
+      "scripts": {
+        "dist/cca-ag-portal.cjs": "28ccc31b69d05b8e469dda7ef4d781c0622ad34a8f69e6e642255b8e20565bc6",
+        "dist/languageServer.js": "9215965ea1287d8335f4e825547c10c47d9d4b0e3823aef7c5482c1c26d3c761",
+        "dist/main.js": "84fd740e53508c58893b61f0cf71cd02512dd4b0c28199f9bc40f246defbb083",
+        "dist/preload.js": "f86b8195e5f3b7c76ef1e40e246a92983f5321237fc7421273ae02b04d3a1f27"
+      }
+    },
+    "tw": {
+      "archive": "4782dd8185fb2556f9022420e117e63d0b94b3617dd3892a6fb5ed236d5e2b72",
+      "header": "1414446cb0595c4ffca67b9643eadf983b24a09408270829add67c81203a0946",
+      "scripts": {
+        "dist/preload.js": "11f53c52dba60617aba9524f7424d174d653a183affe8f0b1101e336f0264cd8"
+      }
+    },
+    "version": "2.43.0"
+  },
+  "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123": {
+    "cn": {
+      "archive": "36180ce6ce57257af215972c00411847d21ef069c1256a2c2ba24a0398b1a4a1",
+      "header": "f7510dab6f2c568378da4247743f0dc240100985cf3dba3bf958e4453120213c",
+      "scripts": {
+        "dist/preload.js": "a37366bc21ee31535a201201f389b3d9d21586d3dd931f1fc9e58e304be7be7f"
+      }
+    },
+    "header": "55edd1f76f58e94d734c6354b74420552eb3636030a95ad9e4cbb6076d74f2b0",
+    "hk": {
+      "archive": "729b6d78abbf970923a89afa8d83300a1728f20286f71fb2ab98a72d14552c93",
+      "header": "fc16adf237dba2d02b49f3685766dfff05c7eb5b39e0171db43c7f0ed249adfe",
+      "scripts": {
+        "dist/preload.js": "0c3572d0a488f82d328c45459095d5c6420a656d76ced016e9b9dbd69bcc530c"
+      }
+    },
+    "portal": {
+      "archive": "2df4a172d5bba8ce0d3f0e47ad92dde4d1190636259aa7b31e1c4388c49a9624",
+      "header": "74c76ccf1669878ab7cd67ac3eb78e4cb571b57d82cfb735c4971136cc9900b1",
+      "scripts": {
+        "dist/cca-ag-portal.cjs": "28ccc31b69d05b8e469dda7ef4d781c0622ad34a8f69e6e642255b8e20565bc6",
+        "dist/languageServer.js": "9215965ea1287d8335f4e825547c10c47d9d4b0e3823aef7c5482c1c26d3c761",
+        "dist/main.js": "16f86d6fbd908254f24dac0f00d3943da46737158e81c80ccda58de7c6d66ba8",
+        "dist/preload.js": "4a28fb715acb5c4cb066074d3ec59ac52c72a47ea4e5bd236fda5142c514843b"
+      }
+    },
+    "tw": {
+      "archive": "11b00c1f43fc9f1326f7ddeae5c0a1b5021d2ad24d3e53783711733751678218",
+      "header": "a997488d1269d2c961ca9eac4af81c8ea4299e67ee0089cac915e0e67c2bcc7a",
+      "scripts": {
+        "dist/preload.js": "cc8d472099fcc9d9872a198b1d1e511b1ad0722659767d01e357952b1d907123"
+      }
+    },
+    "version": "2.41.1"
+  },
+  "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048": {
+    "cn": {
+      "archive": "2ad959a19004befec2fe38c9470206c6cfb4811fb059079be306515bbf811ac5",
+      "header": "4ed109a9300d6bc7baf9690156767bfdc8fee7d6b3af29a5737a02a975e28d5b",
+      "scripts": {
+        "dist/preload.js": "a37366bc21ee31535a201201f389b3d9d21586d3dd931f1fc9e58e304be7be7f"
+      }
+    },
+    "header": "7d06ffb61a7d30cfdf572c22c0d994c8164cc3caf1112a2c9cc6294330717099",
+    "hk": {
+      "archive": "d848c734082945297f3e055a385cd946ce2c93187d081015d0ef1a3cb3ca36ac",
+      "header": "c431d77b93665ef8c7f0aa53b61ba11695cf6006f9d313c3ccba876e472c3406",
+      "scripts": {
+        "dist/preload.js": "0c3572d0a488f82d328c45459095d5c6420a656d76ced016e9b9dbd69bcc530c"
+      }
+    },
+    "portal": {
+      "archive": "cc2237b03772f0bac02aebc2558a5e61a5cec8a487da461d0178a4686cf7f47e",
+      "header": "7133ad1dd9f067ecf8fea0f1a78539665db440eafbc8f5855c98325df6794dea",
+      "scripts": {
+        "dist/cca-ag-portal.cjs": "28ccc31b69d05b8e469dda7ef4d781c0622ad34a8f69e6e642255b8e20565bc6",
+        "dist/languageServer.js": "9215965ea1287d8335f4e825547c10c47d9d4b0e3823aef7c5482c1c26d3c761",
+        "dist/main.js": "16f86d6fbd908254f24dac0f00d3943da46737158e81c80ccda58de7c6d66ba8",
+        "dist/preload.js": "4a28fb715acb5c4cb066074d3ec59ac52c72a47ea4e5bd236fda5142c514843b"
+      }
+    },
+    "tw": {
+      "archive": "d2366803fc5d262fa41d3908a2a40896b41adc024e97d4fa113148eebe2c44af",
+      "header": "3a0b4be3f40add57246bcc7b97913211cabf24dba972daeaf7821dd575105387",
+      "scripts": {
+        "dist/preload.js": "cc8d472099fcc9d9872a198b1d1e511b1ad0722659767d01e357952b1d907123"
+      }
+    },
+    "version": "2.41.3"
+  },
+  "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05": {
+    "cn": {
+      "archive": "4ef5175e2e47db7c8abce2dedb24dcca2e63e2e91ae74135a3dda74569445753",
+      "header": "3bc004ff43eb5b55058f5f8f19b6f64f6a00637b9ae8a7085cc8ef4b7da5b8ff",
+      "scripts": {
+        "dist/preload.js": "77a5a156e9dd89411ac12c56ef2deee20fc6b5ed8bba18a1d48f56d9f15c017b"
+      }
+    },
+    "header": "32761dc3c8fffe169b1dc5b2bc799d9863ae9dc7ef17d1cb86452da50c28349e",
+    "hk": {
+      "archive": "9be7872730933a52f342599e8583293713e580c90f4c20afce6f5996c9d72982",
+      "header": "2c7f44d13b060f7815089bf4f0467842cb5bcbe5bca775b46bf29ea742de59c6",
+      "scripts": {
+        "dist/preload.js": "ca42e871b892f744ec1497a63a9eeea141ed2a972abe2fd57e4388f2eb2d7a9d"
+      }
+    },
+    "portal": {
+      "archive": "0bcc84a679d16bc40aeb7d716ac5032ba89722640eaf52483233f96cad015063",
+      "header": "7207a11e4c632b673f15cd9fc636e8c0f5ba0122b0cb91440546dd3d9a54aac1",
+      "scripts": {
+        "dist/cca-ag-portal.cjs": "28ccc31b69d05b8e469dda7ef4d781c0622ad34a8f69e6e642255b8e20565bc6",
+        "dist/languageServer.js": "9215965ea1287d8335f4e825547c10c47d9d4b0e3823aef7c5482c1c26d3c761",
+        "dist/main.js": "ebfbf6cea6578adcd1825be22d1b30f439c8b2a3e8fb706591d0f1898feebde8",
+        "dist/preload.js": "f49388ab501b35e2601349f0d2c8b82b6cc1a0c9fb411160e2ecdc0e4330e30e"
+      }
+    },
+    "tw": {
+      "archive": "08733bbc4d2113d00286e76e722905822041a2f4ed27f23ecee03457e66428b6",
+      "header": "8c71a36e6e9fddac218252bcef13afbed006240973d49d56d55990bc5d4b7524",
+      "scripts": {
+        "dist/preload.js": "16a4c29df4eaa67b4cf73e658e43f12fd325abed3ef39fec1248ad5cdc8dae35"
+      }
+    },
+    "version": "2.42.0"
+  },
+  "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2": {
+    "cn": {
+      "archive": "6a538b618684df80e69aa9cac9e6e8a22c5f021ab03d9253dfdc733a78e81ed1",
+      "header": "e4c26fa39952260e1b3385537f24ef782c898b240e134094159e59db5b6d0cfe",
+      "scripts": {
+        "dist/preload.js": "0ba3e3409eda7d54bafbb9e774fa928bf67f6b373ff7d4962432741e583e8e3d"
+      }
+    },
+    "header": "da07bdb080ee17fe3ecaadffa35374fe8a93693c35d4795844cb854b2972d37b",
+    "hk": {
+      "archive": "070e1fc5770d928dfef4bd500c11288fc98bd5a2b4c8c4e69640af214ec25baf",
+      "header": "fe604450fd6855e00783ab95dc654a0219657bda7e37b817e5f80597d0605a5e",
+      "scripts": {
+        "dist/preload.js": "eaf552eebcae74fbc2ce2b60652bf96c0f1df0a089c34c735043d21c5b8bbb0d"
+      }
+    },
+    "portal": {
+      "archive": "cde4e9c25b1745e696bc24b324135c7fba603bef874b9e11d749eb696f492bed",
+      "header": "7d1d9e96a96cc4c3b0e50740e5aaa7151daba0a170fa3e66932e57e71c0c114d",
+      "scripts": {
+        "dist/cca-ag-portal.cjs": "28ccc31b69d05b8e469dda7ef4d781c0622ad34a8f69e6e642255b8e20565bc6",
+        "dist/languageServer.js": "9215965ea1287d8335f4e825547c10c47d9d4b0e3823aef7c5482c1c26d3c761",
+        "dist/main.js": "84fd740e53508c58893b61f0cf71cd02512dd4b0c28199f9bc40f246defbb083",
+        "dist/preload.js": "f86b8195e5f3b7c76ef1e40e246a92983f5321237fc7421273ae02b04d3a1f27"
+      }
+    },
+    "tw": {
+      "archive": "703e76028e422372db5ddf217654ed664f333e375090393d22e10163d288069e",
+      "header": "1d91750b72e818439cd7a60707c021ce82576a086834e4fa8131d6bdb7290a56",
+      "scripts": {
+        "dist/preload.js": "11f53c52dba60617aba9524f7424d174d653a183affe8f0b1101e336f0264cd8"
+      }
+    },
+    "version": "2.43.1"
+  }
+}

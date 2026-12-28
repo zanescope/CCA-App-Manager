@@ -21,7 +21,7 @@ const UI_MODULES: &[&str] = &[
     "dist/webauthn.js",
 ];
 
-fn translate_labels(source: &str, dictionary: &BTreeMap<&str, &str>) -> Option<String> {
+fn translate_labels(source: &str, dictionary: &BTreeMap<&str, &str>, esm: bool) -> Option<String> {
     let mut ranges = BTreeMap::new();
     let mut collect = |expr: &Expression<'_>| {
         let Expression::StringLiteral(lit) = expr else {
@@ -38,7 +38,7 @@ fn translate_labels(source: &str, dictionary: &BTreeMap<&str, &str>) -> Option<S
     };
     // Never visit arbitrary strings, role/action IDs, computed keys, template
     // expressions, dynamic paths or user-supplied menu labels.
-    visit_display_properties(source, &mut |key, value| match (key, value) {
+    let valid = visit_display_properties(source, esm, &mut |key, value| match (key, value) {
         ("buttons", Expression::ArrayExpression(arr)) => {
             for e in &arr.elements {
                 if let Some(expr) = e.as_expression() {
@@ -50,12 +50,15 @@ fn translate_labels(source: &str, dictionary: &BTreeMap<&str, &str>) -> Option<S
         ("label" | "title" | "message" | "detail" | "buttonLabel", _) => collect(value),
         _ => (),
     });
-    if ranges.is_empty() {
+    if !valid {
         return None;
     }
     let mut output = source.to_owned();
     for ((start, end), value) in ranges.into_iter().rev() {
         output.replace_range(start..end, &value);
+    }
+    if output != source && !visit_display_properties(&output, esm, &mut |_, _| {}) {
+        return None;
     }
     Some(output)
 }
@@ -65,24 +68,45 @@ pub(super) fn patch_native_menu(
     pack: &LocalizationPack,
     spec: &mut AsarPatchSpec,
     sink: &ReplacementSink<'_>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let dictionary: BTreeMap<_, _> = pack
         .entries
         .iter()
         .map(|e| (e.source.as_str(), e.target.as_str()))
         .collect();
+    let mut skipped = Vec::new();
     for &path in UI_MODULES {
-        if !archive.entry(path).is_some_and(|e| {
-            e.offset.is_some() && !e.unpacked && !e.is_symlink && e.size <= 2 * 1024 * 1024
-        }) {
+        let Some(meta) = archive.entry(path) else {
+            continue;
+        };
+        if meta.offset.is_none() || meta.unpacked || meta.is_symlink || meta.size > 2 * 1024 * 1024
+        {
+            skipped.push(format!("原生菜单 {path} 无法安全读取"));
             continue;
         }
-        let source = archive.read_entry_utf8(path)?;
-        if let Some(result) = translate_labels(&source, &dictionary) {
-            spec.replace_output(path.to_owned(), result.into_bytes(), sink)?;
+        let (Ok(source), Ok(esm)) = (
+            archive.read_entry_utf8(path),
+            crate::esm_entry(archive, path),
+        ) else {
+            skipped.push(format!("原生菜单 {path} 缺少有效源码或模块类型"));
+            continue;
+        };
+        let Some(result) = translate_labels(&source, &dictionary, esm) else {
+            skipped.push(format!("原生菜单 {path} 语法校验未通过"));
+            continue;
+        };
+        if result == source {
+            continue;
         }
+        if archive.entry(&format!("{path}c")).is_some()
+            || archive.entry(&format!("{path}.jsc")).is_some()
+        {
+            skipped.push(format!("原生菜单 {path} 有伴生 .jsc 字节码"));
+            continue;
+        }
+        spec.replace_output(path.to_owned(), result.into_bytes(), sink)?;
     }
-    Ok(())
+    Ok(skipped)
 }
 
 #[cfg(test)]

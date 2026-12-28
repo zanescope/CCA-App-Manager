@@ -22,6 +22,7 @@ pub const CCA_I18N_END: &str = "/* CCA_I18N_END */";
 // sidebar conversation rows, project names, breadcrumbs, code/diff/file viewers, and terminals)
 // to keep user content strictly untouched while translating all application chrome.
 const STANDALONE_APP_CHROME_SELECTORS: &[&str] = &[
+    "body.theme-standalone > #root",
     "body.theme-standalone > #root .agy-shell",
     "body.theme-standalone [data-testid='settings-main-scroller']",
     "body.theme-standalone [data-testid='settings-sidebar']",
@@ -382,12 +383,12 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
       return false;
     }}
 
-    // A document-scoped, non-inheriting size distinguishes a direct light child
-    // from a marker projected through an opaque slot. ResizeObserver reports the change
-    // even when a different JavaScript world attaches a closed root without a
-    // light-DOM mutation. Idle discovery neither inserts nodes nor measures layout.
+    // Compare the flattened parent with the light-DOM parent. A marker
+    // inherited through a closed slot is reset to the registered initial
+    // value. No attribute, style or marker is left on a component's children.
     const projectionProbes = new WeakSet();
     const hostWitnesses = new WeakMap();
+    const witnessRules = new Set();
     let witnessSheet, witnessSize, witnessSlotPrefix;
     let scanProofs = null;
     function installWitnessStyle(host) {{
@@ -399,6 +400,9 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
         witnessSlotPrefix = "cca-projection-" + id + "-";
         witnessSize = "--cca-projection-" + id;
         doc.defaultView.CSS.registerProperty({{ name: witnessSize, syntax: "<length>", inherits: false, initialValue: "0px" }});
+        for (const suffix of ["-0", "-1"]) {{
+          doc.defaultView.CSS.registerProperty({{ name: witnessSize + suffix, syntax: "<length>", inherits: false, initialValue: "0px" }});
+        }}
         const sheet = new doc.defaultView.CSSStyleSheet();
         sheet.replaceSync(':has(>template[slot^="' + witnessSlotPrefix + '"]) {{' + witnessSize + ':1px!important}}');
         witnessSheet = sheet;
@@ -409,61 +413,60 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
         scope.adoptedStyleSheets = [...scope.adoptedStyleSheets, witnessSheet];
       }}
     }}
-    function readPlainWitness(host, witness) {{
-      if (witness.probe.parentNode !== host || host.isConnected === false || host.ownerDocument !== document) return false;
-      try {{
-        // The page can move this host into a different open shadow tree or
-        // replace that tree's adopted sheets without replacing its children.
-        installWitnessStyle(host);
-        const computed = host.ownerDocument.defaultView.getComputedStyle(witness.probe);
-        return computed.width === "1px" && witness.probe.getClientRects().length !== 0;
-      }} catch (_) {{
-        return false;
+    // Alternate the non-inherited property per depth. Existing children
+    // provide a passive check even if another world attaches a closed root
+    // later, with no DOM mutation and with all children manually slotted.
+    function childWitness(host) {{
+      const sample = host.firstElementChild;
+      if (!sample || typeof witnessSheet.insertRule !== "function") return null;
+      const root = host.getRootNode();
+      let depth = 0;
+      for (let p = host.parentElement; p; p = p.parentElement) {{
+        if (++depth > 256) return false;
       }}
+      const prefix = root && root.host ? ":host > *" : ":root";
+      const name = witnessSize + "-" + (depth % 2);
+      const key = prefix + depth;
+      if (!witnessRules.has(key)) {{
+        const selector = prefix + " > *".repeat(depth);
+        witnessSheet.insertRule(selector + "{{" + name + ":1px!important}}");
+        witnessSheet.insertRule(selector + " > *{{" + name + ":inherit!important}}");
+        witnessRules.add(key);
+      }}
+      return host.ownerDocument.defaultView.getComputedStyle(sample).getPropertyValue(name) === "1px";
     }}
 
     function provesPlainHost(host) {{
-      let witness = hostWitnesses.get(host);
-      if (!witness) {{
-        const doc = host.ownerDocument;
-        let probe;
-        try {{
-          installWitnessStyle(host);
-          const nonce = new Uint32Array(4);
-          doc.defaultView.crypto.getRandomValues(nonce);
-          const stamp = nonce.join("-");
-          probe = doc.createElement("template");
-          probe.setAttribute("slot", witnessSlotPrefix + stamp);
-          probe.setAttribute("aria-hidden", "true");
-          probe.style.cssText = "all:initial!important;display:block!important;position:fixed!important;" +
-            "left:0!important;top:0!important;width:var(" + witnessSize + ")!important;height:1px!important;" +
-            "visibility:hidden!important;pointer-events:none!important;contain:strict!important";
-          // Inherit from the actual flat parent. A manually assigned marker inherits
-          // zero from the closed slot, even when the page projects every child.
-          probe.style.setProperty(witnessSize, "inherit", "important");
-          projectionProbes.add(probe);
-          const observer = new ResizeObserver(() => {{
-            if (hostWitnesses.get(host) !== witness) return;
-            const plain = readPlainWitness(host, witness);
-            if (witness.plain !== plain) {{
-              witness.plain = plain;
-              scanSubtree(host);
-            }}
-          }});
-          witness = {{ probe, observer, plain: false }};
-          hostWitnesses.set(host, witness);
-          host.appendChild(probe);
-          observer.observe(probe);
-          witness.plain = readPlainWitness(host, witness);
-          return witness.plain;
-        }} catch (_) {{
-          if (probe && probe.parentNode === host) host.removeChild(probe);
-          return false;
+      const doc = host.ownerDocument;
+      let probe;
+      if (host.isConnected === false || doc !== document) return false;
+      try {{
+        installWitnessStyle(host);
+        const plain = childWitness(host);
+        if (plain !== null) {{
+          hostWitnesses.set(host, plain);
+          return plain;
         }}
+        // A text-only host has no child style to read. Sample once within
+        // this synchronous scan, removing the inert node even on failure.
+        const nonce = new Uint32Array(4);
+        doc.defaultView.crypto.getRandomValues(nonce);
+        probe = doc.createElement("template");
+        probe.setAttribute("slot", witnessSlotPrefix + nonce.join("-"));
+        probe.setAttribute("aria-hidden", "true");
+        probe.style.cssText = "all:initial!important;display:block!important;position:fixed!important;" +
+          "left:0!important;top:0!important;width:var(" + witnessSize + ")!important;height:1px!important;" +
+          "visibility:hidden!important;pointer-events:none!important;contain:strict!important";
+        probe.style.setProperty(witnessSize, "inherit", "important");
+        projectionProbes.add(probe);
+        host.appendChild(probe);
+        const computed = doc.defaultView.getComputedStyle(probe);
+        return computed.width === "1px" && probe.getClientRects().length !== 0;
+      }} catch (_) {{
+        return false;
+      }} finally {{
+        if (probe && probe.parentNode === host) host.removeChild(probe);
       }}
-      // Synchronous custom-element reactions may redistribute siblings before an
-      // observer delivery. The first read in each write pass must see the current tree.
-      return readPlainWitness(host, witness);
     }}
 
     function hasUnverifiableShadowProjection(node, verifiedAppChrome) {{
@@ -849,6 +852,10 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
 
     function inspectHostShadow(el) {{
       if (!el || el.nodeType !== 1) return false;
+      if (hostWitnesses.has(el) && el.firstElementChild) {{
+        const wasPlain = hostWitnesses.get(el);
+        if (provesPlainHost(el) !== wasPlain) scanSubtree(el);
+      }}
       const sr = el.shadowRoot || (closedShadowRoots ? closedShadowRoots.get(el) : null);
       if (!sr) return false;
       const wasTracked = trackedShadowSet ? trackedShadowSet.has(sr) : true;
@@ -1036,16 +1043,6 @@ pub(crate) fn render_antigravity_i18n_runtime_for_shell(
               }}
               sawStructural = true;
             }} else if (rec.addedNodes) {{
-              const witness = hostWitnesses.get(rec.target);
-              if (witness && witness.probe.parentNode !== rec.target) {{
-                witness.observer.disconnect();
-                // Recover after framework reconciliation. A page that removes just
-                // our marker opts this host out until it supplies fresh content.
-                if (Array.from(rec.addedNodes).some(n => !projectionProbes.has(n))) {{
-                  hostWitnesses.delete(rec.target);
-                }}
-                scanSubtree(rec.target);
-              }}
               // Our own structural changes must not wake discovery.
               if (Array.from(rec.addedNodes).every(n => projectionProbes.has(n)) &&
                   Array.from(rec.removedNodes || []).every(n => projectionProbes.has(n))) continue;

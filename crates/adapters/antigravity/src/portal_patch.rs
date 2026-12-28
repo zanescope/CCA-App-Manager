@@ -7,7 +7,7 @@
 //! - Uses dedicated sentinel markers (`CCA_AG_PORTAL_BEGIN` / `CCA_AG_PORTAL_END`) completely
 //!   orthogonal to localization (`CCA_I18N_BEGIN` / `CCA_I18N_END`), so localization and
 //!   portal compose in either order and remove independently.
-//! - Requires `dist/preload.js` and unique structural anchors in `dist/languageServer.js`
+//! - Resolves the primary window preload and requires unique anchors in `dist/languageServer.js`
 //!   and `dist/main.js`.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
@@ -195,8 +195,8 @@ fn startup(source: &str) -> Result<(usize, String, bool)> {
     Ok((pos, binding, bridge))
 }
 
-// Match the actual declaration, including the spread order, not a substring
-// inside a nested function or an unrelated conditional.
+// Allow additional static environment layers while retaining the trusted
+// process/shell ordering. Never move a call or re-evaluate any spread.
 fn environment_declaration(statement: &Statement<'_>) -> Option<usize> {
     let Statement::VariableDeclaration(decl) = statement else {
         return None;
@@ -210,21 +210,41 @@ fn environment_declaration(statement: &Statement<'_>) -> Option<usize> {
     let Expression::ObjectExpression(object) = var.init.as_ref()? else {
         return None;
     };
-    let [ObjectPropertyKind::SpreadProperty(first), ObjectPropertyKind::SpreadProperty(second)] =
-        object.properties.as_slice()
+    let [ObjectPropertyKind::SpreadProperty(first), tail @ ..] = object.properties.as_slice()
     else {
         return None;
     };
     let Expression::StaticMemberExpression(member) = &first.argument else {
         return None;
     };
+    let mut shell = false;
+    for prop in tail {
+        match prop {
+            ObjectPropertyKind::SpreadProperty(spread) => {
+                let Expression::Identifier(binding) = &spread.argument else {
+                    return None;
+                };
+                if binding.name == "loginShellEnv" {
+                    if shell {
+                        return None;
+                    }
+                    shell = true;
+                }
+            }
+            ObjectPropertyKind::ObjectProperty(p)
+                if p.key.as_expression().is_none()
+                    && !p.method
+                    && p.kind == oxc_ast::ast::PropertyKind::Init => {}
+            _ => return None,
+        }
+    }
     (decl.kind == VariableDeclarationKind::Const
         && id.name == "env"
         && !member.optional
         && member.property.name == "env"
         && matches!(&member.object, Expression::Identifier(id) if id.name == "process")
-        && matches!(&second.argument, Expression::Identifier(id) if id.name == "loginShellEnv"))
-    .then_some(decl.span.end as usize)
+        && shell)
+        .then_some(decl.span.end as usize)
 }
 
 // Stock builds create the child process in the executor of a returned
@@ -254,6 +274,39 @@ struct LanguageHooks {
     prepare: usize,
     finish: usize,
     cold_timer: Option<(usize, usize)>,
+    options: String,
+}
+
+// A renamed monitor must prove the semantic argument positions at the
+// actual direct call, not through text found in comments or nested helpers.
+fn forwards_start(statement: &Statement<'_>, names: &[&str]) -> Option<bool> {
+    let expr = match statement {
+        Statement::ReturnStatement(r) => r.argument.as_ref()?,
+        Statement::VariableDeclaration(d) if d.declarations.len() == 1 => {
+            d.declarations[0].init.as_ref()?
+        }
+        Statement::ExpressionStatement(s) => &s.expression,
+        _ => return None,
+    };
+    let expr = match expr {
+        Expression::AwaitExpression(a) => &a.argument,
+        expr => expr,
+    };
+    let Expression::CallExpression(call) = expr else {
+        return None;
+    };
+    if !matches!(&call.callee,Expression::Identifier(id) if id.name=="startLanguageServer") {
+        return None;
+    }
+    if call.arguments.is_empty() {
+        return None;
+    }
+    Some(
+        call.arguments.len() >= 3
+            && call.arguments.iter().take(3).zip(names).all(
+                |(arg, name)| matches!(arg,Argument::Identifier(id) if id.name.as_str()==*name),
+            ),
+    )
 }
 
 fn language_hooks(source: &str) -> Result<LanguageHooks> {
@@ -272,25 +325,39 @@ fn language_hooks(source: &str) -> Result<LanguageHooks> {
     let start = function("startLanguageServer")?;
     let monitor = function("startAndMonitorLanguageServer")?;
     let stop = function("killLanguageServer")?;
+    let body = monitor.body.as_ref().ok_or_else(missing)?;
+    let names = monitor
+        .params
+        .items
+        .iter()
+        .take(3)
+        .map(|arg| match &arg.pattern {
+            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(missing)?;
+    let mut forwarded = body
+        .statements
+        .iter()
+        .filter_map(|s| forwards_start(s, &names))
+        .peekable();
     if !start.r#async
         || start.generator
         || !monitor.r#async
         || monitor.generator
         || stop.generator
-        || monitor.params.rest.is_some()
-        || !monitor
-            .params
-            .items
-            .iter()
-            .map(|arg| match &arg.pattern {
-                BindingPattern::BindingIdentifier(id) => id.name.as_str(),
-                _ => "",
-            })
-            .eq(["port", "csrf", "options"])
+        || names.len() != 3
+        || (names != ["port", "csrf", "options"] && forwarded.peek().is_none())
+        || !forwarded.all(|ok| ok)
     {
         return Err(missing());
     }
-    let body = monitor.body.as_ref().ok_or_else(missing)?;
+    let options = match start.params.items.get(2).map(|arg| &arg.pattern) {
+        Some(BindingPattern::BindingIdentifier(id)) => id.name.to_string(),
+        None => "options".into(),
+        _ => return Err(missing()),
+    };
     let capture = body
         .directives
         .last()
@@ -323,6 +390,7 @@ fn language_hooks(source: &str) -> Result<LanguageHooks> {
         prepare,
         finish: start_body.span.end as usize - 1,
         cold_timer,
+        options,
     })
 }
 
@@ -457,14 +525,13 @@ fn patch_language_server(source: &str) -> Result<String> {
         prepare,
         finish,
         cold_timer,
+        options,
     } = language_hooks(&out)?;
+    let prepare_models = format!("const ccaOptions = typeof {options} === 'object' ? {options} : null; const ccaFinishModels = typeof globalThis.__ccaAgPortalPrepareModels === 'function' ? await globalThis.__ccaAgPortalPrepareModels(ccaOptions?.wsl || ccaOptions?.headless ? undefined : ccaOptions?.hostBridgeUrl) : null; let ccaHandle; try {{ ccaHandle = await (async () => {{");
     let env_hook = "if (typeof globalThis.__ccaAgPortalApplyLsEnv === 'function') { globalThis.__ccaAgPortalApplyLsEnv(env); }";
     let mut hooks = vec![
         // env may be declared inside a synchronous Promise executor.
-        (
-            prepare,
-            "const ccaOptions = typeof options === 'object' ? options : null; const ccaFinishModels = typeof globalThis.__ccaAgPortalPrepareModels === 'function' ? await globalThis.__ccaAgPortalPrepareModels(ccaOptions?.wsl || ccaOptions?.headless ? undefined : ccaOptions?.hostBridgeUrl) : null; let ccaHandle; try { ccaHandle = await (async () => {",
-        ),
+        (prepare, prepare_models.as_str()),
         (
             finish,
             "})(); return ccaHandle; } finally { await ccaFinishModels?.(ccaHandle); }",
@@ -472,7 +539,7 @@ fn patch_language_server(source: &str) -> Result<String> {
         (env, env_hook),
         (
             capture,
-            "globalThis.__ccaAgPortalLastLsArgs = { port, csrf, options };",
+            "globalThis.__ccaAgPortalLastLsArgs = Array.from(arguments);",
         ),
     ];
     if let Some((start, guard)) = cold_timer {
@@ -495,7 +562,7 @@ fn patch_language_server(source: &str) -> Result<String> {
         inject(&mut out, pos, payload);
     }
     out.push_str(&format!(
-        "\n{CCA_AG_PORTAL_BEGIN}\nexports.ccaRestartForRoute = async function ccaRestartForRoute() {{\n  const last = globalThis.__ccaAgPortalLastLsArgs;\n  if (!last) throw new Error('language_server_not_initialized');\n  await killLanguageServer();\n  return startAndMonitorLanguageServer(last.port, last.csrf, last.options);\n}};\n{CCA_AG_PORTAL_END}"
+        "\n{CCA_AG_PORTAL_BEGIN}\nexports.ccaRestartForRoute = async function ccaRestartForRoute() {{\n  const args = globalThis.__ccaAgPortalLastLsArgs;\n  if (!Array.isArray(args)) throw new Error('language_server_not_initialized');\n  await killLanguageServer();\n  return startAndMonitorLanguageServer(...args);\n}};\n{CCA_AG_PORTAL_END}"
     ));
     if parsed_js(&Allocator::default(), &out).is_none() {
         return Err(AntigravityError::PortalAnchorMissing(
@@ -565,6 +632,23 @@ fn patch_main(source: &str, config: &AntigravityPortalConfig) -> Result<String> 
     Ok(clean)
 }
 
+/// The legacy resolver follows every local require, including the injected
+/// helper's dynamic native loading. Only remove the exact hook we can rebuild
+/// at its original startup site. Every upstream statement still participates
+/// in the window proof, even for previously patched applications.
+pub(crate) fn window_proof_source(entry: &str, source: String) -> Result<String> {
+    if entry != MAIN_ENTRY || !source.contains(CCA_AG_PORTAL_BEGIN) {
+        return Ok(source);
+    }
+    let config = installed_config(&source)?;
+    if patch_main(&source, &config)? != source {
+        return Err(AntigravityError::CorruptSentinelBlock(
+            "Antigravity 门户启动代码与安装标记不符。".into(),
+        ));
+    }
+    strip_portal_sentinels(&source)
+}
+
 fn patch_preload(source: &str, config: Option<&AntigravityPortalConfig>) -> Result<String> {
     let clean = strip_portal_sentinels(source)?;
     if !portal_compat::valid_preload(&clean, true) {
@@ -583,6 +667,39 @@ fn patch_preload(source: &str, config: Option<&AntigravityPortalConfig>) -> Resu
     Ok(format!(
         "{clean}\n{CCA_AG_PORTAL_BEGIN}\n{PORTAL_WIDGET_JS}\n{preload}\n{CCA_AG_PORTAL_END}"
     ))
+}
+
+fn patch_resolved_preload(
+    parsed: &ParsedAsar,
+    path: &str,
+    source: &str,
+    config: Option<&AntigravityPortalConfig>,
+) -> Result<String> {
+    let output = patch_preload(source, config)?;
+    if !crate::esm_entry(parsed, path)? {
+        return Ok(output);
+    }
+    let missing = || AntigravityError::PortalAnchorMissing(path.into());
+    let (host, injected) = output.split_once(CCA_AG_PORTAL_BEGIN).ok_or_else(missing)?;
+    if host.contains("__ccaAgPortalElectron") {
+        return Err(missing());
+    }
+    // Adapt only our generated block. Leave the original module, including
+    // its import aliases and directive prologue, byte-for-byte intact.
+    let cjs = "const electron = typeof require === 'function' ? (() => { try { return require('electron'); } catch { return null; } })() : null;";
+    if injected.matches(cjs).count() != 1 {
+        return Err(missing());
+    }
+    let script = injected.replacen(cjs, "const electron = __ccaAgPortalElectron;", 1);
+    let result = format!(
+        "{host}{CCA_AG_PORTAL_BEGIN}\nimport * as __ccaAgPortalElectron from 'electron';{script}"
+    );
+    let allocator = Allocator::default();
+    let checked = oxc_parser::Parser::new(&allocator, &result, oxc_span::SourceType::mjs()).parse();
+    if checked.fatal_error || !checked.diagnostics.is_empty() {
+        return Err(missing());
+    }
+    Ok(result)
 }
 
 fn read_text_entry(parsed: &ParsedAsar, rel: &str) -> Result<String> {
@@ -698,11 +815,12 @@ fn plan_antigravity_portal_with(
 ) -> Result<AntigravityPortalPatchPlan> {
     validate_config(config)?;
     let parsed = open()?;
-    let preload_orig = read_text_entry(&parsed, PRELOAD_ENTRY)?;
+    let (preload_entry, preload_orig) = crate::preload_resolver::resolve_preload_entry(&parsed)?;
     let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
     let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
 
-    let preload_next = patch_preload(&preload_orig, Some(config))?;
+    let preload_next =
+        patch_resolved_preload(&parsed, &preload_entry, &preload_orig, Some(config))?;
     let ls_next = patch_language_server(&ls_orig)?;
     let main_next = patch_main(&main_orig, config)?;
     let helper_exists = parsed.entry(PORTAL_MAIN_MODULE_ENTRY).is_some();
@@ -719,7 +837,7 @@ fn plan_antigravity_portal_with(
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
     if !already_up_to_date {
-        spec.replace_output(PRELOAD_ENTRY, preload_next.into_bytes(), sink)?;
+        spec.replace_output(&preload_entry, preload_next.into_bytes(), sink)?;
         spec.replace_output(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes(), sink)?;
         spec.replace_output(MAIN_ENTRY, main_next.into_bytes(), sink)?;
         let helper_payload = sink(PORTAL_MAIN_JS.as_bytes().to_vec())?;
@@ -736,7 +854,7 @@ fn plan_antigravity_portal_with(
         spec,
         already_up_to_date,
         touched_entries: vec![
-            PRELOAD_ENTRY.into(),
+            preload_entry,
             LANGUAGE_SERVER_ENTRY.into(),
             MAIN_ENTRY.into(),
             PORTAL_MAIN_MODULE_ENTRY.into(),
@@ -765,7 +883,7 @@ fn probe_archive(
     if let Some(expected) = expected {
         validate_config(expected)?;
     }
-    let preload = read_text_entry(parsed, PRELOAD_ENTRY)?;
+    let (preload_entry, preload) = crate::preload_resolver::resolve_preload_entry(parsed)?;
     let ls = read_text_entry(parsed, LANGUAGE_SERVER_ENTRY)?;
     let main = read_text_entry(parsed, MAIN_ENTRY)?;
     let next_ls = patch_language_server(&ls)?;
@@ -798,7 +916,7 @@ fn probe_archive(
         {
             return Err(damaged());
         }
-        patch_preload(&preload, None)?;
+        patch_resolved_preload(parsed, &preload_entry, &preload, None)?;
         return Ok(PluginProbe::default());
     }
     let helper = read_text_entry(parsed, PORTAL_MAIN_MODULE_ENTRY)?;
@@ -806,7 +924,7 @@ fn probe_archive(
         return Err(damaged());
     }
     let config = installed_config(&main)?;
-    let next_preload = patch_preload(&preload, Some(&config))?;
+    let next_preload = patch_resolved_preload(parsed, &preload_entry, &preload, Some(&config))?;
     let next_main = patch_main(&main, expected.unwrap_or(&config))?;
     Ok(PluginProbe {
         installed,
@@ -851,6 +969,9 @@ pub fn has_portal_layer(parsed: &ParsedAsar) -> Result<bool> {
             }
         }
     }
+    if let Ok((_, source)) = crate::preload_resolver::resolve_preload_entry(parsed) {
+        return Ok(source.contains(CCA_AG_PORTAL_BEGIN) || source.contains(CCA_AG_PORTAL_END));
+    }
     Ok(false)
 }
 
@@ -877,7 +998,7 @@ pub fn inspect_antigravity_portal_state(asar_path: &std::path::Path) -> Result<(
 pub fn inspect_antigravity_portal_in_archive(
     parsed: &asar_core::ParsedAsar,
 ) -> Result<(bool, bool)> {
-    let preload = read_text_entry(parsed, PRELOAD_ENTRY)?;
+    let (_, preload) = crate::preload_resolver::resolve_preload_entry(parsed)?;
     let has_portal = preload.contains(CCA_AG_PORTAL_BEGIN)
         || [LANGUAGE_SERVER_ENTRY, MAIN_ENTRY].iter().any(|entry| {
             read_text_entry(parsed, entry).is_ok_and(|s| s.contains(CCA_AG_PORTAL_BEGIN))
@@ -893,7 +1014,7 @@ pub fn plan_antigravity_portal_strip_file(
     sink: &asar_core::ReplacementSink<'_>,
 ) -> Result<AntigravityPortalPatchPlan> {
     let parsed = asar_core::open_header(asar_path)?;
-    let preload_orig = read_text_entry(&parsed, PRELOAD_ENTRY)?;
+    let (preload_entry, preload_orig) = crate::preload_resolver::resolve_preload_entry(&parsed)?;
     let ls_orig = read_text_entry(&parsed, LANGUAGE_SERVER_ENTRY)?;
     let main_orig = read_text_entry(&parsed, MAIN_ENTRY)?;
 
@@ -916,8 +1037,8 @@ pub fn plan_antigravity_portal_strip_file(
     let mut spec = AsarPatchSpec::for_archive(&parsed);
     let mut touched = Vec::new();
     if preload_next != preload_orig {
-        spec.replace_output(PRELOAD_ENTRY, preload_next.into_bytes(), sink)?;
-        touched.push(PRELOAD_ENTRY.into());
+        spec.replace_output(&preload_entry, preload_next.into_bytes(), sink)?;
+        touched.push(preload_entry);
     }
     if ls_next != ls_orig {
         spec.replace_output(LANGUAGE_SERVER_ENTRY, ls_next.into_bytes(), sink)?;

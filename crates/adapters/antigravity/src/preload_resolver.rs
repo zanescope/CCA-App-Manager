@@ -11823,6 +11823,7 @@ pub(crate) fn resolve_preload_entry(parsed: &asar_core::ParsedAsar) -> Result<(S
     let (declared_main_present, main_entry) = resolve_main_js_entry(parsed);
 
     let chosen = if let Some((main_rel, main_src)) = main_entry {
+        let main_src = crate::portal_patch::window_proof_source(&main_rel, main_src)?;
         let main_dir = main_rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         let scan = scan_main_js_preload_references_in_archive(
             &main_rel,

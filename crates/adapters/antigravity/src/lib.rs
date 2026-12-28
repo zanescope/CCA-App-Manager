@@ -62,6 +62,37 @@ pub enum AntigravityError {
 
 pub type Result<T> = std::result::Result<T, AntigravityError>;
 
+/// Electron reads the nearest package scope for .js. Explicit extensions
+/// take precedence, including in a subdirectory with its own package.json.
+pub(crate) fn esm_entry(archive: &asar_core::ParsedAsar, path: &str) -> Result<bool> {
+    if path.ends_with(".mjs") {
+        return Ok(true);
+    }
+    if path.ends_with(".cjs") {
+        return Ok(false);
+    }
+    let mut scope = path;
+    loop {
+        let (parent, manifest) = match scope.rsplit_once('/') {
+            Some((dir, _)) => (dir, format!("{dir}/package.json")),
+            None => ("", "package.json".into()),
+        };
+        if let Some(meta) = archive.entry(&manifest) {
+            if meta.unpacked || meta.is_symlink || meta.size > 2 * 1024 * 1024 {
+                return Err(AntigravityError::UnverifiedAppBuild);
+            }
+            let package: serde_json::Value =
+                serde_json::from_str(&archive.read_entry_utf8(&manifest)?)
+                    .map_err(|_| AntigravityError::UnverifiedAppBuild)?;
+            return Ok(package["type"] == "module");
+        }
+        if parent.is_empty() {
+            return Ok(false);
+        }
+        scope = parent;
+    }
+}
+
 /// The standalone Electron App ships a desktop host and MCP app renderer entry.
 /// Its main process also creates helper windows with their own preloads.
 pub(crate) fn is_standalone_app_archive(parsed: &asar_core::ParsedAsar) -> bool {
@@ -132,7 +163,7 @@ pub fn probe_antigravity_asar(asar_path: &Path) -> asar_core::Result<Antigravity
             file_count += 1;
         }
         let lower = e.relative_path.to_ascii_lowercase();
-        if lower.ends_with("preload.js") {
+        if lower.ends_with("preload.js") || standalone_preload::is_main_preload_basename(&lower) {
             has_preload = true;
         }
         if lower.ends_with("menu.js") {

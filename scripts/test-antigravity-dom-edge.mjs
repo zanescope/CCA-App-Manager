@@ -697,6 +697,19 @@ async function main() {
     await appEval("document.getElementById('dlg-md').append(document.getElementById('dlg-ver'))");
     await waitForCondition(() => appEval("document.getElementById('dlg-ver').textContent === 'Version 2.39.0'"),
       { label: "restore dynamic-pattern text moved into data-markdown-root" });
+    assert.equal(await appEval("document.querySelectorAll('template[slot^=cca-projection-]').length"),
+      0, "projection probes cannot remain among application children");
+    await appEval(`(() => {
+      const root = document.getElementById('root');
+      root.querySelector('.agy-shell').removeAttribute('class');
+      root.insertAdjacentHTML('beforeend', '<button id="new-shell" data-testid="settings-button">Settings</button>' +
+        '<pre id="new-code">Settings</pre><div data-message-role="user"><button id="new-user" data-testid="settings-button">Settings</button></div>');
+    })()`);
+    await waitForCondition(() => appEval("document.getElementById('new-shell').textContent === '设置'"),
+      { label: "standalone root may outlive the shell class" });
+    assert.deepEqual(await appEval("['new-code','new-user'].map(id=>document.getElementById(id).textContent)"),
+      ["Settings", "Settings"]);
+    assert.equal(await appEval("document.querySelectorAll('template[slot^=cca-projection-]').length"), 0);
     console.log("PASS standalone App: pinned chrome, dialog dynamic patterns, and new content boundaries verified");
 
     await checkStandaloneLabels({ send, ev, runtime: appRuntime, locale: "zh-CN" });

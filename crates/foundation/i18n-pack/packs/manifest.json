@@ -7,21 +7,21 @@
       "locale": "zh-CN",
       "filename": "antigravity.zh-CN.json",
       "packVersion": "1.0.0",
-      "sha256": "db38fd1e58ab3970676458f9081a0e5eadf82c19515824fa297ae63501f0d18b"
+      "sha256": "d210cc787ab9e56fa37696d4978c344fe85d906fffb4d5913cba3e536540668c"
     },
     {
       "app": "antigravity",
       "locale": "zh-HK",
       "filename": "antigravity.zh-HK.json",
       "packVersion": "1.0.0",
-      "sha256": "b9f65aadd0730d1a26fb02c97b4ee2c69f2add1191c15a6155ad816bc3fdd3ca"
+      "sha256": "11ee9bc7ba4f444d208020059d9851e64492ef6000510c14b72576b9be7193d1"
     },
     {
       "app": "antigravity",
       "locale": "zh-TW",
       "filename": "antigravity.zh-TW.json",
       "packVersion": "1.0.0",
-      "sha256": "501cddfb7b150714165670f14ba7c51e5471c3337a90d61c011b12113c2121ba"
+      "sha256": "5d6291a84dfaf10dcf84c8da10d181d3ed5203a7396e718cd3a0a76b83eec48d"
     },
     {
       "app": "claude",

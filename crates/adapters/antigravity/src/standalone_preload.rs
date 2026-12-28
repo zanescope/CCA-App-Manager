@@ -9,7 +9,7 @@
 //! 2. This structural resolver: walks the local module graph reachable from `package.json`'s
 //!    `main` entry using `oxc_parser`, verifies an embedded (non-unpacked, non-symlink)
 //!    `preload.{js,cjs,mjs}` entry is uniquely wired into `webPreferences.preload` in a
-//!    main-process module that constructs a `BrowserWindow` or `WebContentsView`, and fails
+//!    main-process module that constructs a non-modal `BrowserWindow`, and fails
 //!    closed with `AntigravityError::UnverifiedAppBuild` if absent, dynamic-only, or ambiguous.
 //!
 //! SPDX-License-Identifier: AGPL-3.0-only
@@ -27,12 +27,22 @@ use crate::{AntigravityError, Result};
 
 const MAX_VISITED_MODULES: usize = 256;
 
-fn is_main_preload_basename(rel: &str) -> bool {
+pub(crate) fn is_main_preload_basename(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
-    matches!(lower.as_str(), "preload.js" | "preload.cjs" | "preload.mjs")
-        || lower.ends_with("/preload.js")
-        || lower.ends_with("/preload.cjs")
-        || lower.ends_with("/preload.mjs")
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    let Some((stem, "js" | "cjs" | "mjs")) = name.rsplit_once('.') else {
+        return false;
+    };
+    stem == "preload"
+        || stem
+            .strip_prefix("preload")
+            .and_then(|s| s.strip_prefix(['.', '-', '_']))
+            .is_some_and(|tag| {
+                !tag.is_empty()
+                    && tag
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
 }
 
 fn resolve_local_js_module(
@@ -228,17 +238,12 @@ fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
 
 fn is_window_ctor_callee(callee: &Expression<'_>) -> bool {
     match unwrap_paren(callee) {
-        Expression::Identifier(id) => {
-            matches!(id.name.as_str(), "BrowserWindow" | "WebContentsView")
+        // A WebContentsView is a child surface, never the owning Hub window.
+        Expression::Identifier(id) => id.name == "BrowserWindow",
+        Expression::StaticMemberExpression(m) => m.property.name == "BrowserWindow",
+        Expression::ComputedMemberExpression(m) => {
+            static_string_expr(&m.expression).is_some_and(|s| s == "BrowserWindow")
         }
-        Expression::StaticMemberExpression(m) => {
-            matches!(
-                m.property.name.as_str(),
-                "BrowserWindow" | "WebContentsView"
-            )
-        }
-        Expression::ComputedMemberExpression(m) => static_string_expr(&m.expression)
-            .is_some_and(|s| s == "BrowserWindow" || s == "WebContentsView"),
         _ => false,
     }
 }
@@ -290,15 +295,31 @@ fn object_field<'a, 'b>(expr: &'b Expression<'a>, name: &str) -> Option<&'b Expr
 type PropertyVisitor<'a> = dyn FnMut(&str, &Expression<'_>) + 'a;
 
 /// Share the standalone shell's structural JS walk with the native display-field pass.
-pub(super) fn visit_display_properties(source: &str, visit: &mut PropertyVisitor<'_>) -> bool {
+pub(super) fn visit_display_properties(
+    source: &str,
+    esm: bool,
+    visit: &mut PropertyVisitor<'_>,
+) -> bool {
     let allocator = Allocator::default();
-    let Some(program) = parse_js(&allocator, source) else {
-        return false;
+    let kind = if esm {
+        oxc_span::SourceType::mjs()
+    } else {
+        oxc_span::SourceType::cjs()
     };
+    let parsed = oxc_parser::Parser::new(&allocator, source, kind).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return false;
+    }
     let mut scan = ModuleScan::new("");
     scan.property_visitor = Some(visit);
-    scan.walk_program(&program);
+    scan.walk_program(&parsed.program);
     true
+}
+
+#[derive(Clone)]
+enum WindowRole {
+    Auxiliary,
+    Primary(String),
 }
 
 struct ModuleScan<'a> {
@@ -307,7 +328,7 @@ struct ModuleScan<'a> {
     local_specs: Vec<String>,
     has_window_ctor: bool,
     local_paths: HashMap<String, Option<String>>,
-    window_options: HashMap<String, Option<String>>,
+    window_options: HashMap<String, Option<WindowRole>>,
     resolved_preloads: Vec<String>,
     saw_unresolvable_preload: bool,
 }
@@ -340,13 +361,19 @@ impl<'a> ModuleScan<'a> {
         }
     }
 
-    fn window_preload(&self, arg: &Expression<'_>) -> Option<String> {
+    fn window_preload(&self, arg: &Expression<'_>) -> Option<WindowRole> {
         if let Expression::Identifier(id) = unwrap_paren(arg) {
             return self.window_options.get(id.name.as_str()).cloned().flatten();
         }
+        if matches!(object_field(arg,"modal"),Some(Expression::BooleanLiteral(value)) if value.value)
+            && object_field(arg, "parent")
+                .is_some_and(|owner| !matches!(owner, Expression::NullLiteral(_)))
+        {
+            return Some(WindowRole::Auxiliary);
+        }
         let preferences = object_field(arg, "webPreferences")?;
         let value = object_field(preferences, "preload")?;
-        resolve_static_preload_expr(value, self.mod_dir, &self.local_paths)
+        resolve_static_preload_expr(value, self.mod_dir, &self.local_paths).map(WindowRole::Primary)
     }
 
     fn invalidate_binding(&mut self, name: &str) {
@@ -580,7 +607,9 @@ impl<'a> ModuleScan<'a> {
                             if let (Some(visitor), PropertyKey::StaticIdentifier(id)) =
                                 (&mut self.property_visitor, &p.key)
                             {
-                                visitor(id.name.as_str(), &p.value);
+                                if !p.method && p.kind == PropertyKind::Init {
+                                    visitor(id.name.as_str(), &p.value);
+                                }
                             }
                             self.walk_expr(&p.value);
                         }
@@ -624,10 +653,10 @@ impl<'a> ModuleScan<'a> {
                         .first()
                         .and_then(|arg| arg.as_expression())
                     {
-                        if let Some(resolved) = self.window_preload(arg) {
-                            self.resolved_preloads.push(resolved);
-                        } else {
-                            self.saw_unresolvable_preload = true;
+                        match self.window_preload(arg) {
+                            Some(WindowRole::Primary(path)) => self.resolved_preloads.push(path),
+                            Some(WindowRole::Auxiliary) => (),
+                            None => self.saw_unresolvable_preload = true,
                         }
                     }
                 }

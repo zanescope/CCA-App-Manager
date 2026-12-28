@@ -976,6 +976,13 @@ test('Antigravity portal preload integrates into Settings footer row (expanded/c
   assert.equal(toggle.textContent.includes('DemoBrand'), true);
   assert.equal(toggle.style.top, '678px');
 
+  for (const anchor of ['設定', '設置']) {
+    settingsBtn.textContent = anchor;
+    reposition();
+    assert.equal(toggle.getAttribute('data-cca-ag-layout'), 'expanded', anchor);
+  }
+  settingsBtn.textContent = '设置';
+
   // Narrow sidebar -> compact icon-only inside Settings footer row
   sidebarWidth = 152;
   reposition();

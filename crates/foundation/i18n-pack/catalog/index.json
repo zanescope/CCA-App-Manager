@@ -4,11 +4,11 @@
   "publishedAt": "2026-12-18T09:24:04Z",
   "clients": {
     "antigravity": {
-      "clientVersions": "2.37.0–2.40.0",
+      "clientVersions": "2.37.0–2.43.1",
       "description": {
-        "zh-CN": "Antigravity 桌面端简体中文词库，覆盖 2.37 至 2.40 的主窗口、设置、插件和工作区。",
-        "zh-TW": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.40 的主視窗、設定、外掛程式與工作區。",
-        "zh-HK": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.40 的主視窗、設定、插件與工作區。"
+        "zh-CN": "Antigravity 桌面端简体中文词库，覆盖 2.37 至 2.43 的主窗口、设置、插件和工作区。",
+        "zh-TW": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.43 的主視窗、設定、外掛程式與工作區。",
+        "zh-HK": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.43 的主視窗、設定、插件與工作區。"
       },
       "contentSkipSelectors": [
         "script",
@@ -114,6 +114,36 @@
         {
           "clientVersion": "2.40.0",
           "asarSha256": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.40.1",
+          "asarSha256": "83737eca125ff38853069fff098713b1079af46e6163fe8a8892bd3b6065bbbf",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.41.1",
+          "asarSha256": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.41.3",
+          "asarSha256": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.42.0",
+          "asarSha256": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.43.0",
+          "asarSha256": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+          "preloadEntryPath": "dist/preload.js"
+        },
+        {
+          "clientVersion": "2.43.1",
+          "asarSha256": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
           "preloadEntryPath": "dist/preload.js"
         }
       ],

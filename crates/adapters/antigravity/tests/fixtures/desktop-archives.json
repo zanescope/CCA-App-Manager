@@ -1,0 +1,130 @@
+{
+  "windows-x64": [
+    {
+      "version": "2.43.1",
+      "packageSha256": "51fb9863b2837c00d2d2c636af2fa8d2ea643c8157fbbb4d0095cb8b27864210",
+      "asarSha256": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.43.0",
+      "packageSha256": "828623bfa7abcf536e19dfc695cc586e05b50552138cc5b2c9ea1f2bc6f5c3b8",
+      "asarSha256": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.42.0",
+      "packageSha256": "6f166f858139d01d7bcc1bd42a495e0279dcca3837d1bee5853347f22798e587",
+      "asarSha256": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.3",
+      "packageSha256": "1771ecc8581d98149a490ba0602afbd772009c3a761420d106a4bd6a53a5bf3f",
+      "asarSha256": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.1",
+      "packageSha256": "18a2027706dbf7f556fbfaea71ad50f1cc8cb9508d4b10d3b2ae698a9f8f053e",
+      "asarSha256": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "preloadEntryPath": "dist/preload.js"
+    }
+  ],
+  "linux-x64": [
+    {
+      "version": "2.41.3",
+      "packageSha256": "c888bfe3f0a73d6ed1c48607bd6bd78ba97fe46787bf3d01e041503b15ccb239",
+      "asarSha256": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.1",
+      "packageSha256": "9eae6f836681fa7377affc7271a629f844416ba2bbc52d73cc46a0976c9c9b0e",
+      "asarSha256": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.40.1",
+      "packageSha256": "8c0135296101d5524aa3614a10d8926e658265d85282c2ed410b8fec1fd38b39",
+      "asarSha256": "83737eca125ff38853069fff098713b1079af46e6163fe8a8892bd3b6065bbbf",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.40.0",
+      "packageSha256": "9ac9e79b89a02b47ae62c597b7aec4037ad5cbe2d7651217b83cb1b2230923d3",
+      "asarSha256": "2b9919d7afadf9209fecbdff9ec967cd601a68fc562a14521ad866a99270e396",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.39.0",
+      "packageSha256": "b5445a3fd4ba198649fd5532d89c6852f1e92c26095afe2b03a0c493d0273cd9",
+      "asarSha256": "5648860bfb7c4ed5fca02c94a1f5bc3b373efd906c9b91f11eeab5b605610677",
+      "preloadEntryPath": "dist/preload.js"
+    }
+  ],
+  "macos-arm64": [
+    {
+      "version": "2.43.1",
+      "packageSha256": "1b0b45291f70cfb827e4d2447ec88b44d49c52a9e0e20af9508ea2eda329e765",
+      "asarSha256": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.43.0",
+      "packageSha256": "33b55aaf061d48417f4c491896b35c0bdab1b53496ddb53a0382e7cef2433e09",
+      "asarSha256": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.42.0",
+      "packageSha256": "2c3162c30067bccf52af6ccfbb71488fadf3edb3b118576128154c57b07a4a2f",
+      "asarSha256": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.3",
+      "packageSha256": "3d29bec71cb2e7fa6586ce165187f51d213e0ef601139d4ffa66cb0babf0324a",
+      "asarSha256": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.1",
+      "packageSha256": "5dad6fffb6dce40f48c9ae298e565b977e5b8c601af9cbebf1f6699eeb152205",
+      "asarSha256": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "preloadEntryPath": "dist/preload.js"
+    }
+  ],
+  "macos-x64": [
+    {
+      "version": "2.43.1",
+      "packageSha256": "09cfb5c041b7015628fbd3bc078b5c9521d2fe6e186e6b71505367c138102f73",
+      "asarSha256": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.43.0",
+      "packageSha256": "8b40266b80019dc9c834a5a003d189a1deead60b46089e75365b607aaad46a5b",
+      "asarSha256": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.42.0",
+      "packageSha256": "b450eba36c6a52be2c0fbc14dbf3a901439067daa003b675bfa424f8c144ce3e",
+      "asarSha256": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.3",
+      "packageSha256": "fdada5a925c57d371c316f17a6d93563a07286b37c57be4a9849a021a20dd5c0",
+      "asarSha256": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "preloadEntryPath": "dist/preload.js"
+    },
+    {
+      "version": "2.41.1",
+      "packageSha256": "03972b39e6f3537565ab736a88d180a475f04482cb6b05163ead58e8213c3ba7",
+      "asarSha256": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "preloadEntryPath": "dist/preload.js"
+    }
+  ]
+}

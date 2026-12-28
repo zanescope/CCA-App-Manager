@@ -28,6 +28,8 @@ pub struct AntigravityAsarPatchPlan {
     pub already_up_to_date: bool,
     pub pack_version: String,
     pub pack_sha256: String,
+    #[serde(default)]
+    pub skipped_enhancements: Vec<String>,
 }
 
 /// Build a pure-ASAR localization patch plan for Antigravity Desktop:
@@ -127,11 +129,13 @@ fn plan_antigravity(
             sink,
         )?;
     }
-    // Native display fields are pinned to a known standalone build. Unknown
-    // versions still use the renderer-only, structurally verified fallback.
-    if spec.source_archive_sha256.is_some() && crate::is_standalone_app_archive(&parsed) {
-        crate::native_menu::patch_native_menu(&parsed, pack, &mut spec, sink)?;
-    }
+    // A digest may resolve the preload but cannot prove the semantics of
+    // individual dialogs. Inspect every optional native module separately.
+    let skipped_enhancements = if crate::is_standalone_app_archive(&parsed) {
+        crate::native_menu::patch_native_menu(&parsed, pack, &mut spec, sink)?
+    } else {
+        Vec::new()
+    };
     let already_up_to_date = spec.is_empty();
     let pack_sha256 = pack
         .fingerprint_sha256()
@@ -146,6 +150,7 @@ fn plan_antigravity(
         already_up_to_date,
         pack_version: pack.pack_version.clone(),
         pack_sha256,
+        skipped_enhancements,
     })
 }
 
