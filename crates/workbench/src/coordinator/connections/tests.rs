@@ -4,8 +4,8 @@ use connections::SecretBytes;
 use std::{collections::BTreeMap, fs, sync::Mutex};
 
 #[derive(Default)]
-pub(super) struct MemoryVault(
-    pub(super) Mutex<BTreeMap<String, Vec<u8>>>,
+pub(crate) struct MemoryVault(
+    pub(crate) Mutex<BTreeMap<String, Vec<u8>>>,
     pub(super) std::sync::atomic::AtomicBool,
 );
 

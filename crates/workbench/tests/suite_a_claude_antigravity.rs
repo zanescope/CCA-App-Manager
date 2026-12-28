@@ -1946,3 +1946,76 @@ fn antigravity_unverified_upgrade_accept_and_structural_standalone_localize_pres
 
     let _ = fs::remove_dir_all(base);
 }
+
+#[test]
+fn claude_localization_reports_missing_ion_and_argument_skips_without_structural_false_positives() {
+    let pack =
+        i18n_pack::builtin_pack(i18n_pack::TargetApp::Claude, i18n_pack::PackLocale::ZhCn).unwrap();
+    let key = pack
+        .json_catalog
+        .iter()
+        .find(|(_, text)| !text.contains('{'))
+        .unwrap()
+        .0;
+    for case in ["legacy", "missing", "arguments"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let target = build_claude_dual_asar_fixture(&base.join("Claude"));
+        if case != "legacy" {
+            let mut ion = AsarFixtureBuilder::new();
+            ion.add_text("i18n/dynamic/en-US.json", r#"{"abc1234567":"Try again"}"#);
+            if case == "arguments" {
+                let message = serde_json::json!({ (key): "Open {document}" });
+                ion.add_text("i18n/en-US.json", message.to_string());
+            }
+            let secondary = ion
+                .write_to_disk(target.secondary_asar.as_ref().unwrap())
+                .unwrap();
+            let primary = asar_core::open_header(&target.primary_asar)
+                .unwrap()
+                .header_sha256();
+            fs::write(
+                target.exe_path.as_ref().unwrap(),
+                build_synthetic_electron_exe(&[
+                    ("app.asar", &primary),
+                    ("ion-dist.asar", &secondary),
+                ]),
+            )
+            .unwrap();
+        }
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(base.join("state")),
+            PathGuard::empty(),
+            AuditStore::open(base.join("audit.jsonl")),
+            workbench::default_flavor_id(),
+        );
+        coord
+            .path_guard
+            .set_detected_installations(vec![target.clone()])
+            .unwrap();
+        for tx in ["apply", "repeat"] {
+            let result = coord
+                .execute_guarded_claude_localize(
+                    &target,
+                    &ClaudeLocalizeOptions::default(),
+                    tx,
+                    &StaticSig(CodeSignatureStatus::UnsignedOrUnverified),
+                    &StaticProbe(Vec::new()),
+                )
+                .unwrap();
+            let projected = serde_json::to_value(&result).unwrap();
+            assert!(result.total_stats.skipped_trap_count > 0);
+            if case == "missing" {
+                assert_eq!(projected["ionCatalogUnavailable"], true, "{tx}");
+                assert!(projected.get("skippedMessageCount").is_none());
+            } else {
+                assert!(projected.get("ionCatalogUnavailable").is_none());
+                if case == "arguments" {
+                    assert_eq!(projected["skippedMessageCount"], 1, "{tx}");
+                } else {
+                    assert!(projected.get("skippedMessageCount").is_none());
+                }
+            }
+        }
+    }
+}

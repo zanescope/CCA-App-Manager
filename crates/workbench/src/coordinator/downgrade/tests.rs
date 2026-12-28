@@ -1,0 +1,793 @@
+//! All profiles, SQLite databases and credentials in these tests are synthetic.
+use super::*;
+use crate::coordinator::connections::tests::MemoryVault;
+use homes::Home;
+use rusqlite::Connection;
+use std::cell::Cell;
+
+const APP: TargetApp = TargetApp::Codex;
+const FROM: &str = "2.1.4";
+const TO: &str = "2.1.3";
+
+struct ChangeAtFinalProbe {
+    probes: Cell<u32>,
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+impl ProcessProbe for ChangeAtFinalProbe {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        self.probes.set(self.probes.get() + 1);
+        if self.probes.get() == 4 {
+            fs::write(&self.path, &self.bytes).unwrap();
+        }
+        Ok(Vec::new())
+    }
+}
+
+struct Closed;
+impl ProcessProbe for Closed {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    manager: OperationCoordinator,
+    vault: MemoryVault,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        let guard = PathGuard::empty();
+        guard.allow_root(&home).unwrap();
+        let manager = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(root.join("shared")),
+            guard,
+            AuditStore::open(root.join("audit.jsonl")),
+            "Fixture",
+        )
+        .with_codex_config_path(home.join("config.toml"));
+        Self {
+            _temp: temp,
+            root,
+            home,
+            manager,
+            vault: MemoryVault::default(),
+        }
+    }
+
+    fn preview(&self) -> DowngradeSnapshotPreview {
+        self.manager
+            .preview_downgrade_snapshot(APP, FROM, TO, &Closed)
+            .unwrap()
+    }
+    fn capture(
+        &self,
+        preview: &DowngradeSnapshotPreview,
+    ) -> Result<DowngradeSnapshot, WorkbenchError> {
+        self.manager.create_downgrade_snapshot_with_vault(
+            APP,
+            FROM,
+            TO,
+            &preview.confirmation,
+            true,
+            &|| Ok(()),
+            &self.vault,
+        )
+    }
+    fn restore(&self, id: &str) -> Result<DowngradeSnapshot, WorkbenchError> {
+        let plan = self.manager.preview_downgrade_restore(APP, id, &Closed)?;
+        self.manager.restore_downgrade_snapshot_with_vault(
+            APP,
+            id,
+            &plan.confirmation,
+            true,
+            &Closed,
+            &self.vault,
+        )
+    }
+    fn saved(&self) -> Vec<DowngradeSnapshot> {
+        self.manager.list_downgrade_snapshots(APP).unwrap()
+    }
+    fn path(&self, id: &str) -> PathBuf {
+        snapshot_root(&self.manager).unwrap().join(id)
+    }
+}
+
+fn sql(path: &Path) -> Connection {
+    #[cfg(windows)]
+    {
+        Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), "win32-longpath")
+            .unwrap()
+    }
+    #[cfg(not(windows))]
+    Connection::open(path).unwrap()
+}
+
+#[test]
+fn encrypted_capture_and_restore_keep_uncheckpointed_wal_rows_and_other_user_files() {
+    let f = Fixture::new();
+    let seed = f.root.join("seed");
+    fs::create_dir(&seed).unwrap();
+    let source = sql(&seed.join("state_6.sqlite"));
+    source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE history(value TEXT); INSERT INTO history VALUES('wal-only');").unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let name = format!("state_6.sqlite{suffix}");
+        fs::copy(seed.join(&name), f.home.join(&name)).unwrap();
+    }
+    let nested = f.home.join("sqlite");
+    fs::create_dir(&nested).unwrap();
+    let clean = sql(&nested.join("state_7.sqlite"));
+    clean
+        .execute_batch("CREATE TABLE test(x INTEGER);")
+        .unwrap();
+    drop(clean);
+    fs::write(f.home.join("auth.json"), "private-synthetic-credential").unwrap();
+    fs::write(f.home.join("config.toml"), "mode = 'stock'").unwrap();
+    let preview = f.preview();
+    assert_eq!((preview.file_count, preview.database_count), (6, 2));
+    let snapshot = f.capture(&preview).unwrap();
+    assert_eq!(f.saved(), vec![snapshot.clone()]);
+    for member in fs::read_dir(f.path(&snapshot.id)).unwrap() {
+        let data = fs::read(member.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&data).contains("private-synthetic-credential"));
+        assert!(!data.starts_with(b"SQLite format 3"));
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let name = format!("state_6.sqlite{suffix}");
+        assert_eq!(
+            fs::read(f.home.join(&name)).unwrap(),
+            fs::read(seed.join(&name)).unwrap()
+        );
+        fs::remove_file(f.home.join(name)).unwrap();
+    }
+    drop(source);
+    fs::write(f.home.join("auth.json"), "new").unwrap();
+    fs::write(f.home.join("unmanaged"), "untouched").unwrap();
+    fs::write(nested.join("state_7.sqlite-wal"), "outdated").unwrap();
+    fs::write(nested.join("state_7.sqlite-shm"), "outdated").unwrap();
+    f.restore(&snapshot.id).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.home.join("auth.json")).unwrap(),
+        "private-synthetic-credential"
+    );
+    assert_eq!(
+        fs::read_to_string(f.home.join("unmanaged")).unwrap(),
+        "untouched"
+    );
+    assert!(!nested.join("state_7.sqlite-wal").exists());
+    assert!(!nested.join("state_7.sqlite-shm").exists());
+    let live = sql(&f.home.join("state_6.sqlite"));
+    assert_eq!(
+        live.query_row("select value from history", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "wal-only"
+    );
+}
+
+#[test]
+fn stale_auth_and_confirmation_mismatch_never_touch_profile_or_credential_store() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "first").unwrap();
+    let stale = f.preview();
+    fs::write(f.home.join("auth.json"), "second").unwrap();
+    assert!(f.capture(&stale).is_err());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let plan = f
+        .manager
+        .preview_downgrade_restore(APP, &snapshot.id, &Closed)
+        .unwrap();
+    fs::write(f.home.join("auth.json"), "third").unwrap();
+    assert!(f
+        .manager
+        .restore_downgrade_snapshot_with_vault(
+            APP,
+            &snapshot.id,
+            &plan.confirmation,
+            true,
+            &Closed,
+            &f.vault
+        )
+        .is_err());
+    let current = f
+        .manager
+        .preview_downgrade_restore(APP, &snapshot.id, &Closed)
+        .unwrap();
+    assert!(f
+        .manager
+        .restore_downgrade_snapshot_with_vault(
+            APP,
+            &snapshot.id,
+            &current.confirmation,
+            false,
+            &Closed,
+            &f.vault
+        )
+        .is_err());
+    fs::write(f.path(&snapshot.id).join("0.bin"), "corrupt").unwrap();
+    assert!(f.restore(&snapshot.id).is_err());
+    assert_eq!(
+        fs::read_to_string(f.home.join("auth.json")).unwrap(),
+        "third"
+    );
+}
+
+#[test]
+fn closure_race_and_malformed_databases_abort_publication_and_reclaim_the_key() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "first").unwrap();
+    let plan = f.preview();
+    let count = Cell::new(0);
+    let race = || {
+        count.set(count.get() + 1);
+        if count.get() == 3 {
+            return Err(WorkbenchError::new(ErrorCode::ProcessRunning, "reopened"));
+        }
+        Ok(())
+    };
+    assert_eq!(
+        f.manager
+            .create_downgrade_snapshot_with_vault(
+                APP,
+                FROM,
+                TO,
+                &plan.confirmation,
+                true,
+                &race,
+                &f.vault
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::ProcessRunning
+    );
+    assert!(f.saved().is_empty());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    fs::write(f.home.join("state_8.sqlite"), [0xffu8; 4096]).unwrap();
+    assert_eq!(
+        f.capture(&f.preview()).unwrap_err().code,
+        ErrorCode::IntegrityMismatch
+    );
+    assert!(f.saved().is_empty());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pending_restore_rolls_back_once_then_requires_fresh_consent_and_terminal_commit_only_finalizes()
+{
+    for point in [
+        CrashPoint::MidCommittingAfter(1),
+        CrashPoint::AfterTerminalBeforeAudit,
+    ] {
+        let f = Fixture::new();
+        for name in ["auth.json", "config.toml"] {
+            fs::write(f.home.join(name), "snapshot").unwrap();
+        }
+        let snapshot = f.capture(&f.preview()).unwrap();
+        for name in ["auth.json", "config.toml"] {
+            fs::write(f.home.join(name), "newer").unwrap();
+        }
+        assert!(tx_engine::fault_injection::with(point, || f.restore(&snapshot.id)).is_err());
+        assert!(f.saved()[0].restore_pending);
+        assert!(f
+            .manager
+            .preview_downgrade_snapshot(APP, FROM, TO, &Closed)
+            .is_err());
+        if point == CrashPoint::AfterTerminalBeforeAudit {
+            fs::write(f.home.join("auth.json"), "after-commit").unwrap();
+            f.restore(&snapshot.id).unwrap();
+            assert_eq!(
+                fs::read_to_string(f.home.join("auth.json")).unwrap(),
+                "after-commit"
+            );
+        } else {
+            assert!(f
+                .restore(&snapshot.id)
+                .unwrap_err()
+                .message
+                .contains("已回滚"));
+            for name in ["auth.json", "config.toml"] {
+                assert_eq!(fs::read_to_string(f.home.join(name)).unwrap(), "newer");
+            }
+            f.restore(&snapshot.id).unwrap();
+            for name in ["auth.json", "config.toml"] {
+                assert_eq!(fs::read_to_string(f.home.join(name)).unwrap(), "snapshot");
+            }
+        }
+        assert!(!f.saved()[0].restore_pending);
+    }
+}
+
+#[test]
+fn profiles_do_not_absorb_caches_and_pending_connection_or_route_changes_block_restore() {
+    let f = Fixture::new();
+    let desktop = f.root.join("Claude");
+    let profile = f.root.join("Claude-3p");
+    fs::create_dir_all(profile.join("configLibrary/sub")).unwrap();
+    fs::create_dir_all(desktop.join("Cache")).unwrap();
+    fs::write(desktop.join("Cache/data"), "cache").unwrap();
+    fs::write(desktop.join("claude_desktop_config.json"), "settings").unwrap();
+    fs::write(
+        profile.join("configLibrary/sub/managed.json"),
+        "third-party",
+    )
+    .unwrap();
+    let scope = Scope::from_homes(
+        &f.manager,
+        TargetApp::Claude,
+        BTreeMap::from([
+            (Home::Desktop, desktop),
+            (Home::DesktopLocal3p, profile.clone()),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(scope.inventory(&f.manager).unwrap().files.len(), 2);
+    let (_, state) = f.manager.shared_state.install_dir_for(&profile).unwrap();
+    fs::create_dir_all(state.join("connection-claude-desktop")).unwrap();
+    fs::write(
+        state.join("connection-claude-desktop/pending.json"),
+        "pending",
+    )
+    .unwrap();
+    assert!(capture_plan(&f.manager, &scope, FROM, TO).is_err());
+    let ag = f.root.join(".gemini/config");
+    fs::create_dir_all(ag.join("antigravity/brain")).unwrap();
+    fs::write(ag.join("antigravity/brain/history"), "protected").unwrap();
+    fs::write(ag.join("config.json"), "user").unwrap();
+    let scope = Scope::from_homes(
+        &f.manager,
+        TargetApp::Antigravity,
+        BTreeMap::from([(Home::Antigravity, ag.clone())]),
+    )
+    .unwrap();
+    let first = scope.inventory(&f.manager).unwrap();
+    assert_eq!(first.files.len(), 1);
+    let route = f.manager.antigravity_portal_route_state_path();
+    fs::create_dir_all(route.parent().unwrap()).unwrap();
+    fs::write(route, "generation-2").unwrap();
+    assert_ne!(scope.generation(&f.manager).unwrap(), first.generation);
+    fs::write(ag.join("cca-ag-startup-models.json"), "pending").unwrap();
+    assert!(scope.inventory(&f.manager).is_err());
+}
+
+#[test]
+fn pending_switch_and_wrong_generation_or_flavor_reject_before_replay() {
+    let mut f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "source").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    fs::write(f.home.join("config.toml"), "later").unwrap();
+    let (_, state) = f.manager.shared_state.install_dir_for(&f.home).unwrap();
+    let slot = state.join("connection-codex");
+    fs::create_dir_all(&slot).unwrap();
+    for marker in [
+        slot.join("pending.json"),
+        slot.join("thread-sync.json"),
+        state.join("active-shared-tx.json"),
+    ] {
+        fs::write(&marker, "pending").unwrap();
+        assert!(f.restore(&snapshot.id).is_err());
+        assert!(f
+            .manager
+            .preview_downgrade_snapshot(APP, FROM, TO, &Closed)
+            .is_err());
+        fs::remove_file(marker).unwrap();
+    }
+    fs::write(slot.join("current.json"), "new-generation").unwrap();
+    assert!(f.restore(&snapshot.id).is_err());
+    fs::remove_file(slot.join("current.json")).unwrap();
+    f.manager.flavor_id = "fixture".into();
+    assert!(f.saved().is_empty());
+    assert!(f.restore(&snapshot.id).is_err());
+    f.manager.flavor_id = "Fixture".into();
+    f.vault.0.lock().unwrap().clear();
+    assert_eq!(
+        f.restore(&snapshot.id).unwrap_err().code,
+        ErrorCode::CredentialStoreUnavailable
+    );
+    assert_eq!(
+        fs::read_to_string(f.home.join("config.toml")).unwrap(),
+        "later"
+    );
+}
+
+#[test]
+fn signals_at_precommit_roll_back_staged_bytes_and_leave_no_unsettled_journal() {
+    struct Restart(Cell<u32>);
+    impl ProcessProbe for Restart {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() >= 4 {
+                Ok(vec!["Codex".into()])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "original").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    fs::write(f.home.join("auth.json"), "edited").unwrap();
+    let plan = f
+        .manager
+        .preview_downgrade_restore(APP, &snapshot.id, &Closed)
+        .unwrap();
+    let error = f
+        .manager
+        .restore_downgrade_snapshot_with_vault(
+            APP,
+            &snapshot.id,
+            &plan.confirmation,
+            true,
+            &Restart(Cell::new(0)),
+            &f.vault,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProcessRunning);
+    assert!(!f.saved()[0].restore_pending);
+    assert_eq!(
+        fs::read_to_string(f.home.join("auth.json")).unwrap(),
+        "edited"
+    );
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 1);
+}
+
+#[test]
+fn altered_inventory_cannot_redirect_or_rebind_an_authenticated_snapshot() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "protected").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let path = f.path(&snapshot.id).join("manifest.json");
+    let mut manifest = archive::read(&snapshot_root(&f.manager).unwrap(), &snapshot.id).unwrap();
+    for name in [
+        "config.toml",
+        "../escape.toml",
+        "sqlite/../../outside",
+        "config.toml:other",
+    ] {
+        manifest.inventory.files[0].name = name.into();
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(f.restore(&snapshot.id).is_err());
+    }
+    assert!(!f.home.join("config.toml").exists());
+    assert!(!f.root.join("escape.toml").exists());
+    assert!(!f.root.join("outside").exists());
+}
+
+#[test]
+fn wal_backup_rejects_lost_committed_frames_even_when_the_base_database_is_valid() {
+    let f = Fixture::new();
+    let source = sql(&f.root.join("seed.sqlite"));
+    source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE saved(v INTEGER); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO saved VALUES(123);").unwrap();
+    fs::copy(f.root.join("seed.sqlite"), f.home.join("state_9.sqlite")).unwrap();
+    let mut wal = fs::read(f.root.join("seed.sqlite-wal")).unwrap();
+    assert!(wal.len() > 64);
+    *wal.last_mut().unwrap() ^= 1;
+    fs::write(f.home.join("state_9.sqlite-wal"), wal).unwrap();
+    drop(source);
+    assert_eq!(
+        f.capture(&f.preview()).unwrap_err().code,
+        ErrorCode::IntegrityMismatch
+    );
+    assert!(f.saved().is_empty());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_linked_config_and_library_ancestors() {
+    let f = Fixture::new();
+    let outside = f.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("private.json"), "sentinel").unwrap();
+    std::os::unix::fs::symlink(outside.join("private.json"), f.home.join("auth.json")).unwrap();
+    assert!(f
+        .manager
+        .preview_downgrade_snapshot(APP, FROM, TO, &Closed)
+        .is_err());
+    std::os::unix::fs::symlink(&outside, f.home.join("configLibrary")).unwrap();
+    let scope = Scope::from_homes(
+        &f.manager,
+        TargetApp::Claude,
+        BTreeMap::from([(Home::Desktop, f.home.clone())]),
+    )
+    .unwrap();
+    assert!(scope.inventory(&f.manager).is_err());
+    assert_eq!(
+        fs::read_to_string(outside.join("private.json")).unwrap(),
+        "sentinel"
+    );
+}
+
+#[test]
+fn a_connection_revision_changed_during_the_last_probe_blocks_the_restore() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "old").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let (_, state) = f.manager.shared_state.install_dir_for(&f.home).unwrap();
+    let slot = state.join("connection-codex");
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(f.home.join("auth.json"), "user").unwrap();
+    let plan = f
+        .manager
+        .preview_downgrade_restore(APP, &snapshot.id, &Closed)
+        .unwrap();
+    let probe = ChangeAtFinalProbe {
+        bytes: b"new revision".to_vec(),
+        probes: Cell::new(0),
+        path: slot.join("current.json"),
+    };
+    assert!(f
+        .manager
+        .restore_downgrade_snapshot_with_vault(
+            APP,
+            &snapshot.id,
+            &plan.confirmation,
+            true,
+            &probe,
+            &f.vault
+        )
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(f.home.join("auth.json")).unwrap(),
+        "user"
+    );
+    assert!(!f.saved()[0].restore_pending);
+}
+
+#[test]
+fn an_edit_during_the_last_capture_probe_must_not_publish_stale_bytes() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "old").unwrap();
+    let plan = f.preview();
+    let probes = Cell::new(0);
+    let probe = || {
+        probes.set(probes.get() + 1);
+        if probes.get() == 3 {
+            fs::write(f.home.join("config.toml"), "user").unwrap();
+        }
+        Ok(())
+    };
+    assert!(f
+        .manager
+        .create_downgrade_snapshot_with_vault(
+            APP,
+            FROM,
+            TO,
+            &plan.confirmation,
+            true,
+            &probe,
+            &f.vault
+        )
+        .is_err());
+    assert!(f.saved().is_empty());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn credentials_and_configuration_cannot_be_recombined_across_restore_generations() {
+    for (old, new) in [("auth.json", "config.toml"), ("config.toml", "auth.json")] {
+        let f = Fixture::new();
+        fs::write(f.home.join(old), "snapshot").unwrap();
+        let snapshot = f.capture(&f.preview()).unwrap();
+        fs::write(f.home.join(old), "edited").unwrap();
+        fs::write(f.home.join(new), "added").unwrap();
+        assert!(f.restore(&snapshot.id).is_err());
+        assert_eq!(fs::read_to_string(f.home.join(old)).unwrap(), "edited");
+        assert_eq!(fs::read_to_string(f.home.join(new)).unwrap(), "added");
+    }
+}
+
+#[test]
+fn cancellation_at_publication_never_leaves_a_visible_snapshot_or_a_vault_entry() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "synthetic").unwrap();
+    let plan = f.preview();
+    let gate = || Err(WorkbenchError::cancelled());
+    let error = f
+        .manager
+        .create_downgrade_snapshot_with_commit_gate(
+            CaptureRequest {
+                app: APP,
+                from_version: FROM,
+                to_version: TO,
+                confirmation: &plan.confirmation,
+                confirmed: true,
+            },
+            &|| Ok(()),
+            &f.vault,
+            &gate,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::OperationCancelled);
+    assert!(f.saved().is_empty());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(f.home.join("auth.json")).unwrap(),
+        "synthetic"
+    );
+}
+
+#[test]
+fn a_database_only_snapshot_preserves_a_later_user_created_profile() {
+    let f = Fixture::new();
+    let source = sql(&f.home.join("state_9.sqlite"));
+    source
+        .execute_batch("create table local(value integer);")
+        .unwrap();
+    drop(source);
+    let snapshot = f.capture(&f.preview()).unwrap();
+    for name in ["auth.json", "config.toml"] {
+        fs::write(f.home.join(name), "user").unwrap();
+    }
+    f.restore(&snapshot.id).unwrap();
+    for name in ["auth.json", "config.toml"] {
+        assert_eq!(fs::read_to_string(f.home.join(name)).unwrap(), "user");
+    }
+}
+
+#[test]
+fn the_last_profile_fingerprint_must_follow_the_fourth_capture_probe() {
+    let f = Fixture::new();
+    let path = f.home.join("auth.json");
+    fs::write(&path, "before").unwrap();
+    let plan = f.preview();
+    let calls = Cell::new(0u32);
+    let probe = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 4 {
+            fs::write(&path, "after").unwrap();
+        }
+        Ok(())
+    };
+    let result = f.manager.create_downgrade_snapshot_with_vault(
+        APP,
+        FROM,
+        TO,
+        &plan.confirmation,
+        true,
+        &probe,
+        &f.vault,
+    );
+    assert_eq!(calls.get(), 4);
+    assert!(result.is_err());
+    assert!(f.saved().is_empty());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(path).unwrap(), "after");
+}
+
+#[test]
+fn a_hot_rollback_journal_created_inside_the_final_probe_prevents_sqlite_swaps() {
+    let f = Fixture::new();
+    let path = f.home.join("state_6.sqlite");
+    let source = sql(&path);
+    source
+        .execute_batch("create table live(v integer);")
+        .unwrap();
+    drop(source);
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let changed = sql(&path);
+    changed
+        .execute_batch("insert into live values(4);")
+        .unwrap();
+    drop(changed);
+    let actual = tx_engine::file_sha256_hex(&path).unwrap();
+    let plan = f
+        .manager
+        .preview_downgrade_restore(APP, &snapshot.id, &Closed)
+        .unwrap();
+    let probe = ChangeAtFinalProbe {
+        bytes: vec![0x55u8; 1024],
+        probes: Cell::new(0),
+        path: f.home.join("state_6.sqlite-journal"),
+    };
+    let result = f.manager.restore_downgrade_snapshot_with_vault(
+        APP,
+        &snapshot.id,
+        &plan.confirmation,
+        true,
+        &probe,
+        &f.vault,
+    );
+    assert_eq!(probe.probes.get(), 4);
+    assert!(result.is_err());
+    assert_eq!(tx_engine::file_sha256_hex(&path).unwrap(), actual);
+    assert_eq!(fs::read(probe.path).unwrap(), vec![0x55u8; 1024]);
+    assert!(!f.saved()[0].restore_pending);
+}
+
+#[test]
+fn isolated_corrupt_record_does_not_hide_a_verified_snapshot() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "desired").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let damaged = format!("downgrade-{}", uuid::Uuid::new_v4().simple());
+    let dir = f.path(&damaged);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("manifest.json"), "{broken").unwrap();
+    assert!(f.restore(&damaged).is_err());
+    let visible = f.saved();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, snapshot.id);
+    assert_eq!(visible[0].damaged_count, Some(1));
+    fs::write(f.home.join("config.toml"), "current").unwrap();
+    f.restore(&snapshot.id).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.home.join("config.toml")).unwrap(),
+        "desired"
+    );
+    assert_eq!(fs::read(dir.join("manifest.json")).unwrap(), b"{broken");
+}
+
+#[test]
+fn vault_prompts_never_hold_profile_locks_during_capture_or_restore() {
+    struct AssertingVault<'a>(&'a Fixture);
+    impl AssertingVault<'_> {
+        fn check(&self) {
+            let _guard = self
+                .0
+                .manager
+                .shared_state
+                .try_acquire_lock(&self.0.home, "other", "check", "probe")
+                .expect("vault access must be outside the profile lock");
+        }
+    }
+    impl CredentialVault for AssertingVault<'_> {
+        fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<::connections::SecretBytes>, ::connections::ConnectionError> {
+            self.check();
+            self.0.vault.get(id)
+        }
+        fn put(&self, id: &str, bytes: &[u8]) -> Result<(), ::connections::ConnectionError> {
+            self.check();
+            self.0.vault.put(id, bytes)
+        }
+        fn remove(&self, id: &str) -> Result<(), ::connections::ConnectionError> {
+            self.check();
+            self.0.vault.remove(id)
+        }
+    }
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "before").unwrap();
+    let vault = AssertingVault(&f);
+    let snapshot = f
+        .manager
+        .create_downgrade_snapshot_with_vault(
+            APP,
+            FROM,
+            TO,
+            &f.preview().confirmation,
+            true,
+            &|| Ok(()),
+            &vault,
+        )
+        .unwrap();
+    fs::write(f.home.join("config.toml"), "after").unwrap();
+    let restore = f
+        .manager
+        .preview_downgrade_restore(APP, &snapshot.id, &Closed)
+        .unwrap();
+    f.manager
+        .restore_downgrade_snapshot_with_vault(
+            APP,
+            &snapshot.id,
+            &restore.confirmation,
+            true,
+            &Closed,
+            &vault,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(f.home.join("config.toml")).unwrap(),
+        "before"
+    );
+}

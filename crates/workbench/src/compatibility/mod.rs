@@ -1,6 +1,7 @@
 //! One policy and upgrade history for the three desktop clients. The renderer
 //! never supplies installation paths or claims that a signature is trusted.
 mod config_plugin;
+mod handoff;
 pub use config_plugin::{ConfigPluginAction, ExpectedPlugin};
 mod language;
 mod policy;
@@ -38,6 +39,7 @@ fn automatic_allowed(
 ) -> bool {
     settings.auto_restore
         && (!feed.configured || feed.revision > 0)
+        && ((!feed.expired && !feed.pending_assets) || (feed.expired && feed.confirmed_expiry))
         && !coord
             .compatibility_history_error
             .load(std::sync::atomic::Ordering::Acquire)
@@ -47,6 +49,9 @@ fn automatic_allowed(
 #[serde(rename_all = "camelCase")]
 pub struct ClientCompatibility {
     pub app: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instance_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub version: Option<String>,
@@ -67,6 +72,8 @@ pub struct ClientCompatibility {
 #[serde(rename_all = "camelCase")]
 pub struct CompatibilityReport {
     pub configured: bool,
+    pub expired: bool,
+    pub pending_assets: bool,
     pub sync_enabled: bool,
     pub auto_restore: bool,
     pub revision: u32,
@@ -92,6 +99,55 @@ pub struct CompatibilityReport {
 pub struct Snapshot {
     settings: Settings,
     feed: CompatibilityFeed,
+}
+
+/// A newer veto can be effective while the last usable dictionary still
+/// belongs to the preceding publication. Neither generation is interchangeable.
+#[derive(Clone, PartialEq, Eq)]
+struct ExpiryProof {
+    floor: u32,
+    published: u32,
+    manifest: Option<String>,
+}
+
+impl ExpiryProof {
+    fn read(coord: &OperationCoordinator, feed: &CompatibilityFeed) -> Option<Self> {
+        if !feed.expired || feed.revision == 0 || feed.veto_floor == 0 {
+            return None;
+        }
+        if let Some(hash) = feed.manifest_sha256.as_deref() {
+            if !compatibility_feed::active_pack_dir(coord)?.ends_with(format!("packs-{hash}")) {
+                return None;
+            }
+        } else if feed.pending_assets {
+            return None;
+        }
+        Some(Self {
+            floor: feed.veto_floor,
+            published: feed.revision,
+            manifest: feed.manifest_sha256.clone(),
+        })
+    }
+}
+
+/// A one-shot local confirmation. It never refreshes a channel, changes user
+/// settings, or restores an expired release's positive matching metadata.
+pub fn confirm_expired_recovery(
+    coordinator: &OperationCoordinator,
+    revision: u32,
+) -> Result<Snapshot, WorkbenchError> {
+    let mut feed = compatibility_feed::observe_expiry(coordinator)?;
+    let settings = preferences::settings(coordinator, None, None)?;
+    if !settings.auto_restore
+        || feed.veto_floor != revision
+        || ExpiryProof::read(coordinator, &feed).is_none()
+    {
+        return Err(WorkbenchError::precondition(
+            "兼容状态已变化，请重新检查后确认。",
+        ));
+    }
+    feed.confirmed_expiry = true;
+    Ok(Snapshot { settings, feed })
 }
 
 /// Captured before the Store payload replaces the selected portable copy.
@@ -155,13 +211,13 @@ pub async fn refresh_with_mirror(
             .await
             .unwrap_or_else(|_| {
                 let mut cached = compatibility_feed::load(coordinator);
-                if cached.revision > 0 {
+                if cached.revision > 0 && cached.warning.is_none() {
                     cached.warning = Some("同步失败，继续使用有效的已签名缓存。".into());
                 }
                 cached
             })
     } else {
-        compatibility_feed::load(coordinator)
+        compatibility_feed::observe_expiry(coordinator)?
     };
     // A throttled retry returns an empty snapshot too. Preserve the reason for
     // pausing writes on every scan, including after reopening the application.
@@ -208,6 +264,13 @@ impl CompatibilityRuntime {
             _ => crate::scan::scan_all_apps(coordinator, false)?,
         };
         let Snapshot { settings, mut feed } = snapshot;
+        let can_confirm = state.review_expiry(coordinator, &feed)?;
+        if feed.expired && feed.pending_assets && can_confirm {
+            feed.warning = Some(format!(
+                "兼容规则 r{} 已过期，禁用规则仍然有效。仅在确认后使用上次验证的词库 r{}。",
+                feed.veto_floor, feed.revision
+            ));
+        }
         if coordinator
             .compatibility_history_error
             .load(std::sync::atomic::Ordering::Acquire)
@@ -222,12 +285,24 @@ impl CompatibilityRuntime {
             settings,
             plugins,
         };
-        let (clients, changed) = state.inspect(&run, &report);
+        let (mut clients, changed) = state.inspect(&run, &report);
+        if feed.expired && !can_confirm {
+            feed.warning = Some("兼容规则已过期，未找到可验证的词库，请重新同步。".into());
+            for client in &mut clients {
+                for status in [&mut client.plugin, &mut client.localization] {
+                    if *status == "deferred" {
+                        *status = "pendingAssets".into();
+                    }
+                }
+            }
+        }
         Ok(CompatibilityReport {
             configured: feed.configured,
+            expired: feed.expired,
+            pending_assets: feed.pending_assets,
             sync_enabled: settings.sync_enabled,
             auto_restore: settings.auto_restore,
-            revision: feed.revision,
+            revision: feed.veto_floor.max(feed.revision),
             expires_at: feed.expires_at,
             warning: feed.warning,
             changed,

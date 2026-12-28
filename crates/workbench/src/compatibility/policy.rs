@@ -36,10 +36,14 @@ impl Policy {
         version: Option<&str>,
     ) -> Result<Self, WorkbenchError> {
         let app = &target.app;
+        if feed.invalid_cache {
+            return Err(WorkbenchError::precondition(
+                "兼容缓存校验失败，请重新同步后再试。",
+            ));
+        }
         let platform = crate::installer_trust::host_platform();
         let candidates = || {
-            feed.rules
-                .iter()
+            feed.restrictions()
                 .filter(|r| r.applies_to(app, version, &platform))
         };
         // No large-file reads for a feed consisting only of app/version rules.
@@ -86,7 +90,7 @@ impl Policy {
             primary.as_deref(),
             secondary.as_deref(),
         );
-        let mut policy = Self::for_rule(rule);
+        let mut policy = Self::for_rule(rule.as_ref());
         policy.verified =
             rule.is_some_and(|r| r.reviewed_for(&platform, target.secondary_asar.is_some()));
         Ok(policy)
@@ -108,7 +112,7 @@ pub(crate) fn enforce(
 ) -> Result<(), WorkbenchError> {
     let feed = compatibility_feed::load(coordinator);
     recovery::verify_locked(coordinator, target, plugin, &feed)?;
-    if !feed.rules.iter().any(|r| r.app == target.app) {
+    if !feed.invalid_cache && !feed.restrictions().any(|r| r.app == target.app) {
         return Ok(());
     }
     let version = asar_core::open_header(&target.primary_asar)?.extract_package_version();

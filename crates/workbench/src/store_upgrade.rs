@@ -53,7 +53,7 @@ pub struct CodexStoreUpgradeOptions {
     pub store_product_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstalledStorePackage {
     pub name: String,
     pub package_family_name: Option<String>,
@@ -77,6 +77,17 @@ pub trait StoreUpgradeDriver: Send + Sync {
     fn query_installed_store_codex(&self) -> Result<Option<InstalledStorePackage>, WorkbenchError>;
     fn verify_msix_publisher(&self, msix_path: &Path) -> Result<(), WorkbenchError>;
     fn install_msix_via_appx(&self, msix_path: &Path) -> Result<(), WorkbenchError>;
+    /// Separate dispatch so a normal update can never request a downgrade.
+    fn replace_verified_msix(
+        &self,
+        _path: &Path,
+        _review: &StoreReview,
+        _owner: &mut Option<(u32, u64)>,
+    ) -> Result<(), WorkbenchError> {
+        Err(WorkbenchError::precondition(
+            "当前部署驱动不支持已确认的离线回退。",
+        ))
+    }
 }
 
 pub(crate) fn codex_msix_package_version(path: &Path) -> Option<String> {
@@ -227,6 +238,10 @@ fn classify_appx_install_failure(
     exit_code: Option<i32>,
     is_builtin_administrator: bool,
 ) -> WorkbenchError {
+    let text = exit_code
+        .filter(|code| *code != 0)
+        .map(|code| format!("{combined} HRESULT 0x{:08X}", code as u32));
+    let combined = text.as_deref().unwrap_or(combined);
     if is_in_use_appx_error(combined) {
         return WorkbenchError::new(
             ErrorCode::ProcessRunning,
@@ -294,8 +309,22 @@ fn build_elevated_add_appx_encoded_command(
     expected_sha256: &str,
     error_log_path: &Path,
 ) -> Result<String, WorkbenchError> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    appx_command(msix_path, expected_sha256, error_log_path, false)
+}
 
+#[cfg(any(windows, test))]
+fn appx_command(
+    msix_path: &Path,
+    expected_sha256: &str,
+    error_log_path: &Path,
+    replacement: bool,
+) -> Result<String, WorkbenchError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let force = if replacement {
+        " -ForceUpdateFromAnyVersion"
+    } else {
+        ""
+    };
     if !tx_engine::is_sha256_hex(expected_sha256) {
         return Err(WorkbenchError::precondition(
             "缺少所选 Codex MSIX 的有效 SHA-256。",
@@ -315,11 +344,13 @@ fn build_elevated_add_appx_encoded_command(
            if (Test-Path -LiteralPath $appxMod) {{ Import-Module $appxMod -ErrorAction Stop }}; \
            $actual = (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash; \
            if (-not $actual -or ($actual -ine $expectedSha)) {{ throw 'MSIX SHA-256 mismatch before elevated deployment' }}; \
-           Add-AppxPackage -Path $msix -ErrorAction Stop; \
+           Add-AppxPackage -Path $msix -ErrorAction Stop{force}; \
            exit 0 \
          }} catch {{ \
-           ($_ | Out-String) | Set-Content -LiteralPath $errFile -Encoding UTF8 -Force; \
-           exit 1 \
+           $hr = $_.Exception.HResult; \
+           if (($_ | Out-String) -match '0x(8[0-9a-fA-F]{{7}})') {{ $hr = [Convert]::ToInt32($Matches[1],16) }}; \
+           ($_ | Out-String) | Set-Content -LiteralPath $errFile -Encoding UTF8 -Force -ErrorAction SilentlyContinue; \
+           if (!$hr) {{ exit 1 }}; exit $hr \
          }}"
     );
     let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -340,7 +371,6 @@ pub(crate) mod win32_appx {
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const ERROR_CANCELLED: u32 = 1223;
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const SW_HIDE: i32 = 0;
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -485,7 +515,7 @@ pub(crate) mod win32_appx {
     pub(crate) enum ElevatedRunOutcome {
         Completed(i32),
         UserCancelled,
-        TimedOut,
+        TimedOut(Option<(u32, u64)>),
         LaunchFailed(u32),
     }
 
@@ -536,15 +566,22 @@ pub(crate) mod win32_appx {
             return ElevatedRunOutcome::LaunchFailed(err);
         }
         if sei.h_process == 0 || sei.h_process == -1 {
-            return ElevatedRunOutcome::Completed(0);
+            return ElevatedRunOutcome::TimedOut(None);
         }
         let raw_handle = sei.h_process;
         let wait = unsafe { WaitForSingleObject(raw_handle, timeout_ms) };
-        if wait == WAIT_TIMEOUT {
+        if wait != WAIT_OBJECT_0 {
+            // A failed wait provides no stronger completion proof than a timeout.
+            // Capture the exact elevated process before releasing our only handle.
+            let pid =
+                unsafe { windows_sys::Win32::System::Threading::GetProcessId(raw_handle as _) };
+            let owner = installer::process_identity::handle_time(raw_handle)
+                .filter(|_| pid != 0)
+                .map(|t| (pid, t));
             unsafe {
                 CloseHandle(raw_handle);
             }
-            return ElevatedRunOutcome::TimedOut;
+            return ElevatedRunOutcome::TimedOut(owner);
         }
         let mut exit_code: u32 = 1;
         let got_code =
@@ -645,37 +682,63 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
     }
 
     fn install_msix_via_appx(&self, msix_path: &Path) -> Result<(), WorkbenchError> {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const ELEVATED_APPX_TIMEOUT_MS: u32 = 300_000;
+        deploy_windows_package(msix_path, false, &mut None)
+    }
+    fn replace_verified_msix(
+        &self,
+        path: &Path,
+        review: &StoreReview,
+        owner: &mut Option<(u32, u64)>,
+    ) -> Result<(), WorkbenchError> {
+        self.verify_msix_publisher(path)?;
+        if file_sha256_hex(path)? != review.digest
+            || self.query_installed_store_codex()?.as_ref() != Some(&review.installed)
+        {
+            return Err(invalid_review());
+        }
+        deploy_windows_package(path, true, owner)
+    }
+}
 
-        let ps_exe = resolve_powershell_exe();
-        let clean_msix = clean_windows_msix_path(msix_path);
-        let token = win32_appx::inspect_current_process_token();
+#[cfg(windows)]
+fn deploy_windows_package(
+    msix_path: &Path,
+    replacement: bool,
+    owner: &mut Option<(u32, u64)>,
+) -> Result<(), WorkbenchError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ELEVATED_APPX_TIMEOUT_MS: u32 = 300_000;
 
-        let run_elevated =
-            |fallback_output: Option<(&str, Option<i32>)>| -> Result<(), WorkbenchError> {
-                let expected_sha = file_sha256_hex(msix_path)?;
-                let err_temp = tempfile::Builder::new()
-                    .prefix("cca-appx-elev-")
-                    .suffix(".log")
-                    .tempfile()?;
-                let encoded = build_elevated_add_appx_encoded_command(
-                    msix_path,
-                    &expected_sha,
-                    err_temp.path(),
-                )?;
-                match win32_appx::run_elevated_powershell(&ps_exe, &encoded, ELEVATED_APPX_TIMEOUT_MS) {
+    let ps_exe = resolve_powershell_exe();
+    let clean_msix = clean_windows_msix_path(msix_path);
+    let token = win32_appx::inspect_current_process_token();
+
+    let mut run_elevated =
+        |fallback_output: Option<(&str, Option<i32>)>| -> Result<(), WorkbenchError> {
+            let expected_sha = file_sha256_hex(msix_path)?;
+            let err_temp = tempfile::Builder::new()
+                .prefix("cca-appx-elev-")
+                .suffix(".log")
+                .tempfile()?;
+            let encoded = if replacement {
+                appx_command(msix_path, &expected_sha, err_temp.path(), true)?
+            } else {
+                build_elevated_add_appx_encoded_command(msix_path, &expected_sha, err_temp.path())?
+            };
+            match win32_appx::run_elevated_powershell(&ps_exe, &encoded, ELEVATED_APPX_TIMEOUT_MS) {
                 win32_appx::ElevatedRunOutcome::Completed(0) => Ok(()),
                 win32_appx::ElevatedRunOutcome::UserCancelled => Err(WorkbenchError::new(
                     ErrorCode::Permission,
                     "已取消管理员权限授权（UAC）。Codex 官方 MSIX 包含系统级沙盒服务，部署需要管理员权限；请重试并在系统 UAC 窗口点击「是」，或改选「便携安装」。",
                 )),
-                win32_appx::ElevatedRunOutcome::TimedOut => Err(WorkbenchError::new(
+                win32_appx::ElevatedRunOutcome::TimedOut(process) => {
+                    *owner=process;
+                    Err(WorkbenchError::new(
                     ErrorCode::Timeout,
                     "等待管理员 Add-AppxPackage 部署超时，请稍后点击「重新扫描」确认安装状态。",
-                )),
+                ))},
                 win32_appx::ElevatedRunOutcome::LaunchFailed(err_code) => {
                     if let Some((raw, code)) = fallback_output {
                         Err(classify_appx_install_failure(
@@ -708,22 +771,22 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
                     ))
                 }
             }
-            };
+        };
 
-        // When the MSIX manifest explicitly declares machine-level service capabilities
-        // (such as Codex's `CodexSandboxService` / `packagedServices`) and the manager is
-        // not elevated, directly elevate without asking an extra in-app prompt or wasting
-        // a doomed non-elevated attempt.
-        let manifest_requires_admin = inspect_msix_manifest_identity(msix_path)
-            .map(|id| id.requires_admin_install)
-            .unwrap_or(false);
-        if !token.is_elevated && manifest_requires_admin {
-            return run_elevated(None);
-        }
+    // When the MSIX manifest explicitly declares machine-level service capabilities
+    // (such as Codex's `CodexSandboxService` / `packagedServices`) and the manager is
+    // not elevated, directly elevate without asking an extra in-app prompt or wasting
+    // a doomed non-elevated attempt.
+    let manifest_requires_admin = inspect_msix_manifest_identity(msix_path)
+        .map(|id| id.requires_admin_install)
+        .unwrap_or(false);
+    if replacement || (!token.is_elevated && manifest_requires_admin) {
+        return run_elevated(None);
+    }
 
-        // An application can reopen after our process check. Let AppX report
-        // the conflict so the user can close it without losing unsaved work.
-        let output = Command::new(&ps_exe)
+    // An application can reopen after our process check. Let AppX report
+    // the conflict so the user can close it without losing unsaved work.
+    let output = Command::new(&ps_exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -739,27 +802,26 @@ impl StoreUpgradeDriver for WindowsStoreUpgradeDriver {
             .output()
             .map_err(|e| WorkbenchError::from(e).context("调用 Add-AppxPackage 安装 MSIX 失败"))?;
 
-        if output.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = format!("{stderr}\n{stdout}");
-
-        // Directly elevate on-demand whenever non-elevated AppX rejects with access denied.
-        if !token.is_elevated
-            && !is_in_use_appx_error(&combined)
-            && is_elevation_required_appx_error(&combined)
-        {
-            return run_elevated(Some((&combined, output.status.code())));
-        }
-
-        Err(classify_appx_install_failure(
-            &combined,
-            output.status.code(),
-            token.is_builtin_administrator,
-        ))
+    if output.status.success() {
+        return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{stderr}\n{stdout}");
+
+    // Directly elevate on-demand whenever non-elevated AppX rejects with access denied.
+    if !token.is_elevated
+        && !is_in_use_appx_error(&combined)
+        && is_elevation_required_appx_error(&combined)
+    {
+        return run_elevated(Some((&combined, output.status.code())));
+    }
+
+    Err(classify_appx_install_failure(
+        &combined,
+        output.status.code(),
+        token.is_builtin_administrator,
+    ))
 }
 
 #[cfg(not(windows))]
@@ -826,6 +888,169 @@ pub(crate) fn check_codex_version(
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreReview {
+    installed: InstalledStorePackage,
+    pub(crate) package_version: String,
+    pub(crate) app_version: String,
+    digest: String,
+}
+
+impl StoreReview {
+    pub(crate) fn comparison_versions(&self) -> (&str, &str) {
+        let from = self
+            .installed
+            .app_version
+            .as_deref()
+            .expect("validated package");
+        if compare_dotted_versions(from, &self.app_version) == Some(Ordering::Equal)
+            && compare_dotted_versions(&self.installed.package_version, &self.package_version)
+                == Some(Ordering::Greater)
+        {
+            (&self.installed.package_version, &self.package_version)
+        } else {
+            (from, &self.app_version)
+        }
+    }
+}
+
+fn invalid_review() -> WorkbenchError {
+    WorkbenchError::precondition("Codex 商店安装的包身份、内部版本或当前安装已变化，请重新预览。")
+}
+
+/// A shell version never stands in for the embedded release. Inspect both
+/// before asking for consent. Signature verification repeats at deployment.
+pub(crate) fn review_store_package(
+    archive: &Path,
+    selected: &str,
+    digest: &str,
+    installed: InstalledStorePackage,
+) -> Result<StoreReview, WorkbenchError> {
+    let mut asar = Vec::new();
+    let identity = installer::archive::inspect_msix_with_app_asar(archive, &mut asar)?;
+    let release = asar_core::parse_asar_bytes(asar)?
+        .extract_package_version()
+        .ok_or_else(invalid_review)?;
+    let current = installed
+        .app_version
+        .as_deref()
+        .ok_or_else(invalid_review)?;
+    let family = installed
+        .package_family_name
+        .as_deref()
+        .ok_or_else(invalid_review)?;
+    let cpu = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => return Err(invalid_review()),
+    };
+    let arch = identity
+        .architecture
+        .as_ref()
+        .is_some_and(|v| v.eq_ignore_ascii_case(cpu));
+    if !arch
+        || !identity.has_signature
+        || !identity.has_blockmap
+        || identity.publisher.is_none()
+        || !identity.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
+        || !installed
+            .name
+            .eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
+        || !family.to_ascii_lowercase().starts_with("openai.codex_")
+        || !installer::is_stable_version(&release)
+        || codex_msix_package_version(archive).as_ref() != Some(&identity.version)
+    {
+        return Err(invalid_review());
+    }
+    check_codex_version(selected, Some(&identity.version), Some(&release))?;
+    let shell = compare_dotted_versions(&installed.package_version, &identity.version)
+        .ok_or_else(invalid_review)?;
+    let app = compare_dotted_versions(current, &release).ok_or_else(invalid_review)?;
+    if shell.is_lt() || app.is_lt() {
+        return Err(invalid_review());
+    }
+    Ok(StoreReview {
+        installed,
+        package_version: identity.version,
+        app_version: release,
+        digest: digest.into(),
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingAppx {
+    already_present: bool,
+    owner: Option<(u32, u64)>,
+    digest: String,
+    package_version: String,
+    app_version: Option<String>,
+}
+
+impl OperationCoordinator {
+    /// Startup maintenance only. Never infer completion from age or delete
+    /// an unidentified child, even if the staging directory looks familiar.
+    pub fn settle_completed_msix(
+        &self,
+        driver: &dyn StoreUpgradeDriver,
+    ) -> Result<usize, WorkbenchError> {
+        let downloads = tx_engine::checked_path(&self.shared_state.base_dir().join("downloads"))?;
+        if !downloads.try_exists()? {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for dir in fs::read_dir(&downloads)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir()
+                || !dir.file_name().to_string_lossy().starts_with("cca-msix-")
+            {
+                continue;
+            }
+            let root = tx_engine::checked_path(&dir.path())?;
+            let marker = tx_engine::checked_path(&root.join("pending-appx.json"))?;
+            if !marker.try_exists()? || !marker.is_file() || marker.metadata()?.len() > 4096 {
+                continue;
+            }
+            let _lock = self.shared_state.try_acquire_lock(
+                &root,
+                &self.flavor_id,
+                &next_tx_id("appx-settle"),
+                "appx-settle",
+            )?;
+            let Ok(receipt) = serde_json::from_slice::<PendingAppx>(&fs::read(&marker)?) else {
+                continue;
+            };
+            // For a same-version reinstall, the old registration by itself
+            // cannot prove that the elevated process has released the alias.
+            match receipt.owner {
+                Some((pid, start)) if installer::process_identity::may_be_running(pid, start) => {
+                    continue
+                }
+                None if receipt.already_present => continue,
+                _ => {}
+            }
+            let Some(installed) = driver.query_installed_store_codex()? else {
+                continue;
+            };
+            let alias = tx_engine::checked_path(&root.join("ChatGPT.msix"))?;
+            if installed.name != CODEX_STORE_PACKAGE_NAME
+                || installed.package_version != receipt.package_version
+                || receipt.app_version.is_some() && receipt.app_version != installed.app_version
+                || !alias.is_file()
+                || !file_sha256_hex(&alias)?.eq_ignore_ascii_case(&receipt.digest)
+                || fs::read_dir(&root)?.count() != 2
+            {
+                continue;
+            }
+            fs::remove_file(alias)?;
+            fs::remove_file(marker)?;
+            fs::remove_dir(&root)?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
 }
 
 fn inspect_selected_package(
@@ -897,21 +1122,30 @@ pub(crate) fn check_codex_portable_roots(
 
 impl OperationCoordinator {
     pub(crate) fn codex_portable_roots(&self) -> Result<Vec<PathBuf>, WorkbenchError> {
-        let roots: Vec<_> = self
-            .path_guard
-            .snapshot_roots()
+        let inventory = self.path_guard.snapshot_roots();
+        let selected = inventory
+            .iter()
+            .find(|root| root.app == "codex")
+            .filter(|root| !root.read_only)
+            .map(|root| root.path.clone());
+        if selected.as_ref().is_some_and(|root| !root.is_dir()) {
+            return Err(WorkbenchError::precondition(
+                "当前 Codex 便携副本已移动，请重新扫描并选择。",
+            ));
+        }
+        let roots: Vec<_> = inventory
             .into_iter()
             .filter(|r| r.app == "codex" && !r.read_only && r.path.is_dir())
             .map(|r| r.path)
             .collect();
-        // As in scan.rs, the last registered copy takes precedence over older
-        // version directories. The chosen destination is also checked separately.
+        // The scanner orders the selected physical copy first. Fall back to
+        // registration order only when the active installation is the Store.
         if roots.len() > 1 {
-            for entry in self
-                .load_registered_portable_installations_checked()?
-                .iter()
-                .rev()
-            {
+            let registered = self.load_registered_portable_installations_checked()?;
+            if let Some(root) = selected {
+                return Ok(vec![root]);
+            }
+            for entry in registered.iter().rev() {
                 if entry.app == "codex" && Path::new(&entry.primary_asar).is_file() {
                     if let Some(root) = roots
                         .iter()
@@ -938,6 +1172,16 @@ impl OperationCoordinator {
         options: &CodexStoreUpgradeOptions,
         driver: &dyn StoreUpgradeDriver,
         probe: &dyn ProcessProbe,
+    ) -> Result<CodexStoreUpgradeResult, WorkbenchError> {
+        self.deploy_store_package(options, driver, probe, None)
+    }
+
+    pub(crate) fn deploy_store_package(
+        &self,
+        options: &CodexStoreUpgradeOptions,
+        driver: &dyn StoreUpgradeDriver,
+        probe: &dyn ProcessProbe,
+        review: Option<&StoreReview>,
     ) -> Result<CodexStoreUpgradeResult, WorkbenchError> {
         validate_store_product_id(options.store_product_id.as_deref())?;
         let archive = options.archive_path.as_deref().ok_or_else(|| {
@@ -969,7 +1213,8 @@ impl OperationCoordinator {
         // Authenticode and AppX require a .msix extension. Create a private
         // temporary alias for .verified cache files and hold the same file
         // read-only through hash, signature, payload checks and deployment.
-        let temporary;
+        let _pinned = crate::download::package_cache::pin_cached(&self.shared_state, archive)?;
+        let mut temporary = None;
         let linked;
         let archive = if archive
             .extension()
@@ -979,10 +1224,11 @@ impl OperationCoordinator {
         } else {
             let staging = self.shared_state.base_dir().join("downloads");
             fs::create_dir_all(&staging)?;
-            temporary = tempfile::Builder::new()
+            let dir = tempfile::Builder::new()
                 .prefix("cca-msix-")
-                .tempdir_in(staging)?;
-            linked = temporary.path().join("ChatGPT.msix");
+                .tempdir_in(tx_engine::checked_path(&staging)?)?;
+            linked = dir.path().join("ChatGPT.msix");
+            temporary = Some(dir);
             if fs::hard_link(archive, &linked).is_err() {
                 fs::copy(archive, &linked)?;
             }
@@ -1001,7 +1247,16 @@ impl OperationCoordinator {
         let (target, target_app) = inspect_selected_package(archive, selected)?;
         guard.checkpoint()?;
         let before = driver.query_installed_store_codex()?;
-        if let Some((current, next)) = before
+        if let Some(review) = review {
+            if before.as_ref() != Some(&review.installed)
+                || review.package_version != target
+                || review.app_version
+                    != archived_codex_app_version(archive).ok_or_else(invalid_review)?
+                || !review.digest.eq_ignore_ascii_case(expected)
+            {
+                return Err(invalid_review());
+            }
+        } else if let Some((current, next)) = before
             .as_ref()
             .and_then(|pkg| pkg.app_version.as_deref())
             .zip(target_app.as_deref())
@@ -1022,12 +1277,12 @@ impl OperationCoordinator {
             })
             .transpose()?;
         let (method, after) = match (before, order) {
-            (Some(_), Some(Ordering::Greater)) => {
+            (Some(_), Some(Ordering::Greater)) if review.is_none() => {
                 return Err(WorkbenchError::precondition(format!(
                     "所选 Codex MSIX v{target} 低于本机包版本，仅支持下载。"
                 )));
             }
-            (Some(installed), Some(Ordering::Equal)) => {
+            (Some(installed), Some(Ordering::Equal)) if review.is_none() => {
                 (CodexStoreUpgradeMethod::AlreadyUpToDate, installed)
             }
             (installed, _) => {
@@ -1039,7 +1294,34 @@ impl OperationCoordinator {
                     return Err(blocked);
                 }
                 guard.transition(OperationPhase::Committing)?;
-                driver.install_msix_via_appx(archive)?;
+                let mut owner = None;
+                let result = if let Some(proof) = review {
+                    driver.replace_verified_msix(archive, proof, &mut owner)
+                } else {
+                    driver.install_msix_via_appx(archive)
+                };
+                if let Err(error) = result {
+                    if error.code == ErrorCode::Timeout {
+                        if let Some(temp) = temporary.take() {
+                            let retained = temp.keep();
+                            let pending = PendingAppx {
+                                already_present: order == Some(Ordering::Equal),
+                                owner,
+                                digest: expected.to_owned(),
+                                package_version: target.clone(),
+                                app_version: review
+                                    .map(|r| r.app_version.clone())
+                                    .or_else(|| target_app.clone()),
+                            };
+                            tx_engine::write_atomic_json(
+                                &retained.join("pending-appx.json"),
+                                &pending,
+                                &tx_id,
+                            )?;
+                        }
+                    }
+                    return Err(error);
+                }
                 let after = driver.query_installed_store_codex()?.ok_or_else(|| {
                     WorkbenchError::precondition(
                         "离线安装命令已退出，尚未检测到 Codex MSIX。请重新扫描。",
@@ -1050,6 +1332,10 @@ impl OperationCoordinator {
         };
         if !after.name.eq_ignore_ascii_case(CODEX_STORE_PACKAGE_NAME)
             || after.package_version != target
+            || review.is_some_and(|r| {
+                after.app_version.as_ref() != Some(&r.app_version)
+                    || after.package_family_name != r.installed.package_family_name
+            })
         {
             return Err(WorkbenchError::new(
                 ErrorCode::IntegrityMismatch,
@@ -1154,6 +1440,15 @@ mod tests {
         ) -> Result<Option<InstalledStorePackage>, WorkbenchError> {
             Ok(self.installed.lock().unwrap().clone())
         }
+        fn replace_verified_msix(
+            &self,
+            path: &Path,
+            review: &StoreReview,
+            _owner: &mut Option<(u32, u64)>,
+        ) -> Result<(), WorkbenchError> {
+            assert_eq!(file_sha256_hex(path).unwrap(), review.digest);
+            self.install_msix_via_appx(path)
+        }
         fn install_msix_via_appx(&self, _: &Path) -> Result<(), WorkbenchError> {
             *self.appx_calls.lock().unwrap() += 1;
             if let Some(code) = self.error {
@@ -1183,7 +1478,7 @@ mod tests {
         files.insert(
             "AppxManifest.xml".into(),
             format!(
-                r#"<?xml version="1.0"?><Package><Identity Name="OpenAI.Codex" Version="{version}" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /></Package>"#
+                r#"<?xml version="1.0"?><Package><Identity Name="OpenAI.Codex" Version="{version}" ProcessorArchitecture="{}" Publisher="CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B" /></Package>"#,if cfg!(target_arch="aarch64"){"arm64"}else{"x64"}
             )
             .into_bytes(),
         );
@@ -1218,6 +1513,157 @@ mod tests {
             catalog_version: Some(selected.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shell_only_rollback_still_requires_a_snapshot_even_with_the_same_inner_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, digest) = make_msix_fixture(dir.path(), PACKAGE);
+        let mut before = installed("26.1209.2771.0");
+        before.package_family_name = Some("OpenAI.Codex_fixture".into());
+        for label in [PACKAGE, RELEASE] {
+            let review = review_store_package(&file, label, &digest, before.clone()).unwrap();
+            assert_eq!(review.comparison_versions(), ("26.1209.2771.0", PACKAGE));
+            assert_eq!(review.app_version, RELEASE);
+        }
+    }
+
+    #[test]
+    fn only_reviewed_signed_and_double_bound_msix_can_use_the_replacement_route() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let temp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(temp.path());
+        let selected = options(temp.path(), RELEASE);
+        let file = selected.archive_path.as_ref().unwrap();
+        let sha = selected.expected_sha256.as_ref().unwrap();
+        let mut current = installed("26.1212.8412.0");
+        current.app_version = Some("26.1212.42001".into());
+        current.package_family_name = Some("OpenAI.Codex_fixture".into());
+        let mut target = installed(PACKAGE);
+        target.package_family_name = current.package_family_name.clone();
+        let driver = MockDriver {
+            installed: Mutex::new(Some(current.clone())),
+            next: Some(target.clone()),
+            ..Default::default()
+        };
+        assert!(coord
+            .upgrade_codex_msix_store_with_driver(&selected, &driver, &IdleProbe)
+            .is_err());
+        assert!(review_store_package(file, "26.1199.1111", sha, current.clone()).is_err());
+        let review = review_store_package(file, RELEASE, sha, current.clone()).unwrap();
+        let wrong = MockDriver {
+            installed: Mutex::new(Some(current.clone())),
+            reject_signature: true,
+            ..Default::default()
+        };
+        assert!(coord
+            .deploy_store_package(&selected, &wrong, &IdleProbe, Some(&review))
+            .is_err());
+        assert_eq!(*wrong.appx_calls.lock().unwrap(), 0);
+        current.app_version = Some("26.1212.42002".into());
+        *driver.installed.lock().unwrap() = Some(current);
+        assert!(coord
+            .deploy_store_package(&selected, &driver, &IdleProbe, Some(&review))
+            .is_err());
+        assert_eq!(*driver.appx_calls.lock().unwrap(), 0);
+        *driver.installed.lock().unwrap() = Some(review.installed.clone());
+        let done = coord
+            .deploy_store_package(&selected, &driver, &IdleProbe, Some(&review))
+            .unwrap();
+        assert_eq!(done.after_version.as_deref(), Some(RELEASE));
+        assert_eq!(done.after_package_version.as_deref(), Some(PACKAGE));
+        let same = review_store_package(file, PACKAGE, sha, target).unwrap();
+        coord
+            .deploy_store_package(&selected, &driver, &IdleProbe, Some(&same))
+            .unwrap();
+        assert_eq!(*driver.appx_calls.lock().unwrap(), 2);
+        for force in [true, false] {
+            let encoded = appx_command(file, sha, Path::new("log"), force).unwrap();
+            let bytes = STANDARD.decode(encoded).unwrap();
+            let (units, remaining) = bytes.as_chunks::<2>();
+            assert!(remaining.is_empty(), "incomplete UTF-16 code unit");
+            let script = String::from_utf16(
+                &units
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            assert_eq!(script.contains("-ForceUpdateFromAnyVersion"), force);
+            assert!(script.contains("exit $hr"));
+            assert!(script.contains("Get-FileHash"));
+        }
+    }
+
+    #[test]
+    fn reinstall_timeout_cannot_be_settled_by_the_preexisting_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let mut selected = options(tmp.path(), RELEASE);
+        let cache = tmp.path().join("reinstall.verified");
+        fs::rename(selected.archive_path.as_ref().unwrap(), &cache).unwrap();
+        selected.archive_path = Some(cache.clone());
+        let mut before = installed(PACKAGE);
+        before.package_family_name = Some("OpenAI.Codex_fixture".into());
+        let review = review_store_package(
+            &cache,
+            RELEASE,
+            selected.expected_sha256.as_ref().unwrap(),
+            before.clone(),
+        )
+        .unwrap();
+        let driver = MockDriver {
+            installed: Mutex::new(Some(before)),
+            error: Some(ErrorCode::Timeout),
+            ..Default::default()
+        };
+        let err = coord
+            .deploy_store_package(&selected, &driver, &IdleProbe, Some(&review))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 0);
+        assert!(cache.is_file());
+    }
+
+    #[test]
+    fn timeout_keeps_the_owned_msix_alias_and_hresult_survives_without_a_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coord = make_coordinator(tmp.path());
+        let mut selected = options(tmp.path(), RELEASE);
+        let cache = tmp.path().join("download.verified");
+        fs::rename(selected.archive_path.as_ref().unwrap(), &cache).unwrap();
+        selected.archive_path = Some(cache.clone());
+        let driver = MockDriver {
+            error: Some(ErrorCode::Timeout),
+            ..Default::default()
+        };
+        let err = coord
+            .upgrade_codex_msix_store_with_driver(&selected, &driver, &IdleProbe)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout);
+        let downloads = coord.shared_state.base_dir().join("downloads");
+        let paths: Vec<_> = fs::read_dir(&downloads)
+            .unwrap()
+            .map(|r| r.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(paths.len(), 1);
+        let alias = paths[0].join("ChatGPT.msix");
+        assert_eq!(
+            file_sha256_hex(&alias).unwrap(),
+            selected.expected_sha256.unwrap()
+        );
+        assert!(cache.exists());
+        assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 0);
+        assert!(alias.is_file());
+        *driver.installed.lock().unwrap() = Some(installed(PACKAGE));
+        assert_eq!(coord.settle_completed_msix(&driver).unwrap(), 1);
+        assert!(!alias.exists() && cache.exists());
+        assert_eq!(
+            classify_appx_install_failure("", Some(0x80073d02u32 as i32), false).code,
+            ErrorCode::ProcessRunning
+        );
     }
 
     #[test]

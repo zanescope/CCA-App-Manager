@@ -13,6 +13,77 @@ pub(super) fn preference(
         .or_else(|| crate::claude_protocol::read_client_track(&coordinator.shared_state, app))
 }
 
+pub(super) struct PortableCopy<'a> {
+    pub target: &'a InstallTargetFiles,
+    pub key: String,
+    pub track: String,
+}
+
+/// Keep the newest registration for a physical root, including its exact
+/// executable binding. An automatically detected duplicate cannot replace it.
+pub(super) fn codex_copies<'a>(
+    registered: &'a [InstallTargetFiles],
+    detected: Option<&'a InstallTargetFiles>,
+) -> Vec<PortableCopy<'a>> {
+    let mut seen = HashSet::new();
+    registered
+        .iter()
+        .rev()
+        .chain(detected)
+        .filter_map(|target| {
+            let key = normalized_scan_path_key(&target.install_root);
+            seen.insert(key.clone()).then(|| PortableCopy {
+                target,
+                track: format!("portable-{}", tx_engine::sha256_hex(key.as_bytes())),
+                key,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn identify_codex_copies(
+    options: &mut Vec<ClaudeInstallOption>,
+    mut copies: Vec<PortableCopy<'_>>,
+    preferred: Option<&str>,
+) {
+    // A previously addressed copy keeps its private key after a sibling is
+    // removed. A legacy single-copy installation keeps its old "portable" key.
+    if copies.is_empty()
+        || (copies.len() == 1 && !preferred.is_some_and(|track| track.starts_with("portable-")))
+    {
+        return;
+    }
+    let Some(index) = options.iter().position(|o| o.install_kind == "portable") else {
+        return;
+    };
+    let chosen = options.remove(index);
+    let active_key = normalized_scan_path_key(Path::new(&chosen.install_root));
+    copies.sort_by(|a, b| a.key.cmp(&b.key));
+    let multiple = copies.len() > 1;
+    for (index, copy) in copies.into_iter().enumerate() {
+        let label = if multiple {
+            format!("便携版 {}", index + 1)
+        } else {
+            "便携版".into()
+        };
+        let target = copy.target;
+        let app_version = if copy.key == active_key {
+            chosen.app_version.clone()
+        } else {
+            detect_local_app_version(target.primary_asar.to_str(), target.install_root.to_str())
+        };
+        options.push(ClaudeInstallOption {
+            track: copy.track,
+            label,
+            install_kind: "portable".into(),
+            install_root: target.install_root.display().to_string(),
+            exe_path: target.exe_path.as_ref().map(|p| p.display().to_string()),
+            app_version,
+            active: chosen.active && copy.key == active_key,
+        });
+    }
+}
+
 pub(super) fn select_codex(
     active: &mut CodexInstallation,
     msix: Option<&Path>,
@@ -144,6 +215,111 @@ mod tests {
     use super::*;
     use crate::claude_protocol::{read_client_track, write_client_track};
     use serde_json::json;
+
+    #[test]
+    fn separate_codex_installations_select_by_root_and_keep_recovery_priority() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let guard = crate::path_guard::PathGuard::empty();
+        guard.allow_root(&base).unwrap();
+        let coordinator = OperationCoordinator::new(
+            tx_engine::SharedStateRoot::with_base_dir(state.clone()),
+            guard,
+            crate::audit_store::AuditStore::open(base.join("audit.jsonl")),
+            "fixture",
+        );
+        let old = base.join("first");
+        let new = base.join("second");
+        let register = |root: &Path| {
+            let asar = root.join("resources/app.asar");
+            std::fs::create_dir_all(asar.parent().unwrap()).unwrap();
+            asar_core::fixture::AsarFixtureBuilder::new()
+                .with_package_version("codex", "3.1.0")
+                .write_to_disk(&asar)
+                .unwrap();
+            let exe = root.join("Codex.exe");
+            std::fs::write(&exe, b"fixture").unwrap();
+            json!({"app":"codex", "installRoot":root, "primaryAsar":asar,
+                "exePath":exe,"registeredAt":"2026-12-28T00:00:00Z"})
+        };
+        let first = register(&old);
+        let second = register(&new);
+        let path = state.join("registered-installations.json");
+        let inventory = |entries| {
+            std::fs::write(
+                &path,
+                json!({"schemaVersion":1,"entries":entries}).to_string(),
+            )
+            .unwrap()
+        };
+        let scan = |track: Option<&str>| {
+            let empty = json!({
+                "detected":false,"installKind":"not-found","hasBackup":false,"cliDetected":false,
+                "portableRecommended":false,"hasStaleApiKeyHelper":false,"cacheDirsFound":0,"notes":[]
+            });
+            scan_results_inner(
+                &coordinator,
+                false,
+                false,
+                serde_json::from_value(empty.clone()).unwrap(),
+                serde_json::from_value(empty.clone()).unwrap(),
+                serde_json::from_value(empty).unwrap(),
+                Vec::new(),
+                track.map(|name| ("codex", name)),
+                Some(Vec::new()),
+                Some(Vec::new()),
+                |_, _| {},
+            )
+        };
+        write_client_track(&coordinator.shared_state, "codex", "portable").unwrap();
+        inventory(json!([first]));
+        assert_eq!(
+            scan(None).unwrap().codex_install_options[0].track,
+            "portable"
+        );
+        inventory(json!([first, second]));
+        let original = std::fs::read(&path).unwrap();
+        let options = scan(None).unwrap().codex_install_options;
+        assert_eq!(options.len(), 2);
+        assert_ne!(options[0].track, options[1].track);
+        assert_eq!(options.iter().filter(|item| item.active).count(), 1);
+        coordinator.require_active_root("codex", &new).unwrap();
+        let selected = &options
+            .iter()
+            .find(|o| Path::new(&o.install_root) == old)
+            .unwrap()
+            .track;
+        assert!(selected.starts_with("portable-"));
+        assert!(!selected.contains("first"));
+        assert!(scan(Some("portable")).is_err());
+        assert!(scan(Some(&format!("portable-{}", "0".repeat(64)))).is_err());
+        assert!(
+            write_client_track(&coordinator.shared_state, "codex", "portable-../first").is_err()
+        );
+        let report = scan(Some(selected)).unwrap();
+        coordinator.require_active_root("codex", &old).unwrap();
+        assert!(coordinator.require_active_root("codex", &new).is_err());
+        assert_eq!(
+            coordinator.codex_portable_roots().unwrap().as_slice(),
+            std::slice::from_ref(&old)
+        );
+        assert_eq!(report.codex.app_version.as_deref(), Some("3.1.0"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        write_client_track(&coordinator.shared_state, "codex", selected).unwrap();
+        inventory(json!([second, first, second]));
+        let report = scan(None).unwrap();
+        assert_eq!(report.codex_install_options.len(), 2);
+        coordinator.require_active_root("codex", &old).unwrap();
+        let tx = coordinator.shared_state.install_dir_for(&new).unwrap().1;
+        std::fs::create_dir_all(&tx).unwrap();
+        std::fs::write(tx.join("portable-staging.json"), b"{}").unwrap();
+        scan(None).unwrap();
+        coordinator.require_active_root("codex", &new).unwrap();
+        assert!(scan(Some(selected)).is_err());
+        coordinator.require_active_root("codex", &new).unwrap();
+    }
 
     #[test]
     fn linux_antigravity_preview_has_one_track_per_root() {

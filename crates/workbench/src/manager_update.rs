@@ -170,7 +170,11 @@ pub fn manager_version_info(current_version: &str) -> ManagerVersionInfo {
 }
 
 fn clean_version(raw: &str) -> String {
-    raw.trim().trim_start_matches(['v', 'V']).to_string()
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 fn is_valid_github_segment(seg: &str) -> bool {
@@ -436,22 +440,7 @@ fn asset_rank_for_platform(file_name: &str, platform: &str) -> Option<u8> {
 }
 
 fn is_newer_version(current: &str, latest: &str) -> bool {
-    let cur = clean_version(current);
-    let lat = clean_version(latest);
-    if cur.is_empty() || lat.is_empty() || cur == lat {
-        return false;
-    }
-    let cur_core = cur.split(['-', '+']).next().unwrap_or(&cur);
-    let lat_core = lat.split(['-', '+']).next().unwrap_or(&lat);
-    match compare_dotted_versions(cur_core, lat_core) {
-        Some(std::cmp::Ordering::Less) => true,
-        Some(std::cmp::Ordering::Greater) => false,
-        Some(std::cmp::Ordering::Equal) => {
-            // Stable release is newer than prerelease of the same numeric core.
-            cur.contains('-') && !lat.contains('-')
-        }
-        None => false,
-    }
+    compare_dotted_versions(current, latest) == Some(std::cmp::Ordering::Less)
 }
 
 fn validate_safe_https_url(raw: &str, policy: AddressPolicy) -> Option<String> {
@@ -1032,6 +1021,15 @@ impl OperationCoordinator {
         )
         .await?;
 
+        self.replacement_tickets.expire();
+        self.manager_updates
+            .pin_download(ticket.generation, &artifact.path)?;
+        crate::download::package_cache::touch(
+            &self.shared_state,
+            &self.flavor_id,
+            "cca-app-manager",
+            &sha,
+        )?;
         guard.transition(OperationPhase::Committing)?;
         let (exported_name, exported_path) =
             export_verified_to_downloads(&artifact.path, downloads_dir, clean_name, &sha)?;
@@ -1361,6 +1359,21 @@ mod tests {
 
     #[test]
     fn compares_versions_including_prereleases() {
+        let cases: Vec<(String, String, Option<i8>)> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/client_versions.json"))
+                .unwrap();
+        for (current, next, order) in cases {
+            assert_eq!(
+                is_newer_version(&current, &next),
+                order == Some(-1),
+                "{current} → {next}"
+            );
+            assert_eq!(
+                is_newer_version(&next, &current),
+                order == Some(1),
+                "{next} → {current}"
+            );
+        }
         assert!(is_newer_version("1.0.0", "1.0.1"));
         assert!(is_newer_version("v1.0.0", "v1.2.0"));
         assert!(is_newer_version("1.0.0-rc.1", "1.0.0"));

@@ -81,6 +81,18 @@ impl CatalogEvidence {
             .ok_or_else(unavailable)
     }
 
+    pub(crate) fn reviewed_entry(
+        &self,
+        name: &str,
+    ) -> Result<(CatalogAppEntry, ManifestProvenance), WorkbenchError> {
+        self.downloads
+            .lock()
+            .map_err(|_| unavailable())?
+            .get(name)
+            .cloned()
+            .ok_or_else(unavailable)
+    }
+
     pub fn remember_download(
         &self,
         name: &str,
@@ -311,30 +323,41 @@ struct DesktopInstaller<'a, F> {
     invoke: F,
     result: RefCell<Option<(String, Option<i32>, bool)>>,
     observed: RefCell<Option<String>>,
+    replacement_from: Option<String>,
 }
 
 impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> DesktopInstaller<'_, F> {
     fn discover(&self) -> Result<(Option<String>, Option<std::path::PathBuf>), WorkbenchError> {
+        self.coordinator
+            .discover_native_target(self.client, self.macos_track.as_deref())
+    }
+}
+
+impl OperationCoordinator {
+    pub(crate) fn discover_native_target(
+        &self,
+        client: &str,
+        track: Option<&str>,
+    ) -> Result<(Option<String>, Option<std::path::PathBuf>), WorkbenchError> {
         if cfg!(target_os = "macos") {
-            return crate::scan::macos::discover_selected(self.client, self.macos_track.as_deref());
+            return crate::scan::macos::discover_selected(client, track);
         }
-        if cfg!(windows) && self.client == "codex" {
+        if cfg!(windows) && client == "codex" {
             let pkg = WindowsStoreUpgradeDriver.query_installed_store_codex()?;
             return Ok(pkg
                 .map(|p| (Some(p.package_version), Some(p.install_location)))
                 .unwrap_or_default());
         }
-        if self.client == "claude" {
+        if client == "claude" {
             // The official installer only writes to the native installation.
             // Never poll the active Store/portable copy for its result.
-            let (version, root, store) =
-                crate::scan::discover_native_claude_installation(self.coordinator);
+            let (version, root, store) = crate::scan::discover_native_claude_installation(self);
             return Ok(if store { (None, None) } else { (version, root) });
         }
         // Installer polling only consumes version and root. Do not revalidate
         // all clients' backups or log each poll as a manual refresh.
-        let scan = crate::scan::scan_all_apps_discovery_only(self.coordinator)?;
-        let (version, root) = match self.client {
+        let scan = crate::scan::scan_all_apps_discovery_only(self)?;
+        let (version, root) = match client {
             "codex" => (scan.codex.app_version, scan.codex.install_root),
             "antigravity"
                 if scan.antigravity.install_kind.ends_with("portable") && cfg!(windows) =>
@@ -352,6 +375,10 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDri
 {
     fn interactive_handoff(&self) -> bool {
         cfg!(target_os = "macos")
+    }
+
+    fn reviewed_previous_version(&self) -> Option<&str> {
+        self.replacement_from.as_deref()
     }
 
     fn target_root_id(&self) -> Option<&str> {
@@ -395,7 +422,7 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDri
 }
 
 impl OperationCoordinator {
-    fn reconcile_macos_handoff(
+    pub(crate) fn reconcile_macos_handoff(
         &self,
         client: &str,
         root: Option<&Path>,
@@ -457,6 +484,17 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         launch: impl Fn() -> std::io::Result<(String, Option<i32>, bool)>,
     ) -> Result<VerifiedInstallerLaunchResult, WorkbenchError> {
+        self.launch_catalog_with_review(app_id, file, probe, launch, None)
+    }
+
+    pub(crate) fn launch_catalog_with_review(
+        &self,
+        app_id: &str,
+        file: &VerifiedInstallerFile,
+        probe: &dyn ProcessProbe,
+        launch: impl Fn() -> std::io::Result<(String, Option<i32>, bool)>,
+        approval: Option<&crate::coordinator::replacement::Approval>,
+    ) -> Result<VerifiedInstallerLaunchResult, WorkbenchError> {
         let client = desktop_client(app_id).ok_or_else(unavailable)?;
         let (entry, provenance) = self
             .catalog_evidence
@@ -506,22 +544,44 @@ impl OperationCoordinator {
             invoke: launch,
             result: RefCell::default(),
             observed: RefCell::default(),
+            replacement_from: None,
         };
         let (current, root) = driver.discover()?;
+        self.check_linux_installer_target(client, root.as_deref())?;
         if driver.interactive_handoff() {
             driver.target_root_id = root
                 .as_deref()
                 .map(|path| tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()));
         }
-        let action = plan_desktop_install(
-            client,
-            root.as_deref(),
-            current.as_deref(),
-            &expected,
-            driver.interactive_handoff(),
-            probe,
-        )?;
-        let tx_id = tx_engine::next_tx_id("native");
+        let action = if let Some(approval) = approval {
+            approval.verify_native(
+                client,
+                root.as_deref(),
+                current.as_deref(),
+                &expected,
+                &file.sha256,
+            )?;
+            if let Some(blocked) =
+                check_app_processes_for_installer_launch(client, root.as_deref(), probe)
+                    .into_blocking_error()
+            {
+                return Err(blocked);
+            }
+            driver.replacement_from = current;
+            DesktopAction::Launch
+        } else {
+            plan_desktop_install(
+                client,
+                root.as_deref(),
+                current.as_deref(),
+                &expected,
+                driver.interactive_handoff(),
+                probe,
+            )?
+        };
+        let tx_id = approval
+            .map(|r| r.native_tx_id().to_owned())
+            .unwrap_or_else(|| tx_engine::next_tx_id("native"));
         let _guard = self.operation_tracker.try_enter(
             format!("installer-launch:{client}"),
             tx_id.clone(),

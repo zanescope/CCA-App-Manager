@@ -31,6 +31,7 @@ use crate::{
 const MAX_CATALOG_MANIFEST_BYTES: usize = 512 * 1024;
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 20;
 
+pub(crate) mod package_cache;
 mod release_history;
 mod route_history;
 mod transfer;
@@ -734,7 +735,7 @@ impl OperationCoordinator {
         // signed, pinned and custom manifests byte-for-byte.
         if include_desktop_history
             && cleaned_pin.is_none()
-            && manifest_url == release_history::PUBLIC_CATALOG
+            && release_history::is_public(manifest_url)
         {
             if let Some(expanded) =
                 release_history::expand(&verified.manifest, &raw_catalog, mirror_prefix, &guard)
@@ -750,10 +751,8 @@ impl OperationCoordinator {
             }
         }
         self.catalog_evidence.remember_manifest(&verified)?;
-        let apps = verified
-            .manifest
-            .apps
-            .iter()
+        let apps = release_history::window(&verified.manifest.apps)
+            .into_iter()
             .map(|entry| CatalogArtifactSummary {
                 actions: crate::installer_trust::catalog_actions(entry, &verified.provenance, None),
                 id: entry.id.clone(),
@@ -903,6 +902,9 @@ impl OperationCoordinator {
             )
             .await?
         };
+        self.replacement_tickets.expire();
+        self.manager_updates.expire();
+        package_cache::touch(&self.shared_state, &self.flavor_id, &entry.id, &id)?;
         // A completed, verified content-addressed artifact remains reusable if cancellation
         // wins this last race; an interrupted operation never hands the path to its caller.
         guard.transition(OperationPhase::Finishing)?;

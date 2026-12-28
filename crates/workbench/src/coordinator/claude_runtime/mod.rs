@@ -211,6 +211,7 @@ fn snapshot_cached_runtime(
     let receipt = checked_path(&staging.join(format!("{}.release.json", pin.checksum)))?;
     let snapshot = payload::snapshot(&archive, pin)?;
     tx_engine::write_atomic_json(&receipt, release, tx)?;
+    crate::download::package_cache::touch(shared, flavor, "claude-code-runtime", &pin.checksum)?;
     Ok(snapshot)
 }
 
@@ -433,6 +434,12 @@ impl OperationCoordinator {
                 tmp.persist(&cache).map_err(|e| e.error)?;
             }
             tx_engine::write_atomic_json(&release_file, &release, &tx)?;
+            crate::download::package_cache::touch(
+                &self.shared_state,
+                &self.flavor_id,
+                "claude-code-runtime",
+                &pin.checksum,
+            )?;
             archive
         } else {
             let downloads_cache_dir = self.shared_state.base_dir().join("downloads");

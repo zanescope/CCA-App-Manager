@@ -181,6 +181,7 @@ impl Fixture {
         };
         let mut status = ClientCompatibility {
             app: "antigravity".into(),
+            instance_id: None,
             version: Some(version.into()),
             preferred_locale: None,
             match_kind: "unknown".into(),
@@ -612,6 +613,7 @@ fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_depl
             };
             let mut status = ClientCompatibility {
                 app: "codex".into(),
+                instance_id: None,
                 version: Some(version.into()),
                 preferred_locale: None,
                 match_kind: "unknown".into(),
@@ -879,6 +881,7 @@ fn native_preparation_failure_commits_language_only_and_preserves_plugin_intent(
     };
     let mut status = ClientCompatibility {
         app: "antigravity".into(),
+        instance_id: None,
         version: Some("2.41.1".into()),
         preferred_locale: None,
         match_kind: "unknown".into(),
@@ -1267,6 +1270,338 @@ fn archive_rules_stay_bound_after_patching_and_do_not_follow_another_build() {
 }
 
 #[test]
+#[cfg(windows)]
+fn healthy_replacement_retries_only_the_unrestored_layer_after_veto_lifts() {
+    for language in [true, false] {
+        let mut f = Fixture::new();
+        f.localize();
+        f.install();
+        f.upgrade("2.35.0");
+        let channel = TestChannel::new(&mut f.coord);
+        f.feed = channel.with_rules(
+            &f.coord,
+            5,
+            serde_json::json!([{"app":"antigravity","localization":language,"plugin":!language}]),
+        );
+        f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+        let (changed, first) = f.inspect("2.35.0", false);
+        assert!(changed, "{first:?}");
+        let observed =
+            adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap();
+        assert_eq!(observed, (!language, language));
+        assert!(!f.inspect("2.35.0", false).0);
+        f.feed = channel.with_rules(&f.coord, 6, serde_json::json!([]));
+        let (changed, second) = f.inspect("2.35.0", false);
+        assert!(changed, "{second:?}");
+        assert_eq!(
+            adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+            (true, true)
+        );
+        assert!(!f.inspect("2.35.0", false).0);
+    }
+}
+
+#[tokio::test]
+async fn expired_pending_uses_last_signed_pack_only_with_consent_and_keeps_the_new_veto() {
+    let mut f = Fixture::new();
+    f.localize();
+    #[cfg(windows)]
+    f.install();
+    f.upgrade("2.39.0");
+    let channel = TestChannel::new(&mut f.coord);
+    f.feed = channel.expired_pending(&f.coord).await;
+    assert!(f.feed.expired && f.feed.pending_assets);
+    assert_eq!((f.feed.revision, f.feed.veto_floor), (5, 6));
+    assert!(!f.inspect("2.39.0", false).0);
+    let mut prior = f.feed.clone();
+    prior.revision = 4;
+    assert!(f.state.review_expiry(&f.coord, &prior).unwrap());
+    assert!(crate::compatibility::confirm_expired_recovery(&f.coord, 5).is_err());
+    let confirmed = crate::compatibility::confirm_expired_recovery(&f.coord, 6).unwrap();
+    assert!(f.state.review_expiry(&f.coord, &confirmed.feed).is_err());
+    assert!(f.state.review_expiry(&f.coord, &f.feed).unwrap());
+    f.feed = crate::compatibility::confirm_expired_recovery(&f.coord, 6)
+        .unwrap()
+        .feed;
+    assert!(f.state.review_expiry(&f.coord, &f.feed).unwrap());
+    let (changed, status) = f.inspect("2.39.0", false);
+    assert!(changed, "{status:?}");
+    assert_eq!(status.localization, "restored");
+    #[cfg(windows)]
+    assert_eq!(status.plugin, "blocked");
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let language = preferences::read::<Intent>(&key).unwrap().language.unwrap();
+    assert_eq!(language.manifest, f.feed.manifest_sha256);
+    let directory = crate::compatibility_feed::active_pack_dir(&f.coord).unwrap();
+    fs::write(directory.join("antigravity.json"), b"broken").unwrap();
+    assert!(crate::compatibility::confirm_expired_recovery(&f.coord, 6).is_err());
+}
+
+#[test]
+fn unsupported_platform_may_finish_health_but_never_grants_recovery() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.upgrade("2.35.0");
+    f.coord.signature_verifiers = SignatureVerifierRegistry::conservative();
+    let grant = f
+        .coord
+        .authorize_reinstall_recovery_if_supported(&f.target, &f.target.install_root);
+    #[cfg(target_os = "linux")]
+    assert!(!grant.unwrap());
+    #[cfg(not(target_os = "linux"))]
+    assert!(grant.is_err());
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    assert!(!key.with_extension("reinstall.json").exists());
+    assert!(!f.inspect("2.35.0", false).0);
+}
+
+#[test]
+fn expired_confirmation_is_local_revision_bound_and_never_bypasses_a_veto() {
+    for blocked in [true, false] {
+        let mut f = Fixture::new();
+        f.localize();
+        f.upgrade("2.39.0");
+        let channel = TestChannel::new(&mut f.coord);
+        f.feed = channel.seed_expired(&f.coord, blocked);
+        assert!(!f.inspect("2.39.0", false).0);
+        assert!(crate::compatibility::confirm_expired_recovery(&f.coord, 2).is_err());
+        f.feed = crate::compatibility::confirm_expired_recovery(&f.coord, 1)
+            .unwrap()
+            .feed;
+        let (changed, status) = f.inspect("2.39.0", false);
+        assert_eq!(changed, !blocked, "{status:?}");
+        assert_eq!(
+            status.localization,
+            if blocked { "blocked" } else { "restored" }
+        );
+        f.feed = crate::compatibility_feed::load(&f.coord);
+        f.upgrade("2.40.0");
+        assert!(!f.inspect("2.40.0", false).0);
+        assert!(f.feed.expired && !f.feed.confirmed_expiry);
+    }
+}
+
+#[test]
+fn healthy_replacements_restore_once_only_for_the_approved_physical_build() {
+    let mut f = Fixture::new();
+    f.localize();
+    for version in ["2.35.0", "2.35.0", "2.38.0"] {
+        f.upgrade(version);
+        let original = fs::read(&f.target.primary_asar).unwrap();
+        if version == "2.35.0" {
+            assert!(!f.inspect(version, false).0);
+            f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+            assert!(!f.inspect(version, true).0);
+            assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+        }
+        assert!(f.inspect(version, false).0);
+        assert!(!f.inspect(version, false).0);
+        let restored = f.coord.inspect_baseline(&f.target, &Signed).unwrap();
+        assert_eq!(restored.app_version, version);
+        assert_eq!(restored.state, InstallBaselineState::PatchedByCca);
+    }
+    f.upgrade("2.34.0");
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    f.upgrade("2.33.0");
+    assert!(!f.inspect("2.33.0", false).0);
+}
+
+#[cfg(windows)]
+#[test]
+fn probe_cache_changes_with_unpacked_bytes_and_channel_freshness() {
+    let mut f = Fixture::new();
+    let inspect = |f: &mut Fixture| {
+        assert!(!f.inspect("2.38.0", false).0);
+        f.state
+            .probes
+            .get(&TargetApp::Antigravity)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let original = inspect(&mut f);
+    assert_eq!(original, inspect(&mut f));
+    let sidecar = f.target.primary_asar.with_file_name("app.asar.unpacked");
+    fs::create_dir_all(&sidecar).unwrap();
+    fs::write(sidecar.join("addon.node"), b"native-one").unwrap();
+    let first = inspect(&mut f);
+    assert_ne!(original, first);
+    fs::write(sidecar.join("addon.node"), b"native-two").unwrap();
+    let second = inspect(&mut f);
+    assert_ne!(first, second);
+    f.feed.expired = true;
+    assert_ne!(second, inspect(&mut f));
+}
+
+#[test]
+fn separate_replacement_uses_the_selected_prior_physical_intent_only_after_health() {
+    let mut f = Fixture::new();
+    let prior = f.target.install_root.with_file_name("prior-build");
+    let key = preferences::root_key(&f.coord, &f.target.app, &prior).unwrap();
+    preferences::update(&key, |intent: &mut Intent| {
+        intent.language = Some(Language {
+            version: "2.43.0".into(),
+            locale: PackLocale::ZhCn,
+            brand: BrandTitleMode::Hidden,
+            patch_config: false,
+            manifest: None,
+        });
+    })
+    .unwrap();
+    assert!(!f.inspect("2.38.0", false).0);
+    f.coord
+        .authorize_reinstall_recovery_from_root(&f.target, &prior)
+        .unwrap();
+    let health = f
+        .coord
+        .shared_state
+        .base_dir()
+        .join("installation-health/antigravity.json");
+    fs::create_dir_all(health.parent().unwrap()).unwrap();
+    fs::write(&health, b"pending").unwrap();
+    assert!(!f.inspect("2.38.0", false).0);
+    fs::remove_file(health).unwrap();
+    assert!(f.inspect("2.38.0", false).0);
+    let local = preferences::key(&f.coord, &f.target).unwrap();
+    assert_ne!(local, key);
+    assert_eq!(
+        preferences::read::<Intent>(&key)
+            .unwrap()
+            .language
+            .unwrap()
+            .version,
+        "2.43.0"
+    );
+    assert_eq!(
+        preferences::read::<Intent>(&local)
+            .unwrap()
+            .language
+            .unwrap()
+            .version,
+        "2.38.0"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn config_plugin_does_not_auto_install_during_health_or_expired_policy_review() {
+    let mut f = Fixture::new();
+    let Some(RecoveryPlugin::Antigravity(config)) = Host(&f.coord)
+        .recovery_plugin(TargetApp::Antigravity)
+        .unwrap()
+    else {
+        panic!("fixture config")
+    };
+    let action = |f: &Fixture| {
+        f.coord
+            .inspect_config_plugin(&f.target.primary_asar, ExpectedPlugin::Antigravity(&config))
+            .unwrap()
+    };
+    assert_eq!(action(&f), ConfigPluginAction::Install);
+    let health = f
+        .coord
+        .shared_state
+        .base_dir()
+        .join("installation-health/antigravity.json");
+    fs::create_dir_all(health.parent().unwrap()).unwrap();
+    fs::write(&health, b"pending").unwrap();
+    assert_eq!(action(&f), ConfigPluginAction::Blocked);
+    fs::remove_file(health).unwrap();
+    let channel = TestChannel::new(&mut f.coord);
+    channel.seed_fixture(&f.coord,&serde_json::json!({
+        "schemaVersion":1,"flavorId":"test","revision":1,"expiresAt":"2020-01-01T00:00:00Z","rules":[]
+    }));
+    assert_eq!(action(&f), ConfigPluginAction::Blocked);
+    assert!(!channel.directory(&f.coord).join("veto_floor.json").exists());
+    // This restriction is specific to silent installation. The normal
+    // manual operation still checks all negative policy rules itself.
+    f.install();
+}
+
+#[cfg(windows)]
+#[test]
+fn native_plugin_probe_rechecks_readonly_when_only_the_pinned_module_changes() {
+    struct Bound(RecoveryPlugin);
+    impl PluginHost for Bound {
+        fn enabled(&self, app: TargetApp) -> bool {
+            app == TargetApp::Antigravity
+        }
+        fn recovery_plugin(&self, _: TargetApp) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+            Ok(Some(self.0.clone()))
+        }
+        fn prepare_recovery(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
+            panic!("read-only")
+        }
+        fn finish_recovery(&self, _: TargetApp) {
+            panic!("read-only")
+        }
+        fn install(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
+            panic!("read-only")
+        }
+    }
+    let mut f = Fixture::new();
+    let digest = tx_engine::sha256_hex(b"native-fixture");
+    let file = f
+        .coord
+        .shared_state
+        .base_dir()
+        .join("portal-native")
+        .join(format!("portal-{digest}.node"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"native-fixture").unwrap();
+    let Some(RecoveryPlugin::Antigravity(mut config)) = Host(&f.coord)
+        .recovery_plugin(TargetApp::Antigravity)
+        .unwrap()
+    else {
+        panic!("profile")
+    };
+    config.balance_helper = Some((
+        file.to_string_lossy().trim_start_matches(r"\\?\").into(),
+        digest,
+    ));
+    f.coord
+        .apply_antigravity_portal_config(
+            &f.target.primary_asar,
+            (*config).clone(),
+            &Processes(false),
+        )
+        .unwrap();
+    preferences::settings(&f.coord, Some(false), None).unwrap();
+    let original = fs::read(&f.target.primary_asar).unwrap();
+    let mut inspect = || {
+        f.inspect_with("2.38.0", false, |_| {
+            Bound(RecoveryPlugin::Antigravity(config.clone()))
+        })
+    };
+    assert_eq!(inspect().1.plugin, "installed");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(inspect().1.plugin, "outdated");
+    assert!(!file.exists());
+    fs::write(&file, b"wrong-binary").unwrap();
+    assert_eq!(inspect().1.plugin, "outdated");
+    fs::write(&file, b"native-fixture").unwrap();
+    assert_eq!(inspect().1.plugin, "installed");
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), original);
+}
+
+#[cfg(windows)]
+#[test]
+fn installed_plugin_with_a_newer_recorded_revision_never_downgrades() {
+    let mut f = Fixture::new();
+    f.install();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    preferences::update(&key, |intent: &mut Intent| {
+        intent.plugin.as_mut().unwrap().revision = 8
+    })
+    .unwrap();
+    let (changed, status) = f.inspect("2.38.0", false);
+    assert!(!changed);
+    assert_eq!(status.plugin, "blocked");
+    f.upgrade("2.41.0");
+    assert!(!f.inspect("2.41.0", false).0);
+}
+
+#[test]
 fn mismatched_downgraded_untrusted_and_blocked_clients_are_untouched() {
     let mut f = Fixture::new();
     f.localize();
@@ -1288,5 +1623,62 @@ fn mismatched_downgraded_untrusted_and_blocked_clients_are_untouched() {
     assert_eq!(
         fs::read(&f.target.primary_asar).unwrap(),
         fixture::antigravity_asar("2.40.0")
+    );
+}
+
+#[test]
+fn claude_partial_catalog_notice_survives_automatic_locale_recovery() {
+    use asar_core::fixture::AsarFixtureBuilder;
+    let mut f = Fixture::fresh();
+    let channel = TestChannel::new(&mut f.coord);
+    f.feed = channel.with_rules(
+        &f.coord,
+        1,
+        serde_json::json!([{"app":"claude","localization":true,"plugin":false}]),
+    );
+    let root = f.target.install_root.with_file_name("Claude");
+    let primary = root.join("resources/app.asar");
+    let secondary = root.join("resources/ion-dist.asar");
+    let mut app = AsarFixtureBuilder::new();
+    app.with_package_version("claude", "18.35363.3")
+        .add_text("dist/main.js", r#"const tray=[{label:"Quit Claude"}];"#);
+    app.write_to_disk(&primary).unwrap();
+    let mut ion = AsarFixtureBuilder::new();
+    ion.add_text("i18n/dynamic/en-US.json", r#"{"abc1234567":"Try again"}"#);
+    ion.write_to_disk(&secondary).unwrap();
+    let target = InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root,
+        primary_asar: primary,
+        secondary_asar: Some(secondary),
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    f.coord.path_guard.allow_root(&target.install_root).unwrap();
+    f.coord
+        .path_guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let run = Run {
+        coordinator: &f.coord,
+        process: &Processes(false),
+        plugins: &Host(&f.coord),
+        feed: &f.feed,
+        settings: preferences::settings(&f.coord, None, None).unwrap(),
+    };
+    let language = Language {
+        version: "18.35363.2".into(),
+        locale: PackLocale::ZhCn,
+        brand: BrandTitleMode::English,
+        patch_config: false,
+        manifest: None,
+    };
+    let notice = run
+        .localize(&target, TargetApp::Claude, &language)
+        .unwrap()
+        .unwrap();
+    assert!(
+        notice.contains("部分汉化") && notice.contains("主词库"),
+        "{notice}"
     );
 }

@@ -129,11 +129,13 @@ pub fn portal_verification_slot(flavor: &str, client: &str, check: &str) -> Stri
     format!("portal-verification-{scope}")
 }
 
+pub mod downgrade;
 mod installations;
 mod lifecycle;
 mod mutation;
 pub(crate) mod portable;
 mod recovery;
+pub mod replacement;
 
 #[cfg(test)]
 mod tests;
@@ -213,6 +215,7 @@ pub struct OperationCoordinator {
     pub flavor_id: String,
     pub codex_config_path: Option<PathBuf>,
     pub operation_tracker: OperationStateTracker,
+    pub(crate) replacement_tickets: replacement::Tickets,
     pub(crate) manager_updates: crate::manager_update::UpdateTickets,
     code_cache: code_cache::CodeCache,
     antigravity_route_mirror: bool,
@@ -245,6 +248,7 @@ impl OperationCoordinator {
             flavor_id: flavor_id.into(),
             codex_config_path: None,
             operation_tracker: OperationStateTracker::new(),
+            replacement_tickets: Default::default(),
             manager_updates: Default::default(),
             code_cache: Default::default(),
             antigravity_route_mirror: false,

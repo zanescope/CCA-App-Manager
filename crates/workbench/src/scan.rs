@@ -661,7 +661,7 @@ fn scan_results_inner(
     // Preserve any originally detected portable installation (e.g. default `~/.codex/zh-cn-patched`)
     // in PathGuard, while prioritizing:
     // 1. Any installation with a pending publish recovery marker (`dir-publish.json` / `portable-staging.json`)
-    // 2. Otherwise, the user's most recently registered portable directory
+    // 2. The selected physical copy, or the latest registered portable by default
     let originally_detected_codex = scan_target(
         "codex",
         codex.install_root.as_deref(),
@@ -696,10 +696,17 @@ fn scan_results_inner(
     let codex_msix_app_version =
         best_codex_msix_root.and_then(crate::store_upgrade::codex_msix_app_version);
 
-    let selected_custom = persisted_codex_targets
+    let codex_preference = tracks::preference(coordinator, "codex", requested);
+    let copies = tracks::codex_copies(&persisted_codex_targets, originally_detected_codex.as_ref());
+    let selected_custom = copies
         .iter()
-        .rev()
-        .find(|t| pending_recovery_keys.contains(&normalized_scan_path_key(&t.install_root)))
+        .find(|copy| pending_recovery_keys.contains(&copy.key))
+        .or_else(|| {
+            copies
+                .iter()
+                .find(|copy| codex_preference.as_ref() == Some(&copy.track))
+        })
+        .map(|copy| copy.target)
         .or_else(|| persisted_codex_targets.last());
 
     if let Some(latest_custom) = selected_custom {
@@ -747,18 +754,43 @@ fn scan_results_inner(
         }
     }
 
-    let codex_portable_package_version = codex
-        .install_root
-        .as_deref()
-        .filter(|_| codex.install_kind == "portable")
-        .and_then(|root| read_appx_manifest_version(Path::new(root)));
     let mut codex_install_options = tracks::select_codex(
         &mut codex,
         best_codex_msix_root,
         codex_msix_app_version.as_deref(),
-        tracks::preference(coordinator, "codex", requested).as_deref(),
+        codex_preference.as_deref(),
         !pending_recovery_keys.is_empty(),
     );
+    tracks::identify_codex_copies(
+        &mut codex_install_options,
+        copies,
+        codex_preference.as_deref(),
+    );
+    let codex_portable_package_version = codex_install_options
+        .iter()
+        .filter(|option| option.install_kind == "portable")
+        .min_by_key(|option| !option.active)
+        .and_then(|option| read_appx_manifest_version(Path::new(&option.install_root)));
+    if let Some(("codex", track)) = requested {
+        let macos_bundle = cfg!(target_os = "macos") && track.starts_with("macos-");
+        if !macos_bundle
+            && !codex_install_options.iter().any(|option| {
+                option.active
+                    && option.track == track
+                    && (option.install_kind == "msix-store"
+                        || option
+                            .exe_path
+                            .as_deref()
+                            .is_some_and(|path| Path::new(path).is_file()))
+            })
+        {
+            // A stale or ambiguous picker must not even change PathGuard's
+            // active inventory before the caller rejects the switch.
+            return Err(WorkbenchError::precondition(
+                "所选副本不可用或正在恢复，请重新扫描。",
+            ));
+        }
+    }
     // Selection moves the chosen copy into the active slot. Keep the original
     // identities for WAL recovery, including the formerly active installation.
     let other_targets = std::iter::once(&antigravity)

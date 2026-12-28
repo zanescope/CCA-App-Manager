@@ -132,12 +132,17 @@ fn store_handoff_refreshes_a_registered_root_without_reordering_the_selection() 
     );
 }
 
-#[test]
-fn store_handoff_updates_the_selected_root_even_if_another_copy_registered_later() {
+fn handoff_fixture() -> (tempfile::TempDir, PathBuf, OperationCoordinator, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let owner = coordinator(&root);
     let old = package(&root, "18.35363.2");
+    (temp, root, owner, old)
+}
+
+#[test]
+fn store_handoff_updates_the_selected_root_even_if_another_copy_registered_later() {
+    let (_temp, root, owner, old) = handoff_fixture();
     let next = package(&root, "18.35363.3");
     let selected = root.join("selected");
     let other = root.join("other");
@@ -166,10 +171,7 @@ fn store_handoff_updates_the_selected_root_even_if_another_copy_registered_later
 
 #[test]
 fn store_handoff_keeps_msix_identity_separate_from_the_backup_payload_version() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let owner = coordinator(&root);
-    let old = package(&root, "18.35363.2");
+    let (_temp, root, owner, old) = handoff_fixture();
     let copy = root.join("selected");
     let report = owner
         .prepare_claude_portable_copy(&old, Some(&copy), &Stopped)
@@ -292,10 +294,7 @@ fn store_handoff_never_guesses_a_language_or_bypasses_a_pending_channel() {
 
 #[test]
 fn store_handoff_replays_only_the_selected_portable_custom_snapshot() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let owner = coordinator(&root);
-    let old = package(&root, "18.35363.2");
+    let (_temp, root, owner, old) = handoff_fixture();
     let next = package(&root, "18.35363.3");
     let copy = root.join("selected");
     let report = owner
@@ -378,5 +377,49 @@ fn store_handoff_replays_only_the_selected_portable_custom_snapshot() {
             .unwrap_err()
             .message,
         crate::compatibility::missing_pack().message
+    );
+}
+
+#[test]
+fn claude_partial_catalog_store_handoff_reports_the_degradation_without_failing_sync() {
+    let (_temp, root, owner, old) = handoff_fixture();
+    let copy = root.join("selected");
+    let report = owner
+        .prepare_claude_portable_copy(&old, Some(&copy), &Stopped)
+        .unwrap();
+    let target = owner
+        .resolve_install_target_from_asar("claude", Path::new(&report.primary_asar_path))
+        .unwrap();
+    owner
+        .execute_guarded_claude_localize(
+            &target,
+            &ClaudeLocalizeOptions::default(),
+            "existing-language",
+            &Store,
+            &Stopped,
+        )
+        .unwrap();
+    let next = package(&root, "18.35363.3");
+    let resources = next.join("app/resources");
+    let primary = asar_core::open_header(&resources.join("app.asar"))
+        .unwrap()
+        .header_sha256();
+    let mut ion = AsarFixtureBuilder::new();
+    ion.add_text("i18n/dynamic/en-US.json", r#"{"abc1234567":"Try again"}"#);
+    let secondary = ion.write_to_disk(&resources.join("ion-dist.asar")).unwrap();
+    fs::write(
+        next.join("app/Claude.exe"),
+        build_synthetic_electron_exe(&[("app.asar", &primary), ("ion-dist.asar", &secondary)]),
+    )
+    .unwrap();
+    let result = owner
+        .sync_existing_claude_portable_after_store_upgrade(&next, "18.35363.3", &Store, &Stopped)
+        .unwrap();
+    assert_eq!(result.sync, InstallStepStatus::Completed);
+    assert_eq!(result.localization, InstallStepStatus::Completed);
+    let note = result.note.unwrap();
+    assert!(
+        note.contains("部分汉化") && note.contains("主词库"),
+        "{note}"
     );
 }

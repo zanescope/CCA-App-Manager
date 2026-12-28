@@ -97,10 +97,22 @@ pub(super) fn key(
     coordinator: &OperationCoordinator,
     target: &InstallTargetFiles,
 ) -> Result<PathBuf, WorkbenchError> {
-    let root = fs::canonicalize(&target.install_root)?;
-    let root = family(&target.app, &root);
+    root_key(
+        coordinator,
+        &target.app,
+        &fs::canonicalize(&target.install_root)?,
+    )
+}
+
+pub(super) fn root_key(
+    coordinator: &OperationCoordinator,
+    app: &str,
+    path: &Path,
+) -> Result<PathBuf, WorkbenchError> {
+    let root = tx_engine::checked_path(path)?;
+    let root = family(app, &root);
     let (_, id) = tx_engine::canonical_install_root_id(root)?;
-    Ok(folder(coordinator).join(format!("{}-{id}.json", target.app)))
+    Ok(folder(coordinator).join(format!("{app}-{id}.json")))
 }
 
 pub(super) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, WorkbenchError> {

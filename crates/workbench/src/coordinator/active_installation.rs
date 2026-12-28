@@ -10,6 +10,26 @@ fn changed() -> WorkbenchError {
     WorkbenchError::precondition("当前安装版本已变化，请刷新并重新确认操作。")
 }
 
+fn linux_installer_root(
+    root: Option<&Path>,
+    expected: Option<&Path>,
+    multiple: bool,
+) -> Result<(), WorkbenchError> {
+    if multiple
+        || root.is_some_and(|path| {
+            path != Path::new("/opt/Antigravity") && path != Path::new("/usr/share/antigravity")
+        })
+    {
+        return Err(WorkbenchError::precondition(
+            "系统安装程序不能指定这份 Antigravity 副本，请仅下载并手动核对安装位置。",
+        ));
+    }
+    if expected.is_some() && expected != root {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 impl OperationCoordinator {
     fn selection_lock(&self, client: &str) -> &RwLock<()> {
         &self.selection_locks[match client {
@@ -135,16 +155,32 @@ impl OperationCoordinator {
         Ok(())
     }
 
+    pub(crate) fn check_linux_installer_target(
+        &self,
+        client: &str,
+        expected: Option<&Path>,
+    ) -> Result<(), WorkbenchError> {
+        if !cfg!(target_os = "linux") || client != "antigravity" {
+            return Ok(());
+        }
+        let (first, others) = adapter_antigravity::detect_antigravity_installations();
+        let root = first.install_root.as_deref().map(Path::new);
+        if first.detected != root.is_some() {
+            return Err(changed());
+        }
+        linux_installer_root(root, expected, !others.is_empty())
+    }
+
     pub fn check_update_target(
         &self,
         app: &str,
         expected: Option<&str>,
         portable: bool,
     ) -> Result<(), WorkbenchError> {
-        if !cfg!(windows) {
-            return Ok(());
-        }
         let name = app.strip_suffix("-desktop").unwrap_or(app);
+        if !cfg!(windows) {
+            return self.check_linux_installer_target(name, expected.map(Path::new));
+        }
         if name == "antigravity"
             && !adapter_antigravity::detect_antigravity_installations()
                 .1
@@ -186,5 +222,27 @@ impl OperationCoordinator {
             return Err(changed());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod linux_installer_tests {
+    use super::*;
+
+    #[test]
+    fn package_manager_accepts_first_install_or_one_matching_system_copy_only() {
+        let opt = Path::new("/opt/Antigravity");
+        let share = Path::new("/usr/share/antigravity");
+        let user = Path::new("/home/fixture/.local/share/Antigravity");
+        assert!(linux_installer_root(None, None, false).is_ok());
+        for root in [opt, share] {
+            assert!(linux_installer_root(Some(root), Some(root), false).is_ok());
+            assert!(linux_installer_root(Some(root), None, false).is_ok());
+            assert!(linux_installer_root(Some(root), Some(root), true).is_err());
+        }
+        assert!(linux_installer_root(Some(user), Some(user), false).is_err());
+        assert!(linux_installer_root(Some(user), None, false).is_err());
+        assert!(linux_installer_root(Some(opt), Some(share), false).is_err());
+        assert!(linux_installer_root(None, Some(opt), false).is_err());
     }
 }

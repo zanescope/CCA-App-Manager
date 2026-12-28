@@ -307,12 +307,16 @@ impl OperationCoordinator {
                             probe,
                         )
                     }) {
-                        Ok(_) => Ok(PortableHandoff {
+                        Ok(result) => Ok(PortableHandoff {
                             sync: InstallStepStatus::Completed,
                             localization: InstallStepStatus::Completed,
-                            note: Some(
-                                "同时已同步更新本机既有 Claude 便携副本并重新应用汉化增强。".into(),
-                            ),
+                            note: Some(result.language_notice().map_or_else(
+                                || {
+                                    "同时已同步更新本机既有 Claude 便携副本并重新应用汉化增强。"
+                                        .into()
+                                },
+                                |notice| format!("已同步更新 Claude 便携副本。{notice}"),
+                            )),
                         }),
                         Err(err) => {
                             if self

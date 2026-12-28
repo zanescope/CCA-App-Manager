@@ -69,6 +69,15 @@ struct Probe {
 }
 
 impl RecoveryPlugin {
+    fn native_module(&self) -> Result<Option<(String, Option<String>)>, WorkbenchError> {
+        match self {
+            Self::Claude(config) => ExpectedPlugin::Claude(config),
+            Self::Antigravity(config) => ExpectedPlugin::Antigravity(config),
+            Self::Codex(assets, policy) => ExpectedPlugin::Codex(*assets, policy),
+        }
+        .native_module()
+    }
+
     fn fingerprint(&self) -> Result<String, WorkbenchError> {
         let data = match self {
             Self::Claude(config) => serde_json::to_vec(config),
@@ -154,14 +163,96 @@ fn probe_plugin(
     }
 }
 
+fn probe_stamp(
+    run: &Run<'_>,
+    target: &InstallTargetFiles,
+    version: &str,
+    root_id: &str,
+    expected: Option<&RecoveryPlugin>,
+    native: &Option<(String, Option<String>)>,
+    intent: &Intent,
+) -> Result<String, WorkbenchError> {
+    let app = crate::client_adapter::ClientAdapter::for_install(&target.app)?.kind;
+    let pack = if let Some(snapshot) = &intent.custom_snapshot {
+        language::restore_pack(run.coordinator, app, snapshot)
+            .ok()
+            .map(|_| snapshot.sha256.clone())
+    } else {
+        intent.language.as_ref().and_then(|choice| {
+            run.coordinator
+                .resolve_localization_pack(None, app, choice.locale)
+                .ok()
+                .and_then(|(pack, _)| pack.fingerprint_sha256().ok())
+        })
+    };
+    let archive = |path: &Path| -> Result<_, WorkbenchError> {
+        let digest = tx_engine::file_sha256_hex(path)?;
+        let unpacked = asar_core::compute_unpacked_tree_digest(path)?;
+        Ok((digest, unpacked))
+    };
+    let webview = if app == TargetApp::Codex {
+        adapter_codex::account_portal::sidebar_webview_sha256(&target.primary_asar)
+            .map_err(|_| WorkbenchError::precondition("无法检查 Codex Webview。"))?
+    } else {
+        None
+    };
+    let stamp = serde_json::to_vec(&(
+        root_id,
+        version,
+        archive(&target.primary_asar)?,
+        target.secondary_asar.as_deref().map(archive).transpose()?,
+        webview,
+        target
+            .exe_path
+            .as_deref()
+            .map(tx_engine::file_sha256_hex)
+            .transpose()?,
+        (
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            env!("CARGO_PKG_VERSION"),
+        ),
+        (intent, pack, &run.feed.manifest_sha256),
+        (
+            expected.map(RecoveryPlugin::fingerprint).transpose()?,
+            native,
+        ),
+        (
+            run.feed.revision,
+            run.feed.veto_floor,
+            run.feed.expired,
+            run.feed.pending_assets,
+            run.feed.confirmed_expiry,
+        ),
+    ))
+    .map_err(|_| WorkbenchError::precondition("无法计算兼容性探测摘要。"))?;
+    Ok(tx_engine::sha256_hex(&stamp))
+}
+
 #[derive(Default)]
 pub(super) struct RunState {
+    expiry: Option<ExpiryProof>,
     versions: HashMap<TargetApp, (String, Option<String>)>,
     probes: HashMap<TargetApp, (String, Option<Probe>)>,
     retry: HashMap<TargetApp, (String, Instant)>,
 }
 
 impl RunState {
+    pub(super) fn review_expiry(
+        &mut self,
+        coord: &OperationCoordinator,
+        feed: &CompatibilityFeed,
+    ) -> Result<bool, WorkbenchError> {
+        let actual = ExpiryProof::read(coord, feed);
+        if feed.confirmed_expiry && (actual.is_none() || self.expiry != actual) {
+            return Err(WorkbenchError::precondition(
+                "兼容规则或已验证词库发生变化，请重新检查后确认。",
+            ));
+        }
+        self.expiry = actual;
+        Ok(self.expiry.is_some())
+    }
+
     pub(super) fn inspect(
         &mut self,
         run: &Run<'_>,
@@ -178,6 +269,11 @@ impl RunState {
                 .is_some_and(|prior| prior != identity);
             let mut status = ClientCompatibility {
                 app: client.app.as_str().into(),
+                instance_id: scan
+                    .capabilities
+                    .iter()
+                    .find(|c| c.app == client.app)
+                    .and_then(|c| c.instance_id.clone()),
                 version,
                 preferred_locale: None,
                 match_kind: "unknown".into(),
@@ -231,7 +327,17 @@ impl RunState {
             status.message = Some("暂时无法核对内部版本，已暂停自动恢复。".into());
             return Ok(false);
         };
-        let policy = Policy::resolve(coord, run.feed, &target, Some(version))?;
+        let mut policy = Policy::resolve(coord, run.feed, &target, Some(version))?;
+        let history = preferences::key(coord, &target)?;
+        let intent = preferences::read::<Intent>(&history)?;
+        let handoff = handoff::Authorization::read(&history, version, &intent)?;
+        let revision_ahead = intent
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.revision > policy.revision);
+        if revision_ahead {
+            policy.plugin = false;
+        }
         let enabled = cfg!(windows)
             && run.plugins.enabled(app)
             && (app != TargetApp::Codex || client.kind == "portable");
@@ -245,39 +351,37 @@ impl RunState {
         let legacy_codex = app == TargetApp::Codex
             && adapter_codex::account_portal::needs_sidebar_stock_restore(&parsed)?;
         let (_, root_id) = tx_engine::canonical_install_root_id(&target.install_root)?;
-        let secondary = target
-            .secondary_asar
+        if status.instance_id.as_ref().is_some_and(|id| id != &root_id) {
+            return Err(WorkbenchError::precondition("已切换安装副本，请重新扫描。"));
+        }
+        status.instance_id = Some(root_id.clone());
+        let module = expected
+            .map(RecoveryPlugin::native_module)
+            .transpose()?
+            .flatten();
+        let stale_module = module
             .as_ref()
-            .map(|path| asar_core::open_header(path).map(|archive| archive.header_sha256()))
-            .transpose()?;
-        let stamp = format!(
-            "{}:{}:{}:{}:{}:{}",
-            run.feed.revision,
-            version,
-            root_id,
-            parsed.header_sha256(),
-            secondary.as_deref().unwrap_or_default(),
-            expected
-                .map(RecoveryPlugin::fingerprint)
-                .transpose()?
-                .unwrap_or_default()
-        );
+            .is_some_and(|(expected, actual)| actual.as_ref() != Some(expected));
+        let stamp = probe_stamp(run, &target, version, &root_id, expected, &module, &intent)?;
         let probe = if enabled && policy.plugin && requested.is_ok() {
             if let Some((_, result)) = self.probes.get(&app).filter(|(key, _)| key == &stamp) {
                 *result
             } else {
-                let result = probe_plugin(app, &target.primary_asar, run.plugins, expected);
+                let result = probe_plugin(app, &target.primary_asar, run.plugins, expected).map(
+                    |mut result| {
+                        result.outdated |= result.installed && stale_module;
+                        result
+                    },
+                );
                 self.probes.insert(app, (stamp.clone(), result));
                 result
             }
         } else {
             None
         };
-        let history = preferences::key(coord, &target)?;
         let has_plugin = client.marked || probe.is_some_and(|p| p.installed);
         // Legacy marks describe what is installed, but cannot establish
         // consent to replay a plugin or infer the user's original locale.
-        let intent = preferences::read::<Intent>(&history)?;
         status.preferred_locale = intent
             .language
             .as_ref()
@@ -320,33 +424,34 @@ impl RunState {
             "available"
         }
         .into();
-        if !policy.localization || (enabled && !policy.plugin) {
+        if enabled && revision_ahead && policy.localization {
+            status.message = Some("已安装的插件修订号较新，请先更新管理器及兼容规则。".into());
+        } else if !policy.localization || (enabled && !policy.plugin) {
             status.message = Some(policy.blocked_message().into());
         } else if enabled && probe.is_none() && !legacy_codex {
             status.message = Some("无法唯一识别插件入口，请保留原文件并等待适配。".into());
         }
         let newer = |old: &str| compare_dotted_versions(version, old) == Some(Ordering::Greater);
-        let custom = intent
-            .custom_language
-            .as_ref()
-            .filter(|old| policy.localization && (old.as_str() == version || newer(old)));
+        let replacement = handoff.is_some();
+        let custom = intent.custom_language.as_ref().filter(|old| {
+            policy.localization && (replacement || old.as_str() == version || newer(old))
+        });
         // Validate the referenced snapshot before cooldown, busy or paused
         // returns. Existence alone does not establish its digest, app or locale.
         // The transactional planner repeats the read under the mutation lock.
         let snapshot = custom
             .and(intent.custom_snapshot.as_ref())
             .filter(|snapshot| language::restore_pack(coord, app, snapshot).is_ok());
-        let custom_choice =
-            custom
-                .filter(|old| newer(old))
-                .zip(snapshot)
-                .map(|(version, snapshot)| Language {
-                    version: version.clone(),
-                    locale: snapshot.locale,
-                    brand: snapshot.brand,
-                    patch_config: snapshot.patch_config,
-                    manifest: None,
-                });
+        let custom_choice = custom
+            .filter(|old| newer(old) || (replacement && !translated))
+            .zip(snapshot)
+            .map(|(version, snapshot)| Language {
+                version: version.clone(),
+                locale: snapshot.locale,
+                brand: snapshot.brand,
+                patch_config: snapshot.patch_config,
+                manifest: None,
+            });
         // A historical version alone cannot authorize switching to a built-in
         // pack. Leave that wish intact while allowing independent plugin work.
         if custom.is_some() && snapshot.is_none() {
@@ -361,6 +466,7 @@ impl RunState {
         let language = desired.filter(|l| {
             policy.localization
                 && (newer(&l.version)
+                    || (replacement && !translated)
                     || (intent.custom_language.is_none()
                         && translated
                         && run.feed.manifest_sha256.is_some()
@@ -414,9 +520,14 @@ impl RunState {
                 && probe.is_some()
                 && intent.plugin.as_ref().is_some_and(|p| {
                     newer(&p.version)
+                        || (replacement && !has_plugin)
                         || (p.version == version && has_plugin && status.plugin == "outdated")
                 }));
         if language.is_none() && !plugin {
+            return Ok(false);
+        }
+        if coord.pending_install_health(app.as_str())? {
+            status.defer(language.is_some(), plugin, "请先确认本次安装可以正常启动。");
             return Ok(false);
         }
         if !automatic_allowed(coord, run.feed, run.settings) {
@@ -426,7 +537,11 @@ impl RunState {
                 } else {
                     "保留之前的功能选择，自动恢复已暂停。"
                 };
-            status.defer(language.is_some(), plugin, reason);
+            status.defer(
+                language.is_some(),
+                plugin && (run.settings.auto_restore || status.plugin != "outdated"),
+                reason,
+            );
             return Ok(false);
         }
         if self.retry.get(&app).is_some_and(|(prior, when)| {
@@ -486,6 +601,26 @@ impl RunState {
             status.defer(language.is_some(), plugin, "本地选择已改变，等待重新检查。");
             return Ok(false);
         }
+        if let Some(receipt) = &handoff {
+            if !receipt.matches(&target, &baseline, &intent)? {
+                status.defer(
+                    language.is_some(),
+                    plugin,
+                    "健康确认后安装已发生变化，请重新确认。",
+                );
+                return Ok(false);
+            }
+        }
+        let approval = recovery::Approval {
+            expired: if run.feed.confirmed_expiry {
+                Some(ExpiryProof::read(coord, run.feed).ok_or_else(|| {
+                    WorkbenchError::precondition("已验证词库已变化，请重新确认。")
+                })?)
+            } else {
+                None
+            },
+            handoff: handoff.clone(),
+        };
         // Reuse the same on-disk validation, locks, process checks, backups and WAL
         // as manual operations. Never close a client or accept a new local baseline.
         let mut changed = false;
@@ -511,16 +646,27 @@ impl RunState {
             } else {
                 recovery::Feature::Language(language.clone())
             };
-            match recovery::apply(&history, version, run.feed.revision, feature, || {
-                run.localize(&target, app, language)
-                    .map(|notice| (notice, recovery::included_plugin()))
-            }) {
+            match recovery::apply_reviewed(
+                &history,
+                version,
+                run.feed.revision,
+                feature,
+                approval.clone(),
+                || {
+                    run.localize(&target, app, language)
+                        .map(|notice| (notice, recovery::included_plugin()))
+                },
+            ) {
                 Ok((notice, included)) => {
                     changed = true;
                     standalone = false;
                     if let Some(notice) = notice {
-                        status.localization = "deferred".into();
-                        status.message = Some(notice.into());
+                        status.localization = match app {
+                            TargetApp::Claude => "withNotice",
+                            _ => "deferred",
+                        }
+                        .into();
+                        status.message = Some(notice);
                     } else {
                         status.localization = "restored".into();
                     }
@@ -531,7 +677,12 @@ impl RunState {
                     } else if plugin {
                         retry = true;
                         status.plugin = "deferred".into();
-                        status.message = Some("汉化已保留，插件未能安全叠加，稍后将重试。".into());
+                        let note = "汉化已保留，插件未能安全叠加，稍后将重试。";
+                        if status.localization == "withNotice" {
+                            status.message.get_or_insert_default().push_str(note);
+                        } else {
+                            status.message = Some(note.into());
+                        }
                     }
                 }
                 Err(error) => {
@@ -575,13 +726,18 @@ impl RunState {
         }
         if let Some(choice) = intent.plugin.as_ref().filter(|_| standalone) {
             let feature = if legacy_codex {
-                recovery::Feature::LegacySidebar(Box::new(intent))
+                recovery::Feature::LegacySidebar(Box::new(intent.clone()))
             } else {
                 recovery::Feature::Plugin(choice.clone())
             };
-            match recovery::apply(&history, version, run.feed.revision, feature, || {
-                run.plugins.install(app, path)
-            }) {
+            match recovery::apply_reviewed(
+                &history,
+                version,
+                run.feed.revision,
+                feature,
+                approval,
+                || run.plugins.install(app, path),
+            ) {
                 Ok(()) => {
                     status.plugin = "restored".into();
                     status.plugin_revision = policy.revision;
@@ -602,6 +758,20 @@ impl RunState {
         }
         if changed {
             self.probes.remove(&app);
+            if let Some(receipt) = handoff {
+                // A veto can suppress one request entirely. The missing
+                // layer still belongs to the original approved installation.
+                let pending_language = !translated
+                    && (intent.language.is_some() || intent.custom_language.is_some())
+                    && !matches!(status.localization.as_str(), "restored" | "withNotice");
+                let pending_plugin =
+                    !has_plugin && intent.plugin.is_some() && status.plugin != "restored";
+                if retry || pending_language || pending_plugin {
+                    receipt.after_partial(coord, &target, &history)?;
+                } else {
+                    receipt.finish(&history, None)?;
+                }
+            }
         }
         Ok(changed)
     }
@@ -691,7 +861,7 @@ impl Run<'_> {
         target: &InstallTargetFiles,
         app: TargetApp,
         language: &Language,
-    ) -> Result<Option<&'static str>, WorkbenchError> {
+    ) -> Result<Option<String>, WorkbenchError> {
         if !language.locale.is_bundled() {
             return Err(WorkbenchError::precondition(
                 "此发行版未包含原有的汉化语言。",
@@ -714,7 +884,7 @@ impl Run<'_> {
                     verifier.as_ref(),
                     self.process,
                 )
-                .map(|result| result.language_notice()),
+                .map(|result| result.language_notice().map(str::to_owned)),
             TargetApp::Claude => self
                 .coordinator
                 .execute_guarded_claude_localize(
@@ -727,7 +897,7 @@ impl Run<'_> {
                     verifier.as_ref(),
                     self.process,
                 )
-                .map(|_| None),
+                .map(|result| result.language_notice()),
             TargetApp::Antigravity => self
                 .coordinator
                 .execute_guarded_antigravity_localize(

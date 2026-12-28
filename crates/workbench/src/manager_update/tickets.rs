@@ -17,6 +17,7 @@ pub(super) struct Ticket {
     platform: String,
     issued: Instant,
     exported_name: Option<String>,
+    lease: Option<std::sync::Arc<std::fs::File>>,
 }
 
 fn stale() -> WorkbenchError {
@@ -88,6 +89,7 @@ impl UpdateTickets {
                 platform: report.platform.clone(),
                 issued: Instant::now(),
                 exported_name: None,
+                lease: None,
             });
         Ok(())
     }
@@ -103,6 +105,34 @@ impl UpdateTickets {
             .filter(|t| t.valid(flavor) && t.asset == *asset)
             .cloned()
             .ok_or_else(stale)
+    }
+
+    pub(super) fn pin_download(
+        &self,
+        generation: u64,
+        path: &std::path::Path,
+    ) -> Result<(), WorkbenchError> {
+        let lease = crate::download::package_cache::pin_archive(path)?;
+        let mut state = self.lock()?;
+        let ticket = state
+            .ticket
+            .as_mut()
+            .filter(|t| t.generation == generation && t.issued.elapsed() < TICKET_TTL)
+            .ok_or_else(stale)?;
+        ticket.lease = Some(std::sync::Arc::new(lease));
+        Ok(())
+    }
+
+    pub(crate) fn expire(&self) {
+        if let Ok(mut state) = self.lock() {
+            if state
+                .ticket
+                .as_ref()
+                .is_some_and(|t| t.issued.elapsed() >= TICKET_TTL)
+            {
+                state.ticket = None;
+            }
+        }
     }
 
     pub(super) fn verified(&self, generation: u64, name: &str) -> Result<(), WorkbenchError> {

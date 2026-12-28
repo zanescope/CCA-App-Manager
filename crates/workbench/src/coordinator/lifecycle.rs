@@ -1140,6 +1140,31 @@ impl OperationCoordinator {
         probe: &dyn ProcessProbe,
         fault: DirPublishFault,
     ) -> Result<CodexArchiveInstallResult, WorkbenchError> {
+        self.publish_codex_archive(
+            archive_path,
+            dest_root,
+            options,
+            provenance_override,
+            sig_verifier,
+            probe,
+            fault,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_codex_archive(
+        &self,
+        archive_path: &Path,
+        dest_root: &Path,
+        options: &CodexArchiveInstallOptions,
+        provenance_override: Option<ManifestProvenance>,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+        fault: DirPublishFault,
+        approval: Option<&super::replacement::Approval>,
+    ) -> Result<CodexArchiveInstallResult, WorkbenchError> {
+        let _pinned = crate::download::package_cache::pin_cached(&self.shared_state, archive_path)?;
         let publish_tx_id = tx_engine::next_tx_id("install");
         let validated_dest = self.path_guard.validate_writable_destination(dest_root)?;
         let phase_guard = self.enter_install_operation(
@@ -1390,26 +1415,34 @@ impl OperationCoordinator {
                     )
                     .map_err(|e| InstallerError::Hook(Box::new(e)))?;
                 }
-                let roots = self
-                    .codex_portable_roots()
-                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
-                crate::store_upgrade::check_codex_portable_roots(
-                    &roots,
-                    Some(&validated.app_version),
-                    package.as_deref().filter(|_| {
-                        options
-                            .app_version
-                            .as_deref()
-                            .is_some_and(|v| v.split('.').count() == 4)
-                    }),
+                if let Some(permit) = approval {
+                    permit
+                        .verify_portable(&validated_dest, &validated.app_version, &imported.sha256)
+                        .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+                } else {
+                    let roots = self
+                        .codex_portable_roots()
+                        .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+                    crate::store_upgrade::check_codex_portable_roots(
+                        &roots,
+                        Some(&validated.app_version),
+                        package.as_deref().filter(|_| {
+                            options
+                                .app_version
+                                .as_deref()
+                                .is_some_and(|v| v.split('.').count() == 4)
+                        }),
+                    )
+                    .map_err(|e| InstallerError::PreconditionFailed(e.message))?;
+                }
+            }
+            if approval.is_none() {
+                crate::store_upgrade::ensure_no_portable_downgrade(
+                    &validated_dest,
+                    &validated.app_version,
                 )
                 .map_err(|e| InstallerError::PreconditionFailed(e.message))?;
             }
-            crate::store_upgrade::ensure_no_portable_downgrade(
-                &validated_dest,
-                &validated.app_version,
-            )
-            .map_err(|e| InstallerError::PreconditionFailed(e.message))?;
             adapter_codex::plan_codex_portable_launch_with_process_env(staging_dir).map_err(
                 |e| {
                     InstallerError::PreconditionFailed(format!(
@@ -1449,6 +1482,11 @@ impl OperationCoordinator {
                 .map_err(|e| InstallerError::Hook(Box::new(e)))
         };
         let begin_publication = || {
+            if let Some(permit) = approval {
+                permit
+                    .verify_origin(self, probe)
+                    .map_err(|e| InstallerError::Hook(Box::new(e)))?;
+            }
             phase_guard
                 .transition(OperationPhase::Committing)
                 .map_err(|_| InstallerError::Cancelled)

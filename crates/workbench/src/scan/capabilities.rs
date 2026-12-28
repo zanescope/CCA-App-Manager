@@ -26,6 +26,9 @@ pub enum LaunchRoute {
 #[serde(rename_all = "camelCase")]
 pub struct ClientCapabilityDescriptor {
     pub app: TargetApp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instance_id: Option<String>,
     pub install_root: Option<String>,
     pub install_kind: String,
     pub version: Option<String>,
@@ -117,6 +120,11 @@ impl Installation<'_> {
         let can_restore = can_backup && self.backup && (self.localized || self.portal_installed);
         ClientCapabilityDescriptor {
             app: self.app,
+            instance_id: self.root.and_then(|root| {
+                tx_engine::canonical_install_root_id(std::path::Path::new(root))
+                    .ok()
+                    .map(|(_, id)| id)
+            }),
             install_root: self.root.map(str::to_owned),
             install_kind: self.kind.into(),
             version: self.version.map(str::to_owned),

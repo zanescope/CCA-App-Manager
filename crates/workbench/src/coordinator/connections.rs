@@ -269,7 +269,7 @@ impl OperationCoordinator {
         result.map_err(|_| WorkbenchError::precondition("无法安全读取此来源的公开配置。"))
     }
 
-    fn connection_client_closed(
+    pub(super) fn connection_client_closed(
         &self,
         client: Client,
         probe: &dyn ProcessProbe,
@@ -916,4 +916,4 @@ impl OperationCoordinator {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

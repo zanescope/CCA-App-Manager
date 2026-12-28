@@ -11,6 +11,36 @@ pub enum ExpectedPlugin<'a> {
     Codex(AccountSidebarAssets<'a>, &'a AccountSidebarPolicy),
 }
 
+impl ExpectedPlugin<'_> {
+    /// Hash only the host's compiled module location. Never follow an
+    /// installed plugin's own configuration to discover a path.
+    pub(super) fn native_module(&self) -> Result<Option<(String, Option<String>)>, WorkbenchError> {
+        let pin = match self {
+            Self::Claude(c) => c.balance_helper.clone(),
+            Self::Antigravity(c) => c.balance_helper.clone(),
+            Self::Codex(_, policy) => {
+                let serialized = serde_json::to_value(policy)
+                    .map_err(|_| WorkbenchError::precondition("无法验证插件凭据模块。"))?;
+                serialized
+                    .get("balanceHelper")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|_| WorkbenchError::precondition("无法验证插件凭据模块。"))?
+            }
+        };
+        let Some((path, expected)) = pin else {
+            return Ok(None);
+        };
+        let path = tx_engine::checked_path(Path::new(&path))?;
+        let actual = if path.try_exists()? {
+            Some(tx_engine::file_sha256_hex(&path)?)
+        } else {
+            None
+        };
+        Ok(Some((expected, actual)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub enum ConfigPluginAction {
@@ -56,11 +86,15 @@ impl OperationCoordinator {
         };
         let target = self.resolve_install_target_from_asar(app.as_str(), asar)?;
         let path = &target.primary_asar;
+        let feed = compatibility_feed::load(self);
+        if feed.expired || feed.pending_assets || self.pending_install_health(app.as_str())? {
+            return Ok(Blocked);
+        }
         let header = asar_core::open_header(path)?;
         let version = header.extract_package_version();
         let policy = Policy::resolve(
             self,
-            &compatibility_feed::load(self),
+            &feed,
             &target,
             version
                 .as_deref()
@@ -74,6 +108,9 @@ impl OperationCoordinator {
             .map(|p| p.revision);
         // Each adapter distinguishes a clean, uninstalled archive from an
         // incomplete plugin. A failed probe must never imply "install".
+        let stale_module = expected
+            .native_module()?
+            .is_some_and(|(expected, current)| current.as_ref() != Some(&expected));
         let (installed, changed) = match expected {
             ExpectedPlugin::Claude(config) => {
                 let p = adapter_claude::portal_patch::probe_plugin_for_config(path, config)?;
@@ -99,7 +136,7 @@ impl OperationCoordinator {
         }
         Ok(ConfigPluginAction::decide(
             installed,
-            changed,
+            changed || stale_module,
             recorded,
             policy.revision,
         ))

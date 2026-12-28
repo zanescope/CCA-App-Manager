@@ -1,0 +1,276 @@
+use super::*;
+use crate::coordinator::connections::tests::MemoryVault;
+use crate::{audit_store::AuditStore, path_guard::PathGuard, SignatureVerifierRegistry};
+use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+use std::sync::Arc;
+
+struct Idle;
+impl ProcessProbe for Idle {
+    fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+struct Official;
+impl SignatureVerifier for Official {
+    fn verify_installation(
+        &self,
+        _: &Path,
+        _: Option<&Path>,
+    ) -> electron_state::CodeSignatureStatus {
+        electron_state::CodeSignatureStatus::VerifiedOfficial {
+            publisher: "verified fixture".into(),
+        }
+    }
+}
+
+fn package(version: &str) -> Vec<u8> {
+    let (asar,hash)=AsarFixtureBuilder::new()
+        .with_package_version("codex-desktop",version)
+        .add_text("dist/main.js",r#"const statsig = { get: (key, fallback) => fallback };
+const i18nEnabled = statsig.get("enable_i18n", false);
+const menuTemplate = [{ label: "New Thread" },{ label: "Open Folder..." },{ label: "Quit Codex" }];"#)
+        .add_text("dist/renderer.js", "export const title = 'Settings';")
+        .build_bytes().unwrap();
+    let files = BTreeMap::from([
+        (
+            "Codex.exe".to_owned(),
+            build_synthetic_electron_exe(&[("app.asar", &hash)]),
+        ),
+        ("resources/app.asar".to_owned(), asar),
+    ]);
+    installer::build_zip_from_files(&files).unwrap()
+}
+
+#[test]
+fn managed_portable_replacement_cycle_requires_consent_and_preserves_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let config = base.join("profile/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "model = 'fixture'\n").unwrap();
+    let dest = base.join("apps/Codex");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let guard = PathGuard::empty();
+    guard.allow_root(dest.parent().unwrap()).unwrap();
+    guard.allow_root(config.parent().unwrap()).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "fixture",
+    )
+    .with_signature_verifiers(
+        SignatureVerifierRegistry::conservative()
+            .with_verifier_override("codex", Arc::new(Official)),
+    )
+    .with_codex_config_path(config.clone());
+    let vault = MemoryVault::default();
+    let latest = base.join("current.zip");
+    fs::write(&latest, package("3.0.5")).unwrap();
+    let apply_latest = || {
+        coord
+            .install_or_update_codex_portable_from_archive(
+                &latest,
+                &dest,
+                &CodexArchiveInstallOptions::default(),
+                &Official,
+                &Idle,
+            )
+            .inspect(|report| {
+                assert_eq!(
+                    report.relocalize_status,
+                    RelocalizeHandoffStatus::Applied,
+                    "{}",
+                    report.relocalize_detail
+                );
+            })
+            .unwrap()
+    };
+    assert_eq!(apply_latest().detected_version, "3.0.5");
+    let after_install = coord
+        .shared_state
+        .install_dir_for(&dest)
+        .unwrap()
+        .1
+        .join("backups");
+    assert!(
+        load_active_backup(&after_install).unwrap().is_some(),
+        "first official install must save the original before localization"
+    );
+    let previous = fs::read(&config).unwrap();
+    let bytes = package("3.0.2");
+    let sha = sha256_hex(&bytes);
+    let cache = base.join("shared/downloads");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join(format!("{sha}.verified")), &bytes).unwrap();
+    let entry = installer::CatalogAppEntry {
+        id: "codex-desktop".into(),
+        kind: installer::CatalogAppKind::Desktop,
+        platform: crate::installer_trust::host_platform(),
+        version: "3.0.2".into(),
+        installer_kind: installer::InstallerKind::PortableZip,
+        size_bytes: bytes.len() as u64,
+        sha256: sha.clone(),
+        release_notes_url: None,
+        system_product_id: None,
+        binary_name: None,
+        sources: vec![installer::CatalogSource {
+            url: "https://example.test/client.zip".into(),
+            priority: 0,
+            kind: "mirror".into(),
+            region_hint: None,
+        }],
+    };
+    let name = "verified-3.0.2.zip";
+    coord
+        .catalog_evidence
+        .remember_download(
+            name,
+            &entry,
+            installer::ManifestProvenance::TrustedPinnedDigest {
+                source_label: "test".into(),
+                manifest_sha256: "a".repeat(64),
+            },
+        )
+        .unwrap();
+    let request = |track| ReplacementRequest {
+        app_id: entry.id.clone(),
+        version: entry.version.clone(),
+        file_name: name.into(),
+        sha256: sha.clone(),
+        install_root: dest.display().to_string(),
+        track,
+    };
+    let preview = || {
+        coord
+            .preview_catalog_replacement(request(ReplacementTrack::Portable), &Idle)
+            .unwrap()
+    };
+    let execute = |id: &str, confirm| {
+        coord.apply_review(
+            id,
+            (true, confirm, false),
+            None,
+            &Idle,
+            |_| panic!("native launch"),
+            &vault,
+        )
+    };
+    let first = preview();
+    assert!(first.downgrade && first.snapshot.is_some());
+    assert!(execute(&first.confirmation, false).is_err());
+    assert!(execute(&first.confirmation, true).is_err());
+    assert!(coord
+        .list_downgrade_snapshots(TargetApp::Codex)
+        .unwrap()
+        .is_empty());
+    let stale = preview();
+    fs::write(&config, b"changed = true").unwrap();
+    assert!(execute(&stale.confirmation, true).is_err());
+    fs::write(&config, &previous).unwrap();
+    let done = execute(&preview().confirmation, true).unwrap();
+    assert_eq!(done.to_version, "3.0.2");
+    let id = done.snapshot_id.unwrap();
+    assert!(coord.pending_install_health("codex").unwrap());
+    let handoff = coord.health_path("codex").unwrap();
+    let mut active: serde_json::Value =
+        serde_json::from_slice(&fs::read(&handoff).unwrap()).unwrap();
+    let pid = std::process::id();
+    let birth = installer::process_identity::creation_time(pid).unwrap();
+    active["owner"] = serde_json::json!([pid, birth]);
+    fs::write(&handoff, serde_json::to_vec(&active).unwrap()).unwrap();
+    assert!(coord
+        .abandon_catalog_replacement(TargetApp::Codex, &done.confirmation)
+        .is_err());
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &done.confirmation, true, &Idle)
+        .is_err());
+    active["owner"] = serde_json::json!([pid, birth.wrapping_sub(1)]);
+    fs::write(&handoff, serde_json::to_vec(&active).unwrap()).unwrap();
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, "stale", true, &Idle)
+        .is_err());
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &done.confirmation, false, &Idle)
+        .is_err());
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &done.confirmation, true, &Idle)
+        .unwrap());
+    let reinstall = preview();
+    assert!(!reinstall.downgrade && reinstall.snapshot.is_none());
+    assert_eq!(
+        execute(&reinstall.confirmation, false).unwrap().to_version,
+        "3.0.2"
+    );
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &done.confirmation, true, &Idle)
+        .is_err());
+    let renewed = coord
+        .get_catalog_replacement(TargetApp::Codex)
+        .unwrap()
+        .unwrap();
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &renewed.confirmation, true, &Idle)
+        .unwrap());
+    assert_eq!(apply_latest().detected_version, "3.0.5");
+    fs::write(&config, b"changed = true").unwrap();
+    let restore = coord
+        .preview_downgrade_restore(TargetApp::Codex, &id, &Idle)
+        .unwrap();
+    coord
+        .restore_downgrade_snapshot_with_vault(
+            TargetApp::Codex,
+            &id,
+            &restore.confirmation,
+            true,
+            &Idle,
+            &vault,
+        )
+        .unwrap();
+    assert_eq!(fs::read(&config).unwrap(), previous);
+    let (_, state) = coord.shared_state.install_dir_for(&dest).unwrap();
+    let backups = state.join("backups");
+    assert!(load_active_backup(&backups).unwrap().is_some());
+    assert!(
+        fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().is_dir())
+            .count()
+            <= 2
+    );
+    // Side-by-side publication must leave the original tree and its
+    // backup entirely intact, even if the old copy remains active.
+    let original = core_image(&coord, TargetApp::Codex, &dest).unwrap();
+    let separate = coord
+        .preview_catalog_replacement(request(ReplacementTrack::Separate), &Idle)
+        .unwrap();
+    assert!(separate.downgrade && separate.snapshot.is_some());
+    let other = execute(&separate.confirmation, true).unwrap();
+    assert_eq!(
+        core_image(&coord, TargetApp::Codex, &dest).unwrap(),
+        original
+    );
+    let sibling = dest.parent().unwrap().join("CodexPortable-3.0.2");
+    assert_eq!(
+        core_image(&coord, TargetApp::Codex, &sibling).unwrap().0,
+        "3.0.2"
+    );
+    assert!(load_active_backup(&backups).unwrap().is_some());
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &dest, &other.confirmation, true, &Idle)
+        .is_err());
+    let scan = crate::scan::scan_all_apps_discovery_only(&coord).unwrap();
+    let option = scan
+        .codex_install_options
+        .iter()
+        .find(|o| Path::new(&o.install_root) == sibling)
+        .unwrap();
+    crate::claude_protocol::write_client_track(&coord.shared_state, "codex", &option.track)
+        .unwrap();
+    crate::scan::scan_all_apps_discovery_only(&coord).unwrap();
+    assert!(coord
+        .confirm_replacement_health(TargetApp::Codex, &sibling, &other.confirmation, true, &Idle)
+        .unwrap());
+}

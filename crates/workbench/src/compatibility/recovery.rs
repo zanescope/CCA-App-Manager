@@ -9,6 +9,13 @@ struct Expected {
     revision: u32,
     feature: Feature,
     requested_plugin: bool,
+    approval: Approval,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Approval {
+    pub(super) expired: Option<ExpiryProof>,
+    pub(super) handoff: Option<handoff::Authorization>,
 }
 
 pub(super) enum Feature {
@@ -36,6 +43,24 @@ pub(super) fn apply<T>(
     feature: Feature,
     operation: impl FnOnce() -> Result<T, WorkbenchError>,
 ) -> Result<T, WorkbenchError> {
+    apply_reviewed(
+        key,
+        version,
+        revision,
+        feature,
+        Approval::default(),
+        operation,
+    )
+}
+
+pub(super) fn apply_reviewed<T>(
+    key: &Path,
+    version: &str,
+    revision: u32,
+    feature: Feature,
+    approval: Approval,
+    operation: impl FnOnce() -> Result<T, WorkbenchError>,
+) -> Result<T, WorkbenchError> {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -51,6 +76,7 @@ pub(super) fn apply<T>(
         revision,
         feature,
         requested_plugin: false,
+        approval,
     }));
     let _clear = Clear;
     operation()
@@ -154,13 +180,49 @@ pub(super) fn verify_locked(
                     && (requested.is_none() || (policy.plugin && current.plugin.is_some()))
             }
         };
-        if !same || !automatic_allowed(coord, feed, preferences::settings(coord, None, None)?) {
+        let mut reviewed = feed.clone();
+        if let Some(approved) = &expected.approval.expired {
+            if ExpiryProof::read(coord, feed).as_ref() != Some(approved) {
+                return Err(invalid());
+            }
+            reviewed.confirmed_expiry = true;
+        }
+        if !same
+            || coord.pending_install_health(&target.app)?
+            || !automatic_allowed(coord, &reviewed, preferences::settings(coord, None, None)?)
+        {
             return Err(invalid());
+        }
+        if plugin
+            || matches!(
+                &expected.feature,
+                Feature::Composition {
+                    plugin: Some(_),
+                    ..
+                }
+            )
+        {
+            let policy = Policy::resolve(coord, feed, target, Some(&expected.version))?;
+            if current
+                .plugin
+                .as_ref()
+                .is_some_and(|prior| prior.revision > policy.revision)
+            {
+                return Err(invalid());
+            }
         }
         let verifier = coord.signature_verifier_for(&target.app);
         let baseline = coord.inspect_baseline(target, verifier.as_ref())?;
         if baseline.app_version != expected.version || !reconcile::trusted_for_recovery(&baseline) {
             return Err(invalid());
+        }
+        if let Some(authorized) = &expected.approval.handoff {
+            if handoff::Authorization::read(&expected.key, &expected.version, &current)?.as_ref()
+                != Some(authorized)
+                || !authorized.matches(target, &baseline, &current)?
+            {
+                return Err(invalid());
+            }
         }
         Ok(())
     })

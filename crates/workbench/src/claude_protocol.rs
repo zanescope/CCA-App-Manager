@@ -197,7 +197,18 @@ fn track_file(app: &str) -> Result<&'static str, WorkbenchError> {
     }
 }
 
-pub(crate) fn client_track(app: &str, raw: &str) -> Result<&'static str, WorkbenchError> {
+pub(crate) fn client_track<'a>(app: &str, raw: &'a str) -> Result<&'a str, WorkbenchError> {
+    if app == "codex"
+        && raw.strip_prefix("portable-").is_some_and(|id| {
+            tx_engine::is_sha256_hex(id) && !id.bytes().any(|b| b.is_ascii_uppercase())
+        })
+    {
+        return Ok(raw);
+    }
+    standard_track(app, raw)
+}
+
+fn standard_track(app: &str, raw: &str) -> Result<&'static str, WorkbenchError> {
     match (app, raw) {
         ("claude" | "codex" | "antigravity", "macos-system") if cfg!(target_os = "macos") => {
             Ok("macos-system")
@@ -227,11 +238,11 @@ pub(crate) fn read_client_track(state: &SharedStateRoot, app: &str) -> Option<St
     client_track(app, &parsed.track).ok().map(str::to_string)
 }
 
-pub(crate) fn write_client_track(
+pub(crate) fn write_client_track<'a>(
     state: &SharedStateRoot,
     app: &str,
-    track: &str,
-) -> Result<&'static str, WorkbenchError> {
+    track: &'a str,
+) -> Result<&'a str, WorkbenchError> {
     let canonical = client_track(app, track)?;
     create_synced_directories(state.base_dir())?;
     let path = state.base_dir().join(track_file(app)?);
@@ -252,7 +263,7 @@ pub fn write_preferred_claude_track(
     state: &SharedStateRoot,
     track: &str,
 ) -> Result<&'static str, WorkbenchError> {
-    write_client_track(state, "claude", track)
+    write_client_track(state, "claude", standard_track("claude", track)?)
 }
 
 pub fn clear_preferred_claude_track(state: &SharedStateRoot) -> Result<(), WorkbenchError> {

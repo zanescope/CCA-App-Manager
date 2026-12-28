@@ -39,6 +39,27 @@ pub struct ClaudeLocalizeResult {
     pub patched_secondary_entries: Vec<String>,
     pub pack_version: String,
     pub pack_source_kind: String,
+    /// Only Ion's unavailable main catalog counts here. A JS-only renderer
+    /// and intentionally protected structural literals are both normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ion_catalog_unavailable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub skipped_message_count: Option<u32>,
+}
+
+impl ClaudeLocalizeResult {
+    pub(crate) fn language_notice(&self) -> Option<String> {
+        let mut notice = String::new();
+        if self.ion_catalog_unavailable == Some(true) {
+            notice.push_str("Claude 仅完成部分汉化，未能加载前端主词库，部分界面可能仍显示英文。");
+        }
+        if let Some(count) = self.skipped_message_count.filter(|n| *n > 0) {
+            notice.push_str(&format!("{count} 条消息参数不匹配，已保留原文。"));
+        }
+        (!notice.is_empty()).then_some(notice)
+    }
 }
 
 impl OperationCoordinator {
@@ -110,7 +131,8 @@ impl OperationCoordinator {
             plan.patched_secondary_entries.len(),
         );
 
-        if plan.ion_catalog_unavailable() {
+        let ion_catalog_unavailable = plan.ion_catalog_unavailable().then_some(true);
+        if ion_catalog_unavailable.is_some() {
             note.push_str("，未能加载前端主词库，部分界面可能仍显示英文");
         }
         let mismatches = plan
@@ -157,6 +179,9 @@ impl OperationCoordinator {
             patched_secondary_entries: plan.patched_secondary_entries,
             pack_version: plan.pack_version,
             pack_source_kind,
+            ion_catalog_unavailable,
+            skipped_message_count: (!mismatches.is_empty())
+                .then(|| u32::try_from(mismatches.len()).unwrap_or(u32::MAX)),
         })
     }
 
