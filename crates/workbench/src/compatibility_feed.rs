@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use installer::{
-    fetch_bounded_bytes_with_policy, fetch_bounded_bytes_with_redirects, AddressPolicy,
+    fetch_bounded_bytes_with_https_date, fetch_bounded_bytes_with_redirects, AddressPolicy,
 };
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use tx_engine::{
 use url::Url;
 
 use crate::{coordinator::OperationCoordinator, ErrorCode, WorkbenchError};
+mod retention;
 
 const DOMAIN: &[u8] = b"CCA compatibility feed v1\n";
 const MAX_BYTES: usize = 256 * 1024;
@@ -36,6 +37,13 @@ const TIMEOUT_SECONDS: u64 = 15;
 pub struct CompatibilityFeed {
     pub configured: bool,
     pub revision: u32,
+    /// Highest verified revision. It may precede publication of its assets.
+    pub veto_floor: u32,
+    pub expired: bool,
+    pub pending_assets: bool,
+    pub(crate) vetoes: Vec<CompatibilityRule>,
+    pub(crate) invalid_cache: bool,
+    pub(crate) confirmed_expiry: bool,
     pub expires_at: Option<String>,
     pub warning: Option<String>,
     pub rules: Vec<CompatibilityRule>,
@@ -55,6 +63,8 @@ pub struct CompatibilityRule {
     pub app: String,
     pub platform: Option<String>,
     pub version: Option<String>,
+    pub min_version: Option<String>,
+    pub max_version: Option<String>,
     pub asar_sha256: Option<String>,
     pub secondary_asar_sha256: Option<String>,
     #[serde(default = "enabled")]
@@ -71,7 +81,21 @@ impl CompatibilityRule {
     pub(crate) fn applies_to(&self, app: &str, version: Option<&str>, platform: &str) -> bool {
         self.app == app
             && self.platform.as_deref().is_none_or(|p| p == platform)
-            && self.version.as_deref().is_none_or(|v| Some(v) == version)
+            && self.version.as_deref().is_none_or(|v| {
+                version.is_some_and(|actual| {
+                    installer::compare_dotted_versions(actual, v) == Some(std::cmp::Ordering::Equal)
+                })
+            })
+            && self.min_version.as_deref().is_none_or(|min| {
+                version.is_some_and(|v| {
+                    installer::compare_dotted_versions(v, min).is_some_and(|cmp| !cmp.is_lt())
+                })
+            })
+            && self.max_version.as_deref().is_none_or(|max| {
+                version.is_some_and(|v| {
+                    installer::compare_dotted_versions(v, max).is_some_and(|cmp| !cmp.is_gt())
+                })
+            })
     }
 
     // Earlier feeds had no platform selector. Keep their restrictions, but
@@ -86,14 +110,18 @@ impl CompatibilityRule {
 }
 
 impl CompatibilityFeed {
-    /// An exact archive takes precedence over a version, then the app default.
-    /// A digest-bound rule never matches an unknown or changed archive.
+    pub(crate) fn restrictions(&self) -> impl Iterator<Item = &CompatibilityRule> {
+        self.rules.iter().chain(&self.vetoes)
+    }
+
+    /// Specificity selects review evidence only. A more specific declaration
+    /// can never release an overlapping veto or reduce a required version.
     pub fn rule_for(
         &self,
         app: &str,
         version: Option<&str>,
         asar_sha256: Option<&str>,
-    ) -> Option<&CompatibilityRule> {
+    ) -> Option<CompatibilityRule> {
         self.rule_for_platform(
             app,
             version,
@@ -110,25 +138,49 @@ impl CompatibilityFeed {
         platform: &str,
         primary: Option<&str>,
         secondary: Option<&str>,
-    ) -> Option<&CompatibilityRule> {
+    ) -> Option<CompatibilityRule> {
         let matches = |expected: Option<&str>, actual: Option<&str>| {
             expected.is_none_or(|hash| actual.is_some_and(|value| value.eq_ignore_ascii_case(hash)))
         };
-        self.rules
-            .iter()
+        let candidates = self
+            .restrictions()
             .filter(|r| {
                 r.applies_to(app, version, platform)
                     && matches(r.asar_sha256.as_deref(), primary)
                     && matches(r.secondary_asar_sha256.as_deref(), secondary)
             })
+            .collect::<Vec<_>>();
+        let mut effective = candidates
+            .iter()
+            .copied()
             .max_by_key(|r| {
                 (
                     r.secondary_asar_sha256.is_some(),
                     r.asar_sha256.is_some(),
                     r.version.is_some(),
+                    r.min_version.is_some() || r.max_version.is_some(),
                     r.platform.is_some(),
                 )
-            })
+            })?
+            .clone();
+        for rule in candidates {
+            effective.localization &= rule.localization;
+            effective.plugin &= rule.plugin;
+            effective.plugin_revision = effective.plugin_revision.max(rule.plugin_revision);
+            if let Some(min) = rule.minimum_manager_version.as_deref() {
+                if effective
+                    .minimum_manager_version
+                    .as_deref()
+                    .is_none_or(|old| {
+                        installer::compare_dotted_versions(min, old)
+                            == Some(std::cmp::Ordering::Greater)
+                    })
+                {
+                    effective.minimum_manager_version = Some(min.into());
+                }
+            }
+        }
+        Some(effective)
     }
 
     fn empty() -> Self {
@@ -139,7 +191,7 @@ impl CompatibilityFeed {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
     // The signature covers this exact UTF-8 string. Never reserialize it for verification.
@@ -154,7 +206,7 @@ struct Cache {
     envelope: Envelope,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Release {
     schema_version: u32,
@@ -225,12 +277,19 @@ fn validate_pair(
     }
 }
 
-fn numeric_version(raw: &str) -> bool {
+fn valid_version(raw: &str) -> bool {
     raw.len() <= 64
-        && raw.split('.').count() <= 4
         && raw
-            .split('.')
-            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .strip_prefix(['v', 'V'])
+            .unwrap_or(raw)
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+        && raw.trim() == raw
+        && raw
+            .split(['-', '+'])
+            .next()
+            .is_some_and(|v| v.split('.').count() <= 4)
         && installer::compare_dotted_versions(raw, raw).is_some()
 }
 
@@ -279,17 +338,32 @@ impl Release {
                         .as_deref()
                         .is_some_and(|p| p.starts_with("macos-"))
                     && rule.asar_sha256.is_none())
-                || rule.version.as_deref().is_some_and(|v| !numeric_version(v))
+                || [
+                    rule.version.as_deref(),
+                    rule.min_version.as_deref(),
+                    rule.max_version.as_deref(),
+                    rule.minimum_manager_version.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| !valid_version(v))
+                || (rule.version.is_some()
+                    && (rule.min_version.is_some() || rule.max_version.is_some()))
                 || rule
-                    .minimum_manager_version
+                    .min_version
                     .as_deref()
-                    .is_some_and(|v| !numeric_version(v))
+                    .zip(rule.max_version.as_deref())
+                    .is_some_and(|(min, max)| {
+                        installer::compare_dotted_versions(min, max).is_none_or(|o| o.is_gt())
+                    })
                 || rule.plugin_revision == Some(0)
                 || (rule.verified && rule.version.is_none() && rule.asar_sha256.is_none())
                 || !seen.insert((
                     &rule.app,
                     &rule.platform,
                     &rule.version,
+                    &rule.min_version,
+                    &rule.max_version,
                     &rule.asar_sha256,
                     &rule.secondary_asar_sha256,
                 ))
@@ -302,16 +376,10 @@ impl Release {
 
     fn active(self) -> CompatibilityFeed {
         let expires_at = Some(self.expires_at.to_rfc3339());
-        if self.expires_at <= Utc::now() {
-            return CompatibilityFeed {
-                warning: Some("兼容规则已过期，正在使用内置规则。".into()),
-                expires_at,
-                ..CompatibilityFeed::empty()
-            };
-        }
         CompatibilityFeed {
             configured: true,
             revision: self.revision,
+            veto_floor: self.revision,
             expires_at,
             warning: None,
             rules: self.rules,
@@ -319,6 +387,7 @@ impl Release {
             catalog_url: self.catalog_url,
             catalog_sha256: self.catalog_sha256,
             manifest_sha256: self.manifest_sha256,
+            ..Default::default()
         }
     }
 }
@@ -425,8 +494,8 @@ impl Source {
     fn load(&self, coord: &OperationCoordinator) -> Result<CompatibilityFeed, WorkbenchError> {
         let dir = self.directory(coord)?;
         Ok(self
-            .cached(&dir, &coord.flavor_id)?
-            .map_or_else(CompatibilityFeed::empty, |(_, release)| release.active()))
+            .snapshot(&dir, &coord.flavor_id, false)?
+            .view(Utc::now().timestamp()))
     }
 
     #[cfg(test)]
@@ -453,46 +522,35 @@ impl Source {
             "compatibility-sync",
         )?;
         create_synced_directories(&dir)?;
-        let cached = match self.cached(&dir, &coord.flavor_id) {
-            Ok(value) => value,
-            // Only an explicit, fully verified refresh may replace an unreadable snapshot.
-            Err(e)
-                if force
-                    && matches!(
-                        e.code,
-                        ErrorCode::SignatureFailed | ErrorCode::PreconditionFailed
-                    ) =>
-            {
-                None
-            }
-            Err(e) => return Err(e),
-        };
-        let now = Utc::now();
-        let recent = |timestamp: i64, interval| {
-            (0..interval).contains(&now.timestamp().saturating_sub(timestamp))
-        };
+        let mut snapshot = self.snapshot(&dir, &coord.flavor_id, force)?;
+        let now = Utc::now().timestamp();
+        snapshot.latch(&dir, &tx, now)?;
+        let view = snapshot.view(now);
+        let recent =
+            |timestamp: i64, interval| (0..interval).contains(&now.saturating_sub(timestamp));
         let attempt = dir.join("attempt.json");
         if !force {
-            let fresh = cached.as_ref().is_some_and(|(cache, release)| {
-                release.expires_at > now && recent(cache.checked_at, CHECK_INTERVAL)
-            });
-            let retry_after = if cached.is_none() {
+            let fresh = !view.expired
+                && !view.pending_assets
+                && snapshot
+                    .active
+                    .as_ref()
+                    .is_some_and(|(cache, _)| recent(cache.checked_at, CHECK_INTERVAL));
+            let retry_after = if view.pending_assets || snapshot.active.is_none() {
                 FIRST_SYNC_RETRY
             } else {
                 RETRY_INTERVAL
             };
             if fresh
                 || read_file(&attempt, 64)?
-                    .and_then(|b| serde_json::from_slice::<i64>(&b).ok())
+                    .and_then(|bytes| serde_json::from_slice::<i64>(&bytes).ok())
                     .is_some_and(|last| recent(last, retry_after))
             {
-                return Ok(
-                    cached.map_or_else(CompatibilityFeed::empty, |(_, release)| release.active())
-                );
+                return Ok(view);
             }
         }
         checked_path(&attempt)?;
-        write_atomic_json(&attempt, &now.timestamp(), &tx)?;
+        write_atomic_json(&attempt, &now, &tx)?;
         let active_mirror = mirror_prefix.map(str::trim).filter(|s| !s.is_empty());
         let feed_mirror =
             active_mirror.filter(|_| crate::download::is_github_hosted_url(&self.url));
@@ -501,7 +559,7 @@ impl Source {
             feed_mirror,
             self.policy,
         )?;
-        let (bytes, _) = if let Some(prefix) = feed_mirror {
+        let response = if let Some(prefix) = feed_mirror {
             let redirect_hosts = crate::download::mirror_allowed_redirect_hosts(prefix);
             fetch_bounded_bytes_with_redirects(
                 &feed_url,
@@ -512,44 +570,48 @@ impl Source {
                 None,
                 &CancellationToken::new(),
             )
-            .await?
+            .await
+            .map(|(bytes, _)| (bytes, None))
         } else {
-            fetch_bounded_bytes_with_policy(
+            fetch_bounded_bytes_with_https_date(
                 &feed_url,
                 MAX_BYTES,
                 TIMEOUT_SECONDS,
                 self.policy,
                 &CancellationToken::new(),
             )
-            .await?
+            .await
         };
-        let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        let release = self.verify(&envelope, &coord.flavor_id)?;
-        if release.expires_at <= Utc::now() {
-            return Err(WorkbenchError::precondition(
-                "收到的兼容规则已过期，已拒绝更新。",
-            ));
-        }
-        if let Some((cache, previous)) = &cached {
-            if release.revision < previous.revision
-                || (release.revision == previous.revision
-                    && envelope.payload != cache.envelope.payload)
-            {
-                return Err(WorkbenchError::new(
-                    ErrorCode::IntegrityMismatch,
-                    "兼容规则版本回退或同版本内容变更，已拒绝更新。",
-                ));
+        let now = Utc::now().timestamp();
+        snapshot.latch(&dir, &tx, now)?;
+        let (envelope, release) = match response {
+            Ok((bytes, date)) => {
+                let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                let release = self.verify(&envelope, &coord.flavor_id)?;
+                snapshot.accept(
+                    &dir,
+                    &tx,
+                    envelope.clone(),
+                    release.clone(),
+                    now,
+                    date.as_deref(),
+                )?;
+                (envelope, release)
             }
-        }
-
-        // Stage the pinned packs in a separate generation. Changing active.json is
-        // the only action that publishes both rules and associated packs to readers.
+            // Network failure at the feed origin cannot strand a valid,
+            // independently downloadable asset generation indefinitely.
+            Err(error) => snapshot
+                .pending(now)
+                .ok_or_else(|| WorkbenchError::from(error))?,
+        };
+        // Only verified assets advance active.json. The veto floor is
+        // durable before any manifest or dictionary is requested.
         if let (Some(url), Some(hash)) = (&release.manifest_url, &release.manifest_sha256) {
             let packs = checked_path(&dir.join(format!("packs-{hash}")))?;
             if force || !packs_intact(&packs, hash) {
                 let pack_mirror =
                     active_mirror.filter(|_| crate::download::is_github_hosted_url(url));
-                coord
+                let assets = coord
                     .sync_remote_i18n_packs_into(
                         url,
                         Some(hash),
@@ -557,10 +619,15 @@ impl Source {
                         self.policy,
                         Some(&packs),
                     )
-                    .await?;
+                    .await;
+                // An interrupted transfer can cross the expiry instant.
+                snapshot.latch(&dir, &tx, Utc::now().timestamp())?;
+                assets?;
             }
         }
-        if release.expires_at <= Utc::now() {
+        let now = Utc::now().timestamp();
+        snapshot.latch(&dir, &tx, now)?;
+        if snapshot.view(now).expired {
             return Err(WorkbenchError::precondition(
                 "兼容规则在同步期间过期，请重新同步。",
             ));
@@ -569,14 +636,15 @@ impl Source {
         write_atomic_json(
             &target,
             &Cache {
-                checked_at: now.timestamp(),
+                checked_at: now,
                 envelope,
             },
             &tx,
         )?;
-        let previous = cached
+        let previous = snapshot
+            .active
             .as_ref()
-            .and_then(|(_, release)| release.manifest_sha256.as_deref());
+            .and_then(|(_, r)| r.manifest_sha256.as_deref());
         prune_packs(&dir, release.manifest_sha256.as_deref(), previous);
         Ok(release.active())
     }
@@ -599,6 +667,7 @@ fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, WorkbenchErro
     Ok(Some(bytes))
 }
 
+#[cfg(test)]
 fn manifest_matches(dir: &Path, expected: &str) -> bool {
     read_file(
         &dir.join("manifest.json"),
@@ -679,11 +748,13 @@ fn prune_packs(root: &Path, current: Option<&str>, previous: Option<&str>) {
     }
 }
 
-/// Read the locally verified cache only. Never use an expired release for decisions.
+/// Pure read for inspection and lock-held checks. Only a scheduled or user
+/// initiated refresh may persist the revision's expiry observation.
 pub fn load(coord: &OperationCoordinator) -> CompatibilityFeed {
     match Source::for_coordinator(coord) {
         Ok(Some(source)) => source.load(coord).unwrap_or_else(|_| CompatibilityFeed {
-            warning: Some("兼容缓存校验失败，正在使用内置规则。".into()),
+            warning: Some("兼容缓存校验失败，已暂停写入，请重新同步。".into()),
+            invalid_cache: true,
             ..CompatibilityFeed::empty()
         }),
         Ok(None) => CompatibilityFeed::default(),
@@ -692,6 +763,28 @@ pub fn load(coord: &OperationCoordinator) -> CompatibilityFeed {
             ..CompatibilityFeed::empty()
         },
     }
+}
+
+pub(crate) fn observe_expiry(
+    coord: &OperationCoordinator,
+) -> Result<CompatibilityFeed, WorkbenchError> {
+    let original = load(coord);
+    if !original.expired {
+        return Ok(original);
+    }
+    let Some(source) = Source::for_coordinator(coord)? else {
+        return Ok(original);
+    };
+    let dir = source.directory(coord)?;
+    let id = next_tx_id("compat-expiry");
+    let _lock =
+        coord
+            .shared_state
+            .try_acquire_lock(&dir, &coord.flavor_id, &id, "compatibility-sync")?;
+    let mut snapshot = source.snapshot(&dir, &coord.flavor_id, false)?;
+    let now = Utc::now().timestamp();
+    snapshot.latch(&dir, &id, now)?;
+    Ok(snapshot.view(now))
 }
 
 pub async fn sync(
@@ -716,9 +809,9 @@ pub(crate) fn active_pack_dir(coord: &OperationCoordinator) -> Option<PathBuf> {
     let source = Source::for_coordinator(coord).ok()??;
     let base = source.directory(coord).ok()?;
     let (_, release) = source.cached(&base, &coord.flavor_id).ok()??;
-    let hash = release.active().manifest_sha256?;
+    let hash = release.manifest_sha256?;
     let dir = checked_path(&base.join(format!("packs-{hash}"))).ok()?;
-    manifest_matches(&dir, &hash).then_some(dir)
+    packs_intact(&dir, &hash).then_some(dir)
 }
 
 #[cfg(test)]

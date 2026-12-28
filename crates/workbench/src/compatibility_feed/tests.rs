@@ -47,7 +47,7 @@ impl TestChannel {
         Self(key)
     }
 
-    fn directory(&self, coord: &OperationCoordinator) -> PathBuf {
+    pub(crate) fn directory(&self, coord: &OperationCoordinator) -> PathBuf {
         coord
             .test_compatibility_source
             .as_ref()
@@ -58,6 +58,67 @@ impl TestChannel {
 
     pub(crate) fn seed(&self, coord: &OperationCoordinator) -> CompatibilityFeed {
         self.seed_fixture(coord, &release(1))
+    }
+
+    pub(crate) fn with_rules(
+        &self,
+        coord: &OperationCoordinator,
+        revision: u32,
+        rules: Value,
+    ) -> CompatibilityFeed {
+        let mut next = release(revision);
+        next["rules"] = rules;
+        let root = self.directory(coord);
+        create_synced_directories(&root).unwrap();
+        let cache = Cache {
+            checked_at: Utc::now().timestamp(),
+            envelope: signed(&self.0, &next),
+        };
+        write_atomic_json(&root.join("active.json"), &cache, "fixture-revision").unwrap();
+        let feed = load(coord);
+        assert_eq!(feed.revision, revision);
+        feed
+    }
+
+    pub(crate) async fn expired_pending(&self, coord: &OperationCoordinator) -> CompatibilityFeed {
+        let mut pack = i18n_pack::builtin_pack(
+            i18n_pack::TargetApp::Antigravity,
+            i18n_pack::PackLocale::ZhCn,
+        )
+        .unwrap();
+        pack.pack_version = "999.0.1".into();
+        let bytes = serde_json::to_vec(&pack).unwrap();
+        let manifest=json!({
+            "schemaVersion":1,"publishedAt":"2026-01-01T00:00:00Z",
+            "files":[{"app":"antigravity","locale":"zh-CN","filename":"antigravity.json","packVersion":"999.0.1","sha256":sha256_hex(&bytes)}]
+        }).to_string().into_bytes();
+        let mut prior = release(5);
+        prior["manifestSha256"] = json!(sha256_hex(&manifest));
+        let ready = serve(&self.0, prior, vec![manifest, bytes]);
+        assert_eq!(ready.sync(coord, true).await.unwrap().revision, 5);
+        let mut next = release(6);
+        next["manifestSha256"] = json!("ba".repeat(32));
+        next["rules"] = json!([{"app":"antigravity","plugin":false}]);
+        let failed = serve(&self.0, next, vec![b"broken".to_vec()]);
+        assert!(failed.sync(coord, true).await.is_err());
+        let root = self.directory(coord);
+        failed
+            .snapshot(&root, "test", false)
+            .unwrap()
+            .latch(&root, "expire", Utc::now().timestamp() + 2 * 86400)
+            .unwrap();
+        load(coord)
+    }
+
+    pub(crate) fn seed_expired(
+        &self,
+        coord: &OperationCoordinator,
+        blocked: bool,
+    ) -> CompatibilityFeed {
+        let mut data = release(1);
+        data["expiresAt"] = json!("2020-01-01T00:00:00Z");
+        data["rules"] = json!([{"app":"antigravity","localization":!blocked,"plugin":false}]);
+        self.seed_fixture(coord, &data)
     }
 
     // Exercise the Store upgrade path independently of the default fixture's
@@ -71,7 +132,11 @@ impl TestChannel {
         self.seed_fixture(coord, &fixture)
     }
 
-    fn seed_fixture(&self, coord: &OperationCoordinator, fixture: &Value) -> CompatibilityFeed {
+    pub(crate) fn seed_fixture(
+        &self,
+        coord: &OperationCoordinator,
+        fixture: &Value,
+    ) -> CompatibilityFeed {
         let dir = self.directory(coord);
         create_synced_directories(&dir).unwrap();
         let cache = Cache {
@@ -173,6 +238,204 @@ async fn neutral_channel_keeps_its_revision_floor_and_rejects_foreign_payloads()
 }
 
 #[test]
+fn mixed_store_labels_and_signed_version_aliases_cannot_bypass_exact_vetoes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(tmp.path());
+    let channel = TestChannel::new(&mut coord);
+    let feed=channel.with_rules(&coord,6,json!([
+        {"app":"codex","version":"v5.0","plugin":false},
+        {"app":"codex","version":"5.0.0.0","localization":false},
+        {"app":"codex","minVersion":"V5.0-rc.2","maxVersion":"v5.0","minimumManagerVersion":"v1.2-rc.1"}
+    ]));
+    for version in ["5.0", "5.0.0", "v5.0", "V5.0.0.0", "5.0+hotfix"] {
+        let rule = feed.rule_for("codex", Some(version), None).unwrap();
+        assert!(!rule.localization && !rule.plugin);
+        assert_eq!(rule.minimum_manager_version.as_deref(), Some("v1.2-rc.1"));
+    }
+    let beta = feed.rule_for("codex", Some("5.0-rc.2"), None).unwrap();
+    assert!(beta.plugin && beta.localization);
+    assert!(feed.rule_for("codex", Some("4.9"), None).is_none());
+    assert!(feed.rule_for("codex", Some("5.0.1"), None).is_none());
+}
+
+#[test]
+fn intersect_all_matching_vetoes_and_preserve_the_strictest_manager_floor() {
+    let mut input = release(22);
+    input["rules"] = json!([
+        {"app":"codex","plugin":false,"minimumManagerVersion":"2.10"},
+        {"app":"codex","platform":"windows-x64","version":"5.0","minimumManagerVersion":"2.9"},
+        {"app":"codex","asarSha256":"ab".repeat(32),"localization":false,"verified":true}
+    ]);
+    let mut parsed: Release = serde_json::from_value(input).unwrap();
+    parsed.validate("test", AddressPolicy::PublicHttps).unwrap();
+    let feed = parsed.active();
+    let rule = feed
+        .rule_for_platform(
+            "codex",
+            Some("5.0"),
+            "windows-x64",
+            Some(&"ab".repeat(32)),
+            None,
+        )
+        .unwrap();
+    assert!(!rule.plugin && !rule.localization && rule.verified);
+    assert_eq!(rule.minimum_manager_version.as_deref(), Some("2.10"));
+    let other = feed
+        .rule_for_platform("codex", Some("5.0"), "linux-x64", None, None)
+        .unwrap();
+    assert!(!other.plugin && other.localization && !other.verified);
+}
+
+#[test]
+fn intersect_ranges_include_prereleases_and_exclude_earlier_builds() {
+    let mut input = release(22);
+    input["rules"] = json!([
+        {"app":"codex","minVersion":"5.0-rc.2","maxVersion":"5.1","localization":false},
+        {"app":"codex","minVersion":"5.0","plugin":false}
+    ]);
+    let mut parsed: Release = serde_json::from_value(input.clone()).unwrap();
+    parsed.validate("test", AddressPolicy::PublicHttps).unwrap();
+    let feed = parsed.active();
+    let check = |version| feed.rule_for("codex", Some(version), None);
+    assert!(check("4.99").is_none());
+    assert!(check("5.0-beta.9").is_none());
+    assert!(!check("5.0-rc.2").unwrap().localization);
+    assert!(check("5.0-rc.10").unwrap().plugin);
+    assert!(!check("5.1").unwrap().localization && !check("5.1").unwrap().plugin);
+    assert!(check("5.2").unwrap().localization && !check("5.2").unwrap().plugin);
+    for invalid in [
+        json!({"app":"codex","minVersion":"5.0","version":"5.0"}),
+        json!({"app":"codex","maxVersion":"4","minVersion":"5"}),
+        json!({"app":"codex","maxVersion":"beta"}),
+    ] {
+        input["rules"] = json!([invalid]);
+        assert!(serde_json::from_value::<Release>(input.clone())
+            .unwrap()
+            .validate("test", AddressPolicy::PublicHttps)
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn veto_precedes_asset_download_and_blocks_same_revision_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let coord = coordinator(tmp.path());
+    let key = key();
+    let mut old = release(5);
+    old["rules"] = json!([]);
+    let installed = serve(&key, old.clone(), vec![]);
+    installed.sync(&coord, true).await.unwrap();
+    let mut emergency = release(6);
+    emergency["manifestSha256"] = json!("ab".repeat(32));
+    let offline = serve(&key, emergency, vec![b"bad manifest".to_vec()]);
+    assert!(offline.sync(&coord, true).await.is_err());
+    let observed = installed.load(&coord).unwrap();
+    assert_eq!(observed.revision, 5);
+    assert!(!observed.rule_for("codex", None, None).unwrap().plugin);
+    assert!(observed.catalog_url.is_none() && observed.warning.is_some());
+    for revision in [5, 6] {
+        old["revision"] = json!(revision);
+        assert!(serve(&key, old.clone(), vec![])
+            .sync(&coord, true)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn expiry_latches_on_refresh_across_rollback_and_resets_only_on_a_new_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let coord = coordinator(tmp.path());
+    let pair = key();
+    let data = release(3);
+    let source = serve(&pair, data.clone(), vec![]);
+    source.sync(&coord, true).await.unwrap();
+    let dir = source.directory(&coord).unwrap();
+    let now = Utc::now().timestamp();
+    let later = now + 366 * 86400;
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    state.latch(&dir, "expired", later).unwrap();
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    assert!(state.view(now).expired);
+    assert!(
+        !state
+            .view(now)
+            .rule_for("codex", None, None)
+            .unwrap()
+            .plugin
+    );
+    let old = signed(&pair, &data);
+    let verified = source.verify(&old, "test").unwrap();
+    assert!(state
+        .accept(&dir, "retry", old, verified, now, None)
+        .is_err());
+    assert!(source.load(&coord).unwrap().expired);
+    let next = serve(&pair, release(4), vec![]);
+    assert_eq!(next.sync(&coord, true).await.unwrap().revision, 4);
+    assert!(!source.load(&coord).unwrap().expired);
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    let fresh = signed(&pair, &release(5));
+    let verified = source.verify(&fresh, "test").unwrap();
+    let date = Utc::now().to_rfc2822();
+    state
+        .accept(&dir, "new", fresh, verified, later, Some(&date))
+        .unwrap();
+    assert!(!state.view(later).expired);
+    assert!(!state.view(now).expired);
+    assert!(state.view(later + 2 * 86400).expired);
+}
+
+#[tokio::test]
+async fn expired_keeps_vetoes_and_signed_packs_without_writing_on_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(tmp.path());
+    let channel = TestChannel::new(&mut coord);
+    let root = channel.directory(&coord);
+    let mut stale = release(11);
+    let pack = json!({
+        "schemaVersion":1,"app":"codex","locale":"zh-CN","packVersion":"9.9.1",
+        "description":"fixture","entries":[{"key":"a","scope":"ui","source":"Hi","target":"你好"}]
+    })
+    .to_string();
+    let manifest = json!({
+        "schemaVersion":1,"publishedAt":"2026-01-01T00:00:00Z",
+        "files":[{"app":"codex","locale":"zh-CN","filename":"codex.json","packVersion":"9.9.1","sha256":sha256_hex(pack.as_bytes())}]
+    }).to_string();
+    let hash = sha256_hex(manifest.as_bytes());
+    let packs = root.join(format!("packs-{hash}"));
+    fs::create_dir_all(&packs).unwrap();
+    fs::write(packs.join("manifest.json"), manifest).unwrap();
+    fs::write(packs.join("codex.json"), pack).unwrap();
+    stale["manifestUrl"] = json!("https://example.org/manifest.json");
+    stale["manifestSha256"] = json!(hash);
+    stale["expiresAt"] = json!("2024-01-01T00:00:00Z");
+    let cached = Cache {
+        checked_at: 0,
+        envelope: signed(&channel.0, &stale),
+    };
+    write_atomic_json(&root.join("active.json"), &cached, "stale").unwrap();
+    let before = fs::read_dir(&root).unwrap().count();
+    let observed = load(&coord);
+    assert!(observed.rules.is_empty() && observed.catalog_url.is_none());
+    assert!(
+        !observed
+            .rule_for("codex", Some("26.1212.32238"), None)
+            .unwrap()
+            .plugin
+    );
+    assert!(
+        !observed
+            .rule_for("codex", Some("26.1212.32238"), None)
+            .unwrap()
+            .verified
+    );
+    assert_eq!(active_pack_dir(&coord).as_deref(), Some(packs.as_path()));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+    fs::write(packs.join("codex.json"), b"tampered").unwrap();
+    assert!(active_pack_dir(&coord).is_none());
+}
+
+#[test]
 fn verifies_the_node_publishers_envelope() {
     // Public test vector produced by scripts/sign-compatibility.mjs with a disposable key.
     let source = Source::new(
@@ -270,6 +533,10 @@ fn requires_valid_signed_declarations_and_exact_app_version_and_digest() {
         json!({"rules":[{"app":"claude","verified":true}]}),
         json!({"rules":[{"app":"claude","minimumManagerVersion":"1.2.3.4.5"}]}),
         json!({"rules":[{"app":"claude","minimumManagerVersion":"1.x"}]}),
+        json!({"rules":[{"app":"codex","version":"vv5.0-rc.2"}]}),
+        json!({"rules":[{"app":"codex","minVersion":"vV5.0-rc.2"}]}),
+        json!({"rules":[{"app":"codex","maxVersion":"V-5.0"}]}),
+        json!({"rules":[{"app":"codex","minimumManagerVersion":"V5.0."}]}),
         json!({"rules":[{"app":"codex"},{"app":"codex"}]}),
         json!({"rules":[{"app":"codex","exec":"x"}]}),
         json!({"rules":[{"app":"codex","platform":"darwin"}]}),
@@ -290,15 +557,22 @@ fn requires_valid_signed_declarations_and_exact_app_version_and_digest() {
 }
 
 // No test changes a global endpoint or bypasses signature verification.
-fn serve(key: &Ed25519KeyPair, mut data: Value, bodies: Vec<Vec<u8>>) -> Source {
+fn serve(key: &Ed25519KeyPair, data: Value, bodies: Vec<Vec<u8>>) -> Source {
+    serve_attempts(key, data, vec![bodies])
+}
+
+fn serve_attempts(key: &Ed25519KeyPair, mut data: Value, attempts: Vec<Vec<Vec<u8>>>) -> Source {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    if !bodies.is_empty() {
+    if attempts.iter().any(|bodies| !bodies.is_empty()) {
         data["manifestUrl"] = json!(format!("{base}/manifest.json"));
     }
     let envelope = serde_json::to_vec(&signed(key, &data)).unwrap();
     std::thread::spawn(move || {
-        for body in std::iter::once(envelope).chain(bodies) {
+        for body in attempts
+            .into_iter()
+            .flat_map(|bodies| std::iter::once(envelope.clone()).chain(bodies))
+        {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
             loop {
@@ -417,10 +691,15 @@ async fn signed_pack_and_rules_publish_together_and_survive_failed_refresh() {
     assert_eq!(installed.pack_version, "9.9.1");
 
     data["revision"] = json!(4);
-    let bad = serve(
+    // Both attempts use the original signed manifest URL. A new server
+    // port would be same-revision equivocation, not an asset retry.
+    let bad = serve_attempts(
         &key,
         data.clone(),
-        vec![manifest.clone(), b"tampered".to_vec()],
+        vec![
+            vec![manifest.clone(), b"tampered".to_vec()],
+            vec![manifest.clone(), pack.clone()],
+        ],
     );
     assert!(bad.sync(&coord, true).await.is_err());
     assert_eq!(source.load(&coord).unwrap().revision, 3);
@@ -432,7 +711,7 @@ async fn signed_pack_and_rules_publish_together_and_survive_failed_refresh() {
     let (mut previous, _) = source.cached(&cache_dir, "test").unwrap().unwrap();
     previous.checked_at = 0;
     write_atomic_json(&cache_dir.join("active.json"), &previous, "retry").unwrap();
-    let repair = serve(&key, data, vec![manifest, pack]);
+    let repair = bad;
     assert_eq!(repair.sync(&coord, false).await.unwrap().revision, 4);
     assert!(packs_intact(&dir, &hash));
     let index = fs::read(dir.join("manifest.json")).unwrap();
