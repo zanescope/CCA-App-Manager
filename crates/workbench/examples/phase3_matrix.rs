@@ -53,8 +53,8 @@ fn project(
     let combined = match app {
         TargetApp::Codex => {
             use adapter_codex::account_portal::*;
-            let mut plan = adapter_codex::plan_codex_asar_file(path, &pack, &memory_replacement)?;
-            adapter_codex::adapt_split_renderer(path, path, &pack, &mut plan, &memory_replacement)?;
+            let plan =
+                adapter_codex::plan_codex_for_installation(path, path, &pack, &memory_replacement)?;
             let language = stock.apply(plan.spec)?;
             let policy = AccountSidebarPolicy::fixture(23894)?.with_windows_menu();
             let assets = AccountSidebarAssets {

@@ -545,28 +545,12 @@ impl OperationCoordinator {
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
         let sink = asar_core::spooled_replacements(scratch.path());
         let input = &driver.primary;
-        let mut plan = plan_codex_asar_file(
-            &input.path,
-            &pack,
-            &asar_core::spooled_replacements(scratch.path()),
-        )?;
-        // The split renderer adapter writes a preload into app.asar. A signed
-        // macOS bundle with native menus can use the external locale setting
-        // without changing the preload or requiring a new signature.
+        let mut plan =
+            plan_codex_for_installation(&input.path, &target.primary_asar, &pack, &sink)?;
         let sealed_bundle = target
             .install_root
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
-        if !sealed_bundle {
-            adapter_codex::adapt_split_renderer(
-                &input.path,
-                &target.primary_asar,
-                &pack,
-                &mut plan,
-                &asar_core::spooled_replacements(scratch.path()),
-            )?;
-        }
-
         let layers = driver.layers(std::mem::take(&mut plan.spec), None)?;
         let (archives, _) = driver.keep_plugin(layers, &sink)?;
         let choice = self.language_choice(

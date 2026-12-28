@@ -11,7 +11,7 @@ fn locked() -> WorkbenchError {
 }
 
 pub(super) struct Script {
-    path: String,
+    path: Option<String>,
     hashes: Vec<(String, String)>,
 }
 
@@ -29,9 +29,26 @@ impl Script {
         })
         .collect();
         Self {
-            path: path.into(),
+            path: Some(path.into()),
             hashes,
         }
+    }
+
+    fn references(&self, token: &str) -> bool {
+        let Some((name, value)) = token.split_once('-') else {
+            return false;
+        };
+        if name.len() != 6 || value.len() > 90 {
+            return false;
+        }
+        let canonical = format!(
+            "{}-{}",
+            name.to_ascii_lowercase(),
+            value.replace('-', "+").replace('_', "/")
+        );
+        self.hashes
+            .iter()
+            .any(|(old, _)| old.trim_end_matches('=') == canonical.trim_end_matches('='))
     }
 
     fn update(&self, raw: &str) -> Result<String, WorkbenchError> {
@@ -64,6 +81,7 @@ impl Script {
 struct Tag<'a> {
     name: &'a str,
     attributes: Vec<(&'a str, Range<usize>)>,
+    body: Range<usize>,
 }
 impl Tag<'_> {
     fn value(&self, key: &str) -> Option<Range<usize>> {
@@ -141,6 +159,7 @@ fn tags(html: &str) -> Vec<Tag<'_>> {
                 i += 1;
             }
         }
+        let body_start = i;
         if ["script", "style", "textarea", "title"]
             .iter()
             .any(|n| name.eq_ignore_ascii_case(n))
@@ -151,7 +170,11 @@ fn tags(html: &str) -> Vec<Tag<'_>> {
                 .position(|w| w.eq_ignore_ascii_case(closing.as_bytes()))
                 .unwrap_or(b.len() - i);
         }
-        tags.push(Tag { name, attributes });
+        tags.push(Tag {
+            name,
+            attributes,
+            body: body_start..i,
+        });
     }
     tags
 }
@@ -162,10 +185,11 @@ fn attribute_value(raw: &str) -> String {
     while let Some((before, after)) = rest.split_once('&') {
         out.push_str(before);
         rest = after;
-        let Some((name, suffix)) = after.split_once(';').filter(|(s, _)| s.len() <= 12) else {
+        let Some(index) = after.as_bytes().iter().take(13).position(|v| *v == b';') else {
             out.push('&');
             continue;
         };
+        let (name, suffix) = (&after[..index], &after[index + 1..]);
         let value = match name {
             "amp" => Some('&'),
             "quot" => Some('"'),
@@ -196,7 +220,92 @@ fn attribute_value(raw: &str) -> String {
     out
 }
 
-fn csp_matches(text: &str, scripts: &[Script]) -> bool {
+pub(super) fn is_html(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+fn inline_scripts(page: &str) -> Vec<(bool, &str)> {
+    tags(page)
+        .into_iter()
+        .filter_map(|tag| {
+            if !tag.name.eq_ignore_ascii_case("script") || tag.value("src").is_some() {
+                return None;
+            }
+            let raw = tag
+                .value("type")
+                .map(|r| attribute_value(&page[r]))
+                .unwrap_or_default();
+            let kind = raw.split(';').next()?.trim().to_ascii_lowercase();
+            let module = match kind.as_str() {
+                "module" => true,
+                ""
+                | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "text/jscript" => false,
+                _ => return None,
+            };
+            Some((module, &page[tag.body]))
+        })
+        .collect()
+}
+
+/// A data block is not JavaScript. Compare individual executable bodies so
+/// an unrelated signed block on the same page does not veto a translation.
+pub(super) fn check_inline(
+    before: Option<&[u8]>,
+    after: &[u8],
+    scripts: &mut Vec<Script>,
+) -> Result<(), WorkbenchError> {
+    let utf8 = |bytes| std::str::from_utf8(bytes).map_err(|_| locked());
+    let old = inline_scripts(utf8(before.unwrap_or_default())?);
+    let new = inline_scripts(utf8(after)?);
+    for index in 0..old.len().max(new.len()) {
+        let prior = old.get(index).copied();
+        let next = new.get(index).copied();
+        if prior == next {
+            continue;
+        }
+        if let Some((module, body)) = next {
+            let loader = if module {
+                "inline.mjs"
+            } else {
+                "inline.classic"
+            };
+            if !i18n_pack::js_patch::validate_archive_script(
+                loader,
+                None,
+                prior
+                    .filter(|(esm, _)| *esm == module)
+                    .map(|(_, text)| text),
+                body,
+            ) {
+                return Err(WorkbenchError::precondition(
+                    "受改 HTML 内联脚本未通过原模块制式复验，已停止修改。",
+                ));
+            }
+        }
+        if let Some((_, old_body)) = prior {
+            let body = next.map_or("", |(_, text)| text);
+            // HTML normalizes newlines before the browser performs CSP checks.
+            let normalized = old_body.replace("\r\n", "\n").replace('\r', "\n");
+            let mut script = Script::new("", old_body.as_bytes(), body.as_bytes());
+            script.path = None;
+            if normalized != old_body {
+                script
+                    .hashes
+                    .extend(Script::new("", normalized.as_bytes(), body.as_bytes()).hashes);
+            }
+            scripts.push(script);
+        }
+    }
+    Ok(())
+}
+
+fn csp_matches(text: &str, scripts: &[&Script]) -> bool {
     if !text.contains(['\'', '&'])
         || !["256-", "384-", "512-"]
             .iter()
@@ -215,23 +324,9 @@ fn csp_matches(text: &str, scripts: &[Script]) -> bool {
         return false;
     }
     let policy = attribute_value(text);
-    policy.split('\'').any(|token| {
-        let Some((algorithm, data)) = token.split_once('-') else {
-            return false;
-        };
-        if algorithm.len() != 6 || data.len() > 90 {
-            return false;
-        }
-        let hash = format!(
-            "{}-{}",
-            algorithm.to_ascii_lowercase(),
-            data.replace('-', "+").replace('_', "/")
-        );
-        scripts
-            .iter()
-            .flat_map(|s| s.hashes.iter())
-            .any(|(old, _)| old.trim_end_matches('=') == hash.trim_end_matches('='))
-    })
+    policy
+        .split('\'')
+        .any(|token| scripts.iter().any(|script| script.references(token)))
 }
 
 fn local_path(url: &Url) -> Option<String> {
@@ -250,6 +345,7 @@ fn patch_html(
     path: &str,
     html: &str,
     scripts: &[Script],
+    policies: &[&Script],
 ) -> Result<Option<Vec<u8>>, WorkbenchError> {
     let tags = tags(html);
     for tag in tags.iter().filter(|t| t.name.eq_ignore_ascii_case("meta")) {
@@ -259,7 +355,7 @@ fn patch_html(
                 .eq_ignore_ascii_case("content-security-policy")
         }) && tag
             .value("content")
-            .is_some_and(|r| csp_matches(&html[r], scripts))
+            .is_some_and(|r| csp_matches(&html[r], policies))
         {
             return Err(locked());
         }
@@ -293,7 +389,23 @@ fn patch_html(
         };
         let raw = attribute_value(&html[attr]);
         let path = base.join(raw.trim()).ok().and_then(|u| local_path(&u));
-        let Some(script) = scripts.iter().find(|s| Some(&s.path) == path.as_ref()) else {
+        let Some(script) = path
+            .as_ref()
+            .and_then(|p| scripts.iter().find(|s| s.path.as_ref() == Some(p)))
+        else {
+            // Unknown mounts may still refer to a changed local bundle.
+            // The old digest is evidence of a binding, not permission to
+            // rewrite a tag whose physical source cannot be established.
+            if attribute_value(&html[range])
+                .split_ascii_whitespace()
+                .any(|token| {
+                    policies
+                        .iter()
+                        .any(|s| s.path.is_some() && s.references(token))
+                })
+            {
+                return Err(locked());
+            }
             continue;
         };
         if tag
@@ -324,19 +436,19 @@ pub(super) fn bind(
     view: &ParsedAsar,
     spec: &mut AsarPatchSpec,
     scripts: &[Script],
+    sibling: &[Script],
 ) -> Result<(), WorkbenchError> {
-    if scripts.is_empty() {
+    if scripts.is_empty() && sibling.is_empty() {
         return Ok(());
     }
+    let policies = scripts.iter().chain(sibling).collect::<Vec<_>>();
     for entry in view
         .entries()
         .iter()
         .filter(|e| !e.unpacked && !e.is_symlink && e.offset.is_some())
     {
         let path = &entry.relative_path;
-        let is_html = path.rsplit_once('.').is_some_and(|(_, ext)| {
-            ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
-        });
+        let is_html = is_html(path);
         if !is_html
             && !is_script(path)
             && !path.ends_with(".json")
@@ -349,13 +461,13 @@ pub(super) fn bind(
         let data = view.read_entry_bytes(path)?;
         let text = String::from_utf8_lossy(&data);
         if is_html {
-            if let Some(bytes) = patch_html(path, &text, scripts)? {
+            if let Some(bytes) = patch_html(path, &text, scripts, &policies)? {
                 if matches!(text, std::borrow::Cow::Owned(_)) {
                     return Err(locked());
                 }
                 spec.replace(path, bytes);
             }
-        } else if csp_matches(&text, scripts) {
+        } else if csp_matches(&text, &policies) {
             return Err(locked());
         }
     }

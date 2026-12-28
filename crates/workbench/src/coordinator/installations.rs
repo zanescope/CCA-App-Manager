@@ -196,24 +196,26 @@ impl OperationCoordinator {
         let lock = &session.locks.install;
         let target = &session.target;
         let _shared_claim = self.claim_for_writes(&session, extra_writes)?;
-        let check = |path: &Path, spec: &AsarPatchSpec| -> Result<_, WorkbenchError> {
-            Ok(
-                archive_guard::checked_overlay(asar_core::open_header(path)?, spec.clone())?
-                    .into_spec(),
-            )
-        };
-        let primary = check(&target.primary_asar, primary_spec)?;
-        let secondary = secondary_spec
-            .map(|spec| {
-                check(
-                    target
-                        .secondary_asar
-                        .as_deref()
-                        .ok_or_else(|| WorkbenchError::precondition("缺少受改副包。"))?,
-                    spec,
-                )
-            })
-            .transpose()?;
+        if secondary_spec.is_some() && target.secondary_asar.is_none() {
+            return Err(WorkbenchError::precondition("缺少受改副包。"));
+        }
+        let sibling = target
+            .secondary_asar
+            .as_deref()
+            .map(asar_core::open_header)
+            .transpose()?
+            .map(|stock| (stock, secondary_spec.cloned().unwrap_or_default()));
+        let (primary, secondary) = archive_guard::checked_pair(
+            (
+                asar_core::open_header(&target.primary_asar)?,
+                primary_spec.clone(),
+            ),
+            sibling,
+        )?;
+        let primary = primary.into_spec();
+        let secondary = secondary
+            .filter(|_| secondary_spec.is_some())
+            .map(asar_core::AsarOverlay::into_spec);
         let patch = execute_versioned_asar_patch_with_precommit(
             lock,
             target,

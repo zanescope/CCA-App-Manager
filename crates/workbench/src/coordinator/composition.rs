@@ -155,14 +155,17 @@ impl<'a> ClientDriver<'a> {
     }
 
     pub(super) fn bind(&self, layers: Layers) -> Result<Archives, WorkbenchError> {
-        let primary = self
-            .primary
-            .bind_view(&self.target.primary_asar, layers.primary)?;
-        let secondary = match (
-            &self.secondary,
-            &self.target.secondary_asar,
-            layers.secondary,
-        ) {
+        let second = match (&self.secondary, layers.secondary) {
+            (Some(source), Some(layer)) => Some((open_header(&source.path)?, layer.into_spec())),
+            (None, None) => None,
+            _ => return Err(WorkbenchError::precondition("副包角色与当前安装不一致。")),
+        };
+        let (first, second) = archive_guard::checked_pair(
+            (open_header(&self.primary.path)?, layers.primary.into_spec()),
+            second,
+        )?;
+        let primary = self.primary.bind_view(&self.target.primary_asar, first)?;
+        let secondary = match (&self.secondary, &self.target.secondary_asar, second) {
             (Some(source), Some(live), Some(view)) => Some(source.bind_view(live, view)?),
             (None, None, None) => None,
             _ => return Err(WorkbenchError::precondition("副包角色与当前安装不一致。")),
@@ -297,21 +300,12 @@ impl<'a> ClientDriver<'a> {
                 (plan.primary_spec, plan.secondary_spec)
             }
             "codex" => {
-                let mut plan = plan_codex_asar_file(&self.primary.path, &pack, sink)?;
-                if !self
-                    .target
-                    .install_root
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-                {
-                    adapter_codex::adapt_split_renderer(
-                        &self.primary.path,
-                        &self.target.primary_asar,
-                        &pack,
-                        &mut plan,
-                        sink,
-                    )?;
-                }
+                let plan = plan_codex_for_installation(
+                    &self.primary.path,
+                    &self.target.primary_asar,
+                    &pack,
+                    sink,
+                )?;
                 (plan.spec, None)
             }
             "antigravity" => {
@@ -343,8 +337,6 @@ impl TranslationInput {
                 "规划期间原始备份已变化。",
             ));
         }
-        let overlay =
-            archive_guard::checked_overlay(open_header(&self.path)?, overlay.into_spec())?;
         let plan = ArchivePlan::new(live, self.original_sha.clone(), overlay)?;
         if plan.live_digest() != self.live_sha {
             return Err(WorkbenchError::new(

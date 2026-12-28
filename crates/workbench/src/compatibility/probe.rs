@@ -2,7 +2,7 @@
 //! folder, backup, native deployment, preferences, or installation writes.
 use super::*;
 use crate::coordinator::{
-    archive_guard::{checked_overlay, on_parser_stack},
+    archive_guard::{checked_pair, on_parser_stack},
     TranslationInput,
 };
 use asar_core::{memory_replacement, open_header, AsarOverlay, AsarPatchSpec};
@@ -13,6 +13,13 @@ pub(super) struct Inputs<'a> {
     primary: TranslationInput,
     secondary: Option<TranslationInput>,
     exe: Option<TranslationInput>,
+}
+
+/// Keep the raw layer until the portal is composed. Final HTML integrity
+/// always derives from the original pair and the final projected bytes.
+pub(super) struct LanguageLayer {
+    primary: AsarOverlay,
+    secondary: Option<AsarPatchSpec>,
 }
 
 impl<'a> Inputs<'a> {
@@ -55,22 +62,32 @@ impl<'a> Inputs<'a> {
         })
     }
 
-    fn project(
+    fn verify(
         &self,
-        source: &TranslationInput,
-        spec: AsarPatchSpec,
-    ) -> Result<AsarOverlay, WorkbenchError> {
-        checked_overlay(open_header(&source.path)?, spec)
+        primary: AsarPatchSpec,
+        secondary: Option<&AsarPatchSpec>,
+    ) -> Result<(), WorkbenchError> {
+        if secondary.is_some() && self.secondary.is_none() {
+            return Err(WorkbenchError::precondition("缺少受改副包。"));
+        }
+        let sibling = self
+            .secondary
+            .as_ref()
+            .map(|s| open_header(&s.path))
+            .transpose()?
+            .map(|stock| (stock, secondary.cloned().unwrap_or_default()));
+        checked_pair((open_header(&self.primary.path)?, primary), sibling)?;
+        Ok(())
     }
 
     pub(super) fn probe_localization(
         &self,
         pack: &LocalizationPack,
         brand: BrandTitleMode,
-    ) -> Result<(AsarOverlay, Vec<String>), WorkbenchError> {
+    ) -> Result<(LanguageLayer, Vec<String>), WorkbenchError> {
         on_parser_stack(|| {
             let primary = &self.primary.path;
-            let (spec, skipped) = match pack.app {
+            let (spec, secondary, skipped) = match pack.app {
                 TargetApp::Claude => {
                     let plan = adapter_claude::plan_claude_asar_files(
                         primary,
@@ -78,33 +95,20 @@ impl<'a> Inputs<'a> {
                         pack,
                         &memory_replacement,
                     )?;
-                    if let Some(spec) = plan.secondary_spec {
-                        let source = self
-                            .secondary
-                            .as_ref()
-                            .ok_or_else(|| WorkbenchError::precondition("缺少受改副包。"))?;
-                        self.project(source, spec)?;
-                    }
-                    (plan.primary_spec, plan.analysis_degradations)
+                    (
+                        plan.primary_spec,
+                        plan.secondary_spec,
+                        plan.analysis_degradations,
+                    )
                 }
                 TargetApp::Codex => {
-                    let mut plan =
-                        adapter_codex::plan_codex_asar_file(primary, pack, &memory_replacement)?;
-                    if !self
-                        .target
-                        .install_root
-                        .extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("app"))
-                    {
-                        adapter_codex::adapt_split_renderer(
-                            primary,
-                            &self.target.primary_asar,
-                            pack,
-                            &mut plan,
-                            &memory_replacement,
-                        )?;
-                    }
-                    (plan.spec, plan.analysis_degradations)
+                    let plan = adapter_codex::plan_codex_for_installation(
+                        primary,
+                        &self.target.primary_asar,
+                        pack,
+                        &memory_replacement,
+                    )?;
+                    (plan.spec, None, plan.analysis_degradations)
                 }
                 TargetApp::Antigravity => {
                     let plan = adapter_antigravity::plan_antigravity_asar_file(
@@ -113,25 +117,31 @@ impl<'a> Inputs<'a> {
                         brand,
                         &memory_replacement,
                     )?;
-                    (plan.spec, plan.skipped_enhancements)
+                    (plan.spec, None, plan.skipped_enhancements)
                 }
             };
             // Validate the language layer by itself, but derive HTML exactly
             // once from stock for each final composition, as ClientDriver does.
-            self.project(&self.primary, spec.clone())?;
+            self.verify(spec.clone(), secondary.as_ref())?;
             let raw = AsarOverlay::new(open_header(&self.primary.path)?).apply(spec)?;
-            Ok((raw, skipped))
+            Ok((
+                LanguageLayer {
+                    primary: raw,
+                    secondary,
+                },
+                skipped,
+            ))
         })
     }
 
     pub(super) fn probe_plugin(
         &self,
         config: ExpectedPlugin<'_>,
-        language: Option<&AsarOverlay>,
+        language: Option<&LanguageLayer>,
     ) -> Result<Vec<String>, WorkbenchError> {
         on_parser_stack(|| {
             let stock = open_header(&self.primary.path)?;
-            let view = language.map_or(&stock, AsarOverlay::view);
+            let view = language.map_or(&stock, |l| l.primary.view());
             let (spec, skipped) = match config {
                 ExpectedPlugin::Claude(c) => {
                     let plan =
@@ -180,7 +190,7 @@ impl<'a> Inputs<'a> {
                 }
             };
             let flat = AsarOverlay::new(view.clone()).apply(spec)?.into_spec();
-            checked_overlay(stock, flat)?;
+            self.verify(flat, language.and_then(|l| l.secondary.as_ref()))?;
             Ok(skipped)
         })
     }

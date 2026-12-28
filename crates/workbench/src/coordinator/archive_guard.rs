@@ -49,63 +49,100 @@ pub(crate) fn on_parser_stack<T: Send>(
     })
 }
 
-pub(crate) fn checked_overlay(
-    stock: ParsedAsar,
-    spec: AsarPatchSpec,
-) -> Result<AsarOverlay, WorkbenchError> {
-    if spec.is_empty() {
-        return Ok(AsarOverlay::new(stock).apply(spec)?);
+type Layer = (ParsedAsar, AsarPatchSpec);
+
+struct Projection {
+    archive: AsarOverlay,
+    scripts: Vec<integrity::Script>,
+}
+
+impl Projection {
+    fn bind(&self, sibling: &[integrity::Script]) -> Result<AsarPatchSpec, WorkbenchError> {
+        let view = self.archive.view();
+        let mut html = AsarPatchSpec::for_archive(view);
+        integrity::bind(view, &mut html, &self.scripts, sibling)?;
+        Ok(html)
     }
-    on_parser_stack(move || {
-        let mut scripts = Vec::new();
-        for (path, payload) in spec.replacements.iter().chain(&spec.insertions) {
-            if !is_script(path) {
-                continue;
-            }
-            let invalid =
-                || WorkbenchError::precondition("受改脚本未通过原模块制式语法复验，已停止修改。");
-            let old = stock
-                .entry(path)
-                .map(|_| stock.read_entry_bytes(path))
-                .transpose()?;
-            let bytes = payload.read_bytes()?;
-            if old.as_ref() == Some(&bytes) {
-                continue;
-            }
-            let stem = path.rsplit_once('.').ok_or_else(invalid)?.0;
-            if [format!("{stem}.jsc"), format!("{path}.jsc")]
-                .iter()
-                .any(|p| stock.entry(p).is_some())
-            {
-                return Err(WorkbenchError::precondition(
-                    "受改入口存在同名编译字节码，已停止修改。",
-                ));
-            }
-            let original = old
-                .as_deref()
-                .map(std::str::from_utf8)
-                .transpose()
-                .map_err(|_| invalid())?;
-            let emitted = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-            if !i18n_pack::js_patch::validate_archive_script(
-                path,
-                package_module(&stock, path)?,
-                original,
-                emitted,
-            ) {
-                return Err(invalid());
-            }
-            scripts.push(integrity::Script::new(
-                path,
-                old.as_deref().unwrap_or_default(),
-                &bytes,
+}
+
+fn project((stock, spec): Layer) -> Result<Projection, WorkbenchError> {
+    let mut scripts = Vec::new();
+    for (path, payload) in spec.replacements.iter().chain(&spec.insertions) {
+        if !is_script(path) && !integrity::is_html(path) {
+            continue;
+        }
+        let invalid =
+            || WorkbenchError::precondition("受改脚本未通过原模块制式语法复验，已停止修改。");
+        let old = stock
+            .entry(path)
+            .map(|_| stock.read_entry_bytes(path))
+            .transpose()?;
+        let bytes = payload.read_bytes()?;
+        if old.as_ref() == Some(&bytes) {
+            continue;
+        }
+        if integrity::is_html(path) {
+            integrity::check_inline(old.as_deref(), &bytes, &mut scripts)?;
+            continue;
+        }
+        let stem = path.rsplit_once('.').ok_or_else(invalid)?.0;
+        if [format!("{stem}.jsc"), format!("{path}.jsc")]
+            .iter()
+            .any(|p| stock.entry(p).is_some())
+        {
+            return Err(WorkbenchError::precondition(
+                "受改入口存在同名编译字节码，已停止修改。",
             ));
         }
-        let projected = AsarOverlay::new(stock).apply(spec)?;
-        let mut html = AsarPatchSpec::for_archive(projected.view());
-        integrity::bind(projected.view(), &mut html, &scripts)?;
-        Ok(projected.apply(html)?)
+        let original = old
+            .as_deref()
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let emitted = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        if !i18n_pack::js_patch::validate_archive_script(
+            path,
+            package_module(&stock, path)?,
+            original,
+            emitted,
+        ) {
+            return Err(invalid());
+        }
+        scripts.push(integrity::Script::new(
+            path,
+            old.as_deref().unwrap_or_default(),
+            &bytes,
+        ));
+    }
+    Ok(Projection {
+        archive: AsarOverlay::new(stock).apply(spec)?,
+        scripts,
     })
+}
+
+/// Keep path resolution local. Both projections can carry policies for
+/// either archive. No intermediate HTML or staging file is published.
+pub(crate) fn checked_pair(
+    primary: Layer,
+    secondary: Option<Layer>,
+) -> Result<(AsarOverlay, Option<AsarOverlay>), WorkbenchError> {
+    on_parser_stack(move || {
+        let main = project(primary)?;
+        let other = secondary.map(project).transpose()?;
+        let main_html = main.bind(other.as_ref().map_or(&[], |p| p.scripts.as_slice()))?;
+        let second = other
+            .map(|p| -> Result<_, WorkbenchError> {
+                let html = p.bind(&main.scripts)?;
+                Ok(p.archive.apply(html)?)
+            })
+            .transpose()?;
+        Ok((main.archive.apply(main_html)?, second))
+    })
+}
+
+#[cfg(test)]
+fn checked_overlay(stock: ParsedAsar, spec: AsarPatchSpec) -> Result<AsarOverlay, WorkbenchError> {
+    checked_pair((stock, spec), None).map(|(primary, _)| primary)
 }
 
 // Only physical in-root executables contribute to the probe key. A pure
@@ -251,6 +288,88 @@ mod tests {
         spec.replace(script, replacement.as_bytes().to_vec());
         checked_overlay(stock, spec)
     }
+    fn inline(before: &str, after: &str, policy: &str) -> Result<AsarOverlay, WorkbenchError> {
+        let mut fixture = AsarFixtureBuilder::new();
+        fixture
+            .add_text("index.html", before)
+            .add_text("headers.cjs", policy);
+        let stock = parse_asar_bytes(fixture.build_bytes()?.0)?;
+        let mut spec = AsarPatchSpec::for_archive(&stock);
+        spec.replace("index.html", after.as_bytes().to_vec());
+        checked_overlay(stock, spec)
+    }
+    #[test]
+    fn agy_review_inline_script_validation_matches_execution_kind() {
+        let stock = r#"<script type="application/json">{"key":"hello"}</script><script title="1>0">let locale="en-US";</script>"#;
+        assert!(inline(stock, &stock.replace("en-US", "zh-HK"), "").is_ok());
+        assert!(inline(stock, &stock.replace("let locale", "let = ;locale"), "").is_err());
+        assert!(inline(stock, &stock.replace("let locale", "export let locale"), "").is_err());
+        let esm = stock.replace("title=", "type='module' title=");
+        assert!(inline(&esm, &esm.replace("let locale", "export let locale"), "").is_ok());
+        assert!(inline(stock, &stock.replace("hello", "hello{"), "").is_ok());
+    }
+    #[test]
+    fn agy_review_inline_csp_locks_only_changed_code() {
+        let body = "const locales=['en-US','de-DE'];";
+        let old = format!("sha256-{}", STANDARD.encode(digest_bytes(body)));
+        let page = format!(
+            r#"<meta http-equiv="Content-Security-Policy" content="script-src '{old}'"><script>{body}</script><script>let other=1;</script>"#
+        );
+        assert!(inline(&page, &page.replace("other=1", "other=2"), "").is_ok());
+        assert!(inline(&page, &page.replace("de-DE", "zh-HK"), "").is_err());
+    }
+    fn digest_bytes(text: &str) -> ring::digest::Digest {
+        ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+    }
+    #[test]
+    fn agy_review_unresolved_local_sri_with_the_original_digest_is_locked() {
+        for src in [
+            "vscode-file://vscode-app/host/main.js",
+            "claude://ui/main.js",
+            "/virtual/main.js",
+        ] {
+            let old = format!("sha256-{}", STANDARD.encode(digest_bytes("let online=0;")));
+            let html = format!("<script integrity='sha384-unrelated {old}' src='{src}'></script>");
+            assert!(
+                project(&html, "", "main.js", "let online=1;", "other.jsc").is_err(),
+                "{src}"
+            );
+            assert!(project(
+                &html.replace(&old, "sha256-unrelated"),
+                "",
+                "main.js",
+                "let online=1;",
+                "other.jsc"
+            )
+            .is_ok());
+        }
+    }
+    #[test]
+    fn agy_review_esm_detects_only_new_unresolved_cjs_references() {
+        let check = |old: &str, new: &str| {
+            i18n_pack::js_patch::validate_archive_script("main.js", Some(true), Some(old), new)
+        };
+        for expr in [
+            "require('./entry')",
+            "module.exports=1",
+            "exports.reload=true",
+            "use(__dirname)",
+            "use(__filename)",
+        ] {
+            assert!(
+                !check("export {};", &format!("export {{}};{expr};")),
+                "{expr}"
+            );
+        }
+        assert!(check("typeof require;", "typeof require;export const x=1;"));
+        assert!(check("","import {createRequire} from 'node:module'; const require=createRequire(import.meta.url);require('./entry');"));
+        assert!(check("","export const run=(exports,module)=>exports.run(module);obj.require('x'); /*__dirname*/"));
+        assert!(!check(
+            "",
+            "function f(require){require('x')} require('./other');"
+        ));
+    }
+
     #[test]
     fn local_sri_is_recomputed_only_for_the_projected_bytes_and_csp_stays_locked() {
         let hash = |data: &[u8]| {
