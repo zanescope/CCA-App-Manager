@@ -463,6 +463,7 @@ export interface IpcCommands {
   close_app_processes: { args: { app: string; installRoot?: string | null }; result: CloseAppProcessesReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
   configure_claude_protocol_handler: { args: { targetTrack?: string | null; openSystemSettings?: boolean | null }; result: ClaudeProtocolApplyResult };
+  configure_linux_vault: { args: { action: string }; result: string };
   confirm_catalog_replacement: { args: { confirmation: string; confirmed: boolean; acceptDataRisk: boolean; confirmL1: boolean }; result: ReplacementStatus };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   confirm_macos_installation: { args: { app: string; track: string }; result: string };
@@ -551,6 +552,7 @@ export interface IpcCommands {
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   restore_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmation: string; confirmed: boolean }; result: DowngradeSnapshot };
   reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
+  review_linux_process_exit: { args: { app: string; installRoot: string; ticket?: string | null }; result: string | null };
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string; profileClient?: ConnectionClient | null; profileId?: string | null; profileRevision?: string | null }; result: VerificationEvidence };
   save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };
   save_pending_connection_profile: { args: { importId: string; keyName?: string | null }; result: string };

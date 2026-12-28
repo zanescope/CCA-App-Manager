@@ -158,3 +158,31 @@ impl NativeEntries for NativeStore<'_> {
         Ok(())
     }
 }
+
+// Only explicit desktop actions may prompt. Neither this call nor the
+// persistence check takes a profile lock or the per-slot D-Bus lease.
+pub(super) fn unlock() -> Result<(), ConnectionError> {
+    let service = SecretService::connect(EncryptionType::Dh).map_err(service_error)?;
+    let collection = service.get_default_collection().map_err(service_error)?;
+    if collection.is_locked().map_err(service_error)? {
+        collection.unlock().map_err(service_error)?;
+    }
+    collection.ensure_unlocked().map_err(service_error)
+}
+
+pub(super) fn persistent_available() -> Result<bool, ConnectionError> {
+    let Ok(service) = SecretService::connect(EncryptionType::Dh) else {
+        return Ok(false);
+    };
+    let default = match service.get_default_collection() {
+        Ok(c) => c,
+        Err(Error::NoResult) => return Ok(false),
+        Err(e) => return Err(service_error(e)),
+    };
+    let persistent = match service.get_collection_by_alias("session") {
+        Ok(session) => session.collection_path != default.collection_path,
+        Err(Error::NoResult) => true,
+        Err(e) => return Err(service_error(e)),
+    };
+    Ok(persistent)
+}

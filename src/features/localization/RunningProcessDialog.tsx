@@ -1,3 +1,6 @@
+import { useEffect, useState } from "react";
+import { invokeCommand, isTauriRuntime } from "../../shared/ipc";
+import { markReviewed } from "../../app/closeConfirmedProcesses";
 import { ClientConfirmation } from "./ClientConfirmation";
 import { useBusyAction, useOptionalBusyStore } from "../../shared/BusyButton";
 import type { ClientKey } from "./clientMetadata";
@@ -74,6 +77,22 @@ export function RunningProcessDialog({
 }: RunningProcessDialogProps) {
   const store = useOptionalBusyStore();
   const { pending } = useBusyAction(prompt?.busyKey ?? "");
+  const [review, setReview] = useState<{ prompt: RunningProcessPrompt; ticket: string }>();
+  useEffect(() => {
+    if (!prompt?.installRoot || prompt.closing || !isTauriRuntime() || !/Linux/.test(navigator.userAgent)) return;
+    let live = true;
+    const { client: app, installRoot } = prompt;
+    void (async () => {
+      try {
+        const ticket = await invokeCommand("review_linux_process_exit", { app, installRoot });
+        if (live && ticket) setReview({ prompt, ticket });
+      } catch {
+        // An unavailable review cannot bypass the normal close confirmation.
+        if (live) setReview(undefined);
+      }
+    })();
+    return () => { live = false; };
+  }, [prompt]);
   if (!prompt) return null;
 
   const { client, clientName, processes, closing } = prompt;
@@ -89,6 +108,17 @@ export function RunningProcessDialog({
         if (!prompt.busyKey || !store?.isPending(prompt.busyKey)) await onConfirm();
       }} onCancel={onCancel}>
 
+      {review?.prompt === prompt && (
+        <div className="stack-sm">
+          <p className="text-warn">系统限制了桌面进程路径的读取。请先手动退出客户端。此选项不会结束进程。</p>
+          <button type="button" className="btn" disabled={pending || closing}
+            onClick={() => {
+              if (prompt.busyKey && store?.isPending(prompt.busyKey)) return;
+              markReviewed(prompt, review.ticket);
+              void onConfirm();
+            }}>我已确认客户端已退出，继续执行</button>
+        </div>
+      )}
       {processes.length > 0 && (
         <div className="modal-process-box">
           <span className="modal-process-label">检测到的进程</span>

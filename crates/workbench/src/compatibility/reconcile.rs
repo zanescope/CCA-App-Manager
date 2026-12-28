@@ -183,6 +183,7 @@ struct Review<'a> {
     plugin: Option<&'a RecoveryPlugin>,
     native: &'a Option<(String, Option<String>)>,
     plugin_enabled: bool,
+    addon: Option<&'static [u8]>,
 }
 
 fn probe_stamp(
@@ -238,7 +239,7 @@ fn probe_stamp(
             review.plugin_enabled,
             review.plugin.map(RecoveryPlugin::fingerprint).transpose()?,
             review.native,
-            run.plugins.native_addon().map(tx_engine::sha256_hex),
+            review.addon.map(tx_engine::sha256_hex),
         ),
         (
             policy.exact,
@@ -372,6 +373,9 @@ impl RunState {
             if client.kind == "msix-store" {
                 status.localization = "unsupported".into();
                 status.message = Some("商店目录只读，请先创建受管便携副本。".into());
+            } else if matches!(client.kind, "linux-system" | "linux-appimage") {
+                status.localization = "unsupported".into();
+                status.message = Some("系统包或只读挂载仅供检查，请切换到可写副本。".into());
             } else if let Some(asar) = client.path {
                 match self.check_client(run, &client, Path::new(asar), &mut status) {
                     Ok(written) => changed |= written,
@@ -440,8 +444,14 @@ impl RunState {
             && run.plugins.enabled(app)
             && (app != TargetApp::Codex || client.kind == "portable");
         // Deriving expected configuration never deploys the native module.
+        let binary = if enabled && policy.plugin {
+            run.plugins.native_addon(app, path)
+        } else {
+            Ok(None)
+        };
+        let addon = binary.as_ref().ok().copied().flatten();
         let requested = if enabled && policy.plugin {
-            run.plugins.recovery_plugin(app)
+            binary.and_then(|bytes| run.plugins.recovery_plugin(app, bytes))
         } else {
             Ok(None)
         };
@@ -476,6 +486,7 @@ impl RunState {
             intent: &intent,
             plugin: expected,
             native: &module,
+            addon,
             plugin_enabled,
         };
         let stamp = probe_stamp(run, &target, version, &root_id, &review)?;
@@ -513,7 +524,7 @@ impl RunState {
                 }
                 if plugin_enabled {
                     let live = probe_plugin(app, &target.primary_asar, run.plugins, expected);
-                    let native_ok=run.plugins.native_addon().is_none_or(|bytes|{
+                    let native_ok=addon.is_none_or(|bytes|{
                         (module.is_none() && !matches!(expected,Some(RecoveryPlugin::Codex(assets,_)) if assets.route_switch.is_some()))
                             ||coord.validate_portal_native(&target.app,&target.primary_asar,bytes).is_ok()
                     });

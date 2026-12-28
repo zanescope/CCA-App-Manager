@@ -349,10 +349,7 @@ pub fn detect_claude_installation_with_registered_store_roots(
             }
         }
 
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        let win_apps = program_files.join("WindowsApps");
+        let system = adapter_shared::system_architecture();
         let mut msix_candidates: Vec<(bool, Vec<u64>, String, PathBuf)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut consider_msix = |root: PathBuf| {
@@ -382,18 +379,23 @@ pub fn detect_claude_installation_with_registered_store_roots(
         for reg in registered_store_roots {
             consider_msix(reg.clone());
         }
-        if let Ok(entries) = fs::read_dir(&win_apps) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("Claude_") {
-                    consider_msix(entry.path());
+        for programs in adapter_shared::program_files_roots() {
+            if let Ok(entries) = fs::read_dir(programs.join("WindowsApps")) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("Claude_") {
+                        consider_msix(entry.path());
+                    }
                 }
             }
         }
-
         msix_candidates.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| {
+                    adapter_shared::package_arch_priority(&a.2, system)
+                        .cmp(&adapter_shared::package_arch_priority(&b.2, system))
+                })
                 .then_with(|| a.2.cmp(&b.2))
         });
         if let Some((_, _, _, root)) = msix_candidates.pop() {

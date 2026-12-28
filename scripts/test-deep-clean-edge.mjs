@@ -20,7 +20,9 @@ const result = await build({
   plugins: [{ name: "mock-ipc", setup(builder) {
     builder.onResolve({filter: /shared\/ipc$/}, () => ({path: "no-ipc", namespace: "stub"}));
     builder.onLoad({filter: /.*/, namespace: "stub"}, () => ({
-      contents: 'export function closeAppProcesses() {window.__ipcCalled=true; throw new Error("No process access");}',
+      contents: `export function closeAppProcesses() {window.__ipcCalled=true; throw new Error("No process access");}
+        export function invokeCommand() {window.__ipcCalled=true; throw new Error("No IPC access");}
+        export function isTauriRuntime() {return false;}`,
     }));
   }}],
 });

@@ -953,13 +953,30 @@ pub fn run() {
     let scheme = external_scheme();
     let cold_link =
         std::env::args().find_map(|arg| arg.strip_prefix("--cold-service=").map(str::to_owned));
-    let target = cold_link.as_deref().map(cold_target);
+    let (cold_link, target) = if std::env::args().any(|arg| arg == "--antigravity-status") {
+        assert!(cold_link.is_none(), "only one cold launch case per process");
+        use cca_app_manager_lib::portal::{account_link, PortalClient};
+        let issued = account_link(BuildFlavor::embedded(), PortalClient::Antigravity)
+            .expect("select an App-only configuration with account status enabled");
+        let (_, route) = issued.split_once("://").expect("issued local portal URL");
+        (
+            Some(format!("{scheme}://{route}")),
+            Some(("antigravity", ColdAction::Status)),
+        )
+    } else {
+        let target = cold_link.as_deref().map(cold_target);
+        (cold_link, target)
+    };
     if std::env::args().any(|arg| arg == "--expect-claude-conflict") {
         assert!(matches!(target, Some(("claude", ColdAction::Official))));
     }
     let link =
         cold_link.unwrap_or_else(|| format!("{scheme}://switch-mode?app=codex&mode=official"));
-    let foreign = if scheme == "cca" { "lampapi" } else { "cca" };
+    let foreign = if scheme == "cca" {
+        "unregistered-fixture"
+    } else {
+        "cca"
+    };
     // Launch Services may split one open call into two one-URL callbacks.
     // Only the last, independent click should reach the cold inbox.
     let mut deliveries = [

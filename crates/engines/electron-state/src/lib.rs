@@ -15,7 +15,7 @@ pub mod error;
 pub mod platform_signature;
 mod scan_cache;
 mod scratch;
-pub use scan_cache::ScanDigestCache;
+pub use scan_cache::{ScanDigestCache, Stamp as FileStamp};
 pub mod tx;
 pub use scratch::PatchScratch;
 

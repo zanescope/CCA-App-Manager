@@ -24,6 +24,30 @@ pub struct SystemVault;
 mod bank;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod local;
+
+#[cfg(target_os = "linux")]
+pub fn configure_linux_store(action: &str) -> Result<String, ConnectionError> {
+    let store = local::Local::current()?;
+    if store.active()? {
+        return Ok("local".into());
+    }
+    match action {
+        "status" => Ok("system".into()),
+        "unlock" => linux::unlock().map(|()| "unlocked".into()),
+        "enableLocal" => {
+            if linux::persistent_available()? {
+                return Err(ConnectionError::Vault(
+                    "已有持久系统凭据库，请先解锁，原有凭据不会自动迁移。".into(),
+                ));
+            }
+            store.enable()?;
+            Ok("local".into())
+        }
+        _ => Err(ConnectionError::Invalid),
+    }
+}
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(test, target_os = "linux"))]
@@ -36,9 +60,13 @@ impl SystemVault {
     fn with_slot<T>(
         &self,
         id: &str,
-        _writing: bool,
+        writing: bool,
         action: impl FnOnce(&bank::Slot<'_>) -> Result<T, ConnectionError>,
     ) -> Result<T, ConnectionError> {
+        let store = local::Local::current()?;
+        if store.active()? {
+            return with_store_lock(store.root(), writing, &store, id, action);
+        }
         linux::with_store(id, |native| action(&bank::Slot::new(native, id)))
     }
 }
@@ -67,7 +95,7 @@ impl SystemVault {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn with_store_lock<T>(
     directory: &std::path::Path,
     writing: bool,
@@ -81,7 +109,13 @@ fn with_store_lock<T>(
     if writing {
         fs::create_dir_all(directory).map_err(lock_error)?;
     }
-    let lock = match OpenOptions::new()
+    let mut options = OpenOptions::new();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = match options
         .read(true)
         .write(writing)
         .create(writing)
@@ -109,7 +143,7 @@ fn with_store_lock<T>(
     action(&bank::Slot::new(native, id))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn lock_error(err: std::io::Error) -> ConnectionError {
     ConnectionError::Vault(format!(
         "credential store lock unavailable ({})",

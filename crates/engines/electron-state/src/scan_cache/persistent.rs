@@ -1,18 +1,23 @@
-//! Windows-only accelerator for read-only scans. Never persist a verdict:
+//! DPAPI / Unix owner-only accelerator for read-only scans. Never persist a verdict:
 //! every hit still needs a matching live stamp and (for ASAR) header.
 use super::{FileFacts, ScanDigestCache, TreeStamp};
+#[cfg(any(test, windows))]
+use std::fs;
 use std::{
     collections::HashMap,
-    fs,
-    io::Read,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex, OnceLock,
     },
     time::{Duration, SystemTime},
 };
+#[cfg(windows)]
+use std::{
+    io::Read,
+    ptr::{null, null_mut},
+};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{
@@ -37,6 +42,7 @@ type Snapshot = (
     HashMap<PathBuf, (TreeStamp, String)>,
 );
 
+#[cfg(windows)]
 fn crypt(bytes: &[u8], protect: bool) -> Option<Vec<u8>> {
     let blob = |data: &[u8]| CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -76,7 +82,8 @@ fn crypt(bytes: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
 }
 
-fn read_snapshot(path: &Path) -> Option<Snapshot> {
+#[cfg(windows)]
+fn decrypt(path: &Path) -> Option<Vec<u8>> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -96,7 +103,18 @@ fn read_snapshot(path: &Path) -> Option<Snapshot> {
     if bytes.len() as u64 != meta.len() {
         return None;
     }
-    let snapshot: Snapshot = serde_json::from_slice(&crypt(&bytes, false)?).ok()?;
+    crypt(&bytes, false)
+}
+#[cfg(unix)]
+fn decrypt(path: &Path) -> Option<Vec<u8>> {
+    let dir = path.parent()?;
+    if !tx_engine::private_store::directory(dir, false).ok()? {
+        return None;
+    }
+    tx_engine::private_store::open(path, &dir.join("key"), DOMAIN, LIMIT).ok()?
+}
+fn read_snapshot(path: &Path) -> Option<Snapshot> {
+    let snapshot: Snapshot = serde_json::from_slice(&decrypt(path)?).ok()?;
     if snapshot.0.elapsed().ok()? > Duration::from_secs(86400)
         || snapshot.1.len() > 256
         || snapshot.2.len() > 12
@@ -110,6 +128,8 @@ impl ScanDigestCache {
     /// Only called after the fast preview. A missing or unreadable cache is a miss.
     pub fn load_once(&self, root: &Path) {
         self.disk.session.get_or_init(|| {
+            #[cfg(unix)]
+            let root = root.join("scan-cache");
             let path = root.join("scan-digests-v1.bin");
             if let Some((created, files, trees)) = read_snapshot(&path) {
                 *self.files.lock().unwrap_or_else(|e| e.into_inner()) = files;
@@ -142,29 +162,75 @@ impl ScanDigestCache {
         if bytes.len() as u64 > LIMIT {
             return None;
         }
-        let encrypted = crypt(&bytes, true)?;
-        if encrypted.len() as u64 > LIMIT {
-            return None;
-        }
-        let tag = format!(
-            "scan-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_micros()
-        );
-        let tmp = tx_engine::tx_scoped_sibling_path(path, &tag, "tmp");
-        tx_engine::write_synced_bytes(&tmp, &encrypted).ok()?;
-        if tx_engine::fs_retry::atomic_replace_file_with_tx_id(&tmp, path, &tag).is_err() {
-            let _ = fs::remove_file(tmp);
-            return None;
-        }
-        Some(())
+        save_encrypted(path, &bytes)
     }
+}
+#[cfg(unix)]
+fn save_encrypted(path: &Path, bytes: &[u8]) -> Option<()> {
+    let dir = path.parent()?;
+    if bytes.len() as u64 + 28 > LIMIT || !tx_engine::private_store::directory(dir, true).ok()? {
+        return None;
+    }
+    tx_engine::private_store::save(path, &dir.join("key"), DOMAIN, bytes, true).ok()
+}
+
+#[cfg(windows)]
+fn save_encrypted(path: &Path, bytes: &[u8]) -> Option<()> {
+    let encrypted = crypt(bytes, true)?;
+    if encrypted.len() as u64 > LIMIT {
+        return None;
+    }
+    let tag = format!(
+        "scan-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    );
+    let tmp = tx_engine::tx_scoped_sibling_path(path, &tag, "tmp");
+    tx_engine::write_synced_bytes(&tmp, &encrypted).ok()?;
+    if tx_engine::fs_retry::atomic_replace_file_with_tx_id(&tmp, path, &tag).is_err() {
+        let _ = fs::remove_file(tmp);
+        return None;
+    }
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn no_storage_during_scan_and_block_proof_is_independent_of_unpacked_tree() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(tx_engine::next_tx_id("blocks"));
+        let storage = root.join("cache");
+        let path = root.join("app.asar");
+        let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+        builder.add_text("main.js", "void 0");
+        builder.write_to_disk(&path).unwrap();
+        let cache = ScanDigestCache::default();
+        cache.load_once(&storage);
+        cache.digest(&path).unwrap();
+        cache.archive(&path).unwrap();
+        assert!(!storage.exists());
+        cache.flush();
+        let dir = asar_core::parser::unpacked_sidecar_dir(&path);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("new-file.node"), b"new").unwrap();
+        let next = ScanDigestCache::default();
+        next.load_once(&storage);
+        assert!(next.has_verified_archive(&path));
+        assert!(next.trees.lock().unwrap().is_empty());
+        assert!(!next.files.lock().unwrap()[&path]
+            .blocks
+            .as_ref()
+            .unwrap()
+            .spans
+            .is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn restart_rechecks_header_and_same_size_rewrite_even_with_preserved_mtime() {

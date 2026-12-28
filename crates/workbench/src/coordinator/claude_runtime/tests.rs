@@ -393,3 +393,53 @@ fn stock_runtime_offline_roundtrip() {
         eprintln!("verified {} {platform} {}", pin.version, pin.archive);
     }
 }
+
+#[test]
+fn macos_bundle_payload_verifies_both_architectures_before_publication_without_launching() {
+    for (cpu, platform) in [(0x01000007u32, "darwin-x64"), (0x0100000c, "darwin-arm64")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("claude.app.tar.zst");
+        let mut binary = [0u8; 96];
+        binary[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+        binary[4..8].copy_from_slice(&cpu.to_le_bytes());
+        let mut tar = tar::Builder::new(Vec::new());
+        for (path, bytes) in [
+            ("claude.app/Contents/Info.plist", b"<plist/>".as_slice()),
+            ("claude.app/Contents/MacOS/claude", binary.as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            header.set_cksum();
+            tar.append_data(&mut header, path, bytes).unwrap();
+        }
+        let bytes = zstd::stream::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        let pin = manifest::Pin {
+            version: "fixture".to_string(),
+            platform: platform.to_string(),
+            archive: "claude.app.tar.zst",
+            checksum: tx_engine::sha256_hex(&bytes),
+            size: bytes.len() as u64,
+        };
+        let mut input = payload::snapshot(&source, &pin).unwrap();
+        let dest = payload::destination(&root, &pin).unwrap();
+        let mut wrong = pin.clone();
+        wrong.platform = if platform == "darwin-x64" {
+            "darwin-arm64"
+        } else {
+            "darwin-x64"
+        }
+        .into();
+        assert!(payload::install(&mut input, &dest, &wrong).is_err());
+        assert!(!dest.exists());
+        payload::install(&mut input, &dest, &pin).unwrap();
+        assert!(payload::ready(&dest, &pin).unwrap());
+        assert_eq!(fs::read(dest.join(pin.executable())).unwrap(), binary);
+        fs::write(dest.join(pin.executable()), [0; 96]).unwrap();
+        assert!(!payload::ready(&dest, &pin).unwrap());
+        fs::write(&source, b"damaged").unwrap();
+        assert!(payload::snapshot(&source, &pin).is_err());
+    }
+}

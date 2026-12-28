@@ -1,24 +1,34 @@
-import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// SPDX-License-Identifier: AGPL-3.0-only
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const workspace = fileURLToPath(new URL('../', import.meta.url));
-if (process.platform === 'win32' && process.arch === 'x64') {
-  const launcherResult = spawnSync(
-    'cargo',
-    ['build', '--locked', '--release', '-p', 'codex-launcher', '--target-dir', resolve(workspace, 'target')],
-    { cwd: workspace, stdio: 'inherit', windowsHide: true },
-  );
-  if (launcherResult.status !== 0) process.exit(launcherResult.status ?? 1);
+const workspace = fileURLToPath(new URL("../", import.meta.url));
+const hosts = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"];
+
+export function nativeBuilds(env, portal) {
+  const requested = env.TARGET || env.TAURI_ENV_TARGET_TRIPLE || env.CARGO_BUILD_TARGET;
+  if (requested && !requested.includes("-windows-")) return [];
+  if (requested && !hosts.includes(requested)) throw new Error("Unsupported Windows build target");
+  const root = resolve(workspace, env.CARGO_TARGET_DIR || "target");
+  return hosts.map(target => ({
+    target, out: resolve(root, target, "release"),
+    args: ["build", "--locked", "--release", "--target", target, "--target-dir", root,
+      "-p", "codex-launcher", ...(portal ? ["-p", "codex-sidebar-native"] : [])],
+  }));
 }
 
-const flavorFile = process.env.CCA_FLAVOR_CONFIG;
-if (process.platform === 'win32' && process.arch === 'x64' && flavorFile) {
-  const flavor = JSON.parse(readFileSync(resolve(workspace, 'src-tauri', flavorFile), 'utf8'));
-  if (flavor.clientPortal?.enabled === true) {
-    const result = spawnSync('cargo', ['build', '--locked', '--release', '-p', 'codex-sidebar-native',
-      '--target-dir', resolve(workspace, 'target')], { cwd: workspace, stdio: 'inherit', windowsHide: true });
-    if (result.status !== 0) process.exit(result.status ?? 1);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const env = process.env;
+  const target = env.TARGET || env.TAURI_ENV_TARGET_TRIPLE || env.CARGO_BUILD_TARGET;
+  if (target || process.platform === "win32") {
+    const config = env.CCA_FLAVOR_CONFIG;
+    const portal = config && JSON.parse(readFileSync(resolve(workspace, "src-tauri", config), "utf8")).clientPortal?.enabled === true;
+    for (const { args } of nativeBuilds(env, portal)) {
+      const result = spawnSync("cargo", args, { cwd: workspace, stdio: "inherit", windowsHide: true });
+      if (result.error) throw result.error;
+      if (result.status !== 0) process.exit(result.status ?? 1);
+    }
   }
 }

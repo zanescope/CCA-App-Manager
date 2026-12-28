@@ -14,6 +14,8 @@ pub use file_lock::{lock_file, lock_file_for, lock_file_shared};
 pub mod fs_retry;
 pub mod hash;
 pub mod journal;
+#[cfg(unix)]
+pub mod private_store;
 pub mod process_capture;
 mod scratch;
 mod tree;

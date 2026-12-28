@@ -256,31 +256,11 @@ fn platform_for(os: &str, arch: &str) -> String {
     format!("{os}-{arch}")
 }
 
-#[cfg(any(windows, test))]
-fn windows_native_arch(machine: u16) -> Option<&'static str> {
-    match machine {
-        0xaa64 => Some("aarch64"),
-        0x8664 => Some("x86_64"),
-        0x014c => Some("x86"),
-        _ => None,
-    }
-}
+#[cfg(test)]
+use adapter_shared::windows_native_arch;
 
-/// The package catalog follows the physical system. The self-updater
-/// must continue to target the architecture of the running manager.
+/// Catalog assets target the system. The updater targets this process.
 pub(crate) fn system_architecture() -> &'static str {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
-        let (mut process, mut native) = (0, 0);
-        // SAFETY: the current-process pseudo handle is valid and both
-        // machine values are distinct, writable u16s.
-        if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) } != 0 {
-            if let Some(arch) = windows_native_arch(native) {
-                return arch;
-            }
-        }
-    }
     #[cfg(target_os = "macos")]
     {
         let mut translated = 0i32;
@@ -299,7 +279,7 @@ pub(crate) fn system_architecture() -> &'static str {
             return "aarch64";
         }
     }
-    std::env::consts::ARCH
+    adapter_shared::system_architecture()
 }
 
 pub(crate) fn manager_platform() -> String {

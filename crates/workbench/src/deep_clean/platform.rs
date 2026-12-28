@@ -208,7 +208,8 @@ mod win_native {
     type Hkey = isize;
     const HKEY_CURRENT_USER: Hkey = -2147483647isize; // 0x80000001
     const HKEY_LOCAL_MACHINE: Hkey = -2147483646isize; // 0x80000002
-    const KEY_READ: u32 = 0x20019;
+    const KEY_WOW64_64KEY: u32 = 0x0100;
+    const KEY_READ: u32 = 0x20019 | KEY_WOW64_64KEY;
     const KEY_WRITE: u32 = 0x20006;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;

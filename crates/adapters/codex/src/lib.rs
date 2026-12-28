@@ -215,9 +215,14 @@ pub fn discover_codex_msix_store_roots_in_dir(
             })
             .unwrap_or_default()
     };
+    let system = adapter_shared::system_architecture();
     store_candidates.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| parse_msix_ver(&b.1).cmp(&parse_msix_ver(&a.1)))
+            .then_with(|| {
+                adapter_shared::package_arch_priority(&b.1, system)
+                    .cmp(&adapter_shared::package_arch_priority(&a.1, system))
+            })
             .then_with(|| b.1.cmp(&a.1))
     });
     store_candidates
@@ -234,11 +239,15 @@ pub fn discover_codex_msix_store_roots_with_registered(
 ) -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        let win_apps = program_files.join("WindowsApps");
-        discover_codex_msix_store_roots_in_dir(&win_apps, registered_roots)
+        let mut locations = adapter_shared::program_files_roots()
+            .into_iter()
+            .map(|p| p.join("WindowsApps"));
+        let first = locations.next().expect("program directory fallback");
+        let mut all = registered_roots.to_vec();
+        for dir in locations {
+            all.extend(discover_codex_msix_store_roots_in_dir(&dir, &[]));
+        }
+        discover_codex_msix_store_roots_in_dir(&first, &all)
     }
     #[cfg(not(target_os = "windows"))]
     {

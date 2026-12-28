@@ -132,7 +132,8 @@ fn portal_link(
     )
 }
 
-pub(crate) fn account_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
+/// Build only account links admitted by this flavor's host policy.
+pub fn account_link(flavor: &BuildFlavor, client: PortalClient) -> Option<String> {
     let portal = enabled_portal(flavor, client)?;
     // A shared account policy for Codex/Claude does not opt the IDE or
     // Antigravity App into a local link. Only an App-only policy does.
@@ -507,6 +508,19 @@ fn system_launch_verified_installer(
 }
 
 #[cfg(target_os = "linux")]
+fn xdg_open() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("xdg-open"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+#[cfg(target_os = "linux")]
 fn system_launch_verified_installer(
     file: &std::path::Path,
     extension: &str,
@@ -516,7 +530,7 @@ fn system_launch_verified_installer(
     if !matches!(extension, ".deb" | ".rpm") {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
-    let status = Command::new("/usr/bin/xdg-open")
+    let status = Command::new(xdg_open()?)
         .arg(file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -570,7 +584,7 @@ fn system_reveal_file(file: &std::path::Path, _dir: &std::path::Path) -> std::io
 #[cfg(target_os = "linux")]
 fn system_reveal_file(_file: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
-    let status = Command::new("/usr/bin/xdg-open")
+    let status = Command::new(xdg_open()?)
         .arg(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -608,7 +622,7 @@ fn system_open(url: &Url) -> std::io::Result<()> {
 fn system_open(url: &Url) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     #[cfg(target_os = "linux")]
-    let opener = "/usr/bin/xdg-open";
+    let opener = xdg_open()?;
     #[cfg(target_os = "macos")]
     let opener = "/usr/bin/open";
     let status = Command::new(opener)

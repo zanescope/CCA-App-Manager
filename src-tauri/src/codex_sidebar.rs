@@ -20,7 +20,9 @@ use crate::{
     portal::{account_website, plugin_web_actions, PortalClient},
 };
 
-pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
+pub(crate) fn installation_assets(
+    _addon: Option<&'static [u8]>,
+) -> Option<AccountSidebarAssets<'static>> {
     #[cfg(all(windows, cca_codex_account_sidebar))]
     {
         Some(AccountSidebarAssets {
@@ -29,7 +31,7 @@ pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
             #[cfg(cca_codex_route_switch)]
             route_switch: Some((
                 include_bytes!("../../crates/adapters/codex/src/account_portal/route-switch.cjs"),
-                include_bytes!(concat!(env!("OUT_DIR"), "/codex-sidebar-native.dll")),
+                _addon?,
             )),
             #[cfg(not(cca_codex_route_switch))]
             route_switch: None,
@@ -44,12 +46,13 @@ pub(crate) fn installation_assets() -> Option<AccountSidebarAssets<'static>> {
 pub(crate) fn installation_policy(
     connections: &ConnectionIpcState,
     action: CodexAccountSidebarAction,
+    addon: Option<&'static [u8]>,
 ) -> Result<Option<AccountSidebarPolicy>, WorkbenchError> {
     if action == CodexAccountSidebarAction::Remove {
         return Ok(None);
     }
     let flavor = &connections.flavor;
-    let Some(assets) = installation_assets() else {
+    let Some(assets) = installation_assets(addon) else {
         return Ok(None);
     };
     if flavor
@@ -146,7 +149,7 @@ pub(crate) fn installation_policy(
         )
         .with_validation_protocol(policy.validation_protocol.clone())?
         .with_web_actions(web_actions)?
-        .with_balance_helper(crate::commands::pinned_balance_helper(connections)?);
+        .with_balance_helper(crate::commands::pinned_balance_helper(connections, addon)?);
     let badge_icon = portal
         .badge_icon_data_url
         .as_deref()

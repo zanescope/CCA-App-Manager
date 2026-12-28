@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { inspectMetadata, managerIdentity, verifyEmbeddedChannel, verifyEmbeddedFlavor, verifyManagerIcon, verifyManagerSignature } from "./check-macos-bundle.mjs";
+import { verifyUpdateDigest, inspectMetadata, managerIdentity, verifyEmbeddedChannel, verifyEmbeddedFlavor, verifyManagerIcon, verifyManagerSignature } from "./check-macos-bundle.mjs";
 import { measurements } from "./measure-localization-macos.mjs";
 
 test("profile output must bind every measured phase to the same input", () => {
@@ -13,6 +13,14 @@ test("profile output must bind every measured phase to the same input", () => {
   for (const changed of [log.replace("abc", "zzz"), log.replace("warm", "cold"),
     log.replace("PLAN", "SKIP"), "", log.replace("peakBytes", "invalid")]) {
     assert.throws(() => parse(changed));
+  }
+});
+
+test("a supplied update digest must match the local DMG before mounting", () => {
+  const expected = "01ab".repeat(16);
+  assert.equal(verifyUpdateDigest(expected, expected.toUpperCase()), expected);
+  for (const mismatch of ["", "ab".repeat(32), expected + "0", expected + "\n"]) {
+    assert.throws(() => verifyUpdateDigest(expected, mismatch), /digest/);
   }
 });
 

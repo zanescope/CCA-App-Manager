@@ -16,6 +16,7 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -74,6 +75,7 @@ dependencies = [
  "directories",
  "fs-guard",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -607,8 +609,10 @@ version = "1.0.0"
 dependencies = [
  "asar-core",
  "base64 0.22.1",
+ "binary-inspect",
  "chrono",
  "dispatch2",
+ "gtk",
  "heck 0.5.0",
  "hex",
  "installer",
@@ -634,6 +638,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winreg",
  "workbench",
+ "zbus",
  "zeroize",
 ]
 
@@ -5469,6 +5474,7 @@ dependencies = [
  "directories",
  "fs-guard",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -6227,6 +6233,7 @@ dependencies = [
  "adapter-antigravity",
  "adapter-claude",
  "adapter-codex",
+ "adapter-shared",
  "asar-core",
  "base64 0.22.1",
  "binary-inspect",

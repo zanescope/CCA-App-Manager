@@ -301,3 +301,34 @@ fn a_vault_read_never_creates_its_coordination_directory() {
     assert!(value.is_none());
     assert!(!base.exists());
 }
+
+#[test]
+fn synchronous_gateway_read_binds_the_fixture_without_mutating_the_store() {
+    use super::GatewayCredential;
+    let flavor = "timing-fixture";
+    let store = Entries::default();
+    let route = GatewayCredential {
+        secret_ref: GatewayCredential::next_target(flavor, ""),
+        generation: "fixture-1".into(),
+        gateway_url: "https://gateway.invalid/v1".into(),
+        wire_protocol: "openai".into(),
+    };
+    route.store_in(&store, flavor, "fixture-value").unwrap();
+    let payload = serde_json::to_vec(&route).unwrap();
+    let writes = store.operations.get();
+    let mut times = Vec::with_capacity(101);
+    for _ in 0..101 {
+        let start = std::time::Instant::now();
+        let decoded: GatewayCredential = serde_json::from_slice(&payload).unwrap();
+        let result = decoded.read_from(&store, flavor).unwrap();
+        times.push(start.elapsed().as_nanos());
+        assert_eq!(result.as_slice(), b"fixture-value");
+    }
+    assert_eq!(writes, store.operations.get());
+    let first = times[0];
+    times.sort_unstable();
+    eprintln!(
+        "in-memory fixture only, ns first {first} p50 {} p95 {}",
+        times[50], times[95]
+    );
+}

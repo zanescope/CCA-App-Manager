@@ -31,7 +31,11 @@ impl SignatureVerifier for Signed {
 
 struct Host<'a>(&'a OperationCoordinator);
 impl PluginHost for Host<'_> {
-    fn recovery_plugin(&self, app: TargetApp) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+    fn recovery_plugin(
+        &self,
+        app: TargetApp,
+        _addon: Option<&'static [u8]>,
+    ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
         if !self.enabled(app) {
             return Ok(None);
         }
@@ -684,6 +688,7 @@ fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_depl
         fn recovery_plugin(
             &self,
             app: TargetApp,
+            _addon: Option<&'static [u8]>,
         ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
             assert_eq!(app, TargetApp::Codex);
             Ok(Some(RecoveryPlugin::Codex(
@@ -907,7 +912,7 @@ fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_depl
         );
         let verifier = coord.signature_verifier_for("codex");
         let applied = coord
-            .execute_guarded_patch(
+            .execute_guarded_archives(
                 &target,
                 &patch,
                 None,
@@ -1032,8 +1037,9 @@ fn native_preparation_failure_commits_language_only_and_preserves_plugin_intent(
         fn recovery_plugin(
             &self,
             app: TargetApp,
+            _addon: Option<&'static [u8]>,
         ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
-            self.0.recovery_plugin(app)
+            self.0.recovery_plugin(app, _addon)
         }
         fn prepare_recovery(&self, _app: TargetApp, _path: &Path) -> Result<(), WorkbenchError> {
             Err(WorkbenchError::precondition("native module unavailable"))
@@ -1106,8 +1112,9 @@ fn unavailable_snapshot_keeps_both_actions_during_plugin_deferral_failure_and_co
         fn recovery_plugin(
             &self,
             app: TargetApp,
+            _addon: Option<&'static [u8]>,
         ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
-            self.0.recovery_plugin(app)
+            self.0.recovery_plugin(app, _addon)
         }
         fn prepare_recovery(&self, _app: TargetApp, _path: &Path) -> Result<(), WorkbenchError> {
             panic!("an invalid snapshot cannot start a composition")
@@ -1745,7 +1752,7 @@ fn separate_replacement_uses_the_selected_prior_physical_intent_only_after_healt
 fn config_plugin_does_not_auto_install_during_health_or_expired_policy_review() {
     let mut f = Fixture::new();
     let Some(RecoveryPlugin::Antigravity(config)) = Host(&f.coord)
-        .recovery_plugin(TargetApp::Antigravity)
+        .recovery_plugin(TargetApp::Antigravity, None)
         .unwrap()
     else {
         panic!("fixture config")
@@ -1784,7 +1791,11 @@ fn native_plugin_probe_rechecks_readonly_when_only_the_pinned_module_changes() {
         fn enabled(&self, app: TargetApp) -> bool {
             app == TargetApp::Antigravity
         }
-        fn recovery_plugin(&self, _: TargetApp) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+        fn recovery_plugin(
+            &self,
+            _: TargetApp,
+            _addon: Option<&'static [u8]>,
+        ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
             Ok(Some(self.0.clone()))
         }
         fn prepare_recovery(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
@@ -1808,7 +1819,7 @@ fn native_plugin_probe_rechecks_readonly_when_only_the_pinned_module_changes() {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, b"native-fixture").unwrap();
     let Some(RecoveryPlugin::Antigravity(mut config)) = Host(&f.coord)
-        .recovery_plugin(TargetApp::Antigravity)
+        .recovery_plugin(TargetApp::Antigravity, None)
         .unwrap()
     else {
         panic!("profile")
@@ -1985,7 +1996,7 @@ fn changed_core_with_bytecode_or_bad_javascript_cannot_enter_patch_transaction()
         let mut spec = asar_core::AsarPatchSpec::new();
         spec.replace("main.cjs", code.as_bytes().to_vec());
         let before = fs::read(&f.target.primary_asar).unwrap();
-        let result = f.coord.execute_guarded_patch(
+        let result = f.coord.execute_guarded_archives(
             &f.target,
             &spec,
             None,
@@ -2083,7 +2094,7 @@ fn a_localized_sri_script_can_share_its_entry_with_a_portal_without_a_second_reh
     fs::write(archive, &initial).unwrap();
     let host = Host(&f.coord);
     let plugin = host
-        .recovery_plugin(TargetApp::Antigravity)
+        .recovery_plugin(TargetApp::Antigravity, None)
         .unwrap()
         .unwrap();
     let baseline = f.coord.inspect_baseline(&f.target, &Signed).unwrap();
@@ -2330,7 +2341,7 @@ fn agy_review_cross_archive_csp_blocks_before_backup_or_publication() {
         .err()
         .unwrap();
     assert!(err.message.contains("完整性"), "{err:?}");
-    let result = coord.execute_guarded_patch(
+    let result = coord.execute_guarded_archives(
         &target,
         &asar_core::AsarPatchSpec::new(),
         Some(&spec),

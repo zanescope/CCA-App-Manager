@@ -172,6 +172,37 @@ impl OperationCoordinator {
             file_count: manifest.files.len(),
         })
     }
+    /// Bind the requested stock overlays to the current physical installation under lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_guarded_archives(
+        &self,
+        target: &InstallTargetFiles,
+        primary_spec: &AsarPatchSpec,
+        secondary_spec: Option<&AsarPatchSpec>,
+        extra_writes: &[StagedFileWrite],
+        tx_id: &str,
+        note: &str,
+        sig_verifier: &dyn SignatureVerifier,
+        probe: &dyn ProcessProbe,
+    ) -> Result<VersionedPatchResult, WorkbenchError> {
+        let session = self.begin_mutation(
+            target,
+            InstallMutation::Patch,
+            tx_id,
+            extra_writes.iter().map(|w| w.target_path.as_path()),
+            sig_verifier,
+            probe,
+        )?;
+        let _shared_claim = self.claim_for_writes(&session, extra_writes)?;
+        let driver = super::composition::ClientDriver::open(self, &session, sig_verifier)?;
+        let layers = driver.layers(primary_spec.clone(), secondary_spec.cloned())?;
+        let archives = driver.bind(layers)?;
+        let result =
+            self.commit_archives(&session, &archives, extra_writes, None, sig_verifier, note)?;
+        session.enter_finishing()?;
+        Ok(result)
+    }
+
     /// Execute a guarded versioned ASAR + EXE patch through the full unified safety pipeline.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_guarded_patch(

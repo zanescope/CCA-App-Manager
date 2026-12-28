@@ -57,14 +57,24 @@ fn normalize_appx_identity_version(raw: &str) -> Option<String> {
 fn newest_store_package<'a>(
     roots: impl Iterator<Item = &'a PathBuf>,
 ) -> (Option<&'a Path>, Option<String>) {
+    let system = crate::installer_trust::system_architecture();
+    let rank = |p: &Path| {
+        adapter_shared::package_arch_priority(
+            p.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+            system,
+        )
+    };
     roots
-        .map(|root| (Some(root.as_path()), read_appx_manifest_version(root)))
-        .max_by(|(_, a), (_, b)| match (a, b) {
-            (Some(a), Some(b)) => {
-                installer::compare_dotted_versions(a, b).unwrap_or(std::cmp::Ordering::Equal)
-            }
+        .map(|root| (root.as_path(), read_appx_manifest_version(root)))
+        .max_by(|(left, a), (right, b)| match (a, b) {
+            (Some(a), Some(b)) => installer::compare_dotted_versions(a, b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| rank(left).cmp(&rank(right))),
             _ => a.cmp(b),
         })
+        .map(|(path, version)| (Some(path), version))
         .unwrap_or_default()
 }
 
@@ -952,7 +962,10 @@ fn scan_results_inner(
         Some(crate::path_guard::DetectedRoot {
             app: app.into(),
             path: path.as_ref()?.into(),
-            read_only: kind == "msix-store",
+            read_only: matches!(
+                kind.as_str(),
+                "msix-store" | "linux-system" | "linux-appimage"
+            ),
         })
     })
     .collect();
@@ -980,6 +993,10 @@ fn scan_results_inner(
             .chain(claude_store_roots.into_iter().map(|p| ("claude", p))),
     );
 
+    #[cfg(target_os = "linux")]
+    for root in roots.iter_mut().filter(|r| r.app == "antigravity") {
+        root.read_only |= adapter_antigravity::linux_install::kind(&root.path) != "linux-portable";
+    }
     let client_versions = versions::inventory(
         coordinator,
         &roots,
@@ -1152,7 +1169,7 @@ fn scan_results_inner(
     if !inspect_backups {
         return Ok(report);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     coordinator
         .scan_digests
         .load_once(coordinator.shared_state.base_dir());
@@ -1251,7 +1268,7 @@ pub fn save_scan_summary(
         .clone()
         .ok_or_else(|| WorkbenchError::precondition("请先完成一次扫描。"))?;
     coordinator.audit_store.try_push(record)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     coordinator.scan_digests.flush();
     Ok(())
 }
@@ -1438,4 +1455,33 @@ mod tests {
         );
         std::fs::remove_dir_all(base).unwrap();
     }
+}
+
+#[test]
+fn native_msix_tie_break_is_independent_of_input_and_preserves_version_priority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |arch: &str, ver: &str| {
+        let path = tmp.path().join(format!("Claude_{ver}_{arch}__fixture"));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("AppxManifest.xml"),format!(r#"<Package><Identity Name="Claude" Version="{ver}" ProcessorArchitecture="{arch}"/></Package>"#)).unwrap();
+        path
+    };
+    let x = make("x64", "8.0.0.0");
+    let a = make("arm64", "8.0.0.0");
+    let newer = make("arm64", "9.0.0.0");
+    let expected = if crate::installer_trust::system_architecture() == "aarch64" {
+        &a
+    } else {
+        &x
+    };
+    for candidates in [[&x, &a], [&a, &x]] {
+        assert_eq!(
+            newest_store_package(candidates.into_iter()).0,
+            Some(expected.as_path())
+        );
+    }
+    assert_eq!(
+        newest_store_package([&x, &newer].into_iter()).0,
+        Some(newer.as_path())
+    );
 }

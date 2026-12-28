@@ -25,6 +25,7 @@ path = "src/main.rs"
 test = false
 
 [build-dependencies]
+binary-inspect.workspace = true
 ring.workspace = true
 hex = "0.4"
 base64 = "0.22"
@@ -93,3 +94,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSRange", "NSString", "NSNotification", "NSObjCRuntime"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSMenu", "NSMenuItem"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }

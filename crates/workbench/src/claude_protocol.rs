@@ -224,6 +224,7 @@ fn standard_track(app: &str, raw: &str) -> Result<&'static str, WorkbenchError> 
         ("antigravity", "windows-user") => Ok("windows-user"),
         ("antigravity", "windows-user-alt") => Ok("windows-user-alt"),
         ("antigravity", "windows-system") => Ok("windows-system"),
+        ("antigravity", "linux-appimage") => Ok("linux-appimage"),
         ("antigravity", "linux-opt") => Ok("linux-opt"),
         ("antigravity", "linux-system") => Ok("linux-system"),
         ("antigravity", "linux-user-opt") => Ok("linux-user-opt"),
@@ -588,7 +589,7 @@ mod win_reg {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
-        HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY,
         REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
@@ -600,8 +601,15 @@ mod win_reg {
         let subkey_w = wide_null(subkey);
         let mut hkey: HKEY = std::ptr::null_mut();
         // SAFETY: Passing valid null-terminated UTF-16 key name and out-pointer.
-        let status =
-            unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) };
+        let status = unsafe {
+            RegOpenKeyExW(
+                root,
+                subkey_w.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
         if status != ERROR_SUCCESS {
             return None;
         }
@@ -657,7 +665,7 @@ mod win_reg {
                 root,
                 subkey_w.as_ptr(),
                 0,
-                KEY_ENUMERATE_SUB_KEYS,
+                KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY,
                 &mut hkey,
             )
         };
@@ -746,7 +754,15 @@ mod win_reg {
         let subkey_w = wide_null(subkey);
         let mut hkey: HKEY = std::ptr::null_mut();
         // SAFETY: Opens HKCU subkey to delete a single named value.
-        let status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+        let status = unsafe {
+            RegOpenKeyExW(
+                root,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
         if status != ERROR_SUCCESS {
             return;
         }

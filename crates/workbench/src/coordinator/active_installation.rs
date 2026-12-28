@@ -88,15 +88,11 @@ impl OperationCoordinator {
         Ok(())
     }
 
-    /// Validate the physical host, not the manager's build target. Deployment
-    /// is separate from the archive transaction, so fail before creating the
-    /// content-addressed plugin directory on an incompatible installation.
-    pub fn validate_portal_native(
+    fn portal_host(
         &self,
         app: &str,
         asar: &Path,
-        bytes: &[u8],
-    ) -> Result<(), WorkbenchError> {
+    ) -> Result<(electron_state::InstallTargetFiles, std::path::PathBuf), WorkbenchError> {
         let target = self.resolve_install_target_from_asar(app, asar)?;
         let root = self.require_active_root(app, &target.install_root)?;
         let invalid = || {
@@ -117,6 +113,41 @@ impl OperationCoordinator {
         if !image.starts_with(self.path_guard.validate_allowed(&target.install_root)?) {
             return Err(invalid());
         }
+        Ok((target, image))
+    }
+
+    pub fn select_portal_native(
+        &self,
+        app: &str,
+        asar: &Path,
+        x64: &'static [u8],
+        arm64: &'static [u8],
+    ) -> Result<&'static [u8], WorkbenchError> {
+        let (_, image) = self.portal_host(app, asar)?;
+        let mut host = std::fs::File::open(image)?;
+        let invalid = || WorkbenchError::precondition("没有与客户端实际架构匹配的原生插件。");
+        let payload = match binary_inspect::pe_abi(&mut host).map_err(|_| invalid())? {
+            binary_inspect::PeAbi::X64 => x64,
+            binary_inspect::PeAbi::Arm64 => arm64,
+            binary_inspect::PeAbi::Arm64Ec | binary_inspect::PeAbi::Arm64X => return Err(invalid()),
+        };
+        binary_inspect::verify_addon(&mut host, payload).map_err(|_| invalid())?;
+        Ok(payload)
+    }
+
+    /// Validate the physical host, not the manager's build target. Deployment
+    /// is separate from the archive transaction, so fail before creating the
+    /// content-addressed plugin directory on an incompatible installation.
+    pub fn validate_portal_native(
+        &self,
+        app: &str,
+        asar: &Path,
+        bytes: &[u8],
+    ) -> Result<(), WorkbenchError> {
+        let (target, image) = self.portal_host(app, asar)?;
+        let invalid = || {
+            WorkbenchError::precondition("客户端归档或主程序完整性无法确认，已停止安装配置插件。")
+        };
         let mut host = std::fs::File::open(&image)?;
         binary_inspect::verify_addon(&mut host, bytes).map_err(|_| {
             WorkbenchError::precondition("客户端主程序与插件模块的 Windows 架构不匹配或无法识别。")
@@ -245,4 +276,70 @@ mod linux_installer_tests {
         assert!(linux_installer_root(Some(opt), Some(share), false).is_err());
         assert!(linux_installer_root(None, Some(opt), false).is_err());
     }
+}
+
+#[test]
+fn addon_selection_follows_the_bound_physical_executable_even_under_emulation() {
+    use crate::{audit_store::AuditStore, path_guard::PathGuard};
+    use std::fs;
+    // Minimal PE32+ header fixture, one section and no load configuration.
+    const fn image(machine: u16) -> [u8; 512] {
+        let mut data = [0; 512];
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[60] = 64;
+        data[64] = b'P';
+        data[65] = b'E';
+        data[68] = machine as u8;
+        data[69] = (machine >> 8) as u8;
+        data[70] = 1;
+        data[84] = 112;
+        data[88] = 0x0b;
+        data[89] = 2;
+        data[149] = 2;
+        data
+    }
+    static X64: [u8; 512] = image(0x8664);
+    static ARM: [u8; 512] = image(0xaa64);
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("Codex");
+    let exe = root.join("Codex.exe");
+    let archive = root.join("resources/app.asar");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&archive, b"immutable").unwrap();
+    fs::write(&exe, X64).unwrap();
+    let guard = PathGuard::empty();
+    assert!(guard.validate_allowed(&exe).is_err());
+    guard.allow_root(&root).unwrap();
+    guard
+        .register_writable_installation(electron_state::InstallTargetFiles {
+            app: "codex".into(),
+            install_root: root,
+            primary_asar: archive.clone(),
+            secondary_asar: None,
+            exe_path: Some(exe.clone()),
+            explicit_app_version: None,
+        })
+        .unwrap();
+    let coordinator = OperationCoordinator::new(
+        tx_engine::SharedStateRoot::with_base_dir(base.join("state")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "fixture",
+    );
+    let pick = || coordinator.select_portal_native("codex", &archive, &X64, &ARM);
+    assert_eq!(pick().unwrap(), &X64);
+    fs::write(&exe, ARM).unwrap();
+    assert_eq!(pick().unwrap(), &ARM);
+    assert!(coordinator
+        .select_portal_native("codex", &archive, &ARM, &X64)
+        .is_err());
+    for machine in [0xa641, 0xa64e, 0x014c] {
+        fs::write(&exe, image(machine)).unwrap();
+        assert!(pick().is_err());
+    }
+    assert_eq!(fs::read(&archive).unwrap(), b"immutable");
+    assert!(!base.join("state").exists());
+    assert!(!base.join("audit.jsonl").exists());
 }

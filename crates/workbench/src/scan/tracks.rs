@@ -153,7 +153,9 @@ pub(super) fn select_antigravity(
             continue;
         };
         let linux = copy.install_kind.starts_with("linux-");
-        let (track, label) = if linux {
+        let (track, label) = if copy.install_kind == "linux-appimage" {
+            ("linux-appimage", "只读 AppImage")
+        } else if linux {
             match root.as_str() {
                 "/opt/Antigravity" => ("linux-opt", "系统目录（opt）"),
                 "/usr/share/antigravity" => ("linux-system", "系统目录（share）"),

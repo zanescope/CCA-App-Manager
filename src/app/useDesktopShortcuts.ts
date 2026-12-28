@@ -20,6 +20,7 @@ interface DesktopShortcutsOptions {
   onSelectTab: (tab: TabKey) => void;
   onSelectSidebarTab: (tab: SidebarTabKey) => void;
   onTogglePrivacy: () => void;
+  onOpenUpdates: () => void;
   privacyDisabled: boolean;
 }
 
@@ -29,6 +30,7 @@ export function useDesktopShortcuts({
   onSelectTab,
   onSelectSidebarTab,
   onTogglePrivacy,
+  onOpenUpdates,
   privacyDisabled,
 }: DesktopShortcutsOptions) {
   useEffect(() => {
@@ -47,6 +49,11 @@ export function useDesktopShortcuts({
       }
 
       if (event.shiftKey) return;
+      if (key === "6") {
+        event.preventDefault();
+        onOpenUpdates();
+        return;
+      }
 
       if (layout === "sidebar") {
         const map: Record<string, SidebarTabKey> = {
@@ -79,5 +86,5 @@ export function useDesktopShortcuts({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [layout, hasPortal, onSelectTab, onSelectSidebarTab, onTogglePrivacy, privacyDisabled]);
+  }, [layout, hasPortal, onSelectTab, onSelectSidebarTab, onOpenUpdates, onTogglePrivacy, privacyDisabled]);
 }

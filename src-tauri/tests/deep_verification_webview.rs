@@ -290,6 +290,13 @@ pub fn run_verification() {
             })
             .build()?;
         let (endpoint, count, server) = loopback::start();
+        let endpoint = if std::env::args().any(|a| a == "--localhost")
+            || std::env::var_os("CCA_TEST_WEBVIEW_LOCALHOST").is_some_and(|v| v == "1")
+        {
+            endpoint.replacen("http://127.0.0.1:", "http://localhost:", 1)
+        } else {
+            endpoint
+        };
         let count: Arc<AtomicUsize> = count;
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

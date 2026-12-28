@@ -627,7 +627,7 @@ fn invalid_or_disallowed_link_has_only_a_generic_description_and_no_effect() {
         .state::<ConnectionIpcState>()
         .receive_connection_link("https://example.test/"));
     let foreign = if external_scheme() == "cca" {
-        "lampapi"
+        "unregistered-fixture"
     } else {
         "cca"
     };

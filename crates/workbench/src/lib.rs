@@ -152,3 +152,16 @@ pub use verifier::{
     probe_portal_account_with_protocol, ApiProtocol, AuthEvidence, ModelsCheckReport,
     PortalProbeKind, PortalProbeResult,
 };
+
+/// The launcher is a separate process and follows the physical OS, even
+/// when this manager is running under emulation.
+pub fn windows_launcher(x64: &'static [u8], arm64: &'static [u8]) -> Option<&'static [u8]> {
+    match installer_trust::system_architecture() {
+        "x86_64" => Some(x64),
+        "aarch64" => Some(arm64),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use connections::vault::configure_linux_store;

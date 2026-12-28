@@ -116,6 +116,10 @@ impl PathGuard {
         }
         if let Some(base) = directories::BaseDirs::new() {
             let _ = self.allow_root(&base.data_local_dir().join("CCA-App-Manager"));
+            #[cfg(target_os = "linux")]
+            for app in ["Antigravity", "Antigravity IDE"] {
+                let _ = self.allow_root(&base.config_dir().join(app));
+            }
             let _ = self.allow_root(&base.data_dir().join("Antigravity"));
             let _ = self.allow_root(&base.data_dir().join("Antigravity IDE"));
         }
@@ -371,6 +375,16 @@ impl PathGuard {
 
     pub fn writable_app(&self, root: &Path) -> Result<String, WorkbenchError> {
         let root = self.install_root(root)?;
+        #[cfg(target_os = "linux")]
+        if root.app == "antigravity"
+            && (root.read_only
+                || adapter_antigravity::linux_install::kind(&root.path) != "linux-portable")
+        {
+            return Err(WorkbenchError::new(
+                ErrorCode::UnsafePath,
+                "系统包或只读挂载无法写入，请切换到可写副本。",
+            ));
+        }
         if root.read_only {
             return Err(WorkbenchError::new(
                 ErrorCode::UnsafePath,

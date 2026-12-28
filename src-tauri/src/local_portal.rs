@@ -94,6 +94,13 @@ pub(crate) fn launch_target(args: impl Iterator<Item = OsString>, flavor: &Build
     let mut target = None;
     let mut requested = false;
     for arg in args {
+        #[cfg(target_os = "linux")]
+        if arg
+            .to_str()
+            .is_some_and(crate::protocol_activation::desktop_flag)
+        {
+            continue;
+        }
         count += 1;
         let raw = arg.to_string_lossy();
         if raw

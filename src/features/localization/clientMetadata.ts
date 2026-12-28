@@ -46,6 +46,8 @@ const INSTALL_KIND_LABELS: Record<string, string> = {
   "official-installer": "官方版",
   "macos-app": "macOS 应用",
   "linux-system": "Linux 系统包",
+  "linux-appimage": "只读 AppImage",
+  "linux-portable": "Linux 用户副本",
 };
 
 export function isMacOs(os?: string | null): boolean {

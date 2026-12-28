@@ -8,7 +8,11 @@
 mod codex_restart;
 #[cfg(windows)]
 pub use codex_restart::wait_for_codex_release;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 mod ticket;
+#[cfg(target_os = "linux")]
+pub use linux::review as review_linux_exit;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +22,9 @@ use ticket::linux_start_ticks;
 use ticket::ProcessCloseTicket;
 
 use serde::{Deserialize, Serialize};
-use tx_engine::{run_command_captured, ProcessCaptureConfig, ProcessCaptureOutput};
+use tx_engine::ProcessCaptureConfig;
+#[cfg(not(target_os = "linux"))]
+use tx_engine::{run_command_captured, ProcessCaptureOutput};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -153,7 +159,7 @@ pub struct SystemProcessProbe;
 
 impl ProcessProbe for SystemProcessProbe {
     fn can_refresh_processes(&self) -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "linux"))
     }
 
     fn list_active_process_names(&self) -> Result<Vec<String>, String> {
@@ -767,7 +773,7 @@ fn collect_unique_names(entries: &[RunningProcessEntry]) -> Vec<String> {
     names
 }
 
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 fn parse_unix_ps_pid_comm(stdout: &str) -> Vec<RunningProcessEntry> {
     stdout
         .lines()
@@ -1493,7 +1499,12 @@ fn close_system_processes_for_targets(
     ))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn enumerate_unix_process_entries() -> Result<Vec<RunningProcessEntry>, String> {
+    linux::entries()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn enumerate_unix_process_entries() -> Result<Vec<RunningProcessEntry>, String> {
     let mut cmd = Command::new("ps");
     cmd.args(["-A", "-o", "pid=,comm="]).stdin(Stdio::null());
@@ -1501,28 +1512,6 @@ fn enumerate_unix_process_entries() -> Result<Vec<RunningProcessEntry>, String> 
         .map_err(|err| err.to_string())?;
     let stdout = checked_stdout(output)?;
     let entries = parse_unix_ps_pid_comm(&stdout);
-    #[cfg(target_os = "linux")]
-    let entries = entries
-        .into_iter()
-        .filter_map(|mut entry| {
-            use std::os::unix::fs::MetadataExt;
-            let process = PathBuf::from("/proc").join(entry.pid.to_string());
-            // SAFETY: geteuid has no preconditions or failure modes.
-            if process.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
-                return None;
-            }
-            if let Ok(path) = std::fs::read_link(process.join("exe")) {
-                use std::os::unix::ffi::OsStrExt;
-                let raw = path.as_os_str().as_bytes();
-                let executable = Path::new(std::ffi::OsStr::from_bytes(
-                    raw.strip_suffix(b" (deleted)").unwrap_or(raw),
-                ));
-                entry.name = executable.file_name()?.to_string_lossy().into_owned();
-                entry.executable_path = Some(executable.to_owned());
-            }
-            Some(entry)
-        })
-        .collect();
     Ok(entries)
 }
 
@@ -1730,7 +1719,14 @@ fn list_system_process_names() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn list_system_process_names() -> Result<Vec<String>, String> {
+    Ok(linux::entries()?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect())
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn list_system_process_names() -> Result<Vec<String>, String> {
     let mut cmd = Command::new("ps");
     cmd.args(["-A", "-o", "comm="]).stdin(Stdio::null());
@@ -1745,6 +1741,7 @@ fn list_system_process_names() -> Result<Vec<String>, String> {
         .collect())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn checked_stdout(output: ProcessCaptureOutput) -> Result<String, String> {
     if !output.success {
         let code = output
@@ -1928,6 +1925,15 @@ fn check_before_operation(
     };
     if !report.blocking || report.running_processes.is_empty() {
         return report;
+    }
+    #[cfg(target_os = "linux")]
+    if probe.can_refresh_processes() && root.is_some_and(|root| linux::consume(app, root)) {
+        return ProcessCheckReport {
+            app: app.into(),
+            running_processes: Vec::new(),
+            blocking: false,
+            guidance: "已核对同一批路径不可读的进程，本次按人工确认继续。".into(),
+        };
     }
     let mut visible = probe.has_visible_window_for_target(app, root, exe);
     if visible != Some(true) && probe.can_refresh_processes() {

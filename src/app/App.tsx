@@ -1,3 +1,4 @@
+import { LinuxVaultSettings } from "../features/advanced/LinuxVaultSettings";
 import { useCallback, useEffect, type CSSProperties } from "react";
 import { FlavorProvider, useFlavor } from "./FlavorContext";
 import { clientPortalForBuild, isCustomBuild } from "../shared/buildFlavor";
@@ -126,6 +127,13 @@ function Workbench() {
     hasPortal: portalClients.length > 0,
     onSelectTab: nav.navigate,
     onSelectSidebarTab: nav.handleSelectSidebarTab,
+    onOpenUpdates: () => {
+      if (layout === "sidebar") nav.handleSelectSidebarTab("updates");
+      else {
+        nav.navigate("advanced");
+        nav.setAdvancedSection("updates");
+      }
+    },
     onTogglePrivacy: privacy.onClick,
     privacyDisabled: privacy.disabled,
   });
@@ -249,7 +257,7 @@ function Workbench() {
                 type="button"
                 className={`sidebar-tab sidebar-version-btn ${nav.sidebarTab === "updates" ? "active" : ""}`}
                 aria-current={nav.sidebarTab === "updates" ? "page" : undefined}
-                title="版本管理与下载源设置"
+                title={lifecycle.scan?.os === "macos" ? "版本管理与下载源设置（⌘6）" : "版本管理与下载源设置（Ctrl+6）"}
                 onClick={() => nav.handleSelectSidebarTab("updates")}
               >
                 <span className="tab-main">
@@ -328,6 +336,7 @@ function Workbench() {
                   </div>
                 )}
 
+                {nav.sidebarTab === "audit" && lifecycle.scan?.os === "linux" && <LinuxVaultSettings />}
                 {nav.sidebarTab === "audit" && (
                   <AuditLogPanel
                     auditLogs={audit.auditLogs}

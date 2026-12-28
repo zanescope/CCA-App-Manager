@@ -126,6 +126,9 @@ fn hosted_clients() -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for (name, entry) in SCRIPTS {
         let mut cmd = Command::new("pgrep");
+        #[cfg(target_os = "linux")]
+        cmd.arg("-u")
+            .arg(rustix::process::geteuid().as_raw().to_string());
         cmd.args(["-if", &script_pattern(entry)])
             .stdin(Stdio::null());
         let output = run_command_captured(&mut cmd, &process_list_capture_config())

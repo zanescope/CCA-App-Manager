@@ -185,12 +185,22 @@ impl OperationCoordinator {
             .tempdir_in(root)?;
         let staged_name = staged.path().file_name().expect("staging has a name");
         let staged_directory = open_directory(&parent, staged_name, false)?;
+        // The Linux staging parent is a pinned /proc/self/fd handle. Validate
+        // the resolved ordinary path against the held descriptor before using
+        // generic archive/tree checks, which correctly reject proc magic links.
+        let ordinary = staged.path().canonicalize()?;
+        if !same_directory(&staged_directory, &open_home(&ordinary)?)? {
+            return Err(WorkbenchError::precondition("插件暂存目录已变更。"));
+        }
         installer::extract_zip_bytes_safely(
             archive,
-            staged.path(),
+            &ordinary,
             installer::ExtractLimits::default(),
         )?;
-        tx_engine::ensure_tree_has_no_links(staged.path())?;
+        tx_engine::ensure_tree_has_no_links(&ordinary)?;
+        if !same_directory(&staged_directory, &open_home(&ordinary)?)? {
+            return Err(WorkbenchError::precondition("插件暂存目录已变更。"));
+        }
         if manifest_name(&staged_directory).as_deref() != Some(name) {
             return Err(WorkbenchError::precondition("插件清单与目标名称不匹配。"));
         }

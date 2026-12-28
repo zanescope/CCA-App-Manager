@@ -189,14 +189,22 @@ pub enum RecoveryPlugin {
 pub trait PluginHost {
     fn enabled(&self, app: TargetApp) -> bool;
     /// Compiled bytes only. This must never deploy the addon during a scan.
-    fn native_addon(&self) -> Option<&[u8]> {
-        None
+    fn native_addon(
+        &self,
+        _app: TargetApp,
+        _path: &Path,
+    ) -> Result<Option<&'static [u8]>, WorkbenchError> {
+        Ok(None)
     }
     fn codex_assets(&self) -> Option<crate::AccountSidebarAssets<'_>> {
         None
     }
     fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError>;
-    fn recovery_plugin(&self, app: TargetApp) -> Result<Option<RecoveryPlugin>, WorkbenchError>;
+    fn recovery_plugin(
+        &self,
+        app: TargetApp,
+        addon: Option<&'static [u8]>,
+    ) -> Result<Option<RecoveryPlugin>, WorkbenchError>;
     fn prepare_recovery(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError>;
     fn finish_recovery(&self, app: TargetApp);
 }

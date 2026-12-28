@@ -27,7 +27,7 @@ function toChannelTrack(track: string, kind: string): ClientInstallTrack | null 
   switch (track) {
     case "official": case "store": case "msix": case "portable":
     case "system": case "windows-user": case "windows-user-alt": case "windows-system":
-    case "linux-opt": case "linux-system": case "linux-user-opt": case "linux-user":
+    case "linux-appimage": case "linux-opt": case "linux-system": case "linux-user-opt": case "linux-user":
     case "macos-system": case "macos-user": case "macos-system-codex": case "macos-user-codex":
       return track;
     default:

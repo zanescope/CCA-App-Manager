@@ -33,11 +33,25 @@ pub use workbench::{
 use coordinator::OperationCoordinator;
 use tauri::{Emitter, Manager};
 
-#[cfg(cca_codex_portable_launcher)]
-const EMBEDDED_CODEX_LAUNCHER: Option<&[u8]> =
-    Some(include_bytes!(concat!(env!("OUT_DIR"), "/LaunchCodex.exe")));
-#[cfg(not(cca_codex_portable_launcher))]
-const EMBEDDED_CODEX_LAUNCHER: Option<&[u8]> = None;
+fn embedded_launcher() -> Option<&'static [u8]> {
+    #[cfg(cca_codex_portable_launcher)]
+    {
+        workbench::windows_launcher(
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/x86_64-pc-windows-msvc-LaunchCodex.exe"
+            )),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/aarch64-pc-windows-msvc-LaunchCodex.exe"
+            )),
+        )
+    }
+    #[cfg(not(cca_codex_portable_launcher))]
+    {
+        None
+    }
+}
 
 pub struct AppState {
     pub coordinator: OperationCoordinator,
@@ -60,7 +74,7 @@ impl AppState {
                 )
                 .with_signature_verifiers(workbench::SignatureVerifierRegistry::production())
                 .with_host_integration(std::sync::Arc::new(
-                    workbench::SystemHostIntegration::new(EMBEDDED_CODEX_LAUNCHER),
+                    workbench::SystemHostIntegration::new(embedded_launcher()),
                 ));
                 if let Some(path) = workbench::default_codex_config_path() {
                     coordinator = coordinator.with_codex_config_path(path);
@@ -220,6 +234,8 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::clear_audit_logs,
             commands::save_scan_summary,
             commands::check_app_processes,
+            commands::review_linux_process_exit,
+            commands::configure_linux_vault,
             commands::close_app_processes,
             commands::get_builtin_pack_summaries,
             commands::get_localization_terms,

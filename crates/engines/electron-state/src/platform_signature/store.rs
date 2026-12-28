@@ -742,7 +742,7 @@ fn discover_windows_store_package_roots_via_registry(
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -806,7 +806,7 @@ fn discover_windows_store_package_roots_via_registry(
             HKEY_CURRENT_USER,
             repo_path.as_ptr(),
             0,
-            KEY_READ,
+            KEY_READ | KEY_WOW64_64KEY,
             &mut repo_key,
         )
     };
@@ -858,8 +858,15 @@ fn discover_windows_store_package_roots_via_registry(
         }
         let subkey_wide = to_wide(&subkey_name);
         let mut pkg_key: HKEY = std::ptr::null_mut();
-        let pkg_status =
-            unsafe { RegOpenKeyExW(repo_key, subkey_wide.as_ptr(), 0, KEY_READ, &mut pkg_key) };
+        let pkg_status = unsafe {
+            RegOpenKeyExW(
+                repo_key,
+                subkey_wide.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut pkg_key,
+            )
+        };
         if pkg_status != ERROR_SUCCESS || pkg_key.is_null() {
             continue;
         }

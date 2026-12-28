@@ -168,10 +168,16 @@ async function inspect(app, { product, arch, distribution, identity, parity, fro
   verifyManagerSignature(result, product, distribution);
 }
 
+export function verifyUpdateDigest(actual, expected) {
+  requireCheck(typeof expected === "string" && expected.length === 64 &&
+    /^[0-9a-f]+$/i.test(expected) && actual === expected.toLowerCase(), "manager update digest mismatch");
+  return actual;
+}
+
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     product: { type: "string", default: "manager" }, arch: { type: "string" },
-    config: { type: "string" },
+    config: { type: "string" }, "update-sha256": { type: "string" },
     "compiled-flavor": { type: "string" }, "reference-exe": { type: "string" },
     "compatibility-feed": { type: "string" },
     distribution: { type: "boolean", default: false },
@@ -196,14 +202,20 @@ async function main() {
     values.parity = { compiled, reference, feed };
   }
   const target = resolve(positionals[0]);
+  const expected = values["update-sha256"];
+  if (expected !== undefined) requireCheck(target.endsWith(".dmg"), "update digest requires a DMG");
   if (target.endsWith(".app")) return inspect(target, values);
   requireCheck(target.endsWith(".dmg") && values.product === "manager", "unexpected input");
-  console.log(JSON.stringify({ dmgSha256: await digest(target) }));
+  requireCheck(lstatSync(target).isFile(), "expected a regular DMG file");
+  const dmgSha256 = await digest(target);
+  if (expected !== undefined) verifyUpdateDigest(dmgSha256, expected);
+  console.log(JSON.stringify({ dmgSha256 }));
   const mount = mkdtempSync(join(tmpdir(), "cca-check-"));
   let attached = false;
   try {
     run("/usr/bin/hdiutil", ["attach", target, "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount]);
     attached = true;
+    verifyUpdateDigest(await digest(target), dmgSha256);
     await inspect(join(mount, (values.identity ?? config).productName + ".app"), { ...values, fromDmg: true });
   } finally {
     if (attached) run("/usr/bin/hdiutil", ["detach", mount]);

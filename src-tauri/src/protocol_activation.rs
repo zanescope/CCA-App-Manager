@@ -14,6 +14,8 @@ pub fn with_desktop_protocol<R: Runtime>(
     #[cfg(any(windows, target_os = "linux"))]
     {
         receive_arguments(_connections, std::env::args_os().skip(1));
+        #[cfg(target_os = "linux")]
+        let builder = builder.plugin(forward_activation());
         builder.plugin(single_instance())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -92,8 +94,12 @@ pub(super) fn opened<R: Runtime>(app: &AppHandle<R>, urls: &[tauri::Url]) {
 #[cfg(any(windows, target_os = "linux"))]
 fn receive_arguments<S: AsRef<std::ffi::OsStr>>(
     state: &ConnectionIpcState,
-    mut args: impl Iterator<Item = S>,
+    args: impl Iterator<Item = S>,
 ) -> bool {
+    #[cfg(target_os = "linux")]
+    let mut args = args.filter(|arg| !arg.as_ref().to_str().is_some_and(desktop_flag));
+    #[cfg(not(target_os = "linux"))]
+    let mut args = args;
     let (Some(argument), None) = (args.next(), args.next()) else {
         return false;
     };
@@ -106,13 +112,166 @@ fn receive_arguments<S: AsRef<std::ffi::OsStr>>(
 #[cfg(any(windows, target_os = "linux"))]
 fn single_instance<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri_plugin_single_instance::init(|app, args, _cwd| {
+        #[cfg(target_os = "linux")]
+        let (args, token) = {
+            let mut args = args;
+            let token = args
+                .last()
+                .and_then(|s| s.strip_prefix("--xdg-activation-token="))
+                .filter(|v| valid_token(v))
+                .map(str::to_owned);
+            if token.is_some() {
+                args.pop();
+            }
+            args.retain(|value| !desktop_flag(value));
+            (args, token)
+        };
         let args = zeroize::Zeroizing::new(args);
+        if args.len() != 1
+            && !receive_arguments(&app.state::<ConnectionIpcState>(), args.iter().skip(1))
+        {
+            return;
+        }
         if args.len() == 1 {
             focus_main(app);
-        } else if receive_arguments(&app.state::<ConnectionIpcState>(), args.iter().skip(1)) {
+        } else {
             wake_main(app);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(token) = token {
+            activate(app, token);
+        }
     })
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn desktop_flag(value: &str) -> bool {
+    if value.len() > 1024 || value.contains("://") || value.contains(char::is_control) {
+        return false;
+    }
+    matches!(
+        value,
+        "--no-sandbox"
+            | "--disable-gpu"
+            | "--disable-dev-shm-usage"
+            | "--enable-wayland-ime"
+            | "--no-startup-window"
+            | "--"
+    ) || [
+        "--ozone-platform=",
+        "--ozone-platform-hint=",
+        "--enable-features=",
+        "--disable-features=",
+        "--gtk-version=",
+        "--class=",
+    ]
+    .iter()
+    .any(|s| value.starts_with(s))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn activation_bus(identifier: &str) -> (String, String) {
+    let name = format!("{identifier}.SingleInstance");
+    let path = format!("/{}", name.replace('.', "/").replace('-', "_"));
+    (name, path)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 1024
+        && !token.contains("://")
+        && !token.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+#[cfg(target_os = "linux")]
+fn forward_activation<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    // The ordinary single-instance transport only forwards argv and cwd.
+    // Forward the compositor token to an existing owner in the same call as
+    // its single URL. Never put it in argv of a child or a webview event.
+    tauri::plugin::Builder::new("xdg-activation")
+        .setup(|app, _| {
+            let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN") else {
+                return Ok(());
+            };
+            if !valid_token(&token) {
+                return Ok(());
+            }
+            let mut args = zeroize::Zeroizing::new(
+                std::env::args_os()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            );
+            if args.iter().skip(1).filter(|a| !desktop_flag(a)).count() > 1 {
+                return Ok(());
+            }
+            let (name, path) = activation_bus(&app.config().identifier);
+            let Ok(connection) = zbus::blocking::Connection::session() else {
+                return Ok(());
+            };
+            args.push(format!("--xdg-activation-token={token}"));
+            let body = (args.as_slice(), "");
+            if connection
+                .call_method(
+                    Some(name.as_str()),
+                    path.as_str(),
+                    Some("org.SingleInstance.DBus"),
+                    "ExecuteCallback",
+                    &body,
+                )
+                .is_ok()
+            {
+                app.cleanup_before_exit();
+                std::process::exit(0)
+            }
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(target_os = "linux")]
+fn activate<R: Runtime>(app: &AppHandle<R>, token: String) {
+    let app = app.clone();
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        use gtk::prelude::GtkWindowExt;
+        if let Some(view) = ui.get_webview_window("main") {
+            if let Ok(window) = view.gtk_window() {
+                window.set_startup_id(&token);
+            }
+        }
+        focus_main(&ui);
+    });
+}
+
+#[test]
+fn linux_activation_matches_the_single_instance_bus_path_without_swallowing_protocol_links() {
+    let (name, path) = activation_bus("org.cca-app-manager.desktop");
+    assert_eq!(name, "org.cca-app-manager.desktop.SingleInstance");
+    assert_eq!(path, "/org/cca_app_manager/desktop/SingleInstance");
+    assert!(valid_token("wayland-123_TIME45"));
+    assert!(!valid_token("cca://portal?app=codex"));
+    assert!(!valid_token("invalid\n"));
+}
+
+#[test]
+fn linux_flags_do_not_hide_a_second_uri_or_authorize_an_action() {
+    for flag in [
+        "--ozone-platform=wayland",
+        "--no-sandbox",
+        "--enable-features=UseOzonePlatform",
+        "--gtk-version=3",
+    ] {
+        assert!(desktop_flag(flag));
+    }
+    for raw in [
+        "--confirm",
+        "--enable-features=cca://switch-mode",
+        "cca://import",
+        "--class=x\n",
+    ] {
+        assert!(!desktop_flag(raw));
+    }
 }
 
 #[cfg(test)]

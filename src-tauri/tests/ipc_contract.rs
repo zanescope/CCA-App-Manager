@@ -313,6 +313,12 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         .unwrap();
     let attempts = [
         (
+            "review_linux_process_exit",
+            json!({"app":"codex","installRoot":temp.path(),"ticket":"expired"}),
+            None,
+        ),
+        ("configure_linux_vault", json!({"action":"invalid"}), None),
+        (
             "delete_downgrade_snapshot",
             json!({"app":"codex","snapshotId":"invalid","confirmed":false}),
             None,
@@ -391,6 +397,8 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
     let signatures = contract::commands();
     assert_eq!(registered_commands(), signatures.keys().cloned().collect());
     let connection_commands = [
+        "review_linux_process_exit",
+        "configure_linux_vault",
         "delete_downgrade_snapshot",
         "sync_claude_portable_release",
         "preview_catalog_replacement",

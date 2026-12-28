@@ -9,7 +9,7 @@ description = "Windows Node-API binding for the desktop portal plugins."
 crate-type = ["cdylib"]
 doctest = false
 
-[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dependencies]
+[target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"), target_env = "msvc"))'.dependencies]
 connections = { path = "../../engines/connections" }
 tx-engine = { path = "../../foundation/tx-engine" }
 workbench = { path = "../../workbench" }

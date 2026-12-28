@@ -62,6 +62,9 @@ pub enum AntigravityError {
 
 pub type Result<T> = std::result::Result<T, AntigravityError>;
 
+#[cfg(any(test, target_os = "linux"))]
+pub mod linux_install;
+
 /// Electron reads the nearest package scope for .js. Explicit extensions
 /// take precedence, including in a subdirectory with its own package.json.
 pub(crate) fn esm_entry(archive: &asar_core::ParsedAsar, path: &str) -> Result<bool> {
@@ -261,7 +264,9 @@ pub fn default_antigravity_userdata_roots() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
-        let base = home.join(".config");
+        let base = directories::BaseDirs::new()
+            .map(|b| b.config_dir().to_path_buf())
+            .unwrap_or_else(|| home.join(".config"));
         roots.push(base.join("Antigravity"));
         roots.push(base.join("Antigravity IDE"));
     }
@@ -297,10 +302,9 @@ fn windows_installations(cache_dirs_found: usize) -> Vec<AntigravityInstallation
         candidates.push((local.join("Programs").join("Antigravity"), "windows-user"));
         candidates.push((local.join("Antigravity"), "windows-user"));
     }
-    let program_files = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-    candidates.push((program_files.join("Antigravity"), "windows-system"));
+    for programs in adapter_shared::program_files_roots() {
+        candidates.push((programs.join("Antigravity"), "windows-system"));
+    }
 
     candidates.into_iter().filter_map(|(root,kind)| {
         if !is_real_non_link_dir(&root) {
@@ -347,22 +351,29 @@ pub fn detect_antigravity_installations() -> (AntigravityInstallation, Vec<Antig
             candidates.push(home.join(".local/share/Antigravity"));
             candidates.push(home.join(".local/opt/Antigravity"));
         }
+        if let Some(mount) = linux_install::appimages().into_iter().next() {
+            if !candidates.contains(&mount) {
+                candidates.push(mount);
+            }
+        }
         let mut copies = candidates.into_iter().filter_map(|root| {
             if !is_real_non_link_dir(&root) {
                 return None;
             }
             let asar = root.join("resources").join("app.asar");
-            (is_real_non_link_dir(&root.join("resources")) && fs::symlink_metadata(&asar).is_ok_and(|meta| meta.is_file())).then(|| AntigravityInstallation {
-                    detected: true,
-                    install_kind: "linux-portable".into(),
-                    install_root: Some(root.display().to_string()),
-                    asar_path: Some(asar.display().to_string()),
-                    app_version: None,
-                    has_backup: false,
-                    localized: false,
-                    portal_installed: false,
-                    cache_dirs_found: count,
-                    notes: vec!["检测到 Linux 版 Antigravity Desktop；汉化采用纯 ASAR 注入且保留 unpacked 标记。".into()],
+            (is_real_non_link_dir(&root.join("resources"))
+                && fs::symlink_metadata(&asar).is_ok_and(|meta| meta.is_file()))
+            .then(|| AntigravityInstallation {
+                detected: true,
+                install_kind: linux_install::kind(&root).into(),
+                install_root: Some(root.display().to_string()),
+                asar_path: Some(asar.display().to_string()),
+                app_version: None,
+                has_backup: false,
+                localized: false,
+                portal_installed: false,
+                cache_dirs_found: count,
+                notes: vec!["已检测 Linux 桌面版，系统包和只读挂载仅供检查。".into()],
             })
         });
         if let Some(first) = copies.next() {

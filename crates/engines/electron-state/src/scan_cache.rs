@@ -9,12 +9,11 @@ use std::{
     time::SystemTime,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 mod persistent;
 
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
     len: u64,
     modified: SystemTime,
     // A rename or same-size rewrite can preserve last-write time. Include the
@@ -25,7 +24,7 @@ struct Stamp {
 
 impl Stamp {
     #[cfg(unix)]
-    fn read(path: &Path) -> Option<Self> {
+    pub fn read(path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let info = fs::symlink_metadata(path).ok()?;
         if !info.is_file() {
@@ -40,7 +39,7 @@ impl Stamp {
     }
 
     #[cfg(windows)]
-    fn read(path: &Path) -> Option<Self> {
+    pub fn read(path: &Path) -> Option<Self> {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
             FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
@@ -91,22 +90,52 @@ impl Stamp {
         })
     }
     #[cfg(not(any(unix, windows)))]
-    fn read(_: &Path) -> Option<Self> {
+    pub fn read(_: &Path) -> Option<Self> {
         None
     }
 }
 
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FileFacts {
     stamp: Stamp,
     digest: String,
-    verified_header: Option<String>,
+    // Read v1 snapshots as misses until the live archive has been verified again.
+    #[serde(default)]
+    blocks: Option<BlockIndex>,
+}
+
+// ASAR block hashes are committed by the raw header. Keep a compact index
+// of verified packed spans, never a verdict about adjacent unpacked files.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BlockIndex {
+    header: String,
+    spans: Vec<(usize, usize, usize)>,
+}
+impl BlockIndex {
+    fn verified(archive: &ParsedAsar, header: String) -> Self {
+        let mut spans = Vec::<(usize, usize, usize)>::new();
+        for e in archive.entries() {
+            let Some(start) = e.offset else { continue };
+            let count = e.integrity.as_ref().map_or(0, |v| v.blocks.len());
+            if let Some((_, end, n)) = spans.last_mut() {
+                if *end == start {
+                    *end += e.size;
+                    *n += count;
+                    continue;
+                }
+            }
+            spans.push((start, start + e.size, count));
+        }
+        Self { header, spans }
+    }
+    fn matches(&self, archive: &ParsedAsar, header: &str) -> bool {
+        self.header == header && self.spans == Self::verified(archive, String::new()).spans
+    }
 }
 
 // Only cache successful, self-contained sidecar checks. A file list alone
 // cannot detect same-length edits, and directory mtimes miss nested writes.
-#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
-#[derive(PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct TreeStamp {
     header: String,
     blockmap: Option<(PathBuf, String)>,
@@ -177,12 +206,12 @@ pub struct ScanDigestCache {
     files: Mutex<HashMap<PathBuf, FileFacts>>,
     trees: Mutex<HashMap<PathBuf, (TreeStamp, String)>>,
     signed_trees: Mutex<HashMap<PathBuf, std::sync::Arc<SignedTree>>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     disk: persistent::Storage,
 }
 impl ScanDigestCache {
     fn mark_dirty(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         self.disk
             .dirty
             .store(true, std::sync::atomic::Ordering::Release);
@@ -282,7 +311,7 @@ impl ScanDigestCache {
                 FileFacts {
                     stamp: before,
                     digest: digest.clone(),
-                    verified_header: None,
+                    blocks: None,
                 },
             );
             self.mark_dirty();
@@ -298,7 +327,7 @@ impl ScanDigestCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(path)
-            .is_some_and(|f| f.stamp == stamp && f.verified_header.is_some())
+            .is_some_and(|f| f.stamp == stamp && f.blocks.is_some())
     }
 
     pub(crate) fn archive(&self, path: &Path) -> asar_core::Result<ParsedAsar> {
@@ -311,7 +340,12 @@ impl ScanDigestCache {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(path)
-                .is_some_and(|f| f.stamp == stamp && f.verified_header.as_ref() == Some(&header))
+                .is_some_and(|f| {
+                    f.stamp == stamp
+                        && f.blocks
+                            .as_ref()
+                            .is_some_and(|b| b.matches(&archive, &header))
+                })
             {
                 return Ok(archive);
             }
@@ -326,7 +360,7 @@ impl ScanDigestCache {
                     .get_mut(path)
                 {
                     if facts.stamp == stamp {
-                        facts.verified_header = Some(header);
+                        facts.blocks = Some(BlockIndex::verified(&archive, header));
                         self.mark_dirty();
                     }
                 }

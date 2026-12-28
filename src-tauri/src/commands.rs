@@ -183,7 +183,7 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
         let flavor = &self.connections.flavor;
         match app {
             TargetApp::Codex => {
-                installation_assets().is_some()
+                cfg!(all(windows, cca_codex_account_sidebar))
                     && portal::enabled_portal(flavor, PortalClient::Codex).is_some_and(|portal| {
                         portal.codex_in_process_sidebar
                             && portal.presentations.codex == Some(PortalPresentation::Sidebar)
@@ -196,48 +196,46 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
         }
     }
 
-    fn native_addon(&self) -> Option<&[u8]> {
-        #[cfg(all(windows, cca_codex_route_switch))]
-        {
-            Some(PORTAL_NATIVE)
-        }
-        #[cfg(not(all(windows, cca_codex_route_switch)))]
-        {
-            None
-        }
-    }
-
-    fn codex_assets(&self) -> Option<workbench::AccountSidebarAssets<'_>> {
-        installation_assets()
+    fn native_addon(
+        &self,
+        app: TargetApp,
+        path: &std::path::Path,
+    ) -> Result<Option<&'static [u8]>, WorkbenchError> {
+        portal_binary(&self.state, app.as_str(), path)
     }
 
     fn recovery_plugin(
         &self,
         app: TargetApp,
+        addon: Option<&'static [u8]>,
     ) -> Result<Option<workbench::compatibility::RecoveryPlugin>, WorkbenchError> {
         if !self.enabled(app) {
             return Ok(None);
         }
         #[cfg(not(any(cca_client_portal, test)))]
         {
+            let _ = addon;
             Ok(None)
         }
         #[cfg(any(cca_client_portal, test))]
         {
             use workbench::compatibility::RecoveryPlugin;
             match app {
-                TargetApp::Codex => Ok(installation_assets()
+                TargetApp::Codex => Ok(installation_assets(addon)
                     .zip(installation_policy(
                         &self.connections,
                         CodexAccountSidebarAction::Install,
+                        addon,
                     )?)
                     .map(|(assets, policy)| RecoveryPlugin::Codex(assets, Box::new(policy)))),
-                TargetApp::Claude => claude_portal_config(&self.connections)
+                TargetApp::Claude => claude_portal_config(&self.connections, addon)
                     .map(|config| Some(RecoveryPlugin::Claude(Box::new(config))))
                     .map_err(|error| WorkbenchError::new(error.code, error.message)),
-                TargetApp::Antigravity => antigravity_portal_config(&self.state, &self.connections)
-                    .map(|config| Some(RecoveryPlugin::Antigravity(Box::new(config))))
-                    .map_err(|error| WorkbenchError::new(error.code, error.message)),
+                TargetApp::Antigravity => {
+                    antigravity_portal_config(&self.state, &self.connections, addon)
+                        .map(|config| Some(RecoveryPlugin::Antigravity(Box::new(config))))
+                        .map_err(|error| WorkbenchError::new(error.code, error.message))
+                }
             }
         }
     }
@@ -251,7 +249,7 @@ impl workbench::compatibility::PluginHost for DesktopPlugins<'_> {
             .coordinator
             .check_plugin_target(app.as_str(), path)?;
         let plugin = self
-            .recovery_plugin(app)?
+            .recovery_plugin(app, self.native_addon(app, path)?)?
             .ok_or_else(|| WorkbenchError::precondition("未启用当前客户端的配置插件。"))?;
         install_portal_native(
             &self.state,
@@ -332,6 +330,7 @@ fn managed_model_endpoint(connections: &ConnectionIpcState) -> (Option<String>, 
 fn antigravity_portal_config(
     state: &AppState,
     connections: &ConnectionIpcState,
+    addon: Option<&'static [u8]>,
 ) -> IpcResult<workbench::AntigravityPortalConfig> {
     let flavor = &connections.flavor;
     let Some(portal) = portal::enabled_portal(flavor, PortalClient::Antigravity) else {
@@ -369,7 +368,7 @@ fn antigravity_portal_config(
             .to_string(),
         balance_endpoint_url,
         allow_route_switch: true,
-        balance_helper: pinned_balance_helper(connections)?,
+        balance_helper: pinned_balance_helper(connections, addon)?,
         badge_icon_data_url: portal
             .badge_icon_data_url
             .clone()
@@ -382,6 +381,7 @@ fn antigravity_portal_config(
 #[cfg(any(cca_client_portal, test))]
 fn claude_portal_config(
     connections: &ConnectionIpcState,
+    addon: Option<&'static [u8]>,
 ) -> IpcResult<workbench::ClaudePortalConfig> {
     let flavor = &connections.flavor;
     let Some(portal) = portal::enabled_portal(flavor, PortalClient::Claude) else {
@@ -407,7 +407,7 @@ fn claude_portal_config(
         allow_custom_endpoints: flavor.allow_custom_endpoints,
         website_url,
         allow_mode_relaunch: true,
-        balance_helper: pinned_balance_helper(connections)?,
+        balance_helper: pinned_balance_helper(connections, addon)?,
         badge_icon_data_url: portal
             .badge_icon_data_url
             .clone()
@@ -454,15 +454,16 @@ fn inspect_config_plugin_blocking(
         };
         let _selection = state.coordinator.hold_selection(app)?;
         state.coordinator.check_plugin_target(app, path)?;
+        let addon = portal_binary(&state, app, path)?;
         let inspect = |plugin: ExpectedPlugin<'_>| {
             #[cfg(all(windows, cca_codex_route_switch))]
             {
-                let addon = matches!(plugin,ExpectedPlugin::Codex(assets,_) if assets.route_switch.is_some())
-                    || pinned_balance_helper(&connections)?.is_some();
-                if addon
+                let required = matches!(plugin,ExpectedPlugin::Codex(assets,_) if assets.route_switch.is_some())
+                    || pinned_balance_helper(&connections, addon)?.is_some();
+                if required
                     && state
                         .coordinator
-                        .validate_portal_native(app, path, PORTAL_NATIVE)
+                        .validate_portal_native(app, path, addon.ok_or_else(portal::unavailable)?)
                         .is_err()
                 {
                     return Ok(workbench::ConfigPluginAction::Blocked);
@@ -474,16 +475,18 @@ fn inspect_config_plugin_blocking(
                 .map_err(IpcError::from)
         };
         match client {
-            PortalClient::Claude => {
-                inspect(ExpectedPlugin::Claude(&claude_portal_config(&connections)?))
-            }
+            PortalClient::Claude => inspect(ExpectedPlugin::Claude(&claude_portal_config(
+                &connections,
+                addon,
+            )?)),
             PortalClient::Antigravity => inspect(ExpectedPlugin::Antigravity(
-                &antigravity_portal_config(&state, &connections)?,
+                &antigravity_portal_config(&state, &connections, addon)?,
             )),
             PortalClient::Codex => {
-                let assets = installation_assets().ok_or_else(portal::unavailable)?;
-                let policy = installation_policy(&connections, CodexAccountSidebarAction::Install)?
-                    .ok_or_else(portal::unavailable)?;
+                let assets = installation_assets(addon).ok_or_else(portal::unavailable)?;
+                let policy =
+                    installation_policy(&connections, CodexAccountSidebarAction::Install, addon)?
+                        .ok_or_else(portal::unavailable)?;
                 inspect(ExpectedPlugin::Codex(assets, &policy))
             }
         }
@@ -592,7 +595,12 @@ pub fn preview_codex_account_sidebar(
     state
         .coordinator
         .check_plugin_target("codex", std::path::Path::new(&asar_path))?;
-    let policy = installation_policy(&connections, action)?;
+    let addon = if action == CodexAccountSidebarAction::Install {
+        portal_binary(&state, "codex", std::path::Path::new(&asar_path))?
+    } else {
+        None
+    };
+    let policy = installation_policy(&connections, action, addon)?;
     let receipt = reviews.start(&asar_path, action)?;
     let mut preview = state.coordinator.preview_codex_account_sidebar(
         &PathBuf::from(asar_path),
@@ -632,7 +640,12 @@ fn apply_checked_codex_sidebar(
 ) -> Result<TxJournal, WorkbenchError> {
     let _selection = state.coordinator.hold_selection("codex")?;
     state.coordinator.check_plugin_target("codex", asar)?;
-    let policy = installation_policy(connections, action)?;
+    let addon = if action == CodexAccountSidebarAction::Install {
+        portal_binary(state, "codex", asar)?
+    } else {
+        None
+    };
+    let policy = installation_policy(connections, action, addon)?;
     let digest = match manual {
         Some((reviews, confirmation)) => reviews.take(
             asar.to_str()
@@ -648,7 +661,7 @@ fn apply_checked_codex_sidebar(
         }
     };
     if let Some(policy) = policy.as_ref() {
-        let assets = installation_assets()
+        let assets = installation_assets(addon)
             .ok_or_else(|| WorkbenchError::precondition("未包含侧栏资源。"))?;
         install_portal_native(
             state,
@@ -662,7 +675,7 @@ fn apply_checked_codex_sidebar(
         asar,
         action,
         &digest,
-        policy.as_ref().zip(installation_assets()),
+        policy.as_ref().zip(installation_assets(addon)),
         state.process_probe.as_ref(),
     )
 }
@@ -974,6 +987,54 @@ pub fn clear_audit_logs(state: State<'_, AppState>) -> IpcResult<u64> {
 #[tauri::command(async)]
 pub fn check_app_processes(app: String) -> ProcessCheckReport {
     run_process_check(&app)
+}
+
+#[tauri::command(async)]
+pub fn review_linux_process_exit<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    app: String,
+    install_root: String,
+    ticket: Option<String>,
+    state: State<'_, AppState>,
+) -> IpcResult<Option<String>> {
+    require_import_window(&webview)?;
+    #[cfg(target_os = "linux")]
+    {
+        let _selected = state.coordinator.hold_selection(&app)?;
+        let root = state
+            .coordinator
+            .require_active_root(&app, std::path::Path::new(&install_root))?;
+        workbench::process_guard::review_linux_exit(&app, &root.path, ticket.as_deref())
+            .map_err(Into::into)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, install_root, ticket, state);
+        Err(WorkbenchError::precondition("此选项仅适用于 Linux 桌面。").into())
+    }
+}
+
+#[tauri::command]
+pub async fn configure_linux_vault<R: tauri::Runtime>(
+    action: String,
+    webview: tauri::Webview<R>,
+) -> IpcResult<String> {
+    require_import_window(&webview)?;
+    if !matches!(action.as_str(), "status" | "unlock" | "enableLocal") {
+        return Err(WorkbenchError::precondition("不支持的凭据库操作。").into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(move || workbench::configure_linux_store(&action))
+            .await
+            .map_err(|_| WorkbenchError::precondition("无法完成凭据库请求。"))?
+            .map_err(|e| WorkbenchError::from(e).into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = action;
+        Err(WorkbenchError::precondition("此选项仅适用于 Linux 桌面。").into())
+    }
 }
 
 #[tauri::command(async)]
@@ -2719,8 +2780,39 @@ pub fn prepare_claude_portable_copy(
         .map_err(Into::into)
 }
 
+fn portal_binary(
+    state: &AppState,
+    app: &str,
+    asar: &std::path::Path,
+) -> Result<Option<&'static [u8]>, WorkbenchError> {
+    #[cfg(all(windows, cca_codex_route_switch))]
+    {
+        state
+            .coordinator
+            .select_portal_native(
+                app,
+                asar,
+                include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/x86_64-pc-windows-msvc-codex_sidebar_native.dll"
+                )),
+                include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/aarch64-pc-windows-msvc-codex_sidebar_native.dll"
+                )),
+            )
+            .map(Some)
+    }
+    #[cfg(not(all(windows, cca_codex_route_switch)))]
+    {
+        let _ = (state, app, asar);
+        Ok(None)
+    }
+}
+
 pub(crate) fn pinned_balance_helper(
     connections: &ConnectionIpcState,
+    _addon: Option<&'static [u8]>,
 ) -> Result<Option<(String, String)>, WorkbenchError> {
     let needs_credential_reader =
         portal::enabled_portal(&connections.flavor, PortalClient::Antigravity).is_some();
@@ -2732,7 +2824,9 @@ pub(crate) fn pinned_balance_helper(
     {
         let shared = workbench::SharedStateRoot::default_persistent()
             .map_err(|_| WorkbenchError::precondition("无法定位插件目录。"))?;
-        let digest = workbench::sha256_hex(PORTAL_NATIVE);
+        let digest = workbench::sha256_hex(
+            _addon.ok_or_else(|| WorkbenchError::precondition("缺少与客户端匹配的原生模块。"))?,
+        );
         let file = shared
             .base_dir()
             .join("portal-native")
@@ -2751,9 +2845,6 @@ pub(crate) fn pinned_balance_helper(
     ))
 }
 
-#[cfg(all(windows, cca_codex_route_switch))]
-const PORTAL_NATIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/codex-sidebar-native.dll"));
-
 fn install_portal_native(
     state: &AppState,
     connections: &ConnectionIpcState,
@@ -2761,16 +2852,17 @@ fn install_portal_native(
     asar: &std::path::Path,
     expected: workbench::compatibility::ExpectedPlugin<'_>,
 ) -> Result<(), WorkbenchError> {
-    let Some((file, _)) = pinned_balance_helper(connections)? else {
+    let addon = portal_binary(state, app, asar)?;
+    let Some((file, _)) = pinned_balance_helper(connections, addon)? else {
         return Ok(());
     };
     #[cfg(all(windows, cca_codex_route_switch))]
     {
-        state
-            .coordinator
-            .validate_portal_native(app, asar, PORTAL_NATIVE)?;
+        let bytes =
+            addon.ok_or_else(|| WorkbenchError::precondition("缺少与客户端匹配的原生模块。"))?;
+        state.coordinator.validate_portal_native(app, asar, bytes)?;
         state.coordinator.preflight_config_plugin(asar, expected)?;
-        publish_portal_native(std::path::Path::new(&file), PORTAL_NATIVE)?;
+        publish_portal_native(std::path::Path::new(&file), bytes)?;
     }
     #[cfg(not(all(windows, cca_codex_route_switch)))]
     let _ = (state, app, asar, file, expected);
@@ -2908,7 +3000,8 @@ pub fn apply_antigravity_in_process_portal(
         state
             .coordinator
             .check_plugin_target("antigravity", std::path::Path::new(&asar_path))?;
-        let config = antigravity_portal_config(&state, &connections)?;
+        let addon = portal_binary(&state, "antigravity", std::path::Path::new(&asar_path))?;
+        let config = antigravity_portal_config(&state, &connections, addon)?;
         install_portal_native(
             &state,
             &connections,
@@ -2996,7 +3089,8 @@ pub fn apply_claude_in_process_portal(
         state
             .coordinator
             .check_plugin_target("claude", std::path::Path::new(&asar_path))?;
-        let config = claude_portal_config(&connections)?;
+        let addon = portal_binary(&state, "claude", std::path::Path::new(&asar_path))?;
+        let config = claude_portal_config(&connections, addon)?;
         install_portal_native(
             &state,
             &connections,
