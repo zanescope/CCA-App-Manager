@@ -10,7 +10,8 @@ mod json;
 
 pub(crate) use claude::{
     desktop_applied_entry_rel_path, desktop_gateway_matches, desktop_is_official,
-    displaced_gateway, interrupted_desktop_official, reselected_desktop_baseline, DormantGateway,
+    displaced_gateway, interrupted_desktop_official, observed_desktop_gateway,
+    reselected_desktop_baseline, DormantGateway,
 };
 pub(crate) use codex::{
     codex_live_route, is_official_auth, portal_config_identity, CodexRoute,
@@ -449,8 +450,12 @@ fn base_url_without_v1(url: &str) -> &str {
 mod tests;
 
 // Read-only recognition only. A control-shaped value is never metadata.
+fn timestamp_key(key: &str) -> bool {
+    matches!(key, "updatedAt" | "createdAt" | "updated_at" | "created_at")
+}
+
 fn host_timestamp(key: &str, text: Option<&str>, number: Option<u64>) -> bool {
-    matches!(key, "updatedAt" | "createdAt")
+    timestamp_key(key)
         && (number.is_some()
             || text
                 .is_some_and(|s| !s.is_empty() && s.len() <= 64 && !s.contains(char::is_control)))

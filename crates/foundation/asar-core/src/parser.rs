@@ -629,8 +629,14 @@ fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<Stri
     let physical = fs::canonicalize(&sidecar)?;
     walk(&physical, &physical, &mut files)?;
     if normalize {
-        let metadata =
-            |rel: &str| matches!(rel.rsplit('/').next(), Some(".DS_Store" | "Thumbs.db"));
+        let metadata = |rel: &str| {
+            let leaf = rel.rsplit('/').next().unwrap_or(rel);
+            [".DS_Store", "Thumbs.db"].iter().any(|expected| {
+                *expected == leaf
+                    || (cfg!(any(windows, target_os = "macos"))
+                        && leaf.eq_ignore_ascii_case(expected))
+            })
+        };
         if files.keys().any(|p| metadata(p)) {
             let header = open_header(asar_path)?;
             files.retain(|rel, (_, hash)| {
@@ -1342,4 +1348,29 @@ fn only_undeclared_desktop_metadata_is_ignored_in_unpacked_digest() {
         .verify_unpacked_sidecar(&declared)
         .is_err());
     fs::remove_dir_all(tmp).unwrap();
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn agy_review_case_variants_of_undeclared_metadata_do_not_invalidate_backups() {
+    let dir = std::env::temp_dir().join(format!(
+        "cca-noise-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let result = {
+        let p = dir.join("app.asar");
+        crate::fixture::AsarFixtureBuilder::new()
+            .with_package_version("fixture", "1")
+            .write_to_disk(&p)
+            .unwrap();
+        let side = unpacked_sidecar_dir(&p);
+        fs::create_dir_all(&side).unwrap();
+        fs::write(side.join("thumbs.db"), "metadata").unwrap();
+        fs::write(side.join(".ds_store"), "metadata").unwrap();
+        compute_unpacked_tree_digest(&p).unwrap()
+    };
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(result, None);
 }

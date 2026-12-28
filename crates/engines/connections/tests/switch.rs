@@ -3651,3 +3651,58 @@ fn pending_switch_waits_for_linked_archive_without_touching_credentials_or_histo
     assert_file(&f.home.join("config.toml"), CONFIG);
     assert_file(&f.home.join("auth.json"), AUTH);
 }
+
+#[test]
+fn agy_review_status_accepts_only_scalar_timestamps_without_granting_restore_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::ClaudeDesktop;
+    let p = profile();
+    let id = switch_with_entry(&e, &f.home, client, &p);
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let meta = f.home.join("configLibrary/_meta.json");
+    let original = json_file(&gateway);
+    let record = json_file(&meta);
+    for (gateway_time, meta_time) in [(true, false), (false, true), (true, true)] {
+        let mut data = original.clone();
+        let mut list = record.clone();
+        if gateway_time {
+            data["updatedAt"] = serde_json::json!(1740000000);
+        }
+        if meta_time {
+            list["entries"][0]["createdAt"] = serde_json::json!("2026-12-28T08:00:00Z");
+        }
+        let pair = [
+            (&gateway, serde_json::to_vec(&data).unwrap()),
+            (&meta, serde_json::to_vec(&list).unwrap()),
+        ];
+        for (file, bytes) in &pair {
+            fs::write(file, bytes).unwrap();
+        }
+        let status = e.status(&f.home, client).unwrap();
+        assert_eq!(status.slot, Some(Slot::Provider));
+        assert_eq!(status.active_model.as_deref(), Some(p.model.as_str()));
+        assert_eq!(
+            e.claude_session_revision(&f.home).unwrap().0,
+            Slot::Provider
+        );
+        assert!(e
+            .list_provider_profiles(&f.home, client)
+            .unwrap()
+            .iter()
+            .any(|row| row.id == id && row.is_active));
+        assert!(e.preview(&f.home, client, official()).is_err());
+        for (file, bytes) in &pair {
+            assert_eq!(&fs::read(file).unwrap(), bytes);
+        }
+    }
+    for field in ["proxy", "inferenceGatewayHeaders", "updatedAt"] {
+        let mut data = original.clone();
+        data[field] = serde_json::json!({"route":"changed"});
+        fs::write(&gateway, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(e.status(&f.home, client).unwrap().slot.is_none());
+        assert!(e.claude_session_revision(&f.home).is_err());
+    }
+}

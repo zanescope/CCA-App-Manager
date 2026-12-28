@@ -260,8 +260,8 @@ impl ConnectionEngine<'_> {
         }
         if let Some(saved) = saved {
             if matches!(
-                profiles::reselected_desktop_baseline(&live, &saved.official, &saved.applied),
-                Ok(Some(_))
+                profiles::observed_desktop_gateway(&live, &saved.applied),
+                Ok(true)
             ) {
                 return Ok(Some(Slot::Provider));
             }

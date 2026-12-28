@@ -321,6 +321,56 @@ pub(crate) fn desktop_gateway_matches(
     ))
 }
 
+fn omit_observed_timestamps(obj: &mut Object) {
+    obj.retain(|name, v| !super::host_timestamp(name, v.as_str(), v.as_u64()));
+}
+
+/// Status may ignore desktop-generated timestamps. Never pass normalized
+/// objects to the switch, restore or key replacement paths.
+pub(crate) fn observed_desktop_gateway(
+    live: &ProfileFiles,
+    applied: &ProfileFiles,
+) -> Result<bool, ProfileError> {
+    let settings = object(file(live, DESKTOP)?, DESKTOP)?;
+    let meta = object(file(live, META)?, META)?;
+    if !selected_profile_matches(&settings, &meta, applied, true)? {
+        return Ok(false);
+    }
+    let mut now = object(file(live, GATEWAY)?, GATEWAY)?;
+    let mut expected = object(file(applied, GATEWAY)?, GATEWAY)?;
+    omit_observed_timestamps(&mut now);
+    omit_observed_timestamps(&mut expected);
+    Ok(same_gateway(&now, &expected))
+}
+
+fn selected_profile_matches(
+    settings: &Object,
+    meta: &Object,
+    applied: &ProfileFiles,
+    observe: bool,
+) -> Result<bool, ProfileError> {
+    fn selected(meta: &Object, observe: bool) -> Result<Object, ProfileError> {
+        let mut records = entries(meta)?.into_iter().filter(managed);
+        let mut item = records
+            .next()
+            .and_then(|v| v.as_object().cloned())
+            .ok_or(ProfileError::Conflict(META))?;
+        if records.next().is_some() {
+            return Err(ProfileError::Conflict(META));
+        }
+        if observe {
+            omit_observed_timestamps(&mut item);
+        }
+        Ok(item)
+    }
+    Ok(
+        settings.get("deploymentMode").and_then(Value::as_str) == Some("3p")
+            && meta.get("appliedId").and_then(Value::as_str) == Some(ID)
+            && !has_desktop_third_party_keys(settings)
+            && selected(meta, observe)? == selected(&object(file(applied, META)?, META)?, observe)?,
+    )
+}
+
 /// Desktop can reselect the CCA entry itself and re-encode the gateway token
 /// while the workbench still records Official. Treat only that *active* entry
 /// like a running provider. Never accept a changed inactive file or reuse its
@@ -337,19 +387,12 @@ pub(crate) fn reselected_desktop_baseline(
     {
         return Ok(None);
     }
-    let records = entries(&meta)?;
-    let old_records = entries(&object(file(applied, META)?, META)?)?;
-    let mut ours = records.iter().filter(|entry| managed(entry));
-    let mut expected = old_records.iter().filter(|entry| managed(entry));
-    let record = ours.next().ok_or(ProfileError::Conflict(META))?;
-    if expected.next() != Some(record)
-        || ours.next().is_some()
-        || expected.next().is_some()
-        || has_desktop_third_party_keys(&settings)
+    if !selected_profile_matches(&settings, &meta, applied, false)?
         || !desktop_gateway_matches(live, applied)?
     {
         return Err(ProfileError::Conflict(GATEWAY));
     }
+    let records = entries(&meta)?;
     let old_meta = object(file(prior, META)?, META)?;
     settings.insert("deploymentMode".into(), "1p".into());
     if let Some(id) = old_meta

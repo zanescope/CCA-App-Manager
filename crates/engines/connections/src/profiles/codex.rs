@@ -84,11 +84,12 @@ fn gateway(item: &Item) -> Result<CodexGateway, ProfileError> {
 }
 
 fn host_metadata(k: &str, v: &Item) -> bool {
-    super::host_timestamp(
-        k,
-        v.as_str(),
-        v.as_integer().and_then(|n| u64::try_from(n).ok()),
-    )
+    (super::timestamp_key(k) && v.as_datetime().is_some())
+        || super::host_timestamp(
+            k,
+            v.as_str(),
+            v.as_integer().and_then(|n| u64::try_from(n).ok()),
+        )
 }
 
 fn read_gateway(item: &Item, recognize_metadata: bool) -> Result<CodexGateway, ProfileError> {
@@ -667,5 +668,35 @@ experimental_bearer_token = "test-only"
     ] {
         let data = doc(extra);
         assert!(codex_probe_route(Some(data.as_bytes())).unwrap().is_none());
+    }
+}
+
+#[test]
+fn agy_review_codex_native_toml_timestamps_are_readonly() {
+    for field in [
+        "created_at = 2026-12-25T15:01:02Z",
+        "updated_at = 1784000000",
+        "updatedAt = 2026-12-28T10:20:30+08:00",
+        "created_at = '2026-12-28'",
+    ] {
+        let bytes = format!(
+            r#"model_provider = "cca_managed"
+[model_providers.cca_managed]
+name = "Fixture"
+wire_api = "responses"
+base_url = "https://gateway.example.test/v1"
+requires_openai_auth = false
+experimental_bearer_token = "synthetic"
+{field}
+"#
+        )
+        .into_bytes();
+        assert!(
+            codex_probe_route(Some(&bytes)).unwrap().is_some(),
+            "{field}"
+        );
+        let live = ProfileFiles::from([(CONFIG.into(), Some(bytes.clone()))]);
+        assert!(codex_live_route(&live, true).unwrap().gateway.is_some());
+        assert!(gateway(&document(Some(&bytes)).unwrap()[PROVIDERS][CODEX_PROVIDER_ID]).is_err());
     }
 }
