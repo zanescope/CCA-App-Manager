@@ -599,6 +599,96 @@ fn commit_gate_denial_after_signing_closes_preparing_wal() {
         .is_empty());
 }
 #[test]
+fn signed_same_version_repack_refreshes_only_a_settled_baseline_and_keeps_one_predecessor() {
+    let b = Bundle::new();
+    let app = b.base.join("repack");
+    let audit = TestAuditSink::default();
+    let sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "sample".into(),
+    });
+    let lock = b
+        .shared
+        .try_acquire_lock(&app, "unlocked", "repack", "patch")
+        .unwrap();
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"translated".to_vec());
+    let apply = |target, id| {
+        execute_versioned_asar_patch(
+            &lock,
+            target,
+            &spec,
+            None,
+            &[],
+            id,
+            "unlocked",
+            "fixture",
+            &sig,
+            &audit,
+        )
+    };
+    let first = setup_synthetic_app(&app, "1.0", "first", &[1]);
+    let a = apply(&first, "repack-a").unwrap().backup_id;
+    let second = setup_synthetic_app(&app, "1.0", "second", &[2]);
+    let unsigned = MockSigVerifier(CodeSignatureStatus::UnsignedOrUnverified);
+    assert_eq!(
+        classify_install_baseline(&second, &lock.backups_dir(), &unsigned)
+            .unwrap()
+            .state,
+        InstallBaselineState::UnknownModified
+    );
+    assert_eq!(
+        classify_install_baseline(&second, &lock.backups_dir(), &sig)
+            .unwrap()
+            .state,
+        InstallBaselineState::VerifiedUpstreamUpgrade
+    );
+    let original = snapshot_dir_sha256(&app, false).unwrap();
+    for marker in [
+        "portable-staging.json",
+        "dir-publish.json",
+        "uninstall-tx.json",
+    ] {
+        let path = lock.install_state_dir().join(marker);
+        fs::write(&path, "{}").unwrap();
+        assert!(apply(&second, "repack-denied").is_err());
+        assert_eq!(
+            load_active_backup(&lock.backups_dir())
+                .unwrap()
+                .unwrap()
+                .backup_id,
+            a
+        );
+        fs::remove_file(&path).unwrap();
+    }
+    assert_eq!(snapshot_dir_sha256(&app, false).unwrap(), original);
+    let second_id = apply(&second, "repack-b").unwrap().backup_id;
+    assert_ne!(a, second_id);
+    let third = setup_synthetic_app(&app, "1.0", "third", &[3]);
+    let stock = snapshot_dir_sha256(&app, false).unwrap();
+    let third_id = apply(&third, "repack-c").unwrap().backup_id;
+    assert!(!lock.backups_dir().join(a).exists());
+    assert!(lock.backups_dir().join(second_id).exists());
+    assert_eq!(
+        load_active_backup(&lock.backups_dir())
+            .unwrap()
+            .unwrap()
+            .backup_id,
+        third_id
+    );
+    execute_versioned_restore(
+        &lock,
+        &third,
+        &[],
+        "repack-restore",
+        "unlocked",
+        &sig,
+        &audit,
+    )
+    .unwrap();
+    assert_eq!(snapshot_dir_sha256(&app, false).unwrap(), stock);
+}
+
+#[test]
 fn retention_protects_unresolved_work_and_retries_interrupted_audit() {
     let b = Bundle::new();
     let app = b.base.join("retention-app");

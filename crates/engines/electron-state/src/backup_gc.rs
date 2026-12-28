@@ -69,18 +69,10 @@ fn archives(
     Ok(archives)
 }
 
-/// Keeps the active set and the newest archive. Audit append and retirement of an older
-/// directory can be retried after interruption, including a partially removed trash tree.
-pub fn collect_archived_backups(lock: &TargetLockGuard, audit: &dyn AuditSink) -> Result<()> {
+/// An interrupted directory publication can still refer to the current
+/// pointer. Check before rotating it as well as before retiring archives.
+pub(crate) fn require_settled_backups(lock: &TargetLockGuard) -> Result<()> {
     let state = lock.install_state_dir();
-    let backups = lock.backups_dir();
-    reject_linked_members(state, &backups)?;
-    let Some(active) = load_active_backup(&backups)? else {
-        return Ok(());
-    };
-    if active.root_id != lock.root_id() || active.archived {
-        return Err(unsafe_state(&backups));
-    }
     if let Some(journal) = tx_engine::discover_pending_journals_readonly(state)?
         .into_iter()
         .next()
@@ -106,6 +98,22 @@ pub fn collect_archived_backups(lock: &TargetLockGuard, audit: &dyn AuditSink) -
             });
         }
     }
+    Ok(())
+}
+
+/// Keeps the active set and the newest archive. Audit append and retirement of an older
+/// directory can be retried after interruption, including a partially removed trash tree.
+pub fn collect_archived_backups(lock: &TargetLockGuard, audit: &dyn AuditSink) -> Result<()> {
+    let state = lock.install_state_dir();
+    let backups = lock.backups_dir();
+    reject_linked_members(state, &backups)?;
+    let Some(active) = load_active_backup(&backups)? else {
+        return Ok(());
+    };
+    if active.root_id != lock.root_id() || active.archived {
+        return Err(unsafe_state(&backups));
+    }
+    require_settled_backups(lock)?;
     crate::bundle_signing::recover_backup_expansion(lock)?;
     let intent = state.join("backup-gc.json");
     let trash = backups.join(".gc-trash");

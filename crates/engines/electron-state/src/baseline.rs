@@ -1212,10 +1212,9 @@ fn classify_baseline(
         let version_strictly_changed = app_version != "unknown"
             && bak.app_version != "unknown"
             && app_version != bak.app_version;
-        // A signed upstream replacement can move the framework into a new
-        // Versions/<build> directory. Never retarget a same-version restore.
-        let signed_replacement = version_strictly_changed
-            && !has_patch_markers
+        // Never retarget a same-version framework path on the strength of
+        // a directory rename alone.
+        let signed_replacement = !has_patch_markers
             && matches!(sig_status, CodeSignatureStatus::VerifiedOfficial { .. });
         let mut owned_bundle_paths = Vec::new();
         for bak_entry in &bak.files {
@@ -1223,7 +1222,10 @@ fn classify_baseline(
             if matches!(role_name, "info_plist" | "electron_framework")
                 || crate::bundle_signing::matches_signing_role(role_name, &bak_entry.relative_path)
             {
-                let path = if signed_replacement && role_name == "electron_framework" {
+                let path = if signed_replacement
+                    && version_strictly_changed
+                    && role_name == "electron_framework"
+                {
                     macos_framework_binary(&target.install_root)?.ok_or_else(|| {
                         InstallStateError::ValidationFailed(
                             "新版本缺少原有的应用框架，请等待更新完成。".into(),
@@ -1370,9 +1372,16 @@ fn classify_baseline(
             });
         }
 
-        // Version changed AND internally self-consistent AND no known patch markers:
-        // ONLY enters VerifiedUpstreamUpgrade when OS official signature verification PASSED!
-        if version_strictly_changed && !has_patch_markers {
+        // A same-version rebuild must be signed, internally consistent, and
+        // different from both the original and our last committed output.
+        let repack = signed_replacement && same_layout && bak.app_version == app_version;
+        if repack {
+            parsed_primary.verify_integrity()?;
+            if let Some(secondary) = &target.secondary_asar {
+                asar_core::open_header(secondary)?.verify_integrity()?;
+            }
+        }
+        if (version_strictly_changed || repack) && !has_patch_markers {
             return match &sig_status {
                 CodeSignatureStatus::VerifiedOfficial { publisher } => Ok(BaselineClassification {
                     state: InstallBaselineState::VerifiedUpstreamUpgrade,
@@ -1383,7 +1392,7 @@ fn classify_baseline(
                     current_header_hashes,
                     active_backup,
                     detail: format!(
-                        "检测到已通过官方签名验真（{publisher}）的上游版本升级，可封存旧基线并建立新官方基线。"
+                        "检测到已通过官方签名验真（{publisher}）的上游安装，允许封存旧基线并建立新官方基线。"
                     ),
                 }),
                 CodeSignatureStatus::UnsignedOrUnverified
@@ -1400,7 +1409,7 @@ fn classify_baseline(
             };
         }
 
-        // Same version or contains unrecognized changes -> UnknownModified!
+        // Unverified same-version changes and patch markers remain unknown.
         return Ok(BaselineClassification {
             state: InstallBaselineState::UnknownModified,
             app_version,
@@ -1500,6 +1509,7 @@ pub fn create_versioned_backup_set_with_bundle_sync(
 ) -> Result<BackupSetManifest> {
     let backups_dir = lock.backups_dir();
     tx_engine::validate_id(backup_id)?;
+    crate::backup_gc::require_settled_backups(lock)?;
     crate::bundle_signing::recover_backup_expansion(lock)?;
     verify_macos_bundle_headers(target, &classification.current_header_hashes)?;
     let bundle_targets = discover_macos_bundle_sync_targets(target, bundle_sync)?;
