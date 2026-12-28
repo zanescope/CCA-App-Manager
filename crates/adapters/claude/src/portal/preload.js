@@ -293,9 +293,9 @@
       const aria = (el.getAttribute("aria-label") || "").trim();
       const title = (el.getAttribute("title") || "").trim();
       const matchesLabel =
-        /^(?:Settings|设置|Account|账户|Profile|个人资料)$/i.test(txt) ||
-        /^(?:Settings|设置|Open settings|打开设置|Account|账户|Profile|个人资料)/i.test(aria) ||
-        /^(?:Settings|设置)/i.test(title);
+        /^(?:Settings|设置|設定|設置|Account|账户|帳戶|帳號|Profile|个人资料|個人資料)$/i.test(txt) ||
+        /^(?:Settings|设置|設定|設置|Open settings|打开设置|開啟設定|打開設置|Account|账户|帳戶|帳號|Profile|个人资料|個人資料)/i.test(aria) ||
+        /^(?:Settings|设置|設定|設置)/i.test(title);
       if (matchesLabel && (!labeledBest || rect.bottom > labeledBest.rect.bottom)) {
         labeledBest = { el, rect };
       }

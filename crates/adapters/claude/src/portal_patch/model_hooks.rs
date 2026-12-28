@@ -1,5 +1,6 @@
 //! Optional Windows Desktop bridge. Never install a partial set of hooks on an
 //! unfamiliar build. Each operation has an exact inverse for updates/removal.
+mod semantic;
 use super::{ClaudePortalConfig, ParsedAsar, Result};
 
 pub(super) fn enabled(config: &ClaudePortalConfig) -> bool {
@@ -54,12 +55,17 @@ const CLASSIC_HOOKS: &[(&str, &str)] = &[
 
 pub(super) struct ModelPlan {
     pub active: bool,
+    pub shadowed: bool,
     pub edits: Vec<(String, Vec<u8>)>,
 }
 
 // A fully patched host and an unsupported host can both need zero edits.
 // Keep the capability decision separate from the list of pending changes.
 pub(super) fn plan(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
+    crate::syntax::worker(|| plan_inner(parsed, install))
+}
+
+fn plan_inner(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
     let profiles = [("V1", HOOKS), ("V19", CLASSIC_HOOKS)].map(|(tag, hooks)| {
         hooks
             .iter()
@@ -74,29 +80,42 @@ pub(super) fn plan(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
     });
     let mut files = Vec::new();
     let mut counts = profiles.each_ref().map(|hooks| vec![0; hooks.len()]);
+    let mut sites = [0usize; semantic::SLOTS + 1];
     let mut complete = true;
+    let mut shadowed = false;
     for entry in parsed.entries() {
         let name = &entry.relative_path;
-        if !name.ends_with(".js")
-            || !(name.starts_with(".vite/build/index.chunk-")
-                || name == ".vite/build/managedConfigSchemas.js")
+        let Some(module) = name.strip_prefix(".vite/build/") else {
+            continue;
+        };
+        if module.contains('/')
+            || !module
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| matches!(ext, "js" | "mjs" | "cjs"))
         {
             continue;
         }
+        let legacy = name.starts_with(".vite/build/index.chunk-")
+            || name == ".vite/build/managedConfigSchemas.js";
         if entry.is_symlink || entry.unpacked {
-            complete = false;
+            complete &= !legacy;
             continue;
         }
         let Ok(src) = parsed.read_entry_utf8(name) else {
-            complete = false;
+            complete &= !legacy;
             continue;
         };
-        let tagged = src.contains("CCA_MODEL_HOOK_");
-        if !install && !tagged && !src.contains(BRIDGE) && !src.contains("ccaPause:") {
+        let managed =
+            src.contains("CCA_MODEL_HOOK_") || src.contains(BRIDGE) || src.contains("ccaPause:");
+        if !install && !managed {
             continue;
         }
-        let mut clean = src.clone();
-        if tagged || src.contains(BRIDGE) || src.contains("ccaPause:") {
+        let mut clean = if managed {
+            semantic::clean(&src)?
+        } else {
+            src.clone()
+        };
+        if managed {
             for (a, _, current) in profiles.iter().flatten() {
                 clean = clean.replace(current, a);
             }
@@ -110,34 +129,39 @@ pub(super) fn plan(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
                 ));
             }
         }
-        let mut relevant = src != clean;
         let mut positions = Vec::new();
-        for (hooks, totals) in profiles.iter().zip(&mut counts) {
-            for (k, (a, _, _)) in hooks.iter().enumerate() {
-                if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") {
-                    for (offset, _) in clean.match_indices(a) {
-                        totals[k] += 1;
-                        relevant = true;
-                        positions.push(offset);
+        if install && legacy {
+            for (hooks, totals) in profiles.iter().zip(&mut counts) {
+                for (k, (a, _, _)) in hooks.iter().enumerate() {
+                    if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") {
+                        for (offset, _) in clean.match_indices(a) {
+                            totals[k] += 1;
+                            positions.push(offset);
+                        }
                     }
                 }
             }
         }
-        // A new bundle can retain the old snippets in diagnostics or
-        // comments. A textual hit alone must never enable credential routing.
-        if install && complete && !positions.is_empty() {
+        let mut edits = Vec::new();
+        if install && (!positions.is_empty() || semantic::candidate(&clean)) {
             let arena = oxc_allocator::Allocator::default();
-            complete = super::parsed_js(&arena, &clean).is_some_and(|script| {
-                positions.iter().all(|&offset| {
+            if let Some(script) = crate::syntax::script(&arena, &clean) {
+                complete &= positions.iter().all(|&offset| {
                     script
                         .tokens
                         .binary_search_by_key(&offset, |t| t.start() as usize)
                         .is_ok()
-                })
-            });
+                });
+                edits = semantic::sites(&clean, &script);
+                for site in &edits {
+                    sites[site.slot] += 1
+                }
+            } else {
+                complete = false;
+            }
         }
-        if relevant {
-            files.push((name.clone(), src, clean));
+        if !edits.is_empty() || !positions.is_empty() || clean != src {
+            files.push((name.clone(), src, clean, edits, legacy));
         }
     }
     let mut matched = profiles
@@ -148,23 +172,67 @@ pub(super) fn plan(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
         .next()
         .filter(|_| matched.next().is_none())
         .map(|p| p.0);
-    let mut result = Vec::new();
-    for (name, src, mut next) in files {
-        if let Some(hooks) = selected {
-            for (a, _, b) in hooks {
-                if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") && next.contains(a)
-                {
-                    next = next.replace(a, b);
-                }
-            }
+    // The title CLI takes precedence in the modern bridge. Its dedicated
+    // connection test must continue using the native primary identity.
+    if sites[semantic::TITLE] == 0 {
+        sites[semantic::TITLE] = sites[semantic::SELF_TEST];
+    } else {
+        for (_, _, _, edits, _) in &mut files {
+            edits.retain(|site| site.slot != semantic::SELF_TEST);
         }
+    }
+    let dynamic =
+        selected.is_none() && complete && sites[..semantic::SLOTS].iter().all(|&n| n == 1);
+    let mut active = selected.is_some() || dynamic;
+    let mut next_files = Vec::new();
+    if active {
+        for (name, _, clean, edits, legacy) in &files {
+            let next = if let Some(hooks) = selected {
+                let mut text = clean.clone();
+                if *legacy {
+                    for (a, _, b) in hooks {
+                        if schema_anchor(a) == name.ends_with("managedConfigSchemas.js")
+                            && text.contains(a)
+                        {
+                            text = text.replace(a, b);
+                        }
+                    }
+                }
+                text
+            } else if edits.is_empty() {
+                clean.clone()
+            } else if let Some(text) = semantic::patch(clean, edits) {
+                text
+            } else {
+                active = false;
+                break;
+            };
+            if next != *clean && crate::syntax::bytecode(parsed, name) {
+                shadowed = true;
+                active = false;
+                break;
+            }
+            next_files.push(next);
+        }
+    }
+    let mut result = Vec::new();
+    let mut computed = next_files.into_iter();
+    for (name, src, clean, _, _) in files {
+        let next = if active {
+            computed
+                .next()
+                .ok_or_else(|| crate::ClaudeError::InvalidPack("模型桥接计划不完整。".into()))?
+        } else {
+            clean
+        };
         if next != src {
             result.push((name, next.into_bytes()));
         }
     }
     Ok(ModelPlan {
-        active: selected.is_some(),
+        active,
         edits: result,
+        shadowed,
     })
 }
 
@@ -175,6 +243,111 @@ mod tests {
 
     fn changes(parsed: &ParsedAsar, install: bool) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(plan(parsed, install)?.edits)
+    }
+
+    #[test]
+    fn renamed_semantic_groups_are_atomic_reversible_and_bytecode_aware() {
+        let modules = [
+            (
+                ".vite/build/main-Future.js",
+                r#"
+            async function dispatch(config, saved, current){
+                let mode = config.permissionModeProvisional ? saved?.permissionMode ?? state ?? types.Mode.Default : state;
+                if(mode===types.Mode.Auto && (test() || flags.byCopyAlone)){}
+                const result=spawn({prompt:a?convert(value,ctx,()=>current?.initGen!==expected):value,options:flags});
+                const uuidDenyRule = guard; let x=go({prompt:p,options:opts}); x.noteHooks();
+                const behindLauncher = started; const y=send({prompt:q, options:options}); if(hostGone) return;
+            }
+            function probe(catalog){if(catalog?.length){for(let key of ['haiku','sonnet','opus']){const matches=catalog.filter(row=>row.name.toLowerCase().includes(key))}}}
+            async function asset(url){try {let type=types[path.default.extname(filename)];return send(type?new Response(await(0,fs.readFile)(filename),{headers:{'Content-Type':type}}):null)}catch{}return url.startsWith('/assets/')}
+            function picker(profile){return groups.map(key=>({id:key,models:makeRows(profile,key),...key==='cowork'&&profile.offersAutoModel}))}
+            async function cli(){const value=await invoke(file,['-p','.','--model',model,'--tools',''],{env:vars,cwd:dir,timeoutMs:ms,paidBy:user,proxyTargetHost:proxy})}
+            function settings(profile,target){let result=build(profile,target),id=target.thirdParty||target.managesProviderRouting?null:find(profile.authentication.forceLoginOrgUUID)}
+            function list(profile,target){if(!target.thirdParty)return;let output=new Map;for(let row of profile.models?.list??[]){row.maxEffort}}
+            class Service{
+                async discover(){let reason=this.discoveryOffReason();this.models?.discoveryEnabled;this.provider.credentialSource;}
+                start(){this.sessionModelSettings=new Settings({...this.commonDeps,inFlightStartsHasStartInFlight:guard})}
+                async change(session,req){let next=this.resolveModel(req,'set_model',session);if(next===void 0)return;await this.applyModelChange(prev,next,marker?.codeMarker===!0,marker?.ownAsk===!0)}
+            }"#,
+            ),
+            (
+                ".vite/build/schema-future.mjs",
+                r#"
+            function check(provider,name){if(provider===void 0||matcher.test(name.toLowerCase()))return{ok:!0};switch(provider){case'anthropic':case'anthropicAws':case'anthropicGoogleCloud':return false}}
+            function validate(provider,name){if(test.test(name.trim().toLowerCase()))return{ok:!1,why:'tier_alias'};if(!check(provider))return valid(name)&&!invalid(name)?{ok:!1,why:'not_anthropic'}:{ok:!0,unverified:!1}}"#,
+            ),
+        ];
+        let files = modules
+            .map(|(path, source)| (path.to_owned(), source.as_bytes().to_vec()))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let parse = |files: &BTreeMap<String, Vec<u8>>| {
+            let mut builder = asar_core::fixture::AsarFixtureBuilder::new();
+            for (name, bytes) in files {
+                builder.add_file(name, bytes.clone());
+            }
+            asar_core::parse_asar_bytes(builder.build_bytes().unwrap().0).unwrap()
+        };
+        let mut installed = files.clone();
+        let result = plan(&parse(&files), true).unwrap();
+        assert!(result.active);
+        installed.extend(result.edits);
+        let body = std::str::from_utf8(&installed[modules[0].0]).unwrap();
+        assert!(
+            body.contains("settings(profile,target)")
+                && body.contains("model:model")
+                && body.contains("switching(this.deps,session,prev,next)")
+        );
+        assert!(changes(&parse(&installed), true).unwrap().is_empty());
+        installed.extend(changes(&parse(&installed), false).unwrap());
+        assert_eq!(installed, files);
+        for replacement in [
+            "// fake\n",
+            "/* this.sessionModelSettings= */",
+            "this.other=",
+        ] {
+            let mut mixed = files.clone();
+            mixed.insert(
+                modules[0].0.into(),
+                modules[0]
+                    .1
+                    .replace("this.sessionModelSettings=", replacement)
+                    .into_bytes(),
+            );
+            assert!(!plan(&parse(&mixed), true).unwrap().active);
+        }
+        // The title CLI and native credential self-test coexist. Only the
+        // title generator inherits the selected model route in this host.
+        let title = r#"async function title(){
+            host.tag(vars,owner.tagLabels);
+            let {code:rc,stdout:out,apiErrorStatus:status,timedOut:timed}=await run(cli,
+              args(titleModel,prefs.flagSettings,flags),{env:vars,cwd:prefs.hostDir,stdin:input,timeoutMs:ms})
+        }"#;
+        let title_path = ".vite/build/title-Future.js".to_owned();
+        let mut modern = files.clone();
+        modern.insert(title_path.clone(), title.as_bytes().to_vec());
+        let mut paired = modern.clone();
+        let plan_modern = plan(&parse(&modern), true).unwrap();
+        assert!(plan_modern.active);
+        paired.extend(plan_modern.edits);
+        assert!(!std::str::from_utf8(&paired[modules[0].0])
+            .unwrap()
+            .contains("model:model"));
+        assert!(std::str::from_utf8(&paired[&title_path])
+            .unwrap()
+            .contains("model:titleModel"));
+        assert!(changes(&parse(&paired), true).unwrap().is_empty());
+        paired.extend(changes(&parse(&paired), false).unwrap());
+        assert_eq!(paired, modern);
+        modern.insert(
+            ".vite/build/title-Other.js".into(),
+            title.as_bytes().to_vec(),
+        );
+        assert!(!plan(&parse(&modern), true).unwrap().active);
+        let mut shadowed = files;
+        shadowed.insert(".vite/build/main-Future.jsc".into(), vec![0xff]);
+        let result = plan(&parse(&shadowed), true).unwrap();
+        assert!(!result.active && result.edits.is_empty());
     }
 
     #[test]

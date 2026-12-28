@@ -130,6 +130,7 @@ pub struct ClaudePortalPatchPlan {
     pub report: ClaudePortalSurfaceReport,
     pub already_up_to_date: bool,
     pub touched_entries: Vec<String>,
+    pub analysis_degradations: Vec<String>,
 }
 
 fn validate_https_website_url(raw: &str) -> Result<String> {
@@ -303,9 +304,72 @@ fn patch_launcher(source: &str) -> Result<String> {
     Ok(out)
 }
 
+const VIEW_PATHS: [&str; 3] = [
+    CLAUDE_MAIN_VIEW_PRELOAD,
+    ".vite/build/mainView.cjs",
+    ".vite/build/mainView.mjs",
+];
+
+fn view_entry(parsed: &ParsedAsar) -> Result<&'static str> {
+    unique(VIEW_PATHS.into_iter().filter(|name| embedded(parsed, name)))
+        .ok_or_else(|| ClaudeError::InvalidPack("无法唯一识别 Claude mainView 预加载入口。".into()))
+}
+
+fn module_preload(parsed: &ParsedAsar, path: &str, source: &str) -> bool {
+    if path.ends_with(".mjs") {
+        return true;
+    }
+    if path.ends_with(".cjs") {
+        return false;
+    }
+    for filename in [
+        ".vite/build/package.json",
+        ".vite/package.json",
+        "package.json",
+    ] {
+        if let Ok(data) = parsed.read_entry_utf8(filename) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&data) {
+                if doc["type"] == "module" {
+                    return true;
+                }
+                if doc["type"] == "commonjs" {
+                    return false;
+                }
+            }
+            break;
+        }
+    }
+    parsed_js(&oxc_allocator::Allocator::default(), source)
+        .is_some_and(|p| p.program.source_type.is_module())
+}
+
 fn patch_preload(source: &str, config: Option<&ClaudePortalConfig>) -> Result<String> {
+    inject_preload(source, config, false)
+}
+
+fn preload_for(
+    parsed: &ParsedAsar,
+    view: &str,
+    source: &str,
+    config: Option<&ClaudePortalConfig>,
+) -> Result<String> {
+    if module_preload(parsed, view, source) {
+        inject_preload(source, config, true)
+    } else {
+        patch_preload(source, config)
+    }
+}
+
+fn inject_preload(
+    source: &str,
+    config: Option<&ClaudePortalConfig>,
+    module: bool,
+) -> Result<String> {
     let clean = strip_claude_portal_from_preload(source)?;
-    if !portal_compat::valid_preload(&clean, true) {
+    if !portal_compat::valid_preload(&clean, true)
+        && !parsed_js(&oxc_allocator::Allocator::default(), &clean)
+            .is_some_and(|js| crate::syntax::imported_bridge(&clean, &js))
+    {
         return Err(ClaudeError::InvalidPack(
             "mainView.js 缺少 contextBridge 入口特征。".into(),
         ));
@@ -320,14 +384,36 @@ fn patch_preload(source: &str, config: Option<&ClaudePortalConfig>) -> Result<St
         )
     });
     let preload = preload.as_deref().unwrap_or(PORTAL_PRELOAD_JS);
-    let block = PORTAL_MARKER.wrap(
-        &format!("{PORTAL_WIDGET_JS}\n{preload}"),
-        adapter_shared::Edges::Leading,
-    );
+    let injected = if module {
+        if clean.contains("__ccaClaudeElectron") {
+            return Err(ClaudeError::InvalidPack(
+                "Claude ESM 预加载标识冲突。".into(),
+            ));
+        }
+        let cjs = r#"const electron = typeof require === "function" ? (() => { try { return require("electron"); } catch { return null; } })() : null;"#;
+        if preload.matches(cjs).count() != 1 {
+            return Err(ClaudeError::InvalidPack(
+                "Claude ESM 预加载模板异常。".into(),
+            ));
+        }
+        let esm = preload.replacen(cjs, "const electron = __ccaClaudeElectron;", 1);
+        format!("import * as __ccaClaudeElectron from \"electron\";\n{PORTAL_WIDGET_JS}\n{esm}")
+    } else {
+        format!("{PORTAL_WIDGET_JS}\n{preload}")
+    };
+    let block = PORTAL_MARKER.wrap(&injected, adapter_shared::Edges::Leading);
     Ok(format!("{clean}{block}"))
 }
 
 fn portal_entries(parsed: &ParsedAsar) -> Result<(String, String)> {
+    let preload = view_entry(parsed)?;
+    if crate::syntax::bytecode(parsed, preload)
+        || crate::syntax::bytecode(parsed, CLAUDE_LAUNCHER_ENTRY)
+    {
+        return Err(ClaudeError::InvalidPack(
+            "Claude 门户核心入口已由字节码接管。".into(),
+        ));
+    }
     let read = |path: &str| {
         if !embedded(parsed, path) {
             return Err(ClaudeError::InvalidPack(format!("归档缺少内嵌入口 {path}")));
@@ -336,10 +422,7 @@ fn portal_entries(parsed: &ParsedAsar) -> Result<(String, String)> {
             .read_entry_utf8(path)
             .map_err(|_| ClaudeError::InvalidPack(format!("无法读取 {path}")))
     };
-    Ok((
-        read(CLAUDE_LAUNCHER_ENTRY)?,
-        read(CLAUDE_MAIN_VIEW_PRELOAD)?,
-    ))
+    Ok((read(CLAUDE_LAUNCHER_ENTRY)?, read(preload)?))
 }
 
 /// Preflight the same mandatory launch and renderer surfaces as the planner.
@@ -373,7 +456,7 @@ fn probe_archive(
         && parsed.entry(CLAUDE_PORTAL_MAIN_MODULE_ENTRY).is_none()
         && parsed.entry(CLAUDE_PORTAL_CONFIG_ENTRY).is_none()
     {
-        patch_preload(&preload, None)?;
+        preload_for(parsed, view_entry(parsed)?, &preload, None)?;
         return Ok(PluginProbe::default());
     }
     if !embedded(parsed, CLAUDE_PORTAL_MAIN_MODULE_ENTRY)
@@ -390,7 +473,7 @@ fn probe_archive(
     }
     let config: ClaudePortalConfig = serde_json::from_slice(&config).map_err(|_| damaged())?;
     validate_config(&config).map_err(|_| damaged())?;
-    let next_preload = patch_preload(&preload, Some(&config))?;
+    let next_preload = preload_for(parsed, view_entry(parsed)?, &preload, Some(&config))?;
     if main.is_empty() || main == MAIN_STUB || !launcher.contains("./cca-claude-portal-main.cjs") {
         return Err(damaged());
     }
@@ -412,7 +495,7 @@ fn probe_archive(
 pub fn inspect_claude_portal_surfaces(parsed: &ParsedAsar) -> Result<ClaudePortalSurfaceReport> {
     let (launcher, preload) = portal_entries(parsed)?;
     patch_launcher(&launcher)?;
-    patch_preload(&preload, None)?;
+    preload_for(parsed, view_entry(parsed)?, &preload, None)?;
     Ok(surface_report(parsed, &launcher, &preload))
 }
 
@@ -451,7 +534,9 @@ fn surface_report(parsed: &ParsedAsar, launcher: &str, preload: &str) -> ClaudeP
 
     ClaudePortalSurfaceReport {
         launcher_entry: CLAUDE_LAUNCHER_ENTRY.into(),
-        main_view_preload: CLAUDE_MAIN_VIEW_PRELOAD.into(),
+        main_view_preload: view_entry(parsed)
+            .unwrap_or(CLAUDE_MAIN_VIEW_PRELOAD)
+            .into(),
         main_process_chunk,
         has_tray_anchor,
         has_app_menu_anchor,
@@ -519,7 +604,8 @@ fn plan_claude_portal_with(
     let parsed = open()?;
     let (launcher_orig, preload_orig) = portal_entries(&parsed)?;
     let launcher_next = patch_launcher(&launcher_orig)?;
-    let preload_next = patch_preload(&preload_orig, Some(&validated))?;
+    let view = view_entry(&parsed)?;
+    let preload_next = preload_for(&parsed, view, &preload_orig, Some(&validated))?;
     let report = surface_report(&parsed, &launcher_orig, &preload_orig);
 
     let config_bytes = serde_json::to_vec_pretty(&validated)
@@ -541,6 +627,16 @@ fn plan_claude_portal_with(
     };
 
     let hooks = model_hooks::plan(&parsed, model_hooks::enabled(&validated))?;
+    let analysis_degradations = if model_hooks::enabled(&validated) && !hooks.active {
+        vec![if hooks.shadowed {
+            "model_hooks:bytecode"
+        } else {
+            "model_hooks:incomplete"
+        }
+        .into()]
+    } else {
+        Vec::new()
+    };
     let main = portal_main(&hooks);
     let already_up_to_date = hooks.edits.is_empty()
         && launcher_next == launcher_orig
@@ -551,7 +647,7 @@ fn plan_claude_portal_with(
     let mut spec = AsarPatchSpec::for_archive(&parsed);
     if !already_up_to_date {
         spec.replace_output(CLAUDE_LAUNCHER_ENTRY, launcher_next.into_bytes(), sink)?;
-        spec.replace_output(CLAUDE_MAIN_VIEW_PRELOAD, preload_next.into_bytes(), sink)?;
+        spec.replace_output(view, preload_next.into_bytes(), sink)?;
 
         let main_mod_payload = sink(main.to_vec())?;
         if main_mod_exists {
@@ -574,7 +670,7 @@ fn plan_claude_portal_with(
 
     let mut touched_entries = vec![
         CLAUDE_LAUNCHER_ENTRY.into(),
-        CLAUDE_MAIN_VIEW_PRELOAD.into(),
+        view.into(),
         CLAUDE_PORTAL_MAIN_MODULE_ENTRY.into(),
         CLAUDE_PORTAL_CONFIG_ENTRY.into(),
     ];
@@ -587,6 +683,7 @@ fn plan_claude_portal_with(
         report,
         already_up_to_date,
         touched_entries,
+        analysis_degradations,
     })
 }
 
@@ -604,10 +701,12 @@ pub fn inspect_claude_portal_in_archive(parsed: &asar_core::ParsedAsar) -> Resul
     if has_launcher_sentinel {
         return Ok(true);
     }
-    let has_preload_sentinel = parsed
-        .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
-        .map(|s| s.contains(CCA_CLAUDE_PORTAL_BEGIN))
-        .unwrap_or(false);
+    let has_preload_sentinel = VIEW_PATHS.iter().any(|view| {
+        parsed
+            .read_entry_utf8(view)
+            .map(|s| s.contains(CCA_CLAUDE_PORTAL_BEGIN))
+            .unwrap_or(false)
+    });
     Ok(has_preload_sentinel)
 }
 
@@ -618,9 +717,10 @@ pub fn plan_claude_portal_strip_file(
     sink: &ReplacementSink<'_>,
 ) -> Result<ClaudePortalPatchPlan> {
     let parsed = asar_core::open_header(asar_path)?;
+    let view = view_entry(&parsed)?;
     let report = inspect_claude_portal_surfaces(&parsed).unwrap_or(ClaudePortalSurfaceReport {
         launcher_entry: CLAUDE_LAUNCHER_ENTRY.into(),
-        main_view_preload: CLAUDE_MAIN_VIEW_PRELOAD.into(),
+        main_view_preload: view.into(),
         main_process_chunk: String::new(),
         has_tray_anchor: false,
         has_app_menu_anchor: false,
@@ -631,7 +731,7 @@ pub fn plan_claude_portal_strip_file(
         .read_entry_utf8(CLAUDE_LAUNCHER_ENTRY)
         .map_err(|_| ClaudeError::InvalidPack("无法读取 launcher.js".into()))?;
     let preload_orig = parsed
-        .read_entry_utf8(CLAUDE_MAIN_VIEW_PRELOAD)
+        .read_entry_utf8(view)
         .map_err(|_| ClaudeError::InvalidPack("无法读取 mainView.js".into()))?;
 
     let launcher_next = strip_claude_portal_from_launcher(&launcher_orig)?;
@@ -670,8 +770,8 @@ pub fn plan_claude_portal_strip_file(
         touched.push(CLAUDE_LAUNCHER_ENTRY.into());
     }
     if preload_next != preload_orig {
-        spec.replace_output(CLAUDE_MAIN_VIEW_PRELOAD, preload_next.into_bytes(), sink)?;
-        touched.push(CLAUDE_MAIN_VIEW_PRELOAD.into());
+        spec.replace_output(view, preload_next.into_bytes(), sink)?;
+        touched.push(view.into());
     }
     if main_mod_exists && !main_mod_is_stub {
         spec.replace_output(CLAUDE_PORTAL_MAIN_MODULE_ENTRY, MAIN_STUB.to_vec(), sink)?;
@@ -687,6 +787,7 @@ pub fn plan_claude_portal_strip_file(
         report,
         already_up_to_date,
         touched_entries: touched,
+        analysis_degradations: Vec::new(),
     })
 }
 

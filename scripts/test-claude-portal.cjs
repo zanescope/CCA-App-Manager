@@ -539,6 +539,19 @@ test("Claude managed picker discovers once, isolates group edits and switches id
   assert.ok(patched.toString().includes('!se.models.some(row=>row.section==="main")'));
   assert.equal(next.pickerAsset(file,patched),patched);
   assert.equal(next.pickerAsset("/assets/v1/unknown.js",bundled),bundled);
+  for(const [catalog,selected,flag] of [["ie","me","J"],["oe","ge","X"],["ne","de","K"]]){
+    const source=bundled.toString().replace("se?.",catalog+"?.").replace("ye",selected).replace("!Z","!"+flag);
+    const renamed=Buffer.from(source);
+    const entry="/assets/v2/c00f01ac9-future.js";
+    const adapted=next.pickerAsset(entry,renamed);
+    assert.ok(adapted.toString().includes("!"+catalog+'.models.some(row=>row.section==="main")'));
+    assert.ok(adapted.toString().includes('filter(e=>e.section==="main")'));
+    assert.equal(next.pickerAsset(entry,adapted),adapted);
+    for(const decoy of ["/*"+source+"*/","'"+source+"'",source.replace("e.section","x.section")]){
+      const unsupported=Buffer.from(decoy);
+      assert.equal(next.pickerAsset(entry,unsupported),unsupported);
+    }
+  }
   const duplicate = Buffer.concat([bundled,bundled]);
   assert.equal(next.pickerAsset(file,duplicate),duplicate);
   const env = {ANTHROPIC_BASE_URL:host,ANTHROPIC_AUTH_TOKEN:"primary"};
@@ -551,6 +564,10 @@ test("Claude managed picker discovers once, isolates group edits and switches id
       `behavesAs:${wrap}(${string}().trim().refine((e=>!${check}.test(e))).transform((e=>e||void 0)).optional().catch(void 0),{label:${label}({defaultMessage:"Claude model behind this ID",id:"label"}),mono:!0,placeholder:${label}({defaultMessage:"claude-sonnet-5",id:"example"})})`;
     for (const [shape,schema,expected] of [
       ["19.9903.1",field("L","S","H","Tx"),"claude-sonnet-5"],
+      ["new field example",field("W","StringField","Translate","deny").replace("claude-sonnet-5","claude-opus-9-1"),"claude-opus-9-1"],
+      ["referenced enum", 'const kinds = ["claude-sonnet-8-1", "claude-opus-9-3"];const options={behavesAs:z.enum(kinds)}',"claude-opus-9-3"],
+      ["fake declaration in a comment", '/*behavesAs:z.enum(["claude-opus-99"])*/ ',undefined],
+      ["non-literal declaration", 'behavesAs:z.enum(["claude-opus-9",...unknown])',undefined],
       ["20.3155.1",field("F","x","B","Qy"),"claude-sonnet-5"],
       ["JSON enum",'{"behavesAs":{"enum":["claude-sonnet-4-6","claude-sonnet-4-7"]}}',"claude-sonnet-4-7"],
       ["unknown field with unrelated example",'behavesAs:custom(),'+field("F","x","B","Qy").replace("behavesAs","alias"),undefined],
@@ -2477,4 +2494,18 @@ test("Claude installs the footer without accessing native menu or window classes
   const result = portal.installClaudePortalMain(electron, { force: true, config: { brandName: "Fixture" } });
   assert.equal(result.installed, true);
   assert.equal(typeof inspect().handlers.get("cca-claude-portal:get-state"), "function");
+});
+
+test("Claude footer recognizes traditional Chinese account actions outside an identified rail", () => {
+  const file = path.join(__dirname, "../crates/adapters/claude/src/portal/preload.js");
+  const source = fs.readFileSync(file,"utf8");
+  const body = source.slice(source.indexOf("function findClaudeSidebarAnchor("),source.indexOf("function renderState("));
+  const resolve = new Function("document","window","isSignInView",body+"\nreturn findClaudeSidebarAnchor;");
+  const rect={left:8,top:680,bottom:716,height:36};
+  const helpers={isElementVisible:()=>true,resolveSidebarBounds:()=>({}),measureLabelEnd:()=>0};
+  for(const label of ["設定","帳戶","個人資料","帳號","開啟設定"]){
+    const el={textContent:label, getBoundingClientRect:()=>rect,getAttribute:key=>key==="aria-label"?label:""};
+    const find=resolve({querySelector:()=>null,querySelectorAll:q=>q==="nav, aside"?[]:[el]},{innerHeight:720},()=>false);
+    assert.equal(find(helpers)?.button,el,label);
+  }
 });

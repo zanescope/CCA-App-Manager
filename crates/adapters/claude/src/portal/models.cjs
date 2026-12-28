@@ -21,19 +21,32 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   const published = new WeakMap();
   const keyId = key => require("node:crypto").createHash("sha256").update(key).digest("hex");
   const usesHandbackOverride = route => family(route?.model.name) === "gpt";
+  // Keep the schema as data. Mask comments, template literals and quoted
+  // descriptions so example code inside them cannot declare capabilities.
+  if (typeof schema === "string") {
+    schema=schema.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60/g,
+      token => token.startsWith("/") ? " " : /^["'][\w.-]*["']$/.test(token) ? token : '""');
+  }
   function schemaBase() {
-    // Inspect the field, independent of the Desktop version. Prefer declared
-    // aliases. For free text, accept only the known example on behavesAs
-    // itself, never a gateway ID or a placeholder from another field.
-    if (typeof schema !== "string") return;
-    const names=[];
-    let declarations=0;
-    for (const [,list] of schema.matchAll(/\bbehavesAs["']?\s*:\s*(?:[\w$.]+\.enum\(\s*|\{\s*["']?enum["']?\s*:\s*)\[([^\]]{1,4096})\]/g)) {
-      if (++declarations>1) return;
-      for (const [,name] of list.matchAll(/["'](claude-(?:sonnet|opus|haiku|fable)-\d+(?:[.-]\d+)?)["']/g)) names.push(name);
+    if (typeof schema !== "string" || [...schema.matchAll(/\bbehavesAs["']?\s*:/g)].length!==1) return;
+    const model = /^claude-(?:sonnet|opus|haiku|fable)-\d+(?:[.-]\d+)?$/;
+    const field=schema.match(/\bbehavesAs["']?\s*:\s*[\w$]+\(\s*[\w$]+\(\)\.trim\(\)[^{}]{0,240},\s*\{label:[\w$]+\(\{[^{}]{0,180}\}\),mono:!0,placeholder:[\w$]+\(\{defaultMessage:["']([^"']{1,100})["']/);
+    if (field) return model.test(field[1]) ? field[1] : undefined;
+    const declaration=schema.match(/\bbehavesAs["']?\s*:\s*(?:[\w$.]+\.enum\(\s*|\{\s*["']?enum["']?\s*:\s*)(\[[^\]]{1,4096}\]|[\w$]+)\s*(?=[,)}])/);
+    if (!declaration) return;
+    let values=declaration[1];
+    if (!values.startsWith("[")) {
+      const refs=[...schema.matchAll(/\bconst\s+([\w$]+)\s*=\s*(\[[^\]]{1,4096}\])\s*(?=[;,])/g)]
+        .filter(match=>match[1]===values);
+      if (refs.length!==1) return;
+      values=refs[0][2];
     }
-    const fields = [...schema.matchAll(/\bbehavesAs:[\w$]+\([\w$]+\(\)\.trim\(\)[^{}]{0,240},\{label:[\w$]+\(\{[^{}]{0,180}\}\),mono:!0,placeholder:[\w$]+\(\{defaultMessage:"([^"]{1,100})"/g)];
-    if (fields.length) return !declarations && fields.length===1 && fields[0][1]==="claude-sonnet-5" ? fields[0][1] : undefined;
+    const names=[];
+    for (const value of values.slice(1,-1).replace(/,\s*$/,"").split(",")) {
+      const literal=value.trim().match(/^(["'])([\w.-]+)\1$/);
+      if (!literal) return;
+      if (model.test(literal[2])) names.push(literal[2]);
+    }
     if (!names.length) return;
     const version = id => id.match(/\d+/g).map(Number);
     return names.sort((a,b)=>{
@@ -336,13 +349,31 @@ const __ccaCreateClaudeModels = ({root,profile,matchesPrimary,storage,request,mo
   // the current model. Keep the native submenu, including search and keyboard
   // navigation. Only adapt the known bundled 3P picker, never remote content.
   function pickerAsset(name, bytes) {
-    if (!Buffer.isBuffer(bytes) || !/^\/assets\/v1\/c41507aab-[\w-]+\.js$/.test(name) || !profile()) return bytes;
+    if (!Buffer.isBuffer(bytes) || bytes.length>2*1024*1024 ||
+        !/^\/assets\/v\d+\/c[a-f\d]{8}-[\w-]+\.js$/.test(name) || !profile()) return bytes;
     const source = bytes.toString("utf8");
-    const count = 'se?.models.filter(e=>e.section==="main"||e.section==="overflow"&&!Z)';
-    const current = 'a.section==="overflow"&&i.id===ye&&!e?.unsupported';
-    if (source.split(count).length!==2 || source.split(current).length!==2) return bytes;
-    return Buffer.from(source.replace(count,'se?.models.filter(e=>e.section==="main")')
-      .replace(current,current+'&&!se.models.some(row=>row.section==="main")'));
+    if (!source.includes(".section") || !source.includes("overflow") || !source.includes(".models.filter(")) return bytes;
+    // Preserve code positions. Do not edit a bundled example, comment or
+    // template, even if its text is identical to the active picker.
+    const code=source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60/g,
+      token=>token==='"main"' || token==='"overflow"' ? token : " ".repeat(token.length));
+    const filters=[...code.matchAll(/(?<![\w$.])([$\w]+)\?\.models\.filter\(([$\w]+)=>\2\.section==="main"\|\|\2\.section==="overflow"&&![$\w]+\)/g)];
+    const promotions=[...code.matchAll(/(?<![\w$.])[$\w]+\.section==="overflow"&&[$\w]+\.id===[$\w]+&&![$\w]+\?\.unsupported\b/g)];
+    if (filters.length!==1 || promotions.length!==1) return bytes;
+    const filter=filters[0], promote=promotions[0], catalog=filter[1];
+    if (Math.abs(filter.index-promote.index)>4096 || [filter,promote].some(hit=>
+      code.indexOf(hit[0])!==code.lastIndexOf(hit[0]))) return bytes;
+    const bindings=[...code.matchAll(/\bcdsCatalog:([$\w]+),entryFor:/g)];
+    if (bindings.length && (bindings.length!==1 || bindings[0][1]!==catalog)) return bytes;
+    const edits=[
+      [filter,filter[0].split("||")[0]+")"],
+      [promote,promote[0]+"&&!"+catalog+'.models.some(row=>row.section==="main")'],
+    ];
+    let out=source;
+    for (const [hit,replacement] of edits.sort((a,b)=>b[0].index-a[0].index)) {
+      out=out.slice(0,hit.index)+replacement+out.slice(hit.index+hit[0].length);
+    }
+    return Buffer.from(out);
   }
   return {discover,allows,options,switching,groups,settings,picker,probeModels,pickerAsset,manualDefault};
 };

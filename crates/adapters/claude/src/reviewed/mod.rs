@@ -1,171 +1,429 @@
-//! Direct display literals in Claude Desktop 19.9903.1 whose enclosing
-//! modules also expose structural values. Keep the generic graph conservative.
-// SPDX-License-Identifier: AGPL-3.0-only
+//! Approved display surfaces, keyed by their co-occurring object fields.
+//! No offset, module basename or archive version authorizes a replacement.
 use super::{ClaudeError, JsonCatalogTarget, Result};
 use asar_core::ParsedAsar;
-use std::collections::BTreeMap;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
+use oxc_parser::{Parser, Token};
+use oxc_span::SourceType;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
-const APP: &str = "85c7ed7770a4ccd6fe24ce6f4daffc78106717f267ad9fd986f5862fa4162201";
-const ION: &str = "1677f0f5732ab8b874d5631f8e207e721f4c9b6ccc7e194fa963851dc42fb86a";
-// A subsequent CCA operation can promote a previously localized 19.9903.1
-// to the active backup. All 12 app and 17 ion modules in this pair were
-// compared byte-for-byte with the original archives. Keep the whole-file gate.
-const APP_CCA: &str = "a9cda915640555594a487a41ec711950c17102e1cf0800e617c729fbd49ecb09";
-const ION_CCA: &str = "5760eb3c524f9b7aded6eb7d82561c45af7386e7f5f50af18f0ce4e68722f681";
+type Rule = (&'static str, &'static str, usize);
+type Groups = [Vec<Vec<Rule>>; 2];
+static GROUPS: LazyLock<Groups> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("groups.json")).expect("reviewed label groups")
+});
+static MESSAGES: LazyLock<BTreeMap<&str, String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("messages.json")).expect("reviewed gated messages")
+});
+const DISPLAY: &str = "/*CCA_CLAUDE_REVIEWED_V1*/";
+const GATED: &str = "/*CCA_CLAUDE_GATED_V1*/";
 
-// Offsets are UTF-8 byte positions at the opening quote of the exact English
-// literal. Only these reviewed sites may bypass whole-module protection.
-type Sites<'a> = BTreeMap<&'a str, Vec<(usize, &'a str)>>;
-
-pub(super) struct VerifiedSites<'a> {
-    archive: &'a ParsedAsar,
-    secondary: bool,
-    digest: String,
-    sites: Sites<'static>,
+#[derive(Clone)]
+struct Edit {
+    start: usize,
+    end: usize,
+    value: String,
 }
 
-fn verify(archive: &ParsedAsar, secondary: bool) -> Result<Option<VerifiedSites<'_>>> {
-    let (accepted, raw) = if secondary {
-        ([ION, ION_CCA], include_str!("ion.json"))
-    } else {
-        ([APP, APP_CCA], include_str!("app.json"))
-    };
-    let sites: Sites =
-        serde_json::from_str(raw).map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
-    if !sites.keys().all(|name| archive.entry(name).is_some()) {
-        return Ok(None);
-    }
-    let digest = archive.archive_sha256()?;
-    if !accepted.contains(&digest.as_str()) {
-        return Ok(None);
-    }
-    Ok(Some(VerifiedSites {
-        archive,
-        secondary,
-        digest,
-        sites,
-    }))
-}
-
-// The two whole-archive checks use independent handles. Never reuse an analysis
-// cache key as an archive digest, even if every JS entry was a cache hit.
-pub(super) fn verify_pair<'a>(
-    primary: &'a ParsedAsar,
-    secondary: Option<&'a ParsedAsar>,
-) -> Result<(Option<VerifiedSites<'a>>, Option<VerifiedSites<'a>>)> {
-    let Some(secondary) = secondary else {
-        return Ok((verify(primary, false)?, None));
-    };
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new().spawn_scoped(scope, || verify(secondary, true));
-        let app = verify(primary, false)?;
-        let ion = match worker {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|e| std::panic::resume_unwind(e)),
-            Err(_) => verify(secondary, true),
-        };
-        Ok((app, ion?))
+fn replace(token: &Token, text: &str) -> Result<Edit> {
+    Ok(Edit {
+        start: token.start() as usize,
+        end: token.end() as usize,
+        value: serde_json::to_string(text).map_err(|e| ClaudeError::InvalidPack(e.to_string()))?,
     })
 }
 
+struct Script<'a> {
+    source: &'a str,
+    tokens: &'a [Token],
+}
+impl<'a> Script<'a> {
+    fn at(&self, index: usize) -> &'a str {
+        self.tokens
+            .get(index)
+            .map_or("", |t| t.span().source_text(self.source))
+    }
+    fn sibling(&self, index: usize, evidence: &str) -> bool {
+        // Parse the complete enclosing literal. Neither a neighboring dialog
+        // nor a nested object can provide a missing field of this one.
+        let mut depth = 0;
+        let Some(left) = (index.saturating_sub(2048)..index).rev().find(|&i| {
+            match self.at(i) {
+                "}" => depth += 1,
+                "{" if depth == 0 => return true,
+                "{" => depth -= 1,
+                _ => {}
+            }
+            false
+        }) else {
+            return false;
+        };
+        let Some(right) = (index + 1..(index + 2048).min(self.tokens.len())).find(|&i| {
+            match self.at(i) {
+                "{" => depth += 1,
+                "}" if depth == 0 => return true,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            false
+        }) else {
+            return false;
+        };
+        let start = self.tokens[left].start() as usize;
+        let raw = &self.source[start..self.tokens[right].end() as usize];
+        let arena = Allocator::default();
+        let Ok(Expression::ObjectExpression(object)) =
+            Parser::new(&arena, raw, SourceType::mjs()).parse_expression()
+        else {
+            return false;
+        };
+        let mut owns = false;
+        let mut companion = false;
+        for item in &object.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = item {
+                if property.key.is_computed() {
+                    continue;
+                }
+                owns |= matches!(&property.value,Expression::StringLiteral(s) if s.span.start as usize+start==self.tokens[index].start() as usize);
+                companion |= property
+                    .key
+                    .static_name()
+                    .as_ref()
+                    .and_then(|name| name.as_str())
+                    == Some(evidence);
+            }
+        }
+        owns && companion
+    }
+    fn supports(&self, field: &str, label: &str, i: usize, single: bool) -> bool {
+        if i < 3 {
+            return false;
+        }
+        if field == "trace" {
+            return matches!(self.at(i - 2), r#""performance""# | r#""rendering""#)
+                && self.at(i - 3) == "("
+                && self.at(i - 1) == ","
+                && self.at(i + 1) == ")";
+        }
+        if field == "curated" {
+            return self.at(i - 1) == "="
+                && self.at(i + 1) == ","
+                && self.at(i + 3) == "="
+                && self.at(i + 4) == "[";
+        }
+        if self.at(i - 1) != ":"
+            || self.at(i - 2).trim_matches(['\'', '"']) != field
+            || !matches!(self.at(i - 3), "{" | ",")
+            || !matches!(self.at(i + 1), "," | "}")
+        {
+            return false;
+        }
+        if single {
+            // A single common label is insufficient. Require the sibling
+            // property which identifies that dialog, accelerator or button.
+            let evidence = match label {
+                "Choose a Claude data folder" => "properties",
+                "Full Screen" => "accelerator",
+                "Toggle coordinator mode" => "tooltip",
+                "Allowed sites" => "description",
+                "Open in Slack" => "href",
+                "Sharing opens here." => "data-testid",
+                _ => "message",
+            };
+            if !self.sibling(i, evidence) {
+                return false;
+            }
+        }
+        // Require a static data property with a literal value. This rejects
+        // dynamic keys, methods, spreads and expression tails.
+        let fragment = format!("{{{}:{}}}", self.at(i - 2), self.at(i));
+        let arena = Allocator::default();
+        let Ok(Expression::ObjectExpression(object)) =
+            Parser::new(&arena, &fragment, SourceType::mjs()).parse_expression()
+        else {
+            return false;
+        };
+        matches!(object.properties.as_slice(),[ObjectPropertyKind::ObjectProperty(p)]
+            if !p.key.is_computed() && matches!(&p.value,Expression::StringLiteral(value) if value.value.as_str()==Some(label)))
+    }
+
+    fn display(
+        &self,
+        rules: &[Rule],
+        dictionary: &BTreeMap<String, String>,
+    ) -> Result<Option<Vec<Edit>>> {
+        let mut edits = Vec::new();
+        for &(field, english, required) in rules {
+            let mut count = 0;
+            for (index, token) in self.tokens.iter().enumerate() {
+                let raw = self.at(index);
+                if raw.len() != english.len() + 2
+                    || !raw.starts_with(['"', '\''])
+                    || raw.get(1..raw.len() - 1) != Some(english)
+                    || !self.supports(field, english, index, rules.len() == 1)
+                {
+                    continue;
+                }
+                count += 1;
+                if let Some(value) = dictionary.get(english).filter(|value| {
+                    *value != english && i18n_pack::message_compatible(english, value)
+                }) {
+                    edits.push(replace(token, value)?);
+                }
+            }
+            if count != required {
+                return Ok(None);
+            }
+        }
+        Ok(Some(edits))
+    }
+
+    fn gated(&self, catalog: &BTreeMap<String, String>) -> Result<Option<Vec<Edit>>> {
+        let feature = |word: &str| {
+            self.tokens
+                .iter()
+                .any(|t| t.span().source_text(self.source) == word)
+        };
+        if !["gatedMessagesFor", "messages", "gates"]
+            .iter()
+            .all(|word| feature(word))
+        {
+            return Ok(None);
+        }
+        let mut edits = Vec::new();
+        let mut ids = BTreeSet::new();
+        for (i, start) in self.tokens.iter().enumerate() {
+            if self.at(i) != "{"
+                || !(self.at(i + 1).starts_with("\"secret:")
+                    || self.at(i + 1).starts_with("'secret:"))
+            {
+                continue;
+            }
+            let Some(stop) = (i + 1..self.tokens.len()).find(|&k| matches!(self.at(k), "}" | "{"))
+            else {
+                continue;
+            };
+            if self.at(stop) != "}" {
+                continue;
+            }
+            let offset = start.start() as usize;
+            let raw = &self.source[offset..self.tokens[stop].end() as usize];
+            let arena = Allocator::default();
+            let Ok(Expression::ObjectExpression(map)) =
+                Parser::new(&arena, raw, SourceType::mjs()).parse_expression()
+            else {
+                continue;
+            };
+            for property in &map.properties {
+                let ObjectPropertyKind::ObjectProperty(pair) = property else {
+                    continue;
+                };
+                let (PropertyKey::StaticStringLiteral(key), Expression::StringLiteral(literal)) =
+                    (&pair.key, &pair.value)
+                else {
+                    continue;
+                };
+                let Some(id) = key.value.as_str().filter(|id| id.starts_with("secret:")) else {
+                    continue;
+                };
+                let (Some(english), Some(value)) = (MESSAGES.get(id), catalog.get(id)) else {
+                    continue;
+                };
+                let old = literal.span.source_text(raw);
+                if old.get(1..old.len() - 1) != Some(english.as_str())
+                    || value == english
+                    || !i18n_pack::message_compatible(english, value)
+                {
+                    continue;
+                }
+                if !ids.insert(id.to_owned()) {
+                    return Ok(None);
+                }
+                edits.push(Edit {
+                    start: offset + literal.span.start as usize,
+                    end: offset + literal.span.end as usize,
+                    value: serde_json::to_string(value)
+                        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?,
+                });
+            }
+        }
+        Ok((!edits.is_empty()).then_some(edits))
+    }
+}
+
 pub(super) fn apply(
-    verified: Option<VerifiedSites<'_>>,
+    archive: &ParsedAsar,
+    secondary: bool,
     dictionary: &BTreeMap<String, String>,
     catalog: &BTreeMap<String, String>,
     target: &mut JsonCatalogTarget<'_>,
 ) -> Result<()> {
-    let Some(VerifiedSites {
-        archive,
-        secondary,
-        digest,
-        sites,
-    }) = verified
-    else {
-        return Ok(());
-    };
-    if !secondary {
-        apply_gated_messages(archive, &digest, catalog, target)?;
+    let groups = &GROUPS[usize::from(secondary)];
+    let mut candidates: BTreeMap<usize, Vec<(&str, Vec<Edit>)>> = BTreeMap::new();
+    let gated = groups.len();
+    for entry in archive.entries() {
+        let name = entry.relative_path.as_str();
+        if entry.unpacked
+            || entry.is_symlink
+            || entry.size > 32 * 1024 * 1024
+            || target.spec.replacements.contains_key(name)
+            || !(name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs"))
+            || !(if secondary {
+                name.starts_with("assets/")
+            } else {
+                name.starts_with(".vite/")
+            })
+        {
+            continue;
+        }
+        let Ok(source) = archive.read_entry_utf8(name) else {
+            continue;
+        };
+        if source.contains(DISPLAY) || source.contains(GATED) {
+            continue;
+        }
+        let secrets =
+            !secondary && source.contains("gatedMessagesFor") && source.contains("secret:");
+        let possible = groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.iter().all(|(_, text, _)| source.contains(text)))
+            .collect::<Vec<_>>();
+        if !secrets && possible.is_empty() {
+            continue;
+        }
+        let arena = Allocator::default();
+        let Some(parsed) = crate::syntax::script(&arena, &source) else {
+            continue;
+        };
+        let script = Script {
+            source: &source,
+            tokens: &parsed.tokens,
+        };
+        if secrets {
+            if let Some(edits) = script.gated(catalog)? {
+                candidates.entry(gated).or_default().push((name, edits));
+            }
+        }
+        for (index, group) in possible {
+            if let Some(edits) = script.display(group, dictionary)? {
+                if !edits.is_empty() {
+                    candidates.entry(index).or_default().push((name, edits));
+                }
+            }
+        }
     }
-    for (name, labels) in sites {
-        // Never apply original offsets to the result of another edit.
-        if target.spec.replacements.contains_key(name) {
+    let mut selected: BTreeMap<&str, (Vec<Edit>, BTreeSet<&str>)> = BTreeMap::new();
+    for (index, mut matches) in candidates {
+        if matches.len() != 1 {
+            target
+                .diagnostics
+                .push(format!("reviewed:{index}:ambiguous"));
+            continue;
+        }
+        let (name, edits) = matches.pop().expect("unique candidate");
+        if crate::syntax::bytecode(archive, name) {
+            target
+                .diagnostics
+                .push(format!("reviewed:{index}:bytecode"));
+            continue;
+        }
+        let (replacements, tags) = selected.entry(name).or_default();
+        replacements.extend(edits);
+        tags.insert(if index == gated { GATED } else { DISPLAY });
+    }
+    if !selected.is_empty() {
+        target.spec.source_archive_sha256 = Some(archive.archive_sha256()?);
+    }
+    for (name, (mut edits, tags)) in selected {
+        edits.sort_by_key(|e| e.start);
+        if edits.windows(2).any(|w| w[0].end > w[1].start) {
+            target.diagnostics.push("reviewed:overlap".into());
             continue;
         }
         let mut source = archive.read_entry_utf8(name)?;
-        let mut changed = 0;
-        for (offset, english) in labels.into_iter().rev() {
-            let Some(value) = dictionary.get(english) else {
-                continue;
-            };
-            let end = offset + english.len() + 2;
-            if source.get(offset..end) != Some(format!("\"{english}\"").as_str()) {
-                return Err(ClaudeError::InvalidPack(format!(
-                    "Claude label {name}@{offset}"
-                )));
-            }
-            if value != english && i18n_pack::message_compatible(english, value) {
-                let encoded = serde_json::to_string(value)
-                    .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
-                source.replace_range(offset..end, &encoded);
-                changed += 1;
-            }
+        for edit in edits.iter().rev() {
+            source.replace_range(edit.start..edit.end, &edit.value);
         }
-        if changed > 0 {
-            target.spec.source_archive_sha256 = Some(digest.clone());
-            target
-                .spec
-                .replace_output(name, source.into_bytes(), target.sink)?;
-            target.patched_entries.push(name.into());
-            target.stats.replaced_count += changed;
+        for tag in tags {
+            source.push('\n');
+            source.push_str(tag);
         }
+        if crate::syntax::script(&Allocator::default(), &source).is_none() {
+            target.diagnostics.push("reviewed:syntax".into());
+            continue;
+        }
+        target
+            .spec
+            .replace_output(name, source.into_bytes(), target.sink)?;
+        target.patched_entries.push(name.into());
+        target.stats.replaced_count += edits.len();
     }
     Ok(())
 }
 
-// gatedMessagesFor serves a separate English fallback for locales without a
-// specific chunk. Its short IDs are independent of the frontend's long IDs.
-// Only touch reviewed UI values, never prompts, gates or the locale resolver.
-fn apply_gated_messages(
-    archive: &ParsedAsar,
-    digest: &str,
-    catalog: &BTreeMap<String, String>,
-    target: &mut JsonCatalogTarget<'_>,
-) -> Result<()> {
-    const FILE: &str = ".vite/build/index.chunk-K_OoaTDe.js";
-    let sites: Vec<(usize, &str, String)> = serde_json::from_str(include_str!("gated.json"))
-        .map_err(|e| ClaudeError::InvalidPack(e.to_string()))?;
-    if target.spec.replacements.contains_key(FILE) {
-        return Ok(());
+#[cfg(test)]
+#[test]
+fn every_pre_semantic_reviewed_site_still_has_an_explicit_surface() {
+    for (index, raw) in [include_str!("app.json"), include_str!("ion.json")]
+        .into_iter()
+        .enumerate()
+    {
+        let old: BTreeMap<&str, Vec<(usize, &str)>> = serde_json::from_str(raw).unwrap();
+        let mut previous = old
+            .into_values()
+            .flatten()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        let mut current = GROUPS[index]
+            .iter()
+            .flatten()
+            .flat_map(|(_, text, n)| std::iter::repeat_n(*text, *n))
+            .collect::<Vec<_>>();
+        previous.sort();
+        current.sort();
+        assert_eq!(previous, current);
     }
-    let mut source = archive.read_entry_utf8(FILE)?;
-    let mut changed = 0;
-    for (offset, key, english) in sites.into_iter().rev() {
-        let Some(text) = catalog.get(key) else {
-            continue;
+    let old: Vec<(usize, &str, String)> = serde_json::from_str(include_str!("gated.json")).unwrap();
+    let mapped: BTreeMap<_, _> = old.into_iter().map(|(_, k, v)| (k, v)).collect();
+    assert_eq!(&mapped, &*MESSAGES);
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_objects_are_not_dialog_evidence() {
+    for (source, count) in [
+        (
+            r#"const adjacent=[{title:"File Access Request"},{message:"unrelated"}];"#,
+            false,
+        ),
+        (
+            r#"show({title:"File Access Request",nested:{message:"unrelated"}});"#,
+            false,
+        ),
+        (
+            r#"show({message:format(name),title:"File Access Request"});"#,
+            true,
+        ),
+    ] {
+        let arena = Allocator::default();
+        let parsed = crate::syntax::script(&arena, source).unwrap();
+        let script = Script {
+            source,
+            tokens: &parsed.tokens,
         };
-        if text == &english || !i18n_pack::message_compatible(&english, text) {
-            continue;
-        }
-        // Match the original JS spelling, including its \\x and \\u escapes.
-        let original = format!("\"{key}\":\"{english}\"");
-        let invalid = || ClaudeError::InvalidPack(format!("Claude message {key}@{offset}"));
-        let end = offset + original.len();
-        if source.get(offset..end) != Some(original.as_str()) {
-            return Err(invalid());
-        }
-        let start = end - english.len() - 2;
-        let encoded = serde_json::to_string(text).map_err(|_| invalid())?;
-        source.replace_range(start..end, &encoded);
-        changed += 1;
+        let dictionary = BTreeMap::from([("File Access Request".into(), "文件访问请求".into())]);
+        assert_eq!(
+            script
+                .display(&[("title", "File Access Request", 1)], &dictionary)
+                .unwrap()
+                .is_some(),
+            count,
+            "{source}"
+        );
     }
-    if changed > 0 {
-        target.spec.source_archive_sha256 = Some(digest.into());
-        target
-            .spec
-            .replace_output(FILE, source.into_bytes(), target.sink)?;
-        target.patched_entries.push(FILE.into());
-        target.stats.replaced_count += changed;
-    }
-    Ok(())
 }

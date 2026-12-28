@@ -1,0 +1,34 @@
+[
+  [
+    [["title","File Access Request",1]],
+    [["title","Cowork workspace disk full",2]],
+    [["title","Choose a Claude data folder",1]],
+    [["label","App & system info",1],["label","Deployment mode",1],["label","OS build and updates",1],["label","MCP servers",1],["label","Plugin marketplaces",1],["label","Organization sharing endpoint",1],["label","History import",1],["label","Inference provider status",1],["label","Model and effort selection",1],["label","Skill scans",1],["label","Scheduled tasks",1],["label","Network reachability",1],["label","Auto-update status",1],["label","Main process log",1],["label","Main process log (other profile)",1],["label","Main view log",1],["label","MCP log",1],["label","MCP server logs",1],["label","Setup window log",1],["label","Cowork VM log",1],["label","Cowork VM service log",1],["label","Cowork VM guest log",1],["label","Cowork EDR integration",1],["label","Claude Code diagnostics log",1],["label","Built-in MCP incidents",1],["label","Crashes and errors",1],["label","Crash report list",1]],
+    [["label","Auto-archive after PR merge or close",1],["label","Archive inactive sessions",1],["label","Branch prefix",1],["label","Permission request notifications",1],["label","Question notifications",1],["label","Task complete notifications",1],["label","Connect new sessions to Remote Control",1],["label","Output style",1]],
+    [["label","Draw attention on notifications",1],["label","Notification sound",1],["label","Keep computer awake while Claude works",1],["label","Keep awake on battery power",1],["label","Prompt suggestions",1],["trace","Record Performance Trace",1],["trace","Record Rendering Trace (rolling)",1],["label","Write Main Process Heap Snapshot",1],["label","Record Memory Trace (auto-stop)",1],["title","Copy file to Claude",1],["label","Start Cowork VM",1],["label","Show Debug Window",1],["label","Hide Debug Window",1],["label","Stop Cowork VM",1],["title","Headers helper failed",1],["title","OAuth not applicable",1],["title","Claude.ai sign-in required",1],["title","Secure storage unavailable",1],["title","Timed out listing tools",1],["title","Not in managed configuration",1],["title","Nothing to test",1],["title","Managed configuration unreadable",1],["title","Blocked address",1],["title","Account not confirmed",1],["label","Paste and Match Style",1],["label","Find Next",1],["label","Find Previous",1],["label","Zoom In (numpad)",1],["label","Zoom Out (numpad)",1],["label","Actual Size (numpad)",1],["label","Open Application Menu",1]],
+    [["title","Folder access for a scheduled task",1],["title","Trusted folder",1],["title","Connected folder moved",1]],
+    [["title","Allow access to your folder",1]],
+    [["title","Folder access request",1]],
+    [["label","Full Screen",1]],
+    [["title","Open this site to sign in?",1],["title","Apply settings from your organization?",1]]
+  ],
+  [
+    [["aria-label","Toggle coordinator mode",1]],
+    [["title","Needs attention",1],["title","Pull requests",1],["title","Completed threads",1],["title","Active threads",1]],
+    [["label","Name (optional)",1],["aria-label","Name (optional)",1],["title","Billing accounts",1],["label","Usage type",1],["aria-label","About usage type",1],["label","Admin contact",2],["label","Tenant ID",1],["label","Moving from",1],["children","Add details",1],["children","Setup guide",1],["children","Answer Yes or No",1],["children","Add a brief reason for declining this account.",1]],
+    [["title","Allowed sites",1]],
+    [["children","Open in Slack",1]],
+    [["label","Group members",1],["label","Seat type ID",1],["label","Spent so far this month",1],["label","Monthly limit",1],["label","Custom monthly limits",1],["label","Custom monthly limit",1],["label","New limit comes from",1],["label","Seat type",1],["label","Members on this seat type",1],["label","Default monthly limit",1],["label","Member cap",1],["label","New custom role",1],["label","New group",1],["label","Role type",1],["label","Requested seat",1],["label","Organization setting",1],["label","Plugin name",1],["label","Marketplace name",1],["label","Sync automatically",1],["label","Add repository",1],["label","Delete marketplace",1],["label","Plugins deleted with it",1],["label","Tool name",1],["label","Email domains",1]],
+    [["children","Expand all",1],["children","Collapse all",1],["label","Session ID",1],["label","Conversation ID",1],["label","Message Structure",1],["label","Loading debug information",1],["aria-label","Read the transcript",1],["aria-label","Send feedback",1],["aria-label","Feedback description",1]],
+    [["curated","Curated by Anthropic",1],["label","Cowork plugins",1],["label","Claude Code plugins",1],["label","GitHub repo",2],["label","Marketplace URL",1],["section","From partners",1]],
+    [["label","Usage type",1],["label","Admin contact",1],["label","Tenant ID",2],["label","Moving from",1]],
+    [["label","Work email",1],["children","Send request",1],["title","Request received",1]],
+    [["aria-label","Billing details",2],["title","Billing details",1],["title","This link has expired",1],["children","Send a new code",1],["aria-label","Verification code",1],["children","Review and submit",1],["title","Go to the next step",1],["children","Back to summary",1]],
+    [["children","Account Settings",1],["children","Organization Settings",1],["label","Tenant ID",3],["label","Moving from",2],["aria-label","About usage type",1],["aria-label","Usage type",1],["children","Answer Yes or No",1],["children","Add a brief reason for declining this account.",1],["label","Admin contact",4],["children","Enter a valid email address.",1]],
+    [["title","Test failed",1],["title","Sign-in failed",1]],
+    [["aria-label","Requested connectors",1],["children","Already connected",1],["children","Not now",1]],
+    [["children","Sharing opens here.",1]],
+    [["children","Review plan",2],["placeholder","Why reject? (sent to the session)",1],["children","Reject plan",1],["children","Approve plan",1],["children","Message session",1]],
+    [["children","Sign in to Claude, then open this again from the artifact.",1],["title","Switch accounts to continue",1],["title","This link has expired",1],["children","Go back to the artifact and try again.",1]]
+  ]
+]

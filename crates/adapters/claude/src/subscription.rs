@@ -7,6 +7,66 @@ const START: &str = "/* CCA_CLAUDE_SUBSCRIPTION_BEGIN */";
 const END: &str = "/* CCA_CLAUDE_SUBSCRIPTION_END */";
 const SCRIPT: &str = include_str!("subscription.js");
 
+// Keep the original single-message fixture readable. Real catalogs can
+// replace any one message ID. The anchor must be executable code.
+pub(super) fn supports(source: &str, catalog: &BTreeMap<String, String>) -> bool {
+    if !source.contains("contextBridge")
+        || ![
+            "vWw9vwL+Z/",
+            "T/mYgn/tX0",
+            "4Ra8/3GqME",
+            "ZH6tk+i+u/",
+            "ApZ+pPbl3l",
+            "dkucOJblFB",
+        ]
+        .iter()
+        .any(|id| catalog.contains_key(*id))
+    {
+        return false;
+    }
+    let arena = oxc_allocator::Allocator::default();
+    let Some(program) = crate::syntax::script(&arena, source) else {
+        return false;
+    };
+    if crate::syntax::imported_bridge(source, &program) {
+        return true;
+    }
+    let tokens = &program.tokens;
+    let token = |index: usize| tokens.get(index).map(|t| t.span().source_text(source));
+    tokens.iter().enumerate().any(|(i, t)| {
+        if t.span().source_text(source) != "contextBridge" {
+            return false;
+        }
+        if token(i + 1) == Some(".")
+            && token(i + 2) == Some("exposeInMainWorld")
+            && token(i + 3) == Some("(")
+        {
+            return true;
+        }
+        if i < 3
+            || token(i - 1) != Some("=")
+            || !matches!(token(i - 3), Some("const" | "var" | "let"))
+        {
+            return false;
+        }
+        let Some(binding) = token(i - 2) else {
+            return false;
+        };
+        token(i + 1) == Some(";")
+            && (i == 3 && tokens.len() <= 6
+                || source.contains(START)
+                || source.contains(crate::CCA_CLAUDE_PORTAL_BEGIN)
+                || tokens.windows(4).any(|items| {
+                    items.iter().map(|t| t.span().source_text(source)).eq([
+                        binding,
+                        ".",
+                        "exposeInMainWorld",
+                        "(",
+                    ])
+                }))
+    })
+}
+
 pub(super) fn align(
     source: &str,
     locale: PackLocale,
@@ -14,7 +74,7 @@ pub(super) fn align(
     originals: Option<&str>,
     stats: &mut JsLiteralPatchStats,
 ) -> Result<Option<String>> {
-    if !source.contains("contextBridge") || !catalog.contains_key("vWw9vwL+Z/") {
+    if !supports(source, catalog) {
         return Ok(None);
     }
     let mut body = source.to_owned();
@@ -107,7 +167,7 @@ pub(super) fn align(
     body.insert_str(
         at,
         &format!(
-            "\n{START}\n;(()=>{{\n{}\n;({SCRIPT}\n)({serialized}, {json},\n{dynamic});\n}})();\n{END}",
+            "\n{START}\n/*CCA_CLAUDE_SUBSCRIPTION_V1*/\n;(()=>{{\n{}\n;({SCRIPT}\n)({serialized}, {json},\n{dynamic});\n}})();\n{END}",
             super::token_count::FORMATTER
         ),
     );
