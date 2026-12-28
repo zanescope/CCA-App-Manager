@@ -200,6 +200,7 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::prepare_codex_portable_copy,
             commands::prepare_claude_portable_copy,
             commands::sync_claude_portable_from_store,
+            commands::sync_claude_portable_release,
             commands::prepare_claude_runtime,
             commands::inspect_config_plugin,
             commands::preview_codex_account_sidebar,

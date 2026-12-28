@@ -45,7 +45,15 @@ export async function prepareClaudeRuntime(request: ClaudeRuntimeRequest): Promi
   return invokeCommand("prepare_claude_runtime", { request });
 }
 
-export function syncClaudePortableFromStore(expectedVersion: string, expectedInstallRoot?: string): Promise<string> {
+export function syncClaudePortableFromStore(
+  expectedVersion: string, expectedInstallRoot?: string, expectedPackageVersion?: string, confirmPackageRevision = false,
+): Promise<string> {
+  if (expectedPackageVersion || confirmPackageRevision) {
+    if (!expectedPackageVersion || !expectedInstallRoot) throw new Error("请重新核对商店包和便携副本。");
+    return invokeCommand("sync_claude_portable_release", {
+      expectedVersion, expectedInstallRoot, expectedPackageVersion, confirmPackageRevision,
+    });
+  }
   return invokeCommand("sync_claude_portable_from_store", { expectedVersion, expectedInstallRoot });
 }
 

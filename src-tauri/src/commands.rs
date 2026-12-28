@@ -2588,6 +2588,32 @@ pub async fn prepare_claude_runtime(
         .map_err(Into::into)
 }
 
+/// The original command keeps its v1 envelope. New clients bind a
+/// reviewed Store source package to the selected portable destination.
+#[tauri::command(async)]
+pub fn sync_claude_portable_release<R: tauri::Runtime>(
+    expected_version: String,
+    expected_package_version: String,
+    expected_install_root: String,
+    confirm_package_revision: bool,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<String> {
+    require_import_window(&webview)?;
+    let coordinator = &state.coordinator;
+    let _selection = coordinator.hold_selection("claude")?;
+    coordinator.require_active_root("claude", std::path::Path::new(&expected_install_root))?;
+    coordinator.check_update_target("claude", Some(&expected_install_root), true)?;
+    coordinator
+        .sync_claude_portable_from_store_with_package(
+            &expected_version,
+            Some(&expected_package_version),
+            confirm_package_revision,
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
 #[tauri::command(async)]
 pub fn sync_claude_portable_from_store(
     expected_version: String,
