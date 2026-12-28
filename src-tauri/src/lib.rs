@@ -240,6 +240,15 @@ pub fn configure_with_connections<R: tauri::Runtime>(
             commands::download_and_stage_catalog_artifact,
             commands::list_cached_catalog_artifacts,
             commands::reveal_downloaded_artifact,
+            commands::preview_catalog_replacement,
+            commands::confirm_catalog_replacement,
+            commands::discard_catalog_replacement,
+            commands::get_catalog_replacement,
+            commands::confirm_replacement_health,
+            commands::abandon_catalog_replacement,
+            commands::list_downgrade_snapshots,
+            commands::preview_downgrade_restore,
+            commands::restore_downgrade_snapshot,
             commands::launch_verified_installer,
             commands::upgrade_codex_msix_store,
             commands::evaluate_quit_policy,
@@ -347,6 +356,43 @@ pub fn run() {
     let app = configure_with_connections(builder, state, connections)
         .build(context)
         .expect("error while building CCA-App-Manager");
+    // Keep startup scans read-only and move filesystem work off the UI thread.
+    // Revisit quota excess after preview and updater leases have expired.
+    let maintenance = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        #[cfg(windows)]
+        {
+            let handle = maintenance.clone();
+            if let Ok(Err(error)) = tauri::async_runtime::spawn_blocking(move || {
+                handle
+                    .state::<AppState>()
+                    .coordinator
+                    .settle_completed_msix(&workbench::store_upgrade::WindowsStoreUpgradeDriver)
+            })
+            .await
+            {
+                eprintln!("AppX staging retained ({:?})", error.code);
+            }
+        }
+        loop {
+            let handle = maintenance.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                handle
+                    .state::<AppState>()
+                    .coordinator
+                    .maintain_download_cache()
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("Download cache maintenance deferred ({:?})", error.code)
+                }
+                Err(_) => break,
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
     #[cfg(target_os = "macos")]
     install_macos_quit_guard(app.handle()).expect("unable to install native quit guard");
     #[cfg(cca_client_portal)]

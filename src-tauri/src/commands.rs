@@ -50,6 +50,10 @@ use workbench::{
 
 pub use workbench::scan::AllAppsScanReport;
 
+use workbench::coordinator::{
+    downgrade::{DowngradeSnapshot, DowngradeSnapshotPreview},
+    replacement::{ReplacementPreview, ReplacementRequest, ReplacementStatus},
+};
 use workbench::WorkbenchError;
 
 pub type IpcResult<T> = Result<T, IpcError>;
@@ -127,17 +131,30 @@ pub async fn reconcile_client_compatibility<R: tauri::Runtime>(
     auto_restore: Option<bool>,
     sync_enabled: Option<bool>,
     mirror_prefix: Option<String>,
+    confirm_expired_revision: Option<u32>,
 ) -> IpcResult<workbench::CompatibilityReport> {
     use tauri::Manager;
     use workbench::compatibility::{self, CompatibilityRuntime};
-    let snapshot = compatibility::refresh_with_mirror(
-        &state.coordinator,
-        force_sync.unwrap_or(false),
-        auto_restore,
-        sync_enabled,
-        mirror_prefix.as_deref(),
-    )
-    .await?;
+    let snapshot = if let Some(revision) = confirm_expired_revision {
+        require_import_window(&webview)?;
+        if force_sync.unwrap_or(false)
+            || auto_restore.is_some()
+            || sync_enabled.is_some()
+            || mirror_prefix.is_some()
+        {
+            return Err(WorkbenchError::precondition("确认恢复时请勿同时修改兼容设置。").into());
+        }
+        compatibility::confirm_expired_recovery(&state.coordinator, revision)?
+    } else {
+        compatibility::refresh_with_mirror(
+            &state.coordinator,
+            force_sync.unwrap_or(false),
+            auto_restore,
+            sync_enabled,
+            mirror_prefix.as_deref(),
+        )
+        .await?
+    };
     let handle = webview.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let host = DesktopPlugins {
@@ -1220,6 +1237,150 @@ pub fn list_cached_catalog_artifacts(
     state
         .coordinator
         .list_cached_catalog_artifacts(codex_store_candidate_sha256.as_deref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn preview_catalog_replacement<R: tauri::Runtime>(
+    request: ReplacementRequest,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<ReplacementPreview> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .preview_catalog_replacement(request, state.process_probe.as_ref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn confirm_catalog_replacement<R: tauri::Runtime>(
+    confirmation: String,
+    confirmed: bool,
+    accept_data_risk: bool,
+    confirm_l1: bool,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+    desktop: State<'_, PortalDesktop>,
+) -> IpcResult<ReplacementStatus> {
+    require_import_window(&webview)?;
+    desktop.confirm_catalog_replacement(
+        &state,
+        &confirmation,
+        confirmed,
+        accept_data_risk,
+        confirm_l1,
+    )
+}
+
+#[tauri::command(async)]
+pub fn discard_catalog_replacement<R: tauri::Runtime>(
+    confirmation: String,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<bool> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .discard_catalog_replacement(&confirmation)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn get_catalog_replacement<R: tauri::Runtime>(
+    app: TargetApp,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<Option<ReplacementStatus>> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .get_catalog_replacement(app)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn confirm_replacement_health<R: tauri::Runtime>(
+    app: TargetApp,
+    install_root: String,
+    confirmation: String,
+    confirmed: bool,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<bool> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .confirm_replacement_health(
+            app,
+            std::path::Path::new(&install_root),
+            &confirmation,
+            confirmed,
+            state.process_probe.as_ref(),
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn abandon_catalog_replacement<R: tauri::Runtime>(
+    app: TargetApp,
+    confirmation: String,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<bool> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .abandon_catalog_replacement(app, &confirmation)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn list_downgrade_snapshots<R: tauri::Runtime>(
+    app: TargetApp,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<Vec<DowngradeSnapshot>> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .list_downgrade_snapshots(app)
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn preview_downgrade_restore<R: tauri::Runtime>(
+    app: TargetApp,
+    snapshot_id: String,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<DowngradeSnapshotPreview> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .preview_downgrade_restore(app, &snapshot_id, state.process_probe.as_ref())
+        .map_err(Into::into)
+}
+
+#[tauri::command(async)]
+pub fn restore_downgrade_snapshot<R: tauri::Runtime>(
+    app: TargetApp,
+    snapshot_id: String,
+    confirmation: String,
+    confirmed: bool,
+    webview: tauri::Webview<R>,
+    state: State<'_, AppState>,
+) -> IpcResult<DowngradeSnapshot> {
+    require_import_window(&webview)?;
+    state
+        .coordinator
+        .restore_downgrade_snapshot(
+            app,
+            &snapshot_id,
+            &confirmation,
+            confirmed,
+            state.process_probe.as_ref(),
+        )
         .map_err(Into::into)
 }
 

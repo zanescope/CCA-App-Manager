@@ -12,11 +12,16 @@ import type {
   DeepCleanExecutionReport,
   DeepCleanPlan,
   DeepCleanSelection,
+  DowngradeSnapshot,
+  DowngradeSnapshotPreview,
   FetchedCatalogManifest,
   LaunchDesktopAppReport,
   ManagedInstallRecord,
   PackLocale,
   ProcessCheckReport,
+  ReplacementPreview,
+  ReplacementRequest,
+  ReplacementStatus,
   TargetApp,
   UninstallExecutionReport,
   UninstallPlan,
@@ -240,4 +245,49 @@ export async function upgradeCodexMsixStore(params: {
   openStoreOnFallback: false;
 }): Promise<CodexStoreUpgradeResult> {
   return invokeCommand("upgrade_codex_msix_store", params);
+}
+
+export function previewCatalogReplacement(request: ReplacementRequest): Promise<ReplacementPreview> {
+  return invokeCommand("preview_catalog_replacement", { request });
+}
+
+export function confirmCatalogReplacement(params: {
+  confirmation: string;
+  confirmed: boolean;
+  acceptDataRisk: boolean;
+  confirmL1: boolean;
+}): Promise<ReplacementStatus> {
+  return invokeCommand("confirm_catalog_replacement", params);
+}
+
+export function discardCatalogReplacement(confirmation: string): Promise<boolean> {
+  return invokeCommand("discard_catalog_replacement", { confirmation });
+}
+
+export function getCatalogReplacement(app: TargetApp): Promise<ReplacementStatus | null> {
+  return invokeCommand("get_catalog_replacement", { app });
+}
+
+export function confirmReplacementHealth(
+  app: TargetApp, installRoot: string, confirmed: boolean, confirmation: string,
+): Promise<boolean> {
+  return invokeCommand("confirm_replacement_health", { app, installRoot, confirmed, confirmation });
+}
+
+export function abandonCatalogReplacement(app: TargetApp, confirmation: string): Promise<boolean> {
+  return invokeCommand("abandon_catalog_replacement", { app, confirmation });
+}
+
+export function listDowngradeSnapshots(app: TargetApp): Promise<DowngradeSnapshot[]> {
+  return invokeCommand("list_downgrade_snapshots", { app });
+}
+
+export function previewDowngradeRestore(app: TargetApp, snapshotId: string): Promise<DowngradeSnapshotPreview> {
+  return invokeCommand("preview_downgrade_restore", { app, snapshotId });
+}
+
+export function restoreDowngradeSnapshot(
+  app: TargetApp, snapshotId: string, confirmation: string, confirmed: boolean,
+): Promise<DowngradeSnapshot> {
+  return invokeCommand("restore_downgrade_snapshot", { app, snapshotId, confirmation, confirmed });
 }

@@ -15,7 +15,13 @@ use heck::ToLowerCamelCase;
 use syn::{FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Type};
 use ts_rs::{Config, TypeVisitor, TS};
 use workbench::{
-    coordinator::*,
+    coordinator::{
+        downgrade::{DowngradeSnapshot, DowngradeSnapshotPreview},
+        replacement::{
+            ReplacementPreview, ReplacementRequest, ReplacementStatus, ReplacementTrack,
+        },
+        *,
+    },
     process_guard::{CloseAppProcessesReport, ProcessCheckReport},
     queries::*,
     scan::AllAppsScanReport,
@@ -83,7 +89,7 @@ fn wire_type(ty: &Type) -> String {
         "Vec" => format!("Array<{}>", wire_type(type_argument(args))),
         "Option" => format!("{} | null", wire_type(type_argument(args))),
         "bool" => "boolean".into(),
-        "f64" | "u64" => "number".into(),
+        "f64" | "u64" | "u32" => "number".into(),
         "String" | "PathBuf" | "ImportApiKey" => "string".into(),
         "VerificationInput" => "VerificationSelection".into(),
         // The scanner sends the same DTO over this optional preview channel and in its final reply.
@@ -201,6 +207,12 @@ pub fn generated() -> String {
     };
     macro_rules! roots { ($($ty:ty),+ $(,)?) => { $( declarations.visit::<$ty>(); )+ } }
     roots!(
+        DowngradeSnapshot,
+        DowngradeSnapshotPreview,
+        ReplacementRequest,
+        ReplacementPreview,
+        ReplacementStatus,
+        ReplacementTrack,
         AcceptUnverifiedVersionReport,
         AllAppsScanReport,
         CompatibilityReport,

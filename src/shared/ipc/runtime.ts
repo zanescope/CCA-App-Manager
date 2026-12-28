@@ -26,6 +26,7 @@ export function getBuildFlavor() {
 export function reconcileClientCompatibility(
   options: {
     forceSync?: boolean;
+    confirmExpiredRevision?: number;
     autoRestore?: boolean;
     syncEnabled?: boolean;
     mirrorPrefix?: string | null;

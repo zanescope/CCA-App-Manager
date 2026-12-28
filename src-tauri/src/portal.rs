@@ -341,6 +341,32 @@ impl PortalDesktop {
         })
     }
 
+    pub(crate) fn confirm_catalog_replacement(
+        &self,
+        state: &crate::AppState,
+        confirmation: &str,
+        confirmed: bool,
+        accept_data_risk: bool,
+        confirm_l1: bool,
+    ) -> Result<workbench::coordinator::replacement::ReplacementStatus, IpcError> {
+        let downloads = self.downloads.as_deref();
+        state
+            .coordinator
+            .confirm_catalog_replacement(
+                confirmation,
+                confirmed,
+                accept_data_risk,
+                confirm_l1,
+                downloads,
+                state.process_probe.as_ref(),
+                |verified| {
+                    let dir = downloads.ok_or(std::io::ErrorKind::NotFound)?;
+                    system_launch_verified_installer(&verified.path, verified.extension, dir)
+                },
+            )
+            .map_err(Into::into)
+    }
+
     pub(crate) fn launch_verified_installer(
         &self,
         state: &crate::AppState,

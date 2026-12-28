@@ -80,7 +80,12 @@ label: string, installRoot: string, exePath: string | null, appVersion: string |
 
 export type ClaudeInstallation = { detected: boolean, installKind: string, installRoot: string | null, appAsarPath: string | null, frontendAsarPath: string | null, exePath: string | null, appVersion: string | null, hasBackup: boolean, localized: boolean, portalInstalled: boolean, cliDetected: boolean, settingsPath: string | null, hasStaleApiKeyHelper: boolean, notes: Array<string>, };
 
-export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string, };
+export type ClaudeLocalizeResult = { patch: VersionedPatchResult, primaryStats: JsLiteralPatchStats, secondaryStats: JsLiteralPatchStats | null, totalStats: JsLiteralPatchStats, patchedPrimaryEntries: Array<string>, patchedSecondaryEntries: Array<string>, packVersion: string, packSourceKind: string,
+/**
+ * Only Ion's unavailable main catalog counts here. A JS-only renderer
+ * and intentionally protected structural literals are both normal.
+ */
+ionCatalogUnavailable?: boolean, skippedMessageCount?: number, };
 
 export type ClaudePortableCloneReport = { sourceRoot: string, payloadRoot: string, destRoot: string, primaryAsarPath: string, secondaryAsarPath: string | null, exePath: string, appVersion: string, copiedFileCount: number, primaryAsarSha256: string, secondaryAsarSha256: string | null, exeSha256: string, storeProvenanceVerified: boolean, };
 
@@ -128,9 +133,9 @@ export type ClaudeTrackSnapshot = { capability?: ClientCapabilityDescriptor, cla
 
 export type ClearOverridePacksReport = { removedFiles: number, activePacks: Array<PackSummary>, };
 
-export type ClientCapabilityDescriptor = { app: TargetApp, installRoot: string | null, installKind: string, version: string | null, localizationRoute: LocalizationRoute, localizationReason: string | null, launchRoute: LaunchRoute, canBackup: boolean, canRestore: boolean, canDisableLanguage: boolean, canPrepareRuntime: boolean, supportsInProcessPlugin: boolean, pluginReason: string | null, ambiguousInstaller: boolean, };
+export type ClientCapabilityDescriptor = { app: TargetApp, instanceId?: string, installRoot: string | null, installKind: string, version: string | null, localizationRoute: LocalizationRoute, localizationReason: string | null, launchRoute: LaunchRoute, canBackup: boolean, canRestore: boolean, canDisableLanguage: boolean, canPrepareRuntime: boolean, supportsInProcessPlugin: boolean, pluginReason: string | null, ambiguousInstaller: boolean, };
 
-export type ClientCompatibility = { app: string, version?: string,
+export type ClientCompatibility = { app: string, instanceId?: string, version?: string,
 /**
  * An explicit choice saved for this physical installation.
  */
@@ -170,7 +175,7 @@ export type CodexStoreUpgradeMethod = "mirror-msix-appx" | "already-up-to-date";
 
 export type CodexStoreUpgradeResult = { method: CodexStoreUpgradeMethod, beforeVersion: string | null, afterVersion: string | null, beforePackageVersion: string | null, afterPackageVersion: string | null, storeInstallRoot: string | null, mirrorSkippedReason: string | null, portableSynced: boolean, portableInstallRoot: string | null, relocalizeStatus: RelocalizeHandoffStatus | null, summary: string, };
 
-export type CompatibilityReport = { configured: boolean, syncEnabled: boolean, autoRestore: boolean, revision: number, expiresAt?: string, warning?: string, changed: boolean, clients: Array<ClientCompatibility>, managerUrl?: string, catalogUrl?: string, catalogSha256?: string, };
+export type CompatibilityReport = { configured: boolean, expired: boolean, pendingAssets: boolean, syncEnabled: boolean, autoRestore: boolean, revision: number, expiresAt?: string, warning?: string, changed: boolean, clients: Array<ClientCompatibility>, managerUrl?: string, catalogUrl?: string, catalogSha256?: string, };
 
 export type ConfigHealthIssue = { code: string,
 /**
@@ -229,6 +234,10 @@ confirmL4DataLoss: boolean,
 selectedL1Targets?: Array<string>, };
 
 export type DirPublishOutcome = { txId: string, installId: string, destRoot: string, version: string, artifactSha256: string, newFingerprint: string, recoveredFromInterruptedPublish: boolean, rolledBackToPrevious: boolean, preservedUserFilesDir?: string, };
+
+export type DowngradeSnapshot = { id: string, app: TargetApp, fromVersion: string, toVersion: string, createdAt: string, fileCount: number, databaseCount: number, totalBytes: number, restorePending: boolean, damagedCount?: number, };
+
+export type DowngradeSnapshotPreview = { snapshotId: string | null, app: TargetApp, fromVersion: string, toVersion: string, fileCount: number, databaseCount: number, totalBytes: number, confirmation: string, };
 
 export type ErrorCode = "process_running" | "operation_busy" | "install_id_conflict" | "l4_confirmation_required" | "manual_review_required" | "signature_failed" | "integrity_mismatch" | "unsafe_path" | "permission" | "credential_store_full" | "credential_store_unavailable" | "timeout" | "network" | "precondition_failed" | "operation_cancelled" | "unknown";
 
@@ -343,6 +352,14 @@ export type RelocalizeHandoffStatus = "not-requested" | "applied" | "awaiting-ba
 
 export type RemotePackSyncReport = { manifestSource: string, publishedAt: string, manifestSha256: string, updatedPacks: Array<PackSummary>, };
 
+export type ReplacementPreview = { app: TargetApp, fromVersion: string, toVersion: string, track: ReplacementTrack, downgrade: boolean, requiresL1: boolean, snapshot: DowngradeSnapshotPreview | null, confirmation: string, };
+
+export type ReplacementRequest = { appId: string, version: string, sha256: string, fileName: string, installRoot: string, track: ReplacementTrack, };
+
+export type ReplacementStatus = { app: TargetApp, fromVersion: string, toVersion: string, track: ReplacementTrack, downgrade: boolean, snapshotId: string | null, confirmation: string, };
+
+export type ReplacementTrack = "native" | "store" | "portable" | "separate";
+
 export type SavedConnectionProfile = { id: string, name: string, profile: ProviderProfile, keyHint: string | null, verificationRevision: string, isActive: boolean, hasPendingChanges: boolean, };
 
 export type StagedProviderPreview = { confirmation: string, providerHost: string | null, };
@@ -418,6 +435,7 @@ type DefaultedPlanKeys = "resumingInterruptedTx" | "filesAlreadyDeleted" | "effe
 export type UninstallPlanInput = Omit<UninstallPlan, DefaultedPlanKeys> & Partial<Pick<UninstallPlan, DefaultedPlanKeys>>;
 
 export interface IpcCommands {
+  abandon_catalog_replacement: { args: { app: TargetApp; confirmation: string }; result: boolean };
   accept_unverified_version: { args: { app: string; asarPath: string }; result: AcceptUnverifiedVersionReport };
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
   apply_antigravity_in_process_portal: { args: { asarPath: string; allowRouteSwitch?: boolean | null }; result: AntigravityPortalApplyResult };
@@ -434,12 +452,15 @@ export interface IpcCommands {
   close_app_processes: { args: { app: string; installRoot?: string | null }; result: CloseAppProcessesReport };
   collect_diagnostics: { args: Record<string, never>; result: string };
   configure_claude_protocol_handler: { args: { targetTrack?: string | null; openSystemSettings?: boolean | null }; result: ClaudeProtocolApplyResult };
+  confirm_catalog_replacement: { args: { confirmation: string; confirmed: boolean; acceptDataRisk: boolean; confirmL1: boolean }; result: ReplacementStatus };
   confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
   confirm_macos_installation: { args: { app: string; track: string }; result: string };
+  confirm_replacement_health: { args: { app: TargetApp; installRoot: string; confirmation: string; confirmed: boolean }; result: boolean };
   control_catalog_download: { args: { operationId: string; action: string; revision: number }; result: boolean };
   create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   delete_connection_profile: { args: { client: ConnectionClient; profileId: string }; result: null };
   disable_client_language: { args: { app: TargetApp; asarPath: string }; result: TxJournal };
+  discard_catalog_replacement: { args: { confirmation: string }; result: boolean };
   discard_connection_import: { args: { importId: string }; result: boolean };
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
   discover_connection_profiles: { args: { client: ConnectionClient; source: string }; result: Array<ProviderProfile> };
@@ -458,6 +479,7 @@ export interface IpcCommands {
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };
   get_builtin_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
+  get_catalog_replacement: { args: { app: TargetApp }; result: ReplacementStatus | null };
   get_cc_switch_default_status: { args: Record<string, never>; result: boolean | null };
   get_cc_switch_import_enabled: { args: Record<string, never>; result: boolean };
   get_client_portal_status: { args: { client: PortalClient; refresh: boolean }; result: PortalAccountStatus };
@@ -480,6 +502,7 @@ export interface IpcCommands {
   launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string; expectedInstallRoot?: string | null }; result: VerifiedInstallerLaunchResult };
   list_cached_catalog_artifacts: { args: { codexStoreCandidateSha256?: string | null }; result: Array<CachedCatalogArtifact> };
   list_connection_profiles: { args: { client: ConnectionClient }; result: Array<SavedConnectionProfile> };
+  list_downgrade_snapshots: { args: { app: TargetApp }; result: Array<DowngradeSnapshot> };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
   localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };
@@ -492,15 +515,17 @@ export interface IpcCommands {
   prepare_claude_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: ClaudePortableCloneReport };
   prepare_claude_runtime: { args: { request: ClaudeRuntimeRequest }; result: ClaudeRuntimeStatus };
   prepare_codex_portable_copy: { args: { sourceRoot: string; destRoot?: string | null }; result: CodexPortableCloneReport };
+  preview_catalog_replacement: { args: { request: ReplacementRequest }; result: ReplacementPreview };
   preview_claude_session_repair: { args: Record<string, never>; result: SwitchPreview };
   preview_codex_account_sidebar: { args: { asarPath: string; action: CodexAccountSidebarAction }; result: CodexAccountSidebarPreview };
   preview_connection_import: { args: { importId: string; apiKey?: string | null }; result: SwitchPreview };
   preview_connection_switch: { args: { client: ConnectionClient; selection: ConnectionRequest }; result: SwitchPreview };
   preview_deep_clean: { args: { app: TargetApp; cleanSelection: DeepCleanSelection }; result: DeepCleanPlan };
+  preview_downgrade_restore: { args: { app: TargetApp; snapshotId: string }; result: DowngradeSnapshotPreview };
   preview_uninstall_plan: { args: { installId: string; selection: UninstallSelection }; result: UninstallPlan };
   query_profile_balance: { args: { client: PortalClient; profileId: string; forceRefresh?: boolean | null }; result: ProfileAmount | null };
   queue_cc_switch_import: { args: { provider: CcSwitchProvider }; result: null };
-  reconcile_client_compatibility: { args: { forceSync?: boolean | null; autoRestore?: boolean | null; syncEnabled?: boolean | null; mirrorPrefix?: string | null }; result: CompatibilityReport };
+  reconcile_client_compatibility: { args: { forceSync?: boolean | null; autoRestore?: boolean | null; syncEnabled?: boolean | null; mirrorPrefix?: string | null; confirmExpiredRevision?: number | null }; result: CompatibilityReport };
   recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
   remove_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalRemoveResult };
@@ -512,6 +537,7 @@ export interface IpcCommands {
   restore_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
   restore_claude_localization: { args: { asarPath: string }; result: TxJournal };
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
+  restore_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmation: string; confirmed: boolean }; result: DowngradeSnapshot };
   reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string; profileClient?: ConnectionClient | null; profileId?: string | null; profileRevision?: string | null }; result: VerificationEvidence };
   save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };

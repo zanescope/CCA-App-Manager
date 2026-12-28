@@ -306,9 +306,90 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
     let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
         .unwrap();
+    // Exercise every replacement command at the IPC boundary. All arguments
+    // deliberately describe non-existent artifacts or refused consent.
+    let auxiliary = tauri::WebviewWindowBuilder::new(&app, "auxiliary", Default::default())
+        .build()
+        .unwrap();
+    let attempts = [
+        (
+            "get_catalog_replacement",
+            json!({"app":"codex"}),
+            Some(Value::Null),
+        ),
+        (
+            "discard_catalog_replacement",
+            json!({"confirmation":"expired"}),
+            Some(json!(false)),
+        ),
+        (
+            "list_downgrade_snapshots",
+            json!({"app":"codex"}),
+            Some(json!([])),
+        ),
+        (
+            "preview_catalog_replacement",
+            json!({"request":{"appId":"codex-desktop","track":"portable","fileName":"unknown.zip","version":"3.0.2","sha256":"0".repeat(64),"installRoot":temp.path()}}),
+            None,
+        ),
+        (
+            "confirm_catalog_replacement",
+            json!({"confirmation":"expired","confirmed":false,"acceptDataRisk":false,"confirmL1":false}),
+            None,
+        ),
+        (
+            "confirm_replacement_health",
+            json!({"app":"codex","confirmation":"expired","installRoot":temp.path(),"confirmed":false}),
+            None,
+        ),
+        (
+            "preview_downgrade_restore",
+            json!({"app":"codex","snapshotId":"invalid"}),
+            None,
+        ),
+        (
+            "restore_downgrade_snapshot",
+            json!({"app":"codex","snapshotId":"invalid","confirmation":"expired","confirmed":false}),
+            None,
+        ),
+        (
+            "abandon_catalog_replacement",
+            json!({"app":"codex","confirmation":"expired"}),
+            Some(json!(false)),
+        ),
+        (
+            "reconcile_client_compatibility",
+            json!({"confirmExpiredRevision":7,"forceSync":true}),
+            None,
+        ),
+    ];
+    for (name, payload, expected) in attempts {
+        let args = payload.as_object().unwrap();
+        let denied = invoke(&auxiliary, name, args).expect_err(name);
+        assert_eq!(denied["message"], "请在管理器主窗口操作。", "{name}");
+        let result = invoke(&view, name, args);
+        if let Some(value) = expected {
+            assert_eq!(result.unwrap(), value, "{name}");
+        } else {
+            let err = result.expect_err(name);
+            assert!(
+                err["code"].is_string() && err["message"].is_string(),
+                "{name} {err}"
+            );
+        }
+    }
     let signatures = contract::commands();
     assert_eq!(registered_commands(), signatures.keys().cloned().collect());
     let connection_commands = [
+        "preview_catalog_replacement",
+        "confirm_catalog_replacement",
+        "discard_catalog_replacement",
+        "get_catalog_replacement",
+        "confirm_replacement_health",
+        "abandon_catalog_replacement",
+        "list_downgrade_snapshots",
+        "preview_downgrade_restore",
+        "restore_downgrade_snapshot",
         "get_build_flavor",
         "discover_connection_profiles",
         "import_provided_profile",
