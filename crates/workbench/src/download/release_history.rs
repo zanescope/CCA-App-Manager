@@ -49,9 +49,9 @@ fn release_day(version: &str) -> Option<(u64, u64)> {
 // A three-part release and a four-part MSIX use different build counters
 // on the same day. The publisher already ordered those by package identity.
 // Treat the whole mixed day as a tie, avoiding a non-transitive comparator.
-fn newest_first(rows: &mut [&CatalogAppEntry]) {
+fn newest_first(rows: &mut [Candidate<'_>]) {
     let mut schemes = std::collections::BTreeMap::<_, (bool, bool)>::new();
-    for entry in rows.iter().filter(|e| {
+    for entry in rows.iter().map(|r| r.entry).filter(|e| {
         e.id == "codex-desktop"
             && e.platform.starts_with("windows-")
             && (e.installer_kind == installer::InstallerKind::NativeInstaller
@@ -74,6 +74,7 @@ fn newest_first(rows: &mut [&CatalogAppEntry]) {
         }
     }
     rows.sort_by(|a, b| {
+        let (a, b) = (a.entry, b.entry);
         if release_day(&a.version).is_some_and(|day| {
             schemes.get(&day) == Some(&(true, true)) && release_day(&b.version) == Some(day)
         }) {
@@ -142,8 +143,7 @@ fn project<'a>(
                 .push(entry);
         }
     }
-    for (_, mut rows) in by_track {
-        newest_first(&mut rows);
+    for (_, rows) in by_track {
         let mut candidates: Vec<_> = rows
             .into_iter()
             .map(|entry| {
@@ -159,25 +159,29 @@ fn project<'a>(
                     && r.package.is_none_or(installer::is_stable_version)
             })
             .collect();
-        if candidates.iter().all(|row| row.package.is_some()) {
-            candidates.sort_by(Candidate::compare_revision);
-        }
-        // Keep unknown application labels in their existing slots. A shell
-        // revision can only break a tie between equal, proven applications.
-        let mut known: Vec<_> = candidates
-            .iter()
-            .filter_map(|row| row.app.map(|app| (app, *row)))
-            .collect();
+        // Compare release counters only within one identity domain. Package-only
+        // rows use remaining slots, never a slot between proven application labels.
+        let mut known = Vec::new();
+        candidates.retain(|row| {
+            if let Some(app) = row.app {
+                known.push((app, *row));
+                false
+            } else {
+                true
+            }
+        });
         known.sort_by(|(av, a), (bv, b)| {
             compare_dotted_versions(bv, av)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| a.compare_revision(b))
         });
-        for (dst, (_, source)) in candidates.iter_mut().filter(|r| r.app.is_some()).zip(known) {
-            *dst = source;
+        if candidates.iter().all(|row| row.package.is_some()) {
+            candidates.sort_by(Candidate::compare_revision);
+        } else {
+            newest_first(&mut candidates);
         }
         let mut chosen: Vec<Candidate<'_>> = Vec::new();
-        for row in candidates {
+        for row in known.into_iter().map(|(_, row)| row).chain(candidates) {
             if chosen.iter().any(|seen| seen.duplicates(&row)) {
                 continue;
             }
@@ -596,6 +600,46 @@ mod tests {
             .package_metadata(older)
             .is_none_or(|m| m.package_version.is_none() && m.app_version.is_none()));
         assert_eq!(older.version, "2.9.0");
+    }
+
+    #[test]
+    fn known_applications_share_a_total_order_when_package_only_rows_have_opposite_build_numbers() {
+        let mut raw = serde_json::to_value(catalog()).unwrap();
+        let rows = [
+            ("2.1.2.0", Some("2.1.5")),
+            ("2.1.3.0", None),
+            ("2.1.5.0", Some("2.1.4")),
+        ];
+        let entries = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (shell, app))| {
+                let mut item = raw["apps"][0].clone();
+                item["sha256"] = i.to_string().repeat(64).into();
+                item["version"] = shell.into();
+                item["packageVersion"] = shell.into();
+                item["packageFormat"] = "msix".into();
+                if let Some(app) = app {
+                    item["appVersion"] = app.into();
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+        raw["apps"] = entries.into();
+        let source = verify_and_parse_manifest(
+            &serde_json::to_vec(&raw).unwrap(),
+            PUBLIC_CATALOG,
+            None,
+            &CatalogTrustPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog_window(&source)
+                .iter()
+                .map(|entry| entry.version.as_str())
+                .collect::<Vec<_>>(),
+            ["2.1.2.0", "2.1.5.0", "2.1.3.0"]
+        );
     }
 
     #[test]

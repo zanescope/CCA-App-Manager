@@ -11,7 +11,10 @@ const sameApp = (a, b) => a.appVersion && b.appVersion && compareVersions(a.appV
 export function stableHistory(entries, limit = DESKTOP_LIMIT) {
   const seen = new Set();
   const releases = [];
-  for (const entry of entries) {
+  // Prefer proven application evidence over a package-only alias of the
+  // exact same bytes. Keep the established order within each group.
+  const ordered = [...entries.filter(item => item.appVersion), ...entries.filter(item => !item.appVersion)];
+  for (const entry of ordered) {
     if (!isStableVersion(entry.version) ||
         (entry.appVersion !== undefined && !isStableVersion(entry.appVersion)) ||
         (entry.packageVersion !== undefined && !isStableVersion(entry.packageVersion))) continue;
@@ -25,12 +28,14 @@ export function stableHistory(entries, limit = DESKTOP_LIMIT) {
     seen.add(digest);
     releases.push(entry);
   }
-  // Partial legacy histories may lack package metadata. Only compare package
-  // numbers when all entries have them, keeping the sort transitive.
-  const byPackage = releases.every(item => isStableVersion(revision(item)));
+  // Never compare a package-only row to a known application. An unknown
+  // release occupies a spare slot only after all proven app releases.
+  const known = releases.filter(item => item.appVersion);
+  const unknown = releases.filter(item => !item.appVersion);
+  const byPackage = unknown.every(item => isStableVersion(revision(item)));
   const days = new Map(), schemes = new Map();
   if (!byPackage) {
-    for (const item of releases) {
+    for (const item of unknown) {
       if (item.id !== "codex-desktop" || !item.platform.startsWith("windows-") ||
           (item.installerKind !== "native-installer" && !item.systemProductId)) continue;
       const { nums } = parseVersion(item.version);
@@ -41,23 +46,18 @@ export function stableHistory(entries, limit = DESKTOP_LIMIT) {
       days.set(item, day);
     }
   }
-  releases.sort((a, b) => {
+  unknown.sort((a, b) => {
     if (byPackage) return compareVersions(revision(b), revision(a)) || compareVersions(b.version, a.version);
     const day = days.get(a);
     if (day && day === days.get(b) && schemes.get(day).size > 1) return 0;
     return compareVersions(b.version, a.version);
   });
-  // Keep unknown application labels in their previous positions. A package
-  // build counter is not comparable to an application release counter.
-  const known = releases.filter(item => item.appVersion);
   known.sort((a,b) => compareVersions(b.appVersion, a.appVersion) ||
     Number(isStableVersion(revision(b))) - Number(isStableVersion(revision(a))) ||
     compareVersions(revision(b), revision(a)) || 0);
-  let next = 0;
   const result = [];
-  for (const candidate of releases) {
+  for (const release of [...known, ...unknown]) {
     if (result.length >= limit) break;
-    const release = candidate.appVersion ? known[next++] : candidate;
     if (!result.some(other => sameApp(release, other) ||
         compareVersions(release.version, other.version) === 0)) result.push(release);
   }

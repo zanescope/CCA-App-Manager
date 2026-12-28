@@ -26,12 +26,20 @@ function keys(value, allowed) {
   for (const key of Object.keys(value)) check(allowed.includes(key), "Unknown field " + key);
 }
 
+function publicDomain(host) {
+  const domain = host.toLowerCase().replace(/\.$/, "");
+  return domain.length <= 253 && domain.includes(".") &&
+    !isIP(domain.replace(/^\[|\]$/g, "")) &&
+    !/(^|\.)(?:localhost|local|internal|home\.arpa)$/.test(domain) &&
+    domain.split(".").every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part));
+}
+
 function validateUrl(raw) {
   check(typeof raw === "string" && Buffer.byteLength(raw) <= 2048 &&
     /^https:\/\/[^/]/i.test(raw) && !/[\s\\?#\p{Cc}]/u.test(raw), "Invalid feed URL");
   const url = new URL(raw);
   check(url.protocol === "https:" && !url.username && !url.password && url.port !== "0" &&
-    !isIP(url.hostname.replace(/^\[|\]$/g, "")) && !/(^|\.)localhost\.?$/.test(url.hostname),
+    publicDomain(url.hostname),
     "Use a public HTTPS domain without credentials");
 }
 
@@ -39,7 +47,7 @@ function positiveInt(n) {
   return Number.isInteger(n) && n > 0 && n <= 0xffffffff;
 }
 
-function validate(release, allowExpired = false) {
+function validate(release, allowExpired = false, publishing = false) {
   keys(release, ["schemaVersion", "flavorId", "revision", "expiresAt", "rules", "managerUrl",
     "manifestUrl", "manifestSha256", "catalogUrl", "catalogSha256"]);
   check(release.schemaVersion === 1 && positiveInt(release.revision), "Expected schemaVersion 1 and a positive revision");
@@ -68,6 +76,11 @@ function validate(release, allowExpired = false) {
     }
     check(!rule.verified || !rule.platform?.startsWith("macos-") || rule.asarSha256,
       "A verified macOS rule requires the reviewed ASAR digest");
+    // Older signed snapshots still establish rollback floors and vetoes.
+    // A new approval of Claude on macOS must cover both archives.
+    if (publishing && rule.verified && rule.app === "claude" && rule.platform?.startsWith("macos-")) {
+      check(rule.secondaryAsarSha256, "A verified Claude macOS rule requires both archive digests");
+    }
     for (const field of ["version", "minimumManagerVersion", "minVersion", "maxVersion"]) {
       const v = rule[field];
       if (v === undefined) continue;
@@ -109,7 +122,7 @@ function collectCatalog(bytes) {
     Array.isArray(catalog.apps) && catalog.apps.length, "Invalid catalog");
   const redirects = catalog.allowedRedirectHosts ?? [];
   check(Array.isArray(redirects) && redirects.every(host => typeof host === "string" &&
-    /^[a-z0-9.-]+$/i.test(host) && !host.includes("..")), "Expected exact catalog redirect hosts");
+    publicDomain(host) && publicDomain(new URL("https://" + host).hostname)), "Expected exact public catalog redirect hosts");
   const seen = new Set();
   const histories = new Map();
   for (const app of catalog.apps) {
@@ -119,7 +132,8 @@ function collectCatalog(bytes) {
       "Expected a published installer catalog, not its input configuration");
     app.sources.forEach((source, i) => {
       check(typeof source.kind === "string", "Missing installer source kind");
-      catalogSource(source, i, "official", entry.id);
+      const checked = catalogSource(source, i, "official", entry.id);
+      check(publicDomain(new URL(checked.url).hostname), "Expected a public installer source domain");
     });
   }
 }
@@ -227,7 +241,7 @@ function sign() {
       "Conflicting " + pin);
     release[pin] = hash;
   }
-  validate(release);
+  validate(release, false, true);
   check(digest(release.flavorId.toLowerCase()) !== channel.stateId, "Retired channel ID");
   const privateKey = signingKey(keyFile, secret);
   const key = publicHex(privateKey);

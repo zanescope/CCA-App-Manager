@@ -311,6 +311,28 @@ test("offline staging rejects mixed package/build evidence without changing lega
   assert.notEqual(stage({packageFormat:"zip"}),0);
 });
 
+test("offline signing refuses non-public source and redirect hosts and requires both reviewed Claude archives on macOS",t=>{
+  const {cwd,env,run}=publisher(t);
+  env.CCA_COMPATIBILITY_URL="https://fixtures.example.test/channel/compatibility.json";
+  const row={id:"claude-desktop",platform:"macos-arm64",kind:"desktop",installerKind:"native-installer",
+    version:"3.1.0",sha256:"a".repeat(64),sizeBytes:41};
+  const publish=({url="https://mirror.example.test/pkg.dmg",host="download.example.test",rules=[]}={})=>{
+    fs.writeFileSync(path.join(cwd,"release.json"),JSON.stringify({schemaVersion:1,flavorId:"test",
+      revision:40,rules,expiresAt:new Date(Date.now()+86400000).toISOString()}));
+    fs.writeFileSync(path.join(cwd,"catalog.json"),JSON.stringify({schemaVersion:1,publishedAt:"2026-12-25",
+      allowedRedirectHosts:[host],apps:[{...row,sources:[{kind:"official",priority:1,url}]}]}));
+    return run("stage","release.json",crypto.randomUUID(),"--catalog","catalog.json");
+  };
+  for(const host of ["127.0.0.1","192.168.2.1","localhost","api.localhost","service.internal","[::1]","[::ffff:7f00:1]"]){
+    assert.notEqual(publish({url:"https://"+host+"/pkg.dmg"}).status,0,host+" URL");
+    assert.notEqual(publish({host}).status,0,host+" redirect");
+  }
+  const review={app:"claude",platform:"macos-arm64",verified:true,asarSha256:"a".repeat(64)};
+  assert.notEqual(publish({rules:[review]}).status,0);
+  assert.equal(publish({rules:[{...review,secondaryAsarSha256:"b".repeat(64)}]}).status,0);
+  assert.equal(publish({rules:[{...review,verified:false,plugin:false}]}).status,0);
+});
+
 test("a package label cannot mask duplicate or prerelease application versions in a signed history", t => {
   const {cwd,env,run}=publisher(t);
   env.CCA_COMPATIBILITY_URL="https://fixtures.example.test/channel/compatibility.json";

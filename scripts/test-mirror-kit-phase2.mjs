@@ -268,11 +268,13 @@ test("a verified MSIX revision replaces the catalog slot without overwriting the
   const outDir=temporary(t);
   const [codex]=JSON.parse(fs.readFileSync(path.join(root,"mirror-kit/upstream-sources.example.json"),"utf8")).targets;
   const appVersion="26.1218.42000";
-  const probe=(build,previousState)=>runProbeCycle({config:{targets:[codex]},outDir,previousState,
+  let downloads=0;
+  const probe=(build,previousState,feedBuild=build)=>runProbeCycle({config:{targets:[codex]},outDir,previousState,
     fetchImpl:async(url,init)=>{
       if(url===codex.versionFeedUrl)return Response.json({packageIdentity:"OpenAI.Codex",
-        storeProductId:codex.systemProductId,buildVersion:build,releaseVersion:appVersion});
+        storeProductId:codex.systemProductId,buildVersion:feedBuild,releaseVersion:appVersion});
       assert.equal(url,codex.url);
+      if(init.method!=="HEAD") downloads++;
       return new Response(init.method==="HEAD"?null:build,{headers:{
         "x-ms-meta-package_identity":"OpenAI.Codex","x-ms-meta-architecture":"x64",
         "x-ms-meta-package_version":build,"content-length":String(build.length),etag:'"'+build+'"',
@@ -289,6 +291,65 @@ test("a verified MSIX revision replaces the catalog slot without overwriting the
   assert.deepEqual([row.version,row.appVersion,row.packageVersion,row.packageFormat],
     [appVersion,appVersion,"26.1218.5801.0","msix"]);
   assert.equal(row.sha256,sha("26.1218.5801.0"));
+  const stale=await probe("26.1218.5800.0",next.state);
+  const repeated=await probe("26.1218.5800.0",stale.state);
+  assert.equal(downloads,2);
+  assert.equal(repeated.changed.length,0);
+  assert.equal(repeated.state.entries["codex-desktop:windows-x64"].packageVersion,row.packageVersion);
+  const lagged=await probe("26.1218.5800.0",next.state,"26.1218.5801.0");
+  assert.equal(downloads,2,"the release feed can already point at the latest package");
+  assert.equal(lagged.changed.length,0);
+  const isolated=await probe("26.1218.5801.0");
+  assert.equal(isolated.changed[0].objectKey,next.changed[0].objectKey);
+  const legacy=structuredClone(prior.state);
+  const unversioned=legacy.entries["codex-desktop:windows-x64"];
+  delete unversioned.appVersion;
+  delete unversioned.packageVersion;
+  delete unversioned.msixPackageVersion;
+  unversioned.fileName=unversioned.fileName.replace("-pkg-26.1218.5800.0","");
+  unversioned.objectKey=unversioned.objectKey.replace("-pkg-26.1218.5800.0","");
+  const upgraded=await probe("26.1218.5801.0",legacy);
+  assert.equal(upgraded.changed[0].objectKey,next.changed[0].objectKey);
+  assert.notEqual(upgraded.changed[0].objectKey,unversioned.objectKey);
+});
+
+test("one temporary metadata race or incomplete transfer never cancels another valid desktop",async t=>{
+  const [codex]=JSON.parse(fs.readFileSync(path.join(root,"mirror-kit/upstream-sources.example.json"),"utf8")).targets;
+  const direct={...target,id:"claude-desktop",strategy:"direct-url",version:"1.5",url:origin+"/valid"};
+  const fallback={...target,id:"antigravity-desktop",strategy:"direct-url",version:"1.5",url:origin+"/truncated"};
+  const fetchImpl=async(url,init)=>{
+    if(url===codex.versionFeedUrl) return Response.json({});
+    if(url===direct.url)return new Response("valid");
+    if(url===fallback.url)return new Response("short",{headers:{"content-length":"50"}});
+    assert.equal(url,codex.url);
+    return new Response(init.method==="HEAD"?null:"package",{headers:{
+      "x-ms-meta-package_identity":"OpenAI.Codex","x-ms-meta-architecture":"x64",
+      "x-ms-meta-package_version":"26.1218.5800.0","content-length":"7",
+      etag:init.method==="HEAD"?'"before"':'"after"',
+    }});
+  };
+  const probe=targets=>runProbeCycle({config:{targets},outDir:temporary(t),fetchImpl});
+  const result=await probe([direct,codex,fallback]);
+  assert.deepEqual(result.changed.map(x=>x.id),[direct.id]);
+  assert.equal(result.failed.length,2);
+  assert.ok(result.failed.every(f=>f.reason==="upstream-unavailable"));
+  await assert.rejects(probe([codex]),/changed during download/);
+  await assert.rejects(probe([fallback]),/Truncated/);
+  await assert.rejects(probe([direct,{...fallback,url:direct.url,sha256:sha("different")}]),/SHA-256/);
+});
+
+test("known applications are ranked before unknown package-only entries, without swapping mixed slots",()=>{
+  const entries=[[2,5],[3,null],[5,4]].map(([build,app])=>({
+    id:"codex-desktop",kind:"desktop",platform:"windows-x64",installerKind:"native-installer",
+    version:"2.1."+build+".0",packageVersion:"2.1."+build+".0",packageFormat:"msix",
+    ...(app && {appVersion:"2.1."+app}),sha256:sha(String(build)),sizeBytes:512,fileName:"Codex-"+build+".msix"
+  }));
+  const {manifest}=buildCatalogArtifacts({entries,githubRepo:"test/repo"});
+  assert.deepEqual(manifest.apps.map(r=>r.version),["2.1.2.0","2.1.5.0","2.1.3.0"]);
+  const alias={...entries[0]};
+  delete alias.appVersion;
+  const overlap=buildCatalogArtifacts({entries:[alias,...entries],githubRepo:"test/repo"});
+  assert.deepEqual(overlap.manifest.apps.map(r=>r.appVersion),["2.1.5","2.1.4",undefined]);
 });
 
 test("Sparkle distinguishes app labels and builds, selecting only the newest build of the same app", async t=>{

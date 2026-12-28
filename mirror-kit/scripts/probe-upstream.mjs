@@ -244,6 +244,7 @@ export async function resolveUpstreamCandidate(target, { fetchImpl, allowLocalTe
       deliveryOnly: true,
       msixPackageVersion: resolved.packageVersion,
       packageVersion:resolved.packageVersion,
+      storePackageFullName: resolved.packageFullName,
       packageFormat:packageFormatOf(resolved.fileName),
       ...(version !== resolved.packageVersion && {appVersion:version}),
       etag: resolved.packageFullName,
@@ -371,7 +372,8 @@ export async function downloadAndHashFile(url, destPath, {
     }, fs.createWriteStream(tempPath, { flags: "wx" }), { signal });
     const declared = response.headers.get("content-length");
     if (!sizeBytes || (declared !== null && Number(declared) !== sizeBytes)) {
-      throw new IntegrityError("Truncated or empty upstream installer");
+      // A broken transport has no complete artifact to authenticate.
+      throw new Error("Truncated or empty upstream installer");
     }
     const downloaded = {
       finalUrl, sizeBytes, sha256: hasher256.digest("hex"),
@@ -419,14 +421,37 @@ export function buildCanonicalArtifactNames(target, version, upstreamUrl) {
   return { fileName, objectKey, releaseTag };
 }
 
+function sameDelivery(entry, candidate) {
+  if (!entry || !candidate.packageVersion ||
+      (entry.packageVersion ?? entry.msixPackageVersion) !== candidate.packageVersion ||
+      entry.sizeBytes !== candidate.expectedSizeBytes) return false;
+  if (candidate.msix) return entry.etag === candidate.msix.etag;
+  if (!candidate.storePackageFullName || entry.storePackageFullName !== candidate.storePackageFullName) return false;
+  return candidate.expectedSha256 ? entry.sha256 === candidate.expectedSha256 :
+    !!candidate.expectedSha1Base64 && entry.storeSha1Base64 === candidate.expectedSha1Base64;
+}
+
 function matchesCandidate(entry, candidate, appcast) {
   return entry.version === candidate.version &&
     (!candidate.appVersion || entry.appVersion === candidate.appVersion) &&
     (!candidate.packageVersion || entry.packageVersion === candidate.packageVersion) &&
-    (appcast ? (!candidate.etag || entry.sparkleSignature === candidate.etag) : entry.upstreamUrl === candidate.url) &&
-    (!candidate.msix || (entry.msixPackageVersion === candidate.msix.packageVersion && entry.etag === candidate.msix.etag)) &&
+    (appcast ? (!candidate.etag || entry.sparkleSignature === candidate.etag) :
+      candidate.msix || candidate.storePackageFullName ? sameDelivery(entry,candidate) :
+        entry.upstreamUrl === candidate.url) &&
     (!candidate.expectedSizeBytes || entry.sizeBytes === candidate.expectedSizeBytes) &&
     (!candidate.expectedSha256 || entry.sha256 === candidate.expectedSha256);
+}
+
+// A legacy object without both version identities cannot authorize a
+// rewrite. A proven revision may supersede its label under a different
+// immutable key and attachment name, leaving the original object intact.
+function replacesLegacyLabel(entry, revision) {
+  return entry.version === revision.version && revision.version === revision.appVersion &&
+    revision.packageVersion && revision.packageVersion !== revision.version &&
+    (!entry.appVersion || !entry.packageVersion) &&
+    (entry.packageVersion ?? entry.msixPackageVersion) !== revision.packageVersion &&
+    entry.objectKey && entry.fileName &&
+    entry.objectKey !== revision.objectKey && entry.fileName !== revision.fileName;
 }
 
 async function syncCandidate(target, candidate, snapshots, { dryRun, outDir, maxBytes, fetchImpl, allowLocalTest }) {
@@ -444,10 +469,7 @@ async function syncCandidate(target, candidate, snapshots, { dryRun, outDir, max
   }
   // Rebuilt packages may share an application label. Do not overwrite
   // the old immutable mirror object when publishing a distinct revision.
-  const prior = snapshots.find(row => row.version === candidate.version);
-  const priorRevision = prior?.packageVersion ?? prior?.msixPackageVersion;
-  if (priorRevision && evidence.packageVersion && priorRevision !== evidence.packageVersion &&
-      prior.appVersion === evidence.appVersion && evidence.appVersion) {
+  if (evidence.packageVersion && evidence.appVersion && evidence.packageVersion !== candidate.version) {
     const suffix = "-pkg-" + evidence.packageVersion.replace(/[^A-Za-z0-9._-]/g, "-");
     fileName = fileName.replace(/(?=\.[^.]+$|$)/, suffix);
     objectKey = sanitizeObjectKey(objectKey.slice(0,objectKey.lastIndexOf("/")+1) + fileName);
@@ -458,8 +480,12 @@ async function syncCandidate(target, candidate, snapshots, { dryRun, outDir, max
   };
   if (dryRun) return { ...fields, upstreamUrl: candidate.url, dryRun: true };
   const localPath = path.join(outDir, ...objectKey.split("/"));
-  const published = snapshots.find(entry => entry.objectKey === objectKey ||
-    (entry.version === candidate.version && (!priorRevision || !evidence.packageVersion || priorRevision === evidence.packageVersion)));
+  const published = snapshots.find(entry => {
+    const previous = entry.packageVersion ?? entry.msixPackageVersion;
+    if (entry.objectKey === objectKey || (entry.fileName === fileName && entry.releaseTag === releaseTag)) return true;
+    return entry.version === candidate.version && !replacesLegacyLabel(entry, fields) &&
+      (!previous || !evidence.packageVersion || previous === evidence.packageVersion);
+  });
   if (candidate.allowTrustedDeliveryHttp && !candidate.expectedSha256 && !candidate.expectedSha1Base64) {
     throw new IntegrityError("Refusing unverified HTTP delivery download without digest for " + slotKey);
   }
@@ -473,6 +499,8 @@ async function syncCandidate(target, candidate, snapshots, { dryRun, outDir, max
     upstreamUrl: downloaded.finalUrl,
     ...(candidate.msix ? { msixPackageVersion: candidate.msix.packageVersion, etag: candidate.msix.etag } : {}),
     ...(candidate.msixPackageVersion ? { msixPackageVersion: candidate.msixPackageVersion } : {}),
+    ...(candidate.storePackageFullName && {storePackageFullName: candidate.storePackageFullName,
+      storeSha1Base64: downloaded.sha1Base64}),
     ...(target.strategy === "sparkle-appcast" && candidate.etag ? { sparkleSignature: candidate.etag } : {}),
     ...(candidate.releaseNotesUrl ? { releaseNotesUrl: candidate.releaseNotesUrl } : {}),
     ...(target.systemProductId ? { systemProductId: target.systemProductId } : {}),
@@ -525,13 +553,28 @@ export async function runProbeCycle({
           if (best.length === limit && compareVersions(candidate.version, best.at(-1).version) < 0) break;
         }
         // A temporary feed outage must not relabel a previously identified package.
-        if (candidate.msix && candidate.version === candidate.msix.packageVersion &&
-            prev?.msixPackageVersion === candidate.msix.packageVersion && prev.etag === candidate.msix.etag) {
-          candidate.version = prev.version;
-          if (prev.appVersion) candidate.appVersion=prev.appVersion;
-          else if (candidate.version!==candidate.packageVersion) delete candidate.packageVersion;
+        const store = candidate.msix || candidate.storePackageFullName;
+        const retained = store && snapshots.find(item => sameDelivery(item,candidate));
+        if (retained && candidate.version === candidate.packageVersion) {
+          candidate.version = retained.version;
+          if (retained.appVersion) candidate.appVersion=retained.appVersion;
+          else if (candidate.version!==candidate.packageVersion) {
+            // The legacy receipt pins the same package and ETag, but has
+            // no separate application label. Wait for renewed feed evidence.
+            unchanged.push({slotKey, version:retained.version, sha256:retained.sha256});
+            continue;
+          }
         }
-        const known = (appcast ? snapshots : [prev]).find(item => item && matchesCandidate(item, candidate, appcast));
+        // A known newer build of this exact application already occupies
+        // its history slot. Do not redownload a displaced CDN revision.
+        if (candidate.packageVersion && snapshots.some(item =>
+          (candidate.appVersion ? compareVersions(item.appVersion,candidate.appVersion) === 0 :
+            store && item === prev) &&
+          compareVersions(item.packageVersion ?? item.msixPackageVersion,candidate.packageVersion) === 1)) {
+          skipped.push({id, platform, reason:"superseded-package-revision"});
+          continue;
+        }
+        const known = (appcast || store ? snapshots : [prev]).find(item => item && matchesCandidate(item, candidate, appcast));
         if (known) {
           unchanged.push({ slotKey, version: known.version, sha256: known.sha256 });
           continue;
@@ -553,7 +596,7 @@ export async function runProbeCycle({
         }
         // A bootstrapper may carry different labels. Only a verified MSIX
         // package number can independently attest a change in release label.
-        if (!candidate.msix && [...updates, ...snapshots].some(item =>
+        if (!store && [...updates, ...snapshots].some(item =>
           item.version !== candidate.version && item.sha256.toLowerCase() === update.sha256)) {
           skipped.push({ id, platform, reason: "unchanged-package-different-version" });
           continue;
@@ -565,7 +608,8 @@ export async function runProbeCycle({
       // A cached single-release feed can lag behind an earlier refresh.
       // Rank it alongside authenticated history, just like an appcast.
       // New records go first to retain a verified MSIX label correction.
-      const ranked = desktop ? stableHistory([...records, ...snapshots], limit) : records;
+      const historyRows = snapshots.filter(entry => !records.some(item => replacesLegacyLabel(entry, item)));
+      const ranked = desktop ? stableHistory([...records, ...historyRows], limit) : records;
       // The operator may explicitly reselect a pinned direct URL that is
       // already inside this window. Keep that artifact out of its own history.
       if (desktop && target.strategy === "direct-url" && target.sha256 &&

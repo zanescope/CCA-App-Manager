@@ -51,6 +51,8 @@ export function checkCodexMsixDownload(response, expected) {
   const actual = packageMetadata(response, expected.architecture);
   if (actual.etag !== expected.etag || actual.packageVersion !== expected.packageVersion ||
       actual.sizeBytes !== expected.sizeBytes) {
-    throw new IntegrityError("Codex offline MSIX changed during download. Retry the probe.");
+    // Both responses passed identity and architecture validation. A build
+    // rollover between HEAD and GET only invalidates this target's probe.
+    throw new Error("Codex offline MSIX changed during download. Retry the probe.");
   }
 }

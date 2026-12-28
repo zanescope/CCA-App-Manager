@@ -775,6 +775,29 @@ test("msstore strategy resolves signed Store MSIX via DisplayCatalog + FE3 and v
     assert.equal(res.changed[0].packageFormat, "msix");
     assert.equal(res.changed[0].sha256, msixSha256);
     assert.equal(res.changed[0].systemProductId, "9PLM9XGG6VKS");
+    let live=false, pulls=0;
+    const [platformTarget]=JSON.parse(fs.readFileSync(new URL("../mirror-kit/upstream-sources.example.json",import.meta.url))).targets;
+    const target={...platformTarget,strategy:"msstore",productId:"9PLM9XGG6VKS",architecture:"x64",
+      versionFeedUrl:"https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json",
+      buildVersionPath:"buildVersion",releaseVersionPath:"releaseVersion"};
+    const probe=previousState=>runProbeCycle({config:{targets:[target]},outDir:tmpDir,previousState,
+      fetchImpl:async(url,init)=>{
+        if(url===target.versionFeedUrl&&!live) return Response.json({});
+        if(url.startsWith("http://tlu.dl.delivery.mp.microsoft.com/"))pulls++;
+        return mockFetch(url,init);
+      }});
+    const older=await probe();
+    assert.equal(older.changed[0].version,"26.1209.2433.0");
+    live=true;
+    const recovered=await probe(older.state);
+    assert.equal(recovered.state.entries["codex-desktop:windows-x64"].appVersion,"26.1209.21633");
+    const recoveredPulls=pulls;
+    const unchanged=await probe(recovered.state);
+    assert.equal(pulls,recoveredPulls);
+    assert.equal(unchanged.changed.length,0);
+    live=false;
+    assert.equal((await probe(unchanged.state)).changed.length,0);
+    assert.equal(pulls,recoveredPulls);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
