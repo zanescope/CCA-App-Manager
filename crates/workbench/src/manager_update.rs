@@ -163,7 +163,7 @@ pub fn manager_version_info(current_version: &str) -> ManagerVersionInfo {
     ManagerVersionInfo {
         flavor_id: crate::default_flavor_id().into(),
         current_version: clean_version(current_version),
-        platform: crate::installer_trust::host_platform(),
+        platform: crate::installer_trust::manager_platform(),
         default_release_page_url: DEFAULT_MANAGER_RELEASE_PAGE_URL.to_string(),
         default_update_url: DEFAULT_MANAGER_UPDATE_URL.to_string(),
     }
@@ -542,7 +542,7 @@ impl OperationCoordinator {
         let launch_name = format!("manager-{expected_sha256}{extension}");
         let path = dir.join(&launch_name);
         tx_engine::checked_path(&path)?;
-        let source = crate::installer_trust::lock_installer(&verified)?;
+        let source = crate::download::package_cache::pin_archive(&verified)?;
         if source.metadata()?.len() != ticket.asset.size_bytes
             || tx_engine::file_sha256_hex(&verified)? != expected_sha256
         {
@@ -556,9 +556,9 @@ impl OperationCoordinator {
             // create_new in the export helper prevents a concurrent replacement.
             export_verified_to_downloads(&verified, &dir, &launch_name, expected_sha256)?;
         }
-        drop(source);
         tx_engine::checked_path(&path)?;
-        let locked = crate::installer_trust::lock_installer(&path)?;
+        let locked = crate::download::package_cache::pin_archive(&path)?;
+        drop(source);
         if !locked.metadata()?.is_file()
             || locked.metadata()?.len() != ticket.asset.size_bytes
             || tx_engine::file_sha256_hex(&path)? != expected_sha256
@@ -605,7 +605,7 @@ impl OperationCoordinator {
             current_version,
             update_url,
             mirror_prefix,
-            &crate::installer_trust::host_platform(),
+            &crate::installer_trust::manager_platform(),
             AddressPolicy::PublicHttps,
         )
         .await
@@ -980,7 +980,7 @@ impl OperationCoordinator {
             id: "cca-app-manager".into(),
             kind: CatalogAppKind::Desktop,
             version: ticket.version,
-            platform: crate::installer_trust::host_platform(),
+            platform: crate::installer_trust::manager_platform(),
             installer_kind: InstallerKind::NativeInstaller,
             system_product_id: None,
             size_bytes: expected_size_bytes,
@@ -1143,7 +1143,7 @@ mod tests {
                 current_version: "1.0".into(),
                 latest_version: "2.0".into(),
                 has_update: true,
-                platform: crate::installer_trust::host_platform(),
+                platform: crate::installer_trust::manager_platform(),
                 release_url: "https://updates.example.org/".into(),
                 release_name: None,
                 published_at: None,

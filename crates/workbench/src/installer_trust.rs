@@ -247,13 +247,85 @@ fn install_actions(
     actions
 }
 
-pub(crate) fn host_platform() -> String {
-    let arch = match std::env::consts::ARCH {
+fn platform_for(os: &str, arch: &str) -> String {
+    let arch = match arch {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
     };
-    format!("{}-{arch}", std::env::consts::OS)
+    format!("{os}-{arch}")
+}
+
+#[cfg(any(windows, test))]
+fn windows_native_arch(machine: u16) -> Option<&'static str> {
+    match machine {
+        0xaa64 => Some("aarch64"),
+        0x8664 => Some("x86_64"),
+        0x014c => Some("x86"),
+        _ => None,
+    }
+}
+
+/// The package catalog follows the physical system. The self-updater
+/// must continue to target the architecture of the running manager.
+pub(crate) fn system_architecture() -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+        let (mut process, mut native) = (0, 0);
+        // SAFETY: the current-process pseudo handle is valid and both
+        // machine values are distinct, writable u16s.
+        if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) } != 0 {
+            if let Some(arch) = windows_native_arch(native) {
+                return arch;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut translated = 0i32;
+        let mut size = std::mem::size_of_val(&translated);
+        // SAFETY: read one integer, with the exact output buffer length.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                std::ptr::addr_of_mut!(translated).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result == 0 && size == std::mem::size_of_val(&translated) && translated == 1 {
+            return "aarch64";
+        }
+    }
+    std::env::consts::ARCH
+}
+
+pub(crate) fn manager_platform() -> String {
+    platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub(crate) fn host_platform() -> String {
+    platform_for(std::env::consts::OS, system_architecture())
+}
+
+#[test]
+fn translated_package_selection_is_independent_from_manager_update_target() {
+    assert_eq!(
+        platform_for("windows", windows_native_arch(0xaa64).unwrap()),
+        "windows-arm64"
+    );
+    assert_eq!(
+        platform_for("windows", windows_native_arch(0x8664).unwrap()),
+        "windows-x64"
+    );
+    assert!(windows_native_arch(0).is_none());
+    assert_eq!(platform_for("macos", "aarch64"), "macos-arm64");
+    assert_eq!(
+        manager_platform(),
+        platform_for(std::env::consts::OS, std::env::consts::ARCH)
+    );
 }
 
 pub(crate) fn lock_installer(path: &Path) -> Result<File, WorkbenchError> {
@@ -376,6 +448,13 @@ fn plan_desktop_install(
     Ok(DesktopAction::Launch)
 }
 
+pub(crate) fn native_root_id(path: &Path) -> Result<String, WorkbenchError> {
+    let physical = tx_engine::checked_path(path)?;
+    Ok(tx_engine::sha256_hex(
+        physical.as_os_str().as_encoded_bytes(),
+    ))
+}
+
 struct DesktopInstaller<'a, F> {
     coordinator: &'a OperationCoordinator,
     client: &'a str,
@@ -450,9 +529,8 @@ impl<F: Fn() -> std::io::Result<(String, Option<i32>, bool)>> NativeInstallerDri
         self.discover()
             .and_then(|(version, root)| {
                 if let Some(expected) = self.target_root_id() {
-                    if root.as_deref().is_none_or(|path| {
-                        tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()) != expected
-                    }) {
+                    if root.as_deref().map(native_root_id).transpose()?.as_deref() != Some(expected)
+                    {
                         return Err(WorkbenchError::precondition(
                             "安装位置已变化，请重新选择应用包。",
                         ));
@@ -490,7 +568,10 @@ impl OperationCoordinator {
         version: Option<&str>,
         track: Option<&str>,
     ) -> installer::Result<Option<String>> {
-        let root_id = root.map(|path| tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()));
+        let root_id = root
+            .map(native_root_id)
+            .transpose()
+            .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
         installer::native_installer::reconcile_desktop_handoff_for_root(
             &self.shared_state,
             client,
@@ -500,7 +581,12 @@ impl OperationCoordinator {
             || {
                 let (observed, path) = crate::scan::macos::discover_selected(client, track)
                     .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?;
-                if path.as_deref() != root
+                if path
+                    .as_deref()
+                    .map(native_root_id)
+                    .transpose()
+                    .map_err(|e| installer::InstallerError::Hook(Box::new(e)))?
+                    != root_id
                     || !observed.as_deref().zip(version).is_some_and(|(a, b)| {
                         compare_dotted_versions(a, b) == Some(Ordering::Equal)
                     })
@@ -607,9 +693,7 @@ impl OperationCoordinator {
         let (current, root) = driver.discover()?;
         self.check_linux_installer_target(client, root.as_deref())?;
         if driver.interactive_handoff() {
-            driver.target_root_id = root
-                .as_deref()
-                .map(|path| tx_engine::sha256_hex(path.as_os_str().as_encoded_bytes()));
+            driver.target_root_id = root.as_deref().map(native_root_id).transpose()?;
         }
         let action = if let Some(approval) = approval {
             approval.verify_native(

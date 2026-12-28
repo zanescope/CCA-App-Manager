@@ -385,6 +385,154 @@ async fn expiry_latches_on_refresh_across_rollback_and_resets_only_on_a_new_rele
     assert!(state.view(later + 2 * 86400).expired);
 }
 
+#[test]
+fn clock_evidence_cannot_renew_slow_time_or_poison_a_fresh_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(temp.path());
+    let channel = TestChannel::new(&mut coord);
+    let dir = channel.directory(&coord);
+    create_synced_directories(&dir).unwrap();
+    let source = coord.test_compatibility_source.as_ref().unwrap();
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    let now = Utc::now().timestamp();
+    let date = |instant| {
+        DateTime::<Utc>::from_timestamp(instant, 0)
+            .unwrap()
+            .to_rfc2822()
+    };
+    let envelope = signed(&channel.0, &release(1));
+    let verified = source.verify(&envelope, "test").unwrap();
+    let slow = now - 12 * 3600;
+    state
+        .accept(
+            &dir,
+            "slow",
+            envelope.clone(),
+            verified.clone(),
+            slow,
+            Some(&date(now)),
+        )
+        .unwrap();
+    assert!(!state.view(slow + 23 * 3600).expired);
+    assert!(state.view(slow + 25 * 3600).expired);
+    let before = fs::read(dir.join("veto_floor.json")).unwrap();
+    let future = date(now + 366 * 86400);
+    let _ = state.accept(&dir, "future", envelope, verified, slow + 60, Some(&future));
+    assert!(!state.view(slow + 60).expired);
+    assert_eq!(fs::read(dir.join("veto_floor.json")).unwrap(), before);
+}
+
+#[test]
+fn stale_http_date_cannot_revive_an_old_feed_or_move_a_known_clock_backwards() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(temp.path());
+    let channel = TestChannel::new(&mut coord);
+    let dir = channel.directory(&coord);
+    create_synced_directories(&dir).unwrap();
+    let source = coord.test_compatibility_source.as_ref().unwrap();
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    let now = Utc::now().timestamp();
+    let mut stale = release(2);
+    stale["expiresAt"] = json!("2021-01-01T00:00:00Z");
+    let prior = "Wed, 01 Jan 2020 00:00:00 +0000";
+    let envelope = signed(&channel.0, &stale);
+    let verified = source.verify(&envelope, "test").unwrap();
+    assert!(state
+        .accept(
+            &dir,
+            "past",
+            envelope.clone(),
+            verified.clone(),
+            now,
+            Some(prior)
+        )
+        .is_err());
+    let data = release(1);
+    channel.seed_fixture(&coord, &data);
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    assert!(state
+        .accept(&dir, "older", envelope, verified, now, Some(prior))
+        .is_err());
+    let old = signed(&channel.0, &data);
+    let old_release = source.verify(&old, "test").unwrap();
+    let _ = state.accept(&dir, "forge", old, old_release, now, Some(prior));
+    assert!(state.view(now + 2 * 86400).expired);
+    let next = signed(&channel.0, &release(3));
+    let fresh = source.verify(&next, "test").unwrap();
+    let corrected = Utc::now().to_rfc2822();
+    state
+        .accept(&dir, "new", next, fresh, now + 3 * 86400, Some(&corrected))
+        .unwrap();
+    assert!(!state.view(now + 3 * 86400).expired);
+    assert!(!state.view(now + 10).expired);
+    assert!(state.view(now + 2 * 86400).expired);
+}
+
+#[test]
+fn pending_assets_keep_both_revisions_vetoes_until_the_new_assets_are_activated() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut coord = coordinator(temp.path());
+    let channel = TestChannel::new(&mut coord);
+    channel.with_rules(
+        &coord,
+        5,
+        json!([
+            {"app":"codex","version":"2.0","localization":false,"pluginRevision":10},
+            {"app":"claude","minimumManagerVersion":"77.0"}
+        ]),
+    );
+    let source = coord.test_compatibility_source.as_ref().unwrap();
+    let dir = channel.directory(&coord);
+    let mut state = source.snapshot(&dir, "test", false).unwrap();
+    let mut fresh = release(6);
+    fresh["rules"] = json!([{"app":"codex","plugin":false}]);
+    let next = signed(&channel.0, &fresh);
+    let verified = source.verify(&next, "test").unwrap();
+    let now = Utc::now().timestamp();
+    state
+        .accept(&dir, "before-assets", next.clone(), verified, now, None)
+        .unwrap();
+    for at in [now, now + 2 * 86400] {
+        let pending = state.view(at);
+        assert!(pending.pending_assets);
+        assert_eq!(pending.revision, 5);
+        let rule = pending.rule_for("codex", Some("2.0"), None).unwrap();
+        assert!(!rule.localization && !rule.plugin);
+        assert!(rule.plugin_revision.is_none());
+        assert!(
+            pending
+                .rule_for("codex", Some("1.9"), None)
+                .unwrap()
+                .localization
+        );
+        assert_eq!(
+            pending
+                .rule_for("claude", None, None)
+                .unwrap()
+                .minimum_manager_version
+                .as_deref(),
+            Some("77.0")
+        );
+    }
+    write_atomic_json(
+        &dir.join("active.json"),
+        &Cache {
+            checked_at: now,
+            envelope: next,
+        },
+        "activate",
+    )
+    .unwrap();
+    let current = source.load(&coord).unwrap();
+    assert!(
+        !current.pending_assets
+            && current
+                .rule_for("codex", Some("2.0"), None)
+                .unwrap()
+                .localization
+    );
+}
+
 #[tokio::test]
 async fn expired_keeps_vetoes_and_signed_packs_without_writing_on_read() {
     let tmp = tempfile::tempdir().unwrap();

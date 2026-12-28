@@ -1,6 +1,79 @@
 use super::*;
 use crate::compatibility_feed::CompatibilityRule;
 
+fn unprefixed(raw: &str) -> &str {
+    raw.trim().strip_prefix(['v', 'V']).unwrap_or(raw.trim())
+}
+
+fn exact_package(rule: &CompatibilityRule) -> Option<&str> {
+    let version = unprefixed(rule.version.as_deref()?);
+    (rule.min_version.is_none()
+        && rule.max_version.is_none()
+        && version.split('.').count() == 4
+        && version
+            .split('.')
+            .all(|n| n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u16>().is_ok()))
+    .then_some(version)
+}
+
+enum CodexPackage {
+    Unbound,
+    Verified(String),
+    Damaged,
+}
+
+impl CodexPackage {
+    fn may_match(&self, rule: &CompatibilityRule) -> bool {
+        exact_package(rule).is_some_and(|expected| match self {
+            Self::Unbound => false,
+            Self::Verified(actual) => actual == expected,
+            Self::Damaged => true,
+        })
+    }
+}
+
+fn codex_package(coordinator: &OperationCoordinator, target: &InstallTargetFiles) -> CodexPackage {
+    let root = &target.install_root;
+    let Ok(registered) = coordinator.path_guard.install_root(root) else {
+        return CodexPackage::Unbound;
+    };
+    if registered.app != "codex" {
+        return CodexPackage::Unbound;
+    }
+    if registered.read_only {
+        return crate::scan::versions::package_identity(root, "codex")
+            .map_or(CodexPackage::Damaged, |identity| {
+                CodexPackage::Verified(identity.version)
+            });
+    }
+    match crate::scan::codex_portable_origin(coordinator, root) {
+        Ok(Some(version)) => CodexPackage::Verified(version),
+        Ok(None) => CodexPackage::Unbound,
+        Err(_) => {
+            // Damaged evidence cannot prove a package veto irrelevant. Scope
+            // this fallback to a known MSIX source at this exact root. A
+            // plain ZIP never inherits another copy's Store restrictions.
+            let recorded = coordinator
+                .load_registered_portable_installations_checked()
+                .is_ok_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.app == "codex"
+                            && tx_engine::checked_path(Path::new(&entry.install_root))
+                                .is_ok_and(|path| path == registered.path)
+                            && entry.version_evidence.as_ref().is_some_and(|value| {
+                                value["format"] == "msix" || value["packageVersion"].is_string()
+                            })
+                    })
+                });
+            if recorded || crate::scan::versions::package_identity(root, "codex").is_some() {
+                CodexPackage::Damaged
+            } else {
+                CodexPackage::Unbound
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Policy {
     pub localization: bool,
@@ -42,9 +115,32 @@ impl Policy {
             ));
         }
         let platform = crate::installer_trust::host_platform();
+        let version = version.filter(|v| compare_dotted_versions(v, v).is_some());
+        let relevant_veto = |rule: &CompatibilityRule| {
+            rule.app == *app
+                && rule.platform.as_deref().is_none_or(|p| p == platform)
+                && (!rule.plugin || !rule.localization || rule.minimum_manager_version.is_some())
+        };
+        let package = if cfg!(windows)
+            && app == "codex"
+            && version.is_some()
+            && feed
+                .restrictions()
+                .any(|rule| relevant_veto(rule) && exact_package(rule).is_some())
+        {
+            codex_package(coordinator, target)
+        } else {
+            CodexPackage::Unbound
+        };
+        // Missing version evidence must not bypass a possible veto. An exact
+        // Store identity may only add restrictions. It is never a release
+        // range, review approval, or a trigger to install a newer plugin.
+        let extra_veto = |rule: &CompatibilityRule| {
+            relevant_veto(rule) && (version.is_none() || package.may_match(rule))
+        };
         let candidates = || {
             feed.restrictions()
-                .filter(|r| r.applies_to(app, version, &platform))
+                .filter(|r| r.applies_to(app, version, &platform) || extra_veto(r))
         };
         // No large-file reads for a feed consisting only of app/version rules.
         let (primary, secondary) = if candidates().any(|r| r.asar_sha256.is_some()) {
@@ -62,7 +158,7 @@ impl Policy {
                     .as_ref()
                     .filter(|b| {
                         b.app == *app
-                            && Some(b.app_version.as_str()) == version
+                            && version.is_some_and(|v| unprefixed(&b.app_version) == unprefixed(v))
                             && b.last_patched_files.get(role) == Some(&live)
                     })
                     .and_then(|b| b.files.iter().find(|f| f.role == role))
@@ -93,6 +189,19 @@ impl Policy {
         let mut policy = Self::for_rule(rule.as_ref());
         policy.verified =
             rule.is_some_and(|r| r.reviewed_for(&platform, target.secondary_asar.is_some()));
+        let matches = |expected: Option<&str>, actual: Option<&str>| {
+            expected.is_none_or(|hash| actual.is_some_and(|value| value.eq_ignore_ascii_case(hash)))
+        };
+        for veto in feed.restrictions().filter(|r| {
+            extra_veto(r)
+                && matches(r.asar_sha256.as_deref(), primary.as_deref())
+                && matches(r.secondary_asar_sha256.as_deref(), secondary.as_deref())
+        }) {
+            let limits = Self::for_rule(Some(veto));
+            policy.localization &= limits.localization;
+            policy.plugin &= limits.plugin;
+            policy.upgrade_manager |= limits.upgrade_manager;
+        }
         Ok(policy)
     }
 
@@ -116,10 +225,7 @@ pub(crate) fn enforce(
         return Ok(());
     }
     let version = asar_core::open_header(&target.primary_asar)?.extract_package_version();
-    let version = version
-        .as_deref()
-        .map(|v| v.trim().trim_start_matches(['v', 'V']));
-    let policy = Policy::resolve(coordinator, &feed, target, version)?;
+    let policy = Policy::resolve(coordinator, &feed, target, version.as_deref())?;
     let allowed = if plugin {
         policy.plugin
     } else {

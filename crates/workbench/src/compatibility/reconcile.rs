@@ -310,7 +310,17 @@ impl RunState {
     ) -> Result<bool, WorkbenchError> {
         let coord = run.coordinator;
         let app = client.app;
+        // Protect the selected installation for the entire decision and
+        // commit. A cached report may still describe a valid inactive root.
+        let _selection = coord.hold_selection(app.as_str())?;
         let target = coord.resolve_install_target_from_asar(app.as_str(), path)?;
+        if coord
+            .require_active_root(app.as_str(), &target.install_root)
+            .is_err()
+        {
+            status.explain("已切换安装副本，请重新扫描。");
+            return Ok(false);
+        }
         if let Some(reason) = electron_state::macos_bundle_write_restriction(&target) {
             status.match_kind = "blocked".into();
             status.localization = "blocked".into();
@@ -321,8 +331,9 @@ impl RunState {
         let version = parsed.extract_package_version();
         let Some(version) = version
             .as_deref()
-            .map(|s| s.trim().trim_start_matches(['v', 'V']))
-            .filter(|v| Some(*v) == client.version && compare_dotted_versions(v, v).is_some())
+            .filter(|v| compare_dotted_versions(v, v).is_some())
+            .map(|s| s.trim().strip_prefix(['v', 'V']).unwrap_or(s.trim()))
+            .filter(|v| Some(*v) == client.version)
         else {
             status.message = Some("暂时无法核对内部版本，已暂停自动恢复。".into());
             return Ok(false);
@@ -662,8 +673,8 @@ impl RunState {
                     standalone = false;
                     if let Some(notice) = notice {
                         status.localization = match app {
-                            TargetApp::Claude => "withNotice",
-                            _ => "deferred",
+                            TargetApp::Claude | TargetApp::Codex => "withNotice",
+                            TargetApp::Antigravity => "deferred",
                         }
                         .into();
                         status.message = Some(notice);

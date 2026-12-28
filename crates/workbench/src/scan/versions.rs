@@ -24,6 +24,10 @@ pub struct ClientVersionInfo {
     pub app_version: Option<String>,
     pub package_version: Option<String>,
     pub source_package_version: Option<String>,
+    /// Eligibility hint only. The review rechecks the registry and embedded
+    /// executable hashes on disk and never trusts this field as authority.
+    #[serde(default)]
+    pub legacy_registered: bool,
     pub inferred_version: Option<String>,
     pub package_format: Option<String>,
     pub artifact_sha256: Option<String>,
@@ -334,6 +338,11 @@ impl Candidate<'_> {
             app_version: None,
             package_version: None,
             source_package_version: None,
+            legacy_registered: app == TargetApp::Codex
+                && channel == "portable"
+                && self
+                    .registration
+                    .is_some_and(|r| r.version_evidence.is_none()),
             inferred_version: None,
             package_format: None,
             artifact_sha256: None,

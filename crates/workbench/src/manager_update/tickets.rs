@@ -27,7 +27,7 @@ fn stale() -> WorkbenchError {
 impl Ticket {
     fn valid(&self, flavor: &str) -> bool {
         self.flavor == flavor
-            && self.platform == crate::installer_trust::host_platform()
+            && self.platform == crate::installer_trust::manager_platform()
             && self.issued.elapsed() < TICKET_TTL
     }
 }
@@ -172,7 +172,7 @@ mod tests {
             current_version: "1.0.0".into(),
             latest_version: "2.0.0".into(),
             has_update: true,
-            platform: crate::installer_trust::host_platform(),
+            platform: crate::installer_trust::manager_platform(),
             release_url: "https://updates.example.org/releases".into(),
             release_name: None,
             published_at: None,

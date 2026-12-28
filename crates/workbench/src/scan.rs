@@ -543,6 +543,18 @@ fn scan_results_inner(
     pre_discovered_claude_store_roots: Option<Vec<PathBuf>>,
     mut preview: impl FnMut(&AllAppsScanReport, &[&str]),
 ) -> Result<AllAppsScanReport, WorkbenchError> {
+    // Public scans and background compatibility scans resolve preferences
+    // under the same non-blocking leases as publication. A track change
+    // already owns its client's write guard, and never takes these reads.
+    let selections = if inspect_backups && requested.is_none() {
+        Some([
+            coordinator.hold_selection("codex")?,
+            coordinator.hold_selection("claude")?,
+            coordinator.hold_selection("antigravity")?,
+        ])
+    } else {
+        None
+    };
     // Merge persisted custom portable installations (strictly read-only on scan!)
     // so custom portable copies created via IPC survive refreshes and restarts.
     let mut persisted_codex_targets: Vec<InstallTargetFiles> = Vec::new();
@@ -812,7 +824,11 @@ fn scan_results_inner(
     // identities for WAL recovery, including the formerly active installation.
     let other_targets = std::iter::once(&antigravity)
         .chain(&other_antigravity)
-        .filter(|copy| copy.detected && copy.install_kind.starts_with("windows-"))
+        .filter(|copy| {
+            copy.detected
+                && (copy.install_kind.starts_with("windows-")
+                    || copy.install_kind.starts_with("linux-"))
+        })
         .filter_map(|copy| {
             scan_target(
                 "antigravity",
@@ -990,7 +1006,29 @@ fn scan_results_inner(
             },
         ],
     );
-    coordinator.path_guard.set_scan(roots, all_targets)?;
+    if let Some((app, track)) = requested {
+        let options = match app {
+            "codex" => &codex_install_options,
+            "claude" => &claude_install_options,
+            "antigravity" => &antigravity_install_options,
+            _ => return Err(WorkbenchError::precondition("未知客户端。")),
+        };
+        if !options.iter().any(|o| o.active && o.track == track) {
+            return Err(WorkbenchError::precondition(
+                "所选安装位置已变化，请重新扫描。",
+            ));
+        }
+        // A switch is not authorized to republish any other client's roots.
+        roots.retain(|root| root.app == app);
+        all_targets.retain(|target| target.app == app);
+        coordinator
+            .path_guard
+            .set_app_scan(app, roots, all_targets)?;
+    } else {
+        coordinator.path_guard.set_scan(roots, all_targets)?;
+    }
+    // A slow backup probe or a progress callback must not block selection.
+    drop(selections);
     let [(cv, cp), (lv, lp), (av, ap)] = std::thread::scope(|scope| {
         let inputs = [
             (codex.asar_path.as_deref(), codex.install_root.as_deref()),
@@ -1069,7 +1107,7 @@ fn scan_results_inner(
         client_versions,
         scanned_at: Utc::now().to_rfc3339(),
         os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
+        arch: crate::installer_trust::system_architecture().to_string(),
         macos_pending_handoffs: if cfg!(target_os = "macos") {
             ["codex", "claude", "antigravity"]
                 .into_iter()

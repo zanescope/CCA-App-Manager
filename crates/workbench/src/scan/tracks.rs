@@ -322,6 +322,76 @@ mod tests {
     }
 
     #[test]
+    fn requested_linux_track_preserves_other_client_inventory_and_inactive_anchors() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let coord = OperationCoordinator::new(
+            tx_engine::SharedStateRoot::with_base_dir(base.join("state")),
+            crate::path_guard::PathGuard::empty(),
+            crate::audit_store::AuditStore::open(base.join("audit.jsonl")),
+            "fixture",
+        );
+        let guard = &coord.path_guard;
+        guard.allow_root(&base).unwrap();
+        let claude = base.join("Claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let target = InstallTargetFiles {
+            app: "claude".into(),
+            install_root: claude.clone(),
+            primary_asar: claude.join("app.asar"),
+            secondary_asar: None,
+            explicit_app_version: None,
+            exe_path: None,
+        };
+        std::fs::write(&target.primary_asar, b"fixture").unwrap();
+        guard.register_writable_installation(target).unwrap();
+        let copy = |location: &str| {
+            let root = base.join(location);
+            let asar = root.join("resources/app.asar");
+            std::fs::create_dir_all(asar.parent().unwrap()).unwrap();
+            std::fs::write(&asar, b"fixture").unwrap();
+            serde_json::from_value::<AntigravityInstallation>(json!({
+                "detected":true,"installKind":"linux-portable",
+                "installRoot":root.display().to_string().trim_start_matches(r"\\?\").replace('\\',"/"),
+                "asarPath":asar,"hasBackup":false,"cacheDirsFound":0,"notes":[]
+            })).unwrap()
+        };
+        let inactive = copy(".local/share/Antigravity");
+        let selected = copy(".local/opt/Antigravity");
+        let empty = json!({"detected":false,"installKind":"not-found","hasBackup":false,
+            "cliDetected":false,"portableRecommended":false,"hasStaleApiKeyHelper":false,"notes":[]});
+        let scan = |track: &str| {
+            scan_results_inner(
+                &coord,
+                false,
+                false,
+                serde_json::from_value(empty.clone()).unwrap(),
+                serde_json::from_value(empty.clone()).unwrap(),
+                inactive.clone(),
+                vec![selected.clone()],
+                Some(("antigravity", track)),
+                Some(Vec::new()),
+                Some(Vec::new()),
+                |_, _| {},
+            )
+        };
+        let _reading_another_client = coord.hold_selection("claude").unwrap();
+        scan("linux-user-opt").unwrap();
+        coord.require_active_root("claude", &claude).unwrap();
+        let root = base.join(".local/opt/Antigravity");
+        coord.require_active_root("antigravity", &root).unwrap();
+        assert!(guard
+            .installation_by_asar(
+                "antigravity",
+                Path::new(inactive.asar_path.as_deref().unwrap())
+            )
+            .is_ok());
+        assert!(scan("linux-system").is_err());
+        coord.require_active_root("antigravity", &root).unwrap();
+        assert!(!base.join("state").exists());
+    }
+
+    #[test]
     fn linux_antigravity_preview_has_one_track_per_root() {
         let app = |path: &str| -> AntigravityInstallation {
             serde_json::from_value(json!({

@@ -844,22 +844,59 @@ impl OperationCoordinator {
             .map(|track| crate::claude_protocol::client_track(&normalized_app, track))
             .transpose()?;
         let saved = crate::claude_protocol::read_client_track(&self.shared_state, &normalized_app);
-        if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos")
+            || (cfg!(target_os = "linux") && normalized_app == "antigravity")
+        {
             let track = requested
-                .filter(|id| id.starts_with("macos-"))
-                .ok_or_else(|| WorkbenchError::precondition("请选择系统或个人应用程序目录。"))?;
-            let (_, selected) =
-                crate::scan::macos::discover_selected(&normalized_app, Some(track))?;
-            let root = selected
-                .ok_or_else(|| WorkbenchError::precondition("所选应用已移除，请重新扫描。"))?;
-            let options = crate::scan::macos::options(&normalized_app, Some(track));
-            let option = options
-                .iter()
-                .find(|o| o.active && o.track == track && Path::new(&o.install_root) == root)
-                .ok_or_else(|| WorkbenchError::precondition("安装位置已变化，请重新扫描。"))?;
-            crate::claude_protocol::write_client_track(&self.shared_state, &normalized_app, track)?;
-            // macOS uses Launch Services. No Windows shortcut, registry or
-            // protocol registration is part of selecting a bundle.
+                .filter(|id| {
+                    id.starts_with(if cfg!(target_os = "macos") {
+                        "macos-"
+                    } else {
+                        "linux-"
+                    })
+                })
+                .ok_or_else(|| WorkbenchError::precondition("请选择本机应用程序目录。"))?;
+            let verified =
+                if cfg!(target_os = "macos") {
+                    let (_, selected) =
+                        crate::scan::macos::discover_selected(&normalized_app, Some(track))?;
+                    Some(selected.ok_or_else(|| {
+                        WorkbenchError::precondition("所选应用已移除，请重新扫描。")
+                    })?)
+                } else {
+                    None
+                };
+            // Refresh the physical bindings under the same selection lease
+            // as the preference write. Neither platform registers Windows
+            // shortcuts, protocols or default applications here.
+            let report = crate::scan::scan_for_track(self, &normalized_app, track)?;
+            let options = match normalized_app.as_str() {
+                "claude" => &report.claude_install_options,
+                "codex" => &report.codex_install_options,
+                _ => &report.antigravity_install_options,
+            };
+            let select = || {
+                let option = options
+                    .iter()
+                    .find(|o| {
+                        o.active
+                            && o.track == track
+                            && verified
+                                .as_deref()
+                                .is_none_or(|root| Path::new(&o.install_root) == root)
+                    })
+                    .ok_or_else(|| WorkbenchError::precondition("安装位置已变化，请重新扫描。"))?;
+                self.require_active_root(&normalized_app, Path::new(&option.install_root))?;
+                crate::claude_protocol::write_client_track(
+                    &self.shared_state,
+                    &normalized_app,
+                    track,
+                )?;
+                Ok::<_, WorkbenchError>(option)
+            };
+            let option = select().inspect_err(|_| {
+                let _ = crate::scan::scan_all_apps_discovery_only(self);
+            })?;
             return Ok(crate::ClaudeProtocolApplyResult {
                 claude_snapshot: None,
                 active_track: track.into(),

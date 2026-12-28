@@ -495,6 +495,180 @@ async fn windows_first_install_live_channel_recovery() {
 
 #[cfg(windows)]
 #[test]
+fn codex_notice_acknowledges_the_committed_language_and_only_exact_package_vetoes() {
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("Codex");
+    let archive = root.join("resources/app.asar");
+    let exe = root.join("Codex.exe");
+    let version = "3.0.5";
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    let (bytes,header) = AsarFixtureBuilder::new()
+        .with_package_version("codex-desktop",version)
+        .add_text("dist/main.js",r#"const statsig = { get: (key, fallback) => fallback };
+const i18nEnabled = statsig.get("enable_i18n", false);
+const menuTemplate = [{ label: "New Thread" },{ label: "Open Folder..." },{ label: "Quit Codex" }];"#)
+        .add_text("dist/renderer.js", "export const title = 'Settings';")
+        .build_bytes().unwrap();
+    fs::write(&archive, bytes).unwrap();
+    fs::write(&exe, build_synthetic_electron_exe(&[("app.asar", &header)])).unwrap();
+    let target = InstallTargetFiles {
+        app: "codex".into(),
+        install_root: root.clone(),
+        primary_asar: archive.clone(),
+        secondary_asar: None,
+        exe_path: Some(exe),
+        explicit_app_version: None,
+    };
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("state")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    )
+    .with_signature_verifiers(
+        SignatureVerifierRegistry::conservative().with_verifier_override("codex", Arc::new(Signed)),
+    )
+    .with_codex_config_path(base.join("home/config.toml"));
+    let feed = CompatibilityFeed {
+        rules:serde_json::from_value(serde_json::json!([
+            {"app":"codex","version":"26.1212.4500.0","plugin":false,"verified":true,"pluginRevision":7},
+            {"app":"codex","minVersion":"26.1201.1","localization":false}
+        ])).unwrap(),
+        ..Default::default()
+    };
+    let resolve = || Policy::resolve(&coord, &feed, &target, Some(version)).unwrap();
+    assert!(resolve().plugin);
+    fs::write(root.join("AppxManifest.xml"),br#"<Package><Identity Name="OpenAI.Codex" Version="26.1212.4500.0" ProcessorArchitecture="x64" /></Package>"#).unwrap();
+    let limits = resolve();
+    assert!(!limits.plugin && limits.localization && !limits.verified);
+    assert_eq!(limits.revision, 1);
+    for name in ["v26.1212.4500.0", "V26.1212.4500.0"] {
+        let wrapped = CompatibilityFeed {
+            rules: serde_json::from_value(serde_json::json!([
+                {"app":"codex","version":name,"plugin":false}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        assert!(
+            !Policy::resolve(&coord, &wrapped, &target, Some(version))
+                .unwrap()
+                .plugin
+        );
+    }
+    fs::remove_file(root.join("AppxManifest.xml")).unwrap();
+    let key = preferences::key(&coord, &target).unwrap();
+    preferences::update(&key, |intent: &mut Intent| {
+        intent.language = Some(Language {
+            version: version.into(),
+            locale: PackLocale::ZhCn,
+            brand: BrandTitleMode::English,
+            patch_config: false,
+            manifest: None,
+        });
+    })
+    .unwrap();
+    coord.authorize_reinstall_recovery(&target).unwrap();
+    let run = Run {
+        coordinator: &coord,
+        process: &Processes(false),
+        plugins: &Host(&coord),
+        feed: &CompatibilityFeed::default(),
+        settings: Settings::default(),
+    };
+    let client = Client {
+        app: TargetApp::Codex,
+        version: Some(version),
+        kind: "portable",
+        path: archive.to_str(),
+        marked: false,
+        localized: false,
+        backed: false,
+    };
+    let mut status = ClientCompatibility {
+        app: "codex".into(),
+        instance_id: None,
+        version: Some(version.into()),
+        preferred_locale: None,
+        match_kind: "unknown".into(),
+        localization: "unknown".into(),
+        plugin: "unknown".into(),
+        plugin_revision: 0,
+        message: None,
+    };
+    let changed = RunState::default()
+        .check_client(&run, &client, &archive, &mut status)
+        .unwrap();
+    assert!(changed, "{status:?}");
+    assert_eq!(status.localization, "withNotice");
+    assert!(status.message.is_some());
+    let current = preferences::read::<Intent>(&key).unwrap();
+    assert!(handoff::Authorization::read(&key, version, &current)
+        .unwrap()
+        .is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn damaged_managed_msix_cannot_escape_a_package_veto_but_zip_has_no_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("copy");
+    let asar = root.join("resources/app.asar");
+    fs::create_dir_all(asar.parent().unwrap()).unwrap();
+    fs::write(&asar, b"fixture").unwrap();
+    let target = InstallTargetFiles {
+        app: "codex".into(),
+        install_root: root.clone(),
+        primary_asar: asar.clone(),
+        secondary_asar: None,
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let state = base.join("state");
+    fs::create_dir(&state).unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(state.clone()),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    );
+    let rules = CompatibilityFeed {
+        rules:serde_json::from_value(serde_json::json!([
+            {"app":"codex","version":"26.1212.4500.0","plugin":false},
+            {"app":"codex","version":"26.1212.4500.0","asarSha256":"aa".repeat(32),"localization":false}
+        ])).unwrap(),..Default::default()
+    };
+    for (format, allowed) in [("zip", true), ("msix", false)] {
+        fs::write(
+            state.join("registered-installations.json"),
+            serde_json::json!({
+                "schemaVersion":1,"entries":[{"app":"codex","installRoot":root,"primaryAsar":asar,
+                    "registeredAt":"2026-12-15T00:00:00Z","versionEvidence":{"format":format}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p = Policy::resolve(&coord, &rules, &target, Some("26.1212.20000")).unwrap();
+        assert_eq!(p.plugin, allowed);
+        assert!(p.localization);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_deployment() {
     use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
 
@@ -1267,6 +1441,76 @@ fn archive_rules_stay_bound_after_patching_and_do_not_follow_another_build() {
     assert!(!allowed("2.38.0"));
     f.upgrade("2.39.0");
     assert!(allowed("2.39.0"));
+}
+
+#[test]
+fn version_scoped_vetoes_only_block_uncertain_matches_and_recover_prefixed_originals() {
+    let f = Fixture::fresh();
+    let make = |hash: String| CompatibilityFeed {
+        rules: vec![serde_json::from_value(serde_json::json!({
+            "app":"antigravity","minVersion":"2.38.0","maxVersion":"2.39.0",
+            "asarSha256":hash,"plugin":false,"verified":true,"pluginRevision":27
+        }))
+        .unwrap()],
+        ..Default::default()
+    };
+    let hash = tx_engine::file_sha256_hex(&f.target.primary_asar).unwrap();
+    let feed = make(hash);
+    for invalid in [None, Some("bad-version"), Some("vv2.38.0")] {
+        let policy = Policy::resolve(&f.coord, &feed, &f.target, invalid).unwrap();
+        assert!(!policy.plugin && policy.localization && !policy.verified);
+        assert_eq!(policy.revision, 1);
+        assert!(
+            Policy::resolve(&f.coord, &make("bb".repeat(32)), &f.target, invalid)
+                .unwrap()
+                .plugin
+        );
+    }
+    for valid in ["2.37.0", "9.99.9999"] {
+        assert!(
+            Policy::resolve(&f.coord, &feed, &f.target, Some(valid))
+                .unwrap()
+                .plugin
+        );
+    }
+    f.upgrade("v2.38.0");
+    let prefixed = make(tx_engine::file_sha256_hex(&f.target.primary_asar).unwrap());
+    f.localize();
+    assert!(
+        !Policy::resolve(&f.coord, &prefixed, &f.target, Some("2.38.0"))
+            .unwrap()
+            .plugin
+    );
+}
+
+#[test]
+fn recent_scan_cannot_reapply_to_a_deselected_physical_copy() {
+    let mut f = Fixture::fresh();
+    f.localize();
+    f.upgrade("2.39.0");
+    let before = fs::read(&f.target.primary_asar).unwrap();
+    let mut other = f.target.clone();
+    other.install_root = f.target.install_root.with_file_name("selected");
+    other.primary_asar = other.install_root.join("resources/app.asar");
+    fs::create_dir_all(other.primary_asar.parent().unwrap()).unwrap();
+    fs::write(&other.primary_asar, &before).unwrap();
+    let roots = [&other, &f.target].map(|item| crate::path_guard::DetectedRoot {
+        app: item.app.clone(),
+        path: item.install_root.clone(),
+        read_only: false,
+    });
+    f.coord
+        .path_guard
+        .set_scan(roots.into(), vec![other.clone(), f.target.clone()])
+        .unwrap();
+    assert!(f
+        .coord
+        .require_active_root("antigravity", &f.target.install_root)
+        .is_err());
+    let (changed, _) = f.inspect("2.39.0", false);
+    assert!(!changed);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), before);
+    assert_eq!(fs::read(&other.primary_asar).unwrap(), before);
 }
 
 #[test]

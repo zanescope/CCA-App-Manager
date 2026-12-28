@@ -452,7 +452,7 @@ fn published_zip_uses_package_bytes_not_the_asar_and_keeps_the_source_wrapper_se
         .unwrap();
     let sha = tx_engine::sha256_hex(&asar);
     let bytes=installer::build_zip_from_files(&std::collections::BTreeMap::from([
-        ("Codex.exe".into(),build_synthetic_electron_exe(&[("app.asar",&header)])),
+        ("Codex.exe".into(),asar_core::fixture::build_synthetic_host_pe(&[("app.asar",&header)])),
         ("resources/app.asar".into(),asar),
         ("AppxManifest.xml".into(),br#"<Package><Identity Name="OpenAI.Codex" Version="3.0.9.0" ProcessorArchitecture="x64" /></Package>"#.to_vec()),
     ])).unwrap();

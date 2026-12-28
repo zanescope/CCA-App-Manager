@@ -24,10 +24,11 @@ impl Floor {
             return true;
         }
         let effective = self.clock.as_ref().map_or(now, |sample| {
-            // Date is tied to this revision only. If the local clock has
-            // since been corrected, prefer the closer of the two estimates.
+            // Preserve elapsed local time on a slow clock. A fast clock
+            // corrected backwards (even partially) starts using the wall
+            // clock again, never an instant before the accepted sample.
             let elapsed = now.saturating_sub(sample.local);
-            if now.abs_diff(sample.https) < now.abs_diff(sample.local) {
+            if sample.local > sample.https && now < sample.local {
                 now.max(sample.https)
             } else {
                 sample.https.saturating_add(elapsed.max(0))
@@ -136,6 +137,14 @@ impl Snapshot {
         result.vetoes = release
             .rules
             .iter()
+            // The last published packs are still selectable until their
+            // replacement is verified and activated. Keep their vetoes too.
+            .chain(
+                published
+                    .filter(|_| pending)
+                    .into_iter()
+                    .flat_map(|r| &r.rules),
+            )
             .filter(|r| !r.plugin || !r.localization || r.minimum_manager_version.is_some())
             .cloned()
             .map(|mut rule| {
@@ -198,13 +207,33 @@ impl Snapshot {
         } else {
             None
         };
-        let clock = date
-            .and_then(|value| DateTime::parse_from_rfc2822(value).ok())
-            .map(|date| ClockSample {
-                local: now,
-                https: date.timestamp(),
-            })
-            .or_else(|| same.and_then(|floor| floor.clock.clone()));
+        // Date is transport metadata. A same-revision response can neither
+        // reset the original sample nor latch a fresh revision as expired.
+        // For a new revision, a backwards correction needs corroboration by
+        // an earlier accepted observation. Do not carry a future wall-clock
+        // observation beyond the lifetime of the signed release that saw it.
+        let clock = if let Some(previous) = same {
+            previous.clock.clone()
+        } else {
+            let observed = self
+                .current
+                .as_ref()
+                .and_then(|(floor, _)| floor.clock.as_ref().map(|sample| sample.https))
+                .or_else(|| {
+                    self.active.as_ref().and_then(|(cache, active)| {
+                        (cache.checked_at < active.expires_at.timestamp())
+                            .then_some(cache.checked_at)
+                    })
+                });
+            date.and_then(|value| DateTime::parse_from_rfc2822(value).ok())
+                .map(|date| date.timestamp())
+                .filter(|https| {
+                    *https >= now
+                        || (now >= release.expires_at.timestamp()
+                            && observed.is_some_and(|prior| prior <= *https))
+                })
+                .map(|https| ClockSample { local: now, https })
+        };
         let floor = Floor {
             veto_floor: release.revision,
             envelope,

@@ -92,14 +92,7 @@ impl OperationCoordinator {
         }
         let header = asar_core::open_header(path)?;
         let version = header.extract_package_version();
-        let policy = Policy::resolve(
-            self,
-            &feed,
-            &target,
-            version
-                .as_deref()
-                .map(|v| v.trim().trim_start_matches(['v', 'V'])),
-        )?;
+        let policy = Policy::resolve(self, &feed, &target, version.as_deref())?;
         if !policy.plugin {
             return Ok(Blocked);
         }

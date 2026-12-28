@@ -242,6 +242,10 @@ pub struct CompatibilityRuntime {
 }
 
 impl CompatibilityRuntime {
+    pub fn invalidate_scan(&self) {
+        self.recent.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+
     pub fn scanned(&self, report: &AllAppsScanReport) {
         *self.recent.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((Instant::now(), report.clone()));
@@ -260,7 +264,23 @@ impl CompatibilityRuntime {
             .map_err(|_| WorkbenchError::new(ErrorCode::OperationBusy, "正在检查客户端兼容性。"))?;
         let recent = self.recent.lock().unwrap_or_else(|p| p.into_inner()).take();
         let report = match recent {
-            Some((at, report)) if at.elapsed() < Duration::from_secs(30) => report,
+            Some((at, report))
+                if at.elapsed() < Duration::from_secs(30)
+                    && [
+                        ("codex", &report.codex.install_root),
+                        ("claude", &report.claude.install_root),
+                        ("antigravity", &report.antigravity.install_root),
+                    ]
+                    .into_iter()
+                    .all(|(app, root)| match root {
+                        Some(path) => coordinator
+                            .require_active_root(app, Path::new(path))
+                            .is_ok(),
+                        None => coordinator.active_root(app).is_none(),
+                    }) =>
+            {
+                report
+            }
             _ => crate::scan::scan_all_apps(coordinator, false)?,
         };
         let Snapshot { settings, mut feed } = snapshot;

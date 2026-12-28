@@ -113,6 +113,8 @@ pub(super) fn select(
         detect_local_app_version(root.join("app/resources/app.asar").to_str(), None)
     });
     let claude_msix_install_root = best_claude_msix_root.map(|p| p.display().to_string());
+    // The legacy top-level field may have dropped a trailing zero. Only
+    // clientVersions carries the exact AppX identity used for confirmation.
     let claude_msix_package_version = package_version
         .as_deref()
         .and_then(normalize_appx_identity_version);
@@ -381,6 +383,50 @@ mod tests {
             crate::audit_store::AuditStore::open(dir.join("audit.jsonl")),
             crate::default_flavor_id(),
         )
+    }
+
+    #[test]
+    fn store_identity_keeps_four_segments_without_guessing_an_application_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let coord = coordinator(temp.path());
+        let msix = temp.path().join("store");
+        std::fs::create_dir_all(msix.join("app/resources")).unwrap();
+        std::fs::write(msix.join("app/resources/app.asar"), b"unrecognized").unwrap();
+        std::fs::write(
+            msix.join("AppxManifest.xml"),
+            br#"<Package><Identity Name="Claude" Version="18.35363.2.0" /></Package>"#,
+        )
+        .unwrap();
+        let missing = serde_json::json!({
+            "detected":false,"installKind":"not-found","hasBackup":false,"cliDetected":false,
+            "hasStaleApiKeyHelper":false,"portableRecommended":false,"cacheDirsFound":0,"notes":[]
+        });
+        let snapshot = scan_results_inner(
+            &coord,
+            false,
+            false,
+            serde_json::from_value(missing.clone()).unwrap(),
+            serde_json::from_value(missing.clone()).unwrap(),
+            serde_json::from_value(missing).unwrap(),
+            Vec::new(),
+            None,
+            Some(Vec::new()),
+            Some(vec![msix]),
+            |_, _| {},
+        )
+        .unwrap();
+        let evidence = snapshot
+            .client_versions
+            .iter()
+            .find(|row| row.app == crate::TargetApp::Claude)
+            .unwrap();
+        assert_eq!(evidence.package_version.as_deref(), Some("18.35363.2.0"));
+        assert_eq!(
+            snapshot.claude_msix_package_version.as_deref(),
+            Some("18.35363.2")
+        );
+        assert!(evidence.app_version.is_none());
+        assert!(snapshot.claude_msix_app_version.is_none());
     }
 
     #[test]
