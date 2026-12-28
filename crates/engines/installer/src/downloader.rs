@@ -872,6 +872,30 @@ pub async fn fetch_bounded_bytes_with_policy(
         cancel,
     )
     .await
+    .map(|(bytes, origin, _)| (bytes, origin))
+}
+
+/// Compatibility snapshots can use an authenticated origin's time alongside
+/// their signature. Never rely on a proxy, redirect or loopback Date header.
+pub async fn fetch_bounded_bytes_with_https_date(
+    raw_url: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    address_policy: AddressPolicy,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, Option<String>)> {
+    fetch_bounded_bytes_with_options(
+        raw_url,
+        max_bytes,
+        timeout_secs,
+        address_policy,
+        &[],
+        false,
+        None,
+        cancel,
+    )
+    .await
+    .map(|(bytes, _, date)| (bytes, date))
 }
 
 /// Fetch a bounded response body allowing up to `MAX_REDIRECTS` redirects within the same origin
@@ -897,6 +921,7 @@ pub async fn fetch_bounded_bytes_with_redirects(
         cancel,
     )
     .await
+    .map(|(bytes, origin, _)| (bytes, origin))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,7 +934,7 @@ async fn fetch_bounded_bytes_with_options(
     allow_redirects: bool,
     accept_header: Option<&str>,
     cancel: &CancellationToken,
-) -> Result<(Vec<u8>, String)> {
+) -> Result<(Vec<u8>, String, Option<String>)> {
     check_cancelled(cancel)?;
     let mut url =
         Url::parse(raw_url.trim()).map_err(|e| InstallerError::InvalidUrl(e.to_string()))?;
@@ -1000,7 +1025,16 @@ async fn fetch_bounded_bytes_with_options(
         }
         out.extend_from_slice(&chunk);
     }
-    Ok((out, source_provenance(&url)))
+    let date = if !allow_redirects && url.scheme() == "https" {
+        response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    Ok((out, source_provenance(&url), date))
 }
 
 #[cfg(test)]

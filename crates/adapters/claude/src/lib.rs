@@ -194,45 +194,36 @@ fn parse_msix_version_tuple(dir_name: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-/// Parse a Windows Squirrel `app-X.Y.Z` directory name into numeric version components
-/// so `app-1.0.10` sorts strictly higher than `app-1.0.9` (unlike lexicographic sorting).
+#[path = "../../../foundation/client_version.rs"]
+mod client_version;
+
+/// Preserve the original numeric tuple for detector consumers. Precedence
+/// uses the exact same parser as catalog and compatibility decisions.
 pub fn parse_app_version_tuple(dir_name: &str) -> Option<(Vec<u64>, bool, String)> {
     let suffix = dir_name.strip_prefix("app-")?;
-    if suffix.is_empty() {
-        return None;
-    }
-    let (core, prerelease) = match suffix.split_once('-') {
-        Some((c, pre)) => (c, Some(pre.to_string())),
-        None => (suffix, None),
-    };
-    let nums: Option<Vec<u64>> = core.split('.').map(|seg| seg.parse::<u64>().ok()).collect();
-    let nums = nums?;
-    if nums.is_empty() {
-        return None;
-    }
-    // Stable release (no prerelease tag) ranks higher than prerelease of same numeric tuple.
-    let is_stable = prerelease.is_none();
-    Some((nums, is_stable, prerelease.unwrap_or_default()))
+    let (_, pre) = client_version::parse(suffix)?;
+    let raw = suffix
+        .trim()
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(suffix.trim());
+    let core = raw.split(['-', '+']).next()?;
+    let parts = core
+        .split('.')
+        .map(|s| s.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    Some((parts, pre.is_none(), pre.unwrap_or_default().to_string()))
 }
 
 fn compare_app_dir_names(a: &str, b: &str) -> Ordering {
-    match (parse_app_version_tuple(a), parse_app_version_tuple(b)) {
-        (Some((va, sa, pa)), Some((vb, sb, pb))) => {
-            let max_len = va.len().max(vb.len());
-            for i in 0..max_len {
-                let na = va.get(i).copied().unwrap_or(0);
-                let nb = vb.get(i).copied().unwrap_or(0);
-                match na.cmp(&nb) {
-                    Ordering::Equal => continue,
-                    non_eq => return non_eq,
-                }
-            }
-            sa.cmp(&sb).then_with(|| pa.cmp(&pb)).then_with(|| a.cmp(b))
+    if let (Some(x), Some(y)) = (a.strip_prefix("app-"), b.strip_prefix("app-")) {
+        if let Some(order) = client_version::compare_dotted_versions(x, y) {
+            return order.then_with(|| a.cmp(b));
         }
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => a.cmp(b),
     }
+    parse_app_version_tuple(a)
+        .is_some()
+        .cmp(&parse_app_version_tuple(b).is_some())
+        .then_with(|| a.cmp(b))
 }
 
 /// Select the highest numerically-versioned valid `app-*` subdirectory under `base_dir`
@@ -500,6 +491,13 @@ fn select_macos_claude_bundle(directories: impl IntoIterator<Item = PathBuf>) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn squirrel_prereleases_follow_numeric_order() {
+        assert!(compare_app_dir_names("app-1.2-rc.10", "app-1.2-rc.2").is_gt());
+        assert!(parse_app_version_tuple("app-1.2-rc..0").is_none());
+        assert!(parse_app_version_tuple("app-1.2+build.3").unwrap().1);
+    }
 
     #[test]
     fn macos_discovery_checks_bundle_identity_and_prefers_patchable_installations() {

@@ -995,3 +995,383 @@ fn exit_zero_does_not_certify_an_unchanged_version_or_block_a_manual_retry() {
     }
     assert_eq!(driver.0.load(Ordering::SeqCst), 2);
 }
+
+struct ReviewedDriver {
+    before: &'static str,
+    actual: Mutex<Option<String>>,
+    invocations: AtomicUsize,
+    outcome: NativeExecOutcome,
+    root: Option<String>,
+}
+
+impl ReviewedDriver {
+    fn new(before: &'static str, outcome: NativeExecOutcome) -> Self {
+        Self {
+            before,
+            actual: Mutex::new(Some(before.to_owned())),
+            invocations: AtomicUsize::new(0),
+            outcome,
+            root: None,
+        }
+    }
+}
+
+impl NativeInstallerDriver for ReviewedDriver {
+    fn reviewed_previous_version(&self) -> Option<&str> {
+        Some(self.before)
+    }
+    fn target_root_id(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
+    fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
+        Ok(self.actual.lock().unwrap().clone())
+    }
+    fn run_installer(
+        &self,
+        _: &Path,
+        _: &str,
+        version: &str,
+    ) -> installer::Result<NativeExecOutcome> {
+        self.invocations.fetch_add(1, Ordering::SeqCst);
+        if self.outcome == NativeExecOutcome::Succeeded {
+            *self.actual.lock().unwrap() = Some(version.into());
+        }
+        Ok(self.outcome)
+    }
+    fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+        panic!("handoff must never invoke an uninstaller")
+    }
+}
+
+struct NativeFixture {
+    dir: PathBuf,
+    shared: SharedStateRoot,
+    audit: MemoryAuditSink,
+    marker: PathBuf,
+}
+impl NativeFixture {
+    fn new() -> Self {
+        let dir = fresh_temp_dir("reviewed-native").canonicalize().unwrap();
+        let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+        let (_, state) = shared
+            .install_dir_for(&shared.base_dir().join("native-products/claude"))
+            .unwrap();
+        Self {
+            dir,
+            shared,
+            audit: MemoryAuditSink::new(),
+            marker: state.join("native-intent.json"),
+        }
+    }
+    fn launch(
+        &self,
+        driver: &dyn NativeInstallerDriver,
+        tx: &str,
+        body: &[u8],
+    ) -> installer::Result<NativeInstallResolution> {
+        let path = self.dir.join("fixture.bin");
+        fs::write(&path, body).unwrap();
+        run_or_reconcile_native_installer(
+            &self.shared,
+            "claude-native",
+            "claude",
+            "claude",
+            "2.0",
+            &path,
+            &sha256_hex(body),
+            ManifestProvenance::TrustedPinnedDigest {
+                source_label: "fixture".into(),
+                manifest_sha256: sha256_hex(b"pinned"),
+            },
+            driver,
+            tx,
+            "test",
+            &self.audit,
+        )
+    }
+}
+
+impl Drop for NativeFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn reviewed_reinstall_reconciles_the_previous_attempt_and_still_launches_the_new_request() {
+    for prior in [NativeIntentState::Pending, NativeIntentState::Completed] {
+        for body in [b"first".as_slice(), b"repacked".as_slice()] {
+            let f = NativeFixture::new();
+            let lost = ReviewedDriver::new("1.0", NativeExecOutcome::LostExitStatus);
+            assert!(matches!(
+                f.launch(&lost, "prior", b"first"),
+                Err(InstallerError::ManualReviewRequired(_))
+            ));
+            let mut intent: NativeInstallerIntent =
+                serde_json::from_slice(&fs::read(&f.marker).unwrap()).unwrap();
+            intent.state = prior;
+            fs::write(&f.marker, serde_json::to_vec(&intent).unwrap()).unwrap();
+            let retry = ReviewedDriver::new("2.0", NativeExecOutcome::Succeeded);
+            assert!(matches!(
+                f.launch(&retry, "approved", body).unwrap(),
+                NativeInstallResolution::InstalledFresh {
+                    invoked_installer: true,
+                    ..
+                }
+            ));
+            assert_eq!(retry.invocations.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                get_managed_install(&f.shared, "claude-native")
+                    .unwrap()
+                    .unwrap()
+                    .artifact_sha256,
+                sha256_hex(body)
+            );
+            assert_eq!(f.audit.snapshot().len(), 2);
+            assert!(!f.marker.exists());
+        }
+    }
+}
+
+#[test]
+fn reviewed_asynchronous_attempt_persists_the_exact_previous_version_for_safe_cancellation() {
+    let f = NativeFixture::new();
+    let driver = ReviewedDriver::new("3.0.1", NativeExecOutcome::LostExitStatus);
+    assert!(f.launch(&driver, "launch", b"target").is_err());
+    let intent: NativeInstallerIntent =
+        serde_json::from_slice(&fs::read(&f.marker).unwrap()).unwrap();
+    assert_eq!(intent.previous_version.as_deref(), Some("3.0.1"));
+    assert_eq!(intent.state, NativeIntentState::Pending);
+}
+
+#[test]
+fn reviewed_native_wizard_releases_the_product_lock_but_owns_the_pending_attempt() {
+    struct Wizard<'a>(&'a NativeFixture);
+    impl NativeInstallerDriver for Wizard<'_> {
+        fn query_installed_version(&self, _: &str) -> installer::Result<Option<String>> {
+            Ok(None)
+        }
+        fn run_installer(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &str,
+        ) -> installer::Result<NativeExecOutcome> {
+            let shared = &self.0.shared;
+            let anchor = shared.base_dir().join("native-products/claude");
+            let guard = shared
+                .try_acquire_lock(&anchor, "other", "probe", "read")
+                .expect("no product lock while a wizard is open");
+            let bytes = fs::read(&self.0.marker).unwrap();
+            drop(guard);
+            let nested = ReviewedDriver::new("2.0", NativeExecOutcome::Succeeded);
+            assert!(self.0.launch(&nested, "other", b"other").is_err());
+            assert_eq!(nested.invocations.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(&self.0.marker).unwrap(), bytes);
+            Ok(NativeExecOutcome::LostExitStatus)
+        }
+        fn run_uninstaller(&self, _: &str) -> installer::Result<NativeExecOutcome> {
+            panic!("no uninstall")
+        }
+    }
+    let f = NativeFixture::new();
+    assert!(matches!(
+        f.launch(&Wizard(&f), "outer", b"package"),
+        Err(InstallerError::ManualReviewRequired(_))
+    ));
+    assert!(f.marker.is_file());
+}
+
+#[test]
+fn reviewed_pending_confirmation_binds_the_transaction_digest_versions_root_and_product() {
+    use installer::native_installer::{
+        settle_reviewed_desktop_handoff, DesktopHandoffAction::Confirm, ReviewedDesktopHandoff,
+    };
+    let f = NativeFixture::new();
+    let mut launch = ReviewedDriver::new("3.0.1", NativeExecOutcome::LostExitStatus);
+    let root = sha256_hex(b"root");
+    launch.root = Some(root.clone());
+    assert!(f.launch(&launch, "pending", b"approved").is_err());
+    let original = fs::read(&f.marker).unwrap();
+    let sha = sha256_hex(b"approved");
+    let other = sha256_hex(b"other");
+    let expected = ReviewedDesktopHandoff {
+        client: "claude",
+        tx_id: "pending",
+        installer_sha256: &sha,
+        expected_version: "2.0.0",
+        previous_version: Some("3.0.1"),
+        target_root_id: Some(&root),
+    };
+    for foreign in [
+        ReviewedDesktopHandoff {
+            tx_id: "another",
+            ..expected
+        },
+        ReviewedDesktopHandoff {
+            installer_sha256: &other,
+            ..expected
+        },
+        ReviewedDesktopHandoff {
+            expected_version: "2.1",
+            ..expected
+        },
+        ReviewedDesktopHandoff {
+            previous_version: Some("3.1"),
+            ..expected
+        },
+        ReviewedDesktopHandoff {
+            previous_version: None,
+            ..expected
+        },
+        ReviewedDesktopHandoff {
+            target_root_id: Some(&other),
+            ..expected
+        },
+        ReviewedDesktopHandoff {
+            target_root_id: None,
+            ..expected
+        },
+    ] {
+        assert!(settle_reviewed_desktop_handoff(
+            &f.shared,
+            "fixture",
+            &f.audit,
+            &foreign,
+            Confirm,
+            || panic!("wrong request")
+        )
+        .is_err());
+        assert_eq!(fs::read(&f.marker).unwrap(), original);
+    }
+    let absent = ReviewedDesktopHandoff {
+        client: "codex",
+        ..expected
+    };
+    assert!(!settle_reviewed_desktop_handoff(
+        &f.shared,
+        "fixture",
+        &f.audit,
+        &absent,
+        Confirm,
+        || panic!("wrong client")
+    )
+    .unwrap());
+    for observed in [None, Some("3.0.1"), Some("4.0")] {
+        assert!(settle_reviewed_desktop_handoff(
+            &f.shared,
+            "fixture",
+            &f.audit,
+            &expected,
+            Confirm,
+            || Ok(observed.map(str::to_owned))
+        )
+        .is_err());
+        assert_eq!(fs::read(&f.marker).unwrap(), original);
+        assert!(get_managed_install(&f.shared, "claude-native")
+            .unwrap()
+            .is_none());
+    }
+    assert!(settle_reviewed_desktop_handoff(
+        &f.shared,
+        "fixture",
+        &f.audit,
+        &expected,
+        Confirm,
+        || Err(InstallerError::PreconditionFailed("query failed".into()))
+    )
+    .is_err());
+    assert_eq!(fs::read(&f.marker).unwrap(), original);
+    assert!(settle_reviewed_desktop_handoff(
+        &f.shared,
+        "fixture",
+        &f.audit,
+        &expected,
+        Confirm,
+        || Ok(Some("2.0.0.0".into()))
+    )
+    .unwrap());
+    assert_eq!(
+        get_managed_install(&f.shared, "claude-native")
+            .unwrap()
+            .unwrap()
+            .artifact_sha256,
+        sha
+    );
+    assert!(!f.marker.exists());
+    assert!(!settle_reviewed_desktop_handoff(
+        &f.shared,
+        "fixture",
+        &f.audit,
+        &expected,
+        Confirm,
+        || panic!("already settled")
+    )
+    .unwrap());
+    assert_eq!(f.audit.snapshot().len(), 1);
+}
+
+#[test]
+fn reviewed_abandon_distinguishes_cancellation_from_a_completed_async_downgrade() {
+    use installer::native_installer::{
+        settle_reviewed_desktop_handoff, DesktopHandoffAction::Abandon, ReviewedDesktopHandoff,
+    };
+    for (prior, observed, completed) in [
+        ("3.0", "3.0", false),
+        ("2.0", "2.0", false),
+        ("3.0", "2.0", true),
+    ] {
+        let f = NativeFixture::new();
+        let launch = ReviewedDriver::new(prior, NativeExecOutcome::LostExitStatus);
+        assert!(f.launch(&launch, "pending", b"approved").is_err());
+        let sha = sha256_hex(b"approved");
+        let expected = ReviewedDesktopHandoff {
+            client: "claude",
+            tx_id: "pending",
+            installer_sha256: &sha,
+            expected_version: "2.0",
+            previous_version: Some(prior),
+            target_root_id: None,
+        };
+        let original = fs::read(&f.marker).unwrap();
+        for unexpected in [None, Some("7.0")] {
+            assert!(settle_reviewed_desktop_handoff(
+                &f.shared,
+                "fixture",
+                &f.audit,
+                &expected,
+                Abandon,
+                || Ok(unexpected.map(str::to_owned))
+            )
+            .is_err());
+            assert_eq!(fs::read(&f.marker).unwrap(), original);
+        }
+        assert!(settle_reviewed_desktop_handoff(
+            &f.shared,
+            "fixture",
+            &f.audit,
+            &expected,
+            Abandon,
+            || Ok(Some(observed.into()))
+        )
+        .unwrap());
+        assert_eq!(
+            get_managed_install(&f.shared, "claude-native")
+                .unwrap()
+                .is_some(),
+            completed
+        );
+        assert!(!f.marker.exists());
+        assert_eq!(launch.invocations.load(Ordering::SeqCst), 1);
+        let audit = f.audit.snapshot();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(
+            audit[0].action,
+            if completed {
+                "native-app-install"
+            } else {
+                "native-app-handoff-cancelled"
+            }
+        );
+    }
+}

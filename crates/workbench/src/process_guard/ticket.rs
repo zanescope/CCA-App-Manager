@@ -34,74 +34,11 @@ impl ProcessCloseTicket {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn linux_start_ticks(stat: &str) -> Option<u64> {
-    // comm (field 2) may contain whitespace and ')'. Starttime is field 22.
-    stat.rsplit_once(')')?
-        .1
-        .split_ascii_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-#[cfg(target_os = "linux")]
-fn creation_time(pid: u32) -> Option<u64> {
-    linux_start_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-#[cfg(target_os = "macos")]
-fn creation_time(pid: u32) -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let len = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: libproc receives a buffer sized for the selected BSD info flavor.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            i32::try_from(pid).ok()?,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            len,
-        )
-    };
-    if read != len {
-        return None;
-    }
-    // SAFETY: libproc wrote exactly one full record.
-    let info = unsafe { info.assume_init() };
-    if info.pbi_pid != pid {
-        return None;
-    }
-    info.pbi_start_tvsec
-        .checked_mul(1_000_000)?
-        .checked_add(info.pbi_start_tvusec)
-}
-
+use installer::process_identity::creation_time;
 #[cfg(windows)]
-pub(super) fn handle_time(handle: isize) -> Option<u64> {
-    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
-    let mut times = [FILETIME::default(); 4];
-    let [created, exited, kernel, user] = &mut times;
-    // SAFETY: the caller holds a live process handle and all four outputs are distinct.
-    let ok = unsafe { GetProcessTimes(handle as _, created, exited, kernel, user) };
-    (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
-}
-
-#[cfg(windows)]
-pub(super) fn creation_time(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
-    // SAFETY: own and close the returned handle only on success.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if h.is_null() {
-        return None;
-    }
-    let time = handle_time(h as isize);
-    unsafe { CloseHandle(h) };
-    time
-}
+pub(super) use installer::process_identity::handle_time;
+#[cfg(test)]
+pub(super) use installer::process_identity::linux_start_ticks;
 
 // Toolhelp has no creation timestamp. A protected process may deny OpenProcess,
 // so read only its kernel start time and PID from the system process snapshot.
@@ -156,16 +93,4 @@ pub(super) fn protected_creation_time(pid: u32) -> Option<u64> {
         }
     }
     None
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn creation_time(pid: u32) -> Option<u64> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return None;
-    }
-    u64::from_str_radix(&tx_engine::sha256_hex(&output.stdout)[..16], 16).ok()
 }

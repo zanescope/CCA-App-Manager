@@ -24,6 +24,12 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 http-transport = { path = "../../foundation/http-transport", features = ["test-tls"] }
 rcgen = "0.13"

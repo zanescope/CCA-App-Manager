@@ -50,6 +50,7 @@ pub struct MsixManifestIdentity {
     pub name: String,
     pub version: String,
     pub publisher: Option<String>,
+    pub architecture: Option<String>,
     pub has_blockmap: bool,
     pub has_signature: bool,
     pub requires_admin_install: bool,
@@ -61,6 +62,7 @@ struct AppxIdentity {
     name: Option<String>,
     version: String,
     publisher: Option<String>,
+    architecture: Option<String>,
     requires_admin_install: bool,
 }
 
@@ -106,6 +108,7 @@ fn parse_appx_manifest_identity(xml: &str) -> Result<AppxIdentity> {
         version: attr("Version")
             .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Version 属性"))?,
         publisher: attr("Publisher"),
+        architecture: attr("ProcessorArchitecture"),
         requires_admin_install,
     })
 }
@@ -243,6 +246,7 @@ fn inspect_msix(
             .ok_or_else(|| invalid("AppxManifest.xml <Identity> 缺少 Name 属性"))?,
         version: identity.version,
         publisher: identity.publisher,
+        architecture: identity.architecture,
         has_blockmap,
         has_signature,
         requires_admin_install: identity.requires_admin_install,
