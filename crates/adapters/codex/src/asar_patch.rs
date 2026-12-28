@@ -108,7 +108,19 @@ pub fn plan_codex_asar_file(
     pack: &LocalizationPack,
     sink: &asar_core::ReplacementSink<'_>,
 ) -> Result<CodexAsarPatchPlan> {
-    plan_codex(pack, sink, || Ok(asar_core::open_header(path)?))
+    let mut plan = plan_codex(pack, sink, || Ok(asar_core::open_header(path)?))?;
+    // Standalone planners see the complete application directory. During
+    // replay the stock ASAR may be a backup elsewhere; the workbench passes
+    // the live sibling explicitly to adapt_split_renderer in that case.
+    if path.file_name().is_some_and(|name| name == "app.asar")
+        && !path
+            .ancestors()
+            .any(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("app")))
+        && path.with_file_name("webview.asar").try_exists()?
+    {
+        crate::adapt_split_renderer(path, path, pack, &mut plan, sink)?;
+    }
+    Ok(plan)
 }
 
 fn plan_codex(
@@ -143,7 +155,7 @@ fn plan_codex(
     }
 
     let parsed = open()?;
-    if let Some(plan) = crate::native_menu::reviewed_menu(&parsed, pack, &dictionary, sink)? {
+    if let Some(plan) = crate::native_menu::split_baseline(&parsed, pack)? {
         return Ok(plan);
     }
     let mut spec = AsarPatchSpec::for_archive(&parsed);

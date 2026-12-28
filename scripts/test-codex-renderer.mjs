@@ -45,10 +45,70 @@ function labelsFor(locale) {
     .map(e => [e.key.slice(prefix.length), e.target]));
 }
 
-function runPreload(locale, labels, contextBridge) {
-  new Function("process", "location", "require", "locale", "labels", "(" + source + ")(locale,labels)")(
-    { isMainFrame: true }, { protocol: "app:", hostname: "-" }, () => ({ contextBridge }), locale, labels);
+// Frozen output of the 26.1212 factory scan. Production discovers these
+// values in the signed archive instead of treating them as runtime defaults.
+function reviewed1212(locale) {
+  const dir = new URL("../crates/foundation/i18n-pack/packs/", import.meta.url);
+  const pack = JSON.parse(fs.readFileSync(new URL("codex." + (locale ?? "zh-CN") + ".json", dir)));
+  const english = Object.fromEntries(pack.entries.filter(e => e.key.startsWith("ui.renderer."))
+    .map(e => [e.key.slice("ui.renderer.".length), e.source]));
+  const intl = ["oe1D", "A"];
+  return {
+    getter: "O", selector: "72216192", english,
+    loaders: { "zh-CN": ["547807.c2ea55f3e6.js", "F4or"], "zh-TW": ["635003.9bdba25cff.js", "tsNP"],
+      "zh-HK": ["978739.f25b0151eb.js", "H1VU"] },
+    tokens: [
+      { chunk:76875, file:"76875.6671f84ec3.js", name:"z6Yf", composer:["YTz9", "AVZA"], intl },
+      { chunk:529612, file:"529612.8814c7e874.js", name:"SozK", intl },
+      { chunk:446288, file:"446288.32324eea37.js", name:"Adh7", card:["gqQv","e"] },
+      { chunk:330499, file:"330499.26b9fbd051.js", name:"gLzt", intl },
+      { chunk:584510, file:"584510.c4c1122e76.js", name:"Ab4H", stats:["YTz9","E"] },
+    ],
+  };
 }
+
+function runPreload(locale, labels, contextBridge) {
+  new Function("process", "location", "require", "locale", "labels","layout", "(" + source + ")(locale,labels,null,'HHvo','hZax',layout)")(
+    { isMainFrame: true }, { protocol: "app:", hostname: "-" }, () => ({ contextBridge }), locale, labels, reviewed1212(locale));
+}
+
+test("rebuilt loaders and selectors use only their own provider and current ICU signatures", async () => {
+  const labels = {
+    safe: "你好 <b>{who}</b><br/>", dropped: "错 {name}", branch: "{n, plural, other {# 次}}",
+    tag: "错 {who}", quote: "''{name}''", escaped: "原样 '{x}'", unknown: "不应写入",
+  };
+  const english = {
+    safe: "Hello <b>{who}</b><br/>", dropped: "Hi {user}", branch: "{n, plural, one {# hit} other {# hits}}",
+    tag: "Hello <b>{who}</b>", quote: "Name {name}", escaped: "Text",
+  };
+  const layout = { getter: "Ou", selector: "975312", loaders: { "zh-HK": ["abc.rebuilt.js", "localHK"] }, english, tokens: [] };
+  const provider = "data:text/javascript;base64," + Buffer.from(
+    "export const __webpack_modules__={mx(e,out,n){const x=n('renamed'),s=(0,x.Ou)('975312');" +
+    "out.enabled=s?.get('enable_i18n',false);out.src=s?.get('locale_source','IDE');" +
+    "out.other=x.Ou('0000').get('enable_i18n',false);out.extra=x.extra;}}").toString("base64");
+  const lang = "data:text/javascript;base64," + Buffer.from(
+    "export const __webpack_modules__={localHK(m,o){o.default=Object.fromEntries(" +
+    JSON.stringify(Object.keys(labels)) + ".map(k=>[k,'stock']))}}").toString("base64");
+  let ready;
+  const contextBridge = { executeInMainWorld({ func, args }) {
+    assert.equal(args[0], "app://-/assets/async/abc.rebuilt.js");
+    assert.equal(args[1], "localHK");
+    assert.equal(args[3], "app://-/assets/async/renamed.rebuilt.js");
+    args[0]=lang; args[3]=provider;
+    new Function("return (" + func.toString() + ")")()(...structuredClone(args));
+    ready=Promise.all([import(provider), import(lang)]);
+  }};
+  new Function("process","location","require","labels","layout",
+    "(" + source + ")(\"zh-HK\",labels,\"renamed.rebuilt.js\",\"mx\",\"renamed\",layout)")(
+      {isMainFrame:true},{protocol:"app:",hostname:"-"},()=>({contextBridge}),labels,layout);
+  const [p, locale] = await ready;
+  const settings = { extra: 27, Ou: () => ({get: (_, fallback) => fallback}) };
+  const prefs = {}, out = {};
+  p.__webpack_modules__.mx({},prefs,()=>settings);
+  assert.deepEqual(prefs, {enabled:true,src:"IDE",other:false,extra:27});
+  locale.__webpack_modules__.localHK({},out,{});
+  assert.deepEqual(out.default, { ...english, safe: labels.safe, quote: labels.quote, escaped: labels.escaped, unknown: "stock" });
+});
 
 test("renamed split providers retain their dictionaries and non-language preferences", async () => {
   const uri = "data:text/javascript;base64," + Buffer.from(`
@@ -74,7 +134,7 @@ test("renamed split providers retain their dictionaries and non-language prefere
   let ready;
   runPreload(null, null, {
     executeInMainWorld({ func }) {
-      func(null, null, null, uri, "next", "nextSdk");
+      func(null, null, null, uri, "next", "nextSdk", reviewed1212());
       ready = import(uri);
     },
   });
@@ -141,7 +201,7 @@ test("token counts use K/M/B only inside vetted Codex components", async () => {
     runPreload(locale, labelsFor(locale), {
       executeInMainWorld({ func, args: [, id, labels] }) {
         const url = "data:text/javascript,export const __webpack_modules__={" + id + "() {}}";
-        func(url, id, labels);
+        func(url, id, labels, null, null, null, reviewed1212(locale));
         ready = import(url).then(m => m.__webpack_modules__[id]({}, {}, runtime));
       },
     });
@@ -188,6 +248,32 @@ function stockReader(file) {
   };
   return { read, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
+
+test("composer leaves upgraded tooltip messages to the native FormatJS component", async () => {
+  for (const current of [
+    "Used {usedTokens}K of {contextWindow}K by {user}",
+    "<b>{usedTokens}K</b> / {contextWindow}K",
+  ]) {
+    const runtime = makeRuntime("zh-CN");
+    runtime.m.z6Yf = runtime.m.other;
+    const plan = reviewed1212("zh-CN");
+    plan.english[contextID] = current;
+    let ready;
+    runPreload("zh-CN", labelsFor("zh-CN"), {
+      executeInMainWorld({ func }) {
+        const url = "data:text/javascript,export const __webpack_modules__={tooltip(){}}#" + encodeURIComponent(current);
+        func(url,"tooltip",{[contextID]:current},null,null,null,plan);
+        ready = import(url).then(m => m.__webpack_modules__.tooltip({}, {}, runtime));
+      },
+    });
+    await ready;
+    const jsx = runtime.load("z6Yf").react;
+    const View = () => jsx.jsx("span", {id:contextID, children:"native"});
+    const result = renderToStaticMarkup(jsx.jsx(View, {contextUsage:{usedTokens:9322,contextWindow:20000}}));
+    assert.match(result, />native<\/span>/);
+    assert.doesNotMatch(result, /\{user\}|&lt;b&gt;/);
+  }
+});
 
 // The Chinese value tables name a particular key table. Pin both to the
 // signed archive, never run the older preload against these native builds.
@@ -292,7 +378,7 @@ test("verify the three Chinese locales of a pinned stock Codex webview", {
         moduleURL = "data:text/javascript;base64," + bytes.toString("base64");
         id = key;
         const install = new Function("return (" + func.toString() + ")")();
-        install(moduleURL, id, structuredClone(changes));
+        install(moduleURL, id, structuredClone(changes), null, null, null, reviewed1212(locale));
       },
     };
     runPreload(locale, labels, contextBridge);
@@ -355,7 +441,7 @@ async function checkOfflineLocaleProvider(factory, dictionaries) {
   let ready;
   runPreload("zh-CN", {}, {
     executeInMainWorld({ func }) {
-      func("data:text/javascript,export{}", "unused", {}, url);
+      func("data:text/javascript,export{}", "unused", {}, url, "HHvo", "hZax", reviewed1212());
       ready = import(url);
     },
   });

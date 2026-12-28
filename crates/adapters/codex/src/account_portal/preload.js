@@ -898,16 +898,16 @@
       const dest = (el.getAttribute("data-sidebar-destination") || "").trim().toLowerCase();
       const testId = (el.getAttribute("data-testid") || "").trim().toLowerCase();
       if (
-        /^(open (the )?(profile|account) menu|打开(个人资料|账户|账号)菜单)$/i.test(aria) ||
+        /^(open (the )?(profile|account) menu|打开(个人资料|账户|账号)菜单|(?:開啟|打開)(?:個人資料|帳戶|帳號)(?:選單|功能表|菜單))$/i.test(aria) ||
         testId.includes("profile-menu") ||
         testId.includes("account-menu")
       ) {
         return "profile";
       }
       if (
-        /^(open settings|settings|打开设置|设置)$/i.test(aria) ||
-        /^(open settings|settings|打开设置|设置)$/i.test(title) ||
-        /^(settings|设置)$/i.test(txt) ||
+        /^(open settings|settings|打开设置|设置|(?:開啟|打開)?(?:設定|設置))$/i.test(aria) ||
+        /^(open settings|settings|打开设置|设置|(?:開啟|打開)?(?:設定|設置))$/i.test(title) ||
+        /^(settings|设置|設定|設置)$/i.test(txt) ||
         dest === "settings" ||
         testId.includes("settings") ||
         /^#?\/settings(\/|$)/i.test(href)

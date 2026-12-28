@@ -1227,6 +1227,32 @@ test('Codex unified widget follows sidebar geometry and blocks synthetic clicks'
   assert.equal(document.querySelectorAll('#cca-codex-portal-host').length, 1);
 });
 
+test('Codex desktop Traditional Chinese profile and settings controls locate the same sidebar footer', async t => {
+  const { Window } = await import('happy-dom');
+  const window = new Window({ url:'app://-/index.html', width:1200, height:720 });
+  t.after(()=>window.happyDOM.close());
+  const { document } = window;
+  document.documentElement.dataset.codexWindowType = 'electron';
+  document.body.innerHTML = '<div data-app-shell-frame data-app-shell-sidebar-open="true"><div id="app-shell-sidebar"><button aria-label="開啟帳戶選單">使用者</button></div></div>';
+  const sidebar = document.getElementById('app-shell-sidebar');
+  const button = sidebar.querySelector('button');
+  sidebar.getBoundingClientRect = () => ({left:0,top:0,right:240,bottom:720,width:240,height:720});
+  button.getBoundingClientRect = () => ({left:12,top:676,right:228,bottom:708,width:216,height:32});
+  const source = await fs.readFile(path.join(__dirname, '../crates/adapters/codex/src/account_portal/preload.js'), 'utf8');
+  const reposition = runPortalPreload(source, {document,window,NodeFilter:window.NodeFilter,
+    MutationObserver:window.MutationObserver,ResizeObserver:window.ResizeObserver,
+    process:{isMainFrame:true},location:window.location,setTimeout,clearTimeout,
+    require:()=>({ipcRenderer:{invoke:async()=>({mode:'official'})}})});
+  await wait(30);
+  const toggle = document.getElementById('cca-codex-portal-host').shadowRoot.querySelector('[data-cca-codex-toggle="1"]');
+  for(const aria of ['開啟帳戶選單','打開個人資料功能表','開啟設定','打開設置']) {
+    button.setAttribute('aria-label',aria);
+    reposition();
+    assert.equal(toggle.getAttribute('data-cca-layout'),'expanded',aria);
+    assert.equal(toggle.style.top,'678px',aria);
+  }
+});
+
 test('Windows View menu opens only the owning top-level Codex window', async () => {
   const source = loadPortalMainSource('../crates/adapters/codex/src/account_portal/main.cjs');
   const sends = [];

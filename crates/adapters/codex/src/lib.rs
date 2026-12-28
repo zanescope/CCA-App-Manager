@@ -11,6 +11,7 @@ pub mod locale_toml;
 mod native_menu;
 pub mod plugins;
 pub mod portable;
+mod preload;
 
 use std::fs;
 use std::io;

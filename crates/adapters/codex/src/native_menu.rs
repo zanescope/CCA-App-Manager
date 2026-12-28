@@ -1,4 +1,4 @@
-//! Codex 26.1209 and 26.1212 ship a native locale loader.
+//! Native menus and the split desktop localization strategy.
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
     CodexAsarPatchPlan, CodexError, I18nGateResult, I18nGateStatus, JsLiteralPatchStats, Result,
@@ -7,41 +7,8 @@ use asar_core::{AsarPatchSpec, ParsedAsar, ReplacementSink};
 use i18n_pack::{js_patch::display_literals, LocalizationPack, PROTECTED_JS_LITERALS};
 use std::collections::{BTreeMap, BTreeSet};
 
-// The compiled bootstrap routes its whole menu template through a generic dispatcher.
-// On this exact archive the visible fields below have been reviewed independently.
-// Unknown bundles must use the normal cross-file structural analysis.
-const MODULES_1209: &[&str] = &[
-    ".vite/build/browser-page-preload.js",
-    ".vite/build/early-bootstrap-573-739e31d3ac000c03.js",
-    ".vite/build/early-bootstrap-687-a78bb11d9e37aa42.js",
-    ".vite/build/early-bootstrap-868-c7d409e86af173dd.js",
-    ".vite/build/early-bootstrap-916-5ea20aa309c77d7b.js",
-    ".vite/build/mcp-annotation-runtime.js",
-    ".vite/build/worker-862-2552257e795ccd53.js",
-];
-// 26.1209.32027 has two rebuilt bootstrap chunks. The visible menu labels
-// and default messages match 26.1209.22210, as do preload and locale files.
-const MODULES_1209_32027: &[&str] = &[
-    MODULES_1209[0],
-    MODULES_1209[1],
-    MODULES_1209[2],
-    ".vite/build/early-bootstrap-868-4c75b10747a2d18f.js",
-    ".vite/build/early-bootstrap-916-f97620819b38773f.js",
-    MODULES_1209[5],
-    MODULES_1209[6],
-];
-const MODULES_1212: &[&str] = &[
-    ".vite/build/browser-page-preload.js",
-    ".vite/build/early-bootstrap-200-d38b3a9b9da641da.js",
-    ".vite/build/early-bootstrap-573-9cc5348b176c0ec9.js",
-    ".vite/build/early-bootstrap-868-32ea3ed15a4c6576.js",
-    ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
-    ".vite/build/mcp-annotation-runtime.js",
-    ".vite/build/worker-862-bc85494432b71bdf.js",
-];
-
 // Only include reviewed keys. The scripts and module names never come from a pack.
-fn preload_messages<'a>(
+pub(super) fn preload_messages<'a>(
     prefix: &str,
     pack: &'a LocalizationPack,
     builtin: &'a LocalizationPack,
@@ -88,48 +55,68 @@ pub(super) fn native_locale(
     known.then_some((path, catalog))
 }
 
-pub(super) fn reviewed_menu(
+// A native split distribution has its own catalog and a separate provider.
+// Do not touch the sealed .app here. The caller chooses the per-host path.
+pub(super) fn split_desktop(archive: &ParsedAsar) -> bool {
+    if !archive
+        .entry("package.json")
+        .is_some_and(|e| !e.unpacked && !e.is_symlink && e.size <= 2 * 1024 * 1024)
+    {
+        return false;
+    }
+    archive
+        .read_entry_bytes("package.json")
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .is_some_and(|p| {
+            p["name"] == "openai-codex-electron"
+                && archive.entry(".vite/build/early-bootstrap.js").is_some()
+        })
+}
+
+pub(super) fn split_baseline(
     archive: &ParsedAsar,
     pack: &LocalizationPack,
-    dictionary: &BTreeMap<String, String>,
-    sink: &ReplacementSink<'_>,
 ) -> Result<Option<CodexAsarPatchPlan>> {
-    let version = archive.extract_package_version();
-    // Re-localization plans from the verified active backup. On 26.1212 the
-    // backup and the installation differ only in three CCA portal files.
-    // Both share the exact same preload, native locales and reviewed modules.
-    // These 26.1212 builds share all seven modules, the preload, the locale
-    // dictionaries and the provider factory. The containing chunk was renamed.
-    let (accepted, modules, provider_chunk): (&[&str], _, _) = match version.as_deref() {
-        Some("26.1209.22210") => (
-            &["69c846b9720db5bacfec65e7a2e85171ac2b972bfec9977c1fc5ccf693ec69f6"],
-            MODULES_1209,
-            None,
-        ),
-        Some("26.1209.32027") => (
-            &["c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae"],
-            MODULES_1209_32027,
-            None,
-        ),
-        Some("26.1212.32238") => (
-            &[
-                "7d3be15d2ce776023127a77c5856c26540151557aba7dee9ee805e17251725e1",
-                "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
-            ],
-            MODULES_1212,
-            Some("785732.dc176e03e0.js"),
-        ),
-        Some("26.1212.42035") => (
-            &["3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e"],
-            MODULES_1212,
-            Some("785732.d12e4064ba.js"),
-        ),
-        _ => return Ok(None),
-    };
-    let digest = archive.archive_sha256()?;
-    if !accepted.contains(&digest.as_str()) {
+    if !split_desktop(archive) {
         return Ok(None);
     }
+    let Some((_, catalog)) = native_locale(archive, pack) else {
+        return Ok(None);
+    };
+    Ok(Some(CodexAsarPatchPlan {
+        spec: AsarPatchSpec::for_archive(archive),
+        menu_stats: JsLiteralPatchStats {
+            already_localized_count: catalog.len(),
+            ..Default::default()
+        },
+        patched_entries: Vec::new(),
+        i18n_gate: I18nGateResult {
+            status: I18nGateStatus::Missing,
+            recognized_count: 0,
+            changed_count: 0,
+            ambiguous_count: 0,
+        },
+        analysis_degradations: Vec::new(),
+        conservative_export_protection: false,
+        pack_version: pack.pack_version.clone(),
+        pack_sha256: pack
+            .fingerprint_sha256()
+            .map_err(|e| CodexError::InvalidPack(e.to_string()))?,
+    }))
+}
+
+pub(super) fn semantic_menu(
+    archive: &ParsedAsar,
+    pack: &LocalizationPack,
+    sink: &ReplacementSink<'_>,
+) -> Result<Option<CodexAsarPatchPlan>> {
+    let dictionary: BTreeMap<_, _> = pack
+        .entries
+        .iter()
+        .filter(|e| e.static_js)
+        .map(|e| (e.source.as_str(), e.target.clone()))
+        .collect();
     let Some((path, mut catalog)) = native_locale(archive, pack) else {
         return Ok(None);
     };
@@ -142,11 +129,11 @@ pub(super) fn reviewed_menu(
         .map(|e| e.source.as_str())
         .collect();
     let mut spec = AsarPatchSpec::for_archive(archive);
-    spec.source_archive_sha256 = Some(digest);
+    spec.source_archive_sha256 = Some(archive.archive_sha256()?);
     let mut stats = JsLiteralPatchStats::default();
     let mut patched = Vec::new();
     let mut supplement = BTreeMap::new();
-    // On this pinned archive some command labels are looked up by constructed
+    // Some command labels are looked up by constructed
     // IDs (no defaultMessage literal). Only override reviewed built-in IDs.
     for (id, original) in &catalog {
         if !builtin.json_catalog.contains_key(id) {
@@ -162,10 +149,71 @@ pub(super) fn reviewed_menu(
     }
     stats.already_localized_count = catalog.len() - supplement.len();
     stats.replaced_count = supplement.len();
-    for &file in modules {
+    let mut skipped = Vec::new();
+    let mut forbidden = BTreeSet::new();
+    for item in archive.entries() {
+        let file = &item.relative_path;
+        let Some(name) = file.strip_prefix(".vite/build/") else {
+            continue;
+        };
+        if name.contains('/')
+            || !(name.ends_with(".js") || name.ends_with(".cjs") || name.ends_with(".mjs"))
+            || !(name.starts_with("early-bootstrap-")
+                || name.starts_with("worker-")
+                || matches!(
+                    name,
+                    "browser-page-preload.js" | "mcp-annotation-runtime.js"
+                ))
+        {
+            continue;
+        }
+        if item.is_symlink || item.unpacked || item.size > 48 * 1024 * 1024 {
+            skipped.push(format!("原生菜单脚本无法核验：{name}"));
+            continue;
+        }
         let mut source = archive.read_entry_utf8(file)?;
+        if !source.contains("defaultMessage")
+            && !source.contains("Bundled skill")
+            && !source.contains("File Explorer")
+        {
+            continue;
+        }
+        let fields = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("codex-menu-index".into())
+                .stack_size(32 * 1024 * 1024)
+                .spawn_scoped(scope, || display_literals(&source))?
+                .join()
+                .map_err(|_| std::io::Error::other("Codex 菜单分析未完成"))
+        })?;
+        let reviewed = fields.iter().any(|f| {
+            f.message_id
+                .as_ref()
+                .is_some_and(|id| builtin.json_catalog.contains_key(id))
+        }) || [
+            ["Bundled plugin marketplace", "Bundled skill"],
+            ["File Explorer", "File Manager"],
+        ]
+        .iter()
+        .any(|pair| {
+            pair.iter().all(|expected| {
+                fields
+                    .iter()
+                    .any(|field| field.source == *expected && field.message_id.is_none())
+            })
+        });
+        if !reviewed {
+            continue;
+        }
+        if crate::split_renderer::inventory::shadowed(archive, file) {
+            skipped.push(format!("原生菜单脚本存在配套字节码：{name}"));
+            for id in fields.into_iter().filter_map(|f| f.message_id) {
+                forbidden.insert(id);
+            }
+            continue;
+        }
         let mut edits = BTreeMap::new();
-        for field in display_literals(&source) {
+        for field in fields {
             let en = field.source.as_str();
             let value = match &field.message_id {
                 Some(id) if builtin.json_catalog.contains_key(id) => {
@@ -174,6 +222,7 @@ pub(super) fn reviewed_menu(
                         .get(id)
                         .filter(|s| i18n_pack::message_compatible(en, s))
                     else {
+                        forbidden.insert(id.clone());
                         continue;
                     };
                     supplement.insert(id.clone(), text.clone());
@@ -198,38 +247,10 @@ pub(super) fn reviewed_menu(
         for ((start, end), replacement) in edits.into_iter().rev() {
             source.replace_range(start..end, &replacement);
         }
-        spec.replace_output(file.to_owned(), source.into_bytes(), sink)?;
-        patched.push(file.to_owned());
+        spec.replace_output(file.clone(), source.into_bytes(), sink)?;
+        patched.push(file.clone());
     }
-    let mut script = String::new();
-    // Dynamic usage rows have no message IDs. Only the final action is local.
-    if let Some(labels) = preload_messages("ui.usage.", pack, &builtin) {
-        script.push_str(&format!(
-            "\n;({})({});\n",
-            include_str!("usage_menu.js"),
-            serde_json::to_string(&labels)?
-        ));
-    }
-    let mut renderer_patched = false;
-    if let Some(chunk) = provider_chunk {
-        if let Some(labels) = preload_messages("ui.renderer.", pack, &builtin) {
-            script.push_str(&format!(
-                "\n;({})(\"{}\",{},\"{chunk}\");\n",
-                include_str!("renderer_locale.js"),
-                pack.locale.as_str(),
-                serde_json::to_string(&labels)?
-            ));
-            renderer_patched = true;
-        }
-    }
-    if !script.is_empty() {
-        let file = ".vite/build/preload.js";
-        let mut preload = archive.read_entry_utf8(file)?;
-        preload.push_str(&script);
-        spec.replace_output(file, preload.into_bytes(), sink)?;
-        patched.push(file.into());
-        stats.replaced_count += 1;
-    }
+    supplement.retain(|id, _| !forbidden.contains(id));
     if !supplement.is_empty() {
         catalog.extend(supplement);
         spec.replace_output(path.clone(), serde_json::to_vec(&catalog)?, sink)?;
@@ -240,16 +261,12 @@ pub(super) fn reviewed_menu(
         menu_stats: stats,
         patched_entries: patched,
         i18n_gate: I18nGateResult {
-            status: if renderer_patched {
-                I18nGateStatus::Patched
-            } else {
-                I18nGateStatus::Missing
-            },
-            changed_count: usize::from(renderer_patched),
-            recognized_count: usize::from(renderer_patched),
+            status: I18nGateStatus::Missing,
+            changed_count: 0,
+            recognized_count: 0,
             ambiguous_count: 0,
         },
-        analysis_degradations: Vec::new(),
+        analysis_degradations: skipped,
         conservative_export_protection: false,
         pack_version: pack.pack_version.clone(),
         pack_sha256: pack

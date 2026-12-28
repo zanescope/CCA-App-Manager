@@ -641,6 +641,13 @@ pub fn lint_pack(pack: &LocalizationPack) -> LintReport {
                 message: "jsonCatalog entries cannot contain reserved CCA sentinel markers".into(),
             });
         }
+        if pack.app == TargetApp::Codex && !message::valid_catalog_message(target) {
+            issues.push(LintIssue {
+                severity: "error".into(),
+                entry_key: format!("<jsonCatalog[{msg_id}]>"),
+                message: "invalid ICU arguments, choices or rich-text tags".into(),
+            });
+        }
     }
 
     let mut seen_pattern_keys = HashSet::new();
@@ -1550,6 +1557,27 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.error_count, 1);
         assert!(report.issues[0].message.contains("invalid CSS selector"));
+    }
+
+    #[test]
+    fn codex_json_catalog_rejects_malformed_icu() {
+        let mut pack = builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
+        for bad in [
+            "{n, plural, one {# 项}}",
+            "<link>{name}</b>",
+            "{name",
+            "{x, unknown}",
+        ] {
+            pack.json_catalog.insert("new.id".into(), bad.into());
+            let report = lint_pack(&pack);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.entry_key == "<jsonCatalog[new.id]>"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

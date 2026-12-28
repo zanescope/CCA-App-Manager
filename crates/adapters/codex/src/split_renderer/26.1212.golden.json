@@ -1,0 +1,56 @@
+[
+  {
+    "entries": {
+      ".vite/build/browser-page-preload.js": "311a04bf5b1f86b3b76cbca7b5a47641bc55cc0c7ecc12517cd48a2fbeeafeae",
+      ".vite/build/early-bootstrap-200-d38b3a9b9da641da.js": "c0d9fd3fa37d7942521215c1d0de8f3d6cdb469775f559bd5316400cb273fad9",
+      ".vite/build/early-bootstrap-573-9cc5348b176c0ec9.js": "a9add0a2e8242f8b33b39d6d6f091e1a9a83d13cb55680438eb78a1d225afbdc",
+      ".vite/build/early-bootstrap-868-32ea3ed15a4c6576.js": "e6aa85b7272ffe666a234cd3cb80f58ae5dec7d11047e689535b82294b3b9297",
+      ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js": "0c51178bb3e55b7c1db629403925fd74196981f591a1efea20704756e17e1997",
+      ".vite/build/mcp-annotation-runtime.js": "15a8b3b942c9fa8c83ab9da6f787953692821fb5e8801ca187b9423008ca1983",
+      ".vite/build/preload.js": "11f91f99b386b4376cb0a4885971bc5c5acca9a6648dff1e5c42a9e640477f93",
+      ".vite/build/worker-862-bc85494432b71bdf.js": "f805e7946c060b236ec7cd81d1401d4f982ad0d00452ed1497652f3c2342ff0f",
+      "native-menu-locales/zh-CN.json": "ea3afd5d1484ce136df9cd7b3aa98b780c080bb888ac570f4bf021495c34e41d"
+    },
+    "header": "3a069568cdb4db26eb317811b3a491427f7452202c2962d166612defc526346f",
+    "locale": "zh-CN",
+    "skipped": [],
+    "source": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "web": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da"
+  },
+  {
+    "entries": {
+      ".vite/build/browser-page-preload.js": "9acd2c93929857eca7e62fed61ad73637f266cfb9a0d65f8ee7b4ba9020a7275",
+      ".vite/build/early-bootstrap-200-d38b3a9b9da641da.js": "f51b2fc2718a9b5ccca5b7bc36686a3c793859e6d444f70f13c71d88818bf5a6",
+      ".vite/build/early-bootstrap-573-9cc5348b176c0ec9.js": "048cb7d7af9d5667d98de62d911769bdb8c30598099c4851bf80659fb039ef8e",
+      ".vite/build/early-bootstrap-868-32ea3ed15a4c6576.js": "dcc018927dd73b6ea58bf3be76f1bc57b84fcc5d94700ed6306491d3c45c6edb",
+      ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js": "3010cb87b6ae68e57ac8890003eb4e956c9a4d57eb3076cbe6ac6cefd88429ee",
+      ".vite/build/mcp-annotation-runtime.js": "b052ec354fbec5c717f7bc2423fb447451b0fb306f7734421e37abe551247321",
+      ".vite/build/preload.js": "e9aa00b395703fdb65c54a65428a6d3b8ca42ad80bf33ba8167bbdc64d937d9c",
+      ".vite/build/worker-862-bc85494432b71bdf.js": "25f86e9acd449bc18ec0117f0dbd9938ecce0adbcf133ae181591c33d2ac7f3d",
+      "native-menu-locales/zh-TW.json": "cc3fbfe1187b635edc2bf029889ffb1bb76b1db1bf07b47610bc79b39e75d488"
+    },
+    "header": "e0232f382c71d77b338e7575d7fe4001d6662cc1078a1facd3b89afbc2d9cebc",
+    "locale": "zh-TW",
+    "skipped": [],
+    "source": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "web": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da"
+  },
+  {
+    "entries": {
+      ".vite/build/browser-page-preload.js": "48e47537cd5f1de21553024ade01b3f492bf1d440ec6b797c9cb1b95c4bab95e",
+      ".vite/build/early-bootstrap-200-d38b3a9b9da641da.js": "96861078c95eb167397e8dcb8a18910268b0ccd89a79618ec378cd588c2114b6",
+      ".vite/build/early-bootstrap-573-9cc5348b176c0ec9.js": "eedf876a49dac285ed8a36b89cafc9c3978c88f966a572cb8e643840197ead4e",
+      ".vite/build/early-bootstrap-868-32ea3ed15a4c6576.js": "e1393f96802f5b705571b14e405b43289dd1c01de29090201a1103272c1bb6df",
+      ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js": "94c79ad8ba097d432efac00903e3aa529aca242b97e0aa3402924db1c7ca3ede",
+      ".vite/build/mcp-annotation-runtime.js": "e93b773d765d7eceb1202d90cca34ebe85fb8e701942352c3b23488d7afc0860",
+      ".vite/build/preload.js": "f5d830ff2d1a2df39982a6d81e12124a8361849f4d5d7b5b95ab6b4f7e1a7c0c",
+      ".vite/build/worker-862-bc85494432b71bdf.js": "25f86e9acd449bc18ec0117f0dbd9938ecce0adbcf133ae181591c33d2ac7f3d",
+      "native-menu-locales/zh-HK.json": "f338b0f1d91fe25a5f548de6862921c9fa23bf7368db572eb0988a0885387143"
+    },
+    "header": "481b92923a6c1d779966cd6caaeb604590f8fd3946d5b1790141a5893bae3a52",
+    "locale": "zh-HK",
+    "skipped": [],
+    "source": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+    "web": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da"
+  }
+]

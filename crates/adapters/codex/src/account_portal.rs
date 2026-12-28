@@ -939,10 +939,9 @@ fn menu_anchor(
 pub fn inspect_sidebar_layout_in_parsed(
     parsed: &ParsedAsar,
 ) -> Result<ResolvedSidebarLayout, SidebarError> {
-    if !embedded(parsed, PRELOAD) {
-        return Err(SidebarError::InvalidLayout);
-    }
-    let clean_preload = strip_codex_portal_preload_sentinels(&parsed.read_entry_utf8(PRELOAD)?)?;
+    let preload = crate::preload::Preload::resolve(parsed).ok_or(SidebarError::InvalidLayout)?;
+    let clean_preload =
+        strip_codex_portal_preload_sentinels(&parsed.read_entry_utf8(preload.path)?)?;
     if !portal_compat::valid_preload(&clean_preload, false) {
         return Err(SidebarError::InvalidLayout);
     }
@@ -956,7 +955,7 @@ pub fn inspect_sidebar_layout_in_parsed(
             || entry.offset.is_none()
             || !rel.starts_with(".vite/build/")
             || !(rel.ends_with(".js") || rel.ends_with(".cjs"))
-            || rel == PRELOAD
+            || rel == preload.path
             || rel.contains("/cca-")
         {
             continue;
@@ -1065,7 +1064,8 @@ fn probe_archive(
     }
     let layout = inspect_sidebar_layout_in_parsed(parsed)?;
     let main = parsed.read_entry_utf8(&layout.main_chunk)?;
-    let preload = parsed.read_entry_utf8(PRELOAD)?;
+    let entry = crate::preload::Preload::resolve(parsed).ok_or(SidebarError::InvalidLayout)?;
+    let preload = parsed.read_entry_utf8(entry.path)?;
     let marker = read_install_marker(parsed)?;
     if !layout.already_installed {
         if main.contains(CCA_CODEX_PORTAL_BEGIN)
@@ -1118,11 +1118,14 @@ fn probe_archive(
         None => false,
     };
     let outdated = if let Some(assets) = assets {
-        let expected = preload_block(
-            assets,
-            flags.balance.is_some(),
-            menu.is_some(),
-            &flags.web_actions,
+        let expected = portal_preload(
+            entry,
+            preload_block(
+                assets,
+                flags.balance.is_some(),
+                menu.is_some(),
+                &flags.web_actions,
+            )?,
         )?;
         let route_changed = match (route, assets.route_switch) {
             (true, Some((js, native))) => {
@@ -1185,6 +1188,20 @@ fn replace_anchor(source: &str, anchor: &str, replacement: &str) -> Result<Strin
         return Err(SidebarError::InvalidLayout);
     }
     Ok(source.replacen(anchor, replacement, 1))
+}
+
+fn portal_preload(entry: crate::preload::Preload, block: String) -> Result<String, SidebarError> {
+    if !entry.esm {
+        return Ok(block);
+    }
+    let prefix = format!("\n{CCA_CODEX_PORTAL_BEGIN}\n");
+    let payload = block
+        .strip_prefix(&prefix)
+        .ok_or(SidebarError::InvalidLayout)?;
+    Ok(format!(
+        "{prefix}{}",
+        entry.hook(payload.into(), "ipcRenderer", "__ccaCodexSidebarIpc")
+    ))
 }
 
 fn preload_block(
@@ -1415,7 +1432,8 @@ pub fn plan_on_view(
         ),
     )?;
 
-    let raw_preload = parsed.read_entry_utf8(PRELOAD)?;
+    let entry = crate::preload::Preload::resolve(parsed).ok_or(SidebarError::InvalidLayout)?;
+    let raw_preload = parsed.read_entry_utf8(entry.path)?;
     let clean_preload = strip_codex_portal_preload_sentinels(&raw_preload)?;
     let block = preload_block(
         assets,
@@ -1435,8 +1453,9 @@ pub fn plan_on_view(
             spec.replace(ROUTE_ADDON, Vec::new());
         }
     }
+    let block = portal_preload(entry, block)?;
     let next_preload = format!("{clean_preload}{block}");
-    spec.replace(PRELOAD, next_preload.into_bytes());
+    spec.replace(entry.path, next_preload.into_bytes());
     put_entry(parsed, &mut spec, MODULE, assets.main.to_vec());
     put_entry(
         parsed,
@@ -1490,11 +1509,16 @@ pub fn reapply_on_view(
     }
     let mut spec = AsarPatchSpec::for_archive(view);
     spec.replace(&target.main_chunk, next.into_bytes());
-    let active = live.read_entry_utf8(PRELOAD)?;
+    let original = crate::preload::Preload::resolve(live).ok_or(SidebarError::InvalidLayout)?;
+    let entry = crate::preload::Preload::resolve(view).ok_or(SidebarError::InvalidLayout)?;
+    if original.path != entry.path || original.esm != entry.esm {
+        return Err(SidebarError::InvalidLayout);
+    }
+    let active = live.read_entry_utf8(entry.path)?;
     let block = extract_preload_sentinel_block(&active)?.ok_or(SidebarError::InvalidLayout)?;
-    let mut preload = strip_codex_portal_preload_sentinels(&view.read_entry_utf8(PRELOAD)?)?;
+    let mut preload = strip_codex_portal_preload_sentinels(&view.read_entry_utf8(entry.path)?)?;
     preload.push_str(&block);
-    spec.replace(PRELOAD, preload.into_bytes());
+    spec.replace(entry.path, preload.into_bytes());
     for path in CODEX_SIDEBAR_OWNED_ENTRIES {
         if live.entry(path).is_some() {
             let bytes = live.read_entry_bytes(path)?;
@@ -1521,7 +1545,8 @@ pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, Sideb
     let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
     let raw_main = parsed.read_entry_utf8(&main_chunk)?;
     let clean_main = strip_codex_portal_inline_sentinels(&raw_main)?;
-    let raw_preload = parsed.read_entry_utf8(PRELOAD)?;
+    let entry = crate::preload::Preload::resolve(&parsed).ok_or(SidebarError::InvalidLayout)?;
+    let raw_preload = parsed.read_entry_utf8(entry.path)?;
     let clean_preload = strip_codex_portal_preload_sentinels(&raw_preload)?;
 
     let mut spec = AsarPatchSpec::for_archive(&parsed);
@@ -1529,7 +1554,7 @@ pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, Sideb
         spec.replace(&main_chunk, clean_main.into_bytes());
     }
     if clean_preload != raw_preload {
-        spec.replace(PRELOAD, clean_preload.into_bytes());
+        spec.replace(entry.path, clean_preload.into_bytes());
     }
     spec.replace(MODULE, STUB_CJS_MODULE.to_vec());
     plan_model_host(&parsed, &mut spec, false)?;
@@ -1647,15 +1672,16 @@ pub fn preserve_active_codex_sidebar_in_plan(
             spec.replace_output(APP_SERVER_HOST, next.into_bytes(), sink)?;
         }
     }
-    if let Some(planned_preload_payload) = spec.replacements.get(PRELOAD) {
-        let live_preload = live.read_entry_utf8(PRELOAD)?;
+    let entry = crate::preload::Preload::resolve(&live).ok_or(SidebarError::InvalidLayout)?;
+    if let Some(planned_preload_payload) = spec.replacements.get(entry.path) {
+        let live_preload = live.read_entry_utf8(entry.path)?;
         if let Some(block) = extract_preload_sentinel_block(&live_preload)? {
             let planned_bytes = planned_preload_payload.read_bytes()?;
             let planned_str =
                 String::from_utf8(planned_bytes).map_err(|_| SidebarError::InvalidLayout)?;
             let clean = strip_codex_portal_preload_sentinels(&planned_str)?;
             let merged = format!("{clean}{block}");
-            spec.replace_output(PRELOAD, merged.into_bytes(), sink)?;
+            spec.replace_output(entry.path, merged.into_bytes(), sink)?;
         }
     }
 
@@ -2042,6 +2068,56 @@ mod tests {
             format!("{main}\nlet broken = ;"),
         ] {
             assert!(parse_sidebar_anchors(&unsafe_source).is_err());
+        }
+    }
+
+    #[test]
+    fn esm_sidebar_preload_survives_reapply_and_strips_to_exact_stock() {
+        use asar_core::{fixture::AsarFixtureBuilder, AsarOverlay};
+        for path in [".vite/build/preload.mjs", PRELOAD] {
+            let src = "export const ready=true;\n//# sourceMappingURL=bootstrap.map";
+            let bytes = AsarFixtureBuilder::new()
+                .add_text("package.json", r#"{"version":"29.4.8","type":"module"}"#)
+                .add_text(
+                    ".vite/build/bootstrap.cjs",
+                    r#"this.appServerConnectionRegistry.addConnection("local",R);"#,
+                )
+                .add_text(path, src)
+                .build_bytes()
+                .unwrap()
+                .0;
+            let stock = asar_core::parse_asar_bytes(bytes.clone()).unwrap();
+            let policy = AccountSidebarPolicy::configured(
+                "https://unit.example/balance",
+                "https://unit.example/models",
+                60,
+                10,
+            )
+            .unwrap();
+            let assets = AccountSidebarAssets {
+                main: b"module.exports={install(){}};",
+                preload: include_bytes!("account_portal/preload.js"),
+                route_switch: None,
+            };
+            let plan = plan_on_view(&stock, &policy, assets, None, None).unwrap();
+            let patched = String::from_utf8(plan.replacements[path].read_bytes().unwrap()).unwrap();
+            assert!(!patched.contains("require(\"electron\")"));
+            assert!(patched.contains(" from \"electron\""));
+            assert_eq!(strip_codex_portal_preload_sentinels(&patched).unwrap(), src);
+            let installed = AsarOverlay::new(stock).apply(plan).unwrap();
+            assert_eq!(
+                probe_archive(installed.view(), Some(assets), Some(&policy)).unwrap(),
+                PluginProbe {
+                    installed: true,
+                    outdated: false
+                }
+            );
+            let clean = asar_core::parse_asar_bytes(bytes).unwrap();
+            let again = reapply_on_view(installed.view(), &clean, None).unwrap();
+            assert_eq!(
+                again.replacements[path].read_bytes().unwrap(),
+                patched.as_bytes()
+            );
         }
     }
 

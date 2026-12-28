@@ -1,87 +1,74 @@
-//! Fallback for split webviews when the whole-archive rules no longer match.
-//! Limit the change to the first-party language provider. No external dictionary,
-//! usage formatter or version-specific menu patch is enabled by this probe.
-use crate::{CodexAsarPatchPlan, I18nGateResult, I18nGateStatus, Result};
+//! Discover a unique split renderer and plan the locale hook on stock bytes.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use crate::{
+    preload::Preload, CodexAsarPatchPlan, CodexError, I18nGateResult, I18nGateStatus, Result,
+};
 use asar_core::{open_header, ReplacementSink};
 use i18n_pack::LocalizationPack;
-use regex::Regex;
-use std::{path::Path, sync::LazyLock};
+use std::path::Path;
+mod factories;
+pub(super) mod inventory;
 
-const PRELOAD: &str = ".vite/build/preload.js";
-const SWITCH: &str = r#"?.get("enable_i18n",!1)"#;
+const GATE: adapter_shared::Sentinel<'static> = adapter_shared::Sentinel {
+    begin: "/* CCA_I18N_BEGIN:codex-renderer:v2 */",
+    end: "/* CCA_I18N_END:codex-renderer:v2 */",
+};
 
-fn provider(source: &str) -> Option<(&str, &str)> {
-    static FACTORY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?:,|\{)([a-zA-Z0-9_$]{1,32}):\(function\(\w+,\w+,(\w+)\)\{var "#).unwrap()
-    });
-    static CONFIG: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(\w+)=(\w+)\.O\("72216192"\)"#).unwrap());
-    static REQUIRE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?:var |,)(\w+)=(\w+)\("([a-zA-Z0-9_$]{1,32})"\)"#).unwrap()
-    });
-    let (before, after) = source.split_once(SWITCH)?;
-    let before = &before[before.ceil_char_boundary(before.len().saturating_sub(4096))..];
-    let factory = FACTORY.captures_iter(before).last()?;
-    let body = &before[factory.get(0)?.start()..];
-    let after = &after[..after.floor_char_boundary(after.len().min(1024))];
-    if body.matches(":(function(").count() != 1 {
-        return None;
-    }
-    if !body.contains(".CG.localeOverride")
-        || !body.contains("initialMessages:")
-        || !after.contains(".ideLocale")
-        || !after.contains(".systemLocale")
+fn requires_external_webview(app: &asar_core::ParsedAsar) -> Result<bool> {
+    if !crate::native_menu::split_desktop(app)
+        || app.entries().iter().any(|item| {
+            let path = &item.relative_path;
+            path.starts_with("webview/")
+                && !item.is_symlink
+                && item.size > 0
+                && (path.ends_with(".html") || path.ends_with(".js") || path.ends_with(".mjs"))
+        })
     {
-        return None;
+        return Ok(false);
     }
-    let cfg = CONFIG.captures(body)?;
-    if !before.ends_with(&cfg[1])
-        || !after.contains(&format!(r#"{}?.get("locale_source","IDE")"#, &cfg[1]))
-    {
-        return None;
+    // These bootstraps first resolve a sibling archive, then look for an
+    // embedded webview/ directory. Only the absence of both is conclusive.
+    let host = app.read_entry_utf8(".vite/build/early-bootstrap.js")?;
+    if !host.contains("webview.asar") {
+        return Ok(false);
     }
-    let dependency = REQUIRE
-        .captures_iter(body)
-        .find(|m| m[1] == cfg[2] && m[2] == factory[2])?;
-    Some((factory.get(1)?.as_str(), dependency.get(3)?.as_str()))
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("codex-webview-path".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let arena = oxc_allocator::Allocator::default();
+                let js =
+                    oxc_parser::Parser::new(&arena, &host, oxc_span::SourceType::unambiguous())
+                        .with_config(oxc_parser::config::TokensParserConfig)
+                        .parse();
+                if js.fatal_error || !js.diagnostics.is_empty() {
+                    return Err(CodexError::NoPatchTargetsFound);
+                }
+                let words: Vec<_> = js
+                    .tokens
+                    .iter()
+                    .map(|tok| tok.span().source_text(&host))
+                    .collect();
+                Ok(words.windows(3).enumerate().any(|(i, w)| {
+                    matches!(w[1], r#""webview.asar""# | "'webview.asar'")
+                        && w[2] == ")"
+                        && matches!(w[0], "," | "(")
+                        && words[i.saturating_sub(24)..=i]
+                            .iter()
+                            .rev()
+                            .take_while(|s| **s != ";")
+                            .any(|word| matches!(*word, "join" | "resolve" | "require" | "import"))
+                }))
+            })?
+            .join()
+            .map_err(|_| CodexError::NoPatchTargetsFound)?
+    })
 }
 
-fn discover(webview: &Path) -> Option<(String, String, String)> {
-    static CHUNK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[0-9]{1,12}\.[a-f0-9]{6,32}\.js$").unwrap());
-    if fs_guard::is_symlink_or_reparse(webview).ok()? {
-        return None;
-    }
-    let parsed = open_header(webview).ok()?;
-    let mut found = None;
-    let mut budget = 640 * 1024 * 1024usize;
-    for entry in parsed.entries() {
-        let Some(name) = entry.relative_path.strip_prefix("webview/assets/async/") else {
-            continue;
-        };
-        if !CHUNK.is_match(name) {
-            continue;
-        }
-        if entry.is_symlink || entry.unpacked || entry.size > 48 * 1024 * 1024 {
-            return None;
-        }
-        budget = budget.checked_sub(entry.size)?;
-        let text = parsed.read_entry_utf8(&entry.relative_path).ok()?;
-        if !text.contains(SWITCH) {
-            continue;
-        }
-        if found.is_some()
-            || text.matches(SWITCH).count() != 1
-            || !text.contains("__webpack_modules__")
-        {
-            return None;
-        }
-        let (id, dep) = provider(&text)?;
-        found = Some((name.into(), id.into(), dep.into()));
-    }
-    found
-}
-
+/// Keep the raw market build and the backed-up stock payload separate: the
+/// language tables and defaultMessages always belong to the current webview.
 pub fn adapt_split_renderer(
     original: &Path,
     live: &Path,
@@ -93,54 +80,149 @@ pub fn adapt_split_renderer(
         return Ok(());
     }
     let webview = live.with_file_name("webview.asar");
-    if !webview.is_file() {
+    if live.ancestors().any(|path| {
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    }) {
         return Ok(());
     }
     let app = open_header(original)?;
-    let Some(entry) = app.entry(PRELOAD) else {
-        return Ok(());
-    };
-    if entry.is_symlink
-        || entry.unpacked
-        || entry.size > 4 * 1024 * 1024
-        || crate::native_menu::native_locale(&app, pack).is_none()
-    {
+    if crate::native_menu::native_locale(&app, pack).is_none() {
         return Ok(());
     }
-    let mut preload = if let Some(p) = plan.spec.replacements.get(PRELOAD) {
-        let Ok(s) = String::from_utf8(p.read_bytes()?) else {
-            return Ok(());
+    if !webview.try_exists()? {
+        return if requires_external_webview(&app)? {
+            Err(CodexError::NoPatchTargetsFound)
+        } else {
+            Ok(())
         };
-        s
-    } else {
-        app.read_entry_utf8(PRELOAD)?
+    }
+    let entry = Preload::resolve(&app).ok_or(CodexError::NoPatchTargetsFound)?;
+    let mut source = match plan.spec.replacements.get(entry.path) {
+        Some(bytes) => {
+            String::from_utf8(bytes.read_bytes()?).map_err(|_| CodexError::NoPatchTargetsFound)?
+        }
+        None => app.read_entry_utf8(entry.path)?,
     };
-    if !preload.contains(r#".contextBridge.exposeInMainWorld("electronBridge","#)
-        || !preload.contains(r#".contextBridge.exposeInMainWorld("codexWindowType","#)
-        || preload.contains("function localizeCodexRenderer(")
+    if !entry.bridge(&source) || inventory::shadowed(&app, entry.path) {
+        return Err(CodexError::NoPatchTargetsFound);
+    }
+    if GATE.contains(&source) {
+        source = GATE
+            .strip(&source, adapter_shared::Edges::Both)
+            .map_err(|_| CodexError::NoPatchTargetsFound)?;
+    }
+    if source.contains("CCA_I18N_BEGIN:codex")
+        || source.contains("CCA_I18N_END:codex")
+        || source.contains("function localizeCodexRenderer(")
+        || source.contains("function localizeCodexUsage(")
     {
-        return Ok(());
+        return Err(CodexError::NoPatchTargetsFound);
     }
-    let Some((chunk, id, dep)) = discover(&webview) else {
-        return Ok(());
+    let builtin = i18n_pack::builtin_pack(pack.app, pack.locale)
+        .map_err(|e| CodexError::InvalidPack(e.to_string()))?;
+    let layout = inventory::discover(&webview, &builtin).ok_or(CodexError::NoPatchTargetsFound)?;
+    let mut next = if crate::native_menu::split_desktop(&app) {
+        crate::native_menu::semantic_menu(&app, pack, sink)?
+            .ok_or(CodexError::NoPatchTargetsFound)?
+    } else {
+        plan.clone()
     };
-    preload.push_str(&format!(
-        "\n;({})(null,null,\"{chunk}\",\"{id}\",\"{dep}\");\n",
-        include_str!("renderer_locale.js")
-    ));
-    plan.spec
-        .replace_output(PRELOAD, preload.into_bytes(), sink)?;
-    if !plan.patched_entries.iter().any(|s| s == PRELOAD) {
-        plan.patched_entries.push(PRELOAD.into())
+    let mut payload = String::new();
+    if let Some(usage) = crate::native_menu::preload_messages("ui.usage.", pack, &builtin) {
+        payload.push_str(&format!(
+            ";({})({});\n",
+            include_str!("usage_menu.js"),
+            serde_json::to_string(&usage)?
+        ));
+    } else {
+        next.analysis_degradations
+            .push("用量菜单的译文参数不完整，保留原版".into());
     }
-    plan.i18n_gate = I18nGateResult {
+    let (labels, rejected) = inventory::labels(&layout, pack, &builtin);
+    if rejected != 0 {
+        next.analysis_degradations.push(format!(
+            "有 {rejected} 条译文与当前应用的 ICU 参数不符，已回退英文"
+        ));
+    }
+    if !layout.loaders.contains_key(pack.locale.as_str()) || labels.is_empty() {
+        next.analysis_degradations
+            .push("未识别当前语言的词条加载器或英文原文，保留内置词典".into());
+    }
+    let policy = serde_json::json!({
+        "selector":layout.provider.selector,"getter":layout.provider.getter,"english":layout.english,
+        "tokens":layout.tokens,"loaders":layout.loaders
+    });
+    let args = serde_json::to_string(&(
+        pack.locale.as_str(),
+        labels,
+        layout.chunk,
+        layout.provider.id,
+        layout.provider.dependency,
+        policy,
+    ))?;
+    payload.push_str(&format!(
+        ";({})(...{});",
+        include_str!("renderer_locale.js"),
+        args
+    ));
+    let hook = entry.hook(payload, "contextBridge", "__ccaCodexLocaleBridge");
+    source.push_str(&GATE.wrap(&hook, adapter_shared::Edges::Both));
+    next.spec
+        .replace_output(entry.path, source.into_bytes(), sink)?;
+    if !next.patched_entries.iter().any(|p| p == entry.path) {
+        next.patched_entries.push(entry.path.into());
+    }
+    next.menu_stats.replaced_count += 1;
+    next.i18n_gate = I18nGateResult {
         status: I18nGateStatus::Patched,
         changed_count: 1,
         recognized_count: 1,
         ambiguous_count: 0,
     };
+    *plan = next;
     Ok(())
 }
+
+#[cfg(test)]
+const PRELOAD: &str = crate::account_portal::CODEX_SIDEBAR_PRELOAD_ENTRY;
+#[cfg(test)]
+fn provider(source: &str) -> Option<(&str, &str)> {
+    let wrapped = if source.trim_start().starts_with('{') {
+        format!("var __webpack_modules__={source}")
+    } else {
+        source.to_owned()
+    };
+    let mut providers = factories::inspect(&wrapped, "")?.providers;
+    if providers.len() != 1 {
+        return None;
+    }
+    let item = providers.pop()?;
+    let part = |s: &str| {
+        let at = source.find(s)?;
+        source.get(at..at + s.len())
+    };
+    Some((part(&item.id)?, part(&item.dependency)?))
+}
+
+#[cfg(test)]
+fn discover(webview: &Path) -> Option<(String, String, String)> {
+    let pack =
+        i18n_pack::builtin_pack(i18n_pack::TargetApp::Codex, i18n_pack::PackLocale::ZhCn).ok()?;
+    let inventory = inventory::discover(webview, &pack)?;
+    Some((
+        inventory.chunk,
+        inventory.provider.id,
+        inventory.provider.dependency,
+    ))
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod golden;
+#[cfg(test)]
+mod matrix;
 
 #[cfg(test)]
 mod tests {
@@ -160,6 +242,28 @@ mod tests {
             assert!(provider(&js.replace(key, "changed")).is_none());
         }
     }
+    #[test]
+    fn accepts_scope_bound_provider_with_rebuilt_selector_and_rejects_text_decoys() {
+        let body = r#"var __webpack_modules__ = { Hot9: (function (a,b,load) {
+            var api = load('flag9'); let x = helper.Szl.localeOverride,
+            {initialMessages: initial}=view, conf=(0,api.Ou)('948275218');
+            conf?.get('enable_i18n', false), conf?.get('locale_source','IDE'),
+            view.ideLocale, view.systemLocale;
+        }) }"#;
+        assert_eq!(provider(body), Some(("Hot9", "flag9")));
+        let reads = "conf?.get('enable_i18n', false), conf?.get('locale_source','IDE')";
+        for decoy in [
+            format!("function unused(conf){{{reads}}}"),
+            format!("function unused(){{const conf=cache;{reads}}}"),
+            format!("(conf)=>{{{reads}}}"),
+        ] {
+            assert!(provider(&body.replace(reads, &format!("({decoy})"))).is_none());
+        }
+        assert!(provider(&body.replace("conf?.get('locale", "wrong?.get('locale")).is_none());
+        assert!(provider(&body.replace("api = load", "api = unrelated")).is_none());
+        assert!(provider(&format!("/*{body}*/let inert = 0;")).is_none());
+    }
+
     #[test]
     fn supplied_split_webview_has_a_single_language_provider() {
         if let Some(path) = std::env::var_os("CCA_CODEX_WEBVIEW_ASAR") {
