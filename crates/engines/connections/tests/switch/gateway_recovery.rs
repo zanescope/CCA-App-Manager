@@ -3,6 +3,125 @@ use connections::PortalProbeContext;
 use serde_json::json;
 
 #[test]
+fn native_projection_never_reactivates_a_foreign_or_incomplete_gateway() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    switch_with_entry(&engine, &f.home, Client::Antigravity, &profile());
+    engine
+        .project_protected_gateway(&f.home, Slot::Provider)
+        .unwrap();
+    let file = f.home.join("config.json");
+    let mut disabled = json_file(&file);
+    disabled["gateway"]["enabled"] = false.into();
+    for (name, bad) in [
+        ("url", json!("https://foreign.example")),
+        ("wireProtocol", json!("genai")),
+        ("apiKey", json!("external")),
+        ("customHeaders", json!({"x-other": "value"})),
+        ("proxy", json!("https://foreign.example")),
+        ("enabled", json!("false")),
+    ] {
+        let mut changed = disabled.clone();
+        changed["gateway"][name] = bad;
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(
+            engine
+                .preview_native_gateway(&f.home, Slot::Provider, |_, _| Ok(()))
+                .is_err(),
+            "{name}"
+        );
+        assert!(
+            engine
+                .project_native_gateway(&f.home, Slot::Provider)
+                .is_err(),
+            "{name}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    for bad in [
+        "{",
+        "[]",
+        "{}",
+        r#"{"gateway":null}"#,
+        r#"{"gateway":{"enabled":true}}"#,
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(engine
+            .project_native_gateway(&f.home, Slot::Provider)
+            .is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), bad);
+    }
+}
+
+#[test]
+fn native_projection_restores_a_hot_switched_protected_route_without_changing_user_data() {
+    for sparse in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let client = Client::Antigravity;
+        switch_with_entry(&engine, &f.home, client, &profile());
+        let file = f.home.join("config.json");
+        let gateway = json_file(&file)["gateway"].clone();
+        engine
+            .project_protected_gateway(&f.home, Slot::Provider)
+            .unwrap();
+        let mut config = json_file(&file);
+        if sparse {
+            config["gateway"] = json!({"enabled": false});
+        } else {
+            config["gateway"]["enabled"] = false.into();
+        }
+        config["plugins"] = json!({"personal": true});
+        config["models"]["defaultModelId"] = "host-choice".into();
+        fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        let before = fs::read(&file).unwrap();
+        let credentials = f.vault.0.lock().unwrap().clone();
+        engine
+            .preview_native_gateway(&f.home, Slot::Provider, |_, key| {
+                assert_eq!(key, KEY);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(*f.vault.0.lock().unwrap() == credentials);
+        assert!(engine
+            .project_verified_native_gateway(&f.home, Slot::Provider, |_, _| Err(
+                ConnectionError::Conflict
+            ))
+            .is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(*f.vault.0.lock().unwrap() == credentials);
+        assert!(engine
+            .project_protected_gateway(&f.home, Slot::Provider)
+            .is_err());
+        assert!(engine
+            .project_native_gateway(&f.home, Slot::Official)
+            .is_err());
+        assert_eq!(json_file(&file), config);
+        engine
+            .project_native_gateway(&f.home, Slot::Provider)
+            .unwrap();
+        config["gateway"] = gateway;
+        assert_eq!(json_file(&file), config);
+        engine
+            .project_native_gateway(&f.home, Slot::Provider)
+            .unwrap();
+        assert_eq!(json_file(&file), config);
+        assert_eq!(
+            select_on(&engine, &f.home, client, official()),
+            Slot::Official
+        );
+        assert_eq!(json_file(&file)["plugins"], config["plugins"]);
+        assert!(json_file(&file).get("gateway").is_none());
+    }
+}
+
+#[test]
 fn missing_v3_dormant_proof_is_replaced_only_by_an_explicit_exact_save() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

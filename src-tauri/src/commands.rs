@@ -3035,12 +3035,10 @@ pub fn remove_antigravity_in_process_portal(
         .remove_antigravity_with_projection(
             &PathBuf::from(&asar_path),
             state.process_probe.as_ref(),
-            || {
-                state.coordinator.restore_antigravity_native_gateway(
-                    &connections.flavor.endpoint_policy(),
-                    connections.vault.as_ref(),
-                )
-            },
+            Some((
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )),
         )
         .map_err(Into::into)
 }

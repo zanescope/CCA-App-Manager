@@ -225,7 +225,10 @@ impl OperationCoordinator {
                 let homes = claude_desktop_homes()?;
                 desktop_home_for_installation(&homes, root.map(|r| r.read_only))?
             }
-            Client::Antigravity => antigravity_config_home(),
+            Client::Antigravity => self
+                .antigravity_config
+                .clone()
+                .or_else(antigravity_config_home),
         }
         .ok_or_else(|| WorkbenchError::precondition("无法定位客户端配置目录。"))?;
         if !home.is_absolute() || home.parent().is_none() {

@@ -1124,14 +1124,46 @@ impl<'a> ConnectionEngine<'a> {
     }
 
     pub fn project_native_gateway(&self, home: &Path, slot: Slot) -> Result<()> {
-        self.project_gateway(home, slot, false)
+        self.project_gateway(home, slot, false, |_, _| Ok(()))
     }
 
     pub fn project_protected_gateway(&self, home: &Path, slot: Slot) -> Result<()> {
-        self.project_gateway(home, slot, true)
+        self.project_gateway(home, slot, true, |_, _| Ok(()))
     }
 
-    fn project_gateway(&self, home: &Path, expected: Slot, protected: bool) -> Result<()> {
+    /// Plan the same field-level projection as the final handoff, without
+    /// publishing a cursor, creating a lock file or retaining any credentials.
+    pub fn preview_native_gateway(
+        &self,
+        home: &Path,
+        expected: Slot,
+        verify: impl FnOnce(&ProviderProfile, &str) -> Result<()>,
+    ) -> Result<()> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        scope.require_other_idle()?;
+        self.require_readable_library(&scope)?;
+        self.gateway_projection(&scope, expected, false, verify, None)
+    }
+
+    /// Recheck the route and bound key under the exclusive home lock. Never
+    /// use another revision observed between preflight and archive commit.
+    pub fn project_verified_native_gateway(
+        &self,
+        home: &Path,
+        expected: Slot,
+        verify: impl FnOnce(&ProviderProfile, &str) -> Result<()>,
+    ) -> Result<()> {
+        self.project_gateway(home, expected, false, verify)
+    }
+
+    fn project_gateway(
+        &self,
+        home: &Path,
+        expected: Slot,
+        protected: bool,
+        verify: impl FnOnce(&ProviderProfile, &str) -> Result<()>,
+    ) -> Result<()> {
         let scope = Scope::new(self.shared, home, Client::Antigravity)?;
         let tx = tx_engine::next_tx_id("gateway-mode");
         let _guard = self
@@ -1139,37 +1171,108 @@ impl<'a> ConnectionEngine<'a> {
             .try_acquire_lock(&scope.home, self.flavor, &tx, "gateway-mode")?;
         scope.require_other_idle()?;
         self.require_settled_library(&scope)?;
+        self.gateway_projection(&scope, expected, protected, verify, Some(&tx))
+    }
+
+    fn gateway_projection(
+        &self,
+        scope: &Scope,
+        expected: Slot,
+        protected: bool,
+        verify: impl FnOnce(&ProviderProfile, &str) -> Result<()>,
+        tx: Option<&str>,
+    ) -> Result<()> {
         let active = scope.active()?;
         if active.slot != expected {
             return Err(Error::Conflict);
         }
         if active.slot == Slot::Official {
+            if !protected {
+                profiles::validate_official(Client::Antigravity, &scope.read_profiles()?)?;
+            }
             return Ok(());
         }
         let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
-        let mut saved: Saved = scope.secret(self.vault, revision, "slot")?;
-        let library = self.provider_library(&scope)?;
-        if library.active_id(&saved).is_none() && library.pending_id(Some(revision)).is_none() {
-            return Err(Error::Conflict);
-        }
-        self.endpoints.check(&saved.profile)?;
+        let library = self.provider_library(scope)?;
+        let mut saved = self
+            .authorized_gateway_profile(scope, &active, Some(&library))?
+            .ok_or(Error::Conflict)?;
         let current = scope.read_profiles()?;
-        if !saved.gateway_edit(&current)?.enabled {
-            return Err(Error::Conflict);
-        }
+        let live = saved.gateway_edit(&current)?;
         let mut desired = scope
             .gateway_without_startup_models(&current, &saved)?
             .unwrap_or_else(|| current.clone());
-        project_gateway_key(&mut desired, &saved.key, protected)?;
+        if protected {
+            if !live.enabled {
+                return Err(Error::Conflict);
+            }
+            project_gateway_key(&mut desired, &saved.key, true)?;
+        } else {
+            restore_gateway_fields(&mut desired, &saved, live.enabled)?;
+        }
         project_gateway_key(&mut saved.applied, &saved.key, protected)?;
         saved.portal_write_hash = None;
-        scope.write_profiles_atomic(&current, &desired, &tx)?;
+        verify(&saved.profile, &saved.key)?;
+        let Some(tx) = tx else {
+            profile_text::clear(&mut desired);
+            return Ok(());
+        };
+        scope.write_profiles_atomic(&current, &desired, tx)?;
         if let Err(error) = scope.put(self.vault, revision, "slot", &saved) {
-            scope.write_profiles_atomic(&desired, &current, &tx)?;
+            scope.write_profiles_atomic(&desired, &current, tx)?;
             return Err(error);
         }
         Ok(())
     }
+}
+
+/// A portal switch to OAuth only flips enabled. On a subsequent switch back
+/// to Provider the environment is authoritative until the hook is removed.
+/// Existing route fields were checked by Saved::gateway_edit. Fill omissions
+/// from that same receipt without copying its other (possibly stale) fields.
+fn restore_gateway_fields(files: &mut ProfileFiles, saved: &Saved, enabled: bool) -> Result<()> {
+    let file = files
+        .get_mut("config.json")
+        .and_then(Option::as_mut)
+        .ok_or(Error::Conflict)?;
+    let mut value: serde_json::Value = decode(file)?;
+    if value.get("models").is_some_and(|models| {
+        !models.is_null()
+            && (!models.is_object()
+                || models
+                    .get("defaultModelId")
+                    .is_some_and(|id| !id.is_string()))
+    }) {
+        return Err(Error::Conflict);
+    }
+    let gateway = value
+        .get_mut("gateway")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(Error::Conflict)?;
+    let expected = profiles::antigravity_portal_identity(&saved.applied)?;
+    let recorded = expected["gateway"].as_object().ok_or(Error::Conflict)?;
+    if gateway.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "enabled" | "url" | "wireProtocol" | "apiKey" | "customHeaders"
+        )
+    }) {
+        return Err(Error::Conflict);
+    }
+    if !enabled {
+        if recorded.contains_key("apiKey") {
+            return Err(Error::Conflict);
+        }
+        for field in ["url", "wireProtocol"] {
+            if let Some(saved) = recorded.get(field) {
+                gateway.insert(field.to_owned(), saved.clone());
+            }
+        }
+        gateway.insert("enabled".into(), true.into());
+    }
+    gateway.insert("apiKey".into(), saved.key.as_str().into());
+    *file = serde_json::to_vec_pretty(&value).map_err(|_| Error::Invalid)?;
+    Ok(())
 }
 
 pub(super) fn project_gateway_key(

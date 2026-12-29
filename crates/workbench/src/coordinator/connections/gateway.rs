@@ -99,7 +99,12 @@ impl OperationCoordinator {
         key: &str,
     ) -> Result<(), WorkbenchError> {
         #[cfg(windows)]
-        if binding.read(&self.flavor_id)?.as_slice() != key.as_bytes() {
+        if self
+            .gateway_store
+            .read_bound(binding, &self.flavor_id)?
+            .as_slice()
+            != key.as_bytes()
+        {
             return Err(changed());
         }
         #[cfg(not(windows))]
@@ -268,7 +273,7 @@ impl OperationCoordinator {
             ));
         }
         if vault.is_system_vault() {
-            GatewayCredential::clear_flavor(&self.flavor_id)?;
+            self.gateway_store.clear_flavor(&self.flavor_id)?;
         }
         if path.try_exists()? {
             std::fs::remove_file(&path)?;
@@ -287,12 +292,9 @@ impl OperationCoordinator {
         let expected = self
             .gateway_pointer()
             .map_err(|error| error.context("无法核对 Antigravity 网关线路"))?;
-        if expected.is_some() {
-            let home = self.connection_home(Client::Antigravity)?;
-            let engine = self.connection_engine(policy, vault);
-            let (slot, _) = self.observed_gateway(&engine, &home)?.ok_or_else(changed)?;
-            let saved = engine.observe_antigravity_portal_profile(&home, |slot, _, _| slot)?;
-            if saved.unwrap_or(Slot::Official) != slot || self.gateway_pointer()? != expected {
+        if let Some(route) = &expected {
+            self.restore_antigravity_native_gateway(policy, vault, route, false)?;
+            if self.gateway_pointer()? != expected {
                 return Err(changed());
             }
         }
@@ -300,27 +302,40 @@ impl OperationCoordinator {
             if self.gateway_pointer()? != expected {
                 return Err(changed());
             }
-            if expected.is_some() {
-                self.restore_antigravity_native_gateway(policy, vault)?;
+            if let Some(route) = &expected {
+                self.restore_antigravity_native_gateway(policy, vault, route, true)?;
             }
             Ok(())
         })
     }
 
-    pub fn restore_antigravity_native_gateway(
+    fn restore_antigravity_native_gateway(
         &self,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
+        route: &AntigravityPortalRouteState,
+        commit: bool,
     ) -> Result<(), WorkbenchError> {
-        if !self.antigravity_route_mirror || !vault.is_system_vault() {
-            return Ok(());
-        }
+        let slot = match route.slot.as_str() {
+            "provider" => Slot::Provider,
+            "official" => Slot::Official,
+            _ => return Err(changed()),
+        };
         let home = self.connection_home(Client::Antigravity)?;
         let engine = self.connection_engine(policy, vault);
-        let Some((slot, _)) = self.observed_gateway(&engine, &home)? else {
-            return Ok(());
+        let verify = |profile: &::connections::ProviderProfile, key: &str| {
+            let binding = gateway_binding(route, profile).map_err(gate_error)?;
+            self.check_gateway_key(&binding, key).map_err(gate_error)?;
+            if self.gateway_pointer().map_err(gate_error)?.as_ref() != Some(route) {
+                return Err(ConnectionError::Conflict);
+            }
+            Ok(())
         };
-        engine.project_native_gateway(&home, slot)?;
+        if commit {
+            engine.project_verified_native_gateway(&home, slot, verify)?;
+        } else {
+            engine.preview_native_gateway(&home, slot, verify)?;
+        }
         Ok(())
     }
 }

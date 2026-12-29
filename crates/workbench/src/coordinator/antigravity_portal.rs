@@ -328,7 +328,7 @@ impl OperationCoordinator {
             gateway_url: route.gateway_url.clone(),
             wire_protocol: route.wire_protocol.clone(),
         }
-        .publish(&self.flavor_id, key)?;
+        .publish(&self.gateway_store, &self.flavor_id, key)?;
         route.generation = tx.to_owned();
         route.secret_ref = target;
         Ok(())
@@ -437,8 +437,8 @@ impl OperationCoordinator {
         if let Some(key) = secret {
             #[cfg(windows)]
             let retained = retain_verified_binding(&mut next, previous.as_ref(), mode, |binding| {
-                binding
-                    .read(&self.flavor_id)
+                self.gateway_store
+                    .read_bound(binding, &self.flavor_id)
                     .is_ok_and(|stored| stored.as_slice() == key.as_bytes())
             });
             #[cfg(not(windows))]
@@ -625,14 +625,14 @@ impl OperationCoordinator {
         asar_path: &Path,
         probe: &dyn ProcessProbe,
     ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
-        self.remove_antigravity_with_projection(asar_path, probe, || Ok(()))
+        self.remove_antigravity_with_projection(asar_path, probe, None)
     }
 
     pub fn remove_antigravity_with_projection(
         &self,
         asar_path: &Path,
         probe: &dyn ProcessProbe,
-        project: impl FnOnce() -> Result<(), WorkbenchError>,
+        gateway: Option<(&crate::EndpointPolicy, &dyn crate::CredentialVault)>,
     ) -> Result<AntigravityPortalRemoveResult, WorkbenchError> {
         if !cfg!(windows) {
             return Err(WorkbenchError::precondition(
@@ -672,6 +672,18 @@ impl OperationCoordinator {
             });
         }
 
+        let handoff = gateway
+            .filter(|(_, vault)| self.antigravity_route_mirror && vault.is_system_vault())
+            .map(|(policy, vault)| {
+                self.require_active_root("antigravity", &session.target.install_root)?;
+                self.prepare_native_gateway_restore(policy, vault)
+            })
+            .transpose()?;
+        let project = || {
+            handoff.map_or(Ok(()), |apply| {
+                apply().map_err(|error| error.context("插件已移除，Antigravity 网关配置移交未完成"))
+            })
+        };
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let sink = asar_core::spooled_replacements(scratch.path());

@@ -228,6 +228,8 @@ pub struct OperationCoordinator {
     pub(crate) manager_updates: crate::manager_update::UpdateTickets,
     code_cache: code_cache::CodeCache,
     antigravity_route_mirror: bool,
+    antigravity_config: Option<PathBuf>,
+    gateway_store: ::connections::vault::GatewayStore,
     antigravity_portal_warning: std::sync::OnceLock<Box<dyn Fn(&'static str) + Send + Sync>>,
     pub signature_verifiers: SignatureVerifierRegistry,
     bundle_signer: std::sync::Arc<dyn electron_state::PreCommitBundleSigner>,
@@ -261,6 +263,8 @@ impl OperationCoordinator {
             manager_updates: Default::default(),
             code_cache: Default::default(),
             antigravity_route_mirror: false,
+            antigravity_config: None,
+            gateway_store: Default::default(),
             antigravity_portal_warning: Default::default(),
             signature_verifiers: SignatureVerifierRegistry::conservative(),
             bundle_signer: std::sync::Arc::new(electron_state::PlatformBundleSigner),
@@ -279,6 +283,18 @@ impl OperationCoordinator {
     }
     pub fn with_codex_config_path(mut self, path: PathBuf) -> Self {
         self.codex_config_path = Some(path);
+        self
+    }
+    /// Bind both parts of an isolated Windows host together. No IPC command
+    /// can choose a profile path or replace the credential backend.
+    #[cfg(windows)]
+    pub fn with_antigravity_host(
+        mut self,
+        home: PathBuf,
+        backend: Box<dyn crate::CredentialVault>,
+    ) -> Self {
+        self.antigravity_config = Some(home);
+        self.gateway_store = ::connections::vault::GatewayStore::with_backend(backend);
         self
     }
     /// Only the Windows in-process portal consumes the dedicated gateway mirror.

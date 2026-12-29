@@ -202,15 +202,63 @@ pub struct GatewayCredential {
     pub wire_protocol: String,
 }
 
-impl GatewayCredential {
-    pub fn clear_flavor(flavor: &str) -> Result<(), ConnectionError> {
+/// Storage for the two raw gateway entries shared with the native host.
+/// Even with an injected backend, writes and reads must bind the entire route.
+#[derive(Default)]
+pub struct GatewayStore {
+    #[cfg(windows)]
+    backend: Option<Box<dyn CredentialVault>>,
+}
+
+#[cfg(windows)]
+impl bank::NativeEntries for GatewayStore {
+    fn read(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        match &self.backend {
+            Some(storage) => storage.get(id),
+            None => windows::NativeStore.read(id),
+        }
+    }
+
+    fn write(&self, id: &str, bytes: &[u8]) -> Result<(), ConnectionError> {
+        match &self.backend {
+            Some(storage) => storage.put(id, bytes),
+            None => windows::NativeStore.write(id, bytes),
+        }
+    }
+
+    fn delete(&self, id: &str) -> Result<(), ConnectionError> {
+        match &self.backend {
+            Some(storage) => storage.remove(id),
+            None => windows::NativeStore.delete(id),
+        }
+    }
+}
+
+impl GatewayStore {
+    #[cfg(windows)]
+    pub fn with_backend(backend: Box<dyn CredentialVault>) -> Self {
+        Self {
+            backend: Some(backend),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn read_bound(
+        &self,
+        credential: &GatewayCredential,
+        flavor: &str,
+    ) -> Result<SecretBytes, ConnectionError> {
+        credential.read_from(self, flavor)
+    }
+
+    pub fn clear_flavor(&self, flavor: &str) -> Result<(), ConnectionError> {
         #[cfg(windows)]
         {
             use bank::NativeEntries;
-            let first = Self::next_target(flavor, "");
-            for target in [Self::next_target(flavor, &first), first] {
-                windows::NativeStore.delete(&target)?;
-                if windows::NativeStore.read(&target)?.is_some() {
+            let first = GatewayCredential::next_target(flavor, "");
+            for target in [GatewayCredential::next_target(flavor, &first), first] {
+                self.delete(&target)?;
+                if self.read(&target)?.is_some() {
                     return Err(ConnectionError::Conflict);
                 }
             }
@@ -222,7 +270,9 @@ impl GatewayCredential {
             Err(ConnectionError::Invalid)
         }
     }
+}
 
+impl GatewayCredential {
     pub fn next_target(flavor: &str, current: &str) -> String {
         let scope = tx_engine::sha256_hex(flavor.as_bytes());
         let first = format!("{ANTIGRAVITY_PORTAL_SECRET_TARGET}:{scope}:0");
@@ -297,14 +347,19 @@ impl GatewayCredential {
         self.read_from(&windows::NativeStore, flavor)
     }
 
-    pub fn publish(&self, flavor: &str, key: &str) -> Result<(), ConnectionError> {
+    pub fn publish(
+        &self,
+        store: &GatewayStore,
+        flavor: &str,
+        key: &str,
+    ) -> Result<(), ConnectionError> {
         #[cfg(windows)]
         {
-            self.store_in(&windows::NativeStore, flavor, key)
+            self.store_in(store, flavor, key)
         }
         #[cfg(not(windows))]
         {
-            let _ = (flavor, key);
+            let _ = (store, flavor, key);
             Err(ConnectionError::Invalid)
         }
     }
