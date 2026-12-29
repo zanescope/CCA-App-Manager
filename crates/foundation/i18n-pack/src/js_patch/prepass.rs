@@ -86,6 +86,8 @@ pub(super) struct Scanner<'a> {
     policy_key: Key,
     snapshot: OnceLock<Option<Snapshot>>,
     dirty: AtomicBool,
+    // Scan workers only flag misses. The owning thread saves the snapshot.
+    writing: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -111,6 +113,7 @@ impl<'a> Scanner<'a> {
             policy_key: hash.finalize().into(),
             snapshot: OnceLock::new(),
             dirty: AtomicBool::new(false),
+            writing: cache::writer().is_some(),
         }
     }
 
@@ -132,7 +135,7 @@ impl<'a> Scanner<'a> {
     pub(super) fn save(&mut self, results: &[(usize, Key, Arc<LocalScan>)]) {
         // Drop the previous buffer before encoding a replacement or solving the graph.
         self.snapshot.take();
-        if let Some(store) = cache::disk().filter(|_| self.dirty.load(Relaxed)) {
+        if let Some(store) = cache::writer().filter(|_| self.dirty.load(Relaxed)) {
             if let Some(bytes) = Snapshot::encode(results) {
                 store.store(&cache::disk_key(b'm', self.policy_key), bytes);
             }
@@ -155,24 +158,27 @@ impl<'a> Scanner<'a> {
         let mut cache = SCANS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(scan) = cache.get(&key) {
             cache::MODULE_HITS.fetch_add(1, Relaxed);
+            if self.writing && cache.take_pending(&key) {
+                self.dirty.store(true, Relaxed);
+            }
             return Some((source_key, scan));
         }
         drop(cache);
-        let scan = if let Some(scan) = self.restore(module, &source_key) {
+        let (scan, pending) = if let Some(scan) = self.restore(module, &source_key) {
             cache::MODULE_DISK_HITS.fetch_add(1, Relaxed);
-            Arc::new(scan)
+            (Arc::new(scan), false)
         } else {
             let arena = arena?;
             cache::MODULE_MISSES.fetch_add(1, Relaxed);
             self.dirty.store(true, Relaxed);
             let scan = Arc::new(self.parse(module, arena));
             recycle_arena(arena);
-            scan
+            (scan, !self.writing)
         };
         SCANS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, &scan, scan.bytes());
+            .insert(key, &scan, scan.bytes(), pending);
         Some((source_key, scan))
     }
 

@@ -2,6 +2,7 @@
 //! recursion off the small Windows UI/IPC thread. A sink remains on its owner.
 use crate::{ClaudeError, Result};
 use asar_core::{AsarPayload, ParsedAsar, ReplacementSink};
+use i18n_pack::js_patch::analysis_cache_task;
 use oxc_allocator::Allocator;
 use oxc_parser::{config::TokensParserConfig, Parser, ParserReturn};
 use oxc_span::SourceType;
@@ -32,7 +33,7 @@ pub(crate) fn worker<T: Send>(action: impl FnOnce() -> Result<T> + Send) -> Resu
         std::thread::Builder::new()
             .name("claude-analysis".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(scope, action)
+            .spawn_scoped(scope, analysis_cache_task(action))
             .map_err(|e| ClaudeError::InvalidPack(format!("无法启动脚本分析线程: {e}")))?
             .join()
             .map_err(|_| ClaudeError::InvalidPack("脚本分析未能安全完成。".into()))?
@@ -49,15 +50,19 @@ pub(crate) fn with_sink<T: Send>(
         let worker = std::thread::Builder::new()
             .name("claude-localization".into())
             .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(scope, move || {
-                action(&|bytes| {
-                    let (reply, result) = sync_channel(0);
-                    let closed =
-                        || asar_core::AsarError::ValidationFailed("Claude 归档暂存已中断。".into());
-                    output.send((bytes, reply)).map_err(|_| closed())?;
-                    result.recv().map_err(|_| closed())?
-                })
-            })
+            .spawn_scoped(
+                scope,
+                analysis_cache_task(move || {
+                    action(&|bytes| {
+                        let (reply, result) = sync_channel(0);
+                        let closed = || {
+                            asar_core::AsarError::ValidationFailed("Claude 归档暂存已中断。".into())
+                        };
+                        output.send((bytes, reply)).map_err(|_| closed())?;
+                        result.recv().map_err(|_| closed())?
+                    })
+                }),
+            )
             .map_err(|e| ClaudeError::InvalidPack(format!("无法启动脚本分析线程: {e}")))?;
         for (bytes, reply) in requests {
             if reply.send(sink(bytes)).is_err() {

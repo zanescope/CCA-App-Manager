@@ -15598,7 +15598,8 @@ mod cache;
 mod codec;
 mod prepass;
 pub use cache::{
-    analysis_cache_stats, install_analysis_cache, AnalysisCacheStats, AnalysisCacheStore,
+    analysis_cache_stats, analysis_cache_task, install_analysis_cache, with_analysis_cache_writes,
+    AnalysisCacheStats, AnalysisCacheStore,
 };
 mod archive;
 mod inputs;

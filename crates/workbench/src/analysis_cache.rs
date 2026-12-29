@@ -119,19 +119,13 @@ impl Store {
     fn open(dir: &Path) -> io::Result<Self> {
         check_parent(dir)?;
         let root = tx_engine::checked_path(dir).map_err(io::Error::other)?;
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(&root)?;
-        check_dir(&root)?;
-        let store = Self {
+        if root.try_exists()? {
+            check_dir(&root)?;
+        }
+        Ok(Self {
             root,
             seal: OnceLock::new(),
-        };
-        if let Ok(_lock) = store.lock() {
-            let _ = store.clean(None);
-        }
-        Ok(store)
+        })
     }
 
     fn path(&self, key: &[u8; 32]) -> PathBuf {
@@ -142,16 +136,30 @@ impl Store {
     // Serialize short filesystem operations only. A contended or unavailable
     // lock is a miss. Retry initialization on the next access.
     fn lock(&self) -> io::Result<CacheLock> {
+        check_parent(&self.root)?;
+        tx_engine::checked_path(&self.root).map_err(io::Error::other)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&self.root)?;
+        let lock = self.acquire(true)?;
+        if self.seal.get().is_none() {
+            let _ = self.seal.set(Seal::open(&self.root)?);
+        }
+        Ok(lock)
+    }
+
+    fn acquire(&self, write: bool) -> io::Result<CacheLock> {
         check_dir(&self.root)?;
         let path = self.root.join("cache.lock");
         match fs::symlink_metadata(&path) {
             Ok(meta) if regular(&path, &meta)? => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) if write && e.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         }
         let lock = file_options()
-            .write(true)
-            .create(true)
+            .write(write)
+            .create(write)
             .truncate(false)
             .open(path)?;
         if !lock.metadata()?.is_file() {
@@ -161,18 +169,18 @@ impl Store {
         if fs_guard::handle_is_redirect(&lock)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        lock.try_lock().map_err(io::Error::other)?;
-        let lock = CacheLock(lock);
-        if self.seal.get().is_none() {
-            let _ = self.seal.set(Seal::open(&self.root)?);
+        if write {
+            lock.try_lock().map_err(io::Error::other)?;
+        } else {
+            lock.try_lock_shared().map_err(io::Error::other)?;
         }
-        Ok(lock)
+        Ok(CacheLock(lock))
     }
 
     // Called under cache.lock. Never recurse or remove unrecognized files.
-    fn clean(&self, pending: Option<(&Path, u64)>) -> io::Result<()> {
+    fn clean(&self, destination: &Path, bytes: u64) -> io::Result<()> {
         let now = SystemTime::now();
-        let mut total = pending.map_or(0, |(_, len)| len);
+        let mut total = bytes;
         let mut entries = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -189,13 +197,13 @@ impl Store {
             }
             if tmp || !usable(&meta, now) {
                 fs::remove_file(path)?;
-            } else if !pending.is_some_and(|(dest, _)| dest == path) {
+            } else if destination != path {
                 total = total.saturating_add(meta.len());
                 entries.push((meta.modified()?, meta.len(), path));
             }
         }
         entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
-        while entries.len() + usize::from(pending.is_some()) > MAX_FILES || total > MAX_TOTAL {
+        while entries.len() >= MAX_FILES || total > MAX_TOTAL {
             let (_, len, path) = entries.pop().ok_or(io::ErrorKind::InvalidData)?;
             fs::remove_file(path)?;
             total -= len;
@@ -210,7 +218,7 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         }
-        self.clean(Some((path, bytes.len() as u64)))?;
+        self.clean(path, bytes.len() as u64)?;
         let mut file = tempfile::Builder::new()
             .prefix(PREFIX)
             .rand_bytes(12)
@@ -226,10 +234,11 @@ impl Store {
 impl AnalysisCacheStore for Store {
     fn load(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         let path = self.path(key);
-        let lock = self.lock().ok()?;
+        let lock = self.acquire(false).ok()?;
         if !regular(&path, &fs::symlink_metadata(&path).ok()?).ok()? {
             return None;
         }
+        let seal = Seal::read(&self.root).ok()?;
         #[cfg(windows)]
         let file = {
             use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
@@ -248,10 +257,7 @@ impl AnalysisCacheStore for Store {
         if data.len() as u64 != meta.len() {
             return None;
         }
-        self.seal
-            .get()?
-            .unprotect(key, data)
-            .filter(|b| b.len() <= MAX_ENTRY)
+        seal.unprotect(key, data).filter(|b| b.len() <= MAX_ENTRY)
     }
 
     fn store(&self, key: &[u8; 32], bytes: Vec<u8>) {

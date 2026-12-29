@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn cold_store_and_read_misses_never_create_repair_or_clean_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("new-state");
+    let root = state.join("js-analysis-cache");
+    let store = Store::open(&root).unwrap();
+    let key = [4; 32];
+    assert!(store.load(&key).is_none());
+    assert!(!state.exists());
+    let mut dir = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.recursive(true).create(&root).unwrap();
+    let staging = root.join(format!("{PREFIX}abC123456789.tmp"));
+    fs::write(&staging, b"unfinished").unwrap();
+    assert!(Store::open(&root).unwrap().load(&key).is_none());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(fs::read(&staging).unwrap(), b"unfinished");
+    fs::write(root.join("cache.lock"), b"").unwrap();
+    assert!(Store::open(&root).unwrap().load(&key).is_none());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let seal = root.join("seal-v1.key");
+        fs::write(&seal, b"damaged").unwrap();
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Store::open(&root).unwrap().load(&key).is_none());
+        assert_eq!(fs::read(&seal).unwrap(), b"damaged");
+    }
+    store.store(&key, b"cached".to_vec());
+    assert_eq!(store.load(&key).unwrap(), b"cached");
+    assert!(!staging.exists());
+}
+
+#[test]
 fn duplicate_handle_does_not_extend_the_cache_lock() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(&tmp.path().join("cache")).unwrap();
@@ -45,7 +80,7 @@ fn rejects_wrong_keys_corruption_and_lock_contention_then_recovers() {
 }
 
 #[test]
-fn expiry_invalid_sizes_and_interrupted_staging_are_cleaned_on_open() {
+fn expiry_invalid_sizes_and_interrupted_staging_are_cleaned_on_write() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     let store = Store::open(&root).unwrap();
@@ -70,7 +105,9 @@ fn expiry_invalid_sizes_and_interrupted_staging_are_cleaned_on_open() {
         .set_len(MAX_SEALED + 1)
         .unwrap();
     assert!(store.load(&[4; 32]).is_none());
-    Store::open(&root).unwrap();
+    let maintenance = Store::open(&root).unwrap();
+    assert!(too_big.exists() && tmpfile.exists() && expired.exists());
+    maintenance.store(&[5; 32], vec![9]);
     assert!(dir.is_dir() && foreign.is_file());
     assert!(!too_big.exists() && !tmpfile.exists() && !expired.exists());
 }
@@ -79,6 +116,7 @@ fn expiry_invalid_sizes_and_interrupted_staging_are_cleaned_on_open() {
 fn writes_bound_file_count_and_bytes_evicting_the_oldest_first() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(&tmp.path().join("cache")).unwrap();
+    drop(store.lock().unwrap());
     for idx in 0..MAX_FILES {
         let file = File::create(store.path(&[idx as u8; 32])).unwrap();
         file.set_len(1).unwrap();
@@ -109,6 +147,7 @@ fn refuses_linked_or_public_dirs_and_leaves_link_targets_alone() {
     let store = Store::open(&root).unwrap();
     let key = [3; 32];
     let external = tmp.path().join("external");
+    drop(store.lock().unwrap());
     fs::write(&external, b"original").unwrap();
     symlink(&external, store.path(&key)).unwrap();
     store.store(&key, vec![1]);

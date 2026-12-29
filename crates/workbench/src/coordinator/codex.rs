@@ -545,8 +545,9 @@ impl OperationCoordinator {
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
         let sink = asar_core::spooled_replacements(scratch.path());
         let input = &driver.primary;
-        let mut plan =
-            plan_codex_for_installation(&input.path, &target.primary_asar, &pack, &sink)?;
+        let mut plan = i18n_pack::js_patch::with_analysis_cache_writes(|| {
+            plan_codex_for_installation(&input.path, &target.primary_asar, &pack, &sink)
+        })?;
         let sealed_bundle = target
             .install_root
             .extension()

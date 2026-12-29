@@ -95,12 +95,14 @@ impl OperationCoordinator {
         let sink = asar_core::spooled_replacements(scratch.path());
         let primary = &driver.primary;
         let secondary = &driver.secondary;
-        let mut plan = plan_claude_asar_files(
-            &primary.path,
-            secondary.as_ref().map(|s| s.path.as_path()),
-            &pack,
-            &asar_core::spooled_replacements(scratch.path()),
-        )?;
+        let mut plan = i18n_pack::js_patch::with_analysis_cache_writes(|| {
+            plan_claude_asar_files(
+                &primary.path,
+                secondary.as_ref().map(|s| s.path.as_path()),
+                &pack,
+                &asar_core::spooled_replacements(scratch.path()),
+            )
+        })?;
 
         let layers = driver.layers(
             std::mem::take(&mut plan.primary_spec),

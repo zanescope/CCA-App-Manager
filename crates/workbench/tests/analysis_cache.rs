@@ -15,6 +15,10 @@ enum Case {
 
 /// Return (memory hits, disk hits, computations) for modules and for the graph.
 fn patch(case: Case, title: &str) -> ([u64; 3], [u64; 3]) {
+    i18n_pack::js_patch::with_analysis_cache_writes(|| analyze(case, title))
+}
+
+fn analyze(case: Case, title: &str) -> ([u64; 3], [u64; 3]) {
     let consumer = if case == Case::LabelAsKey {
         "import { item } from './source.js'; const id = item.label; void table[id];"
     } else {
@@ -106,6 +110,27 @@ fn patch(case: Case, title: &str) -> ([u64; 3], [u64; 3]) {
 }
 
 #[test]
+fn preview_populates_only_memory_until_a_patch_explicitly_saves_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("js-analysis-cache");
+    assert!(workbench::configure_analysis_cache(&dir));
+    assert_eq!(analyze(Case::Normal, "显示报告"), ([0, 0, 2], [0, 0, 1]));
+    assert!(!dir.exists());
+    assert_eq!(patch(Case::Normal, "显示报告"), ([2, 0, 0], [1, 0, 0]));
+    let snapshots = || asar_core::fixture::snapshot_dir_sha256(&dir, false).unwrap();
+    let before = snapshots();
+    assert_eq!(
+        before.keys().filter(|name| name.ends_with(".bin")).count(),
+        2
+    );
+    assert_eq!(
+        analyze(Case::LabelAsKey, "显示报告"),
+        ([1, 0, 1], [0, 0, 1])
+    );
+    assert_eq!(snapshots(), before);
+}
+
+#[test]
 fn analysis_cache_across_processes() {
     const ROOT: &str = "CCA_TEST_ANALYSIS_CACHE_ROOT";
     const PHASE: &str = "CCA_TEST_ANALYSIS_CACHE_PHASE";
@@ -180,6 +205,10 @@ fn analysis_cache_across_processes() {
 }
 
 fn streamed_patch(protect_label: bool, tamper: Option<usize>) -> ([u64; 3], [u64; 3]) {
+    i18n_pack::js_patch::with_analysis_cache_writes(|| streamed_analyze(protect_label, tamper))
+}
+
+fn streamed_analyze(protect_label: bool, tamper: Option<usize>) -> ([u64; 3], [u64; 3]) {
     let consumer = if protect_label {
         "import { item } from './source.js'; const id = item.label; void table[id];"
     } else {

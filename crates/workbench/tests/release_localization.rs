@@ -799,7 +799,7 @@ mod measurement {
                         "cache setup failed"
                     );
                 }
-                check();
+                i18n_pack::js_patch::with_analysis_cache_writes(check);
                 let elapsed = start.elapsed();
                 let cpu = cpu_ticks() - cpu;
                 drop(done);

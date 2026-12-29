@@ -29,6 +29,38 @@ pub(super) fn disk() -> Option<&'static dyn AnalysisCacheStore> {
     DISK.get().map(Box::as_ref)
 }
 
+thread_local! {
+    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Grant disk writes only to this synchronous patch operation. Concurrent
+/// probes, including those using the same in-memory LRU, remain read-only.
+pub fn with_analysis_cache_writes<T>(patch: impl FnOnce() -> T) -> T {
+    with_cache_mode(true, patch)
+}
+
+/// Propagate only the caller's cache mode to a scoped parser thread. An
+/// unrelated thread never inherits a concurrent patch's write permission.
+pub fn analysis_cache_task<T>(task: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let writing = WRITING.get();
+    move || with_cache_mode(writing, task)
+}
+
+fn with_cache_mode<T>(writing: bool, patch: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WRITING.set(self.0);
+        }
+    }
+    let _reset = Reset(WRITING.replace(writing));
+    patch()
+}
+
+pub(super) fn writer() -> Option<&'static dyn AnalysisCacheStore> {
+    disk().filter(|_| WRITING.get())
+}
+
 pub(super) fn disk_key(kind: u8, digest: Key) -> Key {
     Sha256::new()
         .chain_update(b"CCA/js-analysis/v1")
@@ -81,9 +113,16 @@ pub fn analysis_cache_stats() -> AnalysisCacheStats {
     }
 }
 
+struct Entry<T> {
+    value: Arc<T>,
+    bytes: usize,
+    // A probe may prime an entry before a real patch ever sees a miss.
+    pending: bool,
+}
+
 /// Bound both retained variable-size payloads and bookkeeping for tiny entries.
 pub(super) struct Cache<T> {
-    entries: LinkedHashMap<Key, (Arc<T>, usize)>,
+    entries: LinkedHashMap<Key, Entry<T>>,
     bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -102,20 +141,31 @@ impl<T> Cache<T> {
     pub(super) fn get(&mut self, key: &Key) -> Option<Arc<T>> {
         self.entries
             .to_back(key)
-            .map(|(value, _)| Arc::clone(value))
+            .map(|entry| Arc::clone(&entry.value))
     }
 
-    pub(super) fn insert(&mut self, key: Key, value: &Arc<T>, bytes: usize) {
+    pub(super) fn take_pending(&mut self, key: &Key) -> bool {
+        self.entries
+            .get_mut(key)
+            .is_some_and(|entry| std::mem::take(&mut entry.pending))
+    }
+
+    pub(super) fn insert(&mut self, key: Key, value: &Arc<T>, bytes: usize, pending: bool) {
         if bytes > self.max_bytes {
             return;
         }
-        if let Some((_, old)) = self.entries.insert(key, (Arc::clone(value), bytes)) {
-            self.bytes -= old;
+        let entry = Entry {
+            value: Arc::clone(value),
+            bytes,
+            pending,
+        };
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.bytes -= old.bytes;
         }
         self.bytes += bytes;
         while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
-            if let Some((_, (_, removed))) = self.entries.pop_front() {
-                self.bytes -= removed;
+            if let Some((_, removed)) = self.entries.pop_front() {
+                self.bytes -= removed.bytes;
             }
         }
     }
@@ -135,13 +185,22 @@ fn lookup_locked(
 ) -> Option<Arc<ProtectedSpans>> {
     if let Some(protected) = cache.get(&key) {
         GRAPH_HITS.fetch_add(1, Relaxed);
+        if let Some(store) = writer().filter(|_| cache.take_pending(&key)) {
+            save_graph(store, key, &protected);
+        }
         return Some(protected);
     }
     let bytes = disk()?.load(&disk_key(b'g', key))?;
     let spans = Arc::new(super::codec::decode_graph_checked(&bytes, modules, scans)?);
     GRAPH_DISK_HITS.fetch_add(1, Relaxed);
-    cache.insert(key, &spans, spans.storage_bytes());
+    cache.insert(key, &spans, spans.storage_bytes(), false);
     Some(spans)
+}
+
+fn save_graph(store: &dyn AnalysisCacheStore, key: Key, spans: &ProtectedSpans) {
+    if let Some(bytes) = super::codec::encode_graph(spans) {
+        store.store(&disk_key(b'g', key), bytes);
+    }
 }
 
 // A streaming caller may already have released sources. It needs to restore
@@ -168,12 +227,11 @@ pub(super) fn graph<'a>(
     }
     GRAPH_MISSES.fetch_add(1, Relaxed);
     let spans = analyze(modules);
-    if let Some(store) = disk() {
-        if let Some(bytes) = super::codec::encode_graph(&spans) {
-            store.store(&disk_key(b'g', key), bytes);
-        }
+    let store = writer();
+    if let Some(store) = store {
+        save_graph(store, key, &spans);
     }
-    cache.insert(key, &spans, spans.storage_bytes());
+    cache.insert(key, &spans, spans.storage_bytes(), store.is_none());
     spans
 }
 
@@ -182,18 +240,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_parser_tasks_inherit_only_their_own_operation() {
+        let probe = analysis_cache_task(|| WRITING.get());
+        with_analysis_cache_writes(|| {
+            assert!(std::thread::spawn(analysis_cache_task(|| WRITING.get()))
+                .join()
+                .unwrap());
+            assert!(!std::thread::spawn(|| WRITING.get()).join().unwrap());
+            assert!(!probe());
+            assert!(WRITING.get());
+        });
+        assert!(!WRITING.get());
+    }
+
+    #[test]
     fn lru_refreshes_hits_accounts_for_replacements_and_rejects_oversize_entries() {
         let mut cache = Cache::new(10, 2);
         let entry = Arc::new(());
-        cache.insert([1; 32], &entry, 6);
-        cache.insert([2; 32], &entry, 4);
+        cache.insert([1; 32], &entry, 6, true);
+        cache.insert([2; 32], &entry, 4, false);
+        assert!(cache.take_pending(&[1; 32]));
+        assert!(!cache.take_pending(&[1; 32]));
+        assert!(!cache.take_pending(&[2; 32]));
         cache.get(&[1; 32]).unwrap();
-        cache.insert([3; 32], &entry, 1);
+        cache.insert([3; 32], &entry, 1, false);
         assert!(cache.get(&[2; 32]).is_none());
-        cache.insert([1; 32], &entry, 4);
-        cache.insert([4; 32], &entry, 11);
+        cache.insert([1; 32], &entry, 4, false);
+        cache.insert([4; 32], &entry, 11, false);
         assert_eq!(cache.bytes, 5);
-        cache.insert([5; 32], &entry, 7);
+        cache.insert([5; 32], &entry, 7, false);
         assert_eq!(cache.bytes, 7);
         assert!(cache.get(&[1; 32]).is_none());
         assert!(cache.get(&[3; 32]).is_none());

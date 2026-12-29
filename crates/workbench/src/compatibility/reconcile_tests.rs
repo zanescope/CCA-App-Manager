@@ -2161,6 +2161,110 @@ fn mismatched_downgraded_untrusted_and_blocked_clients_are_untouched() {
 }
 
 #[test]
+fn cold_scan_and_language_probe_leave_analysis_cache_absent() {
+    use asar_core::fixture::AsarFixtureBuilder;
+    // The production cache is installed once per process. Isolate it from
+    // every other test's concurrent transactions and reuse the normal planner.
+    const CHILD: &str = "CCA_TEST_ANALYSIS_PROBE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "cold_scan_and_language_probe_leave_analysis_cache_absent",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut f = Fixture::fresh();
+    let cache = f.coord.shared_state.base_dir().join("js-analysis-cache");
+    assert!(crate::configure_analysis_cache(&cache));
+    assert!(!cache.exists());
+    let mut previewed = false;
+    crate::scan::scan_all_apps_with_preview(&f.coord, false, |_| previewed = true).unwrap();
+    assert!(previewed);
+    assert!(!cache.exists());
+    let channel = TestChannel::new(&mut f.coord);
+    f.feed = channel.with_rules(
+        &f.coord,
+        1,
+        serde_json::json!([{"app":"claude","localization":true,"plugin":false}]),
+    );
+    let root = f.target.install_root.with_file_name("Claude");
+    let primary = root.join("resources/app.asar");
+    let secondary = root.join("resources/ion-dist.asar");
+    AsarFixtureBuilder::new()
+        .with_package_version("claude", "18.35363.3")
+        .add_text(
+            "dist/main.js",
+            format!(
+                r#"const tray=[{{label:"Quit Claude"}}]; /*{}*/"#,
+                " ".repeat(1024 * 1024)
+            ),
+        )
+        .write_to_disk(&primary)
+        .unwrap();
+    AsarFixtureBuilder::new()
+        .add_text("i18n/dynamic/en-US.json", r#"{"abc1234567":"Try again"}"#)
+        .write_to_disk(&secondary)
+        .unwrap();
+    let target = InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root,
+        primary_asar: primary,
+        secondary_asar: Some(secondary),
+        exe_path: None,
+        explicit_app_version: None,
+    };
+    f.coord.path_guard.allow_root(&target.install_root).unwrap();
+    f.coord
+        .path_guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let baseline = f.coord.inspect_baseline(&target, &Signed).unwrap();
+    let inputs = probe::Inputs::read(&f.coord, &target, &baseline).unwrap();
+    let pack = i18n_pack::builtin_pack(TargetApp::Claude, PackLocale::ZhCn).unwrap();
+    let before = i18n_pack::js_patch::analysis_cache_stats();
+    inputs
+        .probe_localization(&pack, BrandTitleMode::English)
+        .unwrap();
+    let after = i18n_pack::js_patch::analysis_cache_stats();
+    assert!(after.graph_misses > before.graph_misses && after.module_misses > before.module_misses);
+    assert!(!cache.exists());
+    let run = Run {
+        coordinator: &f.coord,
+        process: &Processes(false),
+        plugins: &Host(&f.coord),
+        feed: &f.feed,
+        settings: preferences::settings(&f.coord, None, None).unwrap(),
+    };
+    let language = Language {
+        version: "18.35363.2".into(),
+        locale: PackLocale::ZhCn,
+        brand: BrandTitleMode::English,
+        patch_config: false,
+        manifest: None,
+    };
+    run.localize(&target, TargetApp::Claude, &language).unwrap();
+    assert!(cache.join("cache.lock").is_file());
+    assert!(
+        fs::read_dir(cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "bin"))
+            .count()
+            >= 2
+    );
+}
+
+#[test]
 fn claude_partial_catalog_notice_survives_automatic_locale_recovery() {
     use asar_core::fixture::AsarFixtureBuilder;
     let mut f = Fixture::fresh();

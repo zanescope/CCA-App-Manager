@@ -11,6 +11,10 @@ impl Seal {
         Ok(Self)
     }
 
+    pub(super) fn read(dir: &Path) -> io::Result<Self> {
+        Self::open(dir)
+    }
+
     pub(super) fn protect(&self, context: &[u8; 32], bytes: Vec<u8>) -> Option<Vec<u8>> {
         Self::crypt(context, bytes, true)
     }
@@ -97,9 +101,17 @@ pub(super) struct Seal(aead::LessSafeKey);
 impl Seal {
     const KEY: &'static str = "seal-v1.key";
 
+    pub(super) fn read(dir: &Path) -> io::Result<Self> {
+        Self::key(dir, false)
+    }
+
+    pub(super) fn open(dir: &Path) -> io::Result<Self> {
+        Self::key(dir, true)
+    }
+
     // The caller holds the cache lock. Pin the private directory and never
     // follow links when opening either the key or a crashed writer's staging file.
-    pub(super) fn open(dir: &Path) -> io::Result<Self> {
+    fn key(dir: &Path, write: bool) -> io::Result<Self> {
         use ring::digest::{digest, SHA256};
         use rustix::fs::{self, AtFlags, Mode, OFlags};
         use std::{
@@ -143,6 +155,9 @@ impl Seal {
             false
         };
         if !valid {
+            if !write {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             if private_file(TMP)?.is_some() {
                 fs::unlinkat(&directory, TMP, AtFlags::empty())?;
             }
@@ -227,10 +242,14 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(Seal::KEY);
+        assert!(Seal::read(dir.path()).is_err());
+        assert!(!file.exists());
         let seal = Seal::open(dir.path()).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
         let old = seal.protect(&[0; 32], vec![1]).unwrap();
         fs::write(&file, [0; 64]).unwrap();
+        assert!(Seal::read(dir.path()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), [0; 64]);
         let rotated = Seal::open(dir.path()).unwrap();
         assert!(rotated.unprotect(&[0; 32], old).is_none());
         let other = dir.path().join("other");

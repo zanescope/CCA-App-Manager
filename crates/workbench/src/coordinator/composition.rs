@@ -304,21 +304,25 @@ impl<'a> ClientDriver<'a> {
         };
         let (primary, secondary) = match self.target.app.as_str() {
             "claude" => {
-                let plan = adapter_claude::plan_claude_asar_files(
-                    &self.primary.path,
-                    self.secondary.as_ref().map(|s| s.path.as_path()),
-                    &pack,
-                    sink,
-                )?;
+                let plan = i18n_pack::js_patch::with_analysis_cache_writes(|| {
+                    adapter_claude::plan_claude_asar_files(
+                        &self.primary.path,
+                        self.secondary.as_ref().map(|s| s.path.as_path()),
+                        &pack,
+                        sink,
+                    )
+                })?;
                 (plan.primary_spec, plan.secondary_spec)
             }
             "codex" => {
-                let plan = plan_codex_for_installation(
-                    &self.primary.path,
-                    &self.target.primary_asar,
-                    &pack,
-                    sink,
-                )?;
+                let plan = i18n_pack::js_patch::with_analysis_cache_writes(|| {
+                    plan_codex_for_installation(
+                        &self.primary.path,
+                        &self.target.primary_asar,
+                        &pack,
+                        sink,
+                    )
+                })?;
                 (plan.spec, None)
             }
             "antigravity" => {
