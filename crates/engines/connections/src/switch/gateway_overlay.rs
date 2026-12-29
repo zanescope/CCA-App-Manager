@@ -113,7 +113,7 @@ impl Scope {
                         }))
             }
         };
-        if receipt.version != 2
+        if !matches!(receipt.version, 1 | 2)
             || receipt.profile != digest(&name)?
             || prior.is_empty()
             || !valid_binding

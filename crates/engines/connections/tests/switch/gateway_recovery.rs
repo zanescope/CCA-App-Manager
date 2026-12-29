@@ -352,6 +352,12 @@ fn gateway_user_catalog_needs_no_receipt_and_survives_key_changes_projection_and
 
 #[test]
 fn startup_models_recover_only_with_a_matching_receipt_without_preview_writes() {
+    for version in [1, 2] {
+        check_startup_receipt(version);
+    }
+}
+
+fn check_startup_receipt(version: u8) {
     for (key_change, host_selected) in [(false, false), (true, false), (false, true), (true, true)]
     {
         let tmp = tempfile::tempdir().unwrap();
@@ -376,7 +382,7 @@ fn startup_models_recover_only_with_a_matching_receipt_without_preview_writes() 
         canonical.sort_all_objects();
         let hash = |value: &Value| tx_engine::sha256_hex(&serde_json::to_vec(value).unwrap());
         let mut proof = json!({
-            "version":2,"previous":previous,
+            "version":version,"previous":previous,
             "profile":hash(&json!(path.to_str().unwrap())),
             "installed":hash(&Value::String(serde_json::to_string(&canonical).unwrap()))
         });
@@ -396,6 +402,7 @@ fn startup_models_recover_only_with_a_matching_receipt_without_preview_writes() 
             }
         };
         for (field, foreign) in [
+            ("version", json!(3)),
             ("profile", json!("different")),
             ("installed", json!("different")),
             ("previous", json!({"defaultModelId":"other"})),

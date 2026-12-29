@@ -489,6 +489,7 @@ test('AGY can recover a broken startup journal without adopting a user catalog',
   changed.plugins.late=true;
   fs.writeFileSync(userConfigPath,JSON.stringify(changed));
   const receipt=JSON.parse(fs.readFileSync(journal,'utf8'));
+  assert.equal(receipt.version,1);
   assert.equal(receipt.binding,require('node:crypto').createHash('sha256')
     .update(JSON.stringify([receipt.profile,receipt.previous.defaultModelId,receipt.installed])).digest('hex'));
   fs.writeFileSync(journal,JSON.stringify({...receipt,previous:{defaultModelId:'unknown'}}));
@@ -497,6 +498,21 @@ test('AGY can recover a broken startup journal without adopting a user catalog',
   fs.writeFileSync(journal,JSON.stringify(receipt));
   await open(true).prepareModels();
   assert.deepEqual(read(),{...saved,plugins:changed.plugins});
+  const digest=value=>require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  for (const old of [
+    {...receipt,version:2},
+    {installed:digest(changed.models),previous:receipt.previous,profile:receipt.profile},
+  ]) {
+    fs.writeFileSync(userConfigPath,JSON.stringify(changed));
+    fs.writeFileSync(journal,JSON.stringify(old));
+    await open(true).prepareModels();
+    assert.deepEqual(read(),{...saved,plugins:changed.plugins});
+    assert.equal(fs.existsSync(journal),false);
+  }
+  fs.writeFileSync(userConfigPath,JSON.stringify(changed));
+  fs.writeFileSync(journal,JSON.stringify({...receipt,version:3}));
+  await open(true).prepareModels();
+  assert.deepEqual(read(),changed);
   // A default selected inside the App may no longer be the original one
   // from the manager's slot. Match the actual startup preimage.
   const selected={...saved,models:{defaultModelId:ids[1]}};

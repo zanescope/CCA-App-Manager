@@ -568,7 +568,7 @@ function createRuntime(deps) {
         return current.isFile() && current.dev===entry.dev && current.ino===entry.ino &&
           current.size===entry.size && current.ctimeMs===entry.ctimeMs;
       };
-      if ((version!==undefined && version!==2) || profile!==hash(configPath) ||
+      if ((version!==undefined && version!==1 && version!==2) || profile!==hash(configPath) ||
           typeof installed!=='string' || !/^[0-9a-f]{64}$/.test(installed) ||
           !previous || typeof previous.defaultModelId!=='string' ||
           (binding!==undefined && binding!==hash([profile,previous.defaultModelId,installed])) ||
@@ -618,7 +618,7 @@ function createRuntime(deps) {
     });
     data.models = {defaultModelId:catalog.defaultId,list};
     const installed=modelsHash(data.models),profile=hash(configPath);
-    publishJournal(journal,{version:2,installed,previous,profile,
+    publishJournal(journal,{version:1,installed,previous,profile,
       binding:hash([profile,previous.defaultModelId,installed])});
     if (fs.readFileSync(configPath,'utf8')!==raw) return;
     const applied = JSON.stringify(data,null,2)+'\n';

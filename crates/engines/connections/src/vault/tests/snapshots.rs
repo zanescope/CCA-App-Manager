@@ -15,8 +15,69 @@ fn directory(store: &Entries) -> (String, Value) {
 
 #[test]
 fn legacy_snapshots_are_read_without_rewriting_and_only_use_v2_if_blocks_are_saved() {
+    for staged in [false, true] {
+        let store = Entries::default();
+        let id = "legacy-slot";
+        let slot = Slot::new(&store, id);
+        let owner = sha256_hex(id.as_bytes());
+        let key = format!("org.cca-app-manager.connections/v1/{owner}");
+        let original = bytes(BLOCK_SIZE * 3, 15);
+        let compressed = zstd::bulk::compress(&original, 3).unwrap();
+        assert!(compressed.len() <= BLOCK_SIZE);
+        let packed = json!({"bank":1,"bytes":compressed.len(),"hash":sha256_hex(&compressed),
+            "zstd":{"decoded_bytes":original.len(),"decoded_hash":sha256_hex(&original)}});
+        let raw = json!({"bank":0,"bytes":3,"hash":sha256_hex(b"raw")});
+        let mut old = json!({"version":2, "owner":owner, "active":packed, "spare":null});
+        if staged {
+            old["active"] = raw.clone();
+            old["spare"] = packed;
+            store
+                .items
+                .borrow_mut()
+                .insert(format!("{key}/bank-0/0"), b"raw".to_vec());
+        } else {
+            store
+                .items
+                .borrow_mut()
+                .insert(format!("{key}/bank-1/0"), compressed);
+        }
+        let set = |value: &Value| {
+            store
+                .items
+                .borrow_mut()
+                .insert(key.clone(), serde_json::to_vec(value).unwrap());
+        };
+        let mut invalid = old.clone();
+        invalid["owner"] = sha256_hex(b"other-slot").into();
+        set(&invalid);
+        assert!(slot.get().is_err());
+        let mut invalid = old.clone();
+        invalid["version"] = 3.into();
+        set(&invalid);
+        assert!(slot.get().is_err());
+        set(&json!({"version":2, "owner":owner, "active":raw, "spare":null}));
+        assert!(slot.get().is_err());
+        set(&old);
+        let before = store.items.borrow().clone();
+        assert_eq!(directory(&store).1["version"], 2);
+        assert_eq!(
+            slot.get().unwrap().unwrap().as_slice(),
+            if staged { b"raw" } else { original.as_slice() }
+        );
+        assert_eq!(store.operations.get(), 0);
+        assert_eq!(*store.items.borrow(), before);
+        slot.put(&original).unwrap();
+        assert_eq!(directory(&store).1["version"], 1);
+        assert_eq!(slot.get().unwrap().unwrap().as_slice(), original);
+        slot.remove().unwrap();
+        assert!(store.items.borrow().is_empty());
+    }
+}
+
+#[test]
+fn raw_snapshots_are_read_without_rewriting_and_packed_blocks_use_version_one() {
     let store = Entries::default();
-    let id = "legacy-slot";
+    let id = "raw-slot";
     let owner = sha256_hex(id.as_bytes());
     let key = format!("org.cca-app-manager.connections/v1/{owner}");
     let original = bytes(BLOCK_SIZE * 3, 15);
@@ -38,11 +99,28 @@ fn legacy_snapshots_are_read_without_rewriting_and_only_use_v2_if_blocks_are_sav
     assert_eq!(slot.get().unwrap().unwrap().as_slice(), original);
     assert_eq!(store.operations.get(), 0);
     slot.put(&original).unwrap();
-    assert_eq!(directory(&store).1["version"], 2);
+    assert_eq!(directory(&store).1["version"], 1);
+    assert!(directory(&store).1["active"]["zstd"].is_object());
+    assert_eq!(directory(&store).1["snapshotOwner"], owner);
+    assert!(directory(&store).1.get("owner").is_none());
+    #[derive(serde::Deserialize)]
+    struct RawOnly {
+        owner: String,
+    }
+    assert!(serde_json::from_value::<RawOnly>(directory(&store).1).is_err());
     assert_eq!(store.items.borrow().len(), 2);
     assert_eq!(slot.get().unwrap().unwrap().as_slice(), original);
     slot.put(b"small").unwrap();
     assert_eq!(directory(&store).1["version"], 1);
+    assert!(directory(&store).1["active"].get("zstd").is_none());
+    assert_eq!(directory(&store).1["owner"], owner);
+    assert_eq!(
+        serde_json::from_value::<RawOnly>(directory(&store).1)
+            .unwrap()
+            .owner,
+        owner
+    );
+    assert!(directory(&store).1.get("snapshotOwner").is_none());
     assert_eq!(slot.get().unwrap().unwrap().as_slice(), b"small");
     slot.remove().unwrap();
     Slot::new(&store, "test-provider-library")
@@ -66,8 +144,10 @@ fn interrupted_updates_between_raw_and_packed_banks_preserve_whole_multiblock_va
     let slot = Slot::new(&store, id);
     slot.put(&random).unwrap();
     assert_eq!(directory(&store).1["version"], 1);
+    assert!(directory(&store).1["active"].get("zstd").is_none());
     slot.put(&repeated).unwrap();
-    assert_eq!(directory(&store).1["version"], 2);
+    assert_eq!(directory(&store).1["version"], 1);
+    assert!(directory(&store).1["active"]["zstd"].is_object());
     assert!(store.items.borrow().len() > 2);
     check_interruptions(id, &random, &repeated);
     check_interruptions(id, &repeated, &random);
