@@ -49,33 +49,49 @@ impl OperationCoordinator {
         self.validate_target_paths(target)?;
         let (_, state_dir) = self.shared_state.install_dir_for(&target.install_root)?;
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, sig_verifier);
-        let fallback_store_bm = self.inspection_blockmap(target, &state_dir, &verifier);
+        let (fallback_store_bm, deferred) =
+            match self.inspection_blockmap(target, &state_dir, &verifier) {
+                Ok(bm) => (bm, None),
+                Err(error) => (None, Some(error)),
+            };
         let fallback_ref = fallback_store_bm
             .as_ref()
             .map(|(root, xml)| (root.as_path(), xml.as_str()));
-        electron_state::classify_install_baseline_with_verified_blockmap(
+        let classification = electron_state::classify_install_baseline_with_verified_blockmap(
             target,
             &self.shared_state.backups_dir_for(&state_dir),
             &verifier,
             fallback_ref,
-        )
-        .map_err(WorkbenchError::from)
+        )?;
+        if let Some(error) = deferred {
+            if classification.state == InstallBaselineState::UpgradeIncomplete
+                && electron_state::baseline::needs_store_blockmap(&target.primary_asar, &verifier)
+            {
+                return Err(error);
+            }
+        }
+        Ok(classification)
     }
     fn inspection_blockmap(
         &self,
         target: &InstallTargetFiles,
         state_dir: &Path,
         verifier: &dyn SignatureVerifier,
-    ) -> Option<(PathBuf, String)> {
+    ) -> Result<Option<(PathBuf, String)>, WorkbenchError> {
         if ClientAdapter::find(&target.app).is_some_and(|adapter| adapter.handles_store_publish())
             && !electron_state::store_provenance_path_for_state_dir(state_dir).exists()
         {
-            self.find_verified_matching_store_blockmap_readonly(&target.install_root, verifier)
-                .ok()
-                .flatten()
-                .map(|(_, xml, _, _)| (target.install_root.clone(), xml))
+            match self
+                .find_verified_matching_store_blockmap_readonly(&target.install_root, verifier)
+            {
+                Ok(Some((_, xml, _, _))) => Ok(Some((target.install_root.clone(), xml))),
+                Err(error @ electron_state::InstallStateError::SignatureUnavailable(_)) => {
+                    Err(error.into())
+                }
+                Ok(None) | Err(_) => Ok(None),
+            }
         } else {
-            None
+            Ok(None)
         }
     }
     /// Explicitly accept an `UnverifiedVersionChange` as a `RecordedLocalInitialBaseline`.
@@ -185,20 +201,25 @@ impl OperationCoordinator {
         sig_verifier: &dyn SignatureVerifier,
         probe: &dyn ProcessProbe,
     ) -> Result<VersionedPatchResult, WorkbenchError> {
+        if target.app == "antigravity" {
+            self.validate_target_paths(target)?;
+        }
+        let target = Self::archive_target(target);
         let session = self.begin_mutation(
-            target,
+            &target,
             InstallMutation::Patch,
             tx_id,
             extra_writes.iter().map(|w| w.target_path.as_path()),
             sig_verifier,
             probe,
         )?;
+        let verifier = ReadOnlyExeFallbackVerifier::for_target(&session.target, sig_verifier);
         let _shared_claim = self.claim_for_writes(&session, extra_writes)?;
-        let driver = super::composition::ClientDriver::open(self, &session, sig_verifier)?;
+        let driver = super::composition::ClientDriver::open(self, &session, &verifier)?;
         let layers = driver.layers(primary_spec.clone(), secondary_spec.cloned())?;
         let archives = driver.bind(layers)?;
         let result =
-            self.commit_archives(&session, &archives, extra_writes, None, sig_verifier, note)?;
+            self.commit_archives(&session, &archives, extra_writes, None, &verifier, note)?;
         session.enter_finishing()?;
         Ok(result)
     }
@@ -262,7 +283,7 @@ impl OperationCoordinator {
         target: &InstallTargetFiles,
         error: electron_state::InstallStateError,
     ) -> WorkbenchError {
-        let code = crate::error::state_code(&error);
+        let failure = |message| WorkbenchError::from_state(&error, message);
         if let Err(cancelled) = phase_guard.checkpoint() {
             return cancelled;
         }
@@ -286,19 +307,18 @@ impl OperationCoordinator {
         if !matches!(
             error,
             electron_state::InstallStateError::BaselineBlocked { .. }
+                | electron_state::InstallStateError::SignatureUnavailable(_)
                 | electron_state::InstallStateError::IncompatibleBackup(_)
                 | electron_state::InstallStateError::MissingBackup(_)
                 | electron_state::InstallStateError::BackupIntegrityMismatch { .. }
         ) {
-            return WorkbenchError::new(code, reason);
+            return failure(reason);
         }
         let owner = lock.owner();
         match tx_engine::existing_journal_dir(lock.install_state_dir(), &owner.tx_id) {
             Ok(None) => {}
-            Ok(Some(_)) => return WorkbenchError::new(code, reason),
-            Err(err) => {
-                return WorkbenchError::new(code, format!("{reason}；无法核对事务状态：{err}"))
-            }
+            Ok(Some(_)) => return failure(reason),
+            Err(err) => return failure(format!("{reason}；无法核对事务状态：{err}")),
         }
         if let Err(cancelled) = phase_guard.transition(OperationPhase::Finishing) {
             return cancelled;
@@ -317,8 +337,8 @@ impl OperationCoordinator {
             files: vec![],
         };
         match self.audit_store.try_push(refusal) {
-            Ok(()) => WorkbenchError::new(code, reason),
-            Err(err) => WorkbenchError::new(code, format!("{reason}；拒止审计未能持久化：{err}")),
+            Ok(()) => failure(reason),
+            Err(err) => failure(format!("{reason}；拒止审计未能持久化：{err}")),
         }
     }
     /// Scan is read-only. Returns both backup availability and whether the current
@@ -335,14 +355,29 @@ impl OperationCoordinator {
         }
         self.validate_target_paths(target)?;
         let verifier = ReadOnlyExeFallbackVerifier::for_target(target, verifier);
-        electron_state::baseline::scan_backup_status(
+        // Only a failed independent sidecar check requests this fallback.
+        let deferred = std::cell::Cell::new(None);
+        let status = electron_state::baseline::scan_backup_status(
             target,
             &backups,
             &verifier,
-            &|| self.inspection_blockmap(target, &dir, &verifier),
+            &|| match self.inspection_blockmap(target, &dir, &verifier) {
+                Ok(map) => map,
+                Err(error) => {
+                    deferred.set(Some(error));
+                    None
+                }
+            },
             &self.scan_digests,
-        )
-        .map_err(WorkbenchError::from)
+        )?;
+        if let Some(error) = deferred.take() {
+            if !status.has_backup
+                && electron_state::baseline::needs_store_blockmap(&target.primary_asar, &verifier)
+            {
+                return Err(error);
+            }
+        }
+        Ok(status)
     }
     /// Scan is read-only. The restore command repeats these checks under the target lock.
     pub fn has_compatible_backup(

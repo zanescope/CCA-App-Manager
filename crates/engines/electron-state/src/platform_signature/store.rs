@@ -3,6 +3,9 @@ use super::*;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct WindowsStorePackageProbe {
+    // An explicit null means that Get-AppxPackage found no registration.
+    // A missing key is an incomplete response from the verification tool.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub package_name: Option<String>,
     pub package_family_name: Option<String>,
     pub package_version: Option<String>,
@@ -192,6 +195,14 @@ pub fn parse_windows_store_discovery_json(stdout: &str) -> Result<Vec<PathBuf>, 
     Ok(out)
 }
 
+fn incomplete_signature(status: &str, subject: &str, issuer: &str) -> bool {
+    let status = status.trim();
+    status.is_empty()
+        || status.eq_ignore_ascii_case("UnknownError")
+        || (status.eq_ignore_ascii_case("Valid")
+            && (subject.trim().is_empty() || issuer.trim().is_empty()))
+}
+
 /// Evaluate OS-registered Store package metadata AND `AppxMetadata\CodeIntegrity.cat`
 /// Marketplace signature against `pin`.
 ///
@@ -288,13 +299,18 @@ pub fn evaluate_windows_store_package_provenance(
     }
 
     let cat_status = probe.cat_status.as_deref().unwrap_or("").trim();
+    let cat_subject = probe.cat_subject.as_deref().unwrap_or("").trim();
+    let cat_issuer = probe.cat_issuer.as_deref().unwrap_or("").trim();
+    if incomplete_signature(cat_status, cat_subject, cat_issuer) {
+        return CodeSignatureStatus::VerificationUnavailable {
+            reason: "Windows 商店包目录签名校验未返回确定结果，请稍后重试。".into(),
+        };
+    }
     if !cat_status.eq_ignore_ascii_case("Valid") {
         return CodeSignatureStatus::VerificationFailed {
             reason: format!("商店包目录签名 CodeIntegrity.cat 校验未通过（Status={cat_status}）"),
         };
     }
-    let cat_subject = probe.cat_subject.as_deref().unwrap_or("").trim();
-    let cat_issuer = probe.cat_issuer.as_deref().unwrap_or("").trim();
     let cat_subj_components = normalized_dn_components(cat_subject);
     let cat_iss_components = normalized_dn_components(cat_issuer);
     let cat_subj_ok = if is_store_sig {
@@ -375,6 +391,13 @@ pub fn evaluate_extracted_msix_signature_report(
     }
     if report.status.eq_ignore_ascii_case("NotSigned") {
         return CodeSignatureStatus::UnsignedOrUnverified;
+    }
+    if incomplete_signature(&report.status, &report.subject, &report.issuer)
+        || (report.status.eq_ignore_ascii_case("Valid") && report.thumbprint.trim().is_empty())
+    {
+        return CodeSignatureStatus::VerificationUnavailable {
+            reason: "MSIX AppxSignature.p7x 签名校验未返回确定结果，请稍后重试。".into(),
+        };
     }
     if !report.status.eq_ignore_ascii_case("Valid") {
         let msg = if report.status_message.is_empty() {
@@ -555,7 +578,7 @@ where
 
     match sig_probe(&p7x_path) {
         Ok(report) => evaluate_extracted_msix_signature_report(&report, &manifest_publisher, pin),
-        Err(reason) => CodeSignatureStatus::VerificationFailed { reason },
+        Err(reason) => CodeSignatureStatus::VerificationUnavailable { reason },
     }
 }
 
@@ -580,7 +603,7 @@ pub(super) fn verify_windows_store_package_provenance(
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Duration;
-    use tx_engine::{run_command_captured, ProcessCaptureConfig};
+    use tx_engine::ProcessCaptureConfig;
 
     let supports_store = !pin.windows_subject_exact.is_empty();
     let supports_developer =
@@ -619,18 +642,17 @@ pub(super) fn verify_windows_store_package_provenance(
     let cfg = ProcessCaptureConfig::default()
         .with_total_timeout(Duration::from_secs(20))
         .with_max_bytes(256 * 1024, 256 * 1024);
-    let output = match run_command_captured(&mut cmd, &cfg) {
+    let output = match super::probe::capture(&mut cmd, &cfg) {
         Ok(out) => out,
         Err(err) => {
-            return CodeSignatureStatus::VerificationFailed {
-                reason: format!("执行 Windows 商店包来源核验失败：{err}"),
+            return CodeSignatureStatus::VerificationUnavailable {
+                reason: format!("Windows 商店包来源核验未完成：{err}"),
             };
         }
     };
     if !output.success {
-        let stderr = output.stderr_text().trim().to_string();
-        return CodeSignatureStatus::VerificationFailed {
-            reason: format!("Windows 商店包来源查询命令失败：{stderr}"),
+        return CodeSignatureStatus::VerificationUnavailable {
+            reason: "Windows 商店包来源查询异常退出，请稍后重试。".into(),
         };
     }
     let stdout = output.stdout_text().trim().to_string();
@@ -676,7 +698,9 @@ pub(super) fn verify_windows_store_package_provenance(
             }
             status
         }
-        Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
+        Err(_) => CodeSignatureStatus::VerificationUnavailable {
+            reason: "无法解析 Windows 商店包来源核验结果，请稍后重试。".into(),
+        },
     }
 }
 
@@ -908,7 +932,7 @@ pub(super) fn discover_windows_store_package_roots(
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Duration;
-    use tx_engine::{run_command_captured, ProcessCaptureConfig};
+    use tx_engine::ProcessCaptureConfig;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_store_discovery_ps_script_with_options(
@@ -924,7 +948,7 @@ pub(super) fn discover_windows_store_package_roots(
     let cfg = ProcessCaptureConfig::default()
         .with_total_timeout(Duration::from_secs(15))
         .with_max_bytes(128 * 1024, 128 * 1024);
-    let Ok(output) = run_command_captured(&mut cmd, &cfg) else {
+    let Ok(output) = super::probe::capture(&mut cmd, &cfg) else {
         return Vec::new();
     };
     if !output.success {
@@ -936,6 +960,58 @@ pub(super) fn discover_windows_store_package_roots(
 #[cfg(test)]
 mod p7x_and_discovery_tests {
     use super::*;
+
+    #[test]
+    fn missing_package_name_field_is_not_an_unregistered_app() {
+        assert!(parse_windows_store_package_json("{}").is_err());
+        assert!(parse_windows_store_package_json(r#"{"PackageName":null}"#).is_ok());
+    }
+
+    #[test]
+    fn store_distinguishes_inconclusive_authenticode_from_rejection() {
+        let pin = OfficialPublisherPin::openai_codex();
+        let publisher = "CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B";
+        let root = Path::new("fixture");
+        for status in ["", "UnknownError", "Valid", "HashMismatch", "NotTrusted"] {
+            let probe = WindowsStorePackageProbe {
+                package_name: Some("OpenAI.Codex".into()),
+                package_publisher: Some(publisher.into()),
+                install_location: Some(root.display().to_string()),
+                package_status: Some("Ok".into()),
+                signature_kind: Some("Store".into()),
+                cat_status: Some(status.into()),
+                ..Default::default()
+            };
+            let report = AuthenticodeProbeOutput {
+                status: status.into(),
+                status_message: String::new(),
+                subject: publisher.into(),
+                issuer: String::new(),
+                thumbprint: String::new(),
+                product_name: String::new(),
+                product_version: String::new(),
+            };
+            for decision in [
+                evaluate_windows_store_package_provenance(&probe, root, "OpenAI.Codex", &pin),
+                evaluate_extracted_msix_signature_report(&report, publisher, &pin),
+            ] {
+                if matches!(status, "" | "UnknownError" | "Valid") {
+                    assert!(
+                        matches!(
+                            decision,
+                            CodeSignatureStatus::VerificationUnavailable { .. }
+                        ),
+                        "{decision:?}"
+                    );
+                } else {
+                    assert!(matches!(
+                        decision,
+                        CodeSignatureStatus::VerificationFailed { .. }
+                    ));
+                }
+            }
+        }
+    }
 
     #[test]
     fn verify_p7x_bytes_binds_exact_axbm_blockmap_digest_and_rejects_forgery() {
@@ -1160,6 +1236,18 @@ mod p7x_and_discovery_tests {
             product_name: String::new(),
             product_version: String::new(),
         };
+
+        let interrupted = verify_extracted_msix_artifacts(&dir, "OpenAI.Codex", &pin, |_| {
+            Err("verification timed out".to_string())
+        });
+        assert!(
+            !matches!(interrupted, CodeSignatureStatus::VerificationFailed { .. }),
+            "{interrupted:?}"
+        );
+        assert!(matches!(
+            interrupted,
+            CodeSignatureStatus::VerificationUnavailable { .. }
+        ));
 
         // Full valid chain succeeds
         assert!(matches!(

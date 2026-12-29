@@ -929,8 +929,11 @@ impl OperationCoordinator {
     > {
         let canonical_source = source_root.canonicalize()?;
         let _payload_root = resolve_codex_payload_root(&canonical_source)?.canonicalize()?;
+        // The verifier owns applicability, including pre-manifest sources.
+        // Admission and publication must always pass through this check.
         let store_pkg_status =
             sig_verifier.verify_store_package_provenance(&canonical_source, "OpenAI.Codex");
+        store_pkg_status.require_completed()?;
 
         let verified_store_blockmap =
             if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } =
@@ -982,7 +985,7 @@ impl OperationCoordinator {
         &self,
         install_root: &Path,
         sig_verifier: &dyn SignatureVerifier,
-    ) -> Result<Option<(PathBuf, String, String, String)>, WorkbenchError> {
+    ) -> Result<Option<(PathBuf, String, String, String)>, electron_state::InstallStateError> {
         let local_bm = install_root.join("AppxBlockMap.xml");
         if !local_bm.is_file() || is_symlink_or_reparse(&local_bm).unwrap_or(true) {
             return Ok(None);
@@ -1015,6 +1018,7 @@ impl OperationCoordinator {
             push_candidate(store_root);
         }
 
+        let mut interrupted = None;
         for store_root in candidate_store_roots {
             let Ok(canonical_store) = store_root.canonicalize() else {
                 continue;
@@ -1034,22 +1038,27 @@ impl OperationCoordinator {
             if !appx_manifest_confirms_codex_identity(&manifest_xml) {
                 continue;
             }
-            let verified_pub = match sig_verifier
+            // Only the same block map can supply evidence for this old copy.
+            // Recheck its bytes below after the external validation returns.
+            if !file_sha256_hex(&store_bm)
+                .is_ok_and(|hash| hash.eq_ignore_ascii_case(&local_bm_sha))
+            {
+                continue;
+            }
+            let status = match sig_verifier
                 .verify_store_package_provenance(&canonical_store, "OpenAI.Codex")
             {
-                electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
-                    Some(publisher)
-                }
-                _ => match default_verifier
-                    .verify_store_package_provenance(&canonical_store, "OpenAI.Codex")
-                {
-                    electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
-                        Some(publisher)
-                    }
-                    _ => None,
-                },
+                // An old caller can lack Store support. A second verifier may
+                // fill this gap, never override a rejection or interruption.
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified => default_verifier
+                    .verify_store_package_provenance(&canonical_store, "OpenAI.Codex"),
+                status => status,
             };
-            let Some(publisher) = verified_pub else {
+            if let Err(error) = status.require_completed() {
+                interrupted = Some(error);
+                continue;
+            }
+            let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } = status else {
                 continue;
             };
             let Ok(store_bm_bytes) = fs::read(&store_bm) else {
@@ -1064,7 +1073,10 @@ impl OperationCoordinator {
                 )));
             }
         }
-        Ok(None)
+        match interrupted {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
     }
 
     /// Safely backfill `<shared_state>/<root_id>/store-provenance.json` for a legacy (pre-provenance,
@@ -1089,10 +1101,20 @@ impl OperationCoordinator {
         if prov_path.exists() {
             return Ok(false);
         }
-        let Some((canonical_store, _, local_bm_sha, publisher)) = self
-            .find_verified_matching_store_blockmap_readonly(&target.install_root, sig_verifier)?
-        else {
-            return Ok(false);
+        let (canonical_store, _, local_bm_sha, publisher) = match self
+            .find_verified_matching_store_blockmap_readonly(&target.install_root, sig_verifier)
+        {
+            Ok(Some(proof)) => proof,
+            Ok(None) => return Ok(false),
+            Err(electron_state::InstallStateError::SignatureUnavailable(_))
+                if !electron_state::baseline::needs_store_blockmap(
+                    &target.primary_asar,
+                    sig_verifier,
+                ) =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(error.into()),
         };
         let record = electron_state::StoreProvenanceRecord {
             schema_version: 1,

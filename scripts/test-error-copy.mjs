@@ -323,3 +323,32 @@ test("MSIX deployment permission failures surface UAC, built-in Administrator, a
   assert.match(appxPerm.primary, /安装 MSIX 系统包需要管理员权限/);
   assert.match(appxPerm.primary, /便携安装/);
 });
+
+
+test("an unfinished official signature check stays retryable without exposing process output", async () => {
+  const { formatFailureBanner, parseStatusBanner, resolveFailure } = await loadTsModule("src/shared/errorCopy.ts");
+  const raw = "官方签名检查暂未完成（系统验证器超时），请稍后重试。";
+  for (const cause of [raw, { code: "precondition_failed", message: raw }]) {
+    const result = resolveFailure(cause);
+    assert.equal(result.code, "precondition_failed");
+    assert.equal(result.recoverable, true);
+    assert.match(result.message, /签名检查暂未完成.*重试/);
+    const notice = parseStatusBanner(formatFailureBanner("验证失败", cause));
+    assert.match(notice.primary, /签名检查暂未完成.*重试/);
+  }
+  assert.equal(resolveFailure({code: "signature_failed", message: raw}).recoverable, false);
+});
+
+test("portable setup and language removal show a retryable signature interruption", async () => {
+  const { parseStatusBanner, formatFailureBanner, resolveFailure, isUnverifiedVersionChangeError } =
+    await loadTsModule("src/shared/errorCopy.ts");
+  const raw = "关闭汉化前核对原版: 官方签名检查暂未完成（系统验证器超时），请稍后重试。";
+  for (const cause of [raw, { code: "precondition_failed", message: raw }]) {
+    const notice = parseStatusBanner(formatFailureBanner("环境已就绪，请重试一键汉化", cause));
+    assert.equal(notice.isError, true);
+    assert.match(notice.primary, /签名检查暂未完成.*重试/);
+    assert.doesNotMatch(notice.primary, /precondition_failed|系统验证器超时/);
+    assert.equal(resolveFailure(cause).recoverable, true);
+    assert.equal(isUnverifiedVersionChangeError(cause),false);
+  }
+});

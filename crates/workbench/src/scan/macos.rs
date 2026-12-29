@@ -217,8 +217,8 @@ fn discover_at(
     // bundle. Confirm the contents, without claiming an official publisher.
     #[cfg(target_os = "macos")]
     if let Some(root) = &found.1 {
-        let verified = electron_state::platform_signature::check_macos_resource_seal(root)
-            .is_ok_and(|result| result.success);
+        let verified =
+            resource_check(electron_state::platform_signature::check_macos_resource_seal(root))?;
         if !verified || inspect()? != found {
             return Err(WorkbenchError::precondition(
                 "应用包尚未完整复制或校验未通过。请等访达完成复制后重新扫描。",
@@ -226,6 +226,29 @@ fn discover_at(
         }
     }
     Ok(found)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resource_check(
+    result: Result<tx_engine::ProcessCaptureOutput, tx_engine::ProcessCaptureError>,
+) -> Result<bool, WorkbenchError> {
+    match result {
+        Ok(out)
+            if out.exit_code.is_some()
+                && !out.stderr_truncated
+                && !out.stdout_truncated
+                && !out
+                    .stderr_text()
+                    .to_ascii_lowercase()
+                    .contains("too many open files") =>
+        {
+            Ok(out.success)
+        }
+        _ => Err(electron_state::InstallStateError::SignatureUnavailable(
+            "macOS 应用包封印检查未完成".into(),
+        )
+        .into()),
+    }
 }
 
 fn inspect_in(client: &str, dirs: &[PathBuf]) -> Result<Installation, WorkbenchError> {
@@ -325,6 +348,38 @@ fn inspect_at(
 mod tests {
     use super::*;
     use asar_core::fixture::AsarFixtureBuilder;
+
+    #[test]
+    fn macos_seal_timeout_is_distinct_from_an_incomplete_copy() {
+        let err = resource_check(Err(tx_engine::ProcessCaptureError::TimedOut {
+            timeout_ms: 30_000,
+            stdout: "private fixture".into(),
+            stderr: "private fixture".into(),
+        }))
+        .unwrap_err();
+        assert!(err.signature_pending);
+        assert!(!err.message.contains("private fixture"));
+        let mut out = tx_engine::ProcessCaptureOutput {
+            exit_code: Some(1),
+            success: false,
+            stdout: vec![],
+            stderr: b"invalid seal".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 12,
+        };
+        assert!(!resource_check(Ok(out.clone())).unwrap());
+        out.exit_code = None;
+        assert!(
+            resource_check(Ok(out.clone()))
+                .unwrap_err()
+                .signature_pending
+        );
+        out.exit_code = Some(0);
+        out.success = true;
+        assert!(resource_check(Ok(out)).unwrap());
+    }
 
     fn bundle(root: &Path, id: &str, executable: &str, release: &str, binary: bool) {
         let contents = root.join("Contents");

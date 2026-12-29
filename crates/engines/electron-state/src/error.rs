@@ -7,6 +7,8 @@ pub enum InstallStateError {
     CommitGate(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("bundle signing or verification failed: {0}")]
     SignatureFailed(String),
+    #[error("官方签名检查暂未完成（{0}），请稍后重试。")]
+    SignatureUnavailable(String),
     #[error("invalid ASAR archive: {0}")]
     InvalidArchive(String),
     #[error("unsafe ASAR entry path: {0}")]

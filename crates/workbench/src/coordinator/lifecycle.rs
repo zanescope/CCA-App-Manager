@@ -18,6 +18,8 @@ use super::*;
 use crate::deep_clean::roots::{profile_roots, HostDirs};
 
 mod native_recovery;
+#[cfg(test)]
+mod signature_tests;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,16 +159,46 @@ impl OperationCoordinator {
     ) -> Result<adapter_codex::ValidatedCodexSource, WorkbenchError> {
         let (_, state_dir) = self.shared_state.install_dir_for(dest_root)?;
         let backups_dir = self.shared_state.backups_dir_for(&state_dir);
-        let trusted_bm = electron_state::load_verified_store_blockmap_for_backups_dir(
+        let trusted_bm = match electron_state::load_verified_store_blockmap_for_backups_dir(
             dest_root,
             &backups_dir,
             sig_verifier,
-        )?;
+        ) {
+            Ok(blockmap) => blockmap,
+            Err(error @ electron_state::InstallStateError::SignatureUnavailable(_)) => {
+                // A copied manifest does not by itself make the Store exception
+                // necessary. Check the ordinary ASAR and launcher without it.
+                if resolve_codex_payload_root(dest_root).is_ok_and(|root| {
+                    electron_state::baseline::needs_store_blockmap(
+                        &root.join("resources/app.asar"),
+                        sig_verifier,
+                    )
+                }) {
+                    return Err(error.into());
+                }
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
         let trusted_bm_ref = trusted_bm
             .as_ref()
             .map(|(bm_root, bm_xml)| (bm_root.as_path(), bm_xml.as_str()));
         validate_codex_portable_source_with_trusted_blockmap(dest_root, trusted_bm_ref)
             .map_err(WorkbenchError::from)
+    }
+
+    // Old directory recovery tolerates layouts it cannot re-register. Never
+    // select an earlier target while the replacement still needs a verdict.
+    fn recovered_codex_dir(
+        &self,
+        root: &Path,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<Option<adapter_codex::ValidatedCodexSource>, WorkbenchError> {
+        match self.validate_published_codex_dir(root, verifier) {
+            Ok(source) => Ok(Some(source)),
+            Err(error) if error.signature_pending => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     pub(super) fn reconcile_all_pending_publishes_under_lock(
@@ -197,10 +229,9 @@ impl OperationCoordinator {
                 recovered_any = true;
                 let dest_root = PathBuf::from(&report.dest_root);
                 if dest_root.is_dir() {
-                    if let Ok(validated) = self.validate_published_codex_dir(
-                        &dest_root,
-                        codex_sig_verifier.as_deref().unwrap(),
-                    ) {
+                    if let Some(validated) = self
+                        .recovered_codex_dir(&dest_root, codex_sig_verifier.as_deref().unwrap())?
+                    {
                         refreshed_target = Some(InstallTargetFiles {
                             app: "codex".into(),
                             install_root: dest_root,
@@ -241,10 +272,10 @@ impl OperationCoordinator {
         if let Some(outcome) = outcome {
             recovered_any = true;
             if app == "codex" && refreshed_target.is_none() && outcome.dest_root.is_dir() {
-                if let Ok(validated) = self.validate_published_codex_dir(
+                if let Some(validated) = self.recovered_codex_dir(
                     &outcome.dest_root,
                     codex_sig_verifier.as_deref().unwrap(),
-                ) {
+                )? {
                     let target = InstallTargetFiles {
                         app: "codex".into(),
                         install_root: outcome.dest_root.clone(),
@@ -1375,34 +1406,37 @@ impl OperationCoordinator {
         let rich_validator = |staging_dir: &Path| -> installer::Result<
             installer::portable_publish::StagingValidation,
         > {
-            let verified_msix =
-                match sig_verifier.verify_extracted_msix_provenance(staging_dir, "OpenAI.Codex") {
-                    electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
-                        let bm_path = staging_dir.join("AppxBlockMap.xml");
-                        if !bm_path.is_file()
-                            || fs_guard::is_symlink_or_reparse(&bm_path).unwrap_or(true)
-                        {
-                            return Err(InstallerError::PreconditionFailed(
-                                "已验证的 MSIX 暂存目录缺少安全 AppxBlockMap.xml".into(),
-                            ));
-                        }
-                        let bm_bytes = fs::read(&bm_path)?;
-                        let bm_sha256 = tx_engine::sha256_hex(&bm_bytes);
-                        let bm_xml = String::from_utf8(bm_bytes).map_err(|_| {
-                            InstallerError::PreconditionFailed(
-                                "MSIX AppxBlockMap.xml 不是有效的 UTF-8 文本".into(),
-                            )
-                        })?;
-                        Some((
-                            bm_xml,
-                            installer::portable_publish::VerifiedStoreCredential {
-                                blockmap_sha256: bm_sha256,
-                                publisher,
-                            },
-                        ))
+            let status = sig_verifier.verify_extracted_msix_provenance(staging_dir, "OpenAI.Codex");
+            status
+                .require_completed()
+                .map_err(|err| InstallerError::Hook(Box::new(WorkbenchError::from(err))))?;
+            let verified_msix = match status {
+                electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } => {
+                    let bm_path = staging_dir.join("AppxBlockMap.xml");
+                    if !bm_path.is_file()
+                        || fs_guard::is_symlink_or_reparse(&bm_path).unwrap_or(true)
+                    {
+                        return Err(InstallerError::PreconditionFailed(
+                            "已验证的 MSIX 暂存目录缺少安全 AppxBlockMap.xml".into(),
+                        ));
                     }
-                    _ => None,
-                };
+                    let bm_bytes = fs::read(&bm_path)?;
+                    let bm_sha256 = tx_engine::sha256_hex(&bm_bytes);
+                    let bm_xml = String::from_utf8(bm_bytes).map_err(|_| {
+                        InstallerError::PreconditionFailed(
+                            "MSIX AppxBlockMap.xml 不是有效的 UTF-8 文本".into(),
+                        )
+                    })?;
+                    Some((
+                        bm_xml,
+                        installer::portable_publish::VerifiedStoreCredential {
+                            blockmap_sha256: bm_sha256,
+                            publisher,
+                        },
+                    ))
+                }
+                _ => None,
+            };
             if needs_publisher && verified_msix.is_none() {
                 return Err(InstallerError::PreconditionFailed(
                         "无法确认此便携包的发布者。已保留下载文件，请核对独立的清单摘要或手动验证后再导入。".into(),
@@ -1602,7 +1636,13 @@ impl OperationCoordinator {
         // (honoring authenticated `store-provenance.json` written for official MSIX packages).
         let validated = self
             .validate_published_codex_dir(&outcome.dest_root, sig_verifier)
-            .map_err(|e| e.context("已发布目录未通过 Codex 启动完整性校验"))?;
+            .map_err(|e| {
+                if e.signature_pending {
+                    e
+                } else {
+                    e.context("已发布目录未通过 Codex 启动完整性校验")
+                }
+            })?;
         let detected_version = validated.app_version.clone();
         if outcome.version != detected_version {
             outcome.version = detected_version.clone();

@@ -63,14 +63,42 @@ pub enum InstallBaselineState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CodeSignatureStatus {
-    VerifiedOfficial { publisher: String },
+    VerifiedOfficial {
+        publisher: String,
+    },
     UnsignedOrUnverified,
-    VerificationFailed { reason: String },
+    VerificationFailed {
+        reason: String,
+    },
+    /// No decision was obtained. This transient observation cannot be
+    /// serialized into a v1 BackupSet or establish a new baseline.
+    #[serde(skip)]
+    VerificationUnavailable {
+        reason: String,
+    },
+}
+
+impl CodeSignatureStatus {
+    /// Propagate an interrupted check. Only `VerifiedOfficial` establishes
+    /// publisher trust; callers must still evaluate the completed result.
+    pub fn require_completed(&self) -> Result<()> {
+        match self {
+            Self::VerificationUnavailable { reason } => {
+                Err(InstallStateError::SignatureUnavailable(reason.clone()))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Injectable platform official code-signature verifier (enables deterministic testing of
 /// verified official upgrades vs failed-signature version changes).
 pub trait SignatureVerifier {
+    /// A pinned platform may require a host executable even for a pure ASAR transaction.
+    fn requires_executable(&self) -> bool {
+        false
+    }
+
     fn verify_installation(
         &self,
         install_root: &Path,
@@ -291,23 +319,74 @@ pub fn load_verified_store_blockmap_for_backups_dir(
         reject_linked_members(install_root, &manifest_path)?;
         reject_linked_members(install_root, &bm_path)?;
         let manifest_xml = fs::read_to_string(&manifest_path)?;
-        let verified_direct = (appx_manifest_confirms_identity(&manifest_xml, "OpenAI.Codex")
-            && matches!(
-                sig_verifier.verify_store_package_provenance(install_root, "OpenAI.Codex"),
-                CodeSignatureStatus::VerifiedOfficial { .. }
-            ))
-            || (appx_manifest_confirms_identity(&manifest_xml, "Claude")
-                && matches!(
-                    sig_verifier.verify_store_package_provenance(install_root, "Claude"),
-                    CodeSignatureStatus::VerifiedOfficial { .. }
-                ));
-        if verified_direct {
-            let bm_xml = fs::read_to_string(&bm_path)?;
-            return Ok(Some((canonical_root, bm_xml)));
+        for product in ["OpenAI.Codex", "Claude"] {
+            if appx_manifest_confirms_identity(&manifest_xml, product) {
+                let status = sig_verifier.verify_store_package_provenance(install_root, product);
+                status.require_completed()?;
+                if matches!(status, CodeSignatureStatus::VerifiedOfficial { .. }) {
+                    let bm_xml = fs::read_to_string(&bm_path)?;
+                    return Ok(Some((canonical_root, bm_xml)));
+                }
+            }
         }
     }
 
     Ok(None)
+}
+
+/// Only for reporting an interrupted Store check after independent integrity
+/// validation has failed. A larger PE can need a signed block map. This
+/// observation never authorizes any exception to the sidecar verifier.
+pub fn needs_store_blockmap(primary_asar: &Path, verifier: &dyn SignatureVerifier) -> bool {
+    if !has_store_signed_candidate(primary_asar) {
+        return false;
+    }
+    asar_core::open_header(primary_asar).is_ok_and(|archive| {
+        matches!(
+            archive.verify_unpacked_sidecar_with_verifiers(
+                primary_asar,
+                None,
+                Some(&|p| verifier.verify_unpacked_pe_authenticode(p))
+            ),
+            Err(asar_core::AsarError::UnpackedSidecarMissing(_))
+        )
+    })
+}
+
+fn has_store_signed_candidate(primary_asar: &Path) -> bool {
+    use std::io::Read;
+    let Ok(archive) = asar_core::open_header(primary_asar) else {
+        return false;
+    };
+    let root = asar_core::unpacked_sidecar_dir(primary_asar);
+    let mut candidate = false;
+    for entry in archive
+        .entries()
+        .iter()
+        .filter(|e| e.unpacked && !e.is_symlink)
+    {
+        let Ok(path) = tx_engine::checked_path(&root.join(&entry.relative_path)) else {
+            return false;
+        };
+        let Ok(metadata) = fs::metadata(&path) else {
+            return false;
+        };
+        if !metadata.is_file() || metadata.len() < entry.size as u64 {
+            return false;
+        }
+        if metadata.len() > entry.size as u64 {
+            let mut magic = [0; 2];
+            if fs::File::open(path)
+                .and_then(|mut file| file.read_exact(&mut magic))
+                .is_err()
+                || magic != *b"MZ"
+            {
+                return false;
+            }
+            candidate = true;
+        }
+    }
+    candidate
 }
 
 /// Target files that define an Electron installation's build identity.
@@ -783,6 +862,9 @@ pub fn classify_install_baseline_with_verified_blockmap(
 #[derive(Clone, Copy)]
 enum Inspection<'a> {
     Full,
+    /// Exact recovery can rely on the already authenticated backup and
+    /// matching current hashes. It must never be used to authorize a patch.
+    Restore,
     Scan {
         cache: &'a crate::ScanDigestCache,
         legacy_blockmap: &'a dyn Fn() -> Option<(PathBuf, String)>,
@@ -792,14 +874,14 @@ enum Inspection<'a> {
 impl Inspection<'_> {
     fn digest(self, path: &Path) -> asar_core::Result<String> {
         match self {
-            Self::Full => file_sha256_hex(path),
+            Self::Full | Self::Restore => file_sha256_hex(path),
             Self::Scan { cache, .. } => cache.digest(path),
         }
     }
 
     fn archive(self, path: &Path) -> asar_core::Result<asar_core::ParsedAsar> {
         match self {
-            Self::Full => asar_core::parse_asar_file(path),
+            Self::Full | Self::Restore => asar_core::parse_asar_file(path),
             Self::Scan { cache, .. } => cache.archive(path),
         }
     }
@@ -912,11 +994,14 @@ fn classify_baseline(
 ) -> Result<BaselineClassification> {
     let active_backup = load_active_backup(backups_dir)?;
     let sig_status = match inspection {
-        Inspection::Full => {
+        Inspection::Full | Inspection::Restore => {
             sig_verifier.verify_installation(&target.install_root, target.exe_path.as_deref())
         }
         Inspection::Scan { .. } => CodeSignatureStatus::UnsignedOrUnverified,
     };
+    if matches!(inspection, Inspection::Full) {
+        sig_status.require_completed()?;
+    }
 
     let mut current_file_hashes = BTreeMap::new();
     let mut current_header_hashes = BTreeMap::new();
@@ -980,12 +1065,19 @@ fn classify_baseline(
         });
     }
 
+    let mut pending_store_check = None;
     let trusted_store_blockmap = match load_verified_store_blockmap_for_backups_dir(
         &target.install_root,
         backups_dir,
         sig_verifier,
     ) {
         Ok(bm) => bm,
+        Err(error @ InstallStateError::SignatureUnavailable(_)) => {
+            // A valid native sidecar or a separately verified legacy map
+            // does not require this additional package-level exception.
+            pending_store_check = Some(error);
+            None
+        }
         Err(e) => {
             return Ok(BaselineClassification {
                 state: InstallBaselineState::UnknownModified,
@@ -1054,7 +1146,7 @@ fn classify_baseline(
         ))
     };
     let sidecar = match inspection {
-        Inspection::Full => check(&pe_auth_verifier).map(|v| v.0),
+        Inspection::Full | Inspection::Restore => check(&pe_auth_verifier).map(|v| v.0),
         Inspection::Scan { cache, .. } => cache.verified_tree(
             &target.primary_asar,
             &primary_header_sha,
@@ -1066,6 +1158,14 @@ fn classify_baseline(
     let mut unpacked_tree_digest = match sidecar {
         Ok(digest) => digest,
         Err(e) => {
+            if let Some(error) = pending_store_check {
+                if trusted_bm_ref.is_none()
+                    && matches!(e, asar_core::AsarError::UnpackedSidecarMissing(_))
+                    && has_store_signed_candidate(&target.primary_asar)
+                {
+                    return Err(error);
+                }
+            }
             return Ok(BaselineClassification {
                 state: InstallBaselineState::UpgradeIncomplete,
                 app_version,
@@ -1080,7 +1180,7 @@ fn classify_baseline(
     };
     // These markers distinguish two *ineligible* upgrade states. The availability
     // projection never uses this distinction, but explicit classification needs it.
-    let inspect_markers = matches!(inspection, Inspection::Full);
+    let inspect_markers = matches!(inspection, Inspection::Full | Inspection::Restore);
     let mut has_patch_markers =
         inspect_markers && parsed_primary.contains_patch_markers(LOCALIZATION_MARKERS)?;
 
@@ -1387,6 +1487,9 @@ fn classify_baseline(
         }
         if (version_strictly_changed || repack) && !has_patch_markers {
             return match &sig_status {
+                CodeSignatureStatus::VerificationUnavailable { reason } => {
+                    Err(InstallStateError::SignatureUnavailable(reason.clone()))
+                }
                 CodeSignatureStatus::VerifiedOfficial { publisher } => Ok(BaselineClassification {
                     state: InstallBaselineState::VerifiedUpstreamUpgrade,
                     app_version,
@@ -1453,6 +1556,9 @@ fn classify_baseline(
     }
 
     match &sig_status {
+        CodeSignatureStatus::VerificationUnavailable { reason } => {
+            Err(InstallStateError::SignatureUnavailable(reason.clone()))
+        }
         CodeSignatureStatus::VerifiedOfficial { publisher } => Ok(BaselineClassification {
             state: InstallBaselineState::VerifiedOfficialBaseline,
             app_version,
@@ -1511,6 +1617,7 @@ pub fn create_versioned_backup_set_with_bundle_sync(
     archive_previous: bool,
     bundle_sync: MacosBundleSyncMode,
 ) -> Result<BackupSetManifest> {
+    classification.signature_status.require_completed()?;
     let backups_dir = lock.backups_dir();
     tx_engine::validate_id(backup_id)?;
     crate::backup_gc::require_settled_backups(lock)?;
@@ -1853,7 +1960,13 @@ pub(crate) fn verified_restore_basis(
     sig_verifier: &dyn SignatureVerifier,
 ) -> Result<(BackupSetManifest, BaselineClassification)> {
     let backups_dir = lock.backups_dir();
-    let classification = classify_install_baseline(target, &backups_dir, sig_verifier)?;
+    let classification = classify_baseline(
+        target,
+        &backups_dir,
+        sig_verifier,
+        None,
+        Inspection::Restore,
+    )?;
     let manifest = classification.active_backup.clone().ok_or_else(|| {
         InstallStateError::MissingBackup(active_pointer_path(&backups_dir).display().to_string())
     })?;

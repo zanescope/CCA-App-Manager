@@ -10,8 +10,28 @@ pub fn evaluate_macos_codesign_gate(
     spctl_stderr: &str,
     pin: &OfficialPublisherPin,
 ) -> CodeSignatureStatus {
+    assess_bundle(verify_ok, verify_stderr, bundle_id, team_id, pin, || {
+        Ok((spctl_ok, spctl_stderr.to_owned()))
+    })
+}
+
+// Check identity before requesting Gatekeeper. A later system error must
+// not obscure a definitive publisher or product mismatch.
+fn assess_bundle(
+    verify_ok: bool,
+    verify_stderr: &str,
+    bundle_id: Option<&str>,
+    team_id: Option<&str>,
+    pin: &OfficialPublisherPin,
+    assess: impl FnOnce() -> Result<(bool, String), CodeSignatureStatus>,
+) -> CodeSignatureStatus {
     if !verify_ok {
         let lower = verify_stderr.to_ascii_lowercase();
+        if lower.contains("too many open files") {
+            return CodeSignatureStatus::VerificationUnavailable {
+                reason: "系统打开文件数达到上限，codesign 未能完成校验，请稍后重试。".into(),
+            };
+        }
         if lower.contains("code object is not signed at all") {
             return CodeSignatureStatus::UnsignedOrUnverified;
         }
@@ -62,13 +82,15 @@ pub fn evaluate_macos_codesign_gate(
         }
     }
 
+    let (spctl_ok, spctl_stderr) = match assess() {
+        Ok(assessment) => assessment,
+        Err(status) => return status,
+    };
     if !spctl_ok {
         let trimmed = spctl_stderr.trim();
         if trimmed.to_ascii_lowercase().contains("too many open files") {
-            return CodeSignatureStatus::VerificationFailed {
-                reason: format!(
-                    "Gatekeeper 评估因系统打开文件数达到上限而中断（并非签名无效），请关闭部分占用句柄的程序或提高 maxfiles 后重试：{trimmed}"
-                ),
+            return CodeSignatureStatus::VerificationUnavailable {
+                reason: "Gatekeeper 评估因系统打开文件数达到上限而中断（并非签名无效），请关闭部分应用后重试。".into(),
             };
         }
         return CodeSignatureStatus::VerificationFailed {
@@ -150,14 +172,30 @@ fn try_raise_nofile_soft_limit(min_soft: u64) {
 pub fn check_macos_resource_seal(
     bundle_root: &Path,
 ) -> Result<tx_engine::ProcessCaptureOutput, tx_engine::ProcessCaptureError> {
-    let mut cmd = std::process::Command::new("/usr/bin/codesign");
-    cmd.args(["--verify", "--deep", "--strict"])
+    // Keep the public seal-only check's typed capture errors for Finder scans.
+    let mut cmd = bundle_command(bundle_root, CODESIGN, SEAL_ARGS);
+    super::probe::capture_seal(&mut cmd, &probe_config())
+}
+
+#[cfg(any(target_os = "macos", test))]
+const CODESIGN: &str = "/usr/bin/codesign";
+#[cfg(any(target_os = "macos", test))]
+const SEAL_ARGS: &[&str] = &["--verify", "--deep", "--strict"];
+
+#[cfg(target_os = "macos")]
+fn bundle_command(bundle_root: &Path, program: &str, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .arg(bundle_root)
         .stdin(std::process::Stdio::null());
-    let cfg = tx_engine::ProcessCaptureConfig::default()
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn probe_config() -> tx_engine::ProcessCaptureConfig {
+    tx_engine::ProcessCaptureConfig::default()
         .with_total_timeout(std::time::Duration::from_secs(30))
-        .with_max_bytes(512 * 1024, 512 * 1024);
-    tx_engine::run_command_captured(&mut cmd, &cfg)
+        .with_max_bytes(512 * 1024, 512 * 1024)
 }
 
 #[cfg(target_os = "macos")]
@@ -165,66 +203,203 @@ pub(super) fn verify_macos_bundle(
     bundle_root: &Path,
     pin: &OfficialPublisherPin,
 ) -> CodeSignatureStatus {
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
-    use tx_engine::{run_command_captured, ProcessCaptureConfig};
+    let cfg = probe_config();
+    verify_bundle_with(
+        pin,
+        || std::fs::read(bundle_root.join("Contents/Info.plist")),
+        |program, args| {
+            if program == "/usr/sbin/spctl" {
+                try_raise_nofile_soft_limit(32_768);
+            }
+            super::probe::capture(&mut bundle_command(bundle_root, program, args), &cfg)
+        },
+    )
+}
 
-    let cfg = ProcessCaptureConfig::default()
-        .with_total_timeout(Duration::from_secs(30))
-        .with_max_bytes(512 * 1024, 512 * 1024);
-
-    let verify_out = match check_macos_resource_seal(bundle_root) {
-        Ok(out) => out,
-        Err(err) => {
-            return CodeSignatureStatus::VerificationFailed {
-                reason: format!("执行 codesign 校验失败：{err}"),
-            };
-        }
+#[cfg(any(target_os = "macos", test))]
+fn verify_bundle_with(
+    pin: &OfficialPublisherPin,
+    plist: impl FnOnce() -> std::io::Result<Vec<u8>>,
+    mut run: impl FnMut(&str, &[&str]) -> std::io::Result<tx_engine::ProcessCaptureOutput>,
+) -> CodeSignatureStatus {
+    let unavailable = |stage: &str| CodeSignatureStatus::VerificationUnavailable {
+        reason: format!("macOS {stage} 未完成，请稍后重试。"),
     };
-    let verify_stderr = verify_out.stderr_text();
-    if !verify_out.success {
-        return evaluate_macos_codesign_gate(false, &verify_stderr, None, None, false, "", pin);
+    let verify = match run(CODESIGN, SEAL_ARGS) {
+        Ok(out) if out.exit_code.is_some() => out,
+        Ok(_) => return unavailable("codesign 完整性校验"),
+        Err(err) => return unavailable(&format!("codesign 完整性校验（{err}）")),
+    };
+    if !verify.success {
+        return evaluate_macos_codesign_gate(
+            false,
+            &verify.stderr_text(),
+            None,
+            None,
+            false,
+            "",
+            pin,
+        );
     }
 
-    let plist_path = bundle_root.join("Contents").join("Info.plist");
-    let bundle_id = std::fs::read(&plist_path)
+    let Some(bundle_id) = plist()
         .ok()
-        .and_then(|bytes| parse_plist_bundle_identifier(&bytes));
-
-    let mut dv_cmd = Command::new("/usr/bin/codesign");
-    dv_cmd
-        .args(["-dv", "--verbose=2"])
-        .arg(bundle_root)
-        .stdin(Stdio::null());
-    let dv_out = run_command_captured(&mut dv_cmd, &cfg).ok();
-    let team_id = dv_out
-        .as_ref()
-        .filter(|o| o.success && !o.stderr_truncated)
-        .and_then(|o| parse_macos_team_identifier(&o.stderr_text()));
-
-    try_raise_nofile_soft_limit(32_768);
-    let mut spctl_cmd = Command::new("/usr/sbin/spctl");
-    spctl_cmd
-        .args(["--assess", "--type", "execute"])
-        .arg(bundle_root)
-        .stdin(Stdio::null());
-    let spctl_out = match run_command_captured(&mut spctl_cmd, &cfg) {
-        Ok(out) => out,
-        Err(err) => {
-            return CodeSignatureStatus::VerificationFailed {
-                reason: format!("执行 spctl 评估失败：{err}"),
-            };
-        }
+        .and_then(|bytes| asar_core::read_macos_plist_bundle_id(&bytes).ok())
+    else {
+        return unavailable("Info.plist 读取");
     };
-    let spctl_stderr = spctl_out.stderr_text();
+    let details = match run(CODESIGN, &["-dv", "--verbose=2"]) {
+        Ok(out) if out.success && !out.stderr_truncated => out,
+        Ok(_) => return unavailable("codesign 签名详情读取"),
+        Err(err) => return unavailable(&format!("codesign 签名详情读取（{err}）")),
+    };
+    let team = parse_macos_team_identifier(&details.stderr_text());
+    assess_bundle(true, "", bundle_id.as_deref(), team.as_deref(), pin, || {
+        let spctl = run("/usr/sbin/spctl", &["--assess", "--type", "execute"])
+            .map_err(|err| unavailable(&format!("Gatekeeper 评估（{err}）")))?;
+        if spctl.exit_code.is_none() {
+            return Err(unavailable("Gatekeeper 评估"));
+        }
+        let stderr = spctl.stderr_text();
+        Ok((spctl.success, stderr))
+    })
+}
 
-    evaluate_macos_codesign_gate(
-        true,
-        &verify_stderr,
-        bundle_id.as_deref(),
-        team_id.as_deref(),
-        spctl_out.success,
-        &spctl_stderr,
-        pin,
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_exhaustion_during_codesign_is_not_a_rejection() {
+        let pin = OfficialPublisherPin::openai_codex();
+        let status = evaluate_macos_codesign_gate(
+            false,
+            "/Applications/Test.app: Too many open files",
+            None,
+            None,
+            false,
+            "",
+            &pin,
+        );
+        assert!(
+            !matches!(status, CodeSignatureStatus::VerificationFailed { .. }),
+            "{status:?}"
+        );
+        assert!(matches!(
+            status,
+            CodeSignatureStatus::VerificationUnavailable { .. }
+        ));
+    }
+
+    fn fixture_plist() -> Vec<u8> {
+        br#"<plist><dict><key>CFBundleIdentifier</key><string>com.openai.codex</string></dict></plist>"#.to_vec()
+    }
+
+    fn output(success: bool, stderr: &str) -> tx_engine::ProcessCaptureOutput {
+        tx_engine::ProcessCaptureOutput {
+            exit_code: Some(if success { 0 } else { 1 }),
+            success,
+            stderr: stderr.as_bytes().to_vec(),
+            stdout: Vec::new(),
+            stderr_total_bytes: stderr.len(),
+            stdout_total_bytes: 0,
+            stderr_truncated: false,
+            stdout_truncated: false,
+        }
+    }
+
+    #[test]
+    fn interrupted_apple_tools_do_not_report_invalid_signatures_or_missing_team_ids() {
+        let probes: [(&str, &[&str]); 3] = [
+            ("/usr/bin/codesign", &["--verify", "--deep", "--strict"]),
+            ("/usr/bin/codesign", &["-dv", "--verbose=2"]),
+            ("/usr/sbin/spctl", &["--assess", "--type", "execute"]),
+        ];
+        for interrupted in 0..=3 {
+            let mut calls = 0;
+            let result = verify_bundle_with(
+                &OfficialPublisherPin::openai_codex(),
+                || Ok(fixture_plist()),
+                |program, args| {
+                    let step = calls;
+                    calls += 1;
+                    assert_eq!((program, args), probes[step]);
+                    if step == interrupted {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    Ok(output(true, "TeamIdentifier=2DC432GLL2"))
+                },
+            );
+            if interrupted == 3 {
+                assert!(matches!(
+                    result,
+                    CodeSignatureStatus::VerifiedOfficial { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    CodeSignatureStatus::VerificationUnavailable { .. }
+                ));
+            }
+            assert_eq!(calls, (interrupted + 1).min(3));
+        }
+    }
+
+    #[test]
+    fn incomplete_identity_read_and_definitive_denials_stop_at_the_correct_stage() {
+        let pin = OfficialPublisherPin::openai_codex();
+        let inspect = |details: tx_engine::ProcessCaptureOutput| {
+            verify_bundle_with(
+                &pin,
+                || Ok(fixture_plist()),
+                |program, args| {
+                    assert_eq!(program, CODESIGN);
+                    Ok(if args == SEAL_ARGS {
+                        output(true, "")
+                    } else {
+                        details.clone()
+                    })
+                },
+            )
+        };
+        assert!(matches!(
+            inspect(output(false, "failed")),
+            CodeSignatureStatus::VerificationUnavailable { .. }
+        ));
+        let mut partial = output(true, "TeamIdentifier=2DC432GLL2");
+        partial.stderr_truncated = true;
+        assert!(matches!(
+            inspect(partial),
+            CodeSignatureStatus::VerificationUnavailable { .. }
+        ));
+        assert!(matches!(
+            inspect(output(true, "TeamIdentifier=OTHER")),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+        assert!(matches!(
+            inspect(output(true, "TeamIdentifier=not set")),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+        let gate = |reason: &str| {
+            verify_bundle_with(
+                &pin,
+                || Ok(fixture_plist()),
+                |program, _| {
+                    Ok(if program == CODESIGN {
+                        output(true, "TeamIdentifier=2DC432GLL2")
+                    } else {
+                        output(false, reason)
+                    })
+                },
+            )
+        };
+        assert!(matches!(
+            gate("Too many open files"),
+            CodeSignatureStatus::VerificationUnavailable { .. }
+        ));
+        assert!(matches!(
+            gate("rejected"),
+            CodeSignatureStatus::VerificationFailed { .. }
+        ));
+    }
 }

@@ -221,6 +221,8 @@ impl OfficialPublisherPin {
 
 mod authenticode;
 mod macos;
+#[cfg(any(windows, target_os = "macos", test))]
+mod probe;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -285,6 +287,10 @@ impl PlatformSignatureVerifier {
 }
 
 impl SignatureVerifier for PlatformSignatureVerifier {
+    fn requires_executable(&self) -> bool {
+        cfg!(windows) && self.pin.has_windows_pin()
+    }
+
     fn verify_installation(
         &self,
         install_root: &Path,
@@ -293,10 +299,8 @@ impl SignatureVerifier for PlatformSignatureVerifier {
         #[cfg(windows)]
         {
             match exe_path {
-                Some(exe) if exe.is_file() => {
-                    verify_windows_authenticode(install_root, exe, &self.pin)
-                }
-                _ => CodeSignatureStatus::UnsignedOrUnverified,
+                Some(exe) => verify_windows_authenticode(install_root, exe, &self.pin),
+                None => CodeSignatureStatus::UnsignedOrUnverified,
             }
         }
         #[cfg(target_os = "macos")]

@@ -216,8 +216,22 @@ export function classifyFailureCode(raw: string): FailureCode {
   return "unknown";
 }
 
+const interruptedSignature = /^(?:关闭汉化前核对原版[：:]\s*)?官方签名检查暂未完成/;
+
 export function resolveFailure(cause: unknown, actionPrefix?: string): FailureSurface {
   const { code: structuredCode, raw } = extractStructuredError(cause);
+  if (
+    (structuredCode === null || structuredCode === "precondition_failed") &&
+    interruptedSignature.test(raw)
+  ) {
+    const message = "官方签名检查暂未完成，请稍后重试。";
+    return {
+      code: "precondition_failed",
+      message: actionPrefix ? `${actionPrefix}：${message}` : message,
+      detail: raw,
+      recoverable: true,
+    };
+  }
   if (
     (structuredCode === null || structuredCode === "precondition_failed") &&
     /^ambiguous enable_i18n usage \([1-9]\d* unrecognized occurrences\); refusing to patch$/.test(raw)
@@ -347,7 +361,8 @@ export function parseStatusBanner(statusMessage: string): {
   const [, prefix, rawDetail] = match;
   const action = prefix.match(/^(.{2,24})失败$/)?.[1];
   // A portable copy can finish before localization is cancelled, leaving a retry hint as the prefix.
-  if (!action && !rawDetail.startsWith("{")) return info;
+  const portableRetry = prefix === "环境已就绪，请重试一键汉化";
+  if (!action && !portableRetry && !rawDetail.startsWith("{")) return info;
   const surface = resolveFailure(rawDetail, prefix);
   if (surface.code === "operation_cancelled") {
     return {
@@ -357,7 +372,8 @@ export function parseStatusBanner(statusMessage: string): {
       code: surface.code,
     };
   }
-  if (!action) return info;
+  if (!action && !(portableRetry && surface.code === "precondition_failed" &&
+      interruptedSignature.test(surface.detail ?? ""))) return info;
   return {
     isError: true,
     primary: surface.message,

@@ -88,12 +88,16 @@ fn macos_codesign_gate_blocks_chatgpt_classic_same_team_and_detects_nofile_exhau
         "/Applications/Codex.app: Too many open files",
         &pin,
     );
+    assert!(
+        matches!(nofile, CodeSignatureStatus::VerificationUnavailable { .. }),
+        "{nofile:?}"
+    );
     match nofile {
-        CodeSignatureStatus::VerificationFailed { reason } => {
+        CodeSignatureStatus::VerificationUnavailable { reason } => {
             assert!(reason.contains("打开文件数达到上限"));
             assert!(reason.contains("并非签名无效"));
         }
-        other => panic!("expected VerificationFailed with nofile guidance, got {other:?}"),
+        other => panic!("expected VerificationUnavailable with nofile guidance, got {other:?}"),
     }
 
     assert_eq!(
@@ -705,5 +709,89 @@ fn windows_pe_wintrust_accepts_signed_rejects_unsigned_and_tampered_and_accepts_
                 assert!(unpacked_count >= 1);
             }
         }
+    }
+}
+
+#[test]
+fn incomplete_authenticode_reports_are_not_signer_verdicts() {
+    for report in [
+        r#"{}"#,
+        r#"{"status":null}"#,
+        r#"{"status":"UnknownError","statusMessage":"fixture"}"#,
+        r#"{"status":"Valid","subject":"CN=fixture"}"#,
+        r#"{"status":"Valid","issuer":"CN=fixture","subject":"CN=fixture","thumbprint":false}"#,
+        r#"{"status":"  "}"#,
+    ] {
+        assert!(parse_authenticode_json(report).is_err(), "{report}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn three_desktop_hosts_distinguish_an_unavailable_probe_from_an_invalid_signature() {
+    let root = std::env::temp_dir();
+    let missing = root
+        .join(tx_engine::next_tx_id("missing-host"))
+        .with_extension("exe");
+    for verifier in [
+        PlatformSignatureVerifier::for_openai_codex(),
+        PlatformSignatureVerifier::for_anthropic_claude(),
+        PlatformSignatureVerifier::for_google_antigravity(),
+    ] {
+        let status = verifier.verify_installation(&root, Some(&missing));
+        assert!(matches!(
+            status,
+            CodeSignatureStatus::VerificationUnavailable { .. }
+        ));
+    }
+    assert!(!missing.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unsupported_native_format_has_a_definitive_non_official_verdict() {
+    use windows_sys::Win32::Foundation::TRUST_E_SUBJECT_FORM_UNKNOWN;
+    let root = std::env::temp_dir();
+    let host = root
+        .join(tx_engine::next_tx_id("format-probe"))
+        .with_extension("exe");
+    let file = asar_core::fixture::build_synthetic_electron_exe(&[("app.asar", &"a".repeat(64))]);
+    std::fs::write(&host, file).unwrap();
+    let native = authenticode::native_trust_status(&host);
+    let outcome =
+        PlatformSignatureVerifier::for_openai_codex().verify_installation(&root, Some(&host));
+    std::fs::remove_file(&host).unwrap();
+    assert_eq!(native, Some(TRUST_E_SUBJECT_FORM_UNKNOWN));
+    assert!(
+        matches!(
+            outcome,
+            CodeSignatureStatus::VerificationFailed { .. }
+                | CodeSignatureStatus::UnsignedOrUnverified
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn unknown_error_requires_independent_format_evidence_and_can_only_be_rejected() {
+    let raw = r#"{"status":"UnknownError","statusMessage":"untrusted","subject":"","issuer":"","thumbprint":""}"#;
+    assert!(parse_authenticode_json(raw).is_err());
+    let report = authenticode::parse_authenticode_with_format_check(raw, || true).unwrap();
+    assert!(matches!(
+        evaluate_authenticode_report(&report, &OfficialPublisherPin::openai_codex()),
+        CodeSignatureStatus::VerificationFailed { .. }
+    ));
+    for incomplete in [
+        r#"{"status":"UnknownError"}"#,
+        r#"{"status":"UnknownError","subject":"CN=other","issuer":"","thumbprint":""}"#,
+        r#"{"status":"UnknownError","subject":"","issuer":"other","thumbprint":""}"#,
+        r#"{"status":"UnknownError","subject":"","issuer":"","thumbprint":"1234"}"#,
+    ] {
+        assert!(
+            authenticode::parse_authenticode_with_format_check(incomplete, || panic!(
+                "unexpected fallback"
+            ))
+            .is_err()
+        );
     }
 }

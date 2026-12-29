@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)、[调用链与中断恢复复验](#调用链与中断恢复复验)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)、[调用链与中断恢复复验](#调用链与中断恢复复验)、[签名中断复验](#签名中断复验)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本轮从 `2794401` 继续，代码和契约截至 `7eac41022e6892bef675d0200fbf98a510600cf5`，源码包还包含本次验收文档提交。比对[本轮调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。未推送。使用本地导出的 `CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮从 `46fd782` 继续。比对[签名中断复核](signature-verification-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。未推送。使用本地导出的 `CCA-App-Manager-signature-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-signature-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz
-cd CCA-App-Manager-phase-0-4-recovery-review
+shasum -a 256 -c CCA-App-Manager-signature-review-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-signature-review-macos-source.tar.gz
+cd CCA-App-Manager-signature-review
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -282,6 +282,20 @@ npm run test:effects -- connections.test.jsx client-controls.test.jsx process-re
 5. 受控回退使用独立测试数据库，校验 SQLite 主文件、WAL 与会话索引。快照完成后改动配置或移走密文，部署应中止。恢复途中新增热回滚日志应停止重试。删除快照的尾部中断只能依据完整凭据收尾。对包含未识别文件的目录保持原状，只读列表不能代为清理。
 
 非独立测试虚拟机严禁用临时 `HOME` 或 `CFFIXED_USER_HOME` 启动原厂 `Claude.app`。真实钥匙串、系统凭据提示、窗口焦点、安装和注销操作继续按上文的现场限制执行。交回脱敏结果及未执行原因，不上交密钥、配置原文或用户会话内容。
+
+## 签名中断复验
+
+先在 Intel 与 Apple Silicon 分别运行下列隔离测试。记录源码包提交、架构、系统和构建配置，交回脱敏证据。Windows 的 Authenticode 实验不能推断本机 codesign 或 Gatekeeper 的时延。
+
+```sh
+cargo test --locked -p electron-state --lib -- platform_signature::probe:: platform_signature::macos:: interrupted_signature_probe
+cargo test --locked -p workbench --lib -- macos_seal_timeout
+node --test scripts/test-error-copy.mjs
+```
+
+1. 使用已知有效的三个应用副本，分别在空闲及常规构建同时运行时核对签名结果。完整性、应用标识、Team ID 和 Gatekeeper 都要通过。一次预检成功不能代替提交时的再次核对。
+2. 在隔离测试中分别模拟封印检查超时、签名详情读取中断、输出截断及资源不足。验证提示可重试，不误报未签名、不引导手动接纳、不创建或替换备份。核对真正缺件、错误 Team ID 和 Gatekeeper 明确拒绝仍按对应分支处理。
+3. 在独立测试虚拟机核对第二次验证中断时已有原件和备份不变，下次能重新探测。已有可信备份仍可执行原样还原，内容发生额外变化时不得覆盖。保留原有受限权限和零重签策略。非独立测试虚拟机严禁以临时 HOME 或 CFFIXED_USER_HOME 启动原厂 Claude.app。
 
 ## 一、拿到真实样本后才能定下来的改动
 

@@ -169,6 +169,13 @@ pub fn verify_windows_product_identity(
 
 /// Parse JSON output emitted by `build_windows_authenticode_ps_script`.
 pub fn parse_authenticode_json(json: &str) -> std::result::Result<AuthenticodeProbeOutput, String> {
+    parse_authenticode_with_format_check(json, || false)
+}
+
+pub(super) fn parse_authenticode_with_format_check(
+    json: &str,
+    unsupported_format: impl FnOnce() -> bool,
+) -> std::result::Result<AuthenticodeProbeOutput, String> {
     let val: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("无法解析 Authenticode JSON 输出: {e}"))?;
     let field = |k: &str| {
@@ -178,8 +185,30 @@ pub fn parse_authenticode_json(json: &str) -> std::result::Result<AuthenticodePr
             .trim()
             .to_string()
     };
+    let mut status = field("status");
+    // Windows PowerShell may report UnknownError for an unsupported file.
+    // Only a complete, signer-less response and the matching native status
+    // can establish a definitive rejection. Never use a localized message
+    // or a successful second check to promote an indeterminate result.
+    if status.eq_ignore_ascii_case("UnknownError")
+        && ["subject", "issuer", "thumbprint"]
+            .iter()
+            .all(|name| val.get(name).and_then(|v| v.as_str()) == Some(""))
+        && unsupported_format()
+    {
+        status = "NotSupportedFileFormat".into();
+    }
+    if status.is_empty()
+        || status.eq_ignore_ascii_case("UnknownError")
+        || (status.eq_ignore_ascii_case("Valid")
+            && ["subject", "issuer", "thumbprint"]
+                .iter()
+                .any(|key| field(key).is_empty()))
+    {
+        return Err("Authenticode 未返回完整的签名结论".into());
+    }
     Ok(AuthenticodeProbeOutput {
-        status: field("status"),
+        status,
         status_message: field("statusMessage"),
         subject: field("subject"),
         issuer: field("issuer"),
@@ -319,8 +348,7 @@ pub(super) fn powershell_executable() -> std::path::PathBuf {
 pub fn probe_windows_authenticode(
     path: &Path,
 ) -> std::result::Result<AuthenticodeProbeOutput, String> {
-    probe_windows_authenticode_with_timeout(path, std::time::Duration::from_secs(20))
-        .map_err(|err| err.to_string())
+    probe_authenticode(path, None).map_err(|err| err.to_string())
 }
 
 #[cfg(windows)]
@@ -328,11 +356,26 @@ pub fn probe_windows_authenticode_with_timeout(
     path: &Path,
     timeout: std::time::Duration,
 ) -> std::io::Result<AuthenticodeProbeOutput> {
-    use std::io::{Error, ErrorKind};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use tx_engine::{run_command_captured, ProcessCaptureConfig, ProcessCaptureError};
+    probe_authenticode(path, Some(timeout))
+}
 
+#[cfg(windows)]
+fn probe_authenticode(
+    path: &Path,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<AuthenticodeProbeOutput> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
+    use std::process::{Command, Stdio};
+    use tx_engine::ProcessCaptureConfig;
+
+    // Preserve the same on-disk input while waiting and across a full retry.
+    // Keep the handle read-only, never promote it to a mutation target.
+    let _input = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .map_err(|e| Error::new(e.kind(), "无法固定待校验文件，请检查文件是否正被替换"))?;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = build_windows_authenticode_ps_script(path);
     let mut cmd = Command::new(powershell_executable());
@@ -342,26 +385,25 @@ pub fn probe_windows_authenticode_with_timeout(
         .creation_flags(CREATE_NO_WINDOW);
 
     let cfg = ProcessCaptureConfig::default()
-        .with_total_timeout(timeout)
+        .with_total_timeout(timeout.unwrap_or(std::time::Duration::from_secs(20)))
         .with_max_bytes(256 * 1024, 256 * 1024);
-    let output = run_command_captured(&mut cmd, &cfg).map_err(|err| {
-        let kind = match err {
-            ProcessCaptureError::TimedOut { .. } | ProcessCaptureError::Stalled { .. } => {
-                ErrorKind::TimedOut
-            }
-            _ => ErrorKind::Other,
-        };
-        Error::new(
-            kind,
-            format!("执行 PowerShell Authenticode 校验失败：{err}"),
-        )
-    })?;
+    let output = if timeout.is_some() {
+        super::probe::capture_once(&mut cmd, &cfg)?
+    } else {
+        super::probe::capture(&mut cmd, &cfg)?
+    };
     if !output.success {
-        let stderr = output.stderr_text().trim().to_string();
-        return Err(Error::other(format!("Authenticode 校验命令失败：{stderr}")));
+        return Err(Error::other(format!(
+            "Authenticode 进程异常退出，退出码 {:?}",
+            output.exit_code
+        )));
     }
     let stdout = output.stdout_text().trim().to_string();
-    parse_authenticode_json(&stdout).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+    parse_authenticode_with_format_check(&stdout, || {
+        native_trust_status(path)
+            == Some(windows_sys::Win32::Foundation::TRUST_E_SUBJECT_FORM_UNKNOWN)
+    })
+    .map_err(|err| Error::new(ErrorKind::InvalidData, err))
 }
 
 #[cfg(windows)]
@@ -372,7 +414,7 @@ pub(super) fn verify_windows_authenticode(
 ) -> CodeSignatureStatus {
     match probe_windows_authenticode(path) {
         Ok(report) => evaluate_authenticode_report_with_root(&report, pin, Some(install_root)),
-        Err(err) => CodeSignatureStatus::VerificationFailed { reason: err },
+        Err(reason) => CodeSignatureStatus::VerificationUnavailable { reason },
     }
 }
 
@@ -381,6 +423,11 @@ pub(super) fn verify_windows_authenticode(
 /// inside `app.asar.unpacked/` without spawning PowerShell or blocking on online CRL/OCSP lookups.
 #[cfg(windows)]
 pub fn verify_windows_pe_wintrust(path: &Path) -> bool {
+    native_trust_status(path) == Some(0)
+}
+
+#[cfg(windows)]
+pub(super) fn native_trust_status(path: &Path) -> Option<i32> {
     use std::ffi::OsStr;
     use std::fs::File;
     use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
@@ -391,9 +438,7 @@ pub fn verify_windows_pe_wintrust(path: &Path) -> bool {
         WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
 
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
+    let file = File::open(path).ok()?;
     let display = path.to_string_lossy();
     let trimmed = display.strip_prefix(r"\\?\").unwrap_or(&display);
     let chosen: &OsStr = if trimmed.encode_utf16().count() < 260 {
@@ -438,5 +483,5 @@ pub fn verify_windows_pe_wintrust(path: &Path) -> bool {
             (&mut trust_data as *mut WINTRUST_DATA).cast(),
         );
     }
-    status == 0
+    Some(status)
 }

@@ -15,6 +15,10 @@ use electron_state::{
 struct ArcSignatureVerifier(Arc<dyn SignatureVerifier + Send + Sync>);
 
 impl SignatureVerifier for ArcSignatureVerifier {
+    fn requires_executable(&self) -> bool {
+        self.0.requires_executable()
+    }
+
     fn verify_installation(
         &self,
         install_root: &Path,

@@ -809,6 +809,245 @@ fn m22_m23_macos_app_bundles_sync_bplist_and_framework_digest_and_restore_byte_i
 }
 
 #[test]
+fn incomplete_signature_probe_is_retryable_and_cannot_create_a_local_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let target = build_claude_dual_asar_fixture(&base.join("Claude"));
+    let stock = snapshot_dir_sha256(&target.install_root, false).unwrap();
+    let state = SharedStateRoot::with_base_dir(base.join("state"));
+    let (_, dir) = state.install_dir_for(&target.install_root).unwrap();
+    let backups = state.backups_dir_for(&dir);
+    let coord = OperationCoordinator::new(
+        state,
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        workbench::default_flavor_id(),
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    let unavailable = StaticSig(CodeSignatureStatus::VerificationUnavailable {
+        reason: "fixture timeout".into(),
+    });
+    let read_error = coord.inspect_baseline(&target, &unavailable).unwrap_err();
+    assert_eq!(read_error.code, workbench::ErrorCode::PreconditionFailed);
+    assert!(read_error.message.starts_with("官方签名检查暂未完成"));
+    assert!(!base.join("state").exists());
+    let write_error = coord
+        .execute_guarded_versioned_backup(
+            "claude",
+            &target.primary_asar,
+            &unavailable,
+            &StaticProbe(vec![]),
+        )
+        .unwrap_err();
+    assert_eq!(write_error.code, workbench::ErrorCode::PreconditionFailed);
+    assert!(write_error.message.starts_with("官方签名检查暂未完成"));
+    assert!(!backups.exists());
+    assert_eq!(
+        snapshot_dir_sha256(&target.install_root, false).unwrap(),
+        stock
+    );
+}
+
+#[test]
+fn antigravity_pinned_host_missing_is_retryable_but_unpinned_fixture_remains_local() {
+    struct Pinned;
+    impl SignatureVerifier for Pinned {
+        fn requires_executable(&self) -> bool {
+            true
+        }
+        fn verify_installation(&self, _: &Path, exe: Option<&Path>) -> CodeSignatureStatus {
+            if exe.is_some_and(Path::is_file) {
+                CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "fixture".into(),
+                }
+            } else {
+                CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (target, exe) = build_antigravity_fixture(&base.join("Antigravity"));
+    let host = fs::read(&exe).unwrap();
+    fs::remove_file(&exe).unwrap();
+    let state = SharedStateRoot::with_base_dir(base.join("state"));
+    let (_, dir) = state.install_dir_for(&target.install_root).unwrap();
+    let backups = state.backups_dir_for(&dir);
+    let coord = OperationCoordinator::new(
+        state,
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        workbench::default_flavor_id(),
+    )
+    .with_signature_verifiers(
+        workbench::SignatureVerifierRegistry::conservative()
+            .with_verifier_override("antigravity", std::sync::Arc::new(Pinned)),
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    let verifier = coord.signature_verifier_for("antigravity");
+    let local = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    assert_eq!(
+        coord.inspect_baseline(&target, &local).unwrap().state,
+        electron_state::InstallBaselineState::RecordedLocalInitialBaseline
+    );
+    let error = coord
+        .inspect_baseline(&target, verifier.as_ref())
+        .unwrap_err();
+    assert!(error.message.starts_with("官方签名检查暂未完成"));
+    assert!(!base.join("state").exists());
+    let error = coord
+        .execute_guarded_versioned_backup(
+            "antigravity",
+            &target.primary_asar,
+            verifier.as_ref(),
+            &StaticProbe(vec![]),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+    assert!(!backups.exists());
+    fs::write(&exe, host).unwrap();
+    assert_eq!(
+        coord
+            .inspect_baseline(&target, verifier.as_ref())
+            .unwrap()
+            .state,
+        electron_state::InstallBaselineState::VerifiedOfficialBaseline
+    );
+}
+
+#[test]
+fn antigravity_archive_matrix_preserves_verified_provenance_without_backing_up_the_exe() {
+    struct ExeVerifier(PathBuf);
+    impl SignatureVerifier for ExeVerifier {
+        fn verify_installation(&self, _: &Path, exe: Option<&Path>) -> CodeSignatureStatus {
+            if exe.and_then(|path| path.canonicalize().ok()).as_ref() == Some(&self.0) {
+                CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "Fixture".into(),
+                }
+            } else {
+                CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (target, exe) = build_antigravity_fixture(&base.join("Antigravity"));
+    let stock = snapshot_dir_sha256(&target.install_root, false).unwrap();
+    let verifier = ExeVerifier(exe.canonicalize().unwrap());
+    let probe = StaticProbe(vec![]);
+    let state = SharedStateRoot::with_base_dir(base.join("state"));
+    let (_, dir) = state.install_dir_for(&target.install_root).unwrap();
+    let backups = state.backups_dir_for(&dir);
+    let coord = OperationCoordinator::new(
+        state,
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        workbench::default_flavor_id(),
+    );
+    coord
+        .path_guard
+        .set_detected_installations(vec![target.clone()])
+        .unwrap();
+    let original_host = fs::read(&exe).unwrap();
+    assert_eq!(
+        coord.inspect_baseline(&target, &verifier).unwrap().state,
+        electron_state::InstallBaselineState::VerifiedOfficialBaseline
+    );
+    let mut spec = asar_core::AsarPatchSpec::for_archive(
+        &asar_core::open_header(&target.primary_asar).unwrap(),
+    );
+    spec.replace(
+        "menu.js",
+        b"module.exports = { app: 'Fixture' };\n".to_vec(),
+    );
+    // Verify the planning and commit decisions independently. A previously
+    // verified host cannot carry the second check across a probe outage.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct LaterTimeout(AtomicUsize);
+    impl SignatureVerifier for LaterTimeout {
+        fn verify_installation(&self, _: &Path, exe: Option<&Path>) -> CodeSignatureStatus {
+            assert!(exe.is_some_and(Path::is_file));
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                CodeSignatureStatus::VerifiedOfficial {
+                    publisher: "fixture".into(),
+                }
+            } else {
+                CodeSignatureStatus::VerificationUnavailable {
+                    reason: "fixture timeout".into(),
+                }
+            }
+        }
+    }
+    let interrupted = LaterTimeout(AtomicUsize::new(0));
+    let tx = "ag-matrix-second-check";
+    let error = coord
+        .execute_guarded_archives(
+            &target,
+            &spec,
+            None,
+            &[],
+            tx,
+            "fixture",
+            &interrupted,
+            &probe,
+        )
+        .unwrap_err();
+    assert_eq!(interrupted.0.load(Ordering::SeqCst), 2);
+    assert_eq!(error.code, workbench::ErrorCode::PreconditionFailed);
+    assert!(error.message.starts_with("官方签名检查暂未完成"));
+    assert!(electron_state::load_active_backup(&backups)
+        .unwrap()
+        .is_none());
+    assert!(!backups.exists());
+    assert!(tx_engine::existing_journal_dir(&dir, tx).unwrap().is_none());
+    assert_eq!(
+        snapshot_dir_sha256(&target.install_root, false).unwrap(),
+        stock
+    );
+    let patch = coord
+        .execute_guarded_archives(
+            &target,
+            &spec,
+            None,
+            &[],
+            "ag-matrix",
+            "fixture",
+            &verifier,
+            &probe,
+        )
+        .unwrap();
+    let backup = electron_state::load_active_backup(&backups)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backup.baseline_provenance,
+        electron_state::BaselineProvenance::VerifiedOfficialBaseline
+    );
+    assert_eq!(patch.baseline_provenance, backup.baseline_provenance);
+    assert_eq!(patch.backup_id, backup.backup_id);
+    assert!(matches!(
+        backup.signature_status,
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+    assert_eq!(backup.files.len(), 1);
+    assert_eq!(backup.files[0].role, "primary_asar");
+    assert_eq!(fs::read(&exe).unwrap(), original_host);
+    coord
+        .execute_guarded_restore(&target, &[], "ag-matrix-restore", &verifier, &probe)
+        .unwrap();
+    assert_eq!(
+        snapshot_dir_sha256(&target.install_root, false).unwrap(),
+        stock
+    );
+}
+
+#[test]
 fn m23_antigravity_passes_read_only_exe_to_signature_verifier_without_mutating_binary() {
     use std::sync::{Arc, Mutex};
 

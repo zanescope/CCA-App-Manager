@@ -502,9 +502,9 @@ impl OperationCoordinator {
                 app_version = ver;
             }
             let verifier = self.signature_verifier_for("claude");
-            if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } =
-                verifier.verify_store_package_provenance(&canonical_source, "Claude")
-            {
+            let status = verifier.verify_store_package_provenance(&canonical_source, "Claude");
+            status.require_completed()?;
+            if let electron_state::CodeSignatureStatus::VerifiedOfficial { publisher } = status {
                 store_provenance_verified = true;
                 let bm_path = canonical_source.join("AppxBlockMap.xml");
                 if bm_path.is_file() && !is_symlink_or_reparse(&bm_path)? {

@@ -3021,3 +3021,84 @@ fn chain_reinstall_replays_only_finalized_outputs_across_wal_interruptions() {
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn a_busy_publisher_probe_is_deferred_and_the_next_pass_can_restore() {
+    struct Interrupted;
+    impl SignatureVerifier for Interrupted {
+        fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+            CodeSignatureStatus::VerificationUnavailable {
+                reason: "private transient diagnostic".into(),
+            }
+        }
+    }
+    let mut f = Fixture::new();
+    f.localize();
+    f.upgrade("2.45.0");
+    let original = f.coord.signature_verifiers.clone();
+    f.coord.signature_verifiers = original
+        .clone()
+        .with_verifier_override("antigravity", Arc::new(Interrupted));
+    let scan = rescan(&f);
+    let run = Run {
+        coordinator: &f.coord,
+        process: &Processes(false),
+        plugins: &Host(&f.coord),
+        feed: &f.feed,
+        settings: Settings::default(),
+    };
+    let before = asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap();
+    let (reports, changed) = f.state.inspect(&run, &scan);
+    let ag = reports.iter().find(|r| r.app == "antigravity").unwrap();
+    assert!(!changed);
+    assert_eq!(ag.localization, "deferred", "{ag:?}");
+    let notice = ag.message.as_deref().unwrap();
+    assert!(notice.contains("签名检查暂未完成") && notice.contains("重试"));
+    assert!(!notice.contains("private"));
+    assert_eq!(
+        asar_core::fixture::snapshot_dir_sha256(f._temp.path(), false).unwrap(),
+        before
+    );
+    f.coord.signature_verifiers = original;
+    assert!(f.inspect("2.45.0", false).0);
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_authorization_cannot_start_a_second_mutation_on_the_same_pass() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct InterruptWhileLocked(AtomicUsize);
+    impl SignatureVerifier for InterruptWhileLocked {
+        fn verify_installation(&self, root: &Path, exe: Option<&Path>) -> CodeSignatureStatus {
+            // The first two checks cover the probe and the decision to apply.
+            if self.0.fetch_add(1, Ordering::SeqCst) == 2 {
+                return CodeSignatureStatus::VerificationUnavailable {
+                    reason: "synthetic interruption".into(),
+                };
+            }
+            Signed.verify_installation(root, exe)
+        }
+    }
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    f.upgrade("2.45.0");
+    f.coord.signature_verifiers = f.coord.signature_verifiers.clone().with_verifier_override(
+        "antigravity",
+        Arc::new(InterruptWhileLocked(AtomicUsize::new(0))),
+    );
+    let (changed, status) = f.inspect("2.45.0", false);
+    assert!(!changed, "{status:?}");
+    assert_eq!(status.localization, "deferred");
+    assert_eq!(status.plugin, "deferred");
+    assert_eq!(
+        fs::read(&f.target.primary_asar).unwrap(),
+        fixture::antigravity_asar("2.45.0")
+    );
+    assert!(f.inspect("2.45.0", false).0);
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true)
+    );
+}

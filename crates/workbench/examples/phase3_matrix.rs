@@ -3,6 +3,7 @@
 //! One <name>.result.json per release (app, version, path, asar, and
 //! webview.asar / ion-dist.asar digests). All writes go to a fresh copy.
 use asar_core::{file_sha256_hex, memory_replacement, open_header, AsarOverlay, AsarPatchSpec};
+use electron_state::{BaselineProvenance, CodeSignatureStatus, InstallBaselineState};
 use i18n_pack::{builtin_pack, PackLocale, TargetApp};
 use serde_json::{json, Value};
 use std::{
@@ -191,7 +192,16 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
     )
     .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
     let verifier = coord.signature_verifier_for(app.as_str());
-    let baseline = coord.inspect_baseline(&target, verifier.as_ref())?;
+    let started = std::time::Instant::now();
+    let baseline = coord
+        .inspect_baseline(&target, verifier.as_ref())
+        .map_err(|error| {
+            format!(
+                "{} {version} baseline after {}ms: {error}",
+                app.as_str(),
+                started.elapsed().as_millis()
+            )
+        })?;
     eprintln!(
         "checking {} {} {:?} {}",
         app.as_str(),
@@ -199,6 +209,22 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
         baseline.state,
         baseline.detail
     );
+    if baseline.state != InstallBaselineState::VerifiedOfficialBaseline
+        || !matches!(
+            baseline.signature_status,
+            CodeSignatureStatus::VerifiedOfficial { .. }
+        )
+    {
+        return Err(format!(
+            "{} {version} requires an official baseline, got {:?} after {}ms",
+            app.as_str(),
+            baseline.signature_status,
+            started.elapsed().as_millis()
+        )
+        .into());
+    }
+    let (root_id, state) = coord.shared_state.install_dir_for(&target.install_root)?;
+    let backups = coord.shared_state.backups_dir_for(&state);
     for locale in [PackLocale::ZhCn, PackLocale::ZhTw, PackLocale::ZhHk] {
         let (spec, secondary) = project(&target, app, locale)?;
         let content = spec.replacements.len() + spec.insertions.len();
@@ -213,7 +239,7 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
             let view = AsarOverlay::new(open_header(path)?).apply(layer.clone())?;
             projections.push((path, layer, view.view().header_sha256()));
         }
-        coord.execute_guarded_archives(
+        let patch = coord.execute_guarded_archives(
             &target,
             &spec,
             secondary.as_ref(),
@@ -223,6 +249,27 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
             verifier.as_ref(),
             &Isolated,
         )?;
+        assert_eq!(
+            patch.baseline_state_before,
+            InstallBaselineState::VerifiedOfficialBaseline
+        );
+        assert_eq!(
+            patch.baseline_provenance,
+            BaselineProvenance::VerifiedOfficialBaseline
+        );
+        let stored =
+            electron_state::load_active_backup(&backups)?.ok_or("missing committed backup")?;
+        assert_eq!(stored.schema_version, 1);
+        assert_eq!(stored.root_id, root_id);
+        assert_eq!(stored.app, app.as_str());
+        assert_eq!(stored.app_version, version);
+        assert_eq!(stored.backup_id, patch.backup_id);
+        assert!(!stored.archived);
+        assert_eq!(stored.baseline_provenance, patch.baseline_provenance);
+        assert_eq!(stored.signature_status, baseline.signature_status);
+        if app == TargetApp::Antigravity {
+            assert!(stored.files.iter().all(|f| f.role != "exe"));
+        }
         for (path, layer, header) in projections {
             let archive = open_header(path)?;
             assert_eq!(archive.header_sha256(), header);
@@ -270,7 +317,7 @@ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
         );
         println!(
             "{}",
-            json!({"app":app.as_str(),"version":version,"locale":locale.as_str(),"entries":content,"header":projected,"restored":record["asar"],"exe":hashes[0].1})
+            json!({"app":app.as_str(),"version":version,"locale":locale.as_str(),"entries":content,"backup":stored.baseline_provenance,"schema":stored.schema_version,"header":projected,"restored":record["asar"],"exe":hashes[0].1})
         );
     }
     Ok(())

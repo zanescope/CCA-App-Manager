@@ -30,6 +30,9 @@ pub enum ErrorCode {
 pub struct WorkbenchError {
     pub code: ErrorCode,
     pub message: String,
+    // A failed planning precondition may allow a second layer to proceed.
+    // An unfinished signature check must end the entire recovery pass.
+    pub(crate) signature_pending: bool,
 }
 
 impl WorkbenchError {
@@ -37,6 +40,22 @@ impl WorkbenchError {
         Self {
             code,
             message: message.into(),
+            signature_pending: false,
+        }
+    }
+    pub(crate) fn from_state(e: &electron_state::InstallStateError, message: String) -> Self {
+        use electron_state::InstallStateError;
+        let signature_pending = match e {
+            InstallStateError::SignatureUnavailable(_) => true,
+            InstallStateError::CommitGate(inner) => inner
+                .downcast_ref::<Self>()
+                .is_some_and(|error| error.signature_pending),
+            _ => false,
+        };
+        Self {
+            code: state_code(e),
+            message,
+            signature_pending,
         }
     }
     pub fn context(mut self, detail: impl fmt::Display) -> Self {
@@ -214,6 +233,7 @@ pub(crate) fn state_code(e: &electron_state::InstallStateError) -> ErrorCode {
             .map(|e| e.code)
             .unwrap_or(ErrorCode::Unknown),
         SignatureFailed(_) => ErrorCode::SignatureFailed,
+        SignatureUnavailable(_) => ErrorCode::PreconditionFailed,
         UnsafePath(_) => ErrorCode::UnsafePath,
         TargetLocked { .. } => ErrorCode::OperationBusy,
         UnresolvedTransaction { .. } | RecoveryBlockedExternalChange(_) => {
@@ -238,7 +258,7 @@ pub(crate) fn state_code(e: &electron_state::InstallStateError) -> ErrorCode {
 }
 impl From<electron_state::InstallStateError> for WorkbenchError {
     fn from(e: electron_state::InstallStateError) -> Self {
-        Self::new(state_code(&e), e.to_string())
+        Self::from_state(&e, e.to_string())
     }
 }
 impl From<asar_core::AsarError> for WorkbenchError {

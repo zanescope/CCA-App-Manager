@@ -98,7 +98,7 @@ Antigravity App 通过原生 Plugins 加载定制构建配置的 HTTPS MCP Apps 
 
 | 模块 | 当前边界 | 后续验收目标 |
 |---|---|---|
-| [electron-state/src/platform_signature.rs](../crates/engines/electron-state/src/platform_signature.rs) | 桌面生产入口默认启用 `SignatureVerifierRegistry::production()`：Codex 已接入 Windows Authenticode（兼容商店 MSIX 包发布者与官方 `OpenAI OpCo, LLC` PE 签名及产品身份防混判）与 macOS `codesign`/`spctl`；Claude 与 Antigravity 在 M4 真机取证前保持保守未验证。 | 在 M4 真机采集并核验 Claude / Antigravity 官方证书与 macOS 公证链后补齐默认生产锚点。 |
+| [electron-state/src/platform_signature.rs](../crates/engines/electron-state/src/platform_signature.rs) | Codex、Claude 和 Antigravity 的 Windows 主程序共用 Authenticode 探针，按客户端分别校验发布者和产品。macOS 使用封印、应用标识、Team ID 和 Gatekeeper。验证器暂时不可用时推迟新写入，不据此建立本机基线。 | 见[并发验签复核](acceptance/signature-verification-2026-12-29.md)与[实机交接](acceptance/macos-handoff-2026-12-18.md)。Linux 没有等价的官方桌面签名验证器。 |
 | [engines/verifier](../crates/engines/verifier) | L0 执行模型列表与响应结构核验。L1–L3 复用地址校验和 DNS 固定，生成请求禁用重定向与自动重试。 | 套件 D 覆盖三协议传输、计量、长上下文、统计结论、预算与取消边界。 |
 | [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
 | `engines/connections` | 已接入工作台、Tauri IPC、Tab 3、构建期端点策略及受限深链导入。 | 构建期品牌与可选静态入口已接入；余额与密钥核验已接入，宿主原生位置验收见 [M3A 路线图](roadmap.md)。 |

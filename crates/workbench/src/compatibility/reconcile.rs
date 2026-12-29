@@ -323,6 +323,8 @@ pub(super) struct RunState {
     retry: HashMap<TargetApp, (String, Instant)>,
 }
 
+const SIGNATURE_PENDING: &str = "官方签名检查暂未完成，已暂停自动恢复。请稍后重试。";
+
 impl RunState {
     pub(super) fn review_expiry(
         &mut self,
@@ -379,6 +381,14 @@ impl RunState {
             } else if let Some(asar) = client.path {
                 match self.check_client(run, &client, Path::new(asar), &mut status) {
                     Ok(written) => changed |= written,
+                    Err(error) if error.signature_pending => {
+                        status.match_kind = "unknown".into();
+                        status.defer(
+                            true,
+                            cfg!(windows) && run.plugins.enabled(client.app),
+                            SIGNATURE_PENDING,
+                        );
+                    }
                     Err(_) => {
                         status.match_kind = "unknown".into();
                         status.explain("无法安全识别当前安装或本地记录，请重新扫描。");
@@ -954,6 +964,10 @@ impl RunState {
                         }
                     }
                 }
+                Err(error) if error.signature_pending => {
+                    status.defer(true, plugin, SIGNATURE_PENDING);
+                    return Ok(false);
+                }
                 Err(error) => {
                     retry = true;
                     if error.message == language::UNAVAILABLE {
@@ -1011,6 +1025,10 @@ impl RunState {
                     status.plugin = "restored".into();
                     status.plugin_revision = policy.revision;
                     changed = true;
+                }
+                Err(error) if error.signature_pending => {
+                    status.defer(false, true, SIGNATURE_PENDING);
+                    return Ok(changed);
                 }
                 Err(error) => {
                     status.plugin = failed_state(&error).into();

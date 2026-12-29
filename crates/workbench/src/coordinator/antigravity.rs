@@ -74,6 +74,7 @@ use fs_guard::is_symlink_or_reparse;
 pub(super) struct ReadOnlyExeFallbackVerifier<'a> {
     inner: &'a dyn SignatureVerifier,
     read_only_exe: Option<PathBuf>,
+    host_required: bool,
 }
 
 impl<'a> ReadOnlyExeFallbackVerifier<'a> {
@@ -81,7 +82,7 @@ impl<'a> ReadOnlyExeFallbackVerifier<'a> {
         target: &InstallTargetFiles,
         inner: &'a dyn SignatureVerifier,
     ) -> Self {
-        let read_only_exe = if target.app == "antigravity" && target.exe_path.is_none() {
+        let read_only_exe = if target.app == "antigravity" {
             discover_antigravity_read_only_exe(target)
         } else {
             None
@@ -89,18 +90,31 @@ impl<'a> ReadOnlyExeFallbackVerifier<'a> {
         Self {
             inner,
             read_only_exe,
+            host_required: target.app == "antigravity" && inner.requires_executable(),
         }
     }
 }
 
 impl SignatureVerifier for ReadOnlyExeFallbackVerifier<'_> {
+    fn requires_executable(&self) -> bool {
+        self.inner.requires_executable()
+    }
+
     fn verify_installation(
         &self,
         install_root: &Path,
         exe_path: Option<&Path>,
     ) -> electron_state::CodeSignatureStatus {
-        self.inner
-            .verify_installation(install_root, exe_path.or(self.read_only_exe.as_deref()))
+        let host = exe_path.or(self.read_only_exe.as_deref());
+        if self.host_required
+            && host
+                .is_none_or(|path| !path.is_file() || is_symlink_or_reparse(path).unwrap_or(true))
+        {
+            return electron_state::CodeSignatureStatus::VerificationUnavailable {
+                reason: "未能读取 Antigravity 主程序".into(),
+            };
+        }
+        self.inner.verify_installation(install_root, host)
     }
 
     fn verify_store_package_provenance(
@@ -110,6 +124,15 @@ impl SignatureVerifier for ReadOnlyExeFallbackVerifier<'_> {
     ) -> electron_state::CodeSignatureStatus {
         self.inner
             .verify_store_package_provenance(package_root, expected_package_name)
+    }
+
+    fn verify_extracted_msix_provenance(
+        &self,
+        package_root: &Path,
+        expected_package_name: &str,
+    ) -> electron_state::CodeSignatureStatus {
+        self.inner
+            .verify_extracted_msix_provenance(package_root, expected_package_name)
     }
 
     fn discover_store_package_roots(&self, expected_package_name: &str) -> Vec<PathBuf> {

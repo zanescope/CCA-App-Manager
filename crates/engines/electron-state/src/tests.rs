@@ -517,6 +517,194 @@ fn suite_c_lock_inner_reread_prevents_rolling_back_completed_commit() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn store_probe_unavailable_blocks_only_unpacked_files_requiring_package_evidence() {
+    struct StoreUnavailable;
+    impl SignatureVerifier for StoreUnavailable {
+        fn verify_installation(&self, _: &Path, _: Option<&Path>) -> CodeSignatureStatus {
+            CodeSignatureStatus::VerifiedOfficial {
+                publisher: "fixture".into(),
+            }
+        }
+        fn verify_store_package_provenance(&self, _: &Path, _: &str) -> CodeSignatureStatus {
+            CodeSignatureStatus::VerificationUnavailable {
+                reason: "store probe timeout".into(),
+            }
+        }
+    }
+    let base = std::env::temp_dir().join(tx_engine::next_tx_id("store-signature-probe"));
+    let app = base.join("app");
+    let backups = base.join("state/backups");
+    let target = setup_synthetic_app(&app, "1.0.0", "const x = 'stock';", b"MZ01");
+    let binary = app.join("resources/app.asar.unpacked/native/addon.node");
+    fs::write(app.join("AppxBlockMap.xml"), "<BlockMap/>").unwrap();
+    for product in ["OpenAI.Codex", "Claude"] {
+        fs::write(
+            app.join("AppxManifest.xml"),
+            format!(r#"<Package><Identity Name="{product}"/></Package>"#),
+        )
+        .unwrap();
+        fs::write(&binary, b"MZ01").unwrap();
+        assert_eq!(
+            classify_install_baseline(&target, &backups, &StoreUnavailable)
+                .unwrap()
+                .state,
+            InstallBaselineState::VerifiedOfficialBaseline
+        );
+        fs::write(&binary, b"MZ01resigned").unwrap();
+        assert!(matches!(
+            classify_install_baseline(&target, &backups, &StoreUnavailable),
+            Err(InstallStateError::SignatureUnavailable(_))
+        ));
+        assert_eq!(
+            classify_install_baseline(&target, &backups, &ConservativeDefaultSignatureVerifier)
+                .unwrap()
+                .state,
+            InstallBaselineState::UpgradeIncomplete
+        );
+        fs::remove_file(&binary).unwrap();
+        assert_eq!(
+            classify_install_baseline(&target, &backups, &StoreUnavailable)
+                .unwrap()
+                .state,
+            InstallBaselineState::UpgradeIncomplete
+        );
+    }
+    assert!(!base.join("state").exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn interrupted_signature_probe_never_persists_or_replaces_a_baseline_but_keeps_exact_restore() {
+    let base = std::env::temp_dir().join(tx_engine::next_tx_id("signature-probe"));
+    let app = base.join("app");
+    let target = setup_synthetic_app(&app, "1.0.0", "const x = 'stock';", &[1, 2]);
+    let shared = SharedStateRoot::with_base_dir(base.join("state"));
+    let lock = shared
+        .try_acquire_lock(&app, "fixture", "sig-test", "localize")
+        .unwrap();
+    let backups = lock.backups_dir();
+    let audit = TestAuditSink::default();
+    let official = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "fixture".into(),
+    });
+    let unavailable = MockSigVerifier(CodeSignatureStatus::VerificationUnavailable {
+        reason: "probe timeout".into(),
+    });
+    let rejected = MockSigVerifier(CodeSignatureStatus::VerificationFailed {
+        reason: "invalid signature".into(),
+    });
+    assert!(serde_json::to_vec(&unavailable.0).is_err());
+    assert_eq!(
+        classify_install_baseline(&target, &backups, &rejected)
+            .unwrap()
+            .state,
+        InstallBaselineState::RecordedLocalInitialBaseline
+    );
+    let stock = snapshot_dir_sha256(&app, false).unwrap();
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"const x = 'changed';".to_vec());
+    let patch = |id: &str, verifier: &dyn SignatureVerifier| {
+        execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            id,
+            "fixture",
+            "test",
+            verifier,
+            &audit,
+        )
+    };
+    assert!(matches!(
+        patch("sig-incomplete", &unavailable),
+        Err(InstallStateError::SignatureUnavailable(_))
+    ));
+    assert_eq!(snapshot_dir_sha256(&app, false).unwrap(), stock);
+    assert!(load_active_backup(&backups).unwrap().is_none());
+    assert!(audit.records().is_empty());
+    let mut initial = classify_install_baseline(&target, &backups, &official).unwrap();
+    initial.signature_status = unavailable.0.clone();
+    assert!(matches!(
+        create_versioned_backup_set(
+            &lock,
+            &target,
+            &initial,
+            BaselineProvenance::VerifiedOfficialBaseline,
+            "unavailable",
+            false
+        ),
+        Err(InstallStateError::SignatureUnavailable(_))
+    ));
+    assert!(!backups.join("unavailable").exists());
+
+    let result = patch("sig-retry", &official).unwrap();
+    assert_eq!(
+        result.baseline_provenance,
+        BaselineProvenance::VerifiedOfficialBaseline
+    );
+    assert_eq!(
+        classify_install_baseline(&target, &backups, &rejected)
+            .unwrap()
+            .state,
+        InstallBaselineState::PatchedByCca
+    );
+    assert!(matches!(
+        patch("sig-patched", &unavailable),
+        Err(InstallStateError::SignatureUnavailable(_))
+    ));
+    execute_versioned_restore(
+        &lock,
+        &target,
+        &[],
+        "sig-restore",
+        "fixture",
+        &unavailable,
+        &audit,
+    )
+    .unwrap();
+    assert_eq!(snapshot_dir_sha256(&app, false).unwrap(), stock);
+    let before = load_active_backup(&backups).unwrap().unwrap();
+    assert_eq!(before.backup_id, result.backup_id);
+    assert_eq!(before.schema_version, 1);
+    assert!(matches!(
+        patch("sig-stock", &unavailable),
+        Err(InstallStateError::SignatureUnavailable(_))
+    ));
+    assert_eq!(snapshot_dir_sha256(&app, false).unwrap(), stock);
+
+    for version in ["1.0.0", "2.0.0"] {
+        setup_synthetic_app(&app, version, "const x = 'replacement';", &[3, 4]);
+        let replacement = snapshot_dir_sha256(&app, false).unwrap();
+        assert!(matches!(
+            accept_unverified_version_as_local_baseline(&lock, &target, &unavailable, "denied"),
+            Err(InstallStateError::SignatureUnavailable(_))
+        ));
+        assert!(execute_versioned_restore(
+            &lock,
+            &target,
+            &[],
+            "sig-unrelated",
+            "fixture",
+            &unavailable,
+            &audit
+        )
+        .is_err());
+        assert_eq!(snapshot_dir_sha256(&app, false).unwrap(), replacement);
+        assert_eq!(load_active_backup(&backups).unwrap().unwrap(), before);
+    }
+    assert_eq!(
+        classify_install_baseline(&target, &backups, &official)
+            .unwrap()
+            .state,
+        InstallBaselineState::VerifiedUpstreamUpgrade
+    );
+    drop(lock);
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// Suite C-5: 7-state baseline classification including:
 /// - Unsigned local install: Local baseline -> localize -> restore -> STILL RecordedLocalInitialBaseline -> re-localize!
 /// - Signed official install upgraded with FAILED signature -> UnverifiedVersionChange (retains old BackupSet!),
