@@ -1052,6 +1052,21 @@ fn preparing_journal_precedes_preimages_and_orphan_tx_dir_blocks_new_writes() {
             InstallStateError::UnresolvedTransaction { .. }
         ));
 
+        // An unreadable record must never be mistaken for a missing one.
+        let orphan_log = orphan_pre.parent().unwrap().join("tx-journal.json");
+        let evidence = b"{incomplete";
+        fs::write(&orphan_log, evidence).unwrap();
+        assert!(
+            resolve_blocked_journal_manually_under_lock(&lock, "orphan-dir", "unsafe", &audit)
+                .is_err()
+        );
+        assert_eq!(fs::read(&orphan_log).unwrap(), evidence);
+        assert_eq!(
+            fs::read(orphan_pre.join("00_primary_asar.pre")).unwrap(),
+            b"orphan-data"
+        );
+        fs::remove_file(&orphan_log).unwrap();
+
         let resolved = resolve_blocked_journal_manually_under_lock(
             &lock,
             "orphan-dir",

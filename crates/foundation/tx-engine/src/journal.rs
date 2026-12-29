@@ -609,12 +609,14 @@ pub fn load_journal_under_lock(lock: &TargetLockGuard, id: &str) -> Result<TxJou
     read_journal_under_lock(lock, id, true)
 }
 
-// Discovery can describe an unreadable journal as blocked. A manual
-// decision must operate on a complete persisted record, never that placeholder.
+// Only discovery may describe malformed bytes as a blocked record.
+// A genuinely missing log in a validated live transaction directory has
+// no bytes to overwrite. A manual resolution may retire that orphan, with
+// no live file entries. Archived records must always be complete.
 fn read_journal_under_lock(
     lock: &TargetLockGuard,
     id: &str,
-    describe_orphans: bool,
+    describe_malformed: bool,
 ) -> Result<TxJournal> {
     validate_id(id)?;
     let dir = existing_journal_dir(lock.install_state_dir(), id)?
@@ -624,7 +626,7 @@ fn read_journal_under_lock(
     validate_state_path(lock, &path)?;
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if describe_orphans && !archived && e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if !archived && e.kind() == std::io::ErrorKind::NotFound && dir.is_dir() => {
             return Ok(build_orphan_blocked_journal(
                 &dir,
                 lock.root_id(),
@@ -635,7 +637,7 @@ fn read_journal_under_lock(
     };
     let journal: TxJournal = match serde_json::from_slice(&bytes) {
         Ok(journal) => journal,
-        Err(e) if archived || !describe_orphans => return Err(e.into()),
+        Err(e) if archived || !describe_malformed => return Err(e.into()),
         Err(e) => {
             return Ok(build_orphan_blocked_journal(
                 &dir,
