@@ -276,7 +276,7 @@ impl OperationCoordinator {
         let installed = installed_sidebar_info(&target.primary_asar, webview.as_deref())?;
         let legacy = installed
             .as_ref()
-            .is_some_and(|info| info.schema_version < 3);
+            .is_some_and(|info| info.requires_stock_restore);
         // Old markers have no reversible injection boundaries. Authenticate
         // both backed-up roles before even offering an upgrade or removal.
         let mut basis = None;
@@ -585,6 +585,13 @@ mod tests {
         executable: &str,
         legacy: bool,
     ) -> (tempfile::TempDir, OperationCoordinator, InstallTargetFiles) {
+        setup_with_marker(executable, legacy.then_some(r#"{"schemaVersion":1}"#))
+    }
+
+    fn setup_with_marker(
+        executable: &str,
+        marker: Option<&str>,
+    ) -> (tempfile::TempDir, OperationCoordinator, InstallTargetFiles) {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let root = base.join("portable");
@@ -601,11 +608,8 @@ mod tests {
                 r#"this.appServerConnectionRegistry.addConnection("local",R);"#,
             )
             .add_text(".vite/build/preload.js", "module.exports={};");
-        if legacy {
-            fixture.add_text(
-                ".vite/build/cca-account-portal-install-v1.json",
-                r#"{"schemaVersion":1}"#,
-            );
+        if let Some(marker) = marker {
+            fixture.add_text(".vite/build/cca-account-portal-install-v1.json", marker);
             fixture.add_text(".vite/build/cca-account-portal.cjs", "module.exports={};");
         }
         let (bytes, header) = fixture.build_bytes().unwrap();
@@ -717,6 +721,68 @@ mod tests {
                 .schema_version,
             1
         );
+        let before = asar_core::file_sha256_hex(&target.primary_asar).unwrap();
+        let policy = AccountSidebarPolicy::fixture(45231).unwrap();
+        for action in [
+            CodexAccountSidebarAction::Install,
+            CodexAccountSidebarAction::Remove,
+        ] {
+            assert!(coord
+                .preview_codex_account_sidebar(&target.primary_asar, action, Some(&policy))
+                .is_err());
+        }
+        assert_eq!(
+            asar_core::file_sha256_hex(&target.primary_asar).unwrap(),
+            before
+        );
+        assert!(!coord.audit_store.log_path().exists());
+    }
+
+    #[test]
+    fn incomplete_marker_cannot_enter_stock_view_or_authorize_preview() {
+        const INCOMPLETE: &str = r#"{"schemaVersion":1,"version":"26.1123.13983.0"}"#;
+        struct Offline;
+        impl ProcessProbe for Offline {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+        impl SignatureVerifier for Offline {
+            fn verify_installation(
+                &self,
+                _: &Path,
+                _: Option<&Path>,
+            ) -> electron_state::CodeSignatureStatus {
+                electron_state::CodeSignatureStatus::UnsignedOrUnverified
+            }
+        }
+        for malformed in [false, true] {
+            let (_root, coord, target) =
+                setup_with_marker("ChatGPT.exe", malformed.then_some(INCOMPLETE));
+            let original = fs::read(&target.primary_asar).unwrap();
+            let session = coord
+                .begin_mutation(
+                    &target,
+                    InstallMutation::Localize(TargetApp::Codex),
+                    "verify-marker-stock",
+                    [],
+                    &Offline,
+                    &Offline,
+                )
+                .unwrap();
+            let result = ClientDriver::open(&coord, &session, &Offline);
+            if malformed {
+                assert!(result.is_err());
+            } else {
+                assert!(result.is_ok());
+            }
+            assert_eq!(fs::read(&target.primary_asar).unwrap(), original);
+            assert!(load_active_backup(&session.locks.install.backups_dir())
+                .unwrap()
+                .is_none());
+        }
+        let (_root, coord, target) = setup_with_marker("ChatGPT.exe", Some(INCOMPLETE));
+        assert!(installed_sidebar_info(&target.primary_asar, None).is_err());
         let before = asar_core::file_sha256_hex(&target.primary_asar).unwrap();
         let policy = AccountSidebarPolicy::fixture(45231).unwrap();
         for action in [

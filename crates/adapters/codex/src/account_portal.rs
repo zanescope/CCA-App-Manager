@@ -521,6 +521,7 @@ pub struct ResolvedSidebarLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledSidebarInfo {
     pub schema_version: u8,
+    pub requires_stock_restore: bool,
     pub version: String,
     pub main_chunk: Option<String>,
 }
@@ -537,44 +538,75 @@ struct InstallMarker {
     removed: Option<bool>,
 }
 
+/// Original v1 had no reversible hooks. The current v1 carries the same
+/// explicit binding as v3. Keep the on-disk version for diagnostics and
+/// classify the shape before resolving any implicit legacy chunk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkerKind {
+    Fixed,
+    Reversible,
+    Removed,
+}
+
+impl InstallMarker {
+    fn kind(&self) -> Result<MarkerKind, SidebarError> {
+        match (
+            self.schema_version,
+            self.version.as_deref(),
+            self.main_chunk.as_deref(),
+            self.removed == Some(true),
+        ) {
+            (1 | 3, None, None, true) => Ok(MarkerKind::Removed),
+            (1, None, None, false) => Ok(MarkerKind::Fixed),
+            (2, Some(version), None, false) if !version.trim().is_empty() => Ok(MarkerKind::Fixed),
+            (1 | 3, Some(version), Some(chunk), false)
+                if !version.trim().is_empty() && !chunk.trim().is_empty() =>
+            {
+                Ok(MarkerKind::Reversible)
+            }
+            _ => Err(SidebarError::InvalidLayout),
+        }
+    }
+
+    fn fixed_build(&self, webview: Option<&str>) -> Result<&'static SidebarBuild, SidebarError> {
+        if self.kind()? != MarkerKind::Fixed {
+            return Err(SidebarError::InvalidLayout);
+        }
+        let version = self.version.as_deref().unwrap_or(LEGACY_VERSION);
+        BUILDS
+            .iter()
+            .find(|build| build.version == version && build.webview_sha256 == webview)
+            .ok_or(SidebarError::UnsupportedBuild)
+    }
+}
+
 fn read_install_marker(parsed: &ParsedAsar) -> Result<Option<InstallMarker>, SidebarError> {
     let Some(marker) = parsed.entry(MARKER) else {
         return Ok(None);
     };
-    if parsed.entry(MODULE).is_none() {
-        return Ok(None);
-    }
-    if marker.size > 512 || marker.unpacked || marker.is_symlink {
+    if parsed.entry(MODULE).is_none() || marker.size > 512 || marker.unpacked || marker.is_symlink {
         return Err(SidebarError::InvalidLayout);
     }
     let decoded: InstallMarker = serde_json::from_slice(&parsed.read_entry_bytes(MARKER)?)?;
+    decoded.kind()?;
+    if let Some(chunk) = &decoded.main_chunk {
+        if !embedded(parsed, chunk) {
+            return Err(SidebarError::InvalidLayout);
+        }
+    }
     Ok(Some(decoded))
 }
 
-/// Legacy installs lack reversible hooks. All mutation callers must identify
-/// them *before* they can treat a live file as a new local baseline.
+/// Fixed builds must use authenticated stock before any replanning.
 pub fn needs_sidebar_stock_restore(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
-    if parsed.entry(MARKER).is_some() && parsed.entry(MODULE).is_none() {
-        return Err(SidebarError::InvalidLayout);
-    }
     let Some(marker) = read_install_marker(parsed)? else {
         return Ok(false);
     };
-    if marker.removed == Some(true) {
-        return Ok(false);
-    }
-    match marker.schema_version {
-        1 | 2 => Ok(true),
-        3 => Ok(false),
-        _ => Err(SidebarError::InvalidLayout),
-    }
+    Ok(marker.kind()? == MarkerKind::Fixed)
 }
 
 pub fn has_account_sidebar_in_parsed(parsed: &ParsedAsar) -> Result<bool, SidebarError> {
-    let Some(marker) = read_install_marker(parsed)? else {
-        return Ok(false);
-    };
-    Ok(marker.removed != Some(true))
+    Ok(read_install_marker(parsed)?.is_some_and(|marker| marker.removed != Some(true)))
 }
 
 pub fn has_account_sidebar(path: &Path) -> Result<bool, SidebarError> {
@@ -590,15 +622,7 @@ fn marker_build(
     if marker.removed == Some(true) {
         return Err(SidebarError::UnsupportedBuild);
     }
-    let version = match (marker.schema_version, marker.version.as_deref()) {
-        (1, None) => LEGACY_VERSION,
-        (2, Some(version)) => version,
-        _ => return Err(SidebarError::InvalidLayout),
-    };
-    BUILDS
-        .iter()
-        .find(|build| build.version == version && build.webview_sha256 == webview)
-        .ok_or(SidebarError::UnsupportedBuild)
+    marker.fixed_build(webview)
 }
 
 /// Fast check for whether the Codex in-process account sidebar marker is currently active.
@@ -609,26 +633,20 @@ pub fn has_installed_sidebar_marker(archive: &Path) -> bool {
     has_account_sidebar_in_parsed(&parsed).unwrap_or(false)
 }
 
+/// Historical fixed-build lookup. A reversible marker never selects a
+/// pinned build merely because its version text matches.
 pub fn installed_sidebar_build(
     archive: &Path,
     webview: Option<&str>,
 ) -> Result<Option<&'static SidebarBuild>, SidebarError> {
     let parsed = open_header(archive)?;
-    let Some(marker) = parsed.entry(MARKER) else {
+    let Some(marker) = read_install_marker(&parsed)? else {
         return Ok(None);
     };
-    if parsed.entry(MODULE).is_none() {
+    if marker.removed == Some(true) {
         return Ok(None);
     }
-    if marker.size > 512 || marker.unpacked || marker.is_symlink {
-        return Err(SidebarError::InvalidLayout);
-    }
-    let bytes = parsed.read_entry_bytes(MARKER)?;
-    let decoded: InstallMarker = serde_json::from_slice(&bytes)?;
-    if decoded.removed == Some(true) {
-        return Ok(None);
-    }
-    marker_build(&bytes, webview).map(Some)
+    marker_build(&parsed.read_entry_bytes(MARKER)?, webview).map(Some)
 }
 
 pub fn installed_sidebar_info(
@@ -639,46 +657,24 @@ pub fn installed_sidebar_info(
     let Some(marker) = read_install_marker(&parsed)? else {
         return Ok(None);
     };
-    if marker.removed == Some(true) {
-        return Ok(None);
-    }
-    match marker.schema_version {
-        1 => {
-            if marker.version.is_some() || webview.is_some() {
-                return Err(SidebarError::InvalidLayout);
-            }
-            Ok(Some(InstalledSidebarInfo {
-                schema_version: 1,
-                version: LEGACY_VERSION.to_owned(),
-                main_chunk: Some(BUILDS[0].main.to_owned()),
-            }))
+    let kind = marker.kind()?;
+    let (version, main_chunk) = match kind {
+        MarkerKind::Removed => return Ok(None),
+        MarkerKind::Fixed => {
+            let build = marker.fixed_build(webview)?;
+            (build.version.to_owned(), Some(build.main.to_owned()))
         }
-        2 => {
-            let version = marker.version.ok_or(SidebarError::InvalidLayout)?;
-            let build = BUILDS
-                .iter()
-                .find(|build| build.version == version && build.webview_sha256 == webview)
-                .ok_or(SidebarError::UnsupportedBuild)?;
-            Ok(Some(InstalledSidebarInfo {
-                schema_version: 2,
-                version: build.version.to_owned(),
-                main_chunk: Some(build.main.to_owned()),
-            }))
-        }
-        3 => {
-            let version = marker.version.ok_or(SidebarError::InvalidLayout)?;
-            let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
-            if parsed.entry(&main_chunk).is_none() {
-                return Err(SidebarError::InvalidLayout);
-            }
-            Ok(Some(InstalledSidebarInfo {
-                schema_version: 3,
-                version,
-                main_chunk: Some(main_chunk),
-            }))
-        }
-        _ => Err(SidebarError::InvalidLayout),
-    }
+        MarkerKind::Reversible => (
+            marker.version.ok_or(SidebarError::InvalidLayout)?,
+            marker.main_chunk,
+        ),
+    };
+    Ok(Some(InstalledSidebarInfo {
+        schema_version: marker.schema_version,
+        requires_stock_restore: kind == MarkerKind::Fixed,
+        version,
+        main_chunk,
+    }))
 }
 
 /// Resolve a pinned build from the authenticated original roles only. A
@@ -692,7 +688,7 @@ pub fn verified_plan_version(
 ) -> Result<Option<String>, SidebarError> {
     let installed = installed_sidebar_info(live, webview)?;
     let original = stock_sidebar_build(original_archive, original_launcher, webview);
-    if let Some(legacy) = installed.filter(|info| info.schema_version < 3) {
+    if let Some(legacy) = installed.filter(|info| info.requires_stock_restore) {
         let build = original?;
         if build.version != legacy.version {
             return Err(SidebarError::UnsupportedBuild);
@@ -1076,10 +1072,10 @@ fn probe_archive(
         return Ok(PluginProbe::default());
     }
     let marker = marker.ok_or(SidebarError::InvalidLayout)?;
-    if marker.schema_version < 3 {
+    if marker.kind()? == MarkerKind::Fixed {
         return Err(SidebarError::LegacySidebarRequiresRemoval);
     }
-    if marker.schema_version != 3
+    if marker.kind()? != MarkerKind::Reversible
         || marker.main_chunk.as_ref() != Some(&layout.main_chunk)
         || marker.version.is_none()
         || !embedded(parsed, MODULE)
@@ -1398,10 +1394,8 @@ pub fn plan_on_view(
     if policy.route_switch.is_some() != assets.route_switch.is_some() {
         return Err(SidebarError::InvalidLayout);
     }
-    if let Some(marker) = read_install_marker(parsed)? {
-        if marker.removed != Some(true) && marker.schema_version < 3 {
-            return Err(SidebarError::LegacySidebarRequiresRemoval);
-        }
+    if needs_sidebar_stock_restore(parsed)? {
+        return Err(SidebarError::LegacySidebarRequiresRemoval);
     }
 
     let layout = inspect_sidebar_layout_in_parsed(parsed)?;
@@ -1462,7 +1456,7 @@ pub fn plan_on_view(
         &mut spec,
         MARKER,
         serde_json::to_vec(&InstallMarker {
-            schema_version: 3,
+            schema_version: 1,
             version: Some(recorded_version),
             main_chunk: Some(layout.main_chunk),
             removed: None,
@@ -1481,7 +1475,7 @@ pub fn reapply_on_view(
 ) -> Result<AsarPatchSpec, SidebarError> {
     // Replaying a legacy binding would copy unversioned edits into the
     // next archive. Only an explicit policy can replace it on verified stock.
-    if read_install_marker(live)?.is_some_and(|m| m.removed != Some(true) && m.schema_version < 3) {
+    if needs_sidebar_stock_restore(live)? {
         return Err(SidebarError::LegacySidebarRequiresRemoval);
     }
     if !probe_archive(live, None, None)?.installed {
@@ -1521,7 +1515,15 @@ pub fn reapply_on_view(
     spec.replace(entry.path, preload.into_bytes());
     for path in CODEX_SIDEBAR_OWNED_ENTRIES {
         if live.entry(path).is_some() {
-            let bytes = live.read_entry_bytes(path)?;
+            let bytes = if *path == MARKER {
+                // Repacking is a new write. Carry the verified binding,
+                // using the current schema even when the source was v3.
+                let mut marker = read_install_marker(live)?.ok_or(SidebarError::InvalidLayout)?;
+                marker.schema_version = 1;
+                serde_json::to_vec(&marker)?
+            } else {
+                live.read_entry_bytes(path)?
+            };
             if *path == ROUTE_ADDON && (flags.route_switch.is_some() || !bytes.is_empty()) {
                 verify_route_addon(launcher, &bytes)?;
             }
@@ -1539,7 +1541,7 @@ pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, Sideb
     let Some(marker) = read_install_marker(&parsed)? else {
         return Err(SidebarError::InvalidLayout);
     };
-    if marker.removed == Some(true) || marker.schema_version < 3 {
+    if marker.kind()? != MarkerKind::Reversible {
         return Err(SidebarError::InvalidLayout);
     }
     let main_chunk = marker.main_chunk.ok_or(SidebarError::InvalidLayout)?;
@@ -1567,7 +1569,7 @@ pub fn plan_account_sidebar_strip(archive: &Path) -> Result<AsarPatchSpec, Sideb
     spec.replace(
         MARKER,
         serde_json::to_vec(&InstallMarker {
-            schema_version: 3,
+            schema_version: 1,
             version: None,
             main_chunk: None,
             removed: Some(true),
@@ -1703,8 +1705,96 @@ mod tests {
     }
 
     #[test]
+    fn reversible_markers_strip_to_v1_without_mutating_the_source() {
+        use asar_core::fixture::AsarFixtureBuilder;
+        use std::io::Write;
+
+        for (index, schema) in [1, 3].into_iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "cca-sidebar-strip-{}-{}-{index}.asar",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            let chunk = ".vite/build/desktop-main.js";
+            let marker = serde_json::json!({
+                "schemaVersion":schema, "version":"26.1218.42203", "mainChunk":chunk
+            });
+            let bytes = AsarFixtureBuilder::new()
+                .add_text(chunk, "module.exports={};")
+                .add_text(MARKER, marker.to_string())
+                .add_text(MODULE, "module.exports={install(){}};")
+                .add_text(PRELOAD, "void 0;")
+                .build_bytes()
+                .unwrap()
+                .0;
+            fs::File::create_new(&path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+            let plan = plan_account_sidebar_strip(&path).unwrap();
+            let removed = plan.replacements[MARKER].read_bytes().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&removed).unwrap(),
+                serde_json::json!({"schemaVersion":1,"removed":true})
+            );
+            let original = open_header(&path).unwrap();
+            let stripped = asar_core::AsarOverlay::new(original).apply(plan).unwrap();
+            assert!(!has_account_sidebar_in_parsed(stripped.view()).unwrap());
+            assert!(!needs_sidebar_stock_restore(stripped.view()).unwrap());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            drop(stripped);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn incomplete_or_wrong_schema_markers_fail_closed() {
+        use asar_core::fixture::AsarFixtureBuilder;
+        use std::io::Write;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        for (index, marker) in [
+            serde_json::json!({"schemaVersion":1,"mainChunk":".vite/build/main.js"}),
+            serde_json::json!({"schemaVersion":1,"version":"26.1123.13983.0"}),
+            serde_json::json!({"schemaVersion":2,"version":"26.1123.13983.0","mainChunk":".vite/build/main.js"}),
+            serde_json::json!({"schemaVersion":3,"version":"26.1123.13983.0"}),
+            serde_json::json!({"schemaVersion":4,"version":"26.1123.13983.0","mainChunk":".vite/build/main.js"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!(
+                "cca-sidebar-v1-{}-{unique}-{index}.asar",
+                std::process::id()
+            ));
+            let mut fixture = AsarFixtureBuilder::new();
+            fixture
+                .add_text(".vite/build/main.js", "module.exports={};")
+                .add_text(MARKER, marker.to_string())
+                .add_text(MODULE, "module.exports={};")
+                .add_text(PRELOAD, "module.exports={};");
+            fs::File::create_new(&path)
+                .unwrap()
+                .write_all(&fixture.build_bytes().unwrap().0)
+                .unwrap();
+            let parsed = open_header(&path).unwrap();
+            assert!(installed_sidebar_info(&path, None).is_err());
+            assert!(needs_sidebar_stock_restore(&parsed).is_err());
+            assert!(has_account_sidebar_in_parsed(&parsed).is_err());
+            assert!(reapply_on_view(&parsed, &parsed, None).is_err());
+            drop(parsed);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn stock_sidebar_gate_binds_archive_launcher_and_renderer_to_the_same_build() {
-        let [legacy, split] = &BUILDS;
+        let [first, split] = &BUILDS;
         let select = |main: &SidebarBuild, launcher: &SidebarBuild, webview: &SidebarBuild| {
             stock_sidebar_build(
                 main.archive_sha256,
@@ -1713,15 +1803,15 @@ mod tests {
             )
             .map(|build| build.version)
         };
-        assert_eq!(select(legacy, legacy, legacy).unwrap(), "26.1120.6357.0");
+        assert_eq!(select(first, first, first).unwrap(), "26.1120.6357.0");
         assert_eq!(select(split, split, split).unwrap(), "26.1123.13983.0");
         for (main, exe, webview) in [
-            (legacy, legacy, split),
-            (legacy, split, legacy),
-            (legacy, split, split),
-            (split, legacy, legacy),
-            (split, legacy, split),
-            (split, split, legacy),
+            (first, first, split),
+            (first, split, first),
+            (first, split, split),
+            (split, first, first),
+            (split, first, split),
+            (split, split, first),
         ] {
             assert!(matches!(
                 select(main, exe, webview),
@@ -2054,6 +2144,32 @@ mod tests {
             assert_eq!(
                 again.replacements[path].read_bytes().unwrap(),
                 patched.as_bytes()
+            );
+            let current = installed.view().read_entry_bytes(MARKER).unwrap();
+            let mut old: InstallMarker = serde_json::from_slice(&current).unwrap();
+            assert_eq!(old.schema_version, 1);
+            old.schema_version = 3;
+            let mut previous = AsarPatchSpec::for_archive(installed.view());
+            previous.replace(MARKER, serde_json::to_vec(&old).unwrap());
+            let prior = installed.apply(previous).unwrap();
+            assert!(
+                probe_archive(prior.view(), Some(assets), Some(&policy))
+                    .unwrap()
+                    .installed
+            );
+            let upgraded = reapply_on_view(prior.view(), &clean, None).unwrap();
+            let migrated = AsarOverlay::new(clean).apply(upgraded).unwrap();
+            assert_eq!(migrated.view().read_entry_bytes(MARKER).unwrap(), current);
+            assert_eq!(
+                migrated.view().read_entry_bytes(path).unwrap(),
+                patched.as_bytes()
+            );
+            assert_eq!(
+                read_install_marker(prior.view())
+                    .unwrap()
+                    .unwrap()
+                    .schema_version,
+                3
             );
         }
     }

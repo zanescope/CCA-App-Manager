@@ -1078,7 +1078,7 @@ pub(super) fn combined_localization(
             adapter_codex::account_portal::installed_sidebar_info(&target.primary_asar, None)
                 .ok()
                 .flatten()
-                .filter(|info| info.schema_version >= 3)
+                .filter(|info| !info.requires_stock_restore)
                 .is_some_and(|info| {
                     coord.has_coexisting_codex_localization(
                         &backups,

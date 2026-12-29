@@ -949,6 +949,141 @@ fn legacy_codex_recovery_requires_explicit_intent_and_verified_stock_before_depl
 
 #[cfg(windows)]
 #[test]
+fn damaged_codex_marker_fails_closed_without_writing_or_creating_preferences() {
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+
+    struct Sidebar;
+    impl PluginHost for Sidebar {
+        fn enabled(&self, app: TargetApp) -> bool {
+            app == TargetApp::Codex
+        }
+        fn recovery_plugin(
+            &self,
+            app: TargetApp,
+            _addon: Option<&'static [u8]>,
+        ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+            assert_eq!(app, TargetApp::Codex);
+            Ok(Some(RecoveryPlugin::Codex(
+                crate::AccountSidebarAssets {
+                    main: b"module.exports = {};",
+                    preload: b"const routeSwitchEnabled = false;",
+                    route_switch: None,
+                },
+                Box::new(
+                    crate::AccountSidebarPolicy::validation_only(
+                        "https://api.example.com/v1/models",
+                        15,
+                    )
+                    .unwrap(),
+                ),
+            )))
+        }
+        fn prepare_recovery(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
+            panic!("damaged marker must be rejected before native deployment")
+        }
+        fn finish_recovery(&self, _: TargetApp) {
+            panic!("damaged marker cannot finish recovery")
+        }
+        fn install(&self, _: TargetApp, _: &Path) -> Result<(), WorkbenchError> {
+            panic!("damaged marker cannot start a standalone installation")
+        }
+    }
+    let version = "26.1123.13983.0";
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("portable");
+    let archive = root.join("resources/app.asar");
+    let exe = root.join("Codex.exe");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    let mut fixture = AsarFixtureBuilder::new();
+    fixture
+        .with_package_version("codex", version)
+        .add_text(
+            ".vite/build/cca-account-portal-install-v1.json",
+            r#"{"schemaVersion":1,"version":"26.1123.13983.0"}"#,
+        )
+        .add_text(".vite/build/cca-account-portal.cjs", "module.exports={};")
+        .add_text(
+            ".vite/build/main.js",
+            "require('./cca-account-portal.cjs');",
+        )
+        .add_text(".vite/build/preload.js", "module.exports={};");
+    let (bytes, header) = fixture.build_bytes().unwrap();
+    fs::write(&archive, &bytes).unwrap();
+    let launcher = build_synthetic_electron_exe(&[("app.asar", &header)]);
+    fs::write(&exe, &launcher).unwrap();
+    let target = InstallTargetFiles {
+        app: "codex".into(),
+        install_root: root.clone(),
+        primary_asar: archive.clone(),
+        secondary_asar: None,
+        exe_path: Some(exe.clone()),
+        explicit_app_version: None,
+    };
+    let guard = PathGuard::empty();
+    guard.allow_root(&base).unwrap();
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let state = base.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("registered-installations.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion":1,"entries":[{"app":"codex","installRoot":root,"primaryAsar":archive,
+                "exePath":exe,"registeredAt":"2026-12-15T00:00:00Z"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(state),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    );
+    let key = preferences::key(&coord, &target).unwrap();
+    let client = Client {
+        app: TargetApp::Codex,
+        version: Some(version),
+        kind: "portable",
+        path: archive.to_str(),
+        localized: false,
+        backed: false,
+        marked: true,
+    };
+    let mut run_state = RunState::default();
+    let run = Run {
+        coordinator: &coord,
+        process: &Processes(false),
+        plugins: &Sidebar,
+        feed: &CompatibilityFeed::default(),
+        settings: Settings::default(),
+    };
+    let mut status = ClientCompatibility {
+        app: "codex".into(),
+        instance_id: None,
+        version: Some(version.into()),
+        preferred_locale: None,
+        probe_level: None,
+        skipped_enhancements: None,
+        match_kind: "unknown".into(),
+        localization: "unknown".into(),
+        plugin: "unknown".into(),
+        plugin_revision: 0,
+        message: None,
+    };
+    assert!(run_state
+        .check_client(&run, &client, &archive, &mut status)
+        .is_err());
+    assert!(!key.exists());
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    assert_eq!(fs::read(&exe).unwrap(), launcher);
+    assert!(!coord.audit_store.log_path().exists());
+}
+
+#[cfg(windows)]
+#[test]
 fn signed_upgrade_recomposes_the_cached_custom_pack_and_portal_in_one_transaction() {
     let mut f = Fixture::new();
     f.localize();

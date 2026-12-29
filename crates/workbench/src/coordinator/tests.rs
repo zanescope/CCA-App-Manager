@@ -962,12 +962,36 @@ fn historical_sidebar_marker_readers_preserve_all_three_generations() {
             .unwrap();
         let info = installed_sidebar_info(&path, renderer).unwrap().unwrap();
         assert_eq!(info.schema_version, schema);
+        assert_eq!(info.requires_stock_restore, matches!(schema, 1 | 2));
         assert_eq!(info.version, version);
         assert!(info.main_chunk.is_some());
         if schema == 2 {
             assert!(installed_sidebar_info(&path, None).is_err());
         }
     }
+}
+
+#[test]
+fn sidebar_marker_reader_validates_v1_contract() {
+    use adapter_codex::account_portal::installed_sidebar_info;
+    use asar_core::fixture::AsarFixtureBuilder;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = include_str!("../../../../tests/fixtures/disk-v1/marker.json");
+    let path = dir.path().join("stock-1.asar");
+    AsarFixtureBuilder::new()
+        .add_text(".vite/build/cca-account-portal.cjs", "module.exports = {};")
+        .add_text(".vite/build/cca-account-portal-install-v1.json", marker)
+        .add_text(
+            ".vite/build/main-3.js",
+            "require('./cca-account-portal.cjs');",
+        )
+        .write_to_disk(&path)
+        .unwrap();
+    let info = installed_sidebar_info(&path, None).unwrap().unwrap();
+    assert_eq!(info.schema_version, 1);
+    assert!(!info.requires_stock_restore);
+    assert_eq!(info.version, "26.1218.42203");
+    assert_eq!(info.main_chunk.as_deref(), Some(".vite/build/main-3.js"));
 }
 
 #[test]
