@@ -1015,3 +1015,53 @@ fn codex_history_summary_and_sync_align_all_sessions_bidirectionally() {
     assert_eq!(final_summary.mismatched_threads, 0);
     assert_eq!(final_summary.matching_threads, 3);
 }
+
+#[test]
+fn batch_recovery_rechecks_host_under_home_lock() {
+    let (_tmp, f, file) = thread_fixture();
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let state = root.join("connection-codex");
+    let tx = tx_engine::next_tx_id("history-sync");
+    let work = state.join("sync-work").join(&tx);
+    fs::create_dir_all(&work).unwrap();
+    let (plan, _) =
+        connections::history::prepare(&f.home, &work, "openai", CODEX_PROVIDER_ID, None).unwrap();
+    let bytes = serde_json::to_vec(&plan).unwrap();
+    let marker = state.join("history-sync.json");
+    fs::write(work.join("plan.json"), &bytes).unwrap();
+    fs::write(
+        &marker,
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "tx":tx, "slot":"Provider",
+            "phase":{"Applying":tx_engine::sha256_hex(&bytes)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let before = fs::read(&file).unwrap();
+    let checks = Cell::new(0);
+    // Simulate a desktop restart after the unlocked first process check.
+    let result = f.engine().recover(&f.home, Client::Codex, &|| {
+        let n = checks.get() + 1;
+        checks.set(n);
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ConnectionError::Busy)
+        }
+    });
+    assert!(
+        matches!(result, Err(ConnectionError::Busy)),
+        "checks={}, success={}, changed_header={}, marker_present={}",
+        checks.get(),
+        result.is_ok(),
+        fs::read(&file).unwrap() != before,
+        marker.exists()
+    );
+    f.check_thread(THREAD, "openai", "one");
+    assert_jsonl(&file, THREAD, "openai");
+    assert!(marker.exists() && work.exists());
+    f.engine().recover(&f.home, Client::Codex, CLOSED).unwrap();
+    f.check_thread(THREAD, CODEX_PROVIDER_ID, "one");
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
+}

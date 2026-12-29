@@ -36,10 +36,42 @@ impl Scope {
     }
 }
 
+impl RecoveryCursor<'_> {
+    /// A detached provider is no longer selectable in the published cursor.
+    /// Its original history mapping belongs to the committed WAL preimage.
+    /// Never use the unsigned pending pointer alone to choose another slot.
+    pub(super) fn history_revision<'a>(&'a self, target: &'a Active) -> Result<&'a str> {
+        if let Some(id) = &target.provider {
+            return Ok(id);
+        }
+        if target.slot != Slot::Official || self.pending.format != Format::V1 {
+            return Err(Error::Invalid);
+        }
+        let name = self.file.preimage_filename.as_ref().ok_or(Error::Invalid)?;
+        let bytes = read(&self.directory.join("preimages").join(name))?.ok_or(Error::Invalid)?;
+        if self.file.expected_before_sha256.as_deref() != Some(&tx_engine::sha256_hex(&bytes)) {
+            return Err(Error::Conflict);
+        }
+        let before: Active = decode(&bytes)?;
+        if before.slot != Slot::Provider
+            || before.provider != self.pending.previous
+            || before.staged_provider != self.pending.previous_staged
+            || before.staged_provider != target.staged_provider
+        {
+            return Err(Error::Conflict);
+        }
+        self.pending.previous.as_deref().ok_or(Error::Invalid)
+    }
+}
+
 impl Materialize<'_> {
-    pub(super) fn reconcile_late_history(&self, work: &Path, target: &Active) -> Result<()> {
+    pub(super) fn reconcile_late_history(
+        &self,
+        work: &Path,
+        target: &Active,
+        id: &str,
+    ) -> Result<()> {
         let scope = self.scope;
-        let id = target.provider.as_deref().ok_or(Error::Invalid)?;
         let key = scope.key(self.tx, "tail")?;
         let dir = safe(&work.join("late"))?;
         if let Some(data) = self.vault.get(&key)? {

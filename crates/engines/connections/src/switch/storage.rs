@@ -536,8 +536,14 @@ impl Scope {
     }
 }
 
+pub(super) struct RecoveryCursor<'a> {
+    pub pending: &'a Pending,
+    pub directory: &'a Path,
+    pub file: &'a tx_engine::TxFileEntry,
+}
+
 pub(super) struct Materialize<'a> {
-    pub recovering: bool,
+    pub recovery: Option<RecoveryCursor<'a>>,
     pub scope: &'a Scope,
     pub tx: &'a str,
     pub vault: &'a dyn CredentialVault,
@@ -749,7 +755,7 @@ impl Materialize<'_> {
             let saved: Saved = scope.secret(self.vault, &tx, "slot")?;
             intent.merge_antigravity_key(&live, &saved)?;
         }
-        if self.recovering && scope.client == Client::Codex {
+        if self.recovery.is_some() && scope.client == Client::Codex {
             let name = "auth.json";
             let now = &live[name];
             if now != &intent.before[name] && now != &intent.after[name] {
@@ -772,9 +778,15 @@ impl Materialize<'_> {
                 return Err(Error::Conflict);
             }
         }
+        let tail_revision = self
+            .recovery
+            .as_ref()
+            .filter(|_| intent.migrate_history)
+            .map(|recovery| recovery.history_revision(&intent.target))
+            .transpose()?;
         history::apply(&scope.home, &work, &plan)?;
-        if self.recovering && intent.migrate_history {
-            self.reconcile_late_history(&work, &intent.target)?;
+        if let Some(id) = tail_revision {
+            self.reconcile_late_history(&work, &intent.target, id)?;
         }
         // This is a committed switch. Handle the old route's transcripts
         // before publishing settings.json so replay cannot strip later turns

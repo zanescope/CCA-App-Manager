@@ -7,7 +7,7 @@ pub(super) const SETTINGS: &str = "settings.json";
 pub(super) const DESKTOP: &str = "claude_desktop_config.json";
 pub(super) const META: &str = "configLibrary/_meta.json";
 const ID: &str = "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b";
-pub(super) const GATEWAY: &str = "configLibrary/7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b.json";
+pub(crate) const GATEWAY: &str = "configLibrary/7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b.json";
 const ENV: [&str; 8] = [
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
@@ -456,6 +456,18 @@ pub(super) fn desktop_dormant_provider(
     )
 }
 
+/// Compare the complete gateway emitted for Desktop. Two provider rows
+/// can render identically even if their CLI-only preferences differ.
+pub(crate) fn desktop_gateway(
+    profile: &ProviderProfile,
+    api_key: &str,
+) -> Result<Value, ProfileError> {
+    Ok(
+        json!({"inferenceProvider":"gateway","deploymentMode":"3p","inferenceCredentialKind":"static","inferenceGatewayBaseUrl":base_url_without_v1(&profile.base_url),
+        "inferenceGatewayApiKey":api_key,"inferenceGatewayAuthScheme":"bearer","inferenceModels":models(profile)?}),
+    )
+}
+
 fn desktop_provider_with_mode(
     current: &ProfileFiles,
     profile: &ProviderProfile,
@@ -503,8 +515,7 @@ fn desktop_provider_with_mode(
     }
     // The applied entry controls inference. The separate 3p preference also covers
     // releases that remember the user's last choice at sign-in.
-    let gateway = json!({"inferenceProvider":"gateway","deploymentMode":"3p","inferenceCredentialKind":"static","inferenceGatewayBaseUrl":base_url_without_v1(&profile.base_url),
-        "inferenceGatewayApiKey":api_key,"inferenceGatewayAuthScheme":"bearer","inferenceModels":models(profile)?});
+    let gateway = desktop_gateway(profile, api_key)?;
     if previous_gateway.is_none() {
         entries.push(json!({"id":ID,"name":"CCA"}));
     }

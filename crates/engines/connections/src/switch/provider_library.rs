@@ -1,6 +1,7 @@
 use super::*;
 use zeroize::Zeroizing;
 
+mod desktop;
 mod portal_key;
 pub use portal_key::PortalKeyTarget;
 
@@ -141,6 +142,8 @@ struct Retired {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     desktop: Option<profiles::DesktopRetirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    references: Option<desktop::DesktopReferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<DraftRetirement>,
 }
 
@@ -153,10 +156,18 @@ struct DraftRetirement {
 }
 
 impl DraftRetirement {
-    fn retire(&self, engine: &ConnectionEngine<'_>, scope: &Scope) -> Result<()> {
+    fn retire(
+        &self,
+        engine: &ConnectionEngine<'_>,
+        scope: &Scope,
+        library: &ProviderLibrary,
+        retired: &Retired,
+    ) -> Result<()> {
         #[derive(Deserialize)]
         struct Owner {
             home: String,
+            #[serde(default)]
+            generation: serde_json::Value,
         }
         let app = match scope.client {
             Client::Codex => "codex",
@@ -184,8 +195,28 @@ impl DraftRetirement {
             if tx_engine::sha256_hex(raw.as_slice()) != self.digest {
                 return Ok(false);
             }
-            if decode::<Owner>(raw.as_slice())?.home != scope.id {
+            let owner = decode::<Owner>(raw.as_slice())?;
+            if owner.home != scope.id {
                 return Err(Error::Conflict);
+            }
+            // A draft for the active profile can become usable again after
+            // removing a different, staged profile. This also protects older
+            // publication records that captured a whole-home draft digest.
+            if !library.entries.is_empty() {
+                let Some(generation) = owner.generation.as_str() else {
+                    return Ok(false);
+                };
+                let provider = retired
+                    .provider
+                    .as_ref()
+                    .or(library.detached_revision.as_ref());
+                if ![provider, retired.staged.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| id == generation)
+                {
+                    return Ok(false);
+                }
             }
             Ok(true)
         };
@@ -1093,24 +1124,27 @@ impl<'a> ConnectionEngine<'a> {
                     scope.write_profiles_atomic(&live, &desired, &marker.tx)?;
                 }
                 self.publish_library(scope, &edit)?;
-                if let Some(retired) = edit.retire {
+                if let Some(retired) = &edit.retire {
+                    if let Some(references) = &retired.references {
+                        references.apply(self, scope, &active, &marker.tx)?;
+                    }
                     for (old, current, role) in [
-                        (retired.provider, &active.provider, "slot"),
-                        (retired.staged, &active.staged_provider, "staged"),
+                        (&retired.provider, &active.provider, "slot"),
+                        (&retired.staged, &active.staged_provider, "staged"),
                     ] {
                         if let Some(old) = old {
-                            if current.as_ref() == Some(&old) {
+                            if current.as_ref() == Some(old) {
                                 return Err(Error::Conflict);
                             }
-                            self.vault.remove(&scope.key(&old, role)?)?;
+                            self.vault.remove(&scope.key(old, role)?)?;
                             if role == "slot" {
-                                self.vault.remove(&scope.key(&old, "dormant-gateway")?)?;
-                                self.vault.remove(&scope.key(&old, "extended-origin")?)?;
+                                self.vault.remove(&scope.key(old, "dormant-gateway")?)?;
+                                self.vault.remove(&scope.key(old, "extended-origin")?)?;
                             }
                         }
                     }
-                    if let Some(draft) = retired.draft {
-                        draft.retire(self, scope)?;
+                    if let Some(draft) = &retired.draft {
+                        draft.retire(self, scope, &edit.library, retired)?;
                     }
                 }
                 marker.published = true;
@@ -1274,7 +1308,12 @@ impl<'a> ConnectionEngine<'a> {
                 slot: slot.to_owned(),
                 digest: digest.to_owned(),
             });
-        let publish = active != target || draft.is_some();
+        let references = if client == Client::ClaudeDesktop && !detached {
+            desktop::DesktopReferences::plan(self, &scope, &target, &library, &removed)?
+        } else {
+            None
+        };
+        let publish = active != target || draft.is_some() || references.is_some();
         let edit = LibraryEdit {
             id: id.to_owned(),
             previous,
@@ -1282,6 +1321,7 @@ impl<'a> ConnectionEngine<'a> {
             retire: publish.then(|| Retired {
                 draft,
                 desktop,
+                references,
                 provider: active
                     .provider
                     .clone()

@@ -879,3 +879,6 @@ fn code_switch_history_is_replayed_once_for_each_actual_route_transition() {
         }
     }
 }
+
+#[path = "retirement.rs"]
+mod retirement;

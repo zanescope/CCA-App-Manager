@@ -9,9 +9,9 @@ mod codex;
 mod json;
 
 pub(crate) use claude::{
-    desktop_applied_entry_rel_path, desktop_gateway_matches, desktop_is_official,
+    desktop_applied_entry_rel_path, desktop_gateway, desktop_gateway_matches, desktop_is_official,
     displaced_gateway, interrupted_desktop_official, observed_desktop_gateway,
-    reselected_desktop_baseline, DesktopRetirement, DormantGateway,
+    reselected_desktop_baseline, DesktopRetirement, DormantGateway, GATEWAY as DESKTOP_GATEWAY,
 };
 pub(crate) use codex::{
     codex_live_route, is_official_auth, portal_config_identity, CodexRoute,

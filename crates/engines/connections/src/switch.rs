@@ -1039,10 +1039,22 @@ impl ConnectionEngine<'_> {
             && interrupted.is_none()
             && self.detached_provider(scope, &active)?;
         let official = if retire_provider && scope.client == Client::ClaudeDesktop {
-            let prior = saved.as_ref().ok_or(Error::Conflict)?;
+            // Older builds could publish an empty library after returning
+            // to Official while leaving the old provider cursor in place.
+            // In that case the normal Official preview needed no slot.
+            let dormant;
+            let (prior, proof) = if let Some(saved) = saved.as_ref() {
+                (saved, profiles::DormantGateway::freeze(&official)?)
+            } else {
+                let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
+                dormant = scope.secret::<Saved>(self.vault, revision, "slot")?;
+                let proof = scope
+                    .dormant_gateway(self.vault, &active)?
+                    .unwrap_or(profiles::DormantGateway::Absent);
+                (&dormant, proof)
+            };
             let entry = scope.read_desktop_applied_entry(&official)?;
             let entry = entry.as_deref().map(Vec::as_slice);
-            let proof = profiles::DormantGateway::freeze(&official)?;
             if let Some(removal) =
                 profiles::DesktopRetirement::plan(&official, &prior.applied, proof, entry)?
             {
@@ -1466,7 +1478,7 @@ impl ConnectionEngine<'_> {
             let hook = Materialize {
                 scope: &scope,
                 tx: &tx,
-                recovering: false,
+                recovery: None,
                 vault: self.vault,
                 endpoints: self.endpoints,
                 closed,
@@ -1546,6 +1558,11 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &id, "connection-recover")?;
+        // The client can restart between the initial process check and
+        // admission. History replay can write both SQLite and the rollouts.
+        if scope.has_thread_sync()? {
+            closed()?;
+        }
         scope.settle_thread_if_idle(Some(self.audit))?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             self.settle_library(&scope, None)?;
@@ -1650,7 +1667,11 @@ impl ConnectionEngine<'_> {
                 let hook = Materialize {
                     scope,
                     tx: &pending.tx,
-                    recovering: true,
+                    recovery: Some(RecoveryCursor {
+                        pending,
+                        directory: &dir,
+                        file: &journal.files[0],
+                    }),
                     vault: self.vault,
                     endpoints: self.endpoints,
                     closed,
