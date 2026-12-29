@@ -843,3 +843,29 @@ fn local_appx_text_cannot_replace_required_product_metadata() {
     );
     matching.unwrap();
 }
+
+#[test]
+fn interrupted_store_registration_is_not_a_missing_registration() {
+    let pending = PlatformSignatureVerifier::registration_from(|_| {
+        CodeSignatureStatus::VerificationUnavailable {
+            reason: "interrupted".into(),
+        }
+    });
+    assert!(matches!(
+        pending,
+        Err(crate::InstallStateError::SignatureUnavailable(_))
+    ));
+    for status in [
+        CodeSignatureStatus::UnsignedOrUnverified,
+        CodeSignatureStatus::VerificationFailed {
+            reason: "mismatch".into(),
+        },
+    ] {
+        assert!(PlatformSignatureVerifier::registration_from(|candidate| {
+            *candidate = Some(WindowsStorePackageProbe::default());
+            status
+        })
+        .unwrap()
+        .is_none());
+    }
+}

@@ -246,15 +246,25 @@ impl PlatformSignatureVerifier {
         &self,
         package_root: &Path,
         expected_package_name: &str,
-    ) -> Option<WindowsStorePackageProbe> {
+    ) -> crate::Result<Option<WindowsStorePackageProbe>> {
+        Self::registration_from(|registration| {
+            verify_windows_store_package_provenance(
+                package_root,
+                expected_package_name,
+                &self.pin,
+                registration,
+            )
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    fn registration_from(
+        verify: impl FnOnce(&mut Option<WindowsStorePackageProbe>) -> CodeSignatureStatus,
+    ) -> crate::Result<Option<WindowsStorePackageProbe>> {
         let mut registration = None;
-        verify_windows_store_package_provenance(
-            package_root,
-            expected_package_name,
-            &self.pin,
-            &mut registration,
-        );
-        registration
+        let status = verify(&mut registration);
+        status.require_completed()?;
+        Ok(registration.filter(|_| matches!(status, CodeSignatureStatus::VerifiedOfficial { .. })))
     }
 
     pub fn new(pin: OfficialPublisherPin) -> Self {

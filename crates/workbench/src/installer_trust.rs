@@ -319,6 +319,26 @@ pub(crate) fn lock_installer(path: &Path) -> Result<File, WorkbenchError> {
     Ok(options.open(path)?)
 }
 
+#[cfg(any(windows, test))]
+fn installer_probe_failure(kind: std::io::ErrorKind) -> WorkbenchError {
+    let (code, message) = if kind == std::io::ErrorKind::TimedOut {
+        (
+            ErrorCode::Timeout,
+            "Windows 安装包签名校验超时，已停止自动安装。请稍后重试。",
+        )
+    } else {
+        (
+            ErrorCode::PreconditionFailed,
+            "Windows 安装包签名核验未完成，已停止自动安装。请稍后重试。",
+        )
+    };
+    WorkbenchError {
+        code,
+        message: message.into(),
+        signature_pending: true,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn verify_windows_installer(
     file: &Path,
@@ -336,16 +356,7 @@ pub(crate) fn verify_windows_installer(
     // Large MSIX packages and certificate lookups can exceed the normal scan budget.
     // A timeout still blocks execution, but it is safe to retry verification.
     let report = probe_windows_authenticode_with_timeout(file, std::time::Duration::from_secs(90))
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::TimedOut {
-                WorkbenchError::new(
-                    ErrorCode::Timeout,
-                    "Windows 安装包签名校验超时，已停止自动安装。请稍后重试。",
-                )
-            } else {
-                untrusted()
-            }
-        })?;
+        .map_err(|err| installer_probe_failure(err.kind()))?;
     let (pin, version) = match client {
         "antigravity" if report.product_name == "Antigravity" => (
             OfficialPublisherPin::google_antigravity_windows(),
@@ -994,4 +1005,35 @@ fn macos_handoff_only_checks_processes_for_a_possible_launch() {
         plan("2.38", false).unwrap_err().code,
         ErrorCode::ProcessRunning
     );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn interrupted_installer_probe_is_not_an_untrusted_publisher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("missing-fixture.exe");
+    for client in ["claude", "antigravity", "codex"] {
+        let err = verify_windows_installer(&file, client).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PreconditionFailed);
+        assert!(err.signature_pending);
+        assert!(err.message.contains("重试"));
+        assert!(!err.message.contains("missing-fixture"));
+    }
+}
+
+#[test]
+fn installer_probe_failures_preserve_the_caller_timeout_and_incomplete_status() {
+    use std::io::ErrorKind;
+    for (kind, code) in [
+        (ErrorKind::TimedOut, ErrorCode::Timeout),
+        (ErrorKind::Other, ErrorCode::PreconditionFailed),
+        (ErrorKind::Interrupted, ErrorCode::PreconditionFailed),
+        (ErrorKind::InvalidData, ErrorCode::PreconditionFailed),
+        (ErrorKind::PermissionDenied, ErrorCode::PreconditionFailed),
+    ] {
+        let error = installer_probe_failure(kind);
+        assert_eq!(error.code, code);
+        assert!(error.signature_pending);
+        assert!(error.message.contains("已停止自动安装"));
+    }
 }

@@ -124,7 +124,7 @@ mod windows {
         }
         // Never hold the cache mutex while calling the OS signature verifier.
         let probe = verifier
-            .verified_store_registration(&root, name)
+            .verified_store_registration(&root, name)?
             .ok_or_else(invalid)?;
         let registration = project(&root, name, probe)?;
         if fingerprint(&root)? != files {
