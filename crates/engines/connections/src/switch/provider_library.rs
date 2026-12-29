@@ -738,7 +738,9 @@ impl<'a> ConnectionEngine<'a> {
                         .is_ok_and(|saved| saved.origin() == destination.origin())
             })
             .ok_or(Error::Conflict)?;
-        if privacy_redact::endpoint_contains_known_secret(&destination, &[&entry.key]) {
+        // The origin already matches the saved profile. Apply the same
+        // credential-field check as initial validation, including encoded paths.
+        if privacy_redact::endpoint_fields_contain_known_secret(&destination, &[&entry.key]) {
             return Err(Error::Conflict);
         }
         if let Some((revision, gemini)) = verification {

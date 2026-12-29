@@ -664,7 +664,7 @@ impl OperationCoordinator {
             session.enter_finishing()?;
             self.remember_compatibility(
                 &session.target,
-                crate::compatibility::Change::Plugin(false),
+                crate::compatibility::Change::plugin(false, has_i18n),
             );
             return Ok(AntigravityPortalRemoveResult {
                 tx_id,

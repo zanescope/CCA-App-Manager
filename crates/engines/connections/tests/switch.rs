@@ -2194,6 +2194,33 @@ fn status_distinguishes_initial_external_and_unsettled_profiles_without_creating
 }
 
 #[test]
+fn saved_key_reuse_matches_preview_for_host_collisions_and_rejects_embedded_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Codex;
+    let p = profile();
+    let key = "gateway";
+    let id = engine
+        .save_provider_profile(&f.home, client, None, Some("A"), &p, key)
+        .unwrap();
+    let preview = engine
+        .preview(&f.home, client, Selection::Provider(&p, key))
+        .unwrap();
+    assert!(preview.provider_host.is_none());
+    let reuse = |url| engine.provider_profile_key(&f.home, client, &id, url);
+    assert!(reuse("https://gateway.fixture.test/v2").is_ok_and(|stored| stored.as_str() == key));
+    for url in [
+        "https://gateway.fixture.test/gateway",
+        "https://gateway.fixture.test/%67ateway",
+        "https://gateway.fixture.test:444/v1",
+    ] {
+        assert!(reuse(url).is_err());
+    }
+}
+
+#[test]
 fn preview_omits_host_that_reveals_new_saved_or_previously_used_credential() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

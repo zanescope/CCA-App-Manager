@@ -707,6 +707,10 @@ fn claude_in_process_portal_installs_syncs_pe_coexists_with_localization_and_res
             .unwrap();
         assert!(rm_keep.preserved_localization);
         assert!(!adapter_claude::inspect_claude_portal_installed(cloned_asar).unwrap());
+        let clean = coordinator
+            .remove_claude_in_process_portal(cloned_asar, &NoProcesses)
+            .unwrap();
+        assert!(clean.already_clean && clean.preserved_localization);
         assert_eq!(
             fs::read(report.secondary_asar_path.as_ref().unwrap()).unwrap(),
             localized_ion_bytes

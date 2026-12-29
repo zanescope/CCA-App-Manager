@@ -312,14 +312,15 @@ impl OperationCoordinator {
         let target = &session.target;
 
         if !inspect_claude_portal_installed(&target.primary_asar)? {
+            let has_i18n = has_coexisting_claude_localization(&lock.backups_dir(), target);
             session.enter_finishing()?;
             self.remember_compatibility(
                 &session.target,
-                crate::compatibility::Change::Plugin(false),
+                crate::compatibility::Change::plugin(false, has_i18n),
             );
             return Ok(ClaudePortalRemoveResult {
                 tx_id,
-                preserved_localization: false,
+                preserved_localization: has_i18n,
                 already_clean: true,
             });
         }

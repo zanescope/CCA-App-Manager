@@ -2772,6 +2772,44 @@ fn rescan(f: &Fixture) -> AllAppsScanReport {
 
 #[cfg(windows)]
 #[test]
+fn removing_an_absent_portal_preserves_pending_language_without_publishing_it() {
+    let f = Fixture::new();
+    f.coord.remember_compatibility(
+        &f.target,
+        Change::Language {
+            locale: PackLocale::ZhCn,
+            brand: BrandTitleMode::English,
+            patch_config: false,
+            signed: false,
+        },
+    );
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let desired = preferences::read::<Intent>(&key).unwrap().language;
+    assert!(desired.is_some());
+    let id = tx_engine::canonical_install_root_id(&f.target.install_root)
+        .unwrap()
+        .1;
+    let receipt = key
+        .parent()
+        .unwrap()
+        .join("receipts")
+        .join(format!("antigravity-{id}.json"));
+    let result = f
+        .coord
+        .remove_antigravity_in_process_portal(&f.target.primary_asar, &Processes(false))
+        .unwrap();
+    assert!(result.already_clean && !result.preserved_localization);
+    assert_eq!(preferences::read::<Intent>(&key).unwrap().language, desired);
+    let applied: serde_json::Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert!(applied["language"].is_null() && applied["pluginRevision"].is_null());
+    assert_eq!(
+        fs::read(&f.target.primary_asar).unwrap(),
+        fixture::antigravity_asar("2.38.0")
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn chain_receipt_loss_does_not_turn_a_pending_choice_into_live_translation() {
     for failure in ["missing", "malformed", "stale", "write"] {
         let (mut f, _channel, key) = reviewed_replacement("2.38.0", false);
