@@ -5,7 +5,7 @@ import { BusyButton, useBusyAction } from "../../shared/BusyButton";
 import { clientPortalForBuild } from "../../shared/buildFlavor";
 import { resolveFailure } from "../../shared/errorCopy";
 import { installAntigravityAppPlugin, type AntigravityAppPluginInstallResult } from "../../shared/ipc";
-import { currentCompatibility, type ClientKey } from "../localization/clientMetadata";
+import { currentCompatibility, isMacOs, type ClientKey } from "../localization/clientMetadata";
 import type { LocalizationPageProps } from "../localization/LocalizationPage";
 import { ConnectionsPage } from "./ConnectionsPage";
 import { resolveConfigPluginOption } from "./configPlugin";
@@ -28,7 +28,7 @@ export function ClientConnections({
   const { flavor } = useFlavor();
   const portal = clientPortalForBuild(flavor);
   const showAppPlugin = client === "antigravity" && portal?.clients?.antigravity &&
-    portal.antigravityAppMcpUrl && (scan?.os === "windows" || scan?.os === "linux");
+    portal.antigravityAppMcpUrl && (scan?.os === "windows" || scan?.os === "linux" || isMacOs(scan?.os));
   const desktop = Boolean(scan?.claude.detected);
   const code = Boolean(scan?.claude.cliDetected);
   const lockedClient = client !== "claude" ? client

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useFlavor } from "../../app/FlavorContext";
 import { BusyButton } from "../../shared/BusyButton";
 import { formatBytes } from "../../shared/format";
+import { maskSensitive } from "../../shared/privacy";
 import { FileTextIcon, RefreshIcon } from "../../ui/Icons";
 import { Select } from "../../ui/Select";
 import {
@@ -294,7 +295,7 @@ export function VersionManagementPage({
               <div className="row-between">
                 <div className="row-wrap">
                   <span className="inline-tip">
-                    已校验：<span className="mono">{managerUpdate.downloaded.fileName}</span>
+                    已校验：<span className="mono">{privacyMode ? "已隐藏" : managerUpdate.downloaded.fileName}</span>
                   </span>
                   <span className="status-badge status-ok">SHA-256 通过</span>
                 </div>
@@ -318,7 +319,7 @@ export function VersionManagementPage({
             ) : managerUpdate.report.asset?.sha256 ? (
               <div className="row-between">
                 <div className="row-wrap">
-                  <span className="inline-tip mono">{managerUpdate.report.asset.fileName}</span>
+                  <span className="inline-tip mono">{privacyMode ? "已隐藏" : managerUpdate.report.asset.fileName}</span>
                   <span className="inline-tip">
                     {formatBytes(managerUpdate.report.asset.sizeBytes)}
                   </span>
@@ -375,12 +376,12 @@ export function VersionManagementPage({
                   <div className="row-wrap inline-tip">
                     <strong className="mono">v{managerUpdate.report.latestVersion}</strong>
                     {managerUpdate.report.releaseName && (
-                      <span>· {managerUpdate.report.releaseName}</span>
+                      <span>· {maskSensitive(managerUpdate.report.releaseName, privacyMode)}</span>
                     )}
                     {publishedDate && <span>· 发布于 {publishedDate}</span>}
                   </div>
                   {managerUpdate.report.releaseNotes ? (
-                    <pre className="version-notes-pre">{managerUpdate.report.releaseNotes}</pre>
+                    <pre className="version-notes-pre">{maskSensitive(managerUpdate.report.releaseNotes, privacyMode)}</pre>
                   ) : (
                     <p className="inline-tip m-0">该版本未附带详细发布说明。</p>
                   )}

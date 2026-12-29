@@ -218,6 +218,20 @@ test("deepCleanState enforces mode presets, stale-reply discarding, process bloc
   assert.equal(clearDeepCleanPreview(errored).previewError, null);
 });
 
+test("deep clean masks both removal and protected item descriptions", () => {
+  const initial = createInitialDeepCleanState("claude", "clean-traces-only");
+  const req = beginDeepCleanPreview(initial, "claude");
+  const plan = makePlan("claude");
+  plan.items[0].detail = "清理 /Users/private-removal/tmp";
+  plan.protectedItems[0].detail = "保护 https://private-protected.example/shared";
+  const loaded = applyDeepCleanPreviewResult(req.state, req.requestSeq, plan);
+  const view = privacyMode => renderToStaticMarkup(<DeepCleanSection privacyMode={privacyMode} lifecycle={makeLifecycle(loaded)} />);
+  const plain = view(false);
+  assert.match(plain, /private-removal/);
+  assert.match(plain, /private-protected/);
+  assert.doesNotMatch(view(true), /private-removal|private-protected/);
+});
+
 test("DeepCleanSection renders dual modes, protected summary, json scrub badge, and masks paths in privacy mode", () => {
   const initial = createInitialDeepCleanState("claude", "clean-traces-only");
   const req = beginDeepCleanPreview(initial, "claude");

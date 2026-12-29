@@ -203,7 +203,7 @@ export function DeepCleanPlanView({
                       {item.present ? "保留" : "未发现"}
                     </span>
                     <span>
-                      <strong>{item.label}</strong> — {item.detail}
+                      <strong>{item.label}</strong> — {maskSensitive(item.detail, privacyMode)}
                     </span>
                   </li>
                 ))}
@@ -262,7 +262,7 @@ export function DeepCleanPlanView({
                         </td>
                         <td>
                           <div className="extension-title">{item.label}</div>
-                          <div className="inline-tip">{item.detail}</div>
+                          <div className="inline-tip">{maskSensitive(item.detail, privacyMode)}</div>
                           <div className="mono mt-xxs">{maskUrlOrPathField(item.target, privacyMode)}</div>
                         </td>
                         <td className="mono">{item.bytes > 0 ? formatBytes(item.bytes) : "—"}</td>

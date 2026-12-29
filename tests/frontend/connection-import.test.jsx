@@ -3,6 +3,8 @@ import { flavorId as defaultFlavorId } from "../../compatibility/policy.json";
 import React, { act, Profiler, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "../../src/app/App";
+import { FlavorProvider } from "../../src/app/FlavorContext";
+import { ClientConnections } from "../../src/features/connections/ClientConnections";
 import { useWorkbench } from "../../src/app/useWorkbench";
 import { BusyProvider } from "../../src/shared/BusyButton";
 import * as ipc from "../../src/shared/ipc";
@@ -1917,6 +1919,24 @@ test("duplicate focus notifications do not requeue a status read, real blur inva
   expect(element.innerHTML).not.toContain("19.87");
   expect(element.innerHTML).not.toContain("余额较低");
   expect(ipc.activateClientPortalAction).not.toHaveBeenCalled();
+});
+
+test.each(["macos", "darwin"])("Antigravity offers an explicit app plugin install in the %s connections header", async os => {
+  const scan = { ...windowsCodexScan, os, arch:"aarch64", antigravity:{ detected:true, notes:[] } };
+  const onAuditUpdated = vi.fn();
+  ipc.getBuildFlavor.mockResolvedValue({ ...locked, clientPortal: { ...portal,
+    antigravityAppMcpUrl:"https://service.example/account/mcp",
+  } });
+  ipc.installAntigravityAppPlugin.mockResolvedValue("installed");
+  await act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ClientConnections client="antigravity" actions={{}} scan={scan} lifecycle={{scan}}
+      privacyMode={false} onAuditUpdated={onAuditUpdated} />
+  </BusyProvider></FlavorProvider>));
+  expect(ipc.installAntigravityAppPlugin).not.toHaveBeenCalled();
+  await click("安装 Antigravity 插件");
+  expect(ipc.installAntigravityAppPlugin).toHaveBeenCalledOnce();
+  expect(onAuditUpdated).toHaveBeenCalledOnce();
+  expect(element.textContent).toContain("插件已安装");
 });
 
 test("Mac plugin setup requires a click and distinguishes exported, installed and loaded states", async () => {

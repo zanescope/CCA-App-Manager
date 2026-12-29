@@ -1,5 +1,6 @@
 import { useId, useRef } from "react";
 import type { AuthEvidence } from "../../shared/ipc";
+import { maskSensitive } from "../../shared/privacy";
 import { ModalDialog } from "../../ui/ModalDialog";
 
 export interface ConnectionVerifyWarning {
@@ -38,7 +39,7 @@ export function ConnectionVerifyDialog({
   const displayReason =
     privacyMode && authEvidence === "redirect-blocked"
       ? `接口返回 HTTP ${statusCode ?? 302} 重定向（隐私模式已隐藏目标地址），已拦截跳转以防 API 密钥泄露。`
-      : reason;
+      : maskSensitive(reason, privacyMode);
   const mayLackModelsEndpoint =
     statusCode === 404 || authEvidence === "invalid-payload" || authEvidence === "empty-model-list";
   const tip = mayLackModelsEndpoint
@@ -95,7 +96,7 @@ export function ConnectionVerifyDialog({
 
       {syncWarning && (
         <p className="inline-tip m-0">
-          {syncedClientName ? `${syncedClientName} 预检未通过（${syncWarning}），本次仅为 ${clientName} ${action}配置。` : syncWarning}
+          {maskSensitive(syncedClientName ? `${syncedClientName} 预检未通过（${syncWarning}），本次仅为 ${clientName} ${action}配置。` : syncWarning, privacyMode)}
         </p>
       )}
 

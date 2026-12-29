@@ -143,6 +143,24 @@ test("precondition fallback ignores inherited property names in IPC diagnostics"
   expect(operationError({ code: "precondition_failed", reason: "config_drift" })).toContain("本地配置");
 });
 
+test.each([null, "auth-rejected", "invalid-payload", "empty-model-list", "redirect-blocked"])(
+  "connection verification masks diagnostic text for evidence %s", async authEvidence => {
+    const warning = {
+      commitMode: "save", clientName: "Codex", providerHost: "internal.example",
+      reason: "核验失败 https://internal.example/v1", authEvidence,
+      syncWarning: "同步失败 /Users/sensitive-profile/shared/file", saving: false,
+    };
+    const view = privacyMode => <ConnectionVerifyDialog warning={warning} privacyMode={privacyMode}
+      onConfirm={() => {}} onCancel={() => {}} />;
+    await render(view(false));
+    expect(document.body.textContent).toContain("https://internal.example/v1");
+    expect(document.body.textContent).toContain("sensitive-profile");
+    await render(view(true));
+    expect(document.body.textContent).toContain("验证结果");
+    expect(document.body.innerHTML).not.toMatch(/internal\.example|sensitive-profile/);
+  },
+);
+
 test("ConnectionVerifyDialog keeps focus out of the background opener while saving", async () => {
   const opener = document.createElement("button");
   opener.textContent = "opener";
