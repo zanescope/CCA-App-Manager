@@ -147,6 +147,15 @@ fn windows_authenticode_accepts_official_openai_opco_exe_and_blocks_wrong_produc
     let chatgpt_dir = tmp.join("chatgpt");
     std::fs::create_dir_all(&codex_dir).unwrap();
     std::fs::create_dir_all(&chatgpt_dir).unwrap();
+    for (root, product) in [
+        (&codex_dir, "codex-desktop"),
+        (&chatgpt_dir, "chatgpt-desktop"),
+    ] {
+        asar_core::fixture::AsarFixtureBuilder::new()
+            .with_package_version(product, "1.0.0")
+            .write_to_disk(&root.join("resources/app.asar"))
+            .unwrap();
+    }
     std::fs::write(
         codex_dir.join("AppxManifest.xml"),
         r#"<Package><Identity Name="OpenAI.Codex" Version="26.1120.5083.0" /></Package>"#,
@@ -794,4 +803,43 @@ fn unknown_error_requires_independent_format_evidence_and_can_only_be_rejected()
             .is_err()
         );
     }
+}
+
+#[test]
+fn local_appx_text_cannot_replace_required_product_metadata() {
+    let root = std::env::temp_dir().join(tx_engine::next_tx_id("product-identity"));
+    let resources = root.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let pin = OfficialPublisherPin::openai_codex();
+    let absent = verify_windows_product_identity(&root, &pin);
+    std::fs::write(
+        root.join("AppxManifest.xml"),
+        r#"<Package><Identity Name="OpenAI.Codex"/></Package>"#,
+    )
+    .unwrap();
+    let manifest_only = verify_windows_product_identity(&root, &pin);
+    let host = resources.join("app.asar");
+    asar_core::fixture::AsarFixtureBuilder::new()
+        .with_package_version("other-app", "1.0.0")
+        .write_to_disk(&host)
+        .unwrap();
+    let wrong = verify_windows_product_identity(&root, &pin);
+    asar_core::fixture::AsarFixtureBuilder::new()
+        .with_package_version("codex-desktop", "1.0.0")
+        .write_to_disk(&host)
+        .unwrap();
+    let matching = verify_windows_product_identity(&root, &pin);
+    #[cfg(unix)]
+    {
+        let external = root.join("original");
+        std::fs::rename(&host, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &host).unwrap();
+        assert!(verify_windows_product_identity(&root, &pin).is_err());
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        absent.is_err() && manifest_only.is_err() && wrong.is_err(),
+        "no ASAR={absent:?} only manifest={manifest_only:?} unrelated ASAR={wrong:?}"
+    );
+    matching.unwrap();
 }

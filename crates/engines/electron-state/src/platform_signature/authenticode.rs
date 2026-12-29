@@ -100,14 +100,7 @@ fn matches_windows_profile(
 }
 
 fn extract_xml_identity_name(manifest_xml: &str) -> Option<String> {
-    let start = manifest_xml.find("<Identity")?;
-    let end = manifest_xml[start..].find('>')? + start;
-    let tag = &manifest_xml[start..=end];
-    let needle = "Name=\"";
-    let name_pos = tag.find(needle)? + needle.len();
-    let name_end = tag[name_pos..].find('"')? + name_pos;
-    let val = tag[name_pos..name_end].trim();
-    (!val.is_empty()).then(|| val.to_string())
+    asar_core::appx_identity_attribute(manifest_xml, "Name")
 }
 
 /// Verify that an installation root belongs to the pinned Windows product (defending against
@@ -128,7 +121,8 @@ pub fn verify_windows_product_identity(
                     "Windows 包产品身份不匹配：实际 {actual}，期望 {expected_id}"
                 ));
             }
-            return Ok(());
+            // A mismatch can reject a package, but unsigned adjacent text
+            // cannot establish the identity of a shared-publisher host.
         }
     }
 
@@ -137,7 +131,18 @@ pub fn verify_windows_product_identity(
             install_root.join("resources").join("app.asar"),
             install_root.join("app").join("resources").join("app.asar"),
         ];
-        if let Some(asar_path) = asar_candidates.into_iter().find(|p| p.is_file()) {
+        let mut found = false;
+        for asar_path in asar_candidates {
+            tx_engine::checked_path(&asar_path).map_err(|_| "app.asar 路径不安全")?;
+            if !asar_path.try_exists().map_err(|_| "无法检查 app.asar")? {
+                continue;
+            }
+            if fs_guard::is_symlink_or_reparse(&asar_path).map_err(|_| "无法核对 app.asar 路径")?
+                || !asar_path.is_file()
+            {
+                return Err("app.asar 必须为非重定向的普通文件".into());
+            }
+            found = true;
             let parsed = asar_core::open_header(&asar_path)
                 .map_err(|e| format!("无法解析 app.asar 以核验产品身份：{e}"))?;
             let pkg_raw = parsed
@@ -161,6 +166,9 @@ pub fn verify_windows_product_identity(
                     "产品元数据与受信锚点不匹配（name='{name}', productName='{product}', 期望包含 '{marker}'）"
                 ));
             }
+        }
+        if !found {
+            return Err("缺少核对 Windows 产品身份所需的 app.asar".into());
         }
     }
 

@@ -54,28 +54,12 @@ pub fn default_claude_portable_dir() -> Option<PathBuf> {
 }
 
 fn appx_manifest_confirms_claude_identity(manifest_xml: &str) -> bool {
-    let lower = manifest_xml.to_ascii_lowercase();
-    let Some(pos) = lower.find("<identity") else {
-        return false;
-    };
-    let Some(end) = lower[pos..].find('>') else {
-        return false;
-    };
-    let tag = &lower[pos..=pos + end];
-    tag.contains("name=\"claude\"")
+    asar_core::appx_identity_attribute(manifest_xml, "Name")
+        .is_some_and(|value| value.eq_ignore_ascii_case("Claude"))
 }
 
 fn extract_manifest_version(manifest_xml: &str) -> Option<String> {
-    let lower = manifest_xml.to_ascii_lowercase();
-    let pos = lower.find("<identity")?;
-    let end = lower[pos..].find('>')?;
-    let tag = &manifest_xml[pos..=pos + end];
-    let lower_tag = &lower[pos..=pos + end];
-    let v_pos = lower_tag.find("version=\"")?;
-    let rest = &tag[v_pos + "version=\"".len()..];
-    let q_end = rest.find('"')?;
-    let ver = rest[..q_end].trim();
-    (!ver.is_empty()).then(|| ver.to_string())
+    asar_core::appx_identity_attribute(manifest_xml, "Version")
 }
 
 struct ClaudeLayout {

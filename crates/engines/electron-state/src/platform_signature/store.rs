@@ -345,35 +345,7 @@ pub fn evaluate_windows_store_package_provenance(
 
 use fs_guard::is_symlink_or_reparse;
 
-fn unescape_basic_xml_entities(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-fn extract_identity_attr(manifest_xml: &str, attr: &str) -> Option<String> {
-    let lower = manifest_xml.to_ascii_lowercase();
-    let start = lower.find("<identity")?;
-    let end = lower[start..].find('>')? + start;
-    let tag = &manifest_xml[start..=end];
-    let tag_lower = &lower[start..=end];
-    let needle = format!("{}=\"", attr.to_ascii_lowercase());
-    let mut from = 0usize;
-    while let Some(rel) = tag_lower[from..].find(&needle) {
-        let pos = from + rel;
-        let boundary_ok = pos == 0
-            || tag.as_bytes()[pos - 1].is_ascii_whitespace()
-            || tag.as_bytes()[pos - 1] == b'<';
-        if boundary_ok {
-            let val_start = pos + needle.len();
-            let val_end = tag[val_start..].find('"')? + val_start;
-            let decoded = unescape_basic_xml_entities(tag[val_start..val_end].trim());
-            return (!decoded.is_empty()).then_some(decoded);
-        }
-        from = pos + 1;
-    }
-    None
-}
+use asar_core::appx_identity_attribute as extract_identity_attr;
 
 /// Evaluate an extracted MSIX `AppxSignature.p7x` Authenticode report and `AppxManifest.xml`
 /// `<Identity Publisher="..."/>` against `pin` (strictly Store Marketplace pin, or Developer MSIX

@@ -243,15 +243,8 @@ pub fn clear_store_provenance_in_state_dir(state_dir: &Path) -> Result<()> {
 }
 
 fn appx_manifest_confirms_identity(manifest_xml: &str, expected_name: &str) -> bool {
-    let lower = manifest_xml.to_ascii_lowercase();
-    let Some(pos) = lower.find("<identity") else {
-        return false;
-    };
-    let Some(end) = lower[pos..].find('>') else {
-        return false;
-    };
-    let tag = &lower[pos..=pos + end];
-    tag.contains(&format!("name=\"{}\"", expected_name.to_ascii_lowercase()))
+    asar_core::appx_identity_attribute(manifest_xml, "Name")
+        .is_some_and(|value| value.eq_ignore_ascii_case(expected_name))
 }
 
 /// Load an authenticated Store `AppxBlockMap.xml` ONLY when:
@@ -2029,4 +2022,23 @@ fn verify_backup_files(
     }
 
     Ok(())
+}
+
+#[test]
+fn appx_identity_requires_one_direct_child_in_the_package_namespace() {
+    for xml in [
+        r#"<Package><!-- <Identity Name="Claude"/> --><Identity Name="Other"/></Package>"#,
+        r#"<Package><Child><Identity Name="Claude"/></Child></Package>"#,
+        r#"<Package><Identity Name="Claude"/><Identity Name="Other"/></Package>"#,
+        r#"<Package><Identity OtherName="Claude"/></Package>"#,
+        r#"<Package xmlns="urn:pkg"><Identity xmlns="urn:other" Name="Claude"/></Package>"#,
+        r#"<Bundle><Identity Name="Claude"/></Bundle>"#,
+        r#"<Package><Identity Name="Claude">"#,
+    ] {
+        assert!(!appx_manifest_confirms_identity(xml, "Claude"), "{xml}");
+    }
+    assert!(appx_manifest_confirms_identity(
+        "<Package xmlns='urn:pkg'><Identity Name = 'Claude'/></Package>",
+        "claude"
+    ));
 }

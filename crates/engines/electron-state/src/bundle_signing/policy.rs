@@ -61,6 +61,7 @@ const UNSURE: &str = "无法确认 macOS 应用的签名权限，已停止修改
 
 #[cfg(target_os = "macos")]
 pub(super) fn check_bundle(root: &Path) -> std::result::Result<(), &'static str> {
+    check_profile(root)?;
     let display = |args: &[&str]| {
         let mut command = std::process::Command::new("/usr/bin/codesign");
         command
@@ -94,6 +95,15 @@ pub(super) fn check_bundle(root: &Path) -> std::result::Result<(), &'static str>
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn check_profile(root: &Path) -> std::result::Result<(), &'static str> {
+    match std::fs::symlink_metadata(root.join("Contents/embedded.provisionprofile")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(UNSURE),
+        Ok(_) => Err("应用包包含签发配置文件，已暂停本地重签。已有备份仍可还原。"),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn bundle_architectures(info: &str) -> std::result::Result<&'static [&'static str], &'static str> {
     let mut formats = info.lines().filter_map(|line| line.strip_prefix("Format="));
     match (formats.next(), formats.next()) {
@@ -122,6 +132,32 @@ fn check_entitlements(
     let dict = plist.as_dictionary().ok_or(UNSURE)?;
     if dict.contains_key("com.apple.security.virtualization") {
         return Err("Claude.app 含有 Cowork 虚拟化权限，本地重签可能导致无法启动。请使用远程 MCP 或「服务」菜单。");
+    }
+    // Only Electron runtime switches and ordinary local device permissions
+    // can survive signing without the publisher's provisioning profile.
+    for (name, value) in dict {
+        if !matches!(
+            name.as_str(),
+            "com.apple.security.cs.allow-jit"
+                | "com.apple.security.cs.allow-unsigned-executable-memory"
+                | "com.apple.security.cs.allow-dyld-environment-variables"
+                | "com.apple.security.cs.disable-executable-page-protection"
+                | "com.apple.security.cs.disable-library-validation"
+                | "com.apple.security.device.audio-input"
+                | "com.apple.security.device.camera"
+                | "com.apple.security.device.microphone"
+                | "com.apple.security.automation.apple-events"
+                | "com.apple.security.network.client"
+                | "com.apple.security.network.server"
+                | "com.apple.security.files.user-selected.read-only"
+                | "com.apple.security.files.user-selected.read-write"
+                | "com.apple.security.app-sandbox"
+                | "com.apple.security.inherit"
+                | "com.apple.security.get-task-allow"
+        ) || value.as_boolean().is_none()
+        {
+            return Err("应用包含未核准的签名权限，已暂停本地重签。已有备份仍可还原。");
+        }
     }
     // Ad-hoc signing removes the main binary's Team ID. A valid nested
     // Electron framework retains its vendor identity, so --deep --strict can
@@ -283,5 +319,44 @@ mod tests {
         check_entitlements(Some(&output)).unwrap();
         output.stderr = b"CodeDirectory flags=0x12000(runtime,library-validation)".to_vec();
         assert!(check_entitlements(Some(&output)).is_err());
+    }
+
+    #[test]
+    fn entitlements_require_a_known_resignable_electron_capability() {
+        for name in [
+            "com.apple.developer.networking.networkextension",
+            "com.apple.application-identifier",
+            "application-identifier",
+            "com.apple.Attr.foo",
+            "keychain-access-groups",
+            "com.apple.security.application-groups",
+            "aps-environment",
+            "unknown-entitlement",
+        ] {
+            let mut output = valid_signature();
+            output.stdout =
+                format!("<plist><dict><key>{name}</key><true/></dict></plist>").into_bytes();
+            assert!(check_entitlements(Some(&output)).is_err(), "{name}");
+        }
+        let mut output = valid_signature();
+        output.stdout=b"<plist><dict><key>com.apple.security.cs.allow-jit</key><true/><key>com.apple.security.device.audio-input</key><true/></dict></plist>".to_vec();
+        check_entitlements(Some(&output)).unwrap();
+    }
+
+    #[test]
+    fn profile_presence_even_a_dangling_link_prevents_resigning() {
+        let dir = std::env::temp_dir().join(tx_engine::next_tx_id("profile-policy"));
+        let profile = dir.join("Contents/embedded.provisionprofile");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        check_profile(&dir).unwrap();
+        std::fs::write(&profile, []).unwrap();
+        assert!(check_profile(&dir).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&profile).unwrap();
+            std::os::unix::fs::symlink(dir.join("absent"), &profile).unwrap();
+            assert!(check_profile(&dir).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

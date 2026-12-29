@@ -3,6 +3,27 @@
 //! signature policy or application adapters.
 //! SPDX-License-Identifier: AGPL-3.0-only
 
+/// Read a single attribute from the package's one direct Identity element.
+/// This parses metadata only. Trust in a manifest still requires package proof.
+pub fn appx_identity_attribute(xml: &str, attribute: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "Package" {
+        return None;
+    }
+    let mut identities = root.children().filter(|node| {
+        node.is_element()
+            && node.tag_name().name() == "Identity"
+            && node.tag_name().namespace() == root.tag_name().namespace()
+    });
+    let id = identities.next()?;
+    if identities.next().is_some() {
+        return None;
+    }
+    let value = id.attribute(attribute)?.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 pub mod fixture;
 pub mod integrity;
 pub mod parser;

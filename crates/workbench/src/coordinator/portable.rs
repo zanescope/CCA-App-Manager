@@ -118,15 +118,8 @@ impl PortableStagingRecord {
 }
 
 fn appx_manifest_confirms_codex_identity(manifest_xml: &str) -> bool {
-    let lower = manifest_xml.to_ascii_lowercase();
-    let Some(pos) = lower.find("<identity") else {
-        return false;
-    };
-    let Some(end) = lower[pos..].find('>') else {
-        return false;
-    };
-    let tag = &lower[pos..=pos + end];
-    tag.contains("name=\"openai.codex\"")
+    asar_core::appx_identity_attribute(manifest_xml, "Name")
+        .is_some_and(|value| value.eq_ignore_ascii_case("OpenAI.Codex"))
 }
 
 /// Load a verified Store `AppxBlockMap.xml` from `dest_root` ONLY when `expected_blockmap_sha256`
