@@ -1141,6 +1141,36 @@ impl OperationCoordinator {
             ));
         }
 
+        // The first-write receipt is shared by every installation using this
+        // config. A confirmation must not discard a still-reversible baseline.
+        let raw = fs::read(lock.validate_target(&patch_path)?)?;
+        let invalid = || {
+            WorkbenchError::new(
+                ErrorCode::ManualReviewRequired,
+                "Codex 语言还原记录损坏或与配置位置不符。已保留原记录，请人工核查。",
+            )
+        };
+        let patch: LocaleFieldPatch = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+        let current_path = cfg_path.to_string_lossy();
+        #[cfg(windows)]
+        let same_path = patch.config_path.eq_ignore_ascii_case(&current_path);
+        #[cfg(not(windows))]
+        let same_path = patch.config_path == current_path;
+        if !same_path || patch.written_value.trim().is_empty() {
+            return Err(invalid());
+        }
+        let current = Self::read_utf8_with_sha_if_exists(&lock.validate_target(&cfg_path)?)?;
+        let text = current.as_ref().map(|(text, _)| text.as_str());
+        if !matches!(
+            plan_revert_locale_override(text, &patch)?,
+            LocaleRevertPlan::ConflictPreserved { .. }
+        ) {
+            return Err(WorkbenchError::precondition(
+                "当前没有待解决的 Codex 语言冲突。已保留还原记录。",
+            ));
+        }
+        let config_sha = current.map(|(_, sha)| sha);
+        let expected = BTreeMap::from([("codex_locale_patch".to_owned(), Some(sha256_hex(&raw)))]);
         let note = if resolution_note.trim().is_empty() {
             "用户已显式确认解决 config.toml 语言配置冲突并清理首次基线记录".to_string()
         } else {
@@ -1161,7 +1191,23 @@ impl OperationCoordinator {
                 &writes,
             )
             .note(&note)
-            .before_commit(&mut || session.enter_wal_commit())
+            .expected_sources(&expected)
+            .before_commit(&mut || {
+                // The config is not a WAL write target. Check for external
+                // edits during staging without ever rewriting the user's file.
+                let path = lock.validate_target(&cfg_path)?;
+                let observed = match tx_engine::file_sha256_hex(&path) {
+                    Ok(sha) => Some(sha),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(err.into()),
+                };
+                if observed != config_sha {
+                    return Err(tx_engine::TxError::ValidationFailed(
+                        "Codex 配置已变化，请重新核查语言设置。".into(),
+                    ));
+                }
+                session.enter_wal_commit()
+            })
             .execute(lock, &self.audit_store)
         })
         .map_err(WorkbenchError::from);

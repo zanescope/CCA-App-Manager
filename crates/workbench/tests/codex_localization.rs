@@ -1566,6 +1566,88 @@ fn portable_clone_recovers_after_publish_before_audit_with_exact_single_audit() 
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn resolve_codex_locale_conflict_never_drops_a_valid_or_unverified_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("CodexPortable");
+    let target = build_synthetic_codex_install(&root, "1.9.1", CODEX_SYNTHETIC_MAIN_JS);
+    let home = base.join(".codex");
+    fs::create_dir_all(&home).unwrap();
+    let cfg = home.join("config.toml");
+    let original = "[desktop]\nlocaleOverride = 'fr-FR'\n";
+    fs::write(&cfg, original).unwrap();
+    let coord = make_codex_coordinator(&base, &target, &home, workbench::default_flavor_id());
+    let sig = StaticSig(CodeSignatureStatus::UnsignedOrUnverified);
+    let stopped = StaticProbe(vec![]);
+    coord
+        .execute_guarded_codex_localize(
+            &target,
+            &CodexLocalizeOptions::default(),
+            "tx-protect-locale",
+            &sig,
+            &stopped,
+        )
+        .unwrap();
+    let patch = coord.codex_locale_patch_path(&cfg).unwrap();
+    let receipt = fs::read(&patch).unwrap();
+    let user_mcp = "[mcp_servers.user]\ncommand = 'user-tool'\n";
+    let current = fs::read_to_string(&cfg).unwrap() + user_mcp;
+    fs::write(&cfg, &current).unwrap();
+    let resolve = || coord.resolve_codex_locale_conflict(&root, "keep current language");
+    assert_eq!(
+        resolve().unwrap_err().code,
+        workbench::ErrorCode::PreconditionFailed
+    );
+    assert_eq!(fs::read(&patch).unwrap(), receipt);
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), current);
+
+    let mut absent: LocaleFieldPatch = serde_json::from_slice(&receipt).unwrap();
+    absent.config_existed_before = false;
+    absent.desktop_table_existed_before = false;
+    absent.previous_value = None;
+    let absent = serde_json::to_vec(&absent).unwrap();
+    fs::write(&patch, &absent).unwrap();
+    fs::remove_file(&cfg).unwrap();
+    assert_eq!(
+        resolve().unwrap_err().code,
+        workbench::ErrorCode::PreconditionFailed
+    );
+    assert_eq!(fs::read(&patch).unwrap(), absent);
+    assert!(!cfg.exists());
+
+    let changed = current.replace("zh-CN", "ja-JP");
+    assert_ne!(current, changed);
+    fs::write(&cfg, &changed).unwrap();
+    let mut foreign: LocaleFieldPatch = serde_json::from_slice(&receipt).unwrap();
+    foreign.config_path = home.join("other.toml").display().to_string();
+    for bytes in [b"{".to_vec(), serde_json::to_vec(&foreign).unwrap()] {
+        fs::write(&patch, &bytes).unwrap();
+        assert_eq!(
+            resolve().unwrap_err().code,
+            workbench::ErrorCode::ManualReviewRequired
+        );
+        assert_eq!(fs::read(&patch).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), changed);
+    }
+    assert!(!coord
+        .audit_store
+        .list()
+        .unwrap()
+        .iter()
+        .any(|r| r.action == "codex-locale-conflict-resolved"));
+    fs::write(&patch, &receipt).unwrap();
+    fs::write(&cfg, current).unwrap();
+    coord
+        .execute_guarded_codex_restore(&target, "tx-real-restore", &sig, &stopped)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        format!("{original}{user_mcp}")
+    );
+    assert!(!patch.exists());
+}
+
 /// P2-2 regression:
 /// `resolve_codex_locale_conflict` runs through WAL file transaction; crashing after
 /// committing the deletion (`AfterTerminalBeforeAudit`) replays EXACTLY ONE audit record
