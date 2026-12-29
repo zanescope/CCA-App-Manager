@@ -68,6 +68,22 @@ impl SignatureVerifier for VerifiedStoreMock {
 #[path = "support/antigravity_fixture.rs"]
 mod antigravity_fixture;
 
+fn antigravity_config(
+    coordinator: &OperationCoordinator,
+    brand: &str,
+    balance: Option<&str>,
+    website: Option<&str>,
+) -> workbench::AntigravityPortalConfig {
+    serde_json::from_value(serde_json::json!({
+        "brandName":brand,
+        "routeStatePath":coordinator.antigravity_portal_route_state_path(),
+        "balanceEndpointUrl":balance,
+        "websiteUrl":website,
+        "allowRouteSwitch":true,
+    }))
+    .unwrap()
+}
+
 #[test]
 fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly() {
     let tmp = tempdir().unwrap();
@@ -128,12 +144,14 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
     #[cfg(not(windows))]
     {
         let err_apply = coordinator
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_portal_config(
                 &asar_path,
-                "Demo Portal",
-                Some("https://gateway.example.com/v1/usage".into()),
-                Some("https://portal.example.com".into()),
-                true,
+                antigravity_config(
+                    &coordinator,
+                    "Demo Portal",
+                    Some("https://gateway.example.com/v1/usage"),
+                    Some("https://portal.example.com"),
+                ),
                 &NoProcesses,
             )
             .expect_err("non-Windows must reject Antigravity in-process portal");
@@ -155,12 +173,14 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
     #[cfg(windows)]
     {
         let apply1 = coordinator
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_portal_config(
                 &asar_path,
-                "Demo Portal",
-                Some("https://gateway.example.com/v1/usage".into()),
-                Some("https://portal.example.com".into()),
-                true,
+                antigravity_config(
+                    &coordinator,
+                    "Demo Portal",
+                    Some("https://gateway.example.com/v1/usage"),
+                    Some("https://portal.example.com"),
+                ),
                 &NoProcesses,
             )
             .unwrap();
@@ -171,12 +191,14 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
         );
 
         let apply2 = coordinator
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_portal_config(
                 &asar_path,
-                "Demo Portal",
-                Some("https://gateway.example.com/v1/usage".into()),
-                Some("https://portal.example.com".into()),
-                true,
+                antigravity_config(
+                    &coordinator,
+                    "Demo Portal",
+                    Some("https://gateway.example.com/v1/usage"),
+                    Some("https://portal.example.com"),
+                ),
                 &NoProcesses,
             )
             .unwrap();
@@ -213,12 +235,9 @@ fn antigravity_in_process_portal_coexists_with_localization_and_restores_cleanly
             .unwrap();
 
         coordinator
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_portal_config(
                 &asar_path,
-                "Demo Portal",
-                None,
-                None,
-                true,
+                antigravity_config(&coordinator, "Demo Portal", None, None),
                 &NoProcesses,
             )
             .unwrap();
@@ -784,15 +803,17 @@ fn live_isolated_antigravity_238_portal_patch_boot_and_restore() {
 
     let install = || {
         coordinator
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_portal_config(
                 &asar_path,
-                "CCA Live Probe",
-                Some("https://gateway.example.com/api/client/balance".into()),
-                Some("https://portal.example.com".into()),
-                true,
+                antigravity_config(
+                    &coordinator,
+                    "CCA Live Probe",
+                    Some("https://gateway.example.com/api/client/balance"),
+                    Some("https://portal.example.com"),
+                ),
                 &NoProcesses,
             )
-            .expect("apply_antigravity_in_process_portal must succeed on the isolated client")
+            .expect("apply_antigravity_portal_config must succeed on the isolated client")
     };
     assert!(!install().already_up_to_date);
     let first_removal = coordinator

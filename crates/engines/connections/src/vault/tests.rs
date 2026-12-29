@@ -198,8 +198,16 @@ fn missing_empty_and_raw_bytes_stay_distinct_and_damaged_or_rebound_snapshots_fa
 #[cfg(not(windows))]
 #[test]
 fn windows_portal_secrets_cannot_report_success_on_other_hosts() {
-    assert!(super::write_antigravity_portal_secret("fixture").is_err());
-    assert!(super::delete_antigravity_portal_secret().is_err());
+    let flavor = "fixture";
+    let store = super::GatewayStore::default();
+    let route = super::GatewayCredential {
+        secret_ref: super::GatewayCredential::next_target(flavor, ""),
+        generation: "fixture-1".into(),
+        gateway_url: "https://gateway.invalid/v1".into(),
+        wire_protocol: "openai".into(),
+    };
+    assert!(route.publish(&store, flavor, "fixture").is_err());
+    assert!(store.clear_flavor(flavor).is_err());
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

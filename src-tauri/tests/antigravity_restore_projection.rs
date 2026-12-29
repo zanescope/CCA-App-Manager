@@ -127,8 +127,14 @@ fn exercise_restore(command: &str, portal: bool, hot_switch: bool) {
         .unwrap();
     let localized = fs::read(&archive).unwrap();
     if portal {
+        let config = serde_json::from_value(json!({
+            "brandName":"Fixture",
+            "routeStatePath":coord.antigravity_portal_route_state_path(),
+            "allowRouteSwitch":true,
+        }))
+        .unwrap();
         coord
-            .apply_antigravity_in_process_portal(&archive, "Fixture", None, None, true, &Stopped)
+            .apply_antigravity_portal_config(&archive, config, &Stopped)
             .unwrap();
     }
     let route = coord.antigravity_portal_route_state_path();

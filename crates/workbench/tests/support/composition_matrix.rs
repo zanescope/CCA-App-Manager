@@ -104,12 +104,9 @@ fn antigravity_three_rounds_preserve_the_other_component_and_never_write_the_exe
     };
     let install = || {
         coord
-            .apply_antigravity_in_process_portal(
+            .apply_antigravity_portal_config(
                 &archive,
-                "Fixture",
-                None,
-                None,
-                true,
+                antigravity_config(&coord, "Fixture", None, None),
                 &NoProcesses,
             )
             .unwrap()

@@ -77,15 +77,13 @@ impl PluginHost for Host<'_> {
     }
     fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError> {
         assert_eq!(app, TargetApp::Antigravity);
+        let Some(RecoveryPlugin::Antigravity(config)) = self.recovery_plugin(app, None)? else {
+            return Err(WorkbenchError::precondition(
+                "当前构建没有启用 Antigravity 配置插件。",
+            ));
+        };
         self.0
-            .apply_antigravity_in_process_portal(
-                path,
-                "Demo Portal",
-                None,
-                None,
-                true,
-                &Processes(false),
-            )
+            .apply_antigravity_portal_config(path, *config, &Processes(false))
             .map(|_| ())
     }
 }
