@@ -581,7 +581,8 @@ impl OperationCoordinator {
                         )));
                     }
                 }
-                session.enter_wal_commit()
+                session.enter_wal_commit()?;
+                crate::compatibility::before_archive_commit(self, &session.target, lock)
             },
         )
         .map_err(|e| self.baseline_error(&session.phase, lock, target, e))

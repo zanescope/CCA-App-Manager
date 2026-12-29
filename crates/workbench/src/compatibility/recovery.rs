@@ -123,11 +123,56 @@ pub(super) fn custom_snapshot() -> Option<preferences::CustomSnapshot> {
     })
 }
 
+pub(super) fn project_choices(
+    history: &Path,
+    before: &Intent,
+    after: &Intent,
+) -> Result<(), WorkbenchError> {
+    RECOVERY.with_borrow(|scope| {
+        if let Some(grant) = scope.as_ref().and_then(|e| e.approval.handoff.as_ref()) {
+            grant.project_choices(history, before, after)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn before_archive_commit(
+    coord: &OperationCoordinator,
+    target: &InstallTargetFiles,
+    lock: &tx_engine::TargetLockGuard,
+) -> tx_engine::Result<()> {
+    let check = || -> Result<(), WorkbenchError> {
+        let Some(plugin) = RECOVERY.with_borrow(|scope| {
+            scope
+                .as_ref()
+                .map(|e| matches!(e.feature, Feature::Plugin(_) | Feature::LegacySidebar(_)))
+        }) else {
+            return Ok(());
+        };
+        // Re-read consent and the signed restrictions at the last abortable
+        // boundary. Manual removals and exact restores never use this scope.
+        let feed = compatibility_feed::load(coord);
+        policy::check_restrictions(coord, target, plugin, &feed)?;
+        verify_with_gate(coord, target, plugin, &feed, Some(lock))
+    };
+    check().map_err(|e| tx_engine::TxError::CommitGate(Box::new(e)))
+}
+
 pub(super) fn verify_locked(
     coord: &OperationCoordinator,
     target: &InstallTargetFiles,
     plugin: bool,
     feed: &CompatibilityFeed,
+) -> Result<(), WorkbenchError> {
+    verify_with_gate(coord, target, plugin, feed, None)
+}
+
+fn verify_with_gate(
+    coord: &OperationCoordinator,
+    target: &InstallTargetFiles,
+    plugin: bool,
+    feed: &CompatibilityFeed,
+    committing: Option<&tx_engine::TargetLockGuard>,
 ) -> Result<(), WorkbenchError> {
     RECOVERY.with_borrow(|expected| {
         let Some(expected) = expected else {
@@ -219,11 +264,21 @@ pub(super) fn verify_locked(
             return Err(invalid());
         }
         if let Some(authorized) = &expected.approval.handoff {
-            if handoff::Authorization::read(&expected.key, &expected.version, &current)?.as_ref()
+            if handoff::Authorization::resolve(
+                coord,
+                target,
+                &expected.key,
+                &expected.version,
+                &current,
+            )?
+            .as_ref()
                 != Some(authorized)
                 || !authorized.matches(target, &baseline, &current)?
             {
                 return Err(invalid());
+            }
+            if let Some(lock) = committing {
+                authorized.stage(coord, target, &expected.key, lock, &baseline)?;
             }
         }
         Ok(())

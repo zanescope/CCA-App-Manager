@@ -150,6 +150,16 @@ pub(super) fn update<T: DeserializeOwned + Serialize + Default + PartialEq + Clo
     path: &Path,
     change: impl FnOnce(&mut T),
 ) -> Result<T, WorkbenchError> {
+    try_update(path, |value| {
+        change(value);
+        Ok(())
+    })
+}
+
+pub(super) fn try_update<T: DeserializeOwned + Serialize + Default + PartialEq + Clone>(
+    path: &Path,
+    change: impl FnOnce(&mut T) -> Result<(), WorkbenchError>,
+) -> Result<T, WorkbenchError> {
     let dir = path
         .parent()
         .ok_or_else(|| WorkbenchError::precondition("兼容性目录无效。"))?;
@@ -170,7 +180,7 @@ pub(super) fn update<T: DeserializeOwned + Serialize + Default + PartialEq + Clo
         .map_err(|_| WorkbenchError::new(ErrorCode::OperationBusy, "正在保存兼容性设置。"))?;
     let previous: T = read(path)?;
     let mut next = previous.clone();
-    change(&mut next);
+    change(&mut next)?;
     if next != previous || !path.is_file() {
         // Match write_atomic_json's exact encoding (including indentation).
         // The legacy reader also accepts a file of exactly 8192 bytes.

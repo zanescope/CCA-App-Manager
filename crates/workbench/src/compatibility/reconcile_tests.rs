@@ -2627,3 +2627,397 @@ fn agy_review_cross_archive_csp_blocks_before_backup_or_publication() {
         .active_backup
         .is_none());
 }
+
+#[cfg(windows)]
+fn reviewed_replacement(version: &str, language: bool) -> (Fixture, TestChannel, PathBuf) {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    f.upgrade(version);
+    let channel = TestChannel::new(&mut f.coord);
+    f.feed = channel.with_rules(
+        &f.coord,
+        5,
+        serde_json::json!([
+            {"app":"antigravity","localization":language,"plugin":!language}
+        ]),
+    );
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    (f, channel, key)
+}
+
+#[cfg(windows)]
+fn rescan(f: &Fixture) -> AllAppsScanReport {
+    let empty = serde_json::json!({
+        "detected":false,"installKind":"not-found","hasBackup":false,"cliDetected":false,
+        "portableRecommended":false,"hasStaleApiKeyHelper":false,"cacheDirsFound":0,"notes":[]
+    });
+    crate::scan::scan_results(
+        &f.coord,
+        false,
+        serde_json::from_value(empty.clone()).unwrap(),
+        serde_json::from_value(empty).unwrap(),
+        serde_json::from_value(serde_json::json!({
+           "detected":true,"installKind":"windows-user","installRoot":f.target.install_root,
+           "asarPath":f.target.primary_asar,"hasBackup":false,"cacheDirsFound":0,"notes":[]
+        }))
+        .unwrap(),
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn chain_receipt_loss_does_not_turn_a_pending_choice_into_live_translation() {
+    for failure in ["missing", "malformed", "stale", "write"] {
+        let (mut f, _channel, key) = reviewed_replacement("2.38.0", false);
+        let id = tx_engine::canonical_install_root_id(&f.target.install_root)
+            .unwrap()
+            .1;
+        let path = key
+            .parent()
+            .unwrap()
+            .join("receipts")
+            .join(format!("antigravity-{id}.json"));
+        let prior = fs::read(&path).unwrap();
+        let desired = preferences::read::<Intent>(&key).unwrap();
+        if failure == "write" {
+            fs::rename(&path, path.with_extension("old")).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+        let (changed, status) = f.inspect("2.38.0", false);
+        assert!(changed, "{status:?}");
+        assert_eq!(status.localization, "blocked");
+        assert_eq!(status.plugin, "restored");
+        match failure {
+            "stale" => fs::write(&path, prior).unwrap(),
+            "malformed" => fs::write(&path, b"{").unwrap(),
+            "missing" => fs::remove_file(&path).unwrap(),
+            _ => {}
+        }
+        let state = || {
+            asar_core::fixture::snapshot_dir_sha256(f.coord.shared_state.base_dir(), false).unwrap()
+        };
+        let before = state();
+        let scan = rescan(&f);
+        assert!(
+            scan.antigravity.has_backup && scan.antigravity.portal_installed,
+            "{:?}",
+            scan.antigravity
+        );
+        assert_eq!(state(), before);
+        assert_eq!(
+            adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+            (true, false)
+        );
+        let removed = f
+            .coord
+            .remove_antigravity_in_process_portal(&f.target.primary_asar, &Processes(false))
+            .unwrap();
+        let after =
+            adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap();
+        assert_eq!(
+            (
+                scan.antigravity.localized,
+                removed.preserved_localization,
+                after
+            ),
+            (false, false, (false, false)),
+            "{failure}"
+        );
+        assert_eq!(
+            fs::read(&f.target.primary_asar).unwrap(),
+            fixture::antigravity_asar("2.38.0")
+        );
+        assert_eq!(
+            preferences::read::<Intent>(&key).unwrap().language,
+            desired.language
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn chain_partial_reinstall_restarts_from_either_committed_layer() {
+    for (version, language) in [("2.38.0", false), ("2.35.0", true), ("2.35.0", false)] {
+        let (mut f, channel, key) = reviewed_replacement(version, language);
+        let path = key.with_extension("reinstall.json");
+        let original = fs::read(&path).unwrap();
+        let (changed, status) = f.inspect(version, false);
+        assert!(changed, "{status:?}");
+        assert_eq!(
+            adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+            (!language, language)
+        );
+        fs::write(&path, &original).unwrap();
+        f.feed = channel.with_rules(&f.coord, 6, serde_json::json!([]));
+        for expected in [true, false] {
+            f.state = RunState::default();
+            let (changed, status) = f.inspect(version, false);
+            assert_eq!(changed, expected, "{status:?}");
+            assert_eq!(
+                adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar)
+                    .unwrap(),
+                (true, true)
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn chain_same_version_replacement_after_commit_never_inherits_approval() {
+    struct Swap<'a>(Host<'a>, &'static str);
+    impl PluginHost for Swap<'_> {
+        fn enabled(&self, app: TargetApp) -> bool {
+            self.0.enabled(app)
+        }
+        fn recovery_plugin(
+            &self,
+            app: TargetApp,
+            addon: Option<&'static [u8]>,
+        ) -> Result<Option<RecoveryPlugin>, WorkbenchError> {
+            self.0.recovery_plugin(app, addon)
+        }
+        fn prepare_recovery(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError> {
+            self.0.prepare_recovery(app, path)
+        }
+        fn finish_recovery(&self, app: TargetApp) {
+            self.0.finish_recovery(app);
+        }
+        fn install(&self, app: TargetApp, path: &Path) -> Result<(), WorkbenchError> {
+            self.0.install(app, path)?;
+            // A separate updater publishes another signed build after the mutation lock is released.
+            fs::write(path, fixture::antigravity_asar(self.1)).unwrap();
+            Ok(())
+        }
+    }
+    for build in ["2.38.0", r#"2.38.0","build":"other"#] {
+        let (mut f, channel, _) = reviewed_replacement("2.38.0", false);
+        let (changed, status) = f.inspect_with("2.38.0", false, |coord| Swap(Host(coord), build));
+        assert!(changed, "{status:?}");
+        let current = fs::read(&f.target.primary_asar).unwrap();
+        assert_eq!(current, fixture::antigravity_asar(build));
+        f.feed = channel.with_rules(&f.coord, 6, serde_json::json!([]));
+        f.state = RunState::default();
+        let (changed, status) = f.inspect("2.38.0", false);
+        assert!(!changed, "{status:?}");
+        assert_eq!(fs::read(&f.target.primary_asar).unwrap(), current);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn chain_recent_scan_cannot_suppress_approved_recovery_of_same_version() {
+    let f = Fixture::new();
+    f.localize();
+    f.install();
+    let runtime = CompatibilityRuntime::default();
+    let scan = rescan(&f);
+    assert!(
+        scan.antigravity.localized
+            && scan.antigravity.portal_installed
+            && scan.antigravity.has_backup
+    );
+    runtime.scanned(&scan);
+    f.upgrade("2.38.0");
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    let snapshot = Snapshot {
+        settings: Settings::default(),
+        feed: f.feed.clone(),
+    };
+    let report = runtime
+        .reconcile(&f.coord, &Processes(false), snapshot, &Host(&f.coord))
+        .unwrap();
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn chain_automatic_restore_observes_opt_out_before_wal_committing() {
+    use crate::operation_guard::{ActiveOperationSnapshot, OperationPhase, QuitPolicy};
+    let mut f = Fixture::new();
+    f.localize();
+    f.upgrade("2.41.0");
+    let path = preferences::key(&f.coord, &f.target)
+        .unwrap()
+        .with_file_name("preferences.json");
+    let old = fs::read(&f.target.primary_asar).unwrap();
+    f.coord.operation_tracker.set_phase_observer(Some(
+        move |active: &ActiveOperationSnapshot, _: &QuitPolicy| {
+            if active.phase == OperationPhase::Committing {
+                preferences::update(&path, |settings: &mut Settings| {
+                    settings.auto_restore = false
+                })
+                .unwrap();
+            }
+        },
+    ));
+    let (changed, status) = f.inspect("2.41.0", false);
+    assert!(
+        !preferences::settings(&f.coord, None, None)
+            .unwrap()
+            .auto_restore
+    );
+    assert!(!changed, "{status:?}");
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), old);
+    assert!(f
+        .coord
+        .discover_pending(&f.target.install_root)
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn chain_model_hooks_alone_are_not_a_claude_translation() {
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("Claude");
+    let primary = root.join("resources/app.asar");
+    let secondary = root.join("resources/ion-dist.asar");
+    let exe = root.join("Claude.exe");
+    let replace = |version: &str| {
+        let first = AsarFixtureBuilder::new()
+            .with_package_version("claude", version)
+            .add_text(".vite/build/launcher.js", r#"require("./index.pre.js");"#)
+            .add_text(
+                ".vite/build/mainView.js",
+                "const c=require('electron');c.contextBridge.exposeInMainWorld('electronIntl',{});",
+            )
+            .add_text(
+                ".vite/build/main-Future.js",
+                include_str!("../../../../tests/fixtures/claude-models/main.js"),
+            )
+            .add_text(
+                ".vite/build/schema-future.mjs",
+                include_str!("../../../../tests/fixtures/claude-models/schema.mjs"),
+            )
+            .write_to_disk(&primary)
+            .unwrap();
+        let second = AsarFixtureBuilder::new()
+            .add_text("index.html", format!("<p>{version}</p>"))
+            .write_to_disk(&secondary)
+            .unwrap();
+        fs::write(
+            &exe,
+            build_synthetic_electron_exe(&[("app.asar", &first), ("ion-dist.asar", &second)]),
+        )
+        .unwrap();
+    };
+    replace("19.0.1");
+    let guard = PathGuard::empty();
+    guard.allow_root(&root).unwrap();
+    let target = InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root.clone(),
+        primary_asar: primary.clone(),
+        secondary_asar: Some(secondary.clone()),
+        exe_path: Some(exe.clone()),
+        explicit_app_version: None,
+    };
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("state")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    )
+    .with_signature_verifiers(
+        SignatureVerifierRegistry::conservative()
+            .with_verifier_override("claude", Arc::new(Signed)),
+    );
+
+    let original = asar_core::fixture::snapshot_dir_sha256(&root, false).unwrap();
+    coord
+        .apply_claude_portal_config(
+            &primary,
+            adapter_claude::ClaudePortalConfig {
+                model_endpoint: Some("https://api.example.com/v1/models".into()),
+                validation_protocol: None,
+                allow_custom_endpoints: false,
+                balance_helper: None,
+                brand_name: "Fixture".into(),
+                website_url: None,
+                allow_mode_relaunch: true,
+                badge_icon_data_url: None,
+                theme_accent: None,
+                actions: vec![],
+            },
+            &Processes(false),
+        )
+        .unwrap();
+    assert!(asar_core::open_header(&primary)
+        .unwrap()
+        .read_entry_utf8(".vite/build/main-Future.js")
+        .unwrap()
+        .contains("CCA_MODEL_HOOK_"));
+    let report = coord
+        .remove_claude_in_process_portal(&primary, &Processes(false))
+        .unwrap();
+    assert!(!report.preserved_localization);
+    assert_eq!(
+        asar_core::fixture::snapshot_dir_sha256(&root, false).unwrap(),
+        original
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn chain_reinstall_replays_only_finalized_outputs_across_wal_interruptions() {
+    use tx_engine::CrashPoint::*;
+    for (version, first_language) in [("2.35.0", true), ("2.35.0", false), ("2.38.0", false)] {
+        for point in [
+            MidCommittingAfter(1),
+            AfterTerminalBeforeAudit,
+            AfterAuditBeforeCleanup,
+            AfterCleanupBeforeArchive,
+        ] {
+            let (mut f, channel, history) = reviewed_replacement(version, first_language);
+            let (changed, _) =
+                tx_engine::fault_injection::with(point, || f.inspect(version, false));
+            assert!(!changed, "{point:?}");
+            let mut pending = f.coord.discover_pending(&f.target.install_root).unwrap();
+            assert!(pending.len() <= 1);
+            if let Some(tx) = pending.pop() {
+                for _ in 0..2 {
+                    f.coord
+                        .recover_pending(
+                            "antigravity",
+                            &f.target.install_root,
+                            &tx.tx_id,
+                            &Processes(false),
+                        )
+                        .unwrap();
+                }
+            }
+            assert!(f
+                .coord
+                .discover_pending(&f.target.install_root)
+                .unwrap()
+                .is_empty());
+            f.feed = channel.with_rules(&f.coord, 6, serde_json::json!([]));
+            for expected in [true, false] {
+                f.state = RunState::default();
+                let (changed, status) = f.inspect(version, false);
+                assert_eq!(changed, expected, "{point:?} {status:?}");
+                assert_eq!(
+                    adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar)
+                        .unwrap(),
+                    (true, true)
+                );
+            }
+            let saved = preferences::read::<Intent>(&history).unwrap();
+            assert!(saved.has_language_on(version));
+            assert_eq!(saved.plugin.unwrap().version, version);
+        }
+    }
+}

@@ -1,0 +1,3 @@
+
+            function check(provider,name){if(provider===void 0||matcher.test(name.toLowerCase()))return{ok:!0};switch(provider){case'anthropic':case'anthropicAws':case'anthropicGoogleCloud':return false}}
+            function validate(provider,name){if(test.test(name.trim().toLowerCase()))return{ok:!1,why:'tier_alias'};if(!check(provider))return valid(name)&&!invalid(name)?{ok:!1,why:'not_anthropic'}:{ok:!0,unverified:!1}}

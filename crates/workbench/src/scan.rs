@@ -424,7 +424,7 @@ fn scan_all_apps_inner(
 }
 
 #[cfg(test)]
-fn scan_results(
+pub(crate) fn scan_results(
     coordinator: &crate::coordinator::OperationCoordinator,
     manual: bool,
     codex: CodexInstallation,

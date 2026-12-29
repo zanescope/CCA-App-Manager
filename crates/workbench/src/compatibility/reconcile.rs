@@ -432,7 +432,7 @@ impl RunState {
         let mut policy = Policy::resolve(coord, run.feed, &target, Some(version))?;
         let history = preferences::key(coord, &target)?;
         let intent = preferences::read::<Intent>(&history)?;
-        let handoff = handoff::Authorization::read(&history, version, &intent)?;
+        let handoff = handoff::Authorization::resolve(coord, &target, &history, version, &intent)?;
         let revision_ahead = intent
             .plugin
             .as_ref()
@@ -575,7 +575,12 @@ impl RunState {
             }
         };
         let probe = projected.plugin;
-        let has_plugin = client.marked || probe.is_some_and(|p| p.installed);
+        // A 30 s discovery result can belong to an earlier build at the
+        // same path. Use the headers and baseline examined in this pass.
+        let live_portal = language::portal_language(coord, app, &target, &parsed, version)?;
+        let has_plugin = live_portal.is_some()
+            || (legacy_codex && client.marked)
+            || probe.is_some_and(|p| p.installed);
         // Legacy marks describe what is installed, but cannot establish
         // consent to replay a plugin or infer the user's original locale.
         status.preferred_locale = intent
@@ -585,7 +590,22 @@ impl RunState {
             .or_else(|| intent.custom_snapshot.as_ref().map(|s| s.locale))
             .filter(|locale| locale.is_bundled());
 
-        let translated = client.localized && client.backed;
+        let translated = if legacy_codex {
+            client.localized && client.backed
+        } else {
+            match baseline.state {
+                InstallBaselineState::PatchedByCca => live_portal.unwrap_or(true),
+                // A native Mac locale edit can leave the signed bundle unchanged.
+                InstallBaselineState::VerifiedOfficialBaseline
+                    if app == TargetApp::Codex && cfg!(target_os = "macos") =>
+                {
+                    coord
+                        .scan_backup_status(&target, verifier.as_ref())?
+                        .is_patched
+                }
+                _ => false,
+            }
+        };
         status.match_kind = if policy.upgrade_manager || (!policy.localization && !policy.plugin) {
             "blocked"
         } else if policy.verified {
@@ -674,6 +694,13 @@ impl RunState {
         }
         let newer = |old: &str| compare_dotted_versions(version, old) == Some(Ordering::Greater);
         let replacement = handoff.is_some();
+        // A finalized WAL can precede the preference rename. A surviving
+        // layer on the approved downgrade then has the *old* choice version.
+        // Review it again as part of the same composition, including all
+        // vetoes, locked authorization checks and the verified no-op path.
+        let needs_handoff = |old: &str, present: bool| {
+            replacement && (!present || policy::unprefixed(old) != version)
+        };
         let custom = intent.custom_language.as_ref().filter(|old| {
             policy.localization && (replacement || old.as_str() == version || newer(old))
         });
@@ -684,7 +711,7 @@ impl RunState {
             .and(intent.custom_snapshot.as_ref())
             .filter(|snapshot| language::restore_pack(coord, app, snapshot).is_ok());
         let custom_choice = custom
-            .filter(|old| newer(old) || (replacement && !translated))
+            .filter(|old| newer(old) || needs_handoff(old, translated))
             .zip(snapshot)
             .map(|(version, snapshot)| Language {
                 version: version.clone(),
@@ -708,7 +735,7 @@ impl RunState {
             policy.localization
                 && (!unsupported || legacy_codex)
                 && (newer(&l.version)
-                    || (replacement && !translated)
+                    || needs_handoff(&l.version, translated)
                     || (intent.custom_language.is_none()
                         && translated
                         && run.feed.manifest_sha256.is_some()
@@ -762,7 +789,7 @@ impl RunState {
                 && probe.is_some()
                 && intent.plugin.as_ref().is_some_and(|p| {
                     newer(&p.version)
-                        || (replacement && !has_plugin)
+                        || needs_handoff(&p.version, has_plugin)
                         || (p.version == version && has_plugin && status.plugin == "outdated")
                 }));
         if language.is_none() && !plugin {
@@ -1026,7 +1053,7 @@ pub(super) fn combined_localization(
     target: &InstallTargetFiles,
     parsed: &asar_core::ParsedAsar,
 ) -> Result<bool, WorkbenchError> {
-    let (root_id, dir) = coord.shared_state.install_dir_for(&target.install_root)?;
+    let (_, dir) = coord.shared_state.install_dir_for(&target.install_root)?;
     let backups = coord.shared_state.backups_dir_for(&dir);
     Ok(match app {
         TargetApp::Codex => {
@@ -1036,10 +1063,8 @@ pub(super) fn combined_localization(
                 .filter(|info| info.schema_version >= 3)
                 .is_some_and(|info| {
                     coord.has_coexisting_codex_localization(
-                        &root_id,
                         &backups,
                         target,
-                        None,
                         info.main_chunk.as_deref(),
                     )
                 })

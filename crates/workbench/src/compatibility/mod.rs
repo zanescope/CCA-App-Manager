@@ -31,7 +31,7 @@ use std::{
 
 pub(crate) use language::unavailable as missing_pack;
 pub(crate) use policy::enforce;
-pub(crate) use recovery::{defer_recovery_plugin, recovery_plugin};
+pub(crate) use recovery::{before_archive_commit, defer_recovery_plugin, recovery_plugin};
 
 fn automatic_allowed(
     coord: &OperationCoordinator,
@@ -491,39 +491,23 @@ impl OperationCoordinator {
         let Ok(app) = crate::client_adapter::ClientAdapter::for_install(&target.app) else {
             return false;
         };
-        if let Some(intent) = preferences::key(self, target)
-            .ok()
-            .and_then(|path| preferences::read::<Intent>(&path).ok())
-        {
-            if version.is_some_and(|v| {
-                intent.has_language_on(v) && language::plugin_only_receipt(self, target, v)
-            }) {
-                return false;
-            }
-            if intent
-                .language
-                .as_ref()
-                .is_some_and(|l| Some(l.version.as_str()) == version)
+        let Ok(live) = asar_core::open_header(&target.primary_asar) else {
+            return false;
+        };
+        let version = policy::unprefixed(version.unwrap_or_default());
+        match language::portal_language(self, app.kind, target, &live, version) {
+            Ok(Some(present)) => present,
+            Ok(None)
+                if app.kind == TargetApp::Codex
+                    && adapter_codex::account_portal::needs_sidebar_stock_restore(&live)
+                        .unwrap_or(false) =>
             {
-                return true;
+                preferences::key(self, target)
+                    .and_then(|path| preferences::read::<Intent>(&path))
+                    .is_ok_and(|intent| intent.has_language_on(version))
             }
-            if intent
-                .plugin
-                .as_ref()
-                .is_some_and(|p| Some(p.version.as_str()) == version)
-            {
-                return intent
-                    .custom_language
-                    .as_deref()
-                    .is_some_and(|v| Some(v) == version);
-            }
+            _ => false,
         }
-        asar_core::open_header(&target.primary_asar)
-            .ok()
-            .and_then(|parsed| {
-                reconcile::combined_localization(self, app.kind, target, &parsed).ok()
-            })
-            .unwrap_or(false)
     }
 
     // Store handoffs run before the next scan. Share the same preferences and
@@ -541,6 +525,16 @@ impl OperationCoordinator {
         }
         let key = preferences::key(self, target).ok()?;
         let intent = preferences::read::<Intent>(&key).ok()?;
+        let live = asar_core::open_header(&target.primary_asar).ok()?;
+        let version = live.extract_package_version()?;
+        let app = crate::client_adapter::ClientAdapter::for_install(&target.app)
+            .ok()?
+            .kind;
+        if language::portal_language(self, app, target, &live, policy::unprefixed(&version)).ok()?
+            == Some(false)
+        {
+            return None;
+        }
         let locale = if intent.custom_language.is_some() {
             // An uncached legacy choice still needs an explicit replacement
             // prompt after synchronization. Never infer a bundled substitute.
@@ -666,13 +660,15 @@ impl OperationCoordinator {
         } else {
             None
         };
-        let mut intent = preferences::update(&path, |intent: &mut Intent| {
+        let mut intent = preferences::try_update(&path, |intent: &mut Intent| {
+            let before = intent.clone();
             change.apply(
                 intent,
                 &version,
                 feed.manifest_sha256.as_deref(),
                 policy.map_or(1, |p| p.revision),
             );
+            recovery::project_choices(&path, &before, intent)
         })?;
         // Project only the applied components. Do not clear the on-disk
         // choice needed for recovery when a veto lifts or a pack is repaired.

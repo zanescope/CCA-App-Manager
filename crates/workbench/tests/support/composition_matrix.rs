@@ -317,4 +317,27 @@ fn codex_three_rounds_bind_each_sidebar_review_to_the_live_pe_and_preserve_toml(
         inspect(false, false);
         assert_eq!(snapshot(&target), stock);
     }
+
+    // The shared home can still carry a genuine LocaleFieldPatch belonging
+    // to the same user after a portable copy is replaced with stock.
+    localize();
+    let patch = coord.codex_locale_patch_path(&config).unwrap();
+    let marker = fs::read(&patch).unwrap();
+    let current = fs::read(&config).unwrap();
+    coord
+        .execute_guarded_codex_restore(
+            &target,
+            "matrix-other-home",
+            verifier.as_ref(),
+            &NoProcesses,
+        )
+        .unwrap();
+    fs::create_dir_all(patch.parent().unwrap()).unwrap();
+    fs::write(&patch, &marker).unwrap();
+    fs::write(&config, &current).unwrap();
+    sidebar(CodexAccountSidebarAction::Install);
+    sidebar(CodexAccountSidebarAction::Remove);
+    assert_eq!(snapshot(&target), stock);
+    assert_eq!(fs::read(&patch).unwrap(), marker);
+    assert_eq!(fs::read(&config).unwrap(), current);
 }

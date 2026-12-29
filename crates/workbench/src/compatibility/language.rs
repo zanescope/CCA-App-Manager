@@ -159,7 +159,11 @@ impl OperationCoordinator {
     ) -> Result<Option<(LocalizationPack, BrandTitleMode)>, WorkbenchError> {
         let app = crate::client_adapter::ClientAdapter::for_install(&target.app)?.kind;
         let intent = preferences::read::<Intent>(&preferences::key(self, target)?)?;
-        if !intent.has_language_on(version) || plugin_only_receipt(self, target, version) {
+        if !intent.has_language_on(version) {
+            return Ok(None);
+        }
+        let live = asar_core::open_header(&target.primary_asar)?;
+        if portal_language(self, app, target, &live, version)? == Some(false) {
             return Ok(None);
         }
         if let Some(custom) = intent.custom_language.as_deref() {
@@ -206,6 +210,42 @@ fn receipt_path(
         .join("receipts")
         .join(format!("{}-{id}.json", target.app));
     Ok(tx_engine::checked_path(&path)?)
+}
+
+// None means that the primary archive has no portal. For a live portal,
+// falling back to a same-version preference would turn intent into a write.
+pub(super) fn portal_language(
+    coord: &OperationCoordinator,
+    app: TargetApp,
+    target: &InstallTargetFiles,
+    live: &asar_core::ParsedAsar,
+    version: &str,
+) -> Result<Option<bool>, WorkbenchError> {
+    let installed = match app {
+        TargetApp::Antigravity => {
+            if !adapter_antigravity::portal_patch::has_portal_layer(live)? {
+                return Ok(None);
+            }
+            let (portal, localized) =
+                adapter_antigravity::portal_patch::inspect_antigravity_portal_in_archive(live)?;
+            return Ok(portal.then_some(localized));
+        }
+        TargetApp::Codex => {
+            if adapter_codex::account_portal::needs_sidebar_stock_restore(live)? {
+                // v1 and v2 require the separate legacy stock verification path.
+                return Ok(None);
+            }
+            adapter_codex::account_portal::has_account_sidebar_in_parsed(live)?
+        }
+        TargetApp::Claude => adapter_claude::portal_patch::inspect_claude_portal_in_archive(live)?,
+    };
+    if !installed {
+        return Ok(None);
+    }
+    if plugin_only_receipt(coord, target, version) {
+        return Ok(Some(false));
+    }
+    reconcile::combined_localization(coord, app, target, live).map(Some)
 }
 
 // A same-version replacement can have an old language choice and only a

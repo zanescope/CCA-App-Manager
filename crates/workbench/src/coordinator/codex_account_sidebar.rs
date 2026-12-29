@@ -164,22 +164,13 @@ impl OperationCoordinator {
 
     pub(crate) fn has_coexisting_codex_localization(
         &self,
-        root_id: &str,
         backups_dir: &Path,
         target: &InstallTargetFiles,
-        external_codex_files: Option<&(PathBuf, PathBuf)>,
         main_chunk: Option<&str>,
     ) -> bool {
-        if external_codex_files.is_some_and(|(_, patch_path)| patch_path.is_file()) {
-            return true;
-        }
-        if self
-            .codex_plugin_backup_path(root_id)
-            .ok()
-            .is_some_and(|path| path.is_file())
-        {
-            return true;
-        }
+        // This operation only composes archives. A shared home can have
+        // another copy's LocaleFieldPatch and a reinstall can retain a
+        // bundled-plugin undo record. Neither is an edit to this ASAR.
         let Ok(Some(backup)) = load_active_backup(backups_dir) else {
             return false;
         };
@@ -467,7 +458,8 @@ impl OperationCoordinator {
                     WorkbenchError::precondition("Codex 界面归档已变化，请重新预览。"),
                 )));
             }
-            session.enter_wal_commit()
+            session.enter_wal_commit()?;
+            crate::compatibility::before_archive_commit(self, &session.target, lock)
         };
         let driver = ClientDriver::open(self, &session, verifier.as_ref())?;
         let launcher = self.check_sidebar_target(&session.target)?;
@@ -491,10 +483,8 @@ impl OperationCoordinator {
             let marker =
                 installed_sidebar_info(&session.target.primary_asar, review.webview.as_deref())?;
             if self.has_coexisting_codex_localization(
-                lock.root_id(),
                 &lock.backups_dir(),
                 &session.target,
-                session.locks.codex_external_files.as_ref(),
                 marker.as_ref().and_then(|info| info.main_chunk.as_deref()),
             ) {
                 return Err(crate::compatibility::missing_pack());

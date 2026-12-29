@@ -8,6 +8,10 @@ pub(super) struct Authorization {
     root: String,
     build: String,
     choices: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<String>,
 }
 
 fn receipt(history: &Path) -> PathBuf {
@@ -43,6 +47,8 @@ impl Authorization {
                 webview,
             ))?,
             choices: digest(intent)?,
+            grant: None,
+            backup: None,
         })
     }
 
@@ -68,7 +74,12 @@ impl Authorization {
         baseline: &electron_state::BaselineClassification,
         intent: &Intent,
     ) -> Result<bool, WorkbenchError> {
-        Ok(*self == Self::new(target, baseline, intent)?)
+        let mut actual = Self::new(target, baseline, intent)?;
+        actual.grant.clone_from(&self.grant);
+        if self.backup.is_some() {
+            actual.backup = baseline.active_backup.as_ref().map(|b| b.backup_id.clone());
+        }
+        Ok(*self == actual)
     }
 
     pub(super) fn finish(&self, history: &Path, next: Option<Self>) -> Result<(), WorkbenchError> {
@@ -86,11 +97,177 @@ impl Authorization {
         target: &InstallTargetFiles,
         history: &Path,
     ) -> Result<(), WorkbenchError> {
-        let verifier = coord.signature_verifier_for(&target.app);
-        let baseline = coord.inspect_baseline(target, verifier.as_ref())?;
         let current = preferences::read::<Intent>(history)?;
-        if baseline.app_version == self.version && reconcile::trusted_for_recovery(&baseline) {
-            self.finish(history, Some(Self::new(target, &baseline, &current)?))?;
+        if let Some(next) = Self::resolve(coord, target, history, &self.version, &current)? {
+            if next != *self && preferences::read::<Step>(&step(history))?.from == *self {
+                self.finish(history, Some(next))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Written at the WAL gate under the installation lock. Projection never
+// reads a post-unlock installation to decide what the user approved.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Step {
+    from: Authorization,
+    transaction: String,
+    next: Authorization,
+    outputs: String,
+}
+
+fn step(history: &Path) -> PathBuf {
+    history.with_extension("reinstall-step.json")
+}
+
+fn changed() -> WorkbenchError {
+    WorkbenchError::precondition(
+        "安装恢复凭据与本次事务不符，已停止自动恢复。请在应用管理中手动选择功能。",
+    )
+}
+
+impl Authorization {
+    // A crash may leave the original grant beside a completed WAL. Only a
+    // finalized transaction for this grant can advance it. The evidence is
+    // read-only during inspection and rechecked with the installation locked.
+    pub(super) fn resolve(
+        coord: &OperationCoordinator,
+        target: &InstallTargetFiles,
+        history: &Path,
+        version: &str,
+        intent: &Intent,
+    ) -> Result<Option<Self>, WorkbenchError> {
+        let prior = preferences::read::<Self>(&receipt(history))?;
+        if prior.root.is_empty()
+            || policy::unprefixed(&prior.version) != policy::unprefixed(version)
+        {
+            return Ok(None);
+        }
+        let proof = preferences::read::<Step>(&step(history))?;
+        if proof.from != prior {
+            return Self::read(history, version, intent);
+        }
+        let (root, state) = coord.shared_state.install_dir_for(&target.install_root)?;
+        if root != prior.root {
+            return Self::read(history, version, intent);
+        }
+        let dir =
+            tx_engine::existing_journal_dir(&state, &proof.transaction)?.ok_or_else(changed)?;
+        let path = tx_engine::checked_path(&dir.join("tx-journal.json"))?;
+        let wal: tx_engine::TxJournal =
+            serde_json::from_slice(&std::fs::read(path)?).map_err(|_| changed())?;
+        if !wal.matches_identity(&root, &proof.transaction)
+            || wal.app != target.app
+            || wal.flavor_id != coord.flavor_id
+            || wal.action != "localize"
+            || wal.is_blocking()
+        {
+            return Err(changed());
+        }
+        if wal.state == tx_engine::TxState::RolledBack {
+            return Self::read(history, version, intent);
+        }
+        if wal.state != tx_engine::TxState::Committed
+            || digest(wal.post_commit_payload.as_ref().ok_or_else(changed)?)? != proof.outputs
+            || proof.next.root != root
+            || proof.next.version != prior.version
+            || proof.next.grant != prior.grant
+            || proof.next.backup.is_none()
+        {
+            return Err(changed());
+        }
+        let mut next = proof.next;
+        let current = digest(intent)?;
+        if next.choices != current && prior.choices != current {
+            return Ok(None);
+        }
+        // Both sides of the preference rename are valid after an interruption.
+        next.choices = current;
+        Ok(Some(next))
+    }
+
+    pub(super) fn stage(
+        &self,
+        coord: &OperationCoordinator,
+        target: &InstallTargetFiles,
+        history: &Path,
+        lock: &tx_engine::TargetLockGuard,
+        baseline: &electron_state::BaselineClassification,
+    ) -> Result<(), WorkbenchError> {
+        let tx = &lock.owner().tx_id;
+        let wal = tx_engine::load_journal_under_lock(lock, tx)?;
+        if wal.state != tx_engine::TxState::Preparing
+            || wal.app != target.app
+            || wal.flavor_id != coord.flavor_id
+            || wal.action != "localize"
+            || self.root != lock.root_id()
+        {
+            return Err(changed());
+        }
+        let payload = wal.post_commit_payload.as_ref().ok_or_else(changed)?;
+        let mut planned = baseline.clone();
+        planned.current_file_hashes =
+            serde_json::from_value(payload.clone()).map_err(|_| changed())?;
+        let backup = baseline.active_backup.as_ref().ok_or_else(changed)?;
+        if backup.root_id != self.root
+            || backup.app != target.app
+            || backup.archived
+            || planned
+                .current_file_hashes
+                .keys()
+                .ne(baseline.current_file_hashes.keys())
+        {
+            return Err(changed());
+        }
+        let intent = preferences::read::<Intent>(history)?;
+        if !self.matches(target, baseline, &intent)?
+            || Self::resolve(coord, target, history, &self.version, &intent)?.as_ref() != Some(self)
+        {
+            return Err(changed());
+        }
+        let mut next = Self::new(target, &planned, &intent)?;
+        next.grant.clone_from(&self.grant);
+        next.backup = Some(backup.backup_id.clone());
+        // If the previous worker stopped before advancing its grant, publish
+        // that proven result before reusing the single per-installation step.
+        let prior = preferences::read::<Self>(&receipt(history))?;
+        if prior != *self {
+            if prior != preferences::read::<Step>(&step(history))?.from {
+                return Err(changed());
+            }
+            prior.finish(history, Some(self.clone()))?;
+        }
+        let proof = Step {
+            from: self.clone(),
+            transaction: tx.clone(),
+            next,
+            outputs: digest(payload)?,
+        };
+        preferences::update(&step(history), |slot| *slot = proof)?;
+        if preferences::read::<Self>(&receipt(history))? != *self {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    pub(super) fn project_choices(
+        &self,
+        history: &Path,
+        before: &Intent,
+        after: &Intent,
+    ) -> Result<(), WorkbenchError> {
+        if digest(before)? != self.choices {
+            return Err(changed());
+        }
+        let choices = digest(after)?;
+        let path = step(history);
+        if path.try_exists()? {
+            preferences::update(&path, |proof: &mut Step| {
+                if proof.from == *self {
+                    proof.next.choices = choices;
+                }
+            })?;
         }
         Ok(())
     }
@@ -163,7 +340,8 @@ impl OperationCoordinator {
                 "安装尚未通过官方基线验证，已暂停自动恢复。",
             ));
         }
-        let authorization = Authorization::new(target, &baseline, &intent)?;
+        let mut authorization = Authorization::new(target, &baseline, &intent)?;
+        authorization.grant = Some(tx_engine::next_tx_id("reinstall"));
         if !existing && key != prior {
             let saved = preferences::update(&key, |saved: &mut Intent| {
                 if *saved == Intent::default() && !key.exists() {

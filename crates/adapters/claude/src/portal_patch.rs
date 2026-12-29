@@ -731,6 +731,12 @@ pub fn inspect_claude_portal_in_archive(parsed: &asar_core::ParsedAsar) -> Resul
     Ok(has_preload_sentinel)
 }
 
+/// Original script bytes for installed model hooks only. A residual edit
+/// after this inverse is independent of the portal and must be preserved.
+pub fn model_hook_reversions(parsed: &ParsedAsar) -> Result<Vec<(String, Vec<u8>)>> {
+    Ok(model_hooks::plan(parsed, false)?.edits)
+}
+
 /// Build a strip-only patch plan that removes all `CCA_CLAUDE_PORTAL` sentinels and neutralizes
 /// the helper module while preserving any localization edits in `app.asar`.
 pub fn plan_claude_portal_strip_file(
@@ -773,7 +779,7 @@ pub fn plan_claude_portal_strip_file(
             .as_deref()
             == Some(EMPTY_CONFIG);
 
-    let hooks = model_hooks::plan(&parsed, false)?.edits;
+    let hooks = model_hook_reversions(&parsed)?;
     let already_up_to_date = hooks.is_empty()
         && launcher_next == launcher_orig
         && preload_next == preload_orig

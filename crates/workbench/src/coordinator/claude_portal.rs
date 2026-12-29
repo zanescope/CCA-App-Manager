@@ -85,32 +85,46 @@ pub(crate) fn has_coexisting_claude_localization(
                 adapter_claude::CLAUDE_PORTAL_MAIN_MODULE_ENTRY,
                 adapter_claude::CLAUDE_PORTAL_CONFIG_ENTRY,
             ];
+            let mut reversions = None;
             for item in orig_asar.entries() {
                 if item.unpacked || item.is_symlink || item.offset.is_none() {
                     continue;
                 }
                 let rel = item.relative_path.as_str();
-                if !rel.ends_with(".js") || portal_owned.contains(&rel) {
+                if !matches!(rel.rsplit('.').next(), Some("js" | "mjs" | "cjs" | "json"))
+                    || portal_owned.contains(&rel)
+                    || matches!(rel, ".vite/build/mainView.cjs" | ".vite/build/mainView.mjs")
+                {
                     continue;
                 }
                 let Some(curr_meta) = curr_asar.entry(rel) else {
                     return true;
                 };
-                if curr_meta.size != item.size
-                    || curr_meta.integrity.as_ref().map(|i| &i.hash)
-                        != item.integrity.as_ref().map(|i| &i.hash)
+                if curr_meta.size == item.size
+                    && item.integrity.is_some()
+                    && curr_meta.integrity.as_ref().map(|i| &i.hash)
+                        == item.integrity.as_ref().map(|i| &i.hash)
                 {
-                    return true;
+                    continue;
                 }
-                if item.integrity.is_none() {
-                    if let (Ok(a), Ok(b)) = (
-                        orig_asar.read_entry_bytes(rel),
-                        curr_asar.read_entry_bytes(rel),
-                    ) {
-                        if a != b {
-                            return true;
-                        }
-                    }
+                let Ok(original) = orig_asar.read_entry_bytes(rel) else {
+                    return true;
+                };
+                if curr_asar
+                    .read_entry_bytes(rel)
+                    .is_ok_and(|bytes| bytes == original)
+                {
+                    continue;
+                }
+                let edits = reversions.get_or_insert_with(|| {
+                    adapter_claude::portal_patch::model_hook_reversions(&curr_asar).ok()
+                });
+                if !edits.as_ref().is_some_and(|edits| {
+                    edits
+                        .iter()
+                        .any(|(path, restored)| path == rel && restored == &original)
+                }) {
+                    return true;
                 }
             }
         }

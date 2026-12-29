@@ -232,11 +232,20 @@ pub(crate) fn enforce(
 ) -> Result<(), WorkbenchError> {
     let feed = compatibility_feed::load(coordinator);
     recovery::verify_locked(coordinator, target, plugin, &feed)?;
+    check_restrictions(coordinator, target, plugin, &feed)
+}
+
+pub(super) fn check_restrictions(
+    coordinator: &OperationCoordinator,
+    target: &InstallTargetFiles,
+    plugin: bool,
+    feed: &CompatibilityFeed,
+) -> Result<(), WorkbenchError> {
     if !feed.invalid_cache && !feed.restrictions().any(|r| r.app == target.app) {
         return Ok(());
     }
     let version = asar_core::open_header(&target.primary_asar)?.extract_package_version();
-    let policy = Policy::resolve(coordinator, &feed, target, version.as_deref())?;
+    let policy = Policy::resolve(coordinator, feed, target, version.as_deref())?;
     let allowed = if plugin {
         policy.plugin
     } else {
