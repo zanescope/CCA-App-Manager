@@ -46,3 +46,19 @@
 [微软对 ReplaceFileW 失败后的文件状态说明](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)区分了 1175 和可能已经移动文件的 1176、1177。旧版注入 1175 后只调用一次，即使两个文件均未变动也不会再次尝试。
 
 `7bc38c7` 保留原来的退避次数上限。仅 Windows 替换操作在 1175 时复查原件和暂存件的卷、文件身份、长度和最后写入时间。无法取得身份、文件被替换或发生变化时返回错误。1176 和 1177 不重试，继续走原有事务恢复。未改用先删后移的流程。新增[注入测试](../../crates/foundation/tx-engine/src/fs_retry.rs)覆盖成功、耗尽、其他错误和文件变更。注入用例复现了错误处理分支，未能稳定制造同一系统错误的底层诱因。
+
+## 实包和并发复测
+
+最终在 `7bc38c7` 的生产代码上从头执行全矩阵。使用 `cargo run --release --locked -p workbench --features traditional --example phase3_matrix -j 1 -- .git/phase3-matrix` 和已准备的 15 份 Windows 原件。版本取自包内应用，每端五份，每份执行 zh-CN、zh-TW、zh-HK 三轮，不启动客户端。
+
+[45 组回放结果](independent-review-7139a02-fixtures.json)逐项对照[上次实包记录](joint-signature-portal-review-2026-12-29-fixtures.json)。确认 15 份首次验签通过，45 份实际备份均为官方来源、清单 v1。每轮都核对安装根、版本、备份标识、改写条目字节、主副包头、宿主与原件还原摘要，以及 unpacked 内容。Antigravity 主程序保持只读。
+
+| 客户端 | 应用版本 | 结果 |
+|---|---|---|
+| Codex | 26.1209.32027、26.1212.21740、26.1212.32238、26.1212.42035、26.1215.22330 | 15/15 |
+| Claude | 19.39161.1、19.39161.7、19.56994.1、20.3155.1、20.3155.2 | 15/15 |
+| Antigravity | 2.41.1、2.41.3、2.42.0、2.43.0、2.43.1 | 15/15 |
+
+Claude 全部 15 个主包组合头与上轮相同。Codex 更新了进程内核验和模型委派脚本，15 个组合头随内容改变。Antigravity 的脚本包含临时副本的绝对路径，不能用跨目录的组合头相等判断是否正确。其 15 组均按实际目标核对内存规划与写盘字节。三端的原件、宿主、主包改写项数均与旧记录一致。
+
+在实包回放及其他目标编译并行期间再次运行 [signature_load](../../crates/engines/electron-state/examples/signature_load.rs)。Codex 26.1215.22330、Claude 19.56994.1 和 Antigravity 2.43.1 各一次串行与四次并发均通过。并发十二项含队列的最长时间为 43,695 毫秒。该时间只表示本次机器实测，超过总预算仍须中止。
