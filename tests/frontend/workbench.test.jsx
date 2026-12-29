@@ -3273,3 +3273,20 @@ test("Claude reports skipped message arguments separately and ignores normal str
   expect(message).not.toContain("主词库");
   expect(options).toMatchObject({ level: "warning", persist: true });
 });
+
+test.each([
+  ["manager-update-launch", "finishing", "启动管理器安装程序"],
+  ["connection-import", "committing", "导入接口配置"],
+  ["connection-delete", "committing", "删除接口配置"],
+  ["connection-draft-retirement", "committing", "核对门户草稿"],
+])("progress names %s while application exit is blocked", async (operationKind, phase, expected) => {
+  vi.useFakeTimers();
+  try {
+    ipc.listenOperationProgress.mockResolvedValue(vi.fn());
+    ipc.getOperationSnapshot.mockResolvedValue({ busy: true, phase, activeCount: 1, operationKind });
+    await act(async () => root.render(<OperationProgressBar />));
+    await act(async () => { vi.advanceTimersByTime(500); });
+    expect(container.textContent).toContain(expected);
+    expect(container.querySelector("button")).toBeNull();
+  } finally { vi.useRealTimers(); }
+});

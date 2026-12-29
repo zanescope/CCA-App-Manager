@@ -537,7 +537,7 @@ export interface IpcCommands {
   query_profile_balance: { args: { client: PortalClient; profileId: string; forceRefresh?: boolean | null }; result: ProfileAmount | null };
   queue_cc_switch_import: { args: { provider: CcSwitchProvider }; result: null };
   reconcile_client_compatibility: { args: { forceSync?: boolean | null; autoRestore?: boolean | null; syncEnabled?: boolean | null; mirrorPrefix?: string | null; confirmExpiredRevision?: number | null }; result: CompatibilityReport };
-  recover_connection_switch: { args: { client: ConnectionClient }; result: ConnectionSlot };
+  recover_connection_switch: { args: { client: ConnectionClient; processReview?: string | null }; result: ConnectionSlot };
   recover_pending_transaction: { args: { app: string; installRoot: string; txId: string }; result: RecoveryOutcome };
   remove_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalRemoveResult };
   remove_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineRemoveResult };

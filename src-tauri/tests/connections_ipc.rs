@@ -810,3 +810,58 @@ fn only_codex_can_stage_a_context_window_and_the_preview_is_read_only() {
     assert!(toml.contains("model_context_window = 128000"));
     assert!(toml.contains("model_auto_compact_token_limit = 115200"));
 }
+
+#[test]
+fn failed_review_retires_only_the_matching_confirmation() {
+    let fixture = Fixture::new();
+    let (_app, view) = fixture.open(&["gateway.fixture.test"]);
+    let p = preview(&view, selection("gateway.fixture.test"));
+    let expired =
+        json!({"client":"codex", "confirmation":p["confirmation"], "processReview":"expired"});
+    let first = invoke(&view, "confirm_connection_switch", expired);
+    let replay = confirm(&view, &p);
+    assert!(first.is_err());
+    assert!(replay.is_err());
+    assert_eq!(
+        fs::read(fixture.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert_eq!(
+        fs::read(fixture.home.join("auth.json")).unwrap(),
+        fixture.auth
+    );
+    let next = preview(&view, selection("gateway.fixture.test"));
+    assert_eq!(confirm(&view, &next).unwrap(), "Provider");
+}
+
+#[test]
+fn invalid_process_approval_never_consumes_or_rewrites_a_pending_switch() {
+    let fixture = Fixture::new();
+    let (_app, view) = fixture.open(&["gateway.fixture.test"]);
+    let request = preview(&view, selection("gateway.fixture.test"));
+    fixture.memory.fail_intent.store(true, Ordering::SeqCst);
+    assert_eq!(
+        confirm(&view, &request).unwrap_err()["code"],
+        "credential_store_unavailable"
+    );
+    let recovery = "recover_connection_switch";
+    let invalid = json!({"client":"codex", "processReview":"expired"});
+    assert_eq!(
+        invoke(&view, recovery, invalid).unwrap_err()["code"],
+        "precondition_failed"
+    );
+    assert_eq!(status(&view)["recoveryPending"], true);
+    assert_eq!(
+        fs::read(fixture.home.join("config.toml")).unwrap(),
+        CONFIG.as_bytes()
+    );
+    assert_eq!(
+        fs::read(fixture.home.join("auth.json")).unwrap(),
+        fixture.auth
+    );
+    assert_eq!(
+        invoke(&view, recovery, json!({"client":"codex"})).unwrap(),
+        "Provider"
+    );
+    assert_eq!(status(&view)["recoveryPending"], false);
+}

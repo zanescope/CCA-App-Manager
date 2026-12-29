@@ -381,3 +381,152 @@ fn pending_provider_commit_recovers_only_under_an_authorizing_current_flavor_pol
         .unwrap()
         .contains("gateway.example"));
 }
+
+#[test]
+fn handoff_refuses_profile_mutations_but_leaves_read_only_access() {
+    let fixture = Fixture::new();
+    let c = &fixture.coordinator;
+    let vault = MemoryVault::default();
+    let allow = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let profile = connections::ProviderProfile {
+        base_url: "https://gateway.example".into(),
+        model: "fixture".into(),
+        opus_model: None,
+        sonnet_model: None,
+        haiku_model: None,
+        subagent_model: None,
+        wire_protocol: None,
+        context_window: None,
+    };
+    let provider = Selection::Provider(&profile, "test-provider-fixture");
+    let writes = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let tracker = &c.operation_tracker;
+    let observed = writes.clone();
+    tracker.set_phase_observer(Some(
+        move |snapshot: &crate::operation_guard::ActiveOperationSnapshot,
+              policy: &crate::QuitPolicy| {
+            if let Some(progress) = &snapshot.progress {
+                assert_eq!(progress.phase, OperationPhase::Committing);
+                assert!(!progress.cancellable);
+                assert!(matches!(policy, crate::QuitPolicy::Block { .. }));
+                observed
+                    .lock()
+                    .unwrap()
+                    .push(progress.operation_kind.clone());
+            }
+        },
+    ));
+    let id = c
+        .import_provided_profile(Client::Codex, provider, None, &allow, &vault)
+        .unwrap();
+    let before = vault.0.lock().unwrap().clone();
+    let reservation = c.operation_tracker.reserve_update_exit().unwrap();
+    let deleted = c.delete_connection_profile(Client::Codex, &id, &allow, &vault);
+    let new = Selection::Provider(&profile, "other-test-provider-fixture");
+    let imported = c.import_provided_profile(Client::Codex, new, None, &allow, &vault);
+    let saved = c.save_connection_provider_with_services(Client::Codex, new, &allow, &vault);
+    let intact = before == *vault.0.lock().unwrap();
+    let rows = c
+        .list_connection_profiles(Client::Codex, &allow, &vault)
+        .unwrap();
+    assert!(deleted.is_err());
+    assert!(imported.is_err());
+    assert!(saved.is_err());
+    assert!(intact);
+    assert_eq!(rows[0].id, id);
+    drop(reservation);
+    c.delete_connection_profile(Client::Codex, &id, &allow, &vault)
+        .unwrap();
+    assert!(c
+        .list_connection_profiles(Client::Codex, &allow, &vault)
+        .unwrap()
+        .is_empty());
+    c.save_connection_provider_with_services(Client::Codex, new, &allow, &vault)
+        .unwrap();
+    assert_eq!(
+        *writes.lock().unwrap(),
+        ["connection-import", "connection-delete", "connection-save"]
+    );
+    assert!(tracker.reserve_update_exit().is_ok());
+}
+
+#[test]
+fn pending_portal_draft_protects_the_window_after_a_switch_until_retirement() {
+    let fixture = Fixture::new();
+    let c = &fixture.coordinator;
+    let vault = MemoryVault::default();
+    let policy = EndpointPolicy::default();
+    let home = c
+        .connection_engine(&policy, &vault)
+        .portal_home_id(&fixture.home, Client::Codex)
+        .unwrap();
+    let path = c.shared_state.base_dir().join("portal-edit-codex.lock");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"").unwrap();
+    let check = "local-only";
+    let key = format!(
+        "{}-pending",
+        crate::coordinator::portal_verification_slot(&c.flavor_id, "codex", check)
+    );
+    let capture = || {
+        c.portal_draft_before_switch(Client::Codex, check, &policy, &vault)
+            .unwrap()
+    };
+    assert!(capture().is_none());
+    assert!(c.operation_tracker.reserve_update_exit().is_ok());
+    vault
+        .put(
+            &key,
+            format!(r#"{{"home":"{home}","generation":1}}"#).as_bytes(),
+        )
+        .unwrap();
+    let draft = capture().unwrap();
+    let operation = c.operation_tracker.snapshot().progress.unwrap();
+    assert_eq!(operation.operation_kind, "connection-draft-retirement");
+    assert!(!operation.cancellable);
+    assert_eq!(
+        c.operation_tracker.cancel(&operation.operation_id),
+        crate::operation_guard::CancelOutcome::PastBoundary
+    );
+    {
+        let nested = c
+            .operation_tracker
+            .try_enter("connection-switch", "inner", OperationPhase::Preparing)
+            .unwrap();
+        let state = c.operation_tracker.snapshot();
+        assert_eq!(state.active_count, 2);
+        assert_eq!(state.phase, OperationPhase::Committing);
+        assert!(matches!(
+            c.evaluate_quit_policy(false, false),
+            crate::QuitPolicy::Block { .. }
+        ));
+        let inner = state
+            .operations
+            .iter()
+            .find(|op| op.operation_kind == "connection-switch")
+            .unwrap();
+        assert_eq!(
+            c.operation_tracker.cancel(&inner.operation_id),
+            crate::operation_guard::CancelOutcome::Accepted
+        );
+        assert!(nested.transition(OperationPhase::Committing).is_err());
+    }
+    assert_eq!(c.operation_tracker.snapshot().active_count, 1);
+    assert!(fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .try_lock()
+        .is_ok());
+    assert!(c.operation_tracker.reserve_update_exit().is_err());
+    drop(draft);
+    assert!(c.operation_tracker.reserve_update_exit().is_ok());
+    assert!(vault.get(&key).unwrap().is_some());
+    capture().unwrap().retire(&vault).unwrap();
+    assert!(vault.get(&key).unwrap().is_none());
+    assert!(c.operation_tracker.reserve_update_exit().is_ok());
+}

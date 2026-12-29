@@ -460,3 +460,22 @@ test("two mounted AppImages offer different physical destinations without exposi
   await act(async()=>buttons[1].click());
   expect(change).toHaveBeenCalledExactlyOnceWith("antigravity",options[1].track,false);
 });
+
+test("an expired Linux process challenge is replaced before the explicit confirmation button can be used", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValueOnce("old").mockResolvedValueOnce("new").mockResolvedValue(null);
+    const prompt = { client: "antigravity", clientName: "Antigravity", installRoot: path, processes: ["Antigravity"] };
+    const resume = vi.fn(() => closeConfirmedProcesses(prompt));
+    await act(async () => root.render(<ProcessCloseController><ProcessCloseSource prompt={prompt}
+      onConfirm={resume} onCancel={vi.fn()} /></ProcessCloseController>));
+    await act(async () => vi.advanceTimersByTimeAsync(91_000));
+    expect(resume).not.toHaveBeenCalled();
+    await act(async () => [...node.querySelectorAll("button")].find(b => b.textContent.includes("我已确认客户端已退出")).click());
+    expect(ipc.invokeCommand).toHaveBeenLastCalledWith("review_linux_process_exit",
+      { app: "antigravity", installRoot: path, ticket: "new" });
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  } finally { agent.mockRestore(); vi.useRealTimers(); }
+});

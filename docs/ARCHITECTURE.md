@@ -72,7 +72,7 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 
 业务层在判定错误的位置选择错误类型。工作台将引擎错误映射为 `WorkbenchError`，桌面命令返回稳定的 `{ code, message }`。前端按 `code` 选择提示，并可展示原始上下文。[错误类型与映射](../crates/workbench/src/error.rs)
 
-IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/shared/ipc/generated.ts)。Tab 3 的确认命令只接收客户端标识和一次性票据，恢复命令只接收客户端标识，发行版策略由原生端注入。修改 Rust 端后运行 `cargo run -p cca-app-manager --example export_ipc`。运行 `cargo test -p cca-app-manager --test ipc_contract` 会逐字节核对生成文件，并通过真实 Tauri 分发器检查既有命令名、参数拼写、必填项和可选项。
+IPC 的数据类型、命令参数和返回值生成到 [generated.ts](../src/shared/ipc/generated.ts)。Tab 3 的确认命令接收客户端标识和一次性预览票据，恢复命令接收客户端标识。两条命令均可另带 Linux 桌面的单次进程确认票据，原有调用仍可省略该字段。发行版策略由原生端注入。修改 Rust 端后运行 `cargo run -p cca-app-manager --example export_ipc`。运行 `cargo test -p cca-app-manager --test ipc_contract` 会逐字节核对生成文件，并通过真实 Tauri 分发器检查既有命令名、参数拼写、必填项和可选项。
 
 桌面命令和工作台统一使用 `tx_engine::next_tx_id`。ID 由操作前缀、毫秒时间戳、进程 ID、进程内原子序号和随机后缀组成。重启后即使时钟、PID 和序号重复，生成器仍会获取新的随机后缀。恢复既有事务时使用 WAL 中保存的原 ID。[事务 ID 生成器](../crates/foundation/tx-engine/src/tx_id.rs)
 

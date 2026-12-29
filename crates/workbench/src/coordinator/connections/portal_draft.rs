@@ -20,7 +20,11 @@ pub fn portal_draft_endpoint<'a>(balance: Option<&'a str>, validation: Option<&'
         .unwrap_or("local-only")
 }
 
-pub struct PortalDraft {
+pub struct PortalDraft<'a> {
+    // Keep admission closed across the gap between the inner transaction
+    // finishing and checking the pending credential again. No file lock is
+    // retained during that gap or while the connection transaction runs.
+    _phase: crate::operation_guard::OperationPhaseGuard<'a>,
     path: PathBuf,
     slot: String,
     digest: String,
@@ -46,14 +50,15 @@ fn edit_guard(path: &Path) -> Result<Option<File>, WorkbenchError> {
     Ok(Some(file))
 }
 
-impl PortalDraft {
+impl<'a> PortalDraft<'a> {
     fn capture(
+        tracker: &'a crate::operation_guard::OperationStateTracker,
         path: &Path,
         slot: &str,
         home: &str,
         vault: &dyn CredentialVault,
     ) -> Result<Option<Self>, WorkbenchError> {
-        let Some(_guard) = edit_guard(path)? else {
+        let Some(guard) = edit_guard(path)? else {
             return Ok(None);
         };
         let Some(raw) = vault.get(slot)? else {
@@ -64,7 +69,16 @@ impl PortalDraft {
         let Ok(scope) = serde_json::from_slice::<Scope>(raw.as_slice()) else {
             return Ok(None);
         };
-        Ok((scope.home == home).then(|| Self {
+        drop(guard);
+        if scope.home != home {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            _phase: tracker.try_enter(
+                "connection-draft-retirement",
+                tx_engine::next_tx_id("connection-draft"),
+                OperationPhase::Committing,
+            )?,
             path: path.to_owned(),
             slot: slot.to_owned(),
             digest: tx_engine::sha256_hex(raw.as_slice()),
@@ -96,7 +110,7 @@ impl OperationCoordinator {
         check: &str,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
-    ) -> Result<Option<PortalDraft>, WorkbenchError> {
+    ) -> Result<Option<PortalDraft<'_>>, WorkbenchError> {
         let app = match client {
             Client::Codex => "codex",
             Client::ClaudeDesktop => "claude",
@@ -112,7 +126,13 @@ impl OperationCoordinator {
             .connection_engine(policy, vault)
             .portal_home_id(&self.connection_home(client)?, client)?;
         let slot = crate::coordinator::portal_verification_slot(&self.flavor_id, app, check);
-        PortalDraft::capture(&path, &format!("{slot}-pending"), &home, vault)
+        PortalDraft::capture(
+            &self.operation_tracker,
+            &path,
+            &format!("{slot}-pending"),
+            &home,
+            vault,
+        )
     }
 }
 
@@ -150,7 +170,8 @@ mod tests {
         let first = br#"{"home":"home-a","generation":"1","key":"fixture"}"#;
         let changed = br#"{"home":"home-a","generation":"2","key":"fixture"}"#;
         vault.put(slot, first).unwrap();
-        let capture = |home| PortalDraft::capture(&path, slot, home, &vault).unwrap();
+        let tracker = crate::operation_guard::OperationStateTracker::new();
+        let capture = |home| PortalDraft::capture(&tracker, &path, slot, home, &vault).unwrap();
         assert!(capture("home-b").is_none());
         let draft = capture("home-a").unwrap();
         vault.put(slot, changed).unwrap();

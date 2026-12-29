@@ -3,11 +3,15 @@ import { credentialStoreError } from "../../shared/errorCopy";
 // IPC messages can include operating-system diagnostics. Only stable error codes
 // and explicitly allowlisted precondition reasons participate in the UI.
 const LEGACY_REASONS: Record<string, string> = {
+  "进程、安装位置或确认已变化，请重新检查。": "process_review_expired",
+  "预览已失效，请重新预览后确认。": "preview_expired",
   "配置在预览后发生变化，请重新预览或核对未决切换。": "config_drift",
   "管理员配置接管了 Claude Desktop，或系统无法确认本地配置的优先级。": "managed_desktop",
 };
 
 const PRECONDITION_REASONS: Record<string, string> = {
+  process_review_expired: "进程确认已失效。请检查客户端是否已退出，再重新发起操作。",
+  preview_expired: "预览已失效，请重新预览后确认。",
   config_drift: "本地配置与上次记录不一致。请退出客户端，刷新状态后重新选择配置。",
   managed_desktop: "请检查 Claude Desktop 的管理员配置是否允许切换本地线路。",
 };

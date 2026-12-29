@@ -372,3 +372,19 @@ test("VersionManagementPage unifies source/update controls in the top card, chec
   expect(autoSwitch.checked).toBe(true);
   expect(localStorage.getItem("cca.ui.managerAutoCheck.v1")).toBe("true");
 });
+
+test.each([true, false])("an unconfirmed opener timeout asks users to check the installer before retry, privacy = %s", async privacyMode => {
+  const result = { ...release, platform: "linux-x64", asset: { ...release.asset, fileName: "fixture.deb" } };
+  ipc.checkManagerUpdate.mockResolvedValue(result);
+  ipc.downloadManagerUpdate.mockResolvedValue(result.asset);
+  ipc.launchManagerInstaller.mockRejectedValue({ code: "timeout", message: "private-fixture-path" });
+  const status = await renderUpdates({ privacyMode });
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  await act(async () => latestManagerUpdate.downloadUpdate());
+  await act(async () => latestManagerUpdate.launchDownloadedInstaller());
+  expect(status.mock.lastCall[0]).toContain("请先检查系统安装窗口");
+  expect(status.mock.lastCall[0]).not.toContain("private-fixture-path");
+  expect(latestManagerUpdate.downloaded).toBeNull();
+  expect(latestManagerUpdate.report).toBeNull();
+  expect(ipc.launchManagerInstaller).toHaveBeenCalledOnce();
+});

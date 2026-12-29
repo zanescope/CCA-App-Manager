@@ -630,6 +630,11 @@ impl OperationCoordinator {
             return Err(WorkbenchError::precondition("未提供服务商配置。"));
         };
         let home = self.connection_home(client)?;
+        let _phase = self.operation_tracker.try_enter(
+            "connection-import",
+            tx_engine::next_tx_id("connection-import"),
+            OperationPhase::Committing,
+        )?;
         Ok(self
             .connection_engine(policy, vault)
             .import_provider_profile(&home, client, profile, key, name)?)
@@ -693,6 +698,11 @@ impl OperationCoordinator {
         vault: &dyn CredentialVault,
     ) -> Result<(), WorkbenchError> {
         let home = self.connection_home(client)?;
+        let _phase = self.operation_tracker.try_enter(
+            "connection-delete",
+            tx_engine::next_tx_id("connection-delete"),
+            OperationPhase::Committing,
+        )?;
         let engine = self.connection_engine(policy, vault);
         if client != Client::Antigravity || !self.antigravity_route_mirror {
             return Ok(engine.delete_provider_profile(&home, client, id)?);
@@ -741,7 +751,7 @@ impl OperationCoordinator {
         let tx = tx_engine::next_tx_id("connection-save");
         let _phase =
             self.operation_tracker
-                .try_enter("connection-save", tx, OperationPhase::Applying)?;
+                .try_enter("connection-save", tx, OperationPhase::Committing)?;
         let engine = self.connection_engine(policy, vault);
         let (status, keep_running) = if client == Client::Antigravity
             && self.uses_protected_gateway(vault)?

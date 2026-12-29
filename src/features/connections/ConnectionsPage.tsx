@@ -505,7 +505,7 @@ function ConnectionPanel({
                 busyKey={vm.busyKey}
                 className={primaryBtnClass}
                 disabled={vm.mutating}
-                onAction={() => vm.apply("recover")}
+                onAction={() => vm.guardSwitch(processReview => vm.apply("recover", { processReview }), "恢复配置")}
               >
                 {vm.phase === "recover" ? "正在恢复…" : "恢复未完成的切换"}
               </BusyButton>

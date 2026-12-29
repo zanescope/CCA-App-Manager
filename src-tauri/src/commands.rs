@@ -2181,6 +2181,7 @@ pub fn delete_connection_profile(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<()> {
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
     state
         .coordinator
         .delete_connection_profile(
@@ -2244,8 +2245,8 @@ pub fn save_connection_provider(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionStatus> {
-    let _selection = state.coordinator.hold_selection(selection_client(client))?;
     let (selection, bound) = connections.take(client, &confirmation)?;
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
     let binding = state
         .coordinator
         .connection_binding(client)
@@ -2387,6 +2388,7 @@ fn save_imported_profile(
     state: &AppState,
     connections: &ConnectionIpcState,
 ) -> IpcResult<String> {
+    let _selection = state.coordinator.hold_selection(selection_client(client))?;
     state
         .coordinator
         .import_provided_profile(
@@ -2615,24 +2617,24 @@ pub fn confirm_connection_switch(
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
+    let (receipt, sessions) = match confirmation.split_once('.') {
+        Some((receipt, rest)) if client == ConnectionClient::ClaudeDesktop => (receipt, Some(rest)),
+        _ => (confirmation.as_str(), None),
+    };
+    // A failed process check or a concurrent installation change must not
+    // leave the key and ticket reusable after the UI has dismissed the preview.
+    let (selection, mut bound) = connections.take(client, receipt)?;
     let probe = workbench::process_guard::OperationProbe::new(
         state.process_probe.as_ref(),
         process_review.as_deref(),
         Some(selection_client(client)),
     )?;
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
-    let (receipt, sessions) = match confirmation.split_once('.') {
-        Some((receipt, rest)) if client == ConnectionClient::ClaudeDesktop => {
-            let (source, target) = rest
-                .split_once('.')
-                .filter(|(a, b)| workbench::is_sha256_hex(a) && workbench::is_sha256_hex(b))
-                .ok_or_else(|| WorkbenchError::precondition("请重新选择 Claude 会话同步范围。"))?;
-            (receipt, Some((source, target)))
-        }
-        _ => (confirmation.as_str(), None),
-    };
-    let (selection, mut bound) = connections.take(client, receipt)?;
-    if let Some((source, target)) = sessions {
+    if let Some(pair) = sessions {
+        let (source, target) = pair
+            .split_once('.')
+            .filter(|(a, b)| workbench::is_sha256_hex(a) && workbench::is_sha256_hex(b))
+            .ok_or_else(|| WorkbenchError::precondition("请重新选择 Claude 会话同步范围。"))?;
         bound.push_str(&format!(":{source}:{target}"));
     }
     let binding = state
@@ -2683,16 +2685,22 @@ pub fn discard_connection_preview(
 #[tauri::command(async)]
 pub fn recover_connection_switch(
     client: ConnectionClient,
+    process_review: Option<String>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        Some(selection_client(client)),
+    )?;
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
     switch_and_retire_draft(client, &state, &connections, || {
         state.coordinator.recover_connection_with_commit(
             client,
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
-            state.process_probe.as_ref(),
+            probe.probe(),
         )
     })
 }

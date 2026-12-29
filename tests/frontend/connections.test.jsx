@@ -2029,3 +2029,325 @@ test("Codex optional context window supports presets, custom token entry, valida
   expect(byId("connection-context-window-custom")?.value).toBe("");
   expect(container.textContent).not.toContain("model_context_window = 1048576");
 });
+
+test("changing installation clears an unsaved key before a new profile can consume it", async () => {
+  const show = async label => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="claude-desktop" privacyMode={false} os="windows"
+      installation={{ key: label, label, shared: false, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  await show("便携版");
+  await customForm();
+  expect(Boolean(byId("connection-api-key").value)).toBe(true);
+  await show("商店版");
+  expect(byId("connection-url").value).toBe(preset.baseUrl);
+  expect(Boolean(byId("connection-api-key").value)).toBe(false);
+  expect(button("保存配置").disabled).toBe(true);
+});
+
+test.each([false, true])("a delayed deletion reply cannot clear another installation's draft or show stale feedback (error %s)", async error => {
+  const pendingDelete = Promise.withResolvers();
+  ipc.deleteConnectionProfile.mockReturnValueOnce(pendingDelete.promise);
+  const row = { id: "profile-one", name: "Primary", keyHint: "****",
+    profile: { base_url: preset.baseUrl, model: "saved-model" } };
+  ipc.listConnectionProfiles.mockResolvedValue([row]);
+  const show = async label => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="claude-desktop" privacyMode={false} os="windows"
+      installation={{ key: label, label, shared: false, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  await show("便携版");
+  await select("connection-mode", row.id);
+  await click("删除配置");
+  await click("确认从列表删除");
+  await show("商店版");
+  expect(byId("connection-model").value).toBe(row.profile.model);
+  await act(async () => error ? pendingDelete.reject(new Error()) : pendingDelete.resolve());
+  expect(byId("connection-model").value).toBe(row.profile.model);
+  expect(container.textContent).not.toContain("已从列表删除");
+  expect(container.textContent).not.toContain("删除配置失败");
+  expect(ipc.deleteConnectionProfile).toHaveBeenCalledTimes(1);
+});
+
+test("status polling notices rotations sharing a key hint without polling balances", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const row = { ...savedBalanceProfile, isActive: true, keyHint: "****", verificationRevision: "generation-one" };
+    prepareBalance({ ...provider, activeModel: "fixture", savedKeyHint: "****" }, [row]);
+    ipc.queryProfileBalance.mockResolvedValueOnce(121.04).mockResolvedValue(9.91);
+    await balancePanel();
+    expect(container.textContent).toContain("余额 ¥121.04");
+    const advance = () => act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    const calls = ipc.getConnectionStatus.mock.calls.length;
+    await advance();
+    expect(ipc.getConnectionStatus.mock.calls.length).toBeGreaterThan(calls);
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
+    ipc.listConnectionProfiles.mockResolvedValue([{ ...row, verificationRevision: "generation-two" }]);
+    await advance();
+    expect(container.innerHTML).not.toContain("121.04");
+    expect(container.textContent).toContain("余额已隐藏");
+    await advance();
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(1);
+    await clickBalance("显示余额");
+    expect(container.textContent).toContain("余额 ¥9.91");
+    await advance();
+    expect(ipc.queryProfileBalance).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([false, true])("stale Linux review rechecks the current desktop before confirmation, running = %s", async running => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  vi.useFakeTimers({toFake:["Date","performance"]});
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.getBuildFlavor.mockResolvedValue({ ...defaultBuild, allowCustomEndpoints: false });
+    ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("first-review").mockResolvedValueOnce("new-challenge").mockResolvedValueOnce("new-review");
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage lockedClient="antigravity" privacyMode={false} />
+    </BusyProvider></FlavorProvider>));
+    await click("应用配置");
+    await click("我已确认客户端已退出，继续执行");
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(91_000);
+    if (!running) ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: [], blocking: false });
+    await click("确认应用");
+    if (running) {
+      expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+      await click("我已确认客户端已退出，继续执行");
+    }
+    expect(ipc.confirmConnectionSwitch).toHaveBeenCalledExactlyOnceWith("antigravity", preview.confirmation, ...(running ? ["new-review"] : []));
+    expect(ipc.previewConnectionSwitch).toHaveBeenCalledOnce();
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  } finally { agent.mockRestore(); vi.useRealTimers(); }
+});
+
+test("Linux pending recovery can obtain manual process approval and retry once", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.getBuildFlavor.mockResolvedValue({ ...defaultBuild, allowCustomEndpoints: false });
+    ipc.getConnectionStatus.mockResolvedValue(pending);
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValue("recovery-review");
+    ipc.recoverConnectionSwitch.mockImplementation(async (_, approval) => {
+      if (!approval) throw { code: "process_running", message: fakeKey };
+      return "Official";
+    });
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage lockedClient="antigravity" privacyMode={false} />
+    </BusyProvider></FlavorProvider>));
+    await click("恢复未完成的切换");
+    await click("我已确认客户端已退出，继续执行");
+    expect(ipc.recoverConnectionSwitch).toHaveBeenLastCalledWith("antigravity", "recovery-review");
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    expect(container.innerHTML).not.toContain(fakeKey);
+  } finally { agent.mockRestore(); }
+});
+
+test("a manual key held at a Linux verification warning is never replayed after the process review expires", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  vi.useFakeTimers({ toFake: ["Date", "performance"] });
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.verifyConnectionPreview.mockResolvedValue(verifyAuthFailed);
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("approval")
+      .mockResolvedValueOnce("new-challenge").mockResolvedValueOnce("new-approval");
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage lockedClient="antigravity" privacyMode={false} />
+    </BusyProvider></FlavorProvider>));
+    await customForm();
+    await click("应用配置");
+    await click("我已确认客户端已退出，继续执行");
+    expect(byId("connection-api-key").value).toBe("");
+    vi.advanceTimersByTime(91_000);
+    await click("仍然应用");
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('[role="alertdialog"]')).toHaveLength(1);
+    await click("我已确认客户端已退出，继续执行");
+    expect(ipc.confirmConnectionSwitch).toHaveBeenCalledExactlyOnceWith("antigravity", preview.confirmation, "new-approval");
+    expect(ipc.verifyConnectionPreview).toHaveBeenCalledOnce();
+    expect(ipc.previewConnectionSwitch).toHaveBeenCalledOnce();
+  } finally { agent.mockRestore(); vi.useRealTimers(); }
+});
+
+test.each(["save", "confirm", "recovery"])("changing the installation during %s never keeps a password, dispatches an old plugin or wedges the new copy", async phase => {
+  const old = Promise.withResolvers();
+  const plugin = { available: true, supported: true, busyKey: "test:plugin", installed: false, onInspect: vi.fn().mockResolvedValue("install"), onInstall: vi.fn().mockResolvedValue(true) };
+  localStorage.setItem("cca.ui.autoInstallPlugin.codex", "true");
+  const show = async label => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="codex" privacyMode={false} os="windows"
+      installation={{ key: label, label, shared: true, multiple: true }} resolvePlugin={()=>plugin}/>
+  </BusyProvider></FlavorProvider>));
+  if (phase === "recovery") {
+    ipc.getConnectionStatus.mockResolvedValue(pending);
+    ipc.recoverConnectionSwitch.mockReturnValueOnce(old.promise);
+  } else if (phase === "confirm") {
+    ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Selected", profile: { base_url: preset.baseUrl, model: preset.model } }]);
+    ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+    ipc.confirmConnectionSwitch.mockReturnValueOnce(old.promise);
+  } else ipc.saveConnectionProvider.mockReturnValueOnce(old.promise);
+  await show("old");
+  if (phase === "recovery") {
+    await click("恢复未完成的切换");
+    expect(ipc.recoverConnectionSwitch).toHaveBeenCalledOnce();
+  } else if (phase === "confirm") {
+    await select("connection-mode", "one");
+    await click("应用配置");
+    expect(ipc.confirmConnectionSwitch).toHaveBeenCalledOnce();
+  } else {
+    await customForm();
+    await click("保存配置");
+    expect(ipc.saveConnectionProvider).toHaveBeenCalledOnce();
+  }
+  ipc.getConnectionStatus.mockResolvedValue(official);
+  await show("new");
+  await act(async () => old.resolve(phase === "recovery" ? "Official" : phase === "confirm" ? "Provider" : officialSaved));
+  expect(byId("connection-api-key").value).toBe("");
+  expect(plugin.onInspect).not.toHaveBeenCalled();
+  expect(plugin.onInstall).not.toHaveBeenCalled();
+  expect(byId("connection-url").closest("fieldset").disabled).toBe(false);
+});
+
+test.each(["save", "confirm"])("an installation change before %s settles releases the companion ticket", async mode => {
+  const old = Promise.withResolvers();
+  const show = async label => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="claude-desktop" syncTarget="claude-code" privacyMode={false}
+      installation={{ key: label, label, shared: false, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  const perform = mode === "save" ? ipc.saveConnectionProvider : ipc.confirmConnectionSwitch;
+  ipc.stageConnectionProvider.mockImplementation(async client => ({ ...staged, confirmation: client + "-ticket" }));
+  ipc.previewConnectionSwitch.mockImplementation(async client => ({ ...preview, confirmation: client + "-ticket" }));
+  perform.mockReturnValueOnce(old.promise);
+  await show("old");
+  await customForm();
+  expect(byId("connection-sync-companion").checked).toBe(true);
+  await click(mode === "save" ? "保存配置" : "应用配置");
+  expect(perform).toHaveBeenCalledExactlyOnceWith("claude-desktop", "claude-desktop-ticket");
+  await show("new");
+  await act(async () => old.resolve(mode === "save" ? officialSaved : "Provider"));
+  expect(perform).toHaveBeenCalledOnce();
+  expect(ipc.discardConnectionPreview).toHaveBeenCalledExactlyOnceWith("claude-code-ticket");
+});
+
+test("switching copies while waiting for plugin inspection does not launch the old copy's installer", async () => {
+  const inspection = Promise.withResolvers();
+  const plugin = { available: true, supported: true, busyKey: "test:plugin", installed: false,
+    onInspect: vi.fn().mockReturnValue(inspection.promise), onInstall: vi.fn().mockResolvedValue(true) };
+  const show = async key => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="codex" privacyMode={false} os="windows"
+      installation={{ key, label: key, shared: true, multiple: true }} resolvePlugin={() => plugin} />
+  </BusyProvider></FlavorProvider>));
+  await show("old");
+  await customForm();
+  await click("应用配置");
+  expect(plugin.onInspect).toHaveBeenCalledOnce();
+  await show("new");
+  await act(async () => inspection.resolve("install"));
+  expect(plugin.onInstall).not.toHaveBeenCalled();
+  expect(byId("connection-url").closest("fieldset").disabled).toBe(false);
+});
+
+test.each([
+  ["进程、安装位置或确认已变化，请重新检查。", "进程确认已失效"],
+  ["预览已失效，请重新预览后确认。", "预览已失效"],
+])("a rejected native confirmation explains %s without replaying a manual key", async (message, notice) => {
+  ipc.confirmConnectionSwitch.mockRejectedValueOnce({ code: "precondition_failed", message });
+  await render();
+  await customForm();
+  await click("应用配置");
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledExactlyOnceWith("codex", preview.confirmation);
+  expect(byId("connection-api-key").value).toBe("");
+  expect(container.textContent).toContain(notice);
+  expect(container.textContent).not.toContain(fakeKey);
+  expect(ipc.previewConnectionSwitch).toHaveBeenCalledOnce();
+});
+
+test("cancelling a new process check retires the waiting native preview", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  vi.useFakeTimers({ toFake: ["Date", "performance"] });
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.getBuildFlavor.mockResolvedValue({ ...defaultBuild, allowCustomEndpoints: false });
+    ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("approval")
+      .mockResolvedValueOnce("new-challenge");
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage lockedClient="antigravity" privacyMode={false} />
+    </BusyProvider></FlavorProvider>));
+    await click("应用配置");
+    await click("我已确认客户端已退出，继续执行");
+    vi.advanceTimersByTime(91_000);
+    await click("确认应用");
+    await click("取消");
+    expect(ipc.discardConnectionPreview).toHaveBeenCalledExactlyOnceWith(preview.confirmation);
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    expect(button("确认应用")).toBeUndefined();
+  } finally { agent.mockRestore(); vi.useRealTimers(); }
+});
+
+test.each([false, true])("a stale failed save after switching installations refreshes the active copy, back = %s", async back => {
+  const old = Promise.withResolvers();
+  ipc.saveConnectionProvider.mockReturnValueOnce(old.promise);
+  const show = async key => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="codex" privacyMode={false}
+      installation={{ key, label: key, shared: true, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  await show("old");
+  await customForm();
+  await click("保存配置");
+  await show("new");
+  if (back) await show("old");
+  const prior = ipc.getConnectionStatus.mock.calls.length;
+  await act(async () => old.reject({ code: "unsafe_path", message: fakeKey }));
+  expect(ipc.getConnectionStatus.mock.calls.length).toBeGreaterThan(prior);
+  expect(byId("connection-url").closest("fieldset").disabled).toBe(false);
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+});
+
+test.each([true, false])("a settled import releases the consumed request after switching copies, success = %s", async success => {
+  const old = Promise.withResolvers();
+  ipc.confirmConnectionSwitch.mockReturnValueOnce(old.promise);
+  ipc.getConnectionStatus.mockResolvedValue(provider);
+  ipc.previewConnectionImport.mockResolvedValue({ ...preview, from: "Provider", to: "Official" });
+  const pendingImport = { id: "request-id", kind: "official", client: "codex", previewOnOpen: true };
+  const onBegin = vi.fn();
+  const onDismiss = vi.fn();
+  const show = async key => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="codex" privacyMode={false} pendingImport={pendingImport}
+      onBeginImportConfirm={onBegin} onDismissImport={onDismiss}
+      installation={{ key, label: key, shared: true, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  await show("old");
+  await click("确认切换");
+  expect(onBegin).toHaveBeenCalledExactlyOnceWith("request-id");
+  await show("new");
+  expect(onDismiss).not.toHaveBeenCalled();
+  await act(async () => success ? old.resolve("Official") : old.reject({ code: "unsafe_path", message: fakeKey }));
+  expect(onDismiss).toHaveBeenCalledExactlyOnceWith("request-id");
+  expect(ipc.confirmConnectionSwitch).toHaveBeenCalledOnce();
+  expect(ipc.previewConnectionImport).toHaveBeenCalledOnce();
+  expect(container.innerHTML).not.toContain(fakeKey);
+});
+
+test("a waiting process prompt is retired as soon as the selected installation changes", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ ...defaultBuild, allowCustomEndpoints: false });
+  ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+  ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+  const show = async key => act(async () => root.render(<FlavorProvider><BusyProvider>
+    <ConnectionsPage lockedClient="antigravity" privacyMode={false}
+      installation={{ key, label: key, shared: true, multiple: true }} />
+  </BusyProvider></FlavorProvider>));
+  await show("old");
+  await click("应用配置");
+  expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
+  await show("new");
+  expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  expect(ipc.previewConnectionSwitch).not.toHaveBeenCalled();
+  expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+});

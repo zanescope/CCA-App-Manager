@@ -121,6 +121,7 @@ export function useConnectionPanel({
   const [profileName, setProfileName] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const deleteOwner = useRef<symbol | null>(null);
   const selected = profiles.find((entry) => entry.id === profileId);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const onNotifyRef = useRef(onNotify);
@@ -145,11 +146,25 @@ export function useConnectionPanel({
   );
 
   const libraryRead = useRef(0);
-  const refreshProfiles = useCallback(async () => {
+  const readingLibrary = useRef<number | null>(null);
+  const visibleBalance = useRef<SavedConnectionProfile | null>(null);
+  const refreshProfiles = useCallback(async (poll = false) => {
     const version = ++libraryRead.current;
+    readingLibrary.current = version;
     try {
       const entries = await listConnectionProfiles(client);
       if (version === libraryRead.current) {
+        // A masked hint can stay unchanged across credential rotations. A timer
+        // may retire a stale amount, but only the user can request its successor.
+        const owner = visibleBalance.current;
+        if (poll && owner && !entries?.some(row =>
+          row.id === owner.id &&
+          row.verificationRevision === owner.verificationRevision &&
+          row.keyHint === owner.keyHint &&
+          row.profile.base_url === owner.profile.base_url &&
+          row.isActive === owner.isActive &&
+          row.hasPendingChanges === owner.hasPendingChanges
+        )) setBalanceMasked(true);
         setProfiles(entries ?? []);
         setProfilesReady(true);
         return entries;
@@ -162,6 +177,8 @@ export function useConnectionPanel({
         );
         emitNotice({ text: "无法读取已保存的配置，请检查系统凭据库。", error: true });
       }
+    } finally {
+      if (readingLibrary.current === version) readingLibrary.current = null;
     }
   }, [client, emitNotice]);
 
@@ -198,6 +215,8 @@ export function useConnectionPanel({
   const {
     exitPrompt,
     guardSwitch: guardSwitchRaw,
+    reviewCurrent,
+    retireProcessPrompt,
     closeAndContinue,
     showProcessRunningPrompt,
     dismissExitPrompt,
@@ -248,6 +267,7 @@ export function useConnectionPanel({
 
   const invalidate = useCallback(() => {
     generation.current += 1;
+    retireProcessPrompt();
     sessionPreview.current = null;
     releaseTicket(ticket.current);
     ticket.current = null;
@@ -258,7 +278,7 @@ export function useConnectionPanel({
     setPreview(null);
     setVerifyWarning(null);
     setPhase((p) => (p === "preview" || p === "verify" ? null : p));
-  }, []);
+  }, [retireProcessPrompt]);
 
   const readStatus = useCallback(
     async (source?: Event | "poll") => {
@@ -296,12 +316,13 @@ export function useConnectionPanel({
           source !== "poll" ||
           resumeNeedsProfiles.current ||
           !prior ||
+          (visibleBalance.current !== null && readingLibrary.current === null) ||
           recoveryChanged ||
           routeChanged ||
           prior.activeModel !== result.activeModel;
         if (refreshLibrary && !pendingImport && !result.recoveryPending) {
           resumeNeedsProfiles.current = false;
-          void refreshProfiles();
+          void refreshProfiles(source === "poll");
         }
       } catch {
         if (id !== readId.current) return;
@@ -320,6 +341,14 @@ export function useConnectionPanel({
     [client, clearKey, invalidate, pendingImport, savedPortal, refreshProfiles],
   );
 
+  // A write can finish after a switch away and back to the same root.
+  // Refresh through the current panel only, never an unmounted callback.
+  const activePanel = useRef<{ read: () => Promise<void>; importId?: string } | null>(null);
+  useLayoutEffect(() => {
+    activePanel.current = { read: readStatus, importId: pendingImport?.id };
+    return () => { activePanel.current = null; };
+  }, [readStatus, pendingImport?.id]);
+
   const lastInstallation = useRef(installationKey);
   useLayoutEffect(() => {
     if (lastInstallation.current === installationKey) return;
@@ -327,6 +356,10 @@ export function useConnectionPanel({
     // Keep an unsaved form draft, but never carry an old ticket, password
     // reference or active status into a different configuration directory.
     invalidate();
+    clearKey();
+    deleteOwner.current = null;
+    setDeleting(false);
+    setConfirmDelete(false);
     readId.current++;
     libraryRead.current++;
     lastStatus.current = null;
@@ -341,7 +374,7 @@ export function useConnectionPanel({
     if (pendingImport && importStage.current === "previewRequested") {
       finishImportRef.current({ text: "已切换安装版本，请重新打开链接预览配置。" });
     }
-  }, [installationKey, invalidate, pendingImport]);
+  }, [installationKey, invalidate, clearKey, pendingImport]);
 
   useEffect(() => {
     void readStatus();
@@ -485,18 +518,26 @@ export function useConnectionPanel({
   }
 
   async function removeProfile() {
-    if (!selected || deleting) return;
+    if (!selected || deleting || deleteOwner.current) return;
+    const owner = Symbol();
+    deleteOwner.current = owner;
+    const version = generation.current;
     setDeleting(true);
     try {
       await deleteConnectionProfile(client, selected.id);
+      if (owner !== deleteOwner.current || version !== generation.current) return;
       ++libraryRead.current;
       setProfiles((entries) => entries.filter((item) => item.id !== selected.id));
       chooseProfile("");
       emitNotice({ text: "已从列表删除配置，当前线路保持不变。" });
     } catch {
+      if (owner !== deleteOwner.current || version !== generation.current) return;
       emitNotice({ text: "删除配置失败，请重试。", error: true });
     } finally {
-      setDeleting(false);
+      if (deleteOwner.current === owner) {
+        deleteOwner.current = null;
+        setDeleting(false);
+      }
     }
   }
 
@@ -725,26 +766,38 @@ export function useConnectionPanel({
   }
 
   // A plugin failure cannot undo the configuration that was just committed.
-  async function ensureConfigPlugin(mode: "save" | "apply"): Promise<string> {
-    if (pendingImport || !installPlugin || !plugin?.available || !canInstallPlugin) return "";
+  async function ensureConfigPlugin(mode: "save" | "apply", id: number): Promise<string> {
+    if (id !== generation.current || pendingImport || !installPlugin || !plugin?.available || !canInstallPlugin) return "";
     if (mode === "save" && plugin.installed) return "";
     let step = "检查";
     try {
       setPluginProgress("正在检查插件…");
       const action = mode === "apply" ? await plugin.onInspect() : "install";
-      if (action === "current") return "";
+      if (id !== generation.current || action === "current") return "";
       if (action === "blocked") return "（当前版本暂不支持自动处理配置插件）";
       if (action !== "install" && action !== "update") throw new Error("未知的插件状态");
       step = action === "update" ? "更新" : "安装";
       if (await runningClient(client)) return `（客户端运行中，已跳过插件${step}）`;
+      if (id !== generation.current) return "";
       setPluginProgress(`正在${step}插件…`);
       if (await plugin.onInstall(action === "update")) return `，并已${step}配置插件`;
     } catch {
       // Do not echo raw plugin or process errors into the configuration panel.
     } finally {
-      setPluginProgress(null);
+      if (id === generation.current) setPluginProgress(null);
     }
     return `（配置插件${step}未完成，可在「更多配置操作」中重试）`;
+  }
+
+  function finishWrite(id: number) {
+    // The old writer prevents a successor from starting until it settles.
+    // Retire only its busy state and refresh the currently selected copy.
+    if (generation.current === id) {
+      setPhase(null);
+    } else {
+      setPhase(current => current === "save" || current === "confirm" ||
+        current === "restore" || current === "recover" ? null : current);
+    }
   }
 
   async function saveOnly(opts?: {
@@ -768,7 +821,9 @@ export function useConnectionPanel({
       const nextStatus = await saveConnectionProvider(client, confirmation);
       let companionFailure: string | null = null;
       let companionSaved: Client | null = null;
-      if (companion) {
+      if (companion && id !== generation.current) {
+        releaseTicket(companion.confirmation);
+      } else if (companion) {
         try {
           await saveConnectionProvider(companion.client, companion.confirmation);
           companionSaved = companion.client;
@@ -776,7 +831,7 @@ export function useConnectionPanel({
           companionFailure = operationError(companionCause);
         }
       }
-      const pluginSuffix = await ensureConfigPlugin("save");
+      const pluginSuffix = await ensureConfigPlugin("save", id);
       if (id === generation.current) {
         lastStatus.current = nextStatus;
         setStatus(nextStatus);
@@ -814,12 +869,13 @@ export function useConnectionPanel({
     } catch (cause) {
       if (companion) releaseTicket(companion.confirmation);
       writeInFlight.current = false;
+      if (id !== generation.current) void activePanel.current?.read();
       if (id === generation.current) {
         emitNotice({ text: operationError(cause), error: true });
         void readStatus();
       }
     } finally {
-      if (id === generation.current) setPhase(null);
+      finishWrite(id);
     }
   }
 
@@ -940,7 +996,7 @@ export function useConnectionPanel({
       confirmation?: string;
       processReview?: string;
     },
-  ) {
+  ): Promise<void> {
     const confirmation = opts?.confirmation ?? ticket.current;
     if (kind === "confirm" && sessionPreview.current && !opts?.confirmation) {
       setVerifyWarning(null);
@@ -952,6 +1008,17 @@ export function useConnectionPanel({
     const companion = kind === "confirm" ? syncTicket.current : null;
     if (kind === "confirm" && !confirmation) return;
     if (writeInFlight.current) return;
+    if (opts?.processReview && !reviewCurrent(opts.processReview)) {
+      // The five-minute preview can outlive a Linux process approval. Keep
+      // only the unsubmitted native ticket and re-check; never resend a key.
+      setVerifyWarning(null);
+      setPhase(null);
+      return guardSwitchRaw(
+        processReview => apply(kind, { ...opts, processReview }),
+        actionLabel,
+        invalidate,
+      );
+    }
     const id = ++generation.current;
     readId.current += 1;
     writeInFlight.current = true;
@@ -970,11 +1037,13 @@ export function useConnectionPanel({
       }
       const slot =
         kind === "recover"
-          ? await recoverConnectionSwitch(client)
+          ? await recoverConnectionSwitch(client, ...(opts?.processReview ? [opts.processReview] : []))
           : await confirmConnectionSwitch(client, confirmation!, ...(opts?.processReview ? [opts.processReview] : []));
       let companionFailure: string | null = null;
       let companionApplied: Client | null = null;
-      if (companion) {
+      if (companion && id !== generation.current) {
+        releaseTicket(companion.confirmation);
+      } else if (companion) {
         try {
           await confirmConnectionSwitch(companion.client, companion.confirmation);
           companionApplied = companion.client;
@@ -983,7 +1052,7 @@ export function useConnectionPanel({
         }
       }
       const pluginSuffix =
-        kind === "confirm" && slot === "Provider" ? await ensureConfigPlugin("apply") : "";
+        kind === "confirm" && slot === "Provider" ? await ensureConfigPlugin("apply", id) : "";
       if (id === generation.current) {
         const current = {
           slot,
@@ -1035,6 +1104,10 @@ export function useConnectionPanel({
           if (pendingImport) finishImport(result);
           else emitNotice(result);
         }
+      } else if (pendingImport && activePanel.current?.importId === pendingImport.id) {
+        // Native confirmation consumed the import. Release just that request,
+        // without publishing the previous installation's status on this copy.
+        finishImportRef.current({ text: "原安装副本已完成切换，请核对当前副本的线路状态。" });
       }
       writeInFlight.current = false;
       window.dispatchEvent(new CustomEvent(switchCompleted, { detail: client }));
@@ -1045,6 +1118,10 @@ export function useConnectionPanel({
     } catch (cause) {
       if (companion) releaseTicket(companion.confirmation);
       writeInFlight.current = false;
+      if (id !== generation.current) void activePanel.current?.read();
+      if (id !== generation.current && pendingImport && activePanel.current?.importId === pendingImport.id) {
+        finishImportRef.current({ text: "原安装副本的切换结果未确认，请检查线路状态。", error: true });
+      }
       if (id === generation.current) {
         // A process may start between preview and commit. The backend consumes
         // the receipt even on failure. Never replay that receipt or a manual key.
@@ -1077,7 +1154,7 @@ export function useConnectionPanel({
         }
       }
     } finally {
-      if (id === generation.current) setPhase(null);
+      finishWrite(id);
     }
   }
 
@@ -1306,6 +1383,8 @@ export function useConnectionPanel({
   // Keep the same space while revalidating the saved profile, without retaining its sensitive DOM.
   const concealBalance = privacyMode || !balanceVisible || !profilesReady || mutating;
   const showBalanceOwner = !concealBalance && !balanceMasked;
+  visibleBalance.current = balanceEnabled && showBalanceOwner && balanceProfile &&
+    !isLocalGateway(balanceProfile.profile.base_url) ? balanceProfile : null;
 
   return {
     toolbarRef,

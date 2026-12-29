@@ -28,9 +28,9 @@ export type WireShape = [
   Assert<Equal<keyof IpcCommands["confirm_connection_switch"]["args"], "client" | "confirmation" | "processReview">>,
   Assert<Equal<ReviewedCommand, "create_asar_backup" | "accept_unverified_version" | "disable_client_language" |
     "localize_antigravity" | "restore_antigravity_localization" | "execute_uninstall_plan" |
-    "launch_verified_installer" | "confirm_connection_switch">>,
+    "launch_verified_installer" | "confirm_connection_switch" | "recover_connection_switch">>,
   Assert<Equal<ReviewShapes, Record<ReviewedCommand, ReviewInput>>>,
-  Assert<Equal<keyof IpcCommands["recover_connection_switch"]["args"], "client">>,
+  Assert<Equal<keyof IpcCommands["recover_connection_switch"]["args"], "client" | "processReview">>,
   Assert<Equal<IpcCommands["get_connection_status"]["result"]["canReturnOfficial"], boolean>>,
   Assert<OptionalKey<PlanInput, "filesAlreadyDeleted">>,
   Assert<OptionalKey<PlanInput, "effectiveSelection">>,

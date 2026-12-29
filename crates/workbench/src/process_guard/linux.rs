@@ -172,6 +172,28 @@ mod permits {
             Ok(self.0.remove(id).ok_or_else(changed)?.scope)
         }
     }
+
+    #[test]
+    fn an_expired_challenge_or_approval_never_authorizes_a_connection_retry() {
+        let mut permits = Permits::default();
+        let scope = Scope::new("antigravity", None, vec![(17, 120)]);
+        let stale = permits.issue(scope.clone());
+        permits.0.get_mut(&stale).unwrap().when -= Duration::from_secs(91);
+        assert!(permits.approve(&stale, scope.clone()).is_err());
+
+        let challenge = permits.issue(scope.clone());
+        let approval = permits.approve(&challenge, scope.clone()).unwrap().unwrap();
+        permits.0.get_mut(&approval).unwrap().when -= Duration::from_secs(91);
+        assert!(permits.take(&approval, Some("antigravity")).is_err());
+        let new = permits.issue(scope.clone());
+        let changed = Scope::new("antigravity", None, vec![(17, 121)]);
+        assert!(permits.approve(&new, changed).is_err());
+
+        let retry = permits.issue(scope.clone());
+        let approved = permits.approve(&retry, scope).unwrap().unwrap();
+        assert!(permits.take(&approved, Some("antigravity")).is_ok());
+        assert!(permits.take(&approved, Some("antigravity")).is_err());
+    }
 }
 #[cfg(target_os = "linux")]
 mod live {

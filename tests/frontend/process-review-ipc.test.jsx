@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   acceptUnverifiedVersion,
   confirmConnectionSwitch,
+  recoverConnectionSwitch,
   createAsarBackup,
   executeUninstallPlan,
   launchVerifiedInstaller,
@@ -24,6 +25,7 @@ test("only the requested retry carries a top-level process review in the native 
     ["execute_uninstall_plan", id => executeUninstallPlan("copy", { installRoot: root }, {}, id)],
     ["launch_verified_installer", id => launchVerifiedInstaller(client, "app.deb", "hash", root, id)],
     ["confirm_connection_switch", id => confirmConnectionSwitch(client, "preview", id)],
+    ["recover_connection_switch", id => recoverConnectionSwitch(client, id)],
   ];
   for (const [command, call] of calls) {
     invoke.mockClear();

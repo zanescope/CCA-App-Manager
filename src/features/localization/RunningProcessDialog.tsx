@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invokeCommand, isTauriRuntime } from "../../shared/ipc";
-import { markReviewed, reviewRoot } from "../../app/closeConfirmedProcesses";
+import { markReviewed, processReviewRefreshMs, processReviewWindow, reviewRoot } from "../../app/closeConfirmedProcesses";
 import { ClientConfirmation } from "./ClientConfirmation";
 import { useBusyAction, useOptionalBusyStore } from "../../shared/BusyButton";
 import type { ClientKey } from "./clientMetadata";
@@ -79,24 +79,36 @@ export function RunningProcessDialog({
 }: RunningProcessDialogProps) {
   const store = useOptionalBusyStore();
   const { pending } = useBusyAction(prompt?.busyKey ?? "");
-  const [review, setReview] = useState<{ prompt: RunningProcessPrompt; ticket: string }>();
+  const [review, setReview] = useState<{ prompt: RunningProcessPrompt; ticket: string; current: () => boolean }>();
+  const [revision, setRevision] = useState(0);
+  function refreshReview() {
+    setReview(undefined);
+    setRevision(v => v + 1);
+  }
   useEffect(() => {
     if (!prompt || prompt.closing || !isTauriRuntime() || !/Linux/.test(navigator.userAgent)) return;
     const installRoot = reviewRoot(prompt);
     if (installRoot === null) return;
     let live = true;
+    const current = processReviewWindow();
+    const timer = window.setTimeout(refreshReview, processReviewRefreshMs);
     const { client: app } = prompt;
     void (async () => {
       try {
         const ticket = await invokeCommand("review_linux_process_exit", { app, installRoot });
-        if (live && ticket) setReview({ prompt, ticket });
+        if (!live) return;
+        if (ticket) setReview({ prompt, ticket, current });
+        else window.clearTimeout(timer);
       } catch {
         // An unavailable review cannot bypass the normal close confirmation.
-        if (live) setReview(undefined);
+        if (live) {
+          window.clearTimeout(timer);
+          setReview(undefined);
+        }
       }
     })();
-    return () => { live = false; };
-  }, [prompt]);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [prompt, revision]);
   if (!prompt) return null;
 
   const { client, clientName, processes, closing } = prompt;
@@ -118,6 +130,7 @@ export function RunningProcessDialog({
           <button type="button" className="btn" disabled={pending || closing}
             onClick={() => {
               if (prompt.busyKey && store?.isPending(prompt.busyKey)) return;
+              if (!review.current()) return refreshReview();
               markReviewed(prompt, review.ticket);
               void onConfirm();
             }}>我已确认客户端已退出，继续执行</button>

@@ -297,10 +297,10 @@ export function useManagerUpdate({
       // The native ticket is single-use. Require fresh evidence after failure.
       setDownloaded(null);
       setReport(null);
-      onStatus(privacyMode ? "启动管理器安装程序失败。" : formatFailureBanner("启动管理器安装程序失败", err), {
-        scope: "manager-update",
-        level: "error",
-      });
+      const message = resolveFailure(err).code === "timeout"
+        ? "系统未及时确认安装程序是否已打开。请先检查系统安装窗口，再决定是否重新检查更新。"
+        : privacyMode ? "启动管理器安装程序失败。" : formatFailureBanner("启动管理器安装程序失败", err);
+      onStatus(message, { scope: "manager-update", level: "error" });
     }
   }, [downloaded, onStatus, privacyMode, refreshAfterUpdate]);
 

@@ -483,25 +483,55 @@ fn system_launch_verified_installer(
     }
 }
 
+// Only the system opening helper is expected to return promptly. Direct
+// Windows installers keep their normal interactive wait and result codes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_unix_installer(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::{io, process::Stdio, time::Instant};
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    loop {
+        let error = match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err(io::Error::other("installer open failed")),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
+            Ok(None) => io::Error::from(io::ErrorKind::TimedOut),
+            Err(error) => error,
+        };
+        // Limit cleanup to our own dispatch child. Never signal the process
+        // group, already launched applications or package-manager services.
+        let _ = child.kill();
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = std::thread::Builder::new().spawn(move || child.wait());
+        }
+        return Err(error);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn system_launch_verified_installer(
     file: &std::path::Path,
     extension: &str,
     _dir: &std::path::Path,
 ) -> std::io::Result<(String, Option<i32>, bool)> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     if !matches!(extension, ".dmg" | ".pkg") {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
-    let status = Command::new("/usr/bin/open")
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(std::io::Error::other("macOS installer open failed"));
-    }
+    open_unix_installer(
+        Command::new("/usr/bin/open").arg(file),
+        std::time::Duration::from_secs(30),
+    )?;
     Ok(("system-open".into(), None, false))
 }
 
@@ -524,19 +554,14 @@ fn system_launch_verified_installer(
     extension: &str,
     _dir: &std::path::Path,
 ) -> std::io::Result<(String, Option<i32>, bool)> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     if !matches!(extension, ".deb" | ".rpm") {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
-    let status = Command::new(xdg_open()?)
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(std::io::Error::other("Linux installer open failed"));
-    }
+    open_unix_installer(
+        Command::new(xdg_open()?).arg(file),
+        std::time::Duration::from_secs(30),
+    )?;
     Ok(("system-open".into(), None, false))
 }
 
@@ -829,6 +854,35 @@ mod tests {
                 assert_eq!(client.balance_probe(invalid), client.balance_probe("auto"));
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_installer_dispatch_requires_a_timely_successful_opener_exit() {
+        use std::{io::ErrorKind, process::Command, time::Duration};
+        let budget = Duration::from_secs(3);
+        assert!(open_unix_installer(&mut Command::new("/usr/bin/true"), budget).is_ok());
+        assert_eq!(
+            open_unix_installer(&mut Command::new("/usr/bin/false"), budget)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Other,
+        );
+        assert_eq!(
+            open_unix_installer(&mut Command::new("/nonexistent-cca-opener"), budget)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound,
+        );
+        assert_eq!(
+            open_unix_installer(
+                Command::new("/bin/sleep").arg("2"),
+                Duration::from_millis(30)
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::TimedOut,
+        );
     }
 
     #[test]

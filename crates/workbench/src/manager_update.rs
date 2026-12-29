@@ -586,10 +586,15 @@ impl OperationCoordinator {
                 ticket.version
             ),
         })?;
-        let mode = launch(&path, extension, &dir).map_err(|_| {
-            WorkbenchError::precondition(
-                "无法启动管理器安装程序，请重新校验或点击「打开所在目录」手动运行。",
-            )
+        let mode = launch(&path, extension, &dir).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                WorkbenchError::new(
+                    crate::ErrorCode::Timeout,
+                    "系统未及时确认安装程序是否已打开。请先检查系统安装窗口，再决定是否重新检查更新。",
+                )
+            } else {
+                WorkbenchError::precondition("无法启动管理器安装程序，请重新检查更新并校验安装包。")
+            }
         })?;
         exit.handoff();
         Ok(mode)
@@ -1380,5 +1385,67 @@ mod tests {
         assert!(!is_newer_version("1.0.0", "1.0.0"));
         assert!(!is_newer_version("1.0.0", "1.0.0-rc.1"));
         assert!(!is_newer_version("1.1.0", "1.0.9"));
+    }
+
+    #[test]
+    fn manager_opener_timeout_releases_quit_and_requires_fresh_execution_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = coordinator(dir.path(), crate::default_flavor_id());
+        let name = match std::env::consts::OS {
+            "windows" => "fixture.exe",
+            "macos" => "fixture.dmg",
+            "linux" => "fixture.deb",
+            _ => return,
+        };
+        let bytes = b"synthetic opener payload";
+        let sha = tx_engine::sha256_hex(bytes);
+        let staging = coord.shared_state.base_dir().join("downloads");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join(format!("{sha}.verified")), bytes).unwrap();
+        let generation = coord.manager_updates.begin_check().unwrap();
+        let report = ManagerUpdateCheckReport {
+            current_version: "1.0".into(),
+            latest_version: "2.0".into(),
+            has_update: true,
+            platform: crate::installer_trust::manager_platform(),
+            release_url: "https://updates.example.org/".into(),
+            release_name: None,
+            published_at: None,
+            release_notes: None,
+            checked_source_url: "https://updates.example.org/latest".into(),
+            asset: Some(ManagerUpdateAsset {
+                file_name: name.into(),
+                download_url: format!("https://updates.example.org/{name}"),
+                size_bytes: bytes.len() as u64,
+                sha256: Some(sha.clone()),
+            }),
+        };
+        coord
+            .manager_updates
+            .checked(generation, &coord.flavor_id, &report)
+            .unwrap();
+        coord.manager_updates.verified(generation, name).unwrap();
+        let err = coord
+            .launch_manager_installer(name, &sha, |_, _, _| {
+                assert!(matches!(
+                    coord.evaluate_quit_policy(false, false),
+                    crate::QuitPolicy::Block { .. }
+                ));
+                assert_eq!(coord.audit_store.list_with_privacy(false).unwrap().len(), 1);
+                Err(std::io::ErrorKind::TimedOut.into())
+            })
+            .unwrap_err();
+        assert_eq!(
+            coord.evaluate_quit_policy(false, false),
+            crate::QuitPolicy::Allow
+        );
+        assert!(coord
+            .operation_tracker
+            .try_enter("new", "", OperationPhase::Applying)
+            .is_ok());
+        assert!(coord
+            .launch_manager_installer(name, &sha, |_, _, _| panic!("one use"))
+            .is_err());
+        assert_eq!(err.code, crate::ErrorCode::Timeout);
     }
 }

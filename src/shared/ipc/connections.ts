@@ -131,8 +131,8 @@ export function discardConnectionPreview(confirmation: string) {
   return invokeCommand("discard_connection_preview", { confirmation });
 }
 
-export function recoverConnectionSwitch(client: ConnectionClient) {
-  return invokeCommand("recover_connection_switch", { client });
+export function recoverConnectionSwitch(client: ConnectionClient, processReview?: string) {
+  return invokeCommand("recover_connection_switch", { client, ...(processReview && { processReview }) });
 }
 
 export async function verifyEndpointModels(
