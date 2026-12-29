@@ -504,8 +504,14 @@ pub fn inspect_asar_summary(
 pub fn create_asar_backup(
     app: String,
     asar_path: String,
+    process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<AuditRecord> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     let verifier = state.coordinator.signature_verifier_for(&app);
     state
         .coordinator
@@ -513,7 +519,7 @@ pub fn create_asar_backup(
             &app,
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
-            state.process_probe.as_ref(),
+            probe.probe(),
         )
         .map_err(Into::into)
 }
@@ -522,8 +528,14 @@ pub fn create_asar_backup(
 pub fn accept_unverified_version(
     app: String,
     asar_path: String,
+    process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<AcceptUnverifiedVersionReport> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     let verifier = state.coordinator.signature_verifier_for(&app);
     state
         .coordinator
@@ -531,7 +543,7 @@ pub fn accept_unverified_version(
             &app,
             &PathBuf::from(&asar_path),
             verifier.as_ref(),
-            state.process_probe.as_ref(),
+            probe.probe(),
         )
         .map_err(Into::into)
 }
@@ -717,15 +729,17 @@ pub fn localize_codex(
 pub fn disable_client_language(
     app: TargetApp,
     asar_path: String,
+    process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<TxJournal> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     state
         .coordinator
-        .disable_client_language(
-            app,
-            std::path::Path::new(&asar_path),
-            state.process_probe.as_ref(),
-        )
+        .disable_client_language(app, std::path::Path::new(&asar_path), probe.probe())
         .map_err(Into::into)
 }
 
@@ -975,11 +989,15 @@ pub fn review_linux_process_exit<R: tauri::Runtime>(
     require_import_window(&webview)?;
     #[cfg(target_os = "linux")]
     {
+        if install_root.is_empty() {
+            return workbench::process_guard::review_linux_exit(&app, None, ticket.as_deref())
+                .map_err(Into::into);
+        }
         let _selected = state.coordinator.hold_selection(&app)?;
         let root = state
             .coordinator
             .require_active_root(&app, std::path::Path::new(&install_root))?;
-        workbench::process_guard::review_linux_exit(&app, &root.path, ticket.as_deref())
+        workbench::process_guard::review_linux_exit(&app, Some(&root.path), ticket.as_deref())
             .map_err(Into::into)
     }
     #[cfg(not(target_os = "linux"))]
@@ -1189,8 +1207,14 @@ pub fn execute_uninstall_plan(
     install_id: String,
     expected_plan: UninstallPlan,
     selection: UninstallSelection,
+    process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<UninstallExecutionReport> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     state
         .coordinator
         .execute_managed_uninstall(
@@ -1199,7 +1223,7 @@ pub fn execute_uninstall_plan(
             &selection,
             &[],
             &[],
-            state.process_probe.as_ref(),
+            probe.probe(),
         )
         .map_err(Into::into)
 }
@@ -1496,15 +1520,26 @@ pub fn launch_verified_installer(
     file_name: String,
     expected_sha256: String,
     expected_install_root: Option<String>,
+    process_review: Option<String>,
     state: State<'_, AppState>,
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<VerifiedInstallerLaunchResult> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     let _selection = state.coordinator.hold_selection(&app_id)?;
     state
         .coordinator
         .check_update_target(&app_id, expected_install_root.as_deref(), false)?;
-    let result =
-        desktop.launch_verified_installer(&state, &app_id, &file_name, &expected_sha256)?;
+    let result = desktop.launch_verified_installer(
+        &state,
+        &app_id,
+        &file_name,
+        &expected_sha256,
+        probe.probe(),
+    )?;
     state
         .coordinator
         .record_verified_installer_launch(&result)?;
@@ -1678,8 +1713,14 @@ pub fn localize_antigravity(
     brand_title_mode: Option<BrandTitleMode>,
     clear_caches: Option<bool>,
     override_pack_dir: Option<String>,
+    process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<AntigravityLocalizeResult> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     let parsed_locale = parse_pack_locale(locale.as_deref())?;
     let target = state
         .coordinator
@@ -1702,7 +1743,7 @@ pub fn localize_antigravity(
             &options,
             &tx_id,
             verifier.as_ref(),
-            state.process_probe.as_ref(),
+            probe.probe(),
         )
         .map_err(Into::into)
 }
@@ -1711,9 +1752,15 @@ pub fn localize_antigravity(
 pub fn restore_antigravity_localization(
     asar_path: String,
     clear_caches: Option<bool>,
+    process_review: Option<String>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<AntigravityRestoreResult> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        None,
+    )?;
     let target = state
         .coordinator
         .resolve_install_target_from_asar("antigravity", &PathBuf::from(&asar_path))?;
@@ -1726,7 +1773,7 @@ pub fn restore_antigravity_localization(
             &tx_id,
             (clear_caches == Some(false)).then(Vec::new),
             verifier.as_ref(),
-            state.process_probe.as_ref(),
+            probe.probe(),
             Some((
                 &connections.flavor.endpoint_policy(),
                 connections.vault.as_ref(),
@@ -2564,9 +2611,15 @@ fn switch_and_retire_draft(
 pub fn confirm_connection_switch(
     client: ConnectionClient,
     confirmation: String,
+    process_review: Option<String>,
     state: State<'_, AppState>,
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<ConnectionSlot> {
+    let probe = workbench::process_guard::OperationProbe::new(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        Some(selection_client(client)),
+    )?;
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
     let (receipt, sessions) = match confirmation.split_once('.') {
         Some((receipt, rest)) if client == ConnectionClient::ClaudeDesktop => {
@@ -2600,7 +2653,7 @@ pub fn confirm_connection_switch(
                 &connections.flavor.endpoint_policy(),
                 connections.vault.as_ref(),
                 token,
-                state.process_probe.as_ref(),
+                probe.probe(),
             )
             .map_err(public_error);
     }
@@ -2613,7 +2666,7 @@ pub fn confirm_connection_switch(
                 &connections.flavor.endpoint_policy(),
                 digest,
                 connections.vault.as_ref(),
-                state.process_probe.as_ref(),
+                probe.probe(),
             )
             .map(|slot| (slot, true))
     })

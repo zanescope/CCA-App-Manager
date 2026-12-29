@@ -181,7 +181,7 @@ export function useConnectionPanel({
   const pluginAction = useBusyAction(plugin?.busyKey ?? "plugin-unavailable");
   const { inputRef: password, bindInput: bindPassword, clearInput: clearPassword } = useTransientSecretInput();
   const [hasKey, setHasKey] = useState(false);
-  const [preview, setPreview] = useState<ConnectionPreviewBundle | null>(null);
+  const [preview, setPreview] = useState<(ConnectionPreviewBundle & { processReview?: string }) | null>(null);
   const sessionPreview = useRef<ConnectionPreviewBundle | null>(null);
   const ticket = useRef<string | null>(null);
   const syncTicket = useRef<{ client: Client; confirmation: string } | null>(null);
@@ -193,7 +193,7 @@ export function useConnectionPanel({
   const lastStatus = useRef<ConnectionStatus | null>(null);
   const pendingStatus = useRef<number | null>(null);
   const [phase, setPhase] = useState<ConnectionPanelPhase>(null);
-  const [verifyWarning, setVerifyWarning] = useState<ConnectionVerifyWarning | null>(null);
+  const [verifyWarning, setVerifyWarning] = useState<(ConnectionVerifyWarning & { processReview?: string }) | null>(null);
 
   const {
     exitPrompt,
@@ -213,7 +213,7 @@ export function useConnectionPanel({
     : preview?.primary.to === "Official"
       ? "还原连接配置"
       : "应用配置";
-  const guardSwitch = (retry: () => Promise<void>, label = actionLabel) =>
+  const guardSwitch = (retry: (processReview?: string) => Promise<void>, label = actionLabel) =>
     guardSwitchRaw(retry, label);
 
   const writing =
@@ -646,6 +646,7 @@ export function useConnectionPanel({
     async (
       prepare: () => Promise<ConnectionPreviewBundle> | undefined,
       commitOfficial?: () => Promise<void>,
+      processReview?: string,
     ) => {
       invalidate();
       emitNotice(null);
@@ -674,7 +675,7 @@ export function useConnectionPanel({
         ) {
           await commitOfficial();
         } else {
-          setPreview(result);
+          setPreview({ ...result, processReview });
         }
       } catch (cause) {
         if (id !== generation.current) return;
@@ -698,18 +699,29 @@ export function useConnectionPanel({
       ? "savedProvider"
       : null;
 
-  function requestPreview(target?: Selection["kind"]) {
+  function requestPreview(target?: Selection["kind"], processReview?: string) {
     const resolvedTarget = target ?? activeFormMode ?? "official";
     if (pendingImport) importStage.current = "previewRequested";
-    return showPreview(() => sendPreview(resolvedTarget));
+    return showPreview(() => sendPreview(resolvedTarget), undefined, processReview);
   }
 
-  function returnToOfficial(): Promise<void> {
-    if (pendingImport || pending || status?.slot !== "Provider") return requestPreview("official");
+  function returnToOfficial(processReview?: string): Promise<void> {
+    if (pendingImport || pending || status?.slot !== "Provider") return requestPreview("official", processReview);
     return showPreview(
       () => sendPreview("official"),
-      () => apply("confirm", { directOfficial: true }),
+      () => apply("confirm", { directOfficial: true, processReview }),
+      processReview,
     );
+  }
+
+  async function confirmPreview(confirmation: string) {
+    // Bind an earlier manual review only to this still-live preview. Cancelling
+    // or replacing the preview discards the review, even for the same profile.
+    if (!preview || ticket.current !== preview.primary.confirmation) return;
+    if (preview.processReview) {
+      return apply("confirm", { confirmation, processReview: preview.processReview });
+    }
+    return guardSwitch(processReview => apply("confirm", { confirmation, processReview }));
   }
 
   // A plugin failure cannot undo the configuration that was just committed.
@@ -811,7 +823,7 @@ export function useConnectionPanel({
     }
   }
 
-  async function saveDirectProvider(commitMode: "save" | "switch" = "save") {
+  async function saveDirectProvider(commitMode: "save" | "switch" = "save", processReview?: string) {
     invalidate();
     emitNotice(null);
     const id = generation.current;
@@ -876,6 +888,7 @@ export function useConnectionPanel({
           });
         } else {
           await apply("confirm", {
+            processReview,
             verifiedLatencyMs: report.latencyMs,
             companionPreviewWarning: syncWarning,
           });
@@ -885,6 +898,7 @@ export function useConnectionPanel({
       setPhase(null);
       setVerifyWarning({
         commitMode,
+        processReview,
         clientName: CONNECTION_CLIENT_NAMES[client],
         syncedClientName: syncedClient ? CONNECTION_CLIENT_NAMES[syncedClient] : null,
         providerHost,
@@ -904,6 +918,7 @@ export function useConnectionPanel({
       setPhase(null);
       setVerifyWarning({
         commitMode,
+        processReview,
         clientName: CONNECTION_CLIENT_NAMES[client],
         syncedClientName: syncedClient ? CONNECTION_CLIENT_NAMES[syncedClient] : null,
         providerHost,
@@ -923,12 +938,13 @@ export function useConnectionPanel({
       companionPreviewWarning?: string | null;
       directOfficial?: boolean;
       confirmation?: string;
+      processReview?: string;
     },
   ) {
     const confirmation = opts?.confirmation ?? ticket.current;
     if (kind === "confirm" && sessionPreview.current && !opts?.confirmation) {
       setVerifyWarning(null);
-      setPreview(sessionPreview.current);
+      setPreview({ ...sessionPreview.current, processReview: opts?.processReview });
       setPhase(null);
       return;
     }
@@ -955,7 +971,7 @@ export function useConnectionPanel({
       const slot =
         kind === "recover"
           ? await recoverConnectionSwitch(client)
-          : await confirmConnectionSwitch(client, confirmation!);
+          : await confirmConnectionSwitch(client, confirmation!, ...(opts?.processReview ? [opts.processReview] : []));
       let companionFailure: string | null = null;
       let companionApplied: Client | null = null;
       if (companion) {
@@ -1042,7 +1058,7 @@ export function useConnectionPanel({
           const retry = opts?.directOfficial
             ? returnToOfficial
             : opts && selected && retrySavedSwitch.current
-              ? () => saveDirectProvider("switch")
+              ? (receipt?: string) => saveDirectProvider("switch", receipt)
               : undefined;
           showProcessRunningPrompt({
             target,
@@ -1229,10 +1245,10 @@ export function useConnectionPanel({
 
   async function switchProvider() {
     if (switchDisabledHint) return;
-    return guardSwitch(() =>
+    return guardSwitch(processReview =>
       activeFormMode === "provider"
-        ? saveDirectProvider("switch")
-        : requestPreview("savedProvider"),
+        ? saveDirectProvider("switch", processReview)
+        : requestPreview("savedProvider", processReview),
     );
   }
 
@@ -1249,7 +1265,7 @@ export function useConnectionPanel({
     if (verifyWarning.commitMode === "save") {
       void saveOnly({ companionPreviewWarning: companionWarn });
     } else {
-      void apply("confirm", { companionPreviewWarning: companionWarn });
+      void apply("confirm", { companionPreviewWarning: companionWarn, processReview: verifyWarning.processReview });
     }
   }
 
@@ -1363,6 +1379,7 @@ export function useConnectionPanel({
     changeProfileName,
     enteredKey,
     requestPreview,
+    confirmPreview,
     switchProvider,
     handlePrimaryAction,
     apply,

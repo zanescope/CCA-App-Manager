@@ -22,11 +22,12 @@ interface RecoveryActionOptions {
   failurePrefix: string;
   actionLabel?: string;
   allowUnverifiedPrompt?: boolean;
+  allowProcessReview?: boolean;
   // A portable copy may already exist even if the remaining operation is abandoned.
   onAbort?: () => Promise<void> | void;
 }
 
-type Action = RecoveryActionOptions & { execute: () => Promise<void> };
+type Action = RecoveryActionOptions & { execute: (processReview?: string) => Promise<void> };
 interface MissingPackPrompt {
   client: ClientKey;
   asarPath: string;
@@ -86,6 +87,7 @@ export function useLocalizationRecovery({
         client: action.client,
         clientName: CLIENT_DISPLAY_NAMES[action.client],
         installRoot: action.installRoot,
+        allowProcessReview: Boolean(acceptPath || action.allowProcessReview),
         busyKey: action.busyKey,
         processes: extractRunningProcessNames(err),
         backgroundOnly: isBackgroundOnlyProcessError(err),
@@ -97,9 +99,9 @@ export function useLocalizationRecovery({
     return true;
   }
 
-  async function attempt(action: Action): Promise<boolean> {
+  async function attempt(action: Action, processReview?: string): Promise<boolean> {
     try {
-      await action.execute();
+      await action.execute(...(processReview ? [processReview] : []));
       return true;
     } catch (err) {
       if (promptForProcess(err, action)) return false;
@@ -151,9 +153,10 @@ export function useLocalizationRecovery({
       if (!request || request.kind === "pack") return;
       const { action, acceptPath } = request;
       const { client } = action;
+      let processReview: string | undefined;
       if (request.kind === "process") {
         try {
-          await closeConfirmedProcesses(request.prompt);
+          processReview = await closeConfirmedProcesses(request.prompt);
           void refreshAuditLogs?.();
         } catch (err) {
           const message = formatFailureBanner(`关闭 ${CLIENT_DISPLAY_NAMES[client]} 失败`, err);
@@ -165,7 +168,7 @@ export function useLocalizationRecovery({
       }
       if (acceptPath) {
         try {
-          await acceptUnverifiedVersion(client, acceptPath);
+          await acceptUnverifiedVersion(client, acceptPath, ...(processReview ? [processReview] : []));
           void refreshAuditLogs?.();
         } catch (err) {
           // Only a blocked acceptance may carry this approval into the next process prompt.
@@ -175,7 +178,8 @@ export function useLocalizationRecovery({
           return;
         }
       }
-      await attempt(action);
+      // A receipt used to accept a baseline cannot also authorize localization.
+      await attempt(action, acceptPath ? undefined : processReview);
     };
     if (busyStore) await busyStore.run(current.action.busyKey, resume);
     else await resume();

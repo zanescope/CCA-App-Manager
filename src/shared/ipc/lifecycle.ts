@@ -113,11 +113,13 @@ export async function executeUninstallPlan(
   installId: string,
   expectedPlan: UninstallPlanInput,
   selection: UninstallSelection,
+  processReview?: string,
 ): Promise<UninstallExecutionReport> {
   return invokeCommand("execute_uninstall_plan", {
     installId,
     expectedPlan,
     selection,
+    ...(processReview && { processReview }),
   });
 }
 
@@ -226,9 +228,11 @@ export async function launchVerifiedInstaller(
   fileName: string,
   expectedSha256: string,
   expectedInstallRoot?: string,
+  processReview?: string,
 ): Promise<VerifiedInstallerLaunchResult> {
   return invokeCommand("launch_verified_installer", {
     expectedInstallRoot,
+    ...(processReview && { processReview }),
     appId,
     fileName,
     expectedSha256,

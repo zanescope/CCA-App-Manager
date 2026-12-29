@@ -447,7 +447,7 @@ export type UninstallPlanInput = Omit<UninstallPlan, DefaultedPlanKeys> & Partia
 
 export interface IpcCommands {
   abandon_catalog_replacement: { args: { app: TargetApp; confirmation: string }; result: boolean };
-  accept_unverified_version: { args: { app: string; asarPath: string }; result: AcceptUnverifiedVersionReport };
+  accept_unverified_version: { args: { app: string; asarPath: string; processReview?: string | null }; result: AcceptUnverifiedVersionReport };
   activate_client_portal_action: { args: { client: PortalClient; actionId: string }; result: null };
   apply_antigravity_in_process_portal: { args: { asarPath: string }; result: AntigravityPortalApplyResult };
   apply_claude_code_statusline: { args: Record<string, never>; result: ClaudeStatusLineApplyResult };
@@ -465,14 +465,14 @@ export interface IpcCommands {
   configure_claude_protocol_handler: { args: { targetTrack?: string | null; openSystemSettings?: boolean | null }; result: ClaudeProtocolApplyResult };
   configure_linux_vault: { args: { action: string }; result: string };
   confirm_catalog_replacement: { args: { confirmation: string; confirmed: boolean; acceptDataRisk: boolean; confirmL1: boolean }; result: ReplacementStatus };
-  confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionSlot };
+  confirm_connection_switch: { args: { client: ConnectionClient; confirmation: string; processReview?: string | null }; result: ConnectionSlot };
   confirm_macos_installation: { args: { app: string; track: string }; result: string };
   confirm_replacement_health: { args: { app: TargetApp; installRoot: string; confirmation: string; confirmed: boolean }; result: boolean };
   control_catalog_download: { args: { operationId: string; action: string; revision: number }; result: boolean };
-  create_asar_backup: { args: { app: string; asarPath: string }; result: AuditRecord };
+  create_asar_backup: { args: { app: string; asarPath: string; processReview?: string | null }; result: AuditRecord };
   delete_connection_profile: { args: { client: ConnectionClient; profileId: string }; result: null };
   delete_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmed: boolean }; result: null };
-  disable_client_language: { args: { app: TargetApp; asarPath: string }; result: TxJournal };
+  disable_client_language: { args: { app: TargetApp; asarPath: string; processReview?: string | null }; result: TxJournal };
   discard_catalog_replacement: { args: { confirmation: string }; result: boolean };
   discard_connection_import: { args: { importId: string }; result: boolean };
   discard_connection_preview: { args: { confirmation: string }; result: boolean };
@@ -483,7 +483,7 @@ export interface IpcCommands {
   download_manager_update: { args: { downloadUrl: string; fileName: string; expectedSizeBytes: number; expectedSha256: string; mirrorPrefix?: string | null }; result: ManagerUpdateDownloadResult };
   estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
   execute_deep_clean: { args: { app: TargetApp; expectedPlanDigest: string; cleanSelection: DeepCleanSelection }; result: DeepCleanExecutionReport };
-  execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection }; result: UninstallExecutionReport };
+  execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection; processReview?: string | null }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
   fetch_catalog_manifest: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null; runtimeOnly?: boolean | null }; result: FetchedCatalogManifest };
@@ -511,12 +511,12 @@ export interface IpcCommands {
   launch_codex_portable: { args: { installRoot: string }; result: CodexPortableLaunchSpec };
   launch_desktop_app: { args: { app: string; installRoot: string }; result: LaunchDesktopAppReport };
   launch_manager_installer: { args: { fileName: string; expectedSha256: string }; result: string };
-  launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string; expectedInstallRoot?: string | null }; result: VerifiedInstallerLaunchResult };
+  launch_verified_installer: { args: { appId: string; fileName: string; expectedSha256: string; expectedInstallRoot?: string | null; processReview?: string | null }; result: VerifiedInstallerLaunchResult };
   list_cached_catalog_artifacts: { args: { codexStoreCandidateSha256?: string | null }; result: Array<CachedCatalogArtifact> };
   list_connection_profiles: { args: { client: ConnectionClient }; result: Array<SavedConnectionProfile> };
   list_downgrade_snapshots: { args: { app: TargetApp }; result: Array<DowngradeSnapshot> };
   list_managed_installations: { args: Record<string, never>; result: Array<ManagedInstallRecord> };
-  localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null }; result: AntigravityLocalizeResult };
+  localize_antigravity: { args: { asarPath: string; locale?: string | null; brandTitleMode?: BrandTitleMode | null; clearCaches?: boolean | null; overridePackDir?: string | null; processReview?: string | null }; result: AntigravityLocalizeResult };
   localize_claude: { args: { asarPath: string; locale?: string | null; overridePackDir?: string | null }; result: ClaudeLocalizeResult };
   localize_codex: { args: { asarPath: string; locale?: string | null; forceLocaleOverride?: boolean | null; patchConfigToml?: boolean | null; overridePackDir?: string | null }; result: CodexLocalizeResult };
   open_brand_support_link: { args: { id: string }; result: null };
@@ -544,7 +544,7 @@ export interface IpcCommands {
   remove_claude_in_process_portal: { args: { asarPath: string }; result: ClaudePortalRemoveResult };
   resolve_blocked_transaction: { args: { installRoot: string; txId: string; resolutionNote: string }; result: TxJournal };
   resolve_codex_locale_conflict: { args: { installRoot: string; resolutionNote: string }; result: AuditRecord };
-  restore_antigravity_localization: { args: { asarPath: string; clearCaches?: boolean | null }; result: AntigravityRestoreResult };
+  restore_antigravity_localization: { args: { asarPath: string; clearCaches?: boolean | null; processReview?: string | null }; result: AntigravityRestoreResult };
   restore_claude_localization: { args: { asarPath: string }; result: TxJournal };
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   restore_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmation: string; confirmed: boolean }; result: DowngradeSnapshot };

@@ -123,8 +123,8 @@ export function verifyConnectionPreview(client: ConnectionClient, confirmation: 
   return invokeCommand("verify_connection_preview", { client, confirmation });
 }
 
-export function confirmConnectionSwitch(client: ConnectionClient, confirmation: string) {
-  return invokeCommand("confirm_connection_switch", { client, confirmation });
+export function confirmConnectionSwitch(client: ConnectionClient, confirmation: string, processReview?: string) {
+  return invokeCommand("confirm_connection_switch", { client, confirmation, ...(processReview && { processReview }) });
 }
 
 export function discardConnectionPreview(confirmation: string) {

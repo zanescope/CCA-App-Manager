@@ -36,8 +36,8 @@ const LEGACY: &[(&str, &str)] = &[
     ("scan_all_apps", "manual? onDiscovery?"),
     ("inspect_config_plugin", "client asarPath"),
     ("inspect_asar_summary", "asarPath"),
-    ("create_asar_backup", "app asarPath"),
-    ("accept_unverified_version", "app asarPath"),
+    ("create_asar_backup", "app asarPath processReview?"),
+    ("accept_unverified_version", "app asarPath processReview?"),
     ("prepare_codex_portable_copy", "sourceRoot destRoot?"),
     ("prepare_claude_portable_copy", "sourceRoot destRoot?"),
     (
@@ -54,7 +54,7 @@ const LEGACY: &[(&str, &str)] = &[
         "localize_codex",
         "asarPath locale? forceLocaleOverride? patchConfigToml? overridePackDir?",
     ),
-    ("disable_client_language", "app asarPath"),
+    ("disable_client_language", "app asarPath processReview?"),
     ("restore_codex_localization", "asarPath"),
     (
         "resolve_codex_locale_conflict",
@@ -88,7 +88,7 @@ const LEGACY: &[(&str, &str)] = &[
         "archivePath destRoot? expectedSha256? catalogVersion? expectedInstallRoot? autoRelocalize? acceptUnverifiedUpgrade? locale? deferRelocalize?",
     ),
     ("preview_uninstall_plan", "installId selection"),
-    ("execute_uninstall_plan", "installId expectedPlan selection"),
+    ("execute_uninstall_plan", "installId expectedPlan selection processReview?"),
     ("preview_deep_clean", "app cleanSelection"),
     ("execute_deep_clean", "app expectedPlanDigest cleanSelection"),
     ("get_operation_snapshot", ""),
@@ -111,7 +111,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("reveal_downloaded_artifact", "fileName expectedSha256"),
     (
         "launch_verified_installer",
-        "appId fileName expectedSha256 expectedInstallRoot?",
+        "appId fileName expectedSha256 expectedInstallRoot? processReview?",
     ),
     (
         "upgrade_codex_msix_store",
@@ -123,9 +123,9 @@ const LEGACY: &[(&str, &str)] = &[
     ("restore_claude_localization", "asarPath"),
     (
         "localize_antigravity",
-        "asarPath locale? brandTitleMode? overridePackDir? clearCaches?",
+        "asarPath locale? brandTitleMode? overridePackDir? clearCaches? processReview?",
     ),
-    ("restore_antigravity_localization", "asarPath clearCaches?"),
+    ("restore_antigravity_localization", "asarPath clearCaches? processReview?"),
     (
         "apply_antigravity_in_process_portal",
         "asarPath",

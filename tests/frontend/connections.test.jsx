@@ -1359,6 +1359,62 @@ test("the saved-config list sits before 应用配置, key field shows masked sk-
   expect(container.querySelector(".banner")).toBeNull();
 });
 
+test.each([false, true])("Linux saved profile asks for process review once per preview, cancelled=%s", async cancel => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.getBuildFlavor.mockResolvedValue({ ...defaultBuild, allowCustomEndpoints: false });
+    ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValue("single-retry");
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage lockedClient="antigravity" privacyMode={false} />
+    </BusyProvider></FlavorProvider>));
+    await click("应用配置");
+    await click("我已确认客户端已退出，继续执行");
+    expect(ipc.previewConnectionSwitch).toHaveBeenCalledExactlyOnceWith("antigravity", { kind: "savedProvider" });
+    expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
+    if (cancel) {
+      await click("取消预览");
+      ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: [], blocking: false });
+      await click("应用配置");
+    }
+    await click("确认应用");
+    expect(ipc.confirmConnectionSwitch).toHaveBeenCalledExactlyOnceWith(
+      "antigravity", preview.confirmation, ...(cancel ? [] : ["single-retry"]));
+    expect(ipc.invokeCommand.mock.calls.filter(([name]) => name === "review_linux_process_exit")).toHaveLength(2);
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  } finally { agent.mockRestore(); }
+});
+
+test.each(["approved", null])("Linux passes %s only to the selected connection confirmation", async receipt => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Selected", profile: { base_url: preset.baseUrl, model: preset.model } }]);
+    ipc.getConnectionStatus.mockResolvedValue(officialSaved);
+    ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: ["Antigravity"], blocking: true });
+    ipc.invokeCommand.mockImplementation(async (command, input) => {
+      if (command !== "review_linux_process_exit") throw Error("unexpected IPC");
+      return input.ticket ? receipt : "confirmed-scope";
+    });
+    await act(async () => root.render(<FlavorProvider><BusyProvider>
+      <ConnectionsPage lockedClient="antigravity" privacyMode={false} />
+    </BusyProvider></FlavorProvider>));
+    await select("connection-mode", "one");
+    await click("应用配置");
+    expect(ipc.invokeCommand).toHaveBeenCalledWith("review_linux_process_exit", { app: "antigravity", installRoot: "" });
+    if (!receipt) ipc.checkAppProcesses.mockResolvedValue({ runningProcesses: [], blocking: false });
+    await click("我已确认客户端已退出，继续执行");
+    expect(ipc.invokeCommand).toHaveBeenCalledWith("review_linux_process_exit",
+      { app: "antigravity", installRoot: "", ticket: "confirmed-scope" });
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+    expect(ipc.confirmConnectionSwitch).toHaveBeenCalledExactlyOnceWith(
+      "antigravity", preview.confirmation, ...(receipt ? [receipt] : []));
+    expect(ipc.checkAppProcesses).toHaveBeenCalledTimes(receipt ? 1 : 2);
+  } finally { agent.mockRestore(); }
+});
+
 test.each(["antigravity", "claude-desktop", "codex"])("switching %s prompts before closing, preserves selection on cancel and resumes after exit", async client => {
   ipc.listConnectionProfiles.mockResolvedValue([{ id: "one", name: "Selected", profile: { base_url: preset.baseUrl, model: preset.model } }]);
   ipc.getConnectionStatus.mockResolvedValue(officialSaved);

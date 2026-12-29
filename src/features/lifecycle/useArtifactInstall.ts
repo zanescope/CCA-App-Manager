@@ -619,14 +619,14 @@ export function useArtifactInstall(deps: {
 
       if (client && actions.native && !portable) {
         const wasLocalized = isClientLocalized(client, scan);
-        const runInstaller = async () => {
+        const runInstaller = async (processReview?: string) => {
           if (!installStillAllowed()) return;
           const root = selectedRoot(client, "system");
           const launch = await launchVerifiedInstaller(
             result.appId,
             result.fileName,
             result.sha256,
-            ...(root ? [root] : []),
+            ...(root ? (processReview ? [root, processReview] : [root]) : []),
           );
           await reportNativeInstall(launch, wasLocalized, scopeOpt);
         };
@@ -640,6 +640,7 @@ export function useArtifactInstall(deps: {
               installRoot: clientInstallations(client, scan).system?.root ?? null,
               actionLabel: targetStatus === "update-available" ? "更新" : "安装",
               isCurrent: installStillAllowed,
+              allowProcessReview: Boolean(selectedRoot(client, "system")),
               failurePrefix: "下载并安装失败",
               busyKey: `step1:Install:${client}`,
               retry: runInstaller,
@@ -989,13 +990,13 @@ export function useArtifactInstall(deps: {
       setStatusMessage("无法确认所选版本可直接安装，请重新选择安装包。", noticeOpts);
       return;
     }
-    const execute = async () => {
+    const execute = async (processReview?: string) => {
       if (!current()) return;
       const result = await launchVerifiedInstaller(
         params.appId,
         params.fileName,
         params.expectedSha256,
-        ...(root ? [root] : []),
+        ...(root ? (processReview ? [root, processReview] : [root]) : []),
       );
       await reportNativeInstall(result, isClientLocalized(client, scan), noticeOpts);
     };
@@ -1009,6 +1010,7 @@ export function useArtifactInstall(deps: {
           installRoot: clientInstallations(client, scan).system?.root ?? null,
           actionLabel: "安装",
           failurePrefix: "运行安装程序失败",
+          allowProcessReview: Boolean(root),
           isCurrent: current,
           busyKey: `step1:Install:${client}`,
           retry: execute,

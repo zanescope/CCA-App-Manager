@@ -92,9 +92,10 @@ export function useLocalization({
         busyKey: `${app}:Backup`,
         failurePrefix: "备份失败",
         actionLabel: "备份",
+        allowProcessReview: true,
       },
-      async () => {
-        await createAsarBackup(app, asarPath);
+      async processReview => {
+        await createAsarBackup(app, asarPath, ...(processReview ? [processReview] : []));
         setStatusMessage("原版备份已创建。");
         await refreshAll();
       },
@@ -114,8 +115,9 @@ export function useLocalization({
         failurePrefix: "还原失败",
         actionLabel: "还原",
         allowUnverifiedPrompt: false,
+        allowProcessReview: app === "antigravity",
       },
-      async () => {
+      async processReview => {
         if (app === "codex") {
           const res = await restoreCodexLocalization(asarPath);
           setStatusMessage(`Codex 已还原为原版界面（${res.localeDetail}）。`);
@@ -123,7 +125,7 @@ export function useLocalization({
           await restoreClaudeLocalization(asarPath);
           setStatusMessage("Claude 已还原为原版界面。");
         } else {
-          await restoreAntigravityLocalization(asarPath, true);
+          await restoreAntigravityLocalization(asarPath, true, ...(processReview ? [processReview] : []));
           setStatusMessage("Antigravity 已还原为原版界面并清理旧缓存。");
         }
         await refreshAll();
@@ -136,8 +138,9 @@ export function useLocalization({
     await runRecoverableAction({
       client: app, installRoot, asarPath, busyKey: `${app}:Restore`,
       failurePrefix: "关闭汉化失败", actionLabel: "关闭汉化", allowUnverifiedPrompt: false,
-    }, async () => {
-      await invokeCommand("disable_client_language", { app, asarPath });
+      allowProcessReview: true,
+    }, async processReview => {
+      await invokeCommand("disable_client_language", { app, asarPath, ...(processReview && { processReview }) });
       setStatusMessage(`${CLIENT_DISPLAY_NAMES[app]} 已关闭汉化，配置插件已保留。`);
       await refreshAll();
     });
@@ -155,13 +158,15 @@ export function useLocalization({
     await runRecoverableAction({
       ...prompt, busyKey: `${client}:Localize${CLIENT_DISPLAY_NAMES[client]}`,
       actionLabel: "重新汉化", failurePrefix: "应用词库失败",
-    }, async () => {
+      allowProcessReview: client === "antigravity",
+    }, async processReview => {
       const success = `${CLIENT_DISPLAY_NAMES[client]} 已应用所选词库，请再次执行原操作。`;
       if (client === "claude") {
         reportClaudeLanguage(await localizeClaude(asarPath, options), undefined, success);
       } else {
         if (client === "codex") await localizeCodex(asarPath, options);
-        else await localizeAntigravity(asarPath, { ...options, brandTitleMode: "english", clearCaches: true });
+        else await localizeAntigravity(asarPath, { ...options, brandTitleMode: "english", clearCaches: true,
+          ...(processReview && { processReview }) });
         setStatusMessage(success);
       }
       await refreshAll(true);
@@ -325,12 +330,14 @@ export function useLocalization({
         installRoot: installRoot ?? null,
         busyKey: "antigravity:LocalizeAntigravity",
         failurePrefix: "Antigravity 汉化失败",
+        allowProcessReview: true,
       },
-      async () => {
+      async processReview => {
         const res = await localizeAntigravity(asarPath, {
           locale: packLocales.antigravity,
           brandTitleMode: "english",
           clearCaches: true,
+          ...(processReview && { processReview }),
         });
         setStatusMessage(`Antigravity 汉化完成（加载 ${res.entryCount} 条词库，清理 ${res.clearedCacheDirs.length} 处缓存）。`);
         await refreshAll();

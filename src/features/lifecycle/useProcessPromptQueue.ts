@@ -19,7 +19,7 @@ export interface InternalLifecycleProcessPrompt extends RunningProcessPrompt {
   busyScope?: BusyScope;
   failurePrefix: string;
   allowProcessClose?: boolean;
-  retry: () => Promise<void>;
+  retry: (processReview?: string) => Promise<void>;
 }
 
 export interface ProcessClosePromptParams {
@@ -32,7 +32,8 @@ export interface ProcessClosePromptParams {
   busyKey?: string;
   busyScope?: BusyScope;
   isCurrent?: () => boolean;
-  retry: () => Promise<void>;
+  retry: (processReview?: string) => Promise<void>;
+  allowProcessReview?: boolean;
 }
 
 export function useProcessPromptQueue(deps: {
@@ -71,6 +72,7 @@ export function useProcessPromptQueue(deps: {
       isCurrent: params.isCurrent,
       failurePrefix: params.failurePrefix,
       allowProcessClose: params.allowProcessClose,
+      allowProcessReview: params.allowProcessReview === true,
       retry: params.retry,
     };
     const existing = processPromptQueueRef.current;
@@ -111,8 +113,9 @@ export function useProcessPromptQueue(deps: {
       if (cancelled()) return;
       beginBusy(retryScope);
       try {
+        let processReview: string | undefined;
         try {
-          await closeConfirmedProcesses(current);
+          processReview = await closeConfirmedProcesses(current);
           void refreshAuditLogs(() => true);
         } catch (closeErr) {
           setStatusMessage(formatFailureBanner(`关闭 ${current.clientName} 失败`, closeErr), {
@@ -121,7 +124,7 @@ export function useProcessPromptQueue(deps: {
           return;
         }
         try {
-          if (!cancelled()) await current.retry();
+          if (!cancelled()) await current.retry(...(processReview ? [processReview] : []));
         } catch (retryErr) {
           setStatusMessage(formatFailureBanner(current.failurePrefix, retryErr), {
             scope: current.client, allowProcessClose: current.allowProcessClose,

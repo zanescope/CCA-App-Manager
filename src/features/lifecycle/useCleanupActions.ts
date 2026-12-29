@@ -38,19 +38,7 @@ import {
   type UninstallPreviewState,
 } from "./uninstallState";
 import type { BusyScope } from "./useScopedBusy";
-
-interface CleanupPromptParams {
-  client: ClientKey;
-  installRoot: string | null;
-  actionLabel: string;
-  failurePrefix: string;
-  allowProcessClose?: boolean;
-  cancelMessage?: string;
-  busyKey?: string;
-  busyScope?: BusyScope;
-  isCurrent?: () => boolean;
-  retry: () => Promise<void>;
-}
+import type { ProcessClosePromptParams } from "./useProcessPromptQueue";
 
 interface CleanupDependencies {
   managedInstalls: ManagedInstallRecord[];
@@ -59,7 +47,7 @@ interface CleanupDependencies {
   isClientBusy: (client: ClientKey | null | undefined) => boolean;
   setStatusMessage: (message: string, options?: StatusNoticeOptions) => void;
   refreshAll: (manual?: boolean) => Promise<void>;
-  maybePromptProcessClose: (err: unknown, params: CleanupPromptParams) => boolean;
+  maybePromptProcessClose: (err: unknown, params: ProcessClosePromptParams) => boolean;
 }
 
 export function useCleanupActions({
@@ -141,11 +129,12 @@ export function useCleanupActions({
     const noticeOpts = uninstallClient ? { scope: uninstallClient } : undefined;
     if (!canExecuteUninstall(current, isClientBusy(uninstallClient))) return;
     const isCurrent = () => uninstallStateRef.current === current;
-    const execute = async () => {
+    const execute = async (processReview?: string) => {
       const report = await executeUninstallPlan(
         planSnapshot.installId,
         planSnapshot,
         selectionSnapshot,
+        ...(processReview ? [processReview] : []),
       );
       if (isCurrent()) {
         setLastUninstallReport(report);
@@ -178,6 +167,7 @@ export function useCleanupActions({
               ? planSnapshot.installRoot
               : null,
           actionLabel: "卸载",
+          allowProcessReview: true,
           allowProcessClose: false,
           failurePrefix: "执行卸载失败",
           cancelMessage: "卸载清单或确认状态已变更，已取消本次卸载。",

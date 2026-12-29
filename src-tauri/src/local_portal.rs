@@ -279,7 +279,7 @@ fn local_portal_confirm(
 ) -> Result<ConnectionSlot, IpcError> {
     let client = target.switch_client()?;
     lease.touch();
-    commands::confirm_connection_switch(client, confirmation, state, services)
+    commands::confirm_connection_switch(client, confirmation, None, state, services)
 }
 
 #[tauri::command]

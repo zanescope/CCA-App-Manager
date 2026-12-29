@@ -374,6 +374,7 @@ impl PortalDesktop {
         app_id: &str,
         file_name: &str,
         expected_sha256: &str,
+        probe: &dyn workbench::process_guard::ProcessProbe,
     ) -> Result<VerifiedInstallerLaunchResult, IpcError> {
         let clean_app_id = workbench::validate_app_id_for_launch(app_id)?;
         let dir = self
@@ -384,12 +385,9 @@ impl PortalDesktop {
             workbench::validate_verified_installer_for_execution(dir, file_name, expected_sha256)?;
         state
             .coordinator
-            .launch_catalog_installer(
-                &clean_app_id,
-                &verified,
-                state.process_probe.as_ref(),
-                || system_launch_verified_installer(&verified.path, verified.extension, dir),
-            )
+            .launch_catalog_installer(&clean_app_id, &verified, probe, || {
+                system_launch_verified_installer(&verified.path, verified.extension, dir)
+            })
             .map_err(Into::into)
     }
 

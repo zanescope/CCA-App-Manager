@@ -85,6 +85,43 @@ impl ProcessCheckReport {
     }
 }
 
+pub struct OperationProbe<'a> {
+    normal: &'a dyn ProcessProbe,
+    #[cfg(target_os = "linux")]
+    reviewed: Option<linux::Reviewed>,
+}
+
+impl<'a> OperationProbe<'a> {
+    pub fn new(
+        normal: &'a dyn ProcessProbe,
+        receipt: Option<&str>,
+        connection: Option<&str>,
+    ) -> Result<Self, crate::WorkbenchError> {
+        #[cfg(target_os = "linux")]
+        let reviewed = receipt.map(|id| linux::claim(id, connection)).transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = connection;
+        #[cfg(not(target_os = "linux"))]
+        if receipt.is_some() {
+            return Err(crate::WorkbenchError::precondition(
+                "仅 Linux 支持进程人工确认。",
+            ));
+        }
+        Ok(Self {
+            normal,
+            #[cfg(target_os = "linux")]
+            reviewed,
+        })
+    }
+    pub fn probe(&self) -> &dyn ProcessProbe {
+        #[cfg(target_os = "linux")]
+        if let Some(reviewed) = &self.reviewed {
+            return reviewed;
+        }
+        self.normal
+    }
+}
+
 /// Injectable process listing trait so `OperationCoordinator` tests can deterministically
 /// simulate running vs stopped clients (by process name or full executable path) without
 /// launching real host processes.
@@ -100,6 +137,14 @@ pub trait ProcessProbe {
                 executable_path: None,
             })
             .collect())
+    }
+
+    fn list_for_operation(
+        &self,
+        _app: &str,
+        _root: Option<&Path>,
+    ) -> Result<Vec<ActiveProcessInfo>, String> {
+        self.list_active_processes()
     }
 
     /// Only live system probes can confirm a transient exit. Snapshots stay immutable.
@@ -1905,7 +1950,7 @@ fn check_before_operation(
     installer: bool,
 ) -> ProcessCheckReport {
     let read = || {
-        let mut active = probe.list_active_processes()?;
+        let mut active = probe.list_for_operation(app, root)?;
         if installer {
             active.retain(|p| !is_windowsapps_packaged_service_process(app, p));
         }
@@ -1925,15 +1970,6 @@ fn check_before_operation(
     };
     if !report.blocking || report.running_processes.is_empty() {
         return report;
-    }
-    #[cfg(target_os = "linux")]
-    if probe.can_refresh_processes() && root.is_some_and(|root| linux::consume(app, root)) {
-        return ProcessCheckReport {
-            app: app.into(),
-            running_processes: Vec::new(),
-            blocking: false,
-            guidance: "已核对同一批路径不可读的进程，本次按人工确认继续。".into(),
-        };
     }
     let mut visible = probe.has_visible_window_for_target(app, root, exe);
     if visible != Some(true) && probe.can_refresh_processes() {

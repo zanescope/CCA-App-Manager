@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invokeCommand, isTauriRuntime } from "../../shared/ipc";
-import { markReviewed } from "../../app/closeConfirmedProcesses";
+import { markReviewed, reviewRoot } from "../../app/closeConfirmedProcesses";
 import { ClientConfirmation } from "./ClientConfirmation";
 import { useBusyAction, useOptionalBusyStore } from "../../shared/BusyButton";
 import type { ClientKey } from "./clientMetadata";
@@ -17,6 +17,8 @@ export interface RunningProcessPrompt {
   backgroundOnly?: boolean;
   mode?: RunningProcessDialogMode;
   actionLabel?: string;
+  allowProcessReview?: boolean;
+  connectionReview?: boolean;
 }
 
 export interface RunningProcessDialogProps {
@@ -79,9 +81,11 @@ export function RunningProcessDialog({
   const { pending } = useBusyAction(prompt?.busyKey ?? "");
   const [review, setReview] = useState<{ prompt: RunningProcessPrompt; ticket: string }>();
   useEffect(() => {
-    if (!prompt?.installRoot || prompt.closing || !isTauriRuntime() || !/Linux/.test(navigator.userAgent)) return;
+    if (!prompt || prompt.closing || !isTauriRuntime() || !/Linux/.test(navigator.userAgent)) return;
+    const installRoot = reviewRoot(prompt);
+    if (installRoot === null) return;
     let live = true;
-    const { client: app, installRoot } = prompt;
+    const { client: app } = prompt;
     void (async () => {
       try {
         const ticket = await invokeCommand("review_linux_process_exit", { app, installRoot });

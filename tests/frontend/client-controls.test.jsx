@@ -16,6 +16,7 @@ import { closeConfirmedProcesses } from "../../src/app/closeConfirmedProcesses";
 import { LinuxVaultSettings } from "../../src/features/advanced/LinuxVaultSettings";
 import { formatActionLabel } from "../../src/features/audit/AuditLogPanel";
 import { ClaudeTrackNotice } from "../../src/features/localization/ClaudeTrackNotice";
+import { useProcessPromptQueue } from "../../src/features/lifecycle/useProcessPromptQueue";
 vi.mock("../../src/shared/ipc");
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let node, root, controller;
@@ -335,6 +336,95 @@ test("an ambiguous Linux process requires explicit one-use confirmation without 
     expect(ipc.closeAppProcesses).toHaveBeenCalledExactlyOnceWith("codex",path);
   } finally {agent.mockRestore();}
 });
+test.each(["close-only", "rescan"])("Linux %s never offers a write approval", async mode => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValue("unused");
+    const prompt = { client: "antigravity", clientName: "Antigravity", installRoot: path,
+      processes: ["antigravity"], mode, closing: false };
+    await act(async () => root.render(<ProcessCloseSource prompt={prompt} onConfirm={vi.fn()} onCancel={vi.fn()} />));
+    expect(ipc.invokeCommand).not.toHaveBeenCalled();
+    expect(node.textContent).not.toContain("我已确认客户端已退出");
+  } finally { agent.mockRestore(); }
+});
+
+test("Linux manual approval goes to exactly one failed localization, never another backup", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    const asar = "/tmp/App/resources/app.asar";
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("approval");
+    ipc.localizeAntigravity.mockRejectedValueOnce({ code: "process_running", message: "busy" })
+      .mockResolvedValue({ entryCount: 1, clearedCacheDirs: [] });
+    function Localization() {
+      controller = useLocalization({ onStatus, refreshAll: refresh });
+      return <ProcessCloseSource prompt={controller.runningProcessPrompt}
+        onConfirm={controller.confirmCloseAndContinue} onCancel={controller.dismissRunningProcessPrompt} />;
+    }
+    await act(async () => root.render(<BusyProvider><ProcessCloseController><Localization /></ProcessCloseController></BusyProvider>));
+    await act(async () => controller.handleLocalizeAntigravity(asar, "/tmp/App"));
+    await act(async () => [...node.querySelectorAll("button")].find(b => b.textContent.includes("我已确认客户端已退出")).click());
+    expect(ipc.localizeAntigravity).toHaveBeenCalledTimes(2);
+    expect(ipc.localizeAntigravity.mock.calls[1][1]).toMatchObject({ processReview: "approval" });
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+    await act(async () => controller.handleBackup("antigravity", asar, "/tmp/App"));
+    expect(ipc.createAsarBackup).toHaveBeenCalledExactlyOnceWith("antigravity", asar);
+  } finally { agent.mockRestore(); }
+});
+
+test("Linux installer retry reuses only the receipt issued for this prompt", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("approved-install");
+    const retry = vi.fn();
+    let queue;
+    function Harness() {
+      queue = useProcessPromptQueue({ beginBusy: vi.fn(), endBusy: vi.fn(), setStatusMessage: vi.fn(), refreshAuditLogs: vi.fn() });
+      return <ProcessCloseSource prompt={queue.runningProcessPrompt}
+        onConfirm={queue.confirmCloseAndContinue} onCancel={queue.dismissRunningProcessPrompt} />;
+    }
+    await act(async () => root.render(<Harness />));
+    await act(async () => {
+      queue.maybePromptProcessClose({ code: "process_running", message: "busy" }, { client: "antigravity",
+        installRoot: "/opt/Antigravity", actionLabel: "安装", retry, allowProcessReview: true });
+    });
+    await act(async () => [...node.querySelectorAll("button")].find(b => b.textContent.includes("我已确认客户端已退出")).click());
+    expect(retry).toHaveBeenCalledExactlyOnceWith("approved-install");
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  } finally { agent.mockRestore(); }
+});
+
+test("Linux approval for baseline acceptance cannot also authorize the next write", async () => {
+  const agent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Linux");
+  try {
+    const asar = "/opt/Antigravity/resources/app.asar";
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("accept-only");
+    ipc.localizeAntigravity.mockRejectedValueOnce({ code: "precondition_failed", message: "UnverifiedVersionChange" })
+      .mockResolvedValue({ entryCount: 1, clearedCacheDirs: [] });
+    ipc.acceptUnverifiedVersion.mockRejectedValueOnce({ code: "process_running", message: "busy" })
+      .mockResolvedValue({});
+    function Recovery() {
+      controller = useLocalization({ onStatus, refreshAll: refresh });
+      return <ProcessCloseSource prompt={controller.runningProcessPrompt}
+        onConfirm={controller.confirmCloseAndContinue} onCancel={controller.dismissRunningProcessPrompt} />;
+    }
+    await act(async () => root.render(<BusyProvider><Recovery /></BusyProvider>));
+    await act(async () => controller.handleLocalizeAntigravity(asar, "/opt/Antigravity"));
+    await act(async () => controller.confirmAcceptUnverifiedVersion());
+    await act(async () => [...node.querySelectorAll("button")].find(b => b.textContent.includes("我已确认客户端已退出")).click());
+    expect(ipc.acceptUnverifiedVersion.mock.calls).toEqual([
+      ["antigravity", asar], ["antigravity", asar, "accept-only"],
+    ]);
+    expect(ipc.localizeAntigravity).toHaveBeenCalledTimes(2);
+    expect(ipc.localizeAntigravity.mock.calls[1][1]).not.toHaveProperty("processReview");
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  } finally { agent.mockRestore(); }
+});
+
+
 test("Linux local vault activation requires opt-in and shows the resulting mode",async()=>{
   ipc.invokeCommand.mockResolvedValueOnce("system").mockResolvedValueOnce("local");
   await act(async()=>root.render(<LinuxVaultSettings/>));

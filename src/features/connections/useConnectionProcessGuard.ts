@@ -1,5 +1,5 @@
 import { useRef, useState, type MutableRefObject } from "react";
-import { CONNECTION_CLIENT_NAMES } from "./clientIdentity";
+import { CONNECTION_CLIENT_NAMES, toDesktopProcessTarget } from "./clientIdentity";
 import type { ConnectionNotice } from "./PendingImportBanner";
 import { operationError } from "./operationError";
 import { runningClient } from "./connectionFormHelpers";
@@ -8,8 +8,10 @@ import { closeConfirmedProcesses } from "../../app/closeConfirmedProcesses";
 import type { Client } from "./ProviderFields";
 import type { RunningProcessPrompt } from "../localization/RunningProcessDialog";
 
+type Retry = (processReview?: string) => Promise<void>;
+
 export type ConnectionExitPrompt = RunningProcessPrompt & {
-  retry?: () => Promise<void>;
+  retry?: Retry;
   generation: number;
 };
 
@@ -23,7 +25,7 @@ export function useConnectionProcessGuard(params: {
   const [exitPrompt, setExitPrompt] = useState<ConnectionExitPrompt | null>(null);
   const closing = useRef(false);
 
-  async function guardSwitch(retry: () => Promise<void>, label: string) {
+  async function guardSwitch(retry: Retry, label: string) {
     const id = generation.current;
     let prompt: RunningProcessPrompt | null;
     try {
@@ -36,7 +38,10 @@ export function useConnectionProcessGuard(params: {
     }
     if (id !== generation.current || writeInFlight.current) return;
     if (prompt) {
-      setExitPrompt({ ...prompt, actionLabel: label, generation: id, retry });
+      setExitPrompt({
+        ...prompt, actionLabel: label, generation: id, retry,
+        connectionReview: toDesktopProcessTarget(client) === prompt.client,
+      });
       return;
     }
     await retry();
@@ -53,17 +58,19 @@ export function useConnectionProcessGuard(params: {
     setExitPrompt({ ...current, closing: true });
     let stage: "close" | "check" | "retry" = "close";
     try {
-      await closeConfirmedProcesses(current);
+      const processReview = await closeConfirmedProcesses(current);
       if (current.generation !== generation.current) return;
       stage = "check";
-      const remaining = await runningClient(client);
+      // A valid receipt is checked by the native confirmation together with
+      // all CLI processes. A fresh name-only scan would lose that distinction.
+      const remaining = processReview ? null : await runningClient(client);
       if (current.generation !== generation.current) return;
       if (remaining) {
         emitNotice({ text: "仍检测到同名进程，请检查其他安装或命令行任务后重试。", error: true });
         return;
       }
       stage = "retry";
-      await current.retry?.();
+      await current.retry?.(...(processReview ? [processReview] : []));
     } catch (cause) {
       if (current.generation !== generation.current) return;
       // Only expose localized summaries here. The raw detail can contain private data.
@@ -84,7 +91,7 @@ export function useConnectionProcessGuard(params: {
     target: RunningProcessPrompt["client"];
     actionLabel: string;
     generationId: number;
-    retry?: () => Promise<void>;
+    retry?: Retry;
   }) {
     setExitPrompt({
       client: opts.target,
@@ -95,6 +102,7 @@ export function useConnectionProcessGuard(params: {
       generation: opts.generationId,
       closing: false,
       mode: opts.retry ? "continue" : "close-only",
+      connectionReview: Boolean(opts.retry) && toDesktopProcessTarget(client) === opts.target,
       retry: opts.retry,
     });
   }

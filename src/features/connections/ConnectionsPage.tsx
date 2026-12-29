@@ -515,7 +515,7 @@ function ConnectionPanel({
                   className="btn"
                   disabled={vm.mutating}
                   onAction={() =>
-                    vm.guardSwitch(() => vm.requestPreview("official"), "还原连接配置")
+                    vm.guardSwitch(processReview => vm.requestPreview("official", processReview), "还原连接配置")
                   }
                 >
                   预览还原配置
@@ -582,7 +582,7 @@ function ConnectionPanel({
           pendingImport={Boolean(pendingImport)}
           privacyMode={privacyMode}
           busyKey={vm.busyKey}
-          onConfirm={(confirmation) => vm.guardSwitch(() => vm.apply("confirm", { confirmation }))}
+          onConfirm={vm.confirmPreview}
           onCancel={() => (pendingImport ? finishImport() : vm.edit(true))}
         />
       ) : (

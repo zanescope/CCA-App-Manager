@@ -106,15 +106,16 @@ export async function inspectAsarSummary(asarPath: string): Promise<AsarSummary>
   return invokeCommand("inspect_asar_summary", { asarPath });
 }
 
-export async function createAsarBackup(app: string, asarPath: string): Promise<AuditRecord> {
-  return invokeCommand("create_asar_backup", { app, asarPath });
+export async function createAsarBackup(app: string, asarPath: string, processReview?: string): Promise<AuditRecord> {
+  return invokeCommand("create_asar_backup", { app, asarPath, ...(processReview && { processReview }) });
 }
 
 export async function acceptUnverifiedVersion(
   app: string,
   asarPath: string,
+  processReview?: string,
 ): Promise<AcceptUnverifiedVersionReport> {
-  return invokeCommand("accept_unverified_version", { app, asarPath });
+  return invokeCommand("accept_unverified_version", { app, asarPath, ...(processReview && { processReview }) });
 }
 
 export function getLocalizationTerms(app: "claude" | "antigravity", locale: PackLocale) {
@@ -193,6 +194,7 @@ export async function restoreClaudeLocalization(asarPath: string): Promise<TxJou
 export async function localizeAntigravity(
   asarPath: string,
   options?: {
+    processReview?: string;
     locale?: PackLocale;
     brandTitleMode?: BrandTitleMode;
     clearCaches?: boolean;
@@ -201,6 +203,7 @@ export async function localizeAntigravity(
 ): Promise<AntigravityLocalizeResult> {
   return invokeCommand("localize_antigravity", {
     asarPath,
+    ...(options?.processReview && { processReview: options.processReview }),
     locale: options?.locale ?? "zh-CN",
     brandTitleMode: options?.brandTitleMode ?? "english",
     clearCaches: options?.clearCaches ?? true,
@@ -211,10 +214,12 @@ export async function localizeAntigravity(
 export async function restoreAntigravityLocalization(
   asarPath: string,
   clearCaches = true,
+  processReview?: string,
 ): Promise<AntigravityRestoreResult> {
   return invokeCommand("restore_antigravity_localization", {
     asarPath,
     clearCaches,
+    ...(processReview && { processReview }),
   });
 }
 
