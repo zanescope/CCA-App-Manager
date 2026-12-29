@@ -59,6 +59,23 @@ fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     Ok((id.VolumeSerialNumber, id.FileId.Identifier))
 }
 
+/// Compare both names across a failed ReplaceFileW. Never keep a file
+/// open during the swap or require permission to read file contents.
+pub fn replacement_stamp(path: &Path) -> io::Result<impl PartialEq> {
+    use std::os::windows::fs::MetadataExt;
+
+    let file = inspect(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || handle_is_redirect(&file)? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok((
+        identity(&file)?,
+        metadata.file_size(),
+        metadata.last_write_time(),
+    ))
+}
+
 /// Hold the no-follow handle until the normal read handle has been matched.
 /// The first handle requests no data access, preserving the caller's sharing policy.
 pub fn open_read_shared(path: &Path, share: u32) -> io::Result<File> {

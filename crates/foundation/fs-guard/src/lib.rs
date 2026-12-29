@@ -48,7 +48,7 @@ pub fn non_redirecting_tag(tag: u32) -> bool {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{handle_is_redirect, open_read_shared};
+pub use windows::{handle_is_redirect, open_read_shared, replacement_stamp};
 
 /// Read a regular file through its filesystem filters. Check the actual opened
 /// object before consuming any data, even if a rename races the initial lookup.

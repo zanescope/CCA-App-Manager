@@ -31,17 +31,29 @@ where
 }
 
 /// Retry helper with injectable backoff schedule (for fast deterministic tests).
-pub fn retry_transient_fs_with_delays<T, F>(delays_ms: &[u64], mut op: F) -> io::Result<T>
+pub fn retry_transient_fs_with_delays<T, F>(delays_ms: &[u64], op: F) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,
 {
+    retry_with_checks(delays_ms, op, is_transient_windows_fs_error, |_| true)
+}
+
+fn retry_with_checks<T>(
+    delays_ms: &[u64],
+    mut op: impl FnMut() -> io::Result<T>,
+    retryable: impl Fn(&io::Error) -> bool,
+    mut recheck: impl FnMut(&io::Error) -> bool,
+) -> io::Result<T> {
     let mut attempt = 0usize;
     loop {
         match op() {
             Ok(val) => return Ok(val),
-            Err(err) if is_transient_windows_fs_error(&err) && attempt < delays_ms.len() => {
+            Err(err) if retryable(&err) && attempt < delays_ms.len() => {
                 if delays_ms[attempt] > 0 {
                     thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                }
+                if !recheck(&err) {
+                    return Err(err);
                 }
                 attempt += 1;
             }
@@ -175,6 +187,47 @@ mod win32_atomic {
     /// - When `dst` exists: calls `ReplaceFileW` (single kernel replacement preserving ACLs & metadata).
     /// - When the target is missing: publish without replacing a concurrent creator.
     pub fn atomic_replace(src_tmp: &Path, dst: &Path) -> io::Result<()> {
+        replace_with(
+            src_tmp,
+            dst,
+            &super::WINDOWS_FS_RETRY_DELAYS_MS,
+            replace_once,
+        )
+    }
+
+    pub(super) fn replace_with(
+        src: &Path,
+        dst: &Path,
+        delays: &[u64],
+        mut replace: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // ERROR_UNABLE_TO_REMOVE_REPLACED leaves both names intact.
+        // 1176/1177 can have already moved one of the files and must go
+        // straight to recovery. Never extend unrelated operations' retries.
+        const REMOVE_FAILED: i32 = 1175;
+        let observe = || {
+            Some((
+                fs_guard::replacement_stamp(dst).ok()?,
+                fs_guard::replacement_stamp(src).ok()?,
+            ))
+        };
+        let original = observe();
+        let mut verify_pair = false;
+        super::retry_with_checks(
+            delays,
+            || replace(src, dst),
+            |err| {
+                super::is_transient_windows_fs_error(err)
+                    || (err.raw_os_error() == Some(REMOVE_FAILED) && original.is_some())
+            },
+            |err| {
+                verify_pair |= err.raw_os_error() == Some(REMOVE_FAILED);
+                !verify_pair || observe() == original
+            },
+        )
+    }
+
+    fn replace_once(src_tmp: &Path, dst: &Path) -> io::Result<()> {
         let src_w = to_wide_null(src_tmp)?;
         let dst_w = to_wide_null(dst)?;
 
@@ -216,12 +269,12 @@ mod win32_atomic {
 /// Atomically replace `dst` with staged sibling `src_tmp` in a single OS operation so
 /// crashing at any point NEVER leaves `dst` missing from disk.
 /// - Windows: `ReplaceFileW` / `MoveFileExW(MOVEFILE_WRITE_THROUGH)`
-///   wrapped in Win32 `5/32/33` backoff retry.
+///   with bounded retries for locks and an intact file pair on error 1175.
 /// - Unix/macOS: atomic `rename(2)`.
 pub fn atomic_replace_file_with_tx_id(src_tmp: &Path, dst: &Path, _tx_id: &str) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        retry_transient_fs(|| win32_atomic::atomic_replace(src_tmp, dst))
+        win32_atomic::atomic_replace(src_tmp, dst)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -331,6 +384,71 @@ mod tests {
         assert!(atomic_replace_file_with_tx_id(&missing, &target, "test").is_err());
         assert_eq!(fs::read(target).unwrap(), b"second");
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retry_replacement_only_for_an_intact_pair_and_bounded_attempts() {
+        let base = std::env::temp_dir().join(crate::next_tx_id("cca-win-replace-retry"));
+        fs::create_dir(&base).unwrap();
+        let src = base.join("staged");
+        let dst = base.join("live");
+        assert!(!is_transient_windows_fs_error(
+            &io::Error::from_raw_os_error(1175)
+        ));
+        for (code, expected) in [(1176, 1), (1177, 1), (1175, 3)] {
+            fs::write(&src, b"new").unwrap();
+            fs::write(&dst, b"old").unwrap();
+            let mut calls = 0;
+            let result = win32_atomic::replace_with(&src, &dst, &[0, 0], |_, _| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(calls, expected, "{code}");
+            assert_eq!(fs::read(&dst).unwrap(), b"old");
+            assert_eq!(fs::read(&src).unwrap(), b"new");
+        }
+        for target in [&src, &dst] {
+            let mut calls = 0;
+            let failed = win32_atomic::replace_with(&src, &dst, &[0, 0], |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    fs::rename(target, base.join("prior")).unwrap();
+                    fs::write(target, b"own").unwrap();
+                }
+                Err(io::Error::from_raw_os_error(1175))
+            });
+            assert_eq!(failed.unwrap_err().raw_os_error(), Some(1175));
+            assert_eq!(calls, 1);
+            assert_eq!(fs::read(target).unwrap(), b"own");
+            fs::remove_file(target).unwrap();
+            fs::rename(base.join("prior"), target).unwrap();
+        }
+        let mut calls = 0;
+        let error = win32_atomic::replace_with(&src, &dst, &[0], |_, _| {
+            calls += 1;
+            fs::write(&dst, b"edited by another writer").unwrap();
+            Err(io::Error::from_raw_os_error(1175))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(1175));
+        assert_eq!(calls, 1);
+        assert_eq!(fs::read(&dst).unwrap(), b"edited by another writer");
+        let mut calls = 0;
+        win32_atomic::replace_with(&src, &dst, &[0], |from, to| {
+            calls += 1;
+            if calls == 1 {
+                return Err(io::Error::from_raw_os_error(1175));
+            }
+            win32_atomic::atomic_replace(from, to)
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert!(!src.exists());
+        fs::remove_file(dst).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 
     #[test]
