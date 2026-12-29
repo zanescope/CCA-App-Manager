@@ -4,10 +4,12 @@
 
 CCA-App-Manager 在「配置接口」（Tab 3）管理四个连接目标。Codex Desktop 与 CLI 共用一套配置，Claude Desktop 与 Claude Code 分开处理，Antigravity App 支持 OpenAI 兼容协议和 GenAI。预览、保存、确认与恢复由工作台调用 [connections 引擎](../../crates/engines/connections)。本页的验收日期和提交记录限定当次测试范围。
 
+管理器、插件和内置词库的公开版本为 `0.1.0`。构建配置使用 `schemaVersion: 1`。配置文件的格式、每次切换使用的凭据代次、客户端版本和协议路径分别核对。部署示例见[构建期配置](#构建期发行版定制机制零侵入主仓库源码)。
+
 ## 本机 HTTP 网关的四道检查
 
 1. **入口**　仅当构建允许 `allowCustomEndpoints` 时，用户才能从 Tab 3 手动输入本机 HTTP 地址。预设、深链、CC Switch 兼容导入和本机公开配置同步仍按公网 HTTPS 校验。外部请求即便指向已保存的线路，也不能借此启用本机 HTTP。
-2. **地址**　先检查原始主机，再交给 URL 解析器。仅接受 `localhost`、`127.0.0.1`、`[::1]`，协议和 `localhost` 忽略大小写。省略端口等同于 `80`，显式端口为十进制 `1` 到 `65535`。拒绝带尾点的 `localhost.`、子域、变形 IP、局域网地址、用户信息、查询串和片段。`http://local`、`http://localhost:` 可以作为输入过程中的临时值，提交时必须补全。先填写 `local` 或 `localhost` 占位密钥也能逐字输入地址。路径里的密钥及其编码形式仍会被拦截。
+2. **地址**　先检查原始主机，再交给 URL 解析器。仅接受 `localhost`、`127.0.0.1`、`[::1]`，协议和 `localhost` 忽略大小写。省略端口等同于 `80`，显式端口为十进制 `1` 到 `65535`。拒绝带尾点的 `localhost.`、子域、变形 IP、局域网地址、用户信息、查询串和片段。`http://local`、`http://localhost:` 可以作为输入过程中的临时值，提交时必须补全。先填写 `local` 或 `localhost` 占位密钥也能逐字输入地址。地址填完整并离开输入框后，再改端口也要重新填密钥。路径里的密钥及其编码形式会被拦截。
 3. **档案**　按已选档案 ID 取出密钥。新旧地址的协议、主机和有效端口均相同时，改路径可免重输，例如从 `http://LOCALHOST:80/v1` 改为 `http://localhost/proxy/v1`。换协议、换主机或换端口须重新输入密钥，`localhost` 和 `127.0.0.1` 属于不同来源。核验绑定当前档案版本与协议。
 4. **请求**　本机请求绕过系统代理，只连接核准的回环地址。`localhost` 解析时过滤 macOS 的 `fe80::1%lo0`，其余非回环结果会使检查失败。主动核验允许同源重定向，例如同一接口补尾斜杠的 `307`。跨源跳转会被拦截。本机线路不执行后台端口探测或余额轮询，用户可主动核验和读取模型列表。
 
@@ -30,15 +32,17 @@ CCA-App-Manager 在「配置接口」（Tab 3）管理四个连接目标。Codex
 
 相关实现见[线路发布](../../crates/workbench/src/coordinator/antigravity_portal.rs)、[移除前核对](../../crates/workbench/src/coordinator/connections/gateway.rs)、[外部网关保全](../../crates/engines/connections/src/switch/provider_library/portal_key.rs)和[还原回归](../../src-tauri/tests/antigravity_restore_projection.rs)。
 
-## 首个切片的事务与恢复
+<a id="首个切片的事务与恢复"></a>
+
+## 连接事务与恢复
 
 预览列出目标槽位、主机、文件、受管字段与历史同步范围。确认摘要绑定本次配置和历史。提交前在跨进程配置锁内重读。第三方线路的预览、确认与恢复都要通过当前端点策略。官方槽位始终保留，进程占用或受管字段冲突仍需处理。
 
 每个客户端、配置根分别保存槽位身份。第三方密钥与配置快照默认保存在 Windows Credential Manager、macOS Keychain 或 Linux Secret Service。Linux 还支持经用户明确启用的本机加密凭据库。公开 WAL 只登记槽位指针、摘要与恢复标识。提交决定前中断可以回滚，提交决定持久化后，恢复入口按锁内的同一份意图补齐客户端写入，再完成审计和暂存清理。现场文件出现第三种内容时暂停恢复，保留外部改动。
 
-[凭据库分片](../../crates/engines/connections/src/vault/bank.rs)按每片 2,560 字节保存。槽位快照和切换意图包含配置文件的完整内容。对超过一片且不超过 64 MiB 的这两类数据，管理器尝试用 Zstandard 压缩，仅在片数减少时采用压缩结果。服务商列表、单独的密钥和其他条目沿用原格式。读取时核对分片、压缩帧、原始长度及摘要，恢复使用原始字节。
+[凭据库分片](../../crates/engines/connections/src/vault/bank.rs)按每片 2,560 字节保存。槽位快照和切换意图包含配置文件的完整内容。对超过一片且不超过 64 MiB 的这两类数据，管理器尝试用 Zstandard 压缩，仅在片数减少时采用压缩结果。服务商列表、密钥等条目直接分片保存。读取时核对分片、压缩帧、原始长度及摘要，恢复使用原始字节。
 
-新构建可直接读取旧快照。当前代或暂存代含压缩数据时，凭据目录使用格式 2，旧构建会拒绝读取该目录。请用支持格式 2 的构建完成切换和恢复。两代均无压缩数据时使用格式 1。Windows 凭据写入返回错误 8 时，界面提示凭据库空间不足，其他凭据库访问错误单独提示。管理器不会把快照转存到明文文件。
+凭据目录仅采用格式 `1`。读取时校验目标槽位、当前代和暂存代的归属与数据完整性。格式、身份或摘要不符时停止操作，保留现场。Windows 凭据写入返回错误 8 时，界面提示凭据库空间不足。其他凭据库访问错误单独提示。管理器不会把快照转存到明文文件。
 
 Linux 通过当前用户的 D-Bus 会话访问凭据库。新条目写入已解锁的默认持久集合，查找既有条目时跨集合匹配应用标识和不透明记录标识，避免更换默认集合后丢失引用。条目锁定或存在重复匹配时返回错误，缺少持久默认集合时拒绝在系统库创建条目。各平台共用跨进程锁和两代快照发布机制。[Secret Service 接口](https://specifications.freedesktop.org/secret-service/latest-single/)
 
@@ -48,7 +52,7 @@ Linux 通过当前用户的 D-Bus 会话访问凭据库。新条目写入已解�
 
 Codex 首次切出时保存官方凭据。返回官方时优先保留客户端已刷新的 OAuth，原文件缺失时才从受保护快照恢复。跨会话切回官方、端内改密钥或改模型只处理受管字段，保留用户后增的 TOML 注释、MCP、插件和其他配置。中断恢复所用的整文件预像仅对应本次事务。
 
-同步 Codex 历史时，[数据库选择器](../../crates/engines/connections/src/history/database.rs)同时扫描 `$CODEX_HOME` 与 `sqlite/` 子目录，按数字选取 `state_*.sqlite` 的最高代次。代次为无前导零的正十进制 `u64`。两处同代时都处理，最高代文件损坏时停止。旧收据仍按记录的相对位置核对。用 SQLite Backup API 保存本次所需备份，按会话身份同步 `threads.model_provider` 和活动、归档 JSONL 首行。保留第三方已有历史的原归属和新增对话正文。
+同步 Codex 历史时，[数据库选择器](../../crates/engines/connections/src/history/database.rs)同时扫描 `$CODEX_HOME` 与 `sqlite/` 子目录，按数字选取 `state_*.sqlite` 的最高代次。代次为无前导零的正十进制 `u64`。两处同代时都处理，最高代文件损坏时停止。恢复时只核对本次计划记录的相对位置。用 SQLite Backup API 保存本次所需备份，按会话身份同步 `threads.model_provider` 和活动、归档 JSONL 首行。保留第三方已有历史的原归属和新增对话正文。
 
 [批量同步](../../crates/engines/connections/src/switch/codex_live/batch.rs)在配置根锁内先登记 `history-sync.json`，再把计划和临时快照放入 `sync-work/<tx>/`。修改数据库或会话首行前持久化 `plan.json`。中断后按记录的阶段继续应用或回滚，完成后再清理暂存。只读检查脚本 [`--codex-sqlite`](../../scripts/check-uninstall-history.mjs)沿用最高代选择规则，未设置 `CODEX_HOME` 时使用用户主目录下的 `.codex`。
 
@@ -56,7 +60,7 @@ Claude Desktop 在独立的 `Claude-3p/configLibrary` 管理网关条目。管�
 
 **删除档案**　四个目标在删除最后一条前都必须处于官方槽位。存在其他档案时，引擎可记录活动档案已脱离的代次 `detached_revision`，保留回切所需的受管字段依据，不借用同地址或同模型的其他密钥。受保护网关仍在使用该档案时，先切回官方或切到其他档案。官方状态下退订已删除的关联档案时，清除对应凭据、休眠记录和待处理草稿。Claude Desktop 同步移除受管 UUID 的配置文件与 `_meta.json` 索引项，保留其他条目。
 
-删除仅暂存的档案时，仍存活的档案及其编辑草稿不受影响。若旧草稿缺乏可核对的代次，且仍有其他档案，则保留草稿。Claude Desktop 还会核对保留档案的官方快照和被替换的网关。只有与被删档案的完整受管内容相同且没有等效保留副本的引用才会清退。用户附加字段、不透明凭据和未确认归属的内容保持原样。
+删除仅暂存的档案时，仍存活的档案及其编辑草稿不受影响。清理待应用修改前还要核对所属档案和凭据代次。Claude Desktop 还会核对保留档案的官方快照和被替换的网关。只有与被删档案的完整受管内容相同且没有等效保留副本的引用才会清退。用户附加字段、不透明凭据和未确认归属的内容保持原样。
 
 Codex 已脱离的档案切回官方时，目标游标可以没有第三方代次。若事务在更新游标后中断，先核对原事务的游标预像、摘要和前后代次，再用原历史归属处理会话，保留切换后新增内容。批量历史重放在获得配置锁后再次检查宿主进程。见[连接清退回归](../../crates/engines/connections/tests/switch/retirement.rs)。
 
@@ -68,21 +72,9 @@ Codex 已脱离的档案切回官方时，目标游标可以没有第三方代�
 
 派发前在凭据库登记受管字段的变更前后值和目标槽位，持久化待恢复标记。回执丢失时，恢复比较磁盘上的受管字段，确认写入后发布活动指针并完成幂等审计。宿主仍运行且磁盘保留旧值时继续等待，宿主关闭后可通过管理器撤销未写入的准备。独立改动造成受管字段与两侧均不匹配时暂停恢复。清理前持久化最终槽位，保护已发布决定并支持再次清理。
 
-## 引擎验收
-
-2026-11-29 在 Windows 上以 `7649c6d` 为基线完成首个切片验收。工作区 Rust 回归通过 301 项，另行运行的原生凭据库测试通过。全部目标的严格 Clippy（`-D warnings`）、编译检查、格式检查、前端生产构建、8 项 Node 测试、38 项 React 测试和 7 组真实 Edge 回归均通过。历史差分中，Claude/Codex 的 216 个场景、Antigravity 两条入口各 326 个场景及 M2.1 的 41 个场景均与 Slice 3 基线一致。
-
-正式回归通过引擎公开入口执行「官方 → API → 官方 → 已保存 API」。Codex 用真实 SQLite 和 JSONL 夹具核对凭据原始字节、历史归属、正文与归档，包括子进程在提交决定前后硬退出的恢复。Claude Code 与 Claude Desktop 分别核对用户配置、凭据或 Cookies、会话与历史文件。测试只使用合成账户资料。[切换回归](../../crates/engines/connections/tests/switch.rs) · [SQLite 与 JSONL 专项](../../crates/engines/connections/tests/history.rs)
-
-Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。固定 Windows Codex 另已验证真实 OAuth 登录和切回官方后的额度读取。macOS Keychain 真机测试和其他宿主的真实账户登录按平台继续验收。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs) · [Windows Codex 验收](../acceptance/windows-codex-native-route-switch.json)
-
-Ubuntu WSLg 使用隔离的 GNOME Keyring 50 验证了原生二进制凭据的分块存取和清理。缺少默认集合、默认集合为临时会话集合或持久集合锁定时，写入均被拒绝，凭据库保持空白。Claude Desktop 事务验证了提交决定已落盘但审计未完成时的恢复、回切官方与重新启用已保存线路。合成官方配置、Cookies 和历史文件字节一致，公开事务文件和审计均通过脱敏检查。[Linux 原生事务专项](../../crates/engines/connections/tests/switch/linux_vault.rs) · [Linux WSLg 验收](../acceptance/linux-m3a-wslg.json)
-
 ## 桌面切换与验收
 
-桌面切片以 `main` 的引擎提交 `f1b03b6` 为基线。打开 Tab 3 后，`get_build_flavor` 读取公开的发行版配置，`get_connection_status` 只读查询当前槽位、已保存的服务商与待恢复状态。现有客户端配置无法辨认时，界面显示「当前槽位尚未识别」。
-
-Ubuntu WSLg 上以锁定版调试构建和真实 WebKit 窗口复验 Tab 3。取消预览保留文件，确认后才提交槽位。完全关闭管理器并重启后，可预览切回官方，也可直接预览已保存线路。测试对照合成 Claude Desktop 配置、Cookies 和历史，切回官方后逐字节一致。[Tab 3 实测记录](../acceptance/linux-m3a-wslg.json)
+打开 Tab 3 后，`get_build_flavor` 读取公开的发行版配置，`get_connection_status` 只读查询当前槽位、已保存的服务商与待恢复状态。现有客户端配置无法辨认时，界面显示「当前槽位尚未识别」。
 
 | 用户操作 | 桌面契约 |
 | --- | --- |
@@ -100,19 +92,15 @@ Linux 桌面路径无法核实时，确认和恢复命令支持附带一次性�
 
 如果管理器在默认配置下提交了服务商切换，随后在配置或历史同步中断，锁定版会拒绝继续写入已失去授权的服务商。用户仍能点「预览切回官方」，查看影响并单独确认。引擎保留原事务，在独立恢复日志中登记这次官方切换，只将官方目标写入客户端。确认后再次中断时，恢复入口按持久化的提交决定回退或收尾。完成后保留已刷新的官方登录和应随槽位迁回的会话，并将被取代的旧切换记入审计。若中断发生在第三方线路 A 换到 B 期间，引擎核对两侧已记录的受管字段，保留用户同时编辑的主题和其他独立设置。
 
-Claude Desktop 可用操作系统的安全存储对本地网关凭据重编码。回官方时，管理器保留停用条目的不透明凭据，并在系统凭据库中记录它的完整性证明。恢复第三方线路时会重验现场。凭据归属无法确认时，预览会列出 `inferenceGatewayApiKey` 字段，确认后写入所选线路的密钥。原值保存在受保护快照中，供下次回官方时还原。旧 V1 存档也能读取。新版本完成 Claude Desktop 回切后会写入带版本的槽位指针，旧引擎无法把依赖新完整性证明的休眠凭据当作已保存线路直接激活。[Claude Desktop 本地配置说明](https://claude.com/docs/third-party/claude-desktop/configuration-format)
+Claude Desktop 可用操作系统的安全存储对本地网关凭据重编码。回官方时，管理器保留停用条目的不透明凭据，并在系统凭据库中记录它的完整性证明。恢复第三方线路时会重验现场。凭据归属无法确认时，预览会列出 `inferenceGatewayApiKey` 字段，确认后写入所选线路的密钥。原值保存在受保护快照中，供下次回官方时还原。重新启用休眠凭据时必须再次校验配置与完整性证明。[Claude Desktop 本地配置说明](https://claude.com/docs/third-party/claude-desktop/configuration-format)
 
 Windows 上跨 Claude Desktop 官方与网关模式同步 Code 会话时，管理器按当前副本核对来源和目标的账号与组织。某一侧有非空会话桶时只列出该侧的非空候选。出现多个候选时，在「选择 Claude 会话同步范围」中分别指定来源和目标。唯一候选自动选定，选择不完整时不能确认。原生端用本次票据重查目录清单，目录变化后需重新预览。macOS 各模式保留各自的 Code 历史。详见[三端插件的日常操作](desktop-plugin-ux.md#日常操作)。
 
-`CCA_FLAVOR_CONFIG` 支持 `schemaVersion: 2`。Tab 3 使用 `flavorId`、`allowCustomEndpoints`、`alwaysAllowOfficialSubscription`、`allowedEndpointHosts`、`defaultPresetId` 和 `presets`。预设可指定分组、模型映射和协议。锁定配置按显式允许的主机与预设 HTTPS 主机精确匹配，构建时拒绝关闭官方入口。
+`CCA_FLAVOR_CONFIG` 仅接受 `schemaVersion: 1`。Tab 3 使用 `flavorId`、`allowCustomEndpoints`、`alwaysAllowOfficialSubscription`、`allowedEndpointHosts`、`defaultPresetId` 和 `presets`。预设可指定分组、模型映射和协议。锁定配置按显式允许的主机与预设 HTTPS 主机精确匹配，构建时拒绝关闭官方入口。
 
 启用隐私模式后，连接核验窗口会遮蔽目标主机以及错误说明、同步提示中的敏感地址和本机路径。重定向被拒绝时保留状态码和处理原因。验证失败、临时断网与密钥被明确拒绝分别提示。
 
 正式回归入口包括 [Tab 3 组件测试](../../tests/frontend/connections.test.jsx)、[真实 Tauri 命令分派](../../src-tauri/tests/connections_ipc.rs)、[发行版构建测试](../../src-tauri/tests/build_flavor.rs)和[引擎恢复测试](../../crates/engines/connections/tests/switch.rs)。测试使用独立配置目录和合成凭据，核对预览、错误返回、审计记录与公开事务文件的可见内容。
-
-2026-11-29 在 Windows 本地签收 Tab 3、六个桌面命令与构建期端点策略。冻结源码的 Rust 工作区全量回归通过 323 项，失败 0 项。默认忽略的 6 个入口中，5 个由父测试启动，Windows Credential Manager 一次性条目另行运行通过。`cargo fmt --all -- --check`、全部目标编译检查和 `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 均通过。
-
-前端生产构建、8 项 Node 测试、50 项 React 测试（含 12 项 Tab 3）和 7 组真实 Edge DOM 回归通过。生产前端另在无头 Edge 中通过合成 IPC 走完双向预览和确认。默认配置和锁定配置分别编译，各通过 6 项发行策略回归。历史差分重放覆盖 Claude/Codex 的 216 个场景、Antigravity 两种入口各 326 个场景和 M2.1 门控的 41 个场景，均与已签收基线一致。
 
 ### 应用网关配置后的插件检查
 
@@ -156,7 +144,7 @@ Claude Desktop 在聊天、Cowork 和本地 Code 页面观察主输入框和回�
 | `X-CCA-Client` | `codex`、`claude`、`antigravity` |
 | `X-CCA-Refresh-Reason` | `startup` 初始化、`open` 展开、`focus` 回到前台、`timer` 定时、`turn` 对话完成、`manual` 手动、`switch` 切换后主动查询、`auto` 未细分的自动查询 |
 
-客户端主进程将客户端标识和刷新原因传给原生模块。模块只接受固定值，刷新原因缺失或无法识别时记为 `auto`。如果切换线路导致客户端重启，重启后的初始化查询记为 `startup`。已安装的旧版插件需要更新一次才能使用独立原生模块。服务端应保留原有鉴权，三个字段只用于统计和排查。参见[请求头和面板实测](../acceptance/portal-headers-2026-12-23.md)。
+客户端主进程将客户端标识和刷新原因传给原生模块。模块只接受固定值，刷新原因缺失或无法识别时记为 `auto`。如果切换线路导致客户端重启，重启后的初始化查询记为 `startup`。服务端应保留原有鉴权，三个字段只用于统计和排查。参见[请求头和面板实测](../acceptance/portal-headers-2026-12-23.md)。
 
 ### 三端插件线路判定
 
@@ -227,10 +215,6 @@ Windows 与 Linux 通过单实例转交接收热启动请求，macOS 使用系�
 
 `preview_connection_import` 把该请求交给现有连接引擎，返回 Tab 3 使用的差分与一次性票据。`confirm_connection_switch` 在配置锁内重新验证现场和发行策略后才写入。外部链接不能携票据完成确认。导入请求从收件起有效五分钟。后到的链接、取消或过期会使旧请求及其确认票据失效。已保存线路按现行策略重新校验，官方槽位仍可单独预览和确认。
 
-Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷启动与双进程转交，以及原生 Tauri IPC 的白名单、票据撤销、切回官方和脱敏断言。生产前端使用隔离的 IPC 测试数据，在真实 Edge 中完成导入、预览、取消和确认。Ubuntu WSLg 已用默认和锁定两种配置的 DEB、RPM 包内入口验证协议冷启动及同窗口转发。锁定版 RPM 的入口也通过了 Tab 3 预览、确认和重启后的线路回切。重建后的两种 RPM 已在 Fedora 45 WSLg 通过 DNF 安装、普通用户协议启动和卸载。原生 Linux 桌面环境需单独复验，macOS 的后续结果见[实机记录](../acceptance/macos-acceptance-2026-12-20.md)。[Linux 协议验收](../acceptance/linux-m3a-wslg.json)
-
-2026-11-29 通过 Windows 本地切片验收。Rust 工作区通过 331 项，另通过独立的 Windows 双进程协议转交和系统凭据库专项。严格 Clippy、全目标编译检查和格式检查通过。前端通过 8 项 Node 测试、57 项 React 测试（含 7 项新增深链用例）和 7 组 Edge DOM 回归。默认配置和锁定配置分别编译，各通过 6 项发行策略测试。
-
 ### 同步已有配置
 
 在「配置接口」右上角的「…」菜单中选择「同步已有配置」，默认勾选「本地配置文件」和「CC Switch兼容配置」。点一次「开始同步」即可。管理器只从勾选的来源提取当前客户端的 HTTPS 接口地址、协议和模型。两处相同的线路只列一次。若某个来源读取失败，其他来源的结果仍然可用。
@@ -288,6 +272,8 @@ cca://v1/import?resource=provider&app=claude-desktop&endpoint=https%3A%2F%2Fapi.
 
 构建时通过仓库外的 `CCA_FLAVOR_CONFIG` 指定公开配置文件。未指定时，Tab 3 提供官方槽位、自定义 HTTPS 和手动本机 HTTP，没有服务商预设，`clientPortal` 为 `null`。
 
+[构建配置检查](../../src-tauri/build_support/flavor_config.rs)要求 `schemaVersion` 为整数 `1`。`flavorId` 原样参与状态目录和凭据分区的计算，重新构建时保留其拼写及大小写。配置文件只包含公开参数，密钥在客户端对应的配置面板中填写。
+
 - **接口策略**　`allowCustomEndpoints` 关闭后，界面只允许预置线路，原生端在预览、确认和恢复时重新检查主机。导入始终要求公网 HTTPS。Tab 4 的只读模型核验遵守自身的传输限制。
 - **品牌与图标**　`branding` 控制标题、徽章、说明和支持链接。`CCA_FLAVOR_LOGO_PATH` 使用相对路径时按配置文件所在目录解析。桌面程序与原生模块使用相同基准。安装包名称和系统图标可由 Tauri 配置指定。
 - **可选功能**　入口和更新源由构建配置选择。用户可在版本管理页面选择下载来源。详见[客户端快捷入口](client-portal.md)与[安装生命周期](lifecycle.md)。
@@ -296,7 +282,7 @@ cca://v1/import?resource=provider&app=claude-desktop&endpoint=https%3A%2F%2Fapi.
 
 ```json
 {
-  "schemaVersion": 2,
+  "schemaVersion": 1,
   "flavorId": "example",
   "allowCustomEndpoints": true,
   "alwaysAllowOfficialSubscription": true,
@@ -318,3 +304,33 @@ cca://v1/import?resource=provider&app=claude-desktop&endpoint=https%3A%2F%2Fapi.
   "clientPortal": null
 }
 ```
+
+## 历史实测附录
+
+以下数据记录当时的测试环境、提交和验证范围。当前操作按[连接事务与恢复](#连接事务与恢复)及[桌面切换与验收](#桌面切换与验收)执行。
+
+## 引擎验收
+
+2026-11-29 在 Windows 上以 `7649c6d` 为基线完成首个切片验收。工作区 Rust 回归通过 301 项，另行运行的原生凭据库测试通过。全部目标的严格 Clippy（`-D warnings`）、编译检查、格式检查、前端生产构建、8 项 Node 测试、38 项 React 测试和 7 组真实 Edge 回归均通过。历史差分中，Claude/Codex 的 216 个场景、Antigravity 两条入口各 326 个场景及 M2.1 的 41 个场景均与 Slice 3 基线一致。
+
+正式回归通过引擎公开入口执行「官方 → API → 官方 → 已保存 API」。Codex 用真实 SQLite 和 JSONL 夹具核对凭据原始字节、历史归属、正文与归档，包括子进程在提交决定前后硬退出的恢复。Claude Code 与 Claude Desktop 分别核对用户配置、凭据或 Cookies、会话与历史文件。测试只使用合成账户资料。[切换回归](../../crates/engines/connections/tests/switch.rs) · [SQLite 与 JSONL 专项](../../crates/engines/connections/tests/history.rs)
+
+Windows Credential Manager 的独立测试使用一次性应用条目，验证 8,193 字节的分块存取、覆盖、空值与删除。固定 Windows Codex 另已验证真实 OAuth 登录和切回官方后的额度读取。macOS Keychain 真机测试和其他宿主的真实账户登录按平台继续验收。[原生凭据库测试](../../crates/engines/connections/src/vault/tests.rs) · [Windows Codex 验收](../acceptance/windows-codex-native-route-switch.json)
+
+Ubuntu WSLg 使用隔离的 GNOME Keyring 50 验证了原生二进制凭据的分块存取和清理。缺少默认集合、默认集合为临时会话集合或持久集合锁定时，写入均被拒绝，凭据库保持空白。Claude Desktop 事务验证了提交决定已落盘但审计未完成时的恢复、回切官方与重新启用已保存线路。合成官方配置、Cookies 和历史文件字节一致，公开事务文件和审计均通过脱敏检查。[Linux 原生事务专项](../../crates/engines/connections/tests/switch/linux_vault.rs) · [Linux WSLg 验收](../acceptance/linux-m3a-wslg.json)
+
+### 桌面端切换与接口策略
+
+桌面切片以 `main` 的引擎提交 `f1b03b6` 为基线。打开 Tab 3 后，`get_build_flavor` 读取公开的发行版配置，`get_connection_status` 只读查询当前槽位、已保存的服务商与待恢复状态。现有客户端配置无法辨认时，界面显示「当前槽位尚未识别」。
+
+Ubuntu WSLg 上以锁定版调试构建和真实 WebKit 窗口复验 Tab 3。取消预览保留文件，确认后才提交槽位。完全关闭管理器并重启后，可预览切回官方，也可直接预览已保存线路。测试对照合成 Claude Desktop 配置、Cookies 和历史，切回官方后逐字节一致。[Tab 3 实测记录](../acceptance/linux-m3a-wslg.json)
+
+2026-11-29 在 Windows 本地签收 Tab 3、六个桌面命令与构建期端点策略。冻结源码的 Rust 工作区全量回归通过 323 项，失败 0 项。默认忽略的 6 个入口中，5 个由父测试启动，Windows Credential Manager 一次性条目另行运行通过。`cargo fmt --all -- --check`、全部目标编译检查和 `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 均通过。
+
+前端生产构建、8 项 Node 测试、50 项 React 测试（含 12 项 Tab 3）和 7 组真实 Edge DOM 回归通过。生产前端另在无头 Edge 中通过合成 IPC 走完双向预览和确认。默认配置和锁定配置分别编译，各通过 6 项发行策略回归。历史差分重放覆盖 Claude/Codex 的 216 个场景、Antigravity 两种入口各 326 个场景和 M2.1 门控的 41 个场景，均与已签收基线一致。
+
+### 受限深链与单实例转交
+
+Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷启动与双进程转交，以及原生 Tauri IPC 的白名单、票据撤销、切回官方和脱敏断言。生产前端使用隔离的 IPC 测试数据，在真实 Edge 中完成导入、预览、取消和确认。Ubuntu WSLg 已用默认和锁定两种配置的 DEB、RPM 包内入口验证协议冷启动及同窗口转发。锁定版 RPM 的入口也通过了 Tab 3 预览、确认和重启后的线路回切。重建后的两种 RPM 已在 Fedora 45 WSLg 通过 DNF 安装、普通用户协议启动和卸载。原生 Linux 桌面环境需单独复验，macOS 的后续结果见[实机记录](../acceptance/macos-acceptance-2026-12-20.md)。[Linux 协议验收](../acceptance/linux-m3a-wslg.json)
+
+2026-11-29 通过 Windows 本地切片验收。Rust 工作区通过 331 项，另通过独立的 Windows 双进程协议转交和系统凭据库专项。严格 Clippy、全目标编译检查和格式检查通过。前端通过 8 项 Node 测试、57 项 React 测试（含 7 项新增深链用例）和 7 组 Edge DOM 回归。默认配置和锁定配置分别编译，各通过 6 项发行策略测试。
