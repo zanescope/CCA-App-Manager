@@ -17,6 +17,8 @@ use tx_engine::{AuditRecord, AuditSink, SharedStateRoot};
 
 #[path = "switch/codex_live.rs"]
 mod codex_live;
+#[path = "switch/handoff.rs"]
+mod handoff;
 #[cfg(target_os = "linux")]
 #[path = "switch/linux_vault.rs"]
 mod linux_vault;

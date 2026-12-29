@@ -590,6 +590,50 @@ fn allowed_gateways() -> EndpointPolicy {
 }
 
 #[test]
+fn deleting_a_dormant_gateway_retires_only_its_own_official_mirror() {
+    for delete_a in [false, true] {
+        let (_dir, c, home, vault, policy) = gateway_fixture(allowed_gateways());
+        let engine = c.connection_engine(&policy, &vault);
+        let client = Client::Antigravity;
+        let a = save_primary(&engine, &home, &profile("https://gateway.example"))
+            .saved_profile_id
+            .unwrap();
+        assert!(c
+            .publish_saved_gateway(&home, &policy, &vault, false, GatewayPublication::Refresh)
+            .unwrap());
+        let original = c.gateway_pointer().unwrap().unwrap();
+        assert_eq!(original.slot, "official");
+        let b = engine
+            .import_provider_profile(
+                &home,
+                client,
+                &profile("https://other.example"),
+                "key-B",
+                Some("B"),
+            )
+            .unwrap();
+        let (removed, kept) = if delete_a { (&a, &b) } else { (&b, &a) };
+        engine
+            .delete_provider_with_cleanup(&home, client, removed, |slot| {
+                assert_eq!(slot, Slot::Official);
+                c.clear_gateway_mirror(&vault).map_err(gate_error)
+            })
+            .unwrap();
+        let rows = engine.list_provider_profiles(&home, client).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&rows[0].id, kept);
+        assert_eq!(
+            c.gateway_pointer().unwrap(),
+            (!delete_a).then_some(original)
+        );
+        assert_eq!(
+            engine.status(&home, client).unwrap().has_saved_provider,
+            !delete_a
+        );
+    }
+}
+
+#[test]
 fn ag_review_reverse_hot_switch_keeps_verified_credential_while_saving_or_editing() {
     for editing in [false, true] {
         for next_url in ["https://gateway.example", "https://other.example"] {

@@ -206,17 +206,19 @@ impl ConnectionEngine<'_> {
                 return Err(Error::Conflict);
             }
             let staged: StagedProvider = scope.secret(self.vault, id, "staged")?;
-            let mut matches = library
-                .entries
-                .iter()
-                .filter(|r| r.profile == staged.profile && r.key == staged.key);
+            let mut matches = library.entries.iter().filter(|r| staged.belongs_to(r));
             let row = matches.next().ok_or(Error::Conflict)?;
             if matches.next().is_some() || row.profile.base_url != saved.profile.base_url {
                 return Err(Error::Conflict);
             }
             row
         } else {
-            library.portal_row(&saved).ok_or(Error::Conflict)?
+            if live && library.pending_id(Some(revision)).is_some() {
+                return Err(Error::Conflict);
+            }
+            library
+                .portal_row(&saved, revision, live)
+                .ok_or(Error::Conflict)?
         };
         self.endpoints.check(&row.profile)?;
         if live && scope.client == Client::Antigravity {

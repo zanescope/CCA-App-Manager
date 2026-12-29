@@ -272,11 +272,144 @@ impl Scope {
     fn require_outer_idle(&self) -> Result<()> {
         if safe(&self.outer.join("active-shared-tx.json"))?.try_exists()?
             || !tx_engine::discover_pending_journals_readonly(&self.outer)?.is_empty()
+            || self.external_profile_write_pending()?
         {
             return Err(Error::Pending);
         }
         Ok(())
     }
+
+    // A Desktop restore owns multiple profile homes but keeps its one WAL
+    // under the first-party lock. Look only at live journals, never archives
+    // or the renderer-selected installation. This also covers old WALs.
+    fn external_profile_write_pending(&self) -> Result<bool> {
+        if self.client != Client::ClaudeDesktop {
+            return Ok(false);
+        }
+        let base = self.outer.parent().ok_or(Error::Invalid)?;
+        if !base.try_exists()? {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
+            let state = entry.path();
+            if state == self.outer
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(tx_engine::is_sha256_hex)
+                || !entry.file_type()?.is_dir()
+                || fs_guard::is_redirect(&state, &entry.metadata()?)?
+            {
+                continue;
+            }
+            let tx = state.join("tx");
+            let meta = match fs::symlink_metadata(&tx) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(meta) => meta,
+            };
+            if !meta.is_dir() || fs_guard::is_redirect(&tx, &meta)? {
+                continue;
+            }
+            // Other clients may have unrelated unreadable journals. Only
+            // inspect a live tree containing a restore candidate.
+            let mut restoring = false;
+            for item in fs::read_dir(&tx)? {
+                if item?
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("restore-downgrade-"))
+                {
+                    restoring = true;
+                    break;
+                }
+            }
+            if !restoring {
+                continue;
+            }
+            for journal in tx_engine::discover_pending_journals_readonly(&state)? {
+                if journal.app != "claude" {
+                    continue;
+                }
+                if journal.files.iter().any(|file| {
+                    let target = Path::new(&file.target_path);
+                    #[cfg(windows)]
+                    {
+                        if target.starts_with(&self.home) {
+                            return true;
+                        }
+                        let prefix: PathBuf = target
+                            .components()
+                            .take(self.home.components().count())
+                            .collect();
+                        prefix
+                            .as_os_str()
+                            .eq_ignore_ascii_case(self.home.as_os_str())
+                    }
+                    #[cfg(not(windows))]
+                    target.starts_with(&self.home)
+                }) || self.bound_to_desktop_restore(base, &journal)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    // A v1 snapshot pins the generation of *every* bound profile, even
+    // when only first-party files existed. Its WAL lists writes, so an
+    // empty third-party profile is discoverable only through the manifest.
+    // These fields can block a write, never authorize one.
+    fn bound_to_desktop_restore(
+        &self,
+        base: &Path,
+        journal: &tx_engine::TxJournal,
+    ) -> Result<bool> {
+        let Some((id, attempt)) = journal
+            .tx_id
+            .strip_prefix("restore-")
+            .and_then(|tx| tx.rsplit_once('-'))
+        else {
+            return Ok(false);
+        };
+        let uuid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if journal.action != "restore-downgrade-snapshot"
+            || !id.strip_prefix("downgrade-").is_some_and(uuid)
+            || !uuid(attempt)
+        {
+            return Ok(false);
+        }
+        let path = safe(
+            &base
+                .join("downgrade-snapshots")
+                .join(id)
+                .join("manifest.json"),
+        )?;
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 16 * 1024 * 1024 => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&fs::read(path)?) else {
+            return Ok(false);
+        };
+        let bindings = &manifest["inventory"]["bindings"];
+        let home = self
+            .outer
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(Error::Invalid)?;
+        Ok(manifest["schema_version"] == 1
+            && manifest["flavor_digest"] == tx_engine::sha256_hex(journal.flavor_id.as_bytes())
+            && manifest["snapshot"]["app"] == "claude"
+            && manifest["snapshot"]["id"] == id
+            && bindings["Desktop"] == journal.root_id
+            && (bindings["DesktopLocal3p"] == home || bindings["DesktopRoaming3p"] == home))
+    }
+
     pub fn wal_store(&self, returning: bool) -> Result<SharedStateRoot> {
         let name = if returning {
             "connection-return-journals"
@@ -456,10 +589,27 @@ impl Intent {
     }
 
     fn merge_codex_key(&mut self, live: &ProfileFiles, saved: &Saved) -> Result<()> {
+        let key_only = self.codex_key_only(saved);
+        if !key_only {
+            // Only a tagged portal change may reconcile the model too. This
+            // does not expand what the running host can settle on its own.
+            if saved.portal_write_hash.is_none() || !saved.matches_write(&self.after) {
+                return Ok(());
+            }
+            let mut expected = self.before.clone();
+            profiles::replace_portal_key(Client::Codex, &mut expected, &saved.profile, &saved.key)?;
+            profiles::replace_portal_models(Client::Codex, &mut expected, &saved.profile)?;
+            if expected != self.after {
+                return Err(Error::Conflict);
+            }
+        }
         let now = profiles::portal_config_identity(live)?;
         let mut merged = live.clone();
         if now == profiles::portal_config_identity(&self.before)? {
             profiles::replace_portal_key(Client::Codex, &mut merged, &saved.profile, &saved.key)?;
+            if !key_only {
+                profiles::replace_portal_models(Client::Codex, &mut merged, &saved.profile)?;
+            }
         } else if now != profiles::portal_config_identity(&self.after)? {
             return Err(Error::Conflict);
         }
@@ -467,6 +617,32 @@ impl Intent {
         for (target, source) in [(&mut self.before, live), (&mut self.after, &merged)] {
             target.insert("config.toml".into(), source["config.toml"].clone());
         }
+        Ok(())
+    }
+
+    fn preserve_desktop_mcp(&mut self, live: &ProfileFiles, saved: &Saved) -> Result<()> {
+        let path = "claude_desktop_config.json";
+        if self.before[path] == live[path]
+            || self.before[path] != self.after[path]
+            || saved.portal_write_hash.is_none()
+            || !saved.matches_write(&self.after)
+        {
+            return Ok(());
+        }
+        let without_mcp =
+            |files: &ProfileFiles| -> Result<serde_json::Map<String, serde_json::Value>> {
+                let mut cfg: serde_json::Map<String, serde_json::Value> =
+                    decode(files[path].as_deref().ok_or(Error::Conflict)?)?;
+                cfg.remove("mcpServers");
+                Ok(cfg)
+            };
+        if without_mcp(live)? != without_mcp(&self.before)? {
+            return Err(Error::Conflict);
+        }
+        // The portal edits only the separate gateway. Keep the host's newest
+        // bytes verbatim and continue checking both its selectors and the gateway.
+        self.before.insert(path.into(), live[path].clone());
+        self.after.insert(path.into(), live[path].clone());
         Ok(())
     }
 
@@ -552,9 +728,11 @@ impl Materialize<'_> {
             && !intent.migrate_history
         {
             let saved: Saved = scope.secret(self.vault, &tx, "slot")?;
-            if intent.codex_key_only(&saved) {
-                intent.merge_codex_key(&live, &saved)?;
-            }
+            intent.merge_codex_key(&live, &saved)?;
+        }
+        if scope.client == Client::ClaudeDesktop && intent.target.slot == Slot::Provider {
+            let saved: Saved = scope.secret(self.vault, &tx, "slot")?;
+            intent.preserve_desktop_mcp(&live, &saved)?;
         }
         if scope.client == Client::Antigravity && intent.target.slot == Slot::Provider {
             let saved: Saved = scope.secret(self.vault, &tx, "slot")?;
@@ -586,6 +764,20 @@ impl Materialize<'_> {
         history::apply(&scope.home, &work, &plan)?;
         if self.recovering && intent.migrate_history {
             self.reconcile_late_history(&work, &intent.target)?;
+        }
+        // This is a committed switch. Handle the old route's transcripts
+        // before publishing settings.json so replay cannot strip later turns
+        // written by the new route. No history work for a provider-only edit.
+        if scope.client == Client::ClaudeCode
+            && live != intent.after
+            && profiles::validate_official(scope.client, &intent.before).is_ok()
+                != (intent.target.slot == Slot::Official)
+        {
+            crate::claude_history::sanitize_claude_code_thinking_signatures(
+                &scope.home,
+                None,
+                &tx,
+            )?;
         }
         for name in profiles::paths(scope.client) {
             let path = safe(&scope.home.join(name))?;

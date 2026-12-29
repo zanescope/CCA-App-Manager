@@ -50,6 +50,14 @@ impl Drop for StoredProvider {
     }
 }
 
+impl StagedProvider {
+    fn belongs_to(&self, row: &StoredProvider) -> bool {
+        self.profile_id.as_ref().is_none_or(|id| *id == row.id)
+            && self.profile == row.profile
+            && self.key == row.key
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct ProviderLibrary {
     entries: Vec<StoredProvider>,
@@ -60,6 +68,10 @@ struct ProviderLibrary {
     // Bind a saved edit to the live slot revision, independently of the last staged profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_edit: Option<(String, String)>,
+    // A deleted account may still own the live rollback baseline. Never
+    // interpret another account as a key rotation of that revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached_revision: Option<String>,
 }
 
 struct LibrarySnapshot {
@@ -72,9 +84,14 @@ struct LibrarySnapshot {
 impl ProviderLibrary {
     // Older saved slots can still point at a key that was edited in the library.
     // Only reconcile an identical profile, never guess by host or list order.
-    fn portal_row(&self, saved: &Saved) -> Option<&StoredProvider> {
+    fn portal_row(&self, saved: &Saved, revision: &str, live: bool) -> Option<&StoredProvider> {
         if let Some(id) = self.active_id(saved) {
             return self.entries.iter().find(|entry| entry.id == id);
+        }
+        // A running conversation always requires the exact applied credential,
+        // including when an older build did not record the account deletion.
+        if live || self.detached_revision.as_deref() == Some(revision) {
+            return None;
         }
         let mut matches = self
             .entries
@@ -112,6 +129,15 @@ pub(super) struct LibraryEdit {
     pub(super) id: String,
     previous: Option<String>,
     library: ProviderLibrary,
+    // Keep cleanup in the same protected record as the list revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retire: Option<Retired>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Retired {
+    provider: Option<String>,
+    staged: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,9 +162,13 @@ impl<'a> ConnectionEngine<'a> {
         &self,
         scope: &Scope,
         saved: &Saved,
+        active: &Active,
     ) -> Result<Zeroizing<String>> {
         let library = self.provider_library(scope)?;
-        let row = library.portal_row(saved).ok_or(Error::Conflict)?;
+        let revision = active.provider.as_deref().ok_or(Error::Conflict)?;
+        let row = library
+            .portal_row(saved, revision, false)
+            .ok_or(Error::Conflict)?;
         Ok(Zeroizing::new(row.key.clone()))
     }
 
@@ -166,8 +196,31 @@ impl<'a> ConnectionEngine<'a> {
         Ok(library)
     }
 
+    // Legacy slots without a library remain usable. Once a list has been
+    // published, a recovery cursor alone cannot reselect a removed route.
+    pub(super) fn saved_selection_available(
+        &self,
+        scope: &Scope,
+        id: Option<&str>,
+        profile: &ProviderProfile,
+        key: &str,
+    ) -> Result<bool> {
+        let Some(bytes) = self.vault.get(&scope.library_key())? else {
+            return Ok(id.is_none());
+        };
+        let library: ProviderLibrary = decode(bytes.as_slice())?;
+        Ok(library.entries.iter().any(|entry| {
+            id.is_none_or(|id| id == entry.id) && entry.profile == *profile && entry.key == key
+        }))
+    }
+
     // When a saved edit is reverted, discard only its own staged copy.
-    pub(super) fn staged_is_pending_edit(&self, scope: &Scope, active: &Active) -> Result<bool> {
+    pub(super) fn staged_is_pending_edit(
+        &self,
+        scope: &Scope,
+        active: &Active,
+        edited_id: Option<&str>,
+    ) -> Result<bool> {
         let Some(staged_id) = active.staged_provider.as_deref() else {
             return Ok(false);
         };
@@ -175,13 +228,14 @@ impl<'a> ConnectionEngine<'a> {
         let Some((id, revision)) = library.pending_edit else {
             return Ok(false);
         };
-        if active.provider.as_ref() != Some(&revision) {
+        if active.provider.as_ref() != Some(&revision) || edited_id != Some(id.as_str()) {
             return Ok(false);
         }
         let staged: StagedProvider = scope.secret(self.vault, staged_id, "staged")?;
-        Ok(library.entries.iter().any(|entry| {
-            entry.id == id && entry.profile == staged.profile && entry.key == staged.key
-        }))
+        Ok(library
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && staged.belongs_to(entry)))
     }
 
     // The desktop client can change selectors without updating the manager's slot.
@@ -742,6 +796,7 @@ impl<'a> ConnectionEngine<'a> {
         let _lock =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        scope.require_other_idle()?;
         self.require_settled_library(&scope)?;
         // An explicit save can intentionally create identical named entries.
         // Only imports deduplicate, under the same lock as publication.
@@ -850,11 +905,13 @@ impl<'a> ConnectionEngine<'a> {
         if applied {
             library.pending_edit = None;
             library.last_applied_id = Some(id.clone());
+            library.detached_revision = None;
         }
         Ok(LibraryEdit {
             id,
             previous,
             library,
+            retire: None,
         })
     }
 
@@ -921,6 +978,19 @@ impl<'a> ConnectionEngine<'a> {
             if !marker.published {
                 let edit: LibraryEdit = scope.secret(self.vault, &marker.tx, "library")?;
                 self.publish_library(scope, &edit)?;
+                if let Some(retired) = edit.retire {
+                    for (old, current, role) in [
+                        (retired.provider, &active.provider, "slot"),
+                        (retired.staged, &active.staged_provider, "staged"),
+                    ] {
+                        if let Some(old) = old {
+                            if current.as_ref() == Some(&old) {
+                                return Err(Error::Conflict);
+                            }
+                            self.vault.remove(&scope.key(&old, role)?)?;
+                        }
+                    }
+                }
                 marker.published = true;
                 tx_engine::write_atomic_json(&scope.publication_path(), &marker, &marker.tx)?;
             }
@@ -949,7 +1019,7 @@ impl<'a> ConnectionEngine<'a> {
         self.delete_provider_with_cleanup(home, client, id, |_| Ok(()))
     }
 
-    /// The native portal may only lose its final route after an explicit
+    /// The native portal may only lose its selected route after an explicit
     /// return to Official. Hold the physical home lock through mirror removal.
     pub fn delete_provider_with_cleanup(
         &self,
@@ -964,15 +1034,51 @@ impl<'a> ConnectionEngine<'a> {
         let _lock =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, "connection-library")?;
+        scope.require_other_idle()?;
         self.require_settled_library(&scope)?;
+        let previous = self.library_digest(&scope)?;
         let mut library = self.provider_library(&scope)?;
-        library.entries.retain(|entry| {
-            entry.id != id
-                || self
-                    .endpoints
-                    .validated_endpoint(&entry.profile.base_url)
-                    .is_err()
-        });
+        let Some(index) = library
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && self.endpoints.check(&entry.profile).is_ok())
+        else {
+            return Ok(());
+        };
+        let removed = library.entries.remove(index);
+        let active = scope.active()?;
+        let mut target = active.clone();
+        let mut detached = false;
+        if let Some(revision) = active
+            .provider
+            .as_deref()
+            .filter(|_| client != Client::ClaudeCode)
+        {
+            // A pending edit can already have changed the row's URL and model.
+            // Otherwise the original credential may still have an exact copy.
+            detached = if library.entries.is_empty() {
+                true
+            } else {
+                let saved: Saved = scope.secret(self.vault, revision, "slot")?;
+                let owner = library
+                    .pending_id(Some(revision))
+                    .map_or(removed.profile == saved.profile, |pending| pending == id);
+                owner
+                    && !library
+                        .entries
+                        .iter()
+                        .any(|row| row.profile == saved.profile && row.key == saved.key)
+            };
+            if detached {
+                library.detached_revision = Some(revision.to_owned());
+            }
+        }
+        if let Some(revision) = &active.staged_provider {
+            let draft: StagedProvider = scope.secret(self.vault, revision, "staged")?;
+            if draft.belongs_to(&removed) {
+                target.staged_provider = None;
+            }
+        }
         if library
             .pending_edit
             .as_ref()
@@ -980,36 +1086,39 @@ impl<'a> ConnectionEngine<'a> {
         {
             library.pending_edit = None;
         }
-        if library.last_applied_id.as_deref() == Some(id)
-            && !library.entries.iter().any(|entry| entry.id == id)
-        {
+        if library.last_applied_id.as_deref() == Some(id) {
             library.last_applied_id = None;
         }
-        let retiring = if client == Client::Antigravity && library.entries.is_empty() {
-            let active = scope.active()?;
+        if client == Client::Antigravity && (library.entries.is_empty() || detached) {
             clear(active.slot)?;
-            (active.slot == Slot::Official).then_some(active)
-        } else {
-            None
-        };
-        self.vault
-            .put(&scope.library_key(), &Zeroizing::new(encode(&library)?))?;
-        if let Some(active) = retiring {
-            // A stale slot must not remain selectable via SavedProvider once
-            // the library and its portal projection have been explicitly cleared.
-            if active.provider.is_some() || active.staged_provider.is_some() {
-                let marker = scope.dir.join("current.json");
-                tx_engine::checked_path(&marker)?;
-                tx_engine::write_atomic_json(&marker, &Active::default(), &tx)?;
-            }
-            for (id, role) in [
-                (active.provider, "slot"),
-                (active.staged_provider, "staged"),
-            ] {
-                if let Some(id) = id {
-                    self.vault.remove(&scope.key(&id, role)?)?;
+            if active.slot == Slot::Official {
+                target.provider = None;
+                if library.entries.is_empty() {
+                    target.staged_provider = None;
                 }
             }
+        }
+        let edit = LibraryEdit {
+            id: id.to_owned(),
+            previous,
+            library,
+            retire: (active != target).then(|| Retired {
+                provider: active
+                    .provider
+                    .clone()
+                    .filter(|_| target.provider.is_none()),
+                staged: active
+                    .staged_provider
+                    .clone()
+                    .filter(|_| target.staged_provider.is_none()),
+            }),
+        };
+        // The existing publication marker covers both sides of current.json.
+        // Only a durable cursor change authorizes revoking its old credential.
+        self.stage_library(&scope, &tx, &active, &target, Some(edit))?;
+        if active != target {
+            tx_engine::write_atomic_json(&scope.dir.join("current.json"), &target, &tx)?;
+            self.settle_library(&scope, None)?;
         }
         Ok(())
     }

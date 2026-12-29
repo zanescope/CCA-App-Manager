@@ -316,29 +316,44 @@ impl ConnectionEngine<'_> {
                 None
             }
         };
+        let active_model = applied
+            .as_ref()
+            .filter(|s| slot == Some(Slot::Provider) && self.endpoints.check(&s.profile).is_ok())
+            .map(|s| s.profile.model.clone());
+        let staged = active.staged_provider.as_deref().and_then(|id| {
+            scope
+                .secret::<StagedProvider>(self.vault, id, "staged")
+                .ok()
+        });
+        let candidate = if active.staged_provider.is_some() {
+            staged
+                .as_ref()
+                .map(|s| (s.profile_id.as_deref(), &s.profile, s.key.as_str()))
+        } else {
+            applied.as_ref().map(|s| (None, &s.profile, s.key.as_str()))
+        };
+        // A deleted row may still own the live rollback baseline. Do not
+        // advertise that baseline as a selectable dormant provider.
+        let selectable = candidate.is_some_and(|(id, profile, key)| {
+            (active.staged_provider.is_none() && active.slot == Slot::Provider)
+                || self
+                    .saved_selection_available(&scope, id, profile, key)
+                    .unwrap_or(false)
+        });
         if scope.has_pending()?
             || read(&scope.publication_path())?.is_some()
             || scope.active()? != active
         {
             return Ok(unsettled());
         }
-        let active_model = applied
-            .as_ref()
-            .filter(|s| slot == Some(Slot::Provider) && self.endpoints.check(&s.profile).is_ok())
-            .map(|s| s.profile.model.clone());
-        let saved_key_hint = if let Some(staged_id) = active.staged_provider.as_deref() {
-            scope
-                .secret::<StagedProvider>(self.vault, staged_id, "staged")
-                .ok()
-                .and_then(|s| mask_saved_key_hint(&s.key))
-        } else {
-            applied.as_ref().and_then(|s| mask_saved_key_hint(&s.key))
-        };
         Ok(ConnectionStatus {
             slot,
-            has_saved_provider: active.provider.is_some() || active.staged_provider.is_some(),
-            has_staged_provider: active.staged_provider.is_some(),
-            saved_key_hint,
+            has_saved_provider: selectable
+                && (active.provider.is_some() || active.staged_provider.is_some()),
+            has_staged_provider: selectable && active.staged_provider.is_some(),
+            saved_key_hint: candidate
+                .filter(|_| selectable)
+                .and_then(|(_, _, key)| mask_saved_key_hint(key)),
             saved_profile_id: None,
             active_model,
             recovery_pending: false,
@@ -438,7 +453,7 @@ impl ConnectionEngine<'_> {
         let saved_profile_id = edit.as_ref().map(|edit| edit.id.clone());
         let saved_status = || {
             let mut status = self.status(home, client)?;
-            status.saved_profile_id = saved_profile_id;
+            status.saved_profile_id = saved_profile_id.clone();
             if let Some(saved) = &hot {
                 status.slot = Some(Slot::Provider);
                 status.active_model = Some(saved.profile.model.clone());
@@ -453,7 +468,9 @@ impl ConnectionEngine<'_> {
                 .as_deref()
                 .and_then(|id| scope.secret::<Saved>(self.vault, id, "slot").ok())
                 .is_some_and(|saved| saved.profile == *profile && saved.key == api_key);
-        if unchanged && !self.staged_is_pending_edit(&scope, &active)? {
+        if unchanged
+            && !self.staged_is_pending_edit(&scope, &active, saved_profile_id.as_deref())?
+        {
             self.stage_library(&scope, &tx, &before, &active, edit)?;
             return saved_status();
         }
@@ -556,6 +573,7 @@ impl ConnectionEngine<'_> {
             let staged = StagedProvider {
                 profile: profile.clone(),
                 key: api_key.to_owned(),
+                profile_id: saved_profile_id.clone(),
             };
             scope.put(self.vault, &tx, "staged", &staged)?;
             Active {
@@ -617,6 +635,14 @@ impl ConnectionEngine<'_> {
         let active = scope.active()?;
         if let Some(staged_id) = active.staged_provider.as_deref() {
             let staged: StagedProvider = scope.secret(self.vault, staged_id, "staged")?;
+            if !self.saved_selection_available(
+                &scope,
+                staged.profile_id.as_deref(),
+                &staged.profile,
+                &staged.key,
+            )? {
+                return Ok(None);
+            }
             return Ok(Some((
                 active.slot,
                 staged.profile.clone(),
@@ -625,6 +651,11 @@ impl ConnectionEngine<'_> {
         }
         if let Some(provider_id) = active.provider.as_deref() {
             let saved: Saved = scope.secret(self.vault, provider_id, "slot")?;
+            if active.slot == Slot::Official
+                && !self.saved_selection_available(&scope, None, &saved.profile, &saved.key)?
+            {
+                return Ok(None);
+            }
             return Ok(Some((
                 active.slot,
                 saved.profile.clone(),
@@ -670,6 +701,11 @@ impl ConnectionEngine<'_> {
             return Ok(false);
         };
         let old_saved: Saved = scope.secret(self.vault, old_id, "slot")?;
+        // A rollback snapshot can outlive its deleted library entry. Creating
+        // a fresh dormant revision would make that credential selectable again.
+        if !self.saved_selection_available(&scope, None, &old_saved.profile, &old_saved.key)? {
+            return Ok(false);
+        }
         let live = scope.read_profiles()?;
         let applied_entry = scope.read_desktop_applied_entry(&live)?;
         let prev_ref =
@@ -730,6 +766,8 @@ struct Active {
 struct StagedProvider {
     profile: ProviderProfile,
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
 }
 impl Drop for StagedProvider {
     fn drop(&mut self) {
@@ -1035,7 +1073,7 @@ impl ConnectionEngine<'_> {
                     } else {
                         let v = saved.as_ref().ok_or(Error::Invalid)?;
                         if live && scope.client == Client::Codex && active.slot == Slot::Official {
-                            current_key = self.codex_portal_key(scope, v)?;
+                            current_key = self.codex_portal_key(scope, v, &active)?;
                             (&v.profile, current_key.as_str())
                         } else {
                             (&v.profile, v.key.as_str())
@@ -1049,6 +1087,19 @@ impl ConnectionEngine<'_> {
                     .validated_import_endpoint(&profile.base_url)?;
             } else {
                 self.endpoints.check(profile)?;
+            }
+            if matches!(
+                selection,
+                Selection::SavedProvider | Selection::ImportedSavedProvider
+            ) && !self.saved_selection_available(
+                scope,
+                staged_saved
+                    .as_ref()
+                    .and_then(|entry| entry.profile_id.as_deref()),
+                profile,
+                key,
+            )? {
+                return Err(Error::Conflict);
             }
             let dormant = if scope.client == Client::ClaudeDesktop && active.slot == Slot::Official
             {
@@ -1420,13 +1471,6 @@ impl ConnectionEngine<'_> {
                 .note(&audit_note)
                 .execute(&lock, self.audit)?;
             self.finish_switch(&scope, &lock, &pending, true)?;
-            if scope.client == Client::ClaudeCode && planned.active.slot != result.slot {
-                let _ = crate::claude_history::sanitize_claude_code_thinking_signatures(
-                    &scope.home,
-                    None,
-                    &tx,
-                );
-            }
             Ok(result.slot)
         })();
         // A rejected preparation has no published decision or live effects. Drop only this
