@@ -55,6 +55,8 @@ struct Memory {
     full_on_intent_write: AtomicBool,
     fail_intent: AtomicBool,
     fail_slot: AtomicBool,
+    fail_library_publish: AtomicBool,
+    fail_draft_retirement: AtomicBool,
 }
 struct Vault(Arc<Memory>);
 impl CredentialVault for Vault {
@@ -77,6 +79,11 @@ impl CredentialVault for Vault {
             .map(SecretBytes::new))
     }
     fn put(&self, id: &str, b: &[u8]) -> Result<(), ConnectionError> {
+        if id.ends_with("-provider-library")
+            && self.0.fail_library_publish.swap(false, Ordering::SeqCst)
+        {
+            return Err(ConnectionError::VaultFull);
+        }
         if id.ends_with("-intent") && self.0.full_on_intent_write.swap(false, Ordering::SeqCst) {
             return Err(ConnectionError::VaultFull);
         }
@@ -84,6 +91,9 @@ impl CredentialVault for Vault {
         Ok(())
     }
     fn remove(&self, id: &str) -> Result<(), ConnectionError> {
+        if id.ends_with("-pending") && self.0.fail_draft_retirement.swap(false, Ordering::SeqCst) {
+            return Err(ConnectionError::Busy);
+        }
         self.0.values.lock().unwrap().remove(id);
         Ok(())
     }

@@ -632,6 +632,99 @@ fn dollars_are_projected_as_dollars_in_both_profile_and_live_status_without_a_yu
 
 #[cfg(windows)]
 #[test]
+fn deletion_recovery_retires_only_the_original_portal_draft() {
+    for (failure, replacement) in [
+        ("publish", false),
+        ("publish", true),
+        ("draft", false),
+        ("draft", true),
+    ] {
+        let f = Fixture::new();
+        let build = flavor();
+        let slot = format!(
+            "{}-pending",
+            workbench::coordinator::portal_verification_slot(&build.flavor_id, "codex", MODELS)
+        );
+        let state = f.root.join("state");
+        let (root, dir) = SharedStateRoot::with_base_dir(state.clone())
+            .install_dir_for(&f.home)
+            .unwrap();
+        let dir = dir.join("connection-codex");
+        let marker = dir.join("library-publish.json");
+        let vault = Vault(f.memory.clone());
+        let open = || {
+            let upstream = Upstream::new(policy(), []);
+            f.with_portal_account(build.clone(), Some(upstream.account))
+        };
+        let (app, view) = open();
+        select_provider(&view, KEY);
+        return_official(&view);
+        let rows = invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        let current: Value =
+            serde_json::from_slice(&fs::read(dir.join("current.json")).unwrap()).unwrap();
+        let draft = |id: &str| {
+            serde_json::to_vec(&json!({
+                "home":format!("{root}-connection-codex"), "generation": current["provider"],
+                "id":workbench::sha256_hex(id.as_bytes()), "key":"synthetic-portal-draft"
+            }))
+            .unwrap()
+        };
+        let original = draft("original");
+        let later = draft("later");
+        fs::write(state.join("portal-edit-codex.lock"), b"").unwrap();
+        vault.put(&slot, &original).unwrap();
+        f.memory
+            .fail_library_publish
+            .store(failure == "publish", Ordering::SeqCst);
+        f.memory
+            .fail_draft_retirement
+            .store(failure == "draft", Ordering::SeqCst);
+        assert!(invoke(
+            &view,
+            "delete_connection_profile",
+            json!({
+                "client":"codex", "profileId":rows[0]["id"]
+            })
+        )
+        .is_err());
+        drop(view);
+        drop(app);
+        assert!(!dir.join("pending.json").exists());
+        let journal = fs::read_to_string(&marker).unwrap();
+        assert!(!journal.contains(&slot));
+        assert!(!journal.contains("synthetic-portal-draft"));
+        assert!(!journal.contains(&workbench::sha256_hex(&original)));
+        if replacement {
+            vault.put(&slot, &later).unwrap();
+        }
+        let (_restarted, view) = open();
+        for _ in 0..2 {
+            assert_eq!(
+                invoke(
+                    &view,
+                    "recover_connection_switch",
+                    json!({"client":"codex"})
+                )
+                .unwrap(),
+                "Official"
+            );
+            assert_eq!(
+                invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap(),
+                json!([])
+            );
+            assert!(!marker.exists());
+            if replacement {
+                assert_eq!(vault.get(&slot).unwrap().unwrap().as_slice(), later);
+            } else {
+                assert!(vault.get(&slot).unwrap().is_none(), "{failure}");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn recovery_retains_unsubmitted_portal_drafts_until_a_switch_really_commits() {
     let f = Fixture::new();
     let build = flavor();

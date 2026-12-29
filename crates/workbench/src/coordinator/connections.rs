@@ -731,6 +731,17 @@ impl OperationCoordinator {
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) -> Result<bool, WorkbenchError> {
+        self.delete_connection_profile_with_draft(client, id, policy, vault, None)
+    }
+
+    pub fn delete_connection_profile_with_draft(
+        &self,
+        client: Client,
+        id: &str,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+        draft: Option<&PortalDraft<'_>>,
+    ) -> Result<bool, WorkbenchError> {
         let home = self.connection_home(client)?;
         let _phase = self.operation_tracker.try_enter(
             "connection-delete",
@@ -738,8 +749,12 @@ impl OperationCoordinator {
             OperationPhase::Committing,
         )?;
         let engine = self.connection_engine(policy, vault);
-        Ok(
-            engine.delete_provider_with_cleanup(&home, client, id, |slot| {
+        Ok(engine.delete_provider_with_draft(
+            &home,
+            client,
+            id,
+            draft.map(PortalDraft::deletion_binding),
+            |slot| {
                 if client != Client::Antigravity || !self.antigravity_route_mirror {
                     return Ok(());
                 }
@@ -749,8 +764,8 @@ impl OperationCoordinator {
                     )));
                 }
                 self.clear_gateway_mirror(vault).map_err(gate_error)
-            })?,
-        )
+            },
+        )?)
     }
 
     pub fn stage_connection_provider(

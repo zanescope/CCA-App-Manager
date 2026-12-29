@@ -591,6 +591,147 @@ fn legacy_empty_library_is_not_a_pre_library_profile() {
 }
 
 #[test]
+fn draft_cleanup_requires_the_library_decision_and_never_repeats_after_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Codex;
+    // An imported-only row has no current.json transition. The durable
+    // library contents distinguish a rejected edit from a committed one.
+    let id = e
+        .import_provider_profile(&f.home, client, &profile(), KEY, None)
+        .unwrap();
+    let slot = format!("portal-verification-{}-pending", "1".repeat(64));
+    let home = e.portal_home_id(&f.home, client).unwrap();
+    let draft =
+        serde_json::to_vec(&serde_json::json!({"home":home,"generation":"old","key":"synthetic"}))
+            .unwrap();
+    let digest = tx_engine::sha256_hex(&draft);
+    let edit = f.shared.base_dir().join("portal-edit-codex.lock");
+    fs::write(&edit, b"").unwrap();
+    f.vault.put(&slot, &draft).unwrap();
+    let marker = f
+        .shared
+        .install_dir_for(&f.home)
+        .unwrap()
+        .1
+        .join("connection-codex/library-publish.json");
+    let remove =
+        || e.delete_provider_with_draft(&f.home, client, &id, Some((&slot, &digest)), |_| Ok(()));
+    f.vault.1.lock().unwrap().fail_publish = true;
+    assert!(remove().is_err());
+    assert!(marker.is_file());
+    assert_eq!(
+        e.recover_with_commit(&f.home, client, CLOSED).unwrap(),
+        (Slot::Official, false)
+    );
+    assert_eq!(e.list_provider_profiles(&f.home, client).unwrap().len(), 1);
+    assert_eq!(f.vault.get(&slot).unwrap().unwrap().as_slice(), draft);
+    assert!(!marker.exists());
+
+    let busy = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&edit)
+        .unwrap();
+    busy.try_lock().unwrap();
+    assert!(matches!(remove(), Err(ConnectionError::Busy)));
+    assert_eq!(f.vault.get(&slot).unwrap().unwrap().as_slice(), draft);
+    assert!(marker.is_file());
+    drop(busy);
+    f.vault.1.lock().unwrap().fail_cleanup = true;
+    assert!(e.recover(&f.home, client, CLOSED).is_err());
+    assert!(f.vault.get(&slot).unwrap().is_none());
+    assert!(json_file(&marker)["published"].as_bool().unwrap());
+
+    // Simulate interruption after the encrypted edit was removed, before
+    // the final marker unlink. A replacement draft must stay untouched.
+    let tx = json_file(&marker)["tx"].as_str().unwrap().to_owned();
+    f.vault.remove(&format!("{home}-{tx}-library")).unwrap();
+    f.vault.put(&slot, b"newer").unwrap();
+    assert_eq!(
+        e.recover_with_commit(&f.home, client, CLOSED).unwrap(),
+        (Slot::Official, false)
+    );
+    assert!(!marker.exists());
+    assert!(e
+        .list_provider_profiles(&f.home, client)
+        .unwrap()
+        .is_empty());
+    assert_eq!(f.vault.get(&slot).unwrap().unwrap().as_slice(), b"newer");
+}
+
+#[test]
+fn absent_or_replaced_draft_needs_no_editor_lock_on_replay() {
+    for replacement in [None, Some("new")] {
+        let temp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(temp.path());
+        f.initialize();
+        let e = f.engine();
+        let client = Client::Codex;
+        let id = switch_with_entry(&e, &f.home, client, &profile());
+        select_on(&e, &f.home, client, official());
+        let home = e.portal_home_id(&f.home, client).unwrap();
+        let slot = format!("portal-verification-{}-pending", "3".repeat(64));
+        let draft = |id: &str| {
+            serde_json::to_vec(&serde_json::json!({"home":home, "id":id, "generation":"same"}))
+                .unwrap()
+        };
+        let edit = f.shared.base_dir().join("portal-edit-codex.lock");
+        fs::write(&edit, b"").unwrap();
+        let original = draft("first");
+        f.vault.put(&slot, &original).unwrap();
+        f.vault.1.lock().unwrap().fail_publish = true;
+        assert!(e
+            .delete_provider_with_draft(
+                &f.home,
+                client,
+                &id,
+                Some((&slot, &tx_engine::sha256_hex(&original))),
+                |_| Ok(())
+            )
+            .is_err());
+        fs::remove_file(&edit).unwrap();
+        if let Some(id) = replacement {
+            f.vault.put(&slot, &draft(id)).unwrap();
+        } else {
+            f.vault.remove(&slot).unwrap();
+        }
+        assert_eq!(
+            e.recover_with_commit(&f.home, client, CLOSED).unwrap(),
+            (Slot::Official, false)
+        );
+        assert!(!edit.exists());
+        assert_eq!(
+            f.vault.get(&slot).unwrap().map(|b| b.as_slice().to_vec()),
+            replacement.map(draft)
+        );
+    }
+}
+
+#[test]
+fn older_deletion_without_a_draft_receipt_never_claims_an_unrelated_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let e = f.engine();
+    let client = Client::Codex;
+    let id = switch_with_entry(&e, &f.home, client, &profile());
+    select_on(&e, &f.home, client, official());
+    let slot = format!("portal-verification-{}-pending", "2".repeat(64));
+    let home = e.portal_home_id(&f.home, client).unwrap();
+    let draft =
+        serde_json::to_vec(&serde_json::json!({"home":home,"generation":"new","key":"synthetic"}))
+            .unwrap();
+    f.vault.1.lock().unwrap().fail_publish = true;
+    assert!(e.delete_provider_profile(&f.home, client, &id).is_err());
+    f.vault.put(&slot, &draft).unwrap();
+    e.recover(&f.home, client, CLOSED).unwrap();
+    assert_eq!(f.vault.get(&slot).unwrap().unwrap().as_slice(), draft);
+}
+
+#[test]
 fn interrupted_library_delete_replays_the_decision_before_retiring_the_credential() {
     let client = Client::Antigravity;
     for during_publish in [false, true] {

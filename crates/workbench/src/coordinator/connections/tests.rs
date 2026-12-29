@@ -574,6 +574,102 @@ fn handoff_refuses_profile_mutations_but_leaves_read_only_access() {
 }
 
 #[test]
+fn interrupted_delete_retires_the_original_draft_without_recovering_a_switch() {
+    #[derive(Default)]
+    struct Interrupted {
+        data: MemoryVault,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl CredentialVault for Interrupted {
+        fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+            self.data.get(id)
+        }
+        fn put(&self, id: &str, value: &[u8]) -> Result<(), ConnectionError> {
+            if id.ends_with("-provider-library")
+                && self.fail.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(ConnectionError::VaultFull);
+            }
+            self.data.put(id, value)
+        }
+        fn remove(&self, id: &str) -> Result<(), ConnectionError> {
+            self.data.remove(id)
+        }
+    }
+    let f = Fixture::new();
+    let c = &f.coordinator;
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let vault = Interrupted::default();
+    let profile = serde_json::from_value(serde_json::json!({
+        "base_url":"https://gateway.example", "model":"fixture"
+    }))
+    .unwrap();
+    let client = Client::Codex;
+    let engine = c.connection_engine(&policy, &vault);
+    let id = engine
+        .save_provider_with_entry(
+            &f.home,
+            client,
+            &profile,
+            "test-provider-fixture",
+            Some(connections::ProfileEntry {
+                id: None,
+                name: Some("fixture"),
+            }),
+        )
+        .unwrap()
+        .saved_profile_id
+        .unwrap();
+    let home = engine.portal_home_id(&f.home, client).unwrap();
+    let check = "local-only";
+    let key = format!(
+        "{}-pending",
+        crate::coordinator::portal_verification_slot(&c.flavor_id, "codex", check)
+    );
+    let state = c
+        .shared_state
+        .install_dir_for(&f.home)
+        .unwrap()
+        .1
+        .join("connection-codex");
+    let active: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("current.json")).unwrap()).unwrap();
+    let draft = serde_json::to_vec(&serde_json::json!({
+       "home":home, "generation":active["provider"], "id":tx_engine::sha256_hex(b"original"), "key":"fixture-draft"
+    })).unwrap();
+    fs::write(
+        c.shared_state.base_dir().join("portal-edit-codex.lock"),
+        b"",
+    )
+    .unwrap();
+    vault.put(&key, &draft).unwrap();
+    let captured = c
+        .portal_draft_before_switch(client, check, &policy, &vault)
+        .unwrap()
+        .unwrap();
+    vault.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(c
+        .delete_connection_profile_with_draft(client, &id, &policy, &vault, Some(&captured))
+        .is_err());
+    drop(captured);
+    assert!(state.join("library-publish.json").exists());
+    assert!(!state.join("pending.json").exists());
+    assert_eq!(
+        c.recover_connection_with_commit(client, &policy, &vault, &Snapshot(vec![]))
+            .unwrap(),
+        (Slot::Official, false)
+    );
+    assert!(engine
+        .list_provider_profiles(&f.home, client)
+        .unwrap()
+        .is_empty());
+    assert!(vault.get(&key).unwrap().is_none());
+}
+
+#[test]
 fn pending_portal_draft_protects_the_window_after_a_switch_until_retirement() {
     let fixture = Fixture::new();
     let c = &fixture.coordinator;

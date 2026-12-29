@@ -2204,17 +2204,18 @@ pub fn delete_connection_profile(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<()> {
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
-    switch_and_retire_draft(client, &state, &connections, || {
-        state
-            .coordinator
-            .delete_connection_profile(
-                client,
-                &profile_id,
-                &connections.flavor.endpoint_policy(),
-                connections.vault.as_ref(),
-            )
-            .map(|retire| ((), retire))
-    })
+    let draft = capture_portal_draft(client, &state, &connections)?;
+    state
+        .coordinator
+        .delete_connection_profile_with_draft(
+            client,
+            &profile_id,
+            &connections.flavor.endpoint_policy(),
+            connections.vault.as_ref(),
+            draft.as_ref(),
+        )
+        .map(|_| ())
+        .map_err(public_error)
 }
 
 fn profile_choice(request: &ConnectionRequest) -> workbench::ProfileChoice<'_> {
@@ -2591,12 +2592,11 @@ pub async fn verify_connection_preview(
     .map_err(Into::into)
 }
 
-fn switch_and_retire_draft<T>(
+fn capture_portal_draft<'a>(
     client: ConnectionClient,
-    state: &AppState,
+    state: &'a AppState,
     services: &ConnectionIpcState,
-    apply: impl FnOnce() -> Result<(T, bool), WorkbenchError>,
-) -> IpcResult<T> {
+) -> IpcResult<Option<workbench::coordinator::PortalDraft<'a>>> {
     let desktop = match client {
         ConnectionClient::Codex => Some(PortalClient::Codex),
         ConnectionClient::ClaudeDesktop => Some(PortalClient::Claude),
@@ -2604,27 +2604,38 @@ fn switch_and_retire_draft<T>(
         ConnectionClient::ClaudeCode => None,
     };
     let vault = services.vault.as_ref();
-    let draft = if cfg!(windows)
-        && desktop.is_some_and(|app| portal::enabled_portal(&services.flavor, app).is_some())
-    {
-        let policy = &services.account.policy;
-        let balance = policy.balance.as_ref().map(|b| b.endpoint.url.as_str());
-        let check = workbench::coordinator::portal_draft_endpoint(
-            balance,
-            policy.validation.as_ref().map(|v| v.url.as_str()),
-        );
-        state.coordinator.portal_draft_before_switch(
-            client,
-            check,
-            &services.flavor.endpoint_policy(),
-            vault,
-        )?
-    } else {
-        None
-    };
+    Ok(
+        if cfg!(windows)
+            && desktop.is_some_and(|app| portal::enabled_portal(&services.flavor, app).is_some())
+        {
+            let policy = &services.account.policy;
+            let balance = policy.balance.as_ref().map(|b| b.endpoint.url.as_str());
+            let check = workbench::coordinator::portal_draft_endpoint(
+                balance,
+                policy.validation.as_ref().map(|v| v.url.as_str()),
+            );
+            state.coordinator.portal_draft_before_switch(
+                client,
+                check,
+                &services.flavor.endpoint_policy(),
+                vault,
+            )?
+        } else {
+            None
+        },
+    )
+}
+
+fn switch_and_retire_draft<T>(
+    client: ConnectionClient,
+    state: &AppState,
+    services: &ConnectionIpcState,
+    apply: impl FnOnce() -> Result<(T, bool), WorkbenchError>,
+) -> IpcResult<T> {
+    let draft = capture_portal_draft(client, state, services)?;
     let (slot, committed) = apply().map_err(public_error)?;
     if let Some(pending) = draft.filter(|_| committed) {
-        pending.retire(vault).map_err(|_| {
+        pending.retire(services.vault.as_ref()).map_err(|_| {
             WorkbenchError::precondition(
                 "线路已切换，旧门户草稿尚未清除。请在客户端检查并丢弃旧草稿。",
             )

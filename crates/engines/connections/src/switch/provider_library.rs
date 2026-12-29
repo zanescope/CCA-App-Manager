@@ -140,6 +140,80 @@ struct Retired {
     staged: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     desktop: Option<profiles::DesktopRetirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<DraftRetirement>,
+}
+
+// Only the encrypted, transaction-owned library edit carries this identity.
+// Never include draft bytes, their digest or the slot in the public cursor.
+#[derive(Serialize, Deserialize)]
+struct DraftRetirement {
+    slot: String,
+    digest: String,
+}
+
+impl DraftRetirement {
+    fn retire(&self, engine: &ConnectionEngine<'_>, scope: &Scope) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Owner {
+            home: String,
+        }
+        let app = match scope.client {
+            Client::Codex => "codex",
+            Client::ClaudeDesktop => "claude",
+            Client::Antigravity => "antigravity",
+            Client::ClaudeCode => return Err(Error::Invalid),
+        };
+        if !self
+            .slot
+            .strip_prefix("portal-verification-")
+            .and_then(|v| v.strip_suffix("-pending"))
+            .is_some_and(tx_engine::is_sha256_hex)
+            || !tx_engine::is_sha256_hex(&self.digest)
+        {
+            return Err(Error::Invalid);
+        }
+        // An already discarded or replaced draft needs no editor lock. A
+        // matching read is only a hint, checked again under the editor lock.
+        let still_current = || -> Result<bool> {
+            let Some(raw) = engine.vault.get(&self.slot)? else {
+                return Ok(false);
+            };
+            // Compare the whole draft, including its random ID, generation
+            // and any fields written by older builds without a draft ID.
+            if tx_engine::sha256_hex(raw.as_slice()) != self.digest {
+                return Ok(false);
+            }
+            if decode::<Owner>(raw.as_slice())?.home != scope.id {
+                return Err(Error::Conflict);
+            }
+            Ok(true)
+        };
+        if !still_current()? {
+            return Ok(());
+        }
+        // The native editor can hold this lock while checking the home.
+        // Never wait in the opposite order. Leave the edit replayable.
+        let path = engine
+            .shared
+            .base_dir()
+            .join(format!("portal-edit-{app}.lock"));
+        let guard = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(tx_engine::checked_path(&path)?)?;
+        guard.try_lock().map_err(|_| Error::Busy)?;
+        if !still_current()? {
+            return Ok(());
+        }
+        engine.vault.remove(&self.slot)?;
+        if engine.vault.get(&self.slot)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -953,7 +1027,7 @@ impl<'a> ConnectionEngine<'a> {
         edit: Option<LibraryEdit>,
     ) -> Result<()> {
         let Some(edit) = edit else { return Ok(()) };
-        if before == after {
+        if before == after && edit.retire.is_none() {
             return self.publish_library(scope, &edit);
         }
         let marker = Publication {
@@ -964,6 +1038,11 @@ impl<'a> ConnectionEngine<'a> {
         };
         tx_engine::write_atomic_json(&scope.publication_path(), &marker, tx)?;
         self.put_verified(scope, tx, "library", &edit)?;
+        if before == after {
+            // For a detached or import-only row the library itself is the
+            // commit point. Preparing the edit alone cannot authorize cleanup.
+            self.publish_library(scope, &edit)?;
+        }
         Ok(())
     }
 
@@ -983,7 +1062,24 @@ impl<'a> ConnectionEngine<'a> {
                 && active.provider.as_ref() == Some(&marker.tx))
         {
             if !marker.published {
-                let edit: LibraryEdit = scope.secret(self.vault, &marker.tx, "library")?;
+                let edit: LibraryEdit = if marker.before == marker.after {
+                    let Some(bytes) = self.vault.get(&key)? else {
+                        // Interrupted before the protected edit was written.
+                        return unlink(&scope.publication_path());
+                    };
+                    let edit: LibraryEdit = decode(bytes.as_slice())?;
+                    let current = self.library_digest(scope)?;
+                    if current == edit.previous {
+                        self.vault.remove(&key)?;
+                        return unlink(&scope.publication_path());
+                    }
+                    if current != Some(digest(&edit.library)?) {
+                        return Err(Error::Conflict);
+                    }
+                    edit
+                } else {
+                    scope.secret(self.vault, &marker.tx, "library")?
+                };
                 if let Some(removal) = edit.retire.as_ref().and_then(|old| old.desktop.as_ref()) {
                     if scope.client != Client::ClaudeDesktop
                         || active.slot != Slot::Official
@@ -1012,6 +1108,9 @@ impl<'a> ConnectionEngine<'a> {
                                 self.vault.remove(&scope.key(&old, "extended-origin")?)?;
                             }
                         }
+                    }
+                    if let Some(draft) = retired.draft {
+                        draft.retire(self, scope)?;
                     }
                 }
                 marker.published = true;
@@ -1062,6 +1161,19 @@ impl<'a> ConnectionEngine<'a> {
         home: &Path,
         client: Client,
         id: &str,
+        clear: impl FnOnce(Slot) -> Result<()>,
+    ) -> Result<bool> {
+        self.delete_provider_with_draft(home, client, id, None, clear)
+    }
+
+    /// The native coordinator provides the pending slot and its exact
+    /// pre-operation identity. Neither field is accepted from IPC input.
+    pub fn delete_provider_with_draft(
+        &self,
+        home: &Path,
+        client: Client,
+        id: &str,
+        draft: Option<(&str, &str)>,
         clear: impl FnOnce(Slot) -> Result<()>,
     ) -> Result<bool> {
         tx_engine::validate_id(id)?;
@@ -1156,11 +1268,19 @@ impl<'a> ConnectionEngine<'a> {
         let retire_draft = library.entries.is_empty()
             || detached
             || active.staged_provider != target.staged_provider;
+        let draft = draft
+            .filter(|_| retire_draft)
+            .map(|(slot, digest)| DraftRetirement {
+                slot: slot.to_owned(),
+                digest: digest.to_owned(),
+            });
+        let publish = active != target || draft.is_some();
         let edit = LibraryEdit {
             id: id.to_owned(),
             previous,
             library,
-            retire: (active != target).then(|| Retired {
+            retire: publish.then(|| Retired {
+                draft,
                 desktop,
                 provider: active
                     .provider
@@ -1177,6 +1297,8 @@ impl<'a> ConnectionEngine<'a> {
         self.stage_library(&scope, &tx, &active, &target, Some(edit))?;
         if active != target {
             tx_engine::write_atomic_json(&scope.dir.join("current.json"), &target, &tx)?;
+        }
+        if publish {
             self.settle_library(&scope, None)?;
         }
         Ok(retire_draft)

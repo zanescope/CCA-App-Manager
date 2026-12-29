@@ -51,6 +51,10 @@ fn edit_guard(path: &Path) -> Result<Option<File>, WorkbenchError> {
 }
 
 impl<'a> PortalDraft<'a> {
+    pub(super) fn deletion_binding(&self) -> (&str, &str) {
+        (&self.slot, &self.digest)
+    }
+
     fn capture(
         tracker: &'a crate::operation_guard::OperationStateTracker,
         path: &Path,
