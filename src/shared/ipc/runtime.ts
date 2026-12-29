@@ -82,14 +82,14 @@ export async function launchManagerInstaller(fileName: string, expectedSha256: s
 }
 
 export async function openManagerReleaseUrl(url?: string | null): Promise<void> {
-  const target = url?.trim() || MANAGER_RELEASES_URL;
   if (!isTauriRuntime()) {
-    if (typeof window !== "undefined") {
+    const target = url?.trim();
+    if (typeof window !== "undefined" && target) {
       window.open(target, "_blank", "noopener,noreferrer");
     }
     return;
   }
-  await invokeCommand("open_manager_release_url", { url: target });
+  await invokeCommand("open_manager_release_url", { url: url ?? null });
 }
 
 export async function openBrandSupportLink(id: string): Promise<void> {

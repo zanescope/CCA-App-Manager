@@ -78,7 +78,7 @@ async function renderUpdates(options = {}) {
     latestManagerUpdate = useManagerUpdate({
       activeSource: signedSource, autoRoute: true, allSources, privacyMode: false, onStatus, ...options,
     });
-    return <FlavorProvider><VersionManagementPage privacyMode={false}
+    return <FlavorProvider><VersionManagementPage privacyMode={options.privacyMode ?? false}
       lifecycle={{ allDownloadSources: allSources, activeDownloadSource: signedSource }}
       managerUpdate={latestManagerUpdate} /></FlavorProvider>;
   }
@@ -91,6 +91,26 @@ const release = {
   asset: { fileName: "CCA-App-Manager_x64.AppImage", downloadUrl: "https://example.org/app.AppImage",
     sizeBytes: 64, sha256: "a".repeat(64) },
 };
+
+test("release page IPC leaves an absent address to the native channel policy", async () => {
+  const { openManagerReleaseUrl } = await import("../../src/shared/ipc/runtime");
+  const invoke = vi.fn().mockResolvedValue(null);
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  try {
+    await openManagerReleaseUrl();
+    await openManagerReleaseUrl(null);
+    await openManagerReleaseUrl("");
+    await openManagerReleaseUrl("https://updates.example/releases");
+    expect(invoke.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ["open_manager_release_url", { url: null }],
+      ["open_manager_release_url", { url: null }],
+      ["open_manager_release_url", { url: "" }],
+      ["open_manager_release_url", { url: "https://updates.example/releases" }],
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 test("unconfigured custom flavor cannot silently check or open the upstream channel", async () => {
   localStorage.setItem("cca.ui.managerAutoCheck.v1", "true");
@@ -124,6 +144,24 @@ test("a delayed dedicated channel honors the stored opt-in exactly once", async 
   await act(async () => root.render(<Harness channel={channel} />));
   await act(async () => root.render(<Harness channel={channel} />));
   expect(ipc.checkManagerUpdate).toHaveBeenCalledExactlyOnceWith(channel, null);
+});
+
+test("update privacy masks release details and installer names before and after download", async () => {
+  const report = {
+    ...release, releaseName:"更新 https://private-name.example/releases",
+    releaseNotes:"说明 /Users/private-notes/build/details",
+    asset: { ...release.asset, fileName:"private-asset.AppImage" },
+  };
+  ipc.checkManagerUpdate.mockResolvedValue(report);
+  ipc.downloadManagerUpdate.mockResolvedValue({ ...report.asset, fileName:"private-file.AppImage" });
+  await renderUpdates({ privacyMode:true });
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  expect(container.textContent).toContain("说明");
+  expect(container.textContent).toContain("1.2.0");
+  expect(container.innerHTML).not.toMatch(/private-asset|private-name|private-notes/);
+  await act(async () => latestManagerUpdate.downloadUpdate());
+  expect(container.textContent).toContain("已校验");
+  expect(container.innerHTML).not.toMatch(/private-file|private-asset|private-name|private-notes/);
 });
 
 test("an expired execution ticket removes the stale launch action", async () => {

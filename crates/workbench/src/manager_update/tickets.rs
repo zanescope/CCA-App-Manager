@@ -36,6 +36,8 @@ impl Ticket {
 struct State {
     generation: u64,
     ticket: Option<Ticket>,
+    // Pages remain available even if a release has no installer for this ABI.
+    page: Option<(String, String, Instant)>,
 }
 
 #[derive(Default)]
@@ -50,6 +52,7 @@ impl UpdateTickets {
         let mut state = self.lock()?;
         state.generation = state.generation.checked_add(1).ok_or_else(stale)?;
         state.ticket = None;
+        state.page = None;
         Ok(state.generation)
     }
 
@@ -77,6 +80,11 @@ impl UpdateTickets {
                 "当前构建不能使用默认仓库的管理器安装包。",
             ));
         }
+        state.page = Some((
+            flavor.to_owned(),
+            report.release_url.clone(),
+            Instant::now(),
+        ));
         state.ticket = report
             .asset
             .as_ref()
@@ -92,6 +100,15 @@ impl UpdateTickets {
                 lease: None,
             });
         Ok(())
+    }
+
+    pub(super) fn release_page(&self, flavor: &str) -> Result<Option<String>, WorkbenchError> {
+        Ok(self
+            .lock()?
+            .page
+            .as_ref()
+            .filter(|(owner, _, when)| owner == flavor && when.elapsed() < TICKET_TTL)
+            .map(|(_, url, _)| url.clone()))
     }
 
     pub(super) fn download(

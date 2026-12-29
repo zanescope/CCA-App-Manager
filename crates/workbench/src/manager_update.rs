@@ -493,11 +493,37 @@ fn fallback_release(
     })
 }
 
+fn is_upstream_manager_page(page: &Url) -> bool {
+    let target = page.path().to_ascii_lowercase();
+    let path = target.trim_end_matches('/');
+    match page.host_str().map(|name| name.trim_end_matches('.')) {
+        Some("github.com" | "www.github.com") => {
+            let repository = DEFAULT_MANAGER_RELEASE_PAGE_URL
+                .strip_prefix("https://github.com")
+                .unwrap()
+                .trim_end_matches("/releases")
+                .to_ascii_lowercase();
+            path == repository
+                || path.starts_with(&format!("{repository}/"))
+                || path == format!("{repository}.git")
+        }
+        Some("api.github.com") => {
+            let upstream = DEFAULT_MANAGER_UPDATE_URL
+                .strip_prefix("https://api.github.com")
+                .unwrap()
+                .trim_end_matches("/releases/latest")
+                .to_ascii_lowercase();
+            path == upstream || path.starts_with(&format!("{upstream}/"))
+        }
+        _ => false,
+    }
+}
+
 pub fn validate_manager_release_page_url(raw: Option<&str>) -> Result<Url, WorkbenchError> {
     let target = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_MANAGER_RELEASE_PAGE_URL);
+        .ok_or_else(|| WorkbenchError::precondition("未配置管理器发布页。"))?;
     let parsed =
         Url::parse(target).map_err(|_| WorkbenchError::precondition("发布页地址格式无效。"))?;
     AddressPolicy::PublicHttps
@@ -507,6 +533,35 @@ pub fn validate_manager_release_page_url(raw: Option<&str>) -> Result<Url, Workb
 }
 
 impl OperationCoordinator {
+    pub fn manager_release_page(&self, raw: Option<&str>) -> Result<Url, WorkbenchError> {
+        let is_default = self
+            .flavor_id
+            .eq_ignore_ascii_case(crate::default_flavor_id());
+        let denied = || WorkbenchError::precondition("当前构建没有匹配的发布页，请先检查更新。");
+        let default_page = is_default.then_some(DEFAULT_MANAGER_RELEASE_PAGE_URL);
+        let feed = crate::compatibility_feed::load(self);
+        let configured = feed
+            .manager_url
+            .as_deref()
+            .filter(|_| !feed.invalid_cache && !feed.expired && !feed.pending_assets);
+        let recent = self.manager_updates.release_page(&self.flavor_id)?;
+        let requested = raw
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or(configured)
+            .or(default_page);
+        let page = validate_manager_release_page_url(requested)?;
+        if !is_default && is_upstream_manager_page(&page) {
+            return Err(denied());
+        }
+        let allowed = [default_page, configured, recent.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| validate_manager_release_page_url(Some(value)).ok())
+            .any(|candidate| candidate == page);
+        allowed.then_some(page).ok_or_else(denied)
+    }
+
     pub fn manager_version_info(&self, current_version: &str) -> ManagerVersionInfo {
         let mut info = manager_version_info(current_version);
         info.flavor_id.clone_from(&self.flavor_id);
@@ -1082,6 +1137,51 @@ mod tests {
             crate::audit_store::AuditStore::open(root.join("audit.jsonl")),
             flavor,
         )
+    }
+
+    #[test]
+    fn release_navigation_requires_a_configured_channel_or_a_current_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = coordinator(dir.path(), "custom");
+        let resolve = |url: Option<&str>| coord.manager_release_page(url);
+        let default = coordinator(dir.path(), crate::default_flavor_id());
+        assert_eq!(
+            default.manager_release_page(None).unwrap().as_str(),
+            DEFAULT_MANAGER_RELEASE_PAGE_URL
+        );
+        assert!(default
+            .manager_release_page(Some("https://unrelated.example.org/"))
+            .is_err());
+        assert!(resolve(None).is_err());
+        assert!(resolve(Some(DEFAULT_MANAGER_RELEASE_PAGE_URL)).is_err());
+        assert!(resolve(Some("https://updates.example.invalid/releases")).is_err());
+        let generation = coord.manager_updates.begin_check().unwrap();
+        let mut report = ManagerUpdateCheckReport {
+            current_version: "1".into(),
+            latest_version: "2".into(),
+            has_update: true,
+            platform: crate::installer_trust::manager_platform(),
+            release_url: "https://updates.example.org/releases".into(),
+            release_name: None,
+            published_at: None,
+            release_notes: None,
+            checked_source_url: "https://updates.example.org/channel.json".into(),
+            asset: None,
+        };
+        coord
+            .manager_updates
+            .checked(generation, &coord.flavor_id, &report)
+            .unwrap();
+        assert!(resolve(Some(&report.release_url)).is_ok());
+        assert!(resolve(Some("https://updates.example.org/elsewhere")).is_err());
+        let next = coord.manager_updates.begin_check().unwrap();
+        assert!(resolve(Some(&report.release_url)).is_err());
+        report.release_url = format!("{DEFAULT_MANAGER_RELEASE_PAGE_URL}/tag/v2");
+        coord
+            .manager_updates
+            .checked(next, &coord.flavor_id, &report)
+            .unwrap();
+        assert!(resolve(Some(&report.release_url)).is_err());
     }
 
     #[test]

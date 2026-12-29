@@ -1898,11 +1898,14 @@ pub fn launch_manager_installer<R: tauri::Runtime>(
 }
 
 #[tauri::command(async)]
-pub fn open_manager_release_url(
+pub fn open_manager_release_url<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     url: Option<String>,
+    state: State<'_, AppState>,
     desktop: State<'_, PortalDesktop>,
 ) -> IpcResult<()> {
-    let parsed = workbench::validate_manager_release_page_url(url.as_deref())?;
+    require_import_window(&webview)?;
+    let parsed = state.coordinator.manager_release_page(url.as_deref())?;
     desktop.open_website(&parsed)
 }
 
@@ -2202,12 +2205,15 @@ pub fn delete_connection_profile(
 ) -> IpcResult<()> {
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
     switch_and_retire_draft(client, &state, &connections, || {
-        state.coordinator.delete_connection_profile(
-            client,
-            &profile_id,
-            &connections.flavor.endpoint_policy(),
-            connections.vault.as_ref(),
-        ).map(|retire| ((), retire))
+        state
+            .coordinator
+            .delete_connection_profile(
+                client,
+                &profile_id,
+                &connections.flavor.endpoint_policy(),
+                connections.vault.as_ref(),
+            )
+            .map(|retire| ((), retire))
     })
 }
 

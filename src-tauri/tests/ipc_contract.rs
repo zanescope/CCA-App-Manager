@@ -309,6 +309,11 @@ fn legacy_names_required_keys_and_omitted_options_dispatch_through_tauri() {
         .unwrap();
     let attempts = [
         (
+            "open_manager_release_url",
+            json!({"url":"https://unreviewed.example.org/releases"}),
+            None,
+        ),
+        (
             "review_linux_process_exit",
             json!({"app":"codex","installRoot":temp.path(),"ticket":"expired"}),
             None,
