@@ -638,7 +638,14 @@ pub fn build_uninstall_plan(
         }
         return Ok(pending_plan);
     }
-    current_uninstall_plan(shared, record, selection, cache_paths, user_data_paths)
+    current_uninstall_plan(
+        shared,
+        record,
+        selection,
+        cache_paths,
+        user_data_paths,
+        None,
+    )
 }
 
 const PROVENANCE: &str = "store-provenance.json";
@@ -657,6 +664,7 @@ fn current_uninstall_plan(
     selection: &UninstallSelection,
     cache_paths: &[PathBuf],
     user_data_paths: &[PathBuf],
+    native_replay: Option<&UninstallPlan>,
 ) -> Result<UninstallPlan> {
     let mut items = Vec::new();
 
@@ -712,7 +720,25 @@ fn current_uninstall_plan(
 
     // L2: Tool state (BackupSet & completed tx history under shared state)
     let (_, state_dir) = shared.install_dir_for(&record.install_root)?;
-    for (path, description) in l2_targets(shared, &state_dir) {
+    let [backups, archive, provenance] = l2_targets(shared, &state_dir);
+    let hot = shared.tx_dir_for(&state_dir);
+    // Only an already validated, interrupted native handoff naming tx can
+    // predate the archive layout. Rebuild its original inventory from disk
+    // so the normal digest and size checks still cover every reviewed path.
+    let mut targets = vec![backups];
+    if native_replay.is_some_and(|plan| {
+        plan.items
+            .iter()
+            .any(|item| item.tier == UninstallTier::L2ToolState && item.path == hot)
+    }) {
+        let hot = tx_engine::checked_path(&hot)?;
+        if hot.is_dir() && fs::read_dir(&hot)?.next().transpose()?.is_some() {
+            targets.push((hot, archive.1));
+        }
+    } else {
+        targets.extend([archive, provenance]);
+    }
+    for (path, description) in targets {
         if path.try_exists()? {
             items.push(UninstallPlanItem {
                 tier: UninstallTier::L2ToolState,
@@ -967,6 +993,142 @@ fn acquire_uninstall_locks(
         .position(|lock| lock.root_id() == target)
         .ok_or_else(|| InstallerError::UnsafePath("卸载目录在加锁期间发生变化。".into()))?;
     Ok((guards.remove(index), guards))
+}
+
+#[test]
+fn native_handoff_rechecks_the_original_l2_layout_without_expanding_it() {
+    use crate::manifest::{CatalogAppKind, ManifestProvenance};
+
+    struct Departed;
+    impl NativeInstallerDriver for Departed {
+        fn query_installed_version(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn run_installer(&self, _: &Path, _: &str, _: &str) -> Result<NativeExecOutcome> {
+            panic!("recovery cannot launch an installer")
+        }
+        fn run_uninstaller(&self, _: &str) -> Result<NativeExecOutcome> {
+            panic!("recovery cannot relaunch an uninstaller")
+        }
+    }
+    impl AuditSink for Departed {
+        fn append_idempotent(&self, row: AuditRecord) -> std::result::Result<(), String> {
+            assert_eq!(row.action, "app-uninstall");
+            Ok(())
+        }
+    }
+
+    for (legacy, remove) in [(false, true), (true, true), (true, false)] {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(tx_engine::next_tx_id("handoff-l2"));
+        let shared = SharedStateRoot::with_base_dir(root.clone());
+        let record = ManagedInstallRecord {
+            install_id: "demo-native".into(),
+            app_id: "demo".into(),
+            kind: CatalogAppKind::Desktop,
+            scope: "user".into(),
+            install_method: InstallerKind::NativeInstaller,
+            version: "1.0".into(),
+            artifact_sha256: sha256_hex(b"fixture"),
+            install_root: crate::native_installer::product_lock_anchor(&shared, "demo"),
+            binary_path: None,
+            system_product_id: Some("demo".into()),
+            owned_shortcuts: vec![],
+            owned_path_entries: vec![],
+            provenance: ManifestProvenance::UserSuppliedLocal {
+                source_path: root.join("source"),
+                manifest_sha256: sha256_hex(b"fixture"),
+            },
+            installed_at: "initial".into(),
+            updated_at: "initial".into(),
+        };
+        crate::records::upsert_managed_install(&shared, record.clone()).unwrap();
+        let selection = UninstallSelection {
+            include_l2_tool_state: remove,
+            ..Default::default()
+        };
+        let preview = || build_uninstall_plan(&shared, &record, &selection, &[], &[]).unwrap();
+        let (_, state) = shared.install_dir_for(&record.install_root).unwrap();
+        let hot = shared.tx_dir_for(&state);
+        fs::create_dir_all(&hot).unwrap();
+        fs::write(hot.join("prior"), b"old").unwrap();
+        let mut plan = preview();
+        if legacy {
+            // 46fd782 included the nonempty tx directory even when L2 was unchecked.
+            plan.items.push(UninstallPlanItem {
+                tier: UninstallTier::L2ToolState,
+                path: hot.clone(),
+                description: "已完成的历史事务日志目录".into(),
+                bytes: 3,
+                will_remove: remove,
+            });
+            if remove {
+                plan.total_remove_bytes += 3;
+            }
+            plan.plan_digest = compute_plan_digest(&plan).unwrap();
+        }
+        let journal = UninstallTxJournal {
+            schema_version: 1,
+            tx_id: "review".into(),
+            install_id: record.install_id.clone(),
+            app_id: record.app_id.clone(),
+            version: record.version.clone(),
+            install_root: record.install_root.clone(),
+            artifact_sha256: record.artifact_sha256.clone(),
+            plan_digest: plan.plan_digest.clone(),
+            selection: selection.clone(),
+            items_to_delete: removal_paths(&plan),
+            original_plan: plan,
+            preserved_user_data: vec![],
+            owned_path_entries: vec![],
+            native_handoff: Some(sha256_hex(&serde_json::to_vec(&record).unwrap())),
+            removed_paths: vec![],
+            removed_path_entries: vec![],
+            files_deleted: false,
+            path_cleaned: false,
+            audit_committed: false,
+            post_hook_completed: false,
+        };
+        let marker = state.join("uninstall-tx.json");
+        journal.persist_pending(&marker).unwrap();
+        let archive = state.join("tx-archive");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("history"), b"settled").unwrap();
+        fs::write(state.join(PROVENANCE), b"proof").unwrap();
+        let reviewed = preview();
+        assert!(reviewed.resuming_interrupted_tx);
+        let resume = |plan| {
+            execute_uninstall_plan(
+                &shared,
+                plan,
+                &selection,
+                None,
+                Some(&Departed),
+                "resume",
+                "fixture",
+                &Departed,
+            )
+        };
+        if legacy {
+            if remove {
+                fs::write(hot.join("prior"), b"changed length").unwrap();
+                assert!(resume(&reviewed).is_err());
+                assert!(marker.is_file() && hot.is_dir());
+            }
+            resume(&preview()).unwrap();
+            assert!(!marker.exists());
+            assert_eq!(hot.exists(), !remove);
+        } else {
+            // A new handoff must not accept a changed L2 inventory.
+            assert!(resume(&reviewed).is_err());
+            assert!(marker.is_file() && hot.is_dir());
+        }
+        assert_eq!(fs::read(archive.join("history")).unwrap(), b"settled");
+        assert_eq!(fs::read(state.join(PROVENANCE)).unwrap(), b"proof");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
@@ -1301,6 +1463,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
                         selection,
                         &paths(UninstallTier::L3CachesAndTemps),
                         &paths(UninstallTier::L4UserDataAndChats),
+                        Some(&existing.original_plan),
                     )?;
                     compare_uninstall_preview(plan, &live, selection)?;
                 }
