@@ -399,6 +399,7 @@ pub(crate) fn inspect_config_health_with_preloaded_tail(
                     continue;
                 };
                 if dir_name.starts_with('.')
+                    || dir_name.starts_with("compatibility-")
                     || matches!(
                         dir_name,
                         "codex-locale"
@@ -410,6 +411,9 @@ pub(crate) fn inspect_config_health_with_preloaded_tail(
                             | "custom-packs"
                             | "deep-clean-recovery"
                             | "downloads"
+                            | "downgrade-snapshots"
+                            | "js-analysis-cache"
+                            | "portal-native"
                             | "flavors"
                             | "import-staging"
                             | "installation-health"
@@ -504,6 +508,10 @@ mod tests {
             "custom-packs",
             "linux-vault",
             "portal-probe-schedule",
+            "downgrade-snapshots",
+            "js-analysis-cache",
+            "portal-native",
+            "compatibility-new-source",
             "scan-cache",
             "client-compatibility",
             "flavors",

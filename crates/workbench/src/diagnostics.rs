@@ -131,8 +131,23 @@ fn sanitize_action_token(action: &str) -> String {
 
 fn sanitize_app_token(app: &str) -> String {
     match app {
-        "codex" | "claude" | "claude-code" | "antigravity" | "i18n-packs" | "verifier"
-        | "system" | "manager" | "catalog" | "connections" | "codex-cli" => app.to_string(),
+        "codex"
+        | "claude"
+        | "claude-code"
+        | "antigravity"
+        | "i18n-packs"
+        | "verifier"
+        | "system"
+        | "manager"
+        | "catalog"
+        | "connections"
+        | "codex-cli"
+        | "codex-desktop"
+        | "claude-desktop"
+        | "antigravity-desktop"
+        | "claude-code-cli"
+        | "claude-code-runtime"
+        | "cca-app-manager" => app.to_string(),
         _ => "other".to_string(),
     }
 }
@@ -639,4 +654,26 @@ fn diagnostics_only_allow_known_ledger_tokens() {
         "claude-portal-install"
     );
     assert_eq!(sanitize_action_token("claude-unknown"), "other");
+}
+
+#[test]
+fn diagnostics_preserve_known_app_and_history_tokens_only() {
+    for app in [
+        "codex-desktop",
+        "claude-desktop",
+        "antigravity-desktop",
+        "claude-code-cli",
+        "claude-code-runtime",
+        "cca-app-manager",
+    ] {
+        assert_eq!(sanitize_app_token(app), app);
+    }
+    for kind in [
+        "resolve-blocked-tx",
+        "codex-live-switch",
+        "codex-history-sync",
+    ] {
+        assert_eq!(sanitize_action_token(kind), kind);
+    }
+    assert_eq!(sanitize_app_token("unknown-client"), "other");
 }
