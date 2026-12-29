@@ -423,7 +423,7 @@ impl RunState {
         let Some(version) = version
             .as_deref()
             .filter(|v| compare_dotted_versions(v, v).is_some())
-            .map(|s| s.trim().strip_prefix(['v', 'V']).unwrap_or(s.trim()))
+            .map(policy::unprefixed)
             .filter(|v| Some(*v) == client.version)
         else {
             status.message = Some("暂时无法核对内部版本，已暂停自动恢复。".into());
@@ -828,7 +828,7 @@ impl RunState {
         }
         let verifier = coord.signature_verifier_for(&target.app);
         let baseline = coord.inspect_baseline(&target, verifier.as_ref())?;
-        if baseline.app_version != version
+        if policy::unprefixed(&baseline.app_version) != version
             || !trusted_for_recovery(&baseline)
             || (legacy_codex && baseline.state != InstallBaselineState::PatchedByCca)
         {

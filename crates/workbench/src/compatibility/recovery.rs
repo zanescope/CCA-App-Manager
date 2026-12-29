@@ -213,7 +213,9 @@ pub(super) fn verify_locked(
         }
         let verifier = coord.signature_verifier_for(&target.app);
         let baseline = coord.inspect_baseline(target, verifier.as_ref())?;
-        if baseline.app_version != expected.version || !reconcile::trusted_for_recovery(&baseline) {
+        if policy::unprefixed(&baseline.app_version) != policy::unprefixed(&expected.version)
+            || !reconcile::trusted_for_recovery(&baseline)
+        {
             return Err(invalid());
         }
         if let Some(authorized) = &expected.approval.handoff {

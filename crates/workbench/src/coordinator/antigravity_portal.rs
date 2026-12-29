@@ -572,6 +572,7 @@ impl OperationCoordinator {
         if languages.is_none() && inspect_antigravity_portal_state(&pure_target.primary_asar)?.1 {
             return Err(crate::compatibility::missing_pack());
         }
+        let retained_language = languages.is_some();
         let layers = languages.map_or_else(|| driver.stock(), Ok)?;
         let mut plan =
             adapter_antigravity::portal_patch::plan_on_view(layers.view(), &config, &sink)?;
@@ -603,7 +604,10 @@ impl OperationCoordinator {
             session.enter_finishing()?;
             self.clear_client_code_cache(&session.target);
         }
-        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(true));
+        self.remember_compatibility(
+            &session.target,
+            crate::compatibility::Change::plugin(true, retained_language),
+        );
         Ok(AntigravityPortalApplyResult {
             tx_id,
             already_up_to_date: unchanged,
@@ -714,7 +718,10 @@ impl OperationCoordinator {
 
         session.enter_finishing()?;
         self.clear_client_code_cache(&session.target);
-        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(false));
+        self.remember_compatibility(
+            &session.target,
+            crate::compatibility::Change::PluginOnly(false),
+        );
         project()?;
         Ok(AntigravityPortalRemoveResult {
             tx_id,

@@ -96,10 +96,13 @@ impl OperationCoordinator {
             ));
         }
         let inputs = probe::Inputs::read(self, &target, &baseline)?;
-        let language = self
-            .active_language(&target, &baseline.app_version)?
-            .map(|(pack, brand)| inputs.probe_localization(&pack, brand))
-            .transpose()?;
+        let language = if baseline.state == PatchedByCca {
+            self.active_language(&target, policy::unprefixed(&baseline.app_version))?
+                .map(|(pack, brand)| inputs.probe_localization(&pack, brand))
+                .transpose()?
+        } else {
+            None
+        };
         inputs.probe_plugin(expected, language.as_ref().map(|(view, _)| view))?;
         Ok(())
     }

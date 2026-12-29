@@ -1561,6 +1561,212 @@ fn healthy_replacement_retries_only_the_unrestored_layer_after_veto_lifts() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn plugin_only_claude_upgrade_does_not_mistake_upstream_changes_for_a_translation() {
+    use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("Claude");
+    let primary = root.join("resources/app.asar");
+    let secondary = root.join("resources/ion-dist.asar");
+    let exe = root.join("Claude.exe");
+    let replace = |version: &str| {
+        let first = AsarFixtureBuilder::new()
+            .with_package_version("claude", version)
+            .add_text(".vite/build/launcher.js", r#"require("./index.pre.js");"#)
+            .add_text(
+                ".vite/build/mainView.js",
+                "const c=require('electron');c.contextBridge.exposeInMainWorld('electronIntl',{});",
+            )
+            .add_text("main.js", format!("const version='{version}';"))
+            .write_to_disk(&primary)
+            .unwrap();
+        let second = AsarFixtureBuilder::new()
+            .add_text("index.html", format!("<p>{version}</p>"))
+            .write_to_disk(&secondary)
+            .unwrap();
+        fs::write(
+            &exe,
+            build_synthetic_electron_exe(&[("app.asar", &first), ("ion-dist.asar", &second)]),
+        )
+        .unwrap();
+    };
+    replace("19.0.1");
+    let guard = PathGuard::empty();
+    guard.allow_root(&root).unwrap();
+    let target = InstallTargetFiles {
+        app: "claude".into(),
+        install_root: root.clone(),
+        primary_asar: primary.clone(),
+        secondary_asar: Some(secondary.clone()),
+        exe_path: Some(exe.clone()),
+        explicit_app_version: None,
+    };
+    guard
+        .register_writable_installation(target.clone())
+        .unwrap();
+    let coord = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("state")),
+        guard,
+        AuditStore::open(base.join("audit.jsonl")),
+        "test",
+    )
+    .with_signature_verifiers(
+        SignatureVerifierRegistry::conservative()
+            .with_verifier_override("claude", Arc::new(Signed)),
+    );
+    let install =
+        || coord.apply_claude_in_process_portal(&primary, "Fixture", None, true, &Processes(false));
+    install().unwrap();
+    replace("20.0.1");
+    let original = asar_core::fixture::snapshot_dir_sha256(&root, false).unwrap();
+    assert_eq!(
+        coord.inspect_baseline(&target, &Signed).unwrap().state,
+        InstallBaselineState::VerifiedUpstreamUpgrade
+    );
+    install().unwrap();
+    assert!(adapter_claude::inspect_claude_portal_installed(&primary).unwrap());
+    let report = coord
+        .remove_claude_in_process_portal(&primary, &Processes(false))
+        .unwrap();
+    assert!(!report.preserved_localization);
+    assert_eq!(
+        asar_core::fixture::snapshot_dir_sha256(&root, false).unwrap(),
+        original
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn same_version_plugin_recovery_keeps_vetoed_language_pending_until_it_is_approved() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let previous = preferences::read::<Intent>(&key).unwrap();
+    f.upgrade("2.38.0");
+    let channel = TestChannel::new(&mut f.coord);
+    f.feed = channel.with_rules(
+        &f.coord,
+        5,
+        serde_json::json!([
+            {"app":"antigravity","localization":false}
+        ]),
+    );
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    let (changed, report) = f.inspect("2.38.0", false);
+    assert!(changed, "{report:?}");
+    assert_eq!(report.plugin, "restored");
+    assert_eq!(report.localization, "blocked");
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, false)
+    );
+    assert!(!f.coord.portal_has_language(&f.target, Some("2.38.0")));
+    assert_eq!(
+        preferences::read::<Intent>(&key).unwrap().language,
+        previous.language
+    );
+    assert!(!f.inspect("2.38.0", false).0);
+    f.feed = channel.with_rules(&f.coord, 6, serde_json::json!([]));
+    assert!(f.inspect("2.38.0", false).0);
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true)
+    );
+    assert!(f.coord.portal_has_language(&f.target, Some("2.38.0")));
+    assert!(!f.inspect("2.38.0", false).0);
+}
+
+#[cfg(windows)]
+#[test]
+fn same_version_plugin_on_translated_copy_must_preserve_the_active_language() {
+    let f = Fixture::new();
+    f.localize();
+    let localized = fs::read(&f.target.primary_asar).unwrap();
+    f.install();
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true)
+    );
+    let removed = f
+        .coord
+        .remove_antigravity_in_process_portal(&f.target.primary_asar, &Processes(false))
+        .unwrap();
+    assert!(removed.preserved_localization);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), localized);
+    f.install();
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let saved = preferences::update(&key, |intent: &mut Intent| {
+        intent.language = None;
+        intent.custom_language = Some("2.38.0".into());
+    })
+    .unwrap();
+    let before = fs::read(&f.target.primary_asar).unwrap();
+    let expected = Host(&f.coord)
+        .recovery_plugin(TargetApp::Antigravity, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.coord
+            .preflight_config_plugin(&f.target.primary_asar, expected.expected())
+            .unwrap_err()
+            .message,
+        language::UNAVAILABLE
+    );
+    assert_eq!(
+        f.coord
+            .remove_antigravity_in_process_portal(&f.target.primary_asar, &Processes(false))
+            .unwrap_err()
+            .message,
+        language::UNAVAILABLE
+    );
+    assert_eq!(preferences::read::<Intent>(&key).unwrap(), saved);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn same_version_plugin_on_stock_does_not_activate_an_unavailable_historical_pack() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    f.upgrade("2.38.0");
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    let saved = preferences::update(&key, |intent: &mut Intent| {
+        intent.language = None;
+        intent.custom_language = Some("2.38.0".into());
+    })
+    .unwrap();
+    let expected = Host(&f.coord)
+        .recovery_plugin(TargetApp::Antigravity, None)
+        .unwrap()
+        .unwrap();
+    let stock = fs::read(&f.target.primary_asar).unwrap();
+    f.coord
+        .preflight_config_plugin(&f.target.primary_asar, expected.expected())
+        .unwrap();
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), stock);
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    let (changed, report) = f.inspect("2.38.0", false);
+    assert!(changed, "{report:?}");
+    assert_eq!(report.localization, "deferred");
+    assert_eq!(report.plugin, "restored");
+    assert_eq!(report.message.as_deref(), Some(language::UNAVAILABLE));
+    assert_eq!(preferences::read::<Intent>(&key).unwrap(), saved);
+    assert!(!f.coord.portal_has_language(&f.target, Some("2.38.0")));
+    f.install();
+    f.coord
+        .remove_antigravity_in_process_portal(&f.target.primary_asar, &Processes(false))
+        .unwrap();
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), stock);
+    assert_eq!(
+        preferences::read::<Intent>(&key).unwrap().custom_language,
+        saved.custom_language
+    );
+}
+
 #[tokio::test]
 async fn expired_pending_uses_last_signed_pack_only_with_consent_and_keeps_the_new_veto() {
     let mut f = Fixture::new();
@@ -1696,6 +1902,65 @@ fn probe_cache_changes_with_unpacked_bytes_and_channel_freshness() {
     assert_ne!(first, second);
     f.feed.expired = true;
     assert_ne!(second, inspect(&mut f));
+}
+
+#[test]
+fn prefixed_application_versions_keep_recovery_and_reinstall_authorization_bound() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.upgrade("v2.41.1");
+    let (changed, status) = f.inspect("2.41.1", false);
+    assert!(changed, "{status:?}");
+    assert_eq!(status.localization, "restored");
+    let applied = fs::read(&f.target.primary_asar).unwrap();
+    f.upgrade("v2.41.1");
+    assert!(!f.inspect("2.41.1", false).0);
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    assert!(f.inspect("2.41.1", false).0);
+    assert_eq!(fs::read(&f.target.primary_asar).unwrap(), applied);
+    assert!(!f.inspect("2.41.1", false).0);
+}
+
+#[cfg(windows)]
+#[test]
+fn same_version_language_recovery_does_not_report_an_absent_plugin() {
+    let mut f = Fixture::new();
+    f.localize();
+    f.install();
+    f.upgrade("2.38.0");
+    let channel = TestChannel::new(&mut f.coord);
+    f.feed = channel.with_rules(
+        &f.coord,
+        5,
+        serde_json::json!([
+            {"app":"antigravity","plugin":false}
+        ]),
+    );
+    f.coord.authorize_reinstall_recovery(&f.target).unwrap();
+    let (changed, report) = f.inspect("2.38.0", false);
+    assert!(changed, "{report:?}");
+    assert_eq!(report.plugin, "blocked");
+    assert_eq!(report.localization, "restored");
+    let key = preferences::key(&f.coord, &f.target).unwrap();
+    assert!(preferences::read::<Intent>(&key).unwrap().plugin.is_some());
+    let id = tx_engine::canonical_install_root_id(&f.target.install_root)
+        .unwrap()
+        .1;
+    let path = key
+        .parent()
+        .unwrap()
+        .join("receipts")
+        .join(format!("antigravity-{id}.json"));
+    let receipt =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(receipt()["pluginRevision"], serde_json::Value::Null);
+    f.feed = channel.with_rules(&f.coord, 6, serde_json::json!([]));
+    assert!(f.inspect("2.38.0", false).0);
+    assert_eq!(receipt()["pluginRevision"], 1);
+    assert_eq!(
+        adapter_antigravity::inspect_antigravity_portal_state(&f.target.primary_asar).unwrap(),
+        (true, true)
+    );
 }
 
 #[test]

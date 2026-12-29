@@ -1,7 +1,7 @@
 use super::*;
 use crate::compatibility_feed::CompatibilityRule;
 
-fn unprefixed(raw: &str) -> &str {
+pub(super) fn unprefixed(raw: &str) -> &str {
     raw.trim().strip_prefix(['v', 'V']).unwrap_or(raw.trim())
 }
 

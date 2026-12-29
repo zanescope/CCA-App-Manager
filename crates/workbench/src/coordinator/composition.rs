@@ -274,6 +274,14 @@ impl<'a> ClientDriver<'a> {
         }
     }
 
+    pub(super) fn has_live_archive_edits(&self) -> bool {
+        self.primary.original_sha != self.primary.live_sha
+            || self
+                .secondary
+                .as_ref()
+                .is_some_and(|s| s.original_sha != s.live_sha)
+    }
+
     /// A portal change may only replay a language previously applied to
     /// this physical copy. A custom snapshot is not a built-in fallback.
     pub(super) fn saved_language(
@@ -281,6 +289,11 @@ impl<'a> ClientDriver<'a> {
         coord: &OperationCoordinator,
         sink: &ReplacementSink<'_>,
     ) -> Result<Option<Layers>, WorkbenchError> {
+        // A clean reinstall, including an identical build, has no live
+        // language layer. Only the reviewed language operation may add it.
+        if !self.has_live_archive_edits() {
+            return Ok(None);
+        }
         let version = crate::scan::detect_local_app_version(
             self.target.primary_asar.to_str(),
             self.target.install_root.to_str(),

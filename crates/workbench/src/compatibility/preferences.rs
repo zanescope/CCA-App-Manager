@@ -47,6 +47,12 @@ pub(super) struct Intent {
 }
 
 impl Intent {
+    pub(super) fn forget_language(&mut self) {
+        self.language = None;
+        self.custom_language = None;
+        self.custom_snapshot = None;
+    }
+
     pub(super) fn has_language_on(&self, version: &str) -> bool {
         self.custom_language.as_deref() == Some(version)
             || self

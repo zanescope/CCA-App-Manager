@@ -365,11 +365,22 @@ pub(crate) enum Change {
     ForgetLanguage,
     CustomLanguage(preferences::CustomSnapshot),
     Plugin(bool),
+    // Only the plugin was applied or removed. A pending language remains
+    // part of the desired intent, but is absent from the installed receipt.
+    PluginOnly(bool),
     Combined(Box<Change>, bool),
     Reset,
 }
 
 impl Change {
+    pub(crate) fn plugin(enabled: bool, retained_language: bool) -> Self {
+        if retained_language {
+            Self::Plugin(enabled)
+        } else {
+            Self::PluginOnly(enabled)
+        }
+    }
+
     fn apply(self, intent: &mut Intent, version: &str, manifest: Option<&str>, revision: u32) {
         match self {
             Self::Language {
@@ -393,12 +404,8 @@ impl Change {
                 intent.custom_language = Some(version.into());
                 intent.custom_snapshot = Some(snapshot);
             }
-            Self::ForgetLanguage => {
-                intent.language = None;
-                intent.custom_language = None;
-                intent.custom_snapshot = None;
-            }
-            Self::Plugin(enabled) => {
+            Self::ForgetLanguage => intent.forget_language(),
+            Self::Plugin(enabled) | Self::PluginOnly(enabled) => {
                 intent.plugin = enabled.then(|| Plugin {
                     version: version.into(),
                     revision,
@@ -488,6 +495,11 @@ impl OperationCoordinator {
             .ok()
             .and_then(|path| preferences::read::<Intent>(&path).ok())
         {
+            if version.is_some_and(|v| {
+                intent.has_language_on(v) && language::plugin_only_receipt(self, target, v)
+            }) {
+                return false;
+            }
             if intent
                 .language
                 .as_ref()
@@ -645,12 +657,16 @@ impl OperationCoordinator {
         )
         .unwrap_or_default();
         let feed = compatibility_feed::load(self);
-        let policy = if matches!(change, Change::Plugin(true) | Change::Combined(_, true)) {
+        let plugin_only = matches!(change, Change::PluginOnly(_));
+        let policy = if matches!(
+            change,
+            Change::Plugin(true) | Change::PluginOnly(true) | Change::Combined(_, true)
+        ) {
             Some(Policy::resolve(self, &feed, target, Some(&version))?)
         } else {
             None
         };
-        let intent = preferences::update(&path, |intent: &mut Intent| {
+        let mut intent = preferences::update(&path, |intent: &mut Intent| {
             change.apply(
                 intent,
                 &version,
@@ -658,6 +674,11 @@ impl OperationCoordinator {
                 policy.map_or(1, |p| p.revision),
             );
         })?;
+        // Project only the applied components. Do not clear the on-disk
+        // choice needed for recovery when a veto lifts or a pack is repaired.
+        if plugin_only {
+            intent.forget_language();
+        }
         language::record(self, target, &version, &intent)
     }
 }

@@ -52,7 +52,14 @@ impl Authorization {
         intent: &Intent,
     ) -> Result<Option<Self>, WorkbenchError> {
         let value = preferences::read::<Self>(&receipt(history))?;
-        Ok((value.version == version && value.choices == digest(intent)?).then_some(value))
+        // Existing receipts retain the spelling from the signed archive.
+        // Compare the optional version prefix only here. matches() still
+        // requires the exact approved build, root and original choices.
+        Ok(
+            (policy::unprefixed(&value.version) == policy::unprefixed(version)
+                && value.choices == digest(intent)?)
+            .then_some(value),
+        )
     }
 
     pub(super) fn matches(

@@ -532,7 +532,7 @@ impl OperationCoordinator {
             {
                 self.remember_compatibility(
                     &session.target,
-                    crate::compatibility::Change::Plugin(true),
+                    crate::compatibility::Change::plugin(true, localized),
                 );
                 return Ok(checked.journal);
             }
@@ -577,7 +577,10 @@ impl OperationCoordinator {
         }
         self.remember_compatibility(
             &session.target,
-            crate::compatibility::Change::Plugin(action == CodexAccountSidebarAction::Install),
+            crate::compatibility::Change::plugin(
+                action == CodexAccountSidebarAction::Install,
+                localized,
+            ),
         );
         Ok(result)
     }

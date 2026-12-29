@@ -212,9 +212,15 @@ impl OperationCoordinator {
         let driver = ClientDriver::open(self, &session, sig_verifier.as_ref())?;
         let sink = asar_core::spooled_replacements(scratch.path());
         let languages = driver.saved_language(self, &sink)?;
-        if languages.is_none() && has_coexisting_claude_localization(&lock.backups_dir(), target) {
+        // A signed replacement can legitimately change both archives. Only
+        // compare against a backup when the live generation has CCA edits.
+        if languages.is_none()
+            && driver.has_live_archive_edits()
+            && has_coexisting_claude_localization(&lock.backups_dir(), target)
+        {
             return Err(crate::compatibility::missing_pack());
         }
+        let retained_language = languages.is_some();
         let layers = languages.map_or_else(|| driver.stock(), Ok)?;
         let mut plan = adapter_claude::portal_patch::plan_on_view(layers.view(), &config, &sink)?;
         let archives = driver.plugin(layers, plan.spec)?;
@@ -245,7 +251,10 @@ impl OperationCoordinator {
             session.enter_finishing()?;
             self.clear_client_code_cache(&session.target);
         }
-        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(true));
+        self.remember_compatibility(
+            &session.target,
+            crate::compatibility::Change::plugin(true, retained_language),
+        );
         Ok(ClaudePortalApplyResult {
             tx_id,
             already_up_to_date: unchanged,
@@ -346,7 +355,10 @@ impl OperationCoordinator {
 
         session.enter_finishing()?;
         self.clear_client_code_cache(&session.target);
-        self.remember_compatibility(&session.target, crate::compatibility::Change::Plugin(false));
+        self.remember_compatibility(
+            &session.target,
+            crate::compatibility::Change::PluginOnly(false),
+        );
         Ok(ClaudePortalRemoveResult {
             tx_id,
             preserved_localization: false,

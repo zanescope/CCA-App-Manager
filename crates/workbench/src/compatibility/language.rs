@@ -159,6 +159,9 @@ impl OperationCoordinator {
     ) -> Result<Option<(LocalizationPack, BrandTitleMode)>, WorkbenchError> {
         let app = crate::client_adapter::ClientAdapter::for_install(&target.app)?.kind;
         let intent = preferences::read::<Intent>(&preferences::key(self, target)?)?;
+        if !intent.has_language_on(version) || plugin_only_receipt(self, target, version) {
+            return Ok(None);
+        }
         if let Some(custom) = intent.custom_language.as_deref() {
             if custom != version {
                 return Ok(None);
@@ -205,6 +208,46 @@ fn receipt_path(
     Ok(tx_engine::checked_path(&path)?)
 }
 
+// A same-version replacement can have an old language choice and only a
+// newly restored portal. The receipt may suppress replay of that pending
+// choice exclusively for its own committed backup generation. It cannot
+// authorize a write, replace live-layer guards or stand in for a backup.
+pub(super) fn plugin_only_receipt(
+    coord: &OperationCoordinator,
+    target: &InstallTargetFiles,
+    version: &str,
+) -> bool {
+    let Some(receipt) = receipt_path(coord, target)
+        .and_then(|path| bytes(&path))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<AppliedReceipt>(&raw).ok())
+    else {
+        return false;
+    };
+    if receipt.version != version
+        || receipt.language.is_some()
+        || receipt.custom_sha256.is_some()
+        || receipt.plugin_revision.is_none()
+    {
+        return false;
+    }
+    let Ok((id, state)) = coord.shared_state.install_dir_for(&target.install_root) else {
+        return false;
+    };
+    let backups = coord.shared_state.backups_dir_for(&state);
+    electron_state::load_active_backup(&backups).is_ok_and(|active| {
+        active.is_some_and(|manifest| {
+            !manifest.archived
+                && manifest.app == target.app
+                && receipt.root_id == id
+                && manifest.root_id == id
+                && Some(manifest.backup_id) == receipt.backup_id
+                && !manifest.last_patched_files.is_empty()
+                && manifest.last_patched_files == receipt.file_hashes
+        })
+    })
+}
+
 pub(super) fn record(
     coord: &OperationCoordinator,
     target: &InstallTargetFiles,
@@ -214,7 +257,10 @@ pub(super) fn record(
     let (root_id, state) = coord.shared_state.install_dir_for(&target.install_root)?;
     let backups = coord.shared_state.backups_dir_for(&state);
     let active = electron_state::load_active_backup(&backups)?.filter(|m| {
-        m.root_id == root_id && m.app == target.app && m.app_version == version && !m.archived
+        m.root_id == root_id
+            && m.app == target.app
+            && policy::unprefixed(&m.app_version) == version
+            && !m.archived
     });
     // The WAL finalizer has already committed authoritative hashes for every
     // role, including the framework/plist and signing files of macOS bundles.
@@ -249,6 +295,21 @@ pub(super) fn record(
         .custom_snapshot
         .as_ref()
         .filter(|_| intent.custom_language.as_deref() == Some(version));
+    // A language-only recovery leaves the plugin wish untouched. Do not
+    // turn a matching version number into evidence of installation.
+    let plugin_revision =
+        if let Some(plugin) = intent.plugin.as_ref().filter(|p| p.version == version) {
+            let live = asar_core::open_header(&target.primary_asar)?;
+            let installed = match target.app.as_str() {
+                "codex" => adapter_codex::account_portal::has_account_sidebar_in_parsed(&live)?,
+                "claude" => adapter_claude::portal_patch::inspect_claude_portal_in_archive(&live)?,
+                "antigravity" => adapter_antigravity::portal_patch::has_portal_layer(&live)?,
+                _ => return Err(WorkbenchError::precondition("未知客户端。")),
+            };
+            installed.then_some(plugin.revision)
+        } else {
+            None
+        };
     let receipt = AppliedReceipt {
         root_id,
         version: version.into(),
@@ -262,11 +323,7 @@ pub(super) fn record(
                 .map(|l| l.locale)
         }),
         custom_sha256: snapshot.map(|s| s.sha256.clone()),
-        plugin_revision: intent
-            .plugin
-            .as_ref()
-            .filter(|p| p.version == version)
-            .map(|p| p.revision),
+        plugin_revision,
     };
     let path = receipt_path(coord, target)?;
     if bytes(&path)
