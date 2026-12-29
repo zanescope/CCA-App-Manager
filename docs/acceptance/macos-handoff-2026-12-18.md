@@ -2,17 +2,17 @@
 
 ## 当前验收入口
 
-2026-12-30，候选分支为 `origin/codex/review-0.1.0-7139`。本轮生产代码基线为 `0b055f4`。先记录实际检出的完整提交号。原有 Mac 验收工作区继续保留，建议在仓库根目录用以下命令建立独立目录。
+2026-12-30，候选分支为 `origin/codex/review-0.1.0-7139`。本轮生产代码基线为 `0b055f4`，实包终验和 Q9 修复基线为 `7bed168`。先记录实际检出的完整提交号。原有 Mac 验收工作区继续保留，建议在仓库根目录用以下命令建立独立目录。
 
 ```sh
 git fetch --no-tags origin refs/heads/codex/review-0.1.0-7139
 git worktree add --detach ../CCA-App-Manager-macos-0.1.0 FETCH_HEAD
 cd ../CCA-App-Manager-macos-0.1.0
 git rev-parse HEAD
-git merge-base --is-ancestor 0b055f4 HEAD
+git merge-base --is-ancestor 7bed168 HEAD
 ```
 
-**这是提供给实机验证的源码候选。** 已通过 Windows 前端 942 项、严格类型检查和 12 组 Edge 回归。终态工作区和三端五版本三语言回放仍在核对中。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。历史验收记录不作为 0.1.0 的实机结果。
+**这是提供给实机验证的源码候选。** Windows 和 WSL 的默认与定制配置均通过九道门禁，四个交叉目标共 8 次检查通过。三端五版本三语言的两轮回放各通过 45 组。见[验收记录](terminal-0.1.0.md)和[实包凭据](terminal-0.1.0-fixtures.json)。macOS 实机结果需单独记录。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。历史验收记录不作为 0.1.0 的实机结果。
 
 当前格式为 1，不迁移先前的管理器数据。用独立测试账户或虚拟机的全新状态目录，先保存真实配置和钥匙串。遇到无法解析的资料请保持原样并停止对应的写操作。**非独立虚拟机严禁用临时 HOME 或 CFFIXED_USER_HOME 启动原厂 Claude.app。** 仅使用隔离夹具时无需运行客户端。
 
