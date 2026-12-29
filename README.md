@@ -4,6 +4,8 @@
 
 项目目标是让不熟悉命令行和复杂网络配置的用户，也能通过直观的图形界面完成软件安装、版本更新、界面汉化、接口配置、模型核验与安全卸载。项目基于 Tauri v2、Rust、React 19 与 TypeScript 开发，采用 `AGPL-3.0-only` 协议开源，全部代码与文件改动均可审计。
 
+当前管理器、内置词库与导出的插件版本统一为 `0.1.0`。本地数据采用格式 1。请使用与当前构建匹配的配置和独立测试目录。没有旧管理器数据迁移入口。详见[构建与数据边界](docs/release-notes-v0.1.0.md)。
+
 ## 当前能力与进度
 
 | 功能模块 | 当前状态 |
@@ -95,4 +97,4 @@ CARGO_TARGET_DIR="$PWD/target/linux-release" npm run tauri:build -- --bundles de
 
 本项目为独立开源工具，与 OpenAI、Anthropic、Google 均无任何官方从属或合作关系。公开仓库不存储、也不分发任何第三方商业安装包或客户端专有文件。
 
-[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [待发布变更](docs/release-notes-v1.0.0.md)
+[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [0.1.0 构建说明](docs/release-notes-v0.1.0.md)

@@ -1,4 +1,21 @@
-# macOS 实机交接 · 2026-12-18
+# CCA-App-Manager 0.1.0 macOS 实机交接
+
+## 当前验收入口
+
+2026-12-30，候选分支为 `origin/codex/review-0.1.0-7139`。本轮生产代码基线为 `437af94`。先记录实际检出的完整提交号。原有 Mac 验收工作区继续保留，建议在仓库根目录用以下命令建立独立目录。
+
+```sh
+git fetch --no-tags origin refs/heads/codex/review-0.1.0-7139
+git worktree add --detach ../CCA-App-Manager-macos-0.1.0 FETCH_HEAD
+cd ../CCA-App-Manager-macos-0.1.0
+git rev-parse HEAD
+git merge-base --is-ancestor 437af94 HEAD
+```
+
+**这是提供给实机验证的源码候选。** 已通过 Windows 前端 942 项、严格类型检查和 12 组 Edge 回归。终态工作区和三端五版本三语言回放仍在核对中。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。历史验收记录不作为 0.1.0 的实机结果。
+
+当前格式为 1，不迁移先前的管理器数据。用独立测试账户或虚拟机的全新状态目录，先保存真实配置和钥匙串。遇到无法解析的资料请保持原样并停止对应的写操作。**非独立虚拟机严禁用临时 HOME 或 CFFIXED_USER_HOME 启动原厂 Claude.app。** 仅使用隔离夹具时无需运行客户端。
+
 
 **本机执行范围（2026-12-25 更新）**　按最新要求，仅在当前账户执行不接触钥匙串、个人配置或现有登录态的检查。可用隔离副本、只读应用资源和合成数据。不得借临时 HOME 启动可能访问真实凭据的客户端。原标准账户流程已停用。下文登录、重启、卸载等操作保留为历史记录或完整发布条件。每轮清理测试产物。
 
@@ -38,7 +55,7 @@
 
 此前记录见[三端左下角控件](macos-acceptance-2026-12-20.md#三端左下角控件)和[逐项缺口](macos-acceptance-2026-12-20.md#修复版-9-逐项复核)。Mac 外部插件加载成功不代表窗口内有 Windows 固定控件。无需为找按钮重复装插件。[Q10 回执](macos-acceptance-2026-12-20.md#q10-标准账户结果)已核。修复版 8 首启、复启、最小化和定向冷启取消通过。[Q11](macos-acceptance-2026-12-20.md#q11-清理与服务补验) 补齐两端菜单可见、热预览取消和移除重开观察，清理完毕。后续冷启和跨宿主可见性见 [Q13](macos-acceptance-2026-12-20.md#q13-重启后实测) 和 Q14。
 
-**第一阶段 1.x.x 的 CCA 管理器没有 Apple Developer ID。第二阶段 2.x.x 计划接入 Developer ID Application 签名、公证和装订。** 定制构建也遵循这一计划。第一阶段先验证用户拿到发行包后能否安装、启动、升级和恢复数据。
+**当前候选未做 Apple Developer ID 签名、公证或装订。** 分别验证默认和定制构建能否安装、启动和恢复当前格式的数据。
 
 **交接当日共 29 项实机用例待验。** 截至 2026-12-25，本机范围完成 A2、A3、A4、A5、A6、B1、B5、B6、B7、C5、C6、C7、D2、E1、E2 共 15 项。A2、A6、D2 使用分层证据，仍列出完整窗口观察的限制。当前缺口见[14 项复验条件](macos-acceptance-2026-12-20.md#剩余-14-项的复验条件)。此前记录见[修复版 9 的 19 项复核](macos-acceptance-2026-12-20.md#修复版-9-逐项复核)。[Q8 双账户验收结果](macos-acceptance-2026-12-20.md#q8-双账户验收结果)显示修复版 7 确认后首启、免二次放行复启及三次取消通过。Q8 期间日用三端未加载插件。[R5 修复版 8](macos-acceptance-2026-12-20.md#r5-修复版-8)已补 Mac 外部插件入口和隔离装卸。[Q9 日用账户三端插件结果](macos-acceptance-2026-12-20.md#q9-日用账户三端插件结果)确认 Codex 侧栏、Claude 网关适配插件和 Antigravity App 插件均已加载，测试文件已撤下。
 
@@ -50,7 +67,7 @@
 
 本机只读采样，写入和还原限于隔离副本。R5 已核定 Claude 和 Antigravity App 的 Mac 发布者。Claude 两份通用包均有 Cowork 虚拟化权限，保持拒写。Antigravity 2.42.0 arm64 副本重签后无法通过动态库验证，禁止用旧构建继续汉化。先用修复版 2 还原可信备份，不对 IDE 操作。已有备份保留还原路径。
 
-本页只列在 Mac 上收尾的工作。编号沿用[原始用例 A1–E4](macos-readiness-2026-12-18.md)。原盘点第 2、3 节中的代码现状是修复前快照。交接时使用含本轮工作区文件、词库和测试夹具的同一份源码，记录提交及未提交差异。工作区版本为 `1.0.0`，仅取旧标签 `v0.2.0-rc.16` 会漏掉改动。
+本页只列在 Mac 上收尾的工作。编号沿用[原始用例 A1–E4](macos-readiness-2026-12-18.md)。原盘点第 2、3 节中的代码现状是修复前快照。交接时使用含本轮工作区文件、词库和测试夹具的同一份源码，记录提交及未提交差异。本轮管理器、插件和内置词库均为 `0.1.0`。以本轮源码包的提交号为准。
 
 ## Phase 0 和 Phase 1 回归交接
 
@@ -104,14 +121,23 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 **2026-12-28 待实机验证。** 本轮以 [Phase 2.1 验收记录](phase-2-1-version-governance-2026-12-28.md) 和 [Phase 2 验收记录](phase-2-acceptance-2026-12-28.md) 为增量。上一个 macOS 回执仍是 [Q30](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)，29 项中 15 项本机通过、14 项部分验证。Windows 的测试和 Apple Silicon 交叉编译没有改变该计数。请从以下顺序继续，完成后把实际结果追加到实测记录，保留原 29 项的编号和证明范围。
 
+### 本轮 0.1.0 核对
+
+在独立目录检查源码包与同目录的 SHA-256 清单。记录归档的完整提交号、芯片架构和构建配置。使用格式 1 的 `CCA_FLAVOR_CONFIG`，不再提供历史格式转换。下文原有各轮验收的版本和摘要只用于辨识历史证据。
+
+1. 核对 Cargo、前端、Tauri、插件清单与内嵌侧栏握手版本。核对九份内置词库的版本和清单摘要。保持 MCP 协议版本、应用版本、商店包版本和渠道修订号各自独立。
+2. 在空状态目录创建当前事务、备份和档案。对准备、提交、配置移交与收尾阶段逐一注入中断。确认操作可重复恢复，未知格式和不完整标记被拒，已有数据与明文配置不会被覆盖。不要在个人状态目录测试旧数据。
+3. Q9 只使用已独立核对的本轮导出包。按实际包设置 `CCA_MAC_Q9_CODEX_SHA256`、`CCA_MAC_Q9_CLAUDE_SHA256`、`CCA_MAC_Q9_ANTIGRAVITY_SHA256`。任一缺失或不匹配均停止。核对侧栏市场名称、插件名与缓存路径。保持原有模板校验和用户授权边界。
+4. macOS 真实启动、系统授权与服务菜单必须另行取证。非独立虚拟机禁止用临时 `HOME` 或 `CFFIXED_USER_HOME` 启动原厂 `Claude.app`。
+
 ### 取得本轮源码
 
-本轮从 `7139a02` 继续。先核对[独立复核](independent-review-7139a02.md)和[228 个文件清单](independent-review-7139a02-scope.csv)。比对[签名中断复核](signature-verification-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。未推送。使用本地导出的 `CCA-App-Manager-independent-review-7139a02-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-independent-review-7139a02-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮基于 `7139a02`，已完成版本重置。先阅读[当前构建说明](../release-notes-v0.1.0.md)，再核对[独立复核](independent-review-7139a02.md)和[228 个文件清单](independent-review-7139a02-scope.csv)。比对[签名中断复核](signature-verification-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。已用 Git 检出本轮分支时跳过压缩包接收。离线交接使用本地导出的 `CCA-App-Manager-0.1.0-terminal-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-0.1.0-terminal-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-independent-review-7139a02-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-independent-review-7139a02-macos-source.tar.gz
-cd CCA-App-Manager-independent-review-7139a02
+shasum -a 256 -c CCA-App-Manager-0.1.0-terminal-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-0.1.0-terminal-macos-source.tar.gz
+cd CCA-App-Manager-0.1.0-terminal
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -323,7 +349,7 @@ cargo test --locked -p connections --test switch -- last_profile_requires interr
 
 ## 独立交叉复核追加验证
 
-本轮使用 `7bc38c7` 的生产代码和测试。接收时以压缩包实际提交号和配套校验文件为准。先确认和旧的 `7139a02` 交接包分开存放。下列夹具验证不用真实服务商账户，也不要求启动原厂应用。
+独立复核的前置对照使用 `7bc38c7`。本轮交付以 `0.1.0` 终态验收为准。接收时以压缩包实际提交号和配套校验文件为准。先确认和旧的 `7139a02` 交接包分开存放。下列夹具验证不用真实服务商账户，也不要求启动原厂应用。
 
 ```sh
 cargo test --locked -p connections --test switch -- retirement:: batch_recovery

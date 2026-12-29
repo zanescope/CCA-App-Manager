@@ -29,7 +29,7 @@
   - `RECOVERY_BLOCKED_EXTERNAL_CHANGE`：检测到目标文件被外部程序修改，已保留现场，等待人工确认处理。
 - **终态（必须完整闭环：先写入终态、再按 `tx_id` 幂等补齐审计日志、最后清理临时文件）**：
   - `COMMITTED`（已提交）、`ROLLED_BACK`（已回滚）、`RESOLVED_MANUALLY`（已由人工确认解除受阻状态）。
-  - WAL 以 `auditCommitted`、`tempCleaned`、`postCommitSynced` 记录收尾状态。业务引擎通过 `TxRequest::post_commit` 提供可选载荷和同步回调，载荷序列化为 `postCommitPayload`。仅 `COMMITTED` 且携带载荷的事务需要完成该回调。读取旧 WAL 时兼容 `postCommitPatchedHashes` 和 `backupStateSynced`。即使在写入终态后崩溃，下次持锁重读仍会幂等补齐适用的收尾步骤。
+  - WAL 以 `auditCommitted`、`tempCleaned`、`postCommitSynced` 记录收尾状态。业务引擎通过 `TxRequest::post_commit` 提供可选载荷和同步回调，载荷序列化为 `postCommitPayload`。仅 `COMMITTED` 且携带载荷的事务需要完成该回调。日志只接受 `schemaVersion: 1`，文件列表使用 `files`。无法确认格式、身份或收尾状态时，保留原始字节并阻止继续写入。即使在写入终态后崩溃，下次持锁重读仍会幂等补齐适用的收尾步骤。
   - 收尾完成后，持锁将事务从 `tx/<tx_id>/` 原子移入同级的 `tx-archive/<tx_id>/`。发现待恢复事务只扫描热目录，按 ID 回读同时支持两处。创建事务前在锁内检查两处是否已占用该 ID。旧事务名 `archive` 仍按普通热目录条目发现和恢复。
 
 ### 单次操作前快照（`preimages`）与长期备份集（`BackupSet`）分离
