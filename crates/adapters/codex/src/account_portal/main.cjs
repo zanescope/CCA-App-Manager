@@ -117,10 +117,14 @@ function validatedKey(result, format, validationProtocol) {
       ? "invalid" : "unknown";
   }
   if (result.code === 200 && !errorEnvelope(result.data)) {
-    const rows = __ccaShared.validationRows(result.data, validationProtocol);
-    if (Array.isArray(rows) && rows.length && rows.every(m => typeof m?.id === "string" && m.id.trim())) {
-      return "valid";
-    }
+    // Match the native validator before Gemini's row projection drops type information.
+    const [rows, field] = validationProtocol === "gemini"
+      ? [result.data.models, "name"] : [result.data.data, "id"];
+    if (!Array.isArray(rows) || rows.some(row =>
+      !row || typeof row !== "object" || Array.isArray(row) ||
+      (row[field] != null && typeof row[field] !== "string"))) return "unknown";
+    const normalized = __ccaShared.validationRows(result.data, validationProtocol);
+    if (normalized.some(row => row.id?.trim())) return "valid";
   }
   return "unknown";
 }

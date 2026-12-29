@@ -2578,13 +2578,13 @@ test('Codex delegation follows the launcher CLI, including legacy layouts and ex
     const context={require,fs,path,Buffer,process:{resourcesPath:root,platform:'win32',env:{CODEX_CLI_PATH:override}},
       codexHome:()=>dir,__ccaShared:{modelDisplayName:id=>id}};
     const api=vm.runInNewContext(src+'\n;createCodexDelegation()',context);
-    return async()=>{
+    return async(project = item => item.base_instructions)=>{
       const scope=await api.plan({routes:new Map([[row.id,row]])},row);
       if (!scope.config.model_catalog_json) {
         assert.equal(scope.config['agents.enabled'],false);
         return 'paused';
       }
-      return JSON.parse(await fs.readFile(scope.config.model_catalog_json,'utf8')).models[0].base_instructions;
+      return project(JSON.parse(await fs.readFile(scope.config.model_catalog_json,'utf8')).models[0]);
     };
   };
   await write(bin,'legacy');
@@ -2604,9 +2604,9 @@ test('Codex delegation follows the launcher CLI, including legacy layouts and ex
   const model = (slug,base_instructions,multi_agent_version='v2') => ({
     slug,base_instructions,multi_agent_version,supported_reasoning_levels:[],
   });
-  const template = async models => {
+  const template = async (models, project) => {
     await fs.writeFile(cli(custom),JSON.stringify({models},null,2));
-    return open(cli(custom))();
+    return open(cli(custom))(project);
   };
   const previousId = row.id;
   row.id='gateway-model';
@@ -2614,6 +2614,23 @@ test('Codex delegation follows the launcher CLI, including legacy layouts and ex
   assert.equal(await template(candidates),'fallback');
   assert.equal(await template([...candidates,model('gpt-6-sol','preferred')]),'preferred');
   assert.equal(await template(candidates.slice(0,3)),'paused');
+  const nested = (slug, text) => ({
+    ...model(slug), model_messages: { instructions_template: text, tools: { enabled: true } },
+  });
+  const last = nested("fallback-v2", "fixture");
+  const invalid = [nested("blank-v2", "  "), nested("malformed", {})];
+  assert.equal(await template(invalid), "paused");
+  assert.equal(await template([last, ...candidates]), "fallback");
+  for (const [models, expected] of [
+    [[...invalid, last], last],
+    [[last, ...candidates, nested("gpt-6-sol", "first")], nested("gpt-6-sol", "first")],
+  ]) {
+    const projected = await template(models, item => item);
+    assert.notEqual(projected, "paused");
+    assert.equal(projected.slug, row.id);
+    assert.equal(projected.multi_agent_version, "v2");
+    assert.deepEqual(projected.model_messages, expected.model_messages);
+  }
   row.id = previousId;
   await fs.writeFile(cli(custom),'not a catalog');
   assert.equal(await open(cli(custom))(),'paused');

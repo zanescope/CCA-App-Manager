@@ -182,6 +182,32 @@ async function fixture(t, { separateBalanceOrigin = false } = {}) {
   };
 }
 
+for (const validationProtocol of ["openai", "anthropic", "gemini"]) {
+  test("direct " + validationProtocol + " validation skips empty model IDs but rejects malformed rows", async t => {
+    const { client, wire } = await fixture(t);
+    const gemini = validationProtocol === "gemini";
+    const row = id => ({ [gemini ? "name" : "id"]: id });
+    const good = row(gemini ? "models/fixture" : "fixture");
+    const probe = async rows => {
+      wire.respond = (_, res) => json(res, { [gemini ? "models" : "data"]: rows });
+      return client({ validationOnly: true, validationProtocol }).read();
+    };
+    assert.deepEqual(await probe([good]), status("valid"));
+    const empty = [row(" "), row(""), row(null), {}];
+    for (const rows of [[], empty, [good, row(3)], [good, null], [good, []]]) {
+      assert.deepEqual(await probe(rows), status("unknown"));
+    }
+    for (const body of ["null", "{}", "[]", ""]) {
+      wire.respond = (_, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(body);
+      };
+      assert.deepEqual(await client({ validationOnly: true, validationProtocol }).read(), status("unknown"));
+    }
+    assert.deepEqual(await probe([...empty, good]), status("valid"));
+  });
+}
+
 test("managed route accepts printable portal keys and rejects malformed tokens before public or loopback reads", async t => {
   const {client, requests} = await fixture(t);
   const sidebar = client({ allowCustomEndpoints:true });
