@@ -2,81 +2,78 @@
 
 `CCA-App-Manager` 是一款面向非技术用户的开源桌面管理工具，用于统一管理 **Codex（Desktop / CLI）**、**Claude（Desktop / Code）** 和 **Antigravity（Desktop）**。
 
-项目目标是让不熟悉命令行和复杂网络配置的用户，也能通过直观的图形界面完成软件安装、版本更新、界面汉化、接口配置、模型核验与安全卸载。项目基于 Tauri v2、Rust、React 19 与 TypeScript 开发，采用 `AGPL-3.0-only` 协议开源，全部代码与文件改动均可审计。
+当前验收版本为 `0.1.0`。管理器自有数据只支持格式 1，不提供旧数据迁移。请先阅读[构建与数据边界](docs/release-notes-v0.1.0.md)。
 
-当前管理器、内置词库与导出的插件版本统一为 `0.1.0`。本地数据采用格式 1。请使用与当前构建匹配的配置和独立测试目录。没有旧管理器数据迁移入口。详见[构建与数据边界](docs/release-notes-v0.1.0.md)。
+项目目标是让不熟悉命令行和复杂网络配置的用户，也能通过直观的图形界面完成软件安装、版本更新、界面汉化、接口配置、模型核验与安全卸载。项目基于 Tauri v2、Rust、React 19 与 TypeScript 开发，采用 `AGPL-3.0-only` 协议开源，所有代码与本地文件改动均可审计。
 
-## 当前能力与进度
+## 核心功能
 
-| 功能模块 | 当前状态 |
+| 功能模块 | 能力说明 |
 |---|---|
-| 环境检测、备份与崩溃恢复 | 已实现本机安装检测、跨进程文件锁、多文件事务与崩溃恢复、版本化备份，以及本地操作审计日志。 |
-| 三端版本兼容与自动恢复 | 管理器检测到客户端升级后，按安装位置恢复先前启用的汉化和配置插件。支持独立关闭自动恢复或同步。发行方可[签发兼容规则、词库与安装目录](docs/design/compatibility-feed.md)。 |
-| Codex Desktop 汉化 | 已支持从微软商店版或现有目录创建可写便携副本，并完成一键汉化、安全校验与无损还原。 |
-| Claude / Antigravity 汉化 | M2.2–M2.4 自动化验收已签收。Claude 支持主副 ASAR 联合汉化，Antigravity 支持纯 ASAR 汉化并保护用户消息。套件 A 已验证两端重复汉化与逐字节还原。 |
-| 软件安装、更新与分级卸载 | 已实现 `crates/engines/installer` 引擎、Tab 2 界面与桌面端 IPC，支持开放软件清单与摘要信任分离、多源断点续传下载、本地离线压缩包导入、两代便携目录安全切换与中断恢复、独立命令行工具安装与共享 `PATH` 引用计数、系统安装程序意图核对，以及 L1–L4 分级预览与安全卸载（默认保留用户个人配置与聊天记录）。 |
-| Claude Desktop 运行组件 | 安装或更新后按客户端内嵌清单自动准备 Claude Code。受限网络可在「更多安装操作」里导出或导入[签名离线包](docs/design/claude-code-runtime.md)。 |
-| 接口配置与模型核验 | Tab 3 分别管理 Codex、Claude Code、Claude Desktop 和 Antigravity 的官方与第三方线路。Antigravity 支持 OpenAI 兼容和 Gemini 协议。允许自定义地址的构建还可手动配置本机回环 HTTP。通过 `cca://` 导入时在桌面预览和输入密钥，确认后才应用。Tab 4 提供[模型核验](docs/design/verification.md)，深度核验前需确认预算。 |
-| 管理器自更新 | 按当前构建渠道、系统和架构检查更新。用户确认下载后校验安装包摘要，启动前再次核对。无法自动交接时可打开已核对的发行页。 |
+| 环境检测、备份与崩溃恢复 | 自动识别本机各客户端副本，提供跨进程文件锁、多文件写前日志（WAL）事务与崩溃恢复、版本绑定备份集，以及支持脱敏导出的本地审计日志。 |
+| 三端版本兼容与自动恢复 | 检测到客户端升级后，按物理安装目录自动恢复此前启用的汉化与配置插件（两项可独立开关）。发行方可通过离线签名[发布兼容规则、词库与安装目录](docs/design/compatibility-feed.md)。 |
+| Codex Desktop 汉化 | 支持从 Windows 微软商店版或本地压缩包创建可写便携副本，提供一键简/繁汉化、完整性校验与逐字节无损还原；macOS 自带原生中文词表的版本支持零改包直接启用。 |
+| Claude / Antigravity 汉化 | Claude 支持主副双归档（`app.asar` + `ion-dist.asar`）联合汉化与订阅页对齐；Antigravity 支持纯 ASAR 运行时注入并严格隔离代码区、终端与聊天消息正文。两端均支持重复应用与逐字节还原。 |
+| 软件安装、更新与分级卸载 | 支持开放软件清单与摘要信任分离、多源断点续传下载、离线压缩包导入、两代便携目录原子切换、受控同版重装与历史版本回退（`N-1..N-4`）、独立 CLI 安装与共享 `PATH` 引用计数，以及 L1–L4 分级安全卸载（默认保留个人配置与聊天记录）。 |
+| Claude Desktop 运行组件 | 安装或更新 Claude Desktop 后，按客户端内嵌签名清单自动准备配套的 Claude Code 组件；受限网络环境下可在「更多安装操作」中导出或导入[签名离线包](docs/design/claude-code-runtime.md)。 |
+| 接口配置与客户端快捷入口 | 「配置接口」（Tab 3）统一管理 Codex、Claude Code、Claude Desktop 与 Antigravity（支持 OpenAI 兼容与 Gemini/GenAI 双协议）的官方与第三方线路；开启自定义端点的构建支持手动配置本机回环 HTTP（`localhost` / `127.0.0.1` / `[::1]`），并支持 `cca://` 与 `ccswitch://` 深链预览导入。定制发行版可按需启用 Windows 进程内配置插件及跨平台宿主快捷入口，详见[接口配置](docs/design/connections.md)与[客户端快捷入口](docs/design/client-portal.md)。 |
+| 模型核验与管理器自更新 | 「模型核验」（Tab 4）提供只读 L0–L3 [模型与接口核验](docs/design/verification.md)，深度核验运行前须确认请求预算。管理器支持按当前构建渠道、操作系统与架构检查更新，校验安装包大小与 SHA-256 后在无在途写操作时受控拉起安装程序。 |
 
-管理器默认关闭客户端快捷入口。定制构建可启用并导出这些入口。M3A 核心链路已完成收口签收（覆盖 Windows Codex 固定版原侧栏一次配置与线路切换、Claude 远程连接器与 `.mcpb`、Antigravity IDE 状态栏与 App Plugins 账户面板及 Linux WSLg 打包与凭据库），受限宿主未开放接口与跨平台真机边界见[M3A 边界收口说明](docs/roadmap.md#m3a-边界收口说明)。[客户端入口设计与验收](docs/design/client-portal.md#codex-原侧栏的一次配置)
-
-详细架构、模块职责与边界说明见[架构设计](docs/ARCHITECTURE.md)，分阶段计划与验收条件见[路线图与验收标准](docs/roadmap.md)。
+详细的分层架构、模块职责与安全边界见[架构设计](docs/ARCHITECTURE.md)，自动化回归套件与跨平台交付门禁见[验证体系与跨平台交付标准](docs/TESTING.md)。
 
 ## 选择要安装的客户端版本
 
-在「开始使用」切换到 Claude、Codex 或 Antigravity，点击第 1 步的「版本选择」。侧栏布局可从「更多客户端操作」里的「版本选择」或「重新安装」打开同一弹窗，也可以点击「安装与更新」里安装包卡片上的版本号。
-
-默认跟随最新可用版本。选中本机版本并点击「设为目标版本」后，首页和侧栏的一键安装、更新会使用该目标。管理器按客户端和安装类型保存目标版本，重启后自动恢复。点击「恢复最新」只清除当前副本的指定版本。浏览、仅下载或关闭弹窗都不会更改目标。
-
-启动时管理器用本地缓存核对目标。若显示「待核对」，请打开「版本选择」刷新清单。指定版本下架、安装包摘要变化或安装方式失效时，管理器会提示重新选择，不会自动改装最新版。
-
-按应用版本选择目标。包版本用于核对安装包和系统登记，商店来源与由它创建的便携副本分别管理。普通更新只推荐更高版本。在支持的安装轨道，用户可明确选择同版重装或回退至最近四个较早的稳定版本（`N-1..N-4`）。管理器先检查来源、版本、可用备份和配置快照。条件不满足时可仅下载，具体限制见[安装生命周期](docs/design/lifecycle.md)。
-
-Windows 上的 Codex 默认使用官方离线 MSIX。Claude 官网版使用官方安装程序，商店版由 Microsoft Store 管理，便携副本可以从本机商店版创建或更新。Antigravity 仅开放当前来源支持的安装方式。选择安装方式不会更改当前启动和汉化的对象。
-
-Windows 上安装了多个版本时，用左下角切换当前副本。打开应用、汉化、检查更新、一键更新和应用内插件都跟随选择。切换后需要重新预览尚未应用的配置。Claude 官网版与便携版共享用户配置，商店版使用独立目录。Codex 和 Antigravity 的用户配置由各自的多个版本共享。用户级插件也由同一客户端的各版本共享。若同时检测到多份 Antigravity，管理器仍可检查更新和下载，安装时请手动核对目标目录。
+- **打开版本选择器**：在默认布局「开始使用」中切换到 Claude、Codex 或 Antigravity，点击第 1 步的「版本选择」；侧栏布局可从「更多客户端操作 → 版本选择 / 重新安装」打开同一弹窗，也可直接点击「安装与更新」安装包卡片上的版本号。
+- **锁定或恢复目标版本**：默认跟随最新可用稳定版。选中某一版本并点击「设为目标版本」后，首页与侧栏的一键安装/更新都会按客户端和安装方式持久化绑定该目标（重启后自动恢复）；点击「恢复最新」仅清除当前副本锁定的目标版本，单纯浏览列表、点击「仅下载」或关闭弹窗均不会改动目标。启动时若目标状态显示「待核对」，打开弹窗刷新清单即可；当锁定版本下架、摘要变更或安装方式失效时，管理器会明确提示重选，绝不会静默改装最新版。
+- **更新、同版重装与受控回退（`N-1..N-4`）**：目标选择以应用内部版本号为准（MSIX 包版本号仅用于核对安装包与系统登记，商店原件与便携克隆副本分开管理）。常规更新仅推荐更高版本；在受支持的安装轨道上，用户可显式选择**同版重装**或**回退至最近 4 个历史稳定版（`N-1..N-4`）**。执行前管理器会先校验包来源、版本号、可用备份与加密配置快照，不满足自动替换条件时仍可单独下载安装包，详见[安装生命周期](docs/design/lifecycle.md)。
+- **三端安装轨道说明**：Windows 下 Codex 默认采用官方离线 MSIX；Claude 官网版调用官方安装程序、商店版由 Microsoft Store 管理、便携副本可从本机商店版克隆或同步更新；Antigravity 仅开放当前来源支持的安装方式。切换下载/安装方式选项不会改变当前「启动」和「汉化」所绑定的已安装副本。
+- **多副本切换与共享数据边界**：当本机并存多个副本时，可通过左下角切换当前操作副本——启动应用、汉化、检查更新、一键更新与进程内插件均严格跟随当前选中副本（切换副本后，尚未提交的连接预览需重新生成）。数据目录方面，Claude 官网版与便携版共用用户配置、商店版使用独立虚拟化容器；Codex 与 Antigravity 的多个版本各自共用同一套用户配置目录与用户级插件。若同时存在多份 Antigravity 且原生安装程序无法指定物理安装目录，管理器仅提供检查更新与下载，由用户手动核对安装位置。
 
 ## 下载不稳定时怎么选线路
 
-首页的「切换线路」和「版本选择」弹窗使用同一个下载线路设置，三个客户端共用。下载卡片会显示百分比、已下载大小和总大小。点击「暂停下载」会保留文件，点击「继续下载」会从已经保存的位置请求剩余部分。「保留进度并停止」会释放当前任务。重启管理器后，右下角自动显示上次保存的任务和实际进度。点击「继续下载」即可续传，无需重新选择版本。目标副本变化时请先确认，也可选择「仅下载」。「取消并清除」会删除未完成的文件。
-
-右下角可收起或展开下载任务。自动选择线路会参考最近 24 小时的速度、成功率、失败和续传记录。版本列表按下载源缓存 6 小时，首页显示上次检查时间。过期后先显示已有结果，空闲时后台刷新。要立即获取最新清单，可点击「检查更新」或「刷新版本」。
-
-自动模式下，网络中断或超时会先原路重试。已有进度时，管理器会逐条尝试同一安装包的备用线路，优先续传。手动指定线路或节点后，尝试其他线路前会征求同意。仅当所有可用线路都无法提供正确的续传数据时，才会询问是否「从头重新下载」。如果有线路暂时无法连接，可稍后继续。更换线路不会改变接口配置、已选版本或安装目录。下载完成后仍须校验文件大小和 SHA-256。
+- **断点续传与跨重启恢复**：首页「切换线路」与「版本选择」弹窗共用同一套三端全局下载线路设置。下载卡片实时展示进度百分比与字节数：「暂停下载」保留已下载分片，「继续下载」从磁盘已存偏移处发起 `Range` 续传；「保留进度并停止」释放当前任务，重启管理器后右下角会自动恢复上次未完成的任务，直接点击「继续下载」即可续传（若目标安装副本已变化会先提示确认，也可改为「仅下载」）；「取消并清除」则会删除对应的未完成临时文件。
+- **清单缓存与智能选线**：右下角下载面板支持随时收起或展开。版本清单按下载源缓存 **6 小时**（首页显示上次成功检查时间，过期后先展示缓存并在空闲时后台刷新，点击「检查更新」或「刷新版本」可立即拉取）。「自动选择线路」会综合最近 **24 小时**内各站点的传输速度、成功率、近期失败与可续传记录动态排序。
+- **失败回退与重下保护**：自动模式下遇到断连或超时会先原路重试，已有下载进度时优先轮询支持续传的同包备用镜像；若用户手动指定了固定线路或镜像节点，切换备用线路前会先征求同意。仅当所有可用线路均无法提供合法续传响应时，才会询问是否「从头重新下载」。切换下载线路不会影响接口配置、目标版本或安装目录，且所有下载文件落盘后均须通过文件大小与 SHA-256 双重校验。
 
 ## 客户端更新后怎么办
 
-打开管理器，在「高级工具 → 版本兼容性」查看三个客户端的状态并设置恢复与同步。侧栏布局的入口在「应用管理 → 版本兼容性」。首次启用前请先让管理器扫描已汉化或已安装插件的客户端。管理器在完整扫描后检查，也会在回到前台和窗口可见期间定期复查。退出管理器后会在下次打开时继续。
+在默认布局「高级工具 → 版本兼容性」（侧栏布局为「应用管理 → 版本兼容性」）中，可统一查看三端兼容状态并管理恢复与远端同步开关。首次使用前请先完成一次完整扫描；此后管理器会在每次完整扫描、窗口回到前台以及窗口可见期间定期复查（退出管理器后无后台驻留进程，下次打开时自动续查）。
 
-- 「插件自动更新」在启用配置插件的 Windows 构建中按客户端独立设置，默认开启并保留此前的选择。保存配置时安装缺少的插件，应用配置时检查并按需安装或更新。关闭后仍可手动更新。
-- 客户端升级后的「自动恢复」单独设置，默认开启。管理器只恢复有本地记录的功能，不会关闭正在运行的客户端。退出客户端后可重新扫描。移除插件会取消它的自动恢复，完整还原会清除该安装的两项选择。
-- 商店原目录保持只读。配置插件还需要操作系统、安装类型和发行版支持。无法确认官方来源、版本、入口结构或备份状态时，管理器会提示需要检查的项目。
-- 未配置签名源的构建可离线使用。已配置的发行版可自动同步，也可手动刷新。需要新解析算法或插件程序时，请按提示升级管理器。
+- **插件自动更新**（适用于启用配置插件的 Windows 构建）：按客户端独立开关，默认开启并记忆历史选择。开启后，保存网关配置时会自动补装缺失插件，应用网关配置成功后会检查并按需更新过期插件；关闭后仍可手动安装或更新。主动卸载某客户端插件会同步关闭其自动更新。
+- **升级后自动恢复**：独立开关，默认开启。管理器仅恢复本地曾明确启用且通过当前版本兼容性检查的汉化与插件，**绝不主动强关正在运行的客户端**（若客户端正在运行，退出后点「重新扫描」即可触发恢复）。单独移除插件会取消插件恢复偏好，执行「完整还原」则会同时清空该副本的汉化与插件恢复偏好。
+- **安全准入边界**：Windows 商店原目录始终保持只读；配置插件同时受操作系统、安装轨道与构建配置约束。当官方签名来源、内部版本、宿主入口结构或备份基线无法确认时，管理器会自动暂停写入并列出待核查项。
+- **离线运行与兼容源同步**：未配置签名源的构建可完全离线运行；已配置签名源的发行版支持自动同步或手动刷新兼容规则与词库。若新版客户端需要新的 AST 解析算法或新版原生插件模块，管理器会按规则提示先升级管理器版本。
 
 ## 仓库目录结构
 
-- **桌面前端**的 [src/app](src/app) 负责导航与会话状态。[src/features](src/features) 包含汉化（`localization`）、安装（`lifecycle`）、连接（`connections`）、核验（`verification`）、审计（`audit`）、高级工具（`advanced`）和管理器更新（`updates`），通过 [src/shared/ipc](src/shared/ipc) 调用后端。
-- **桌面外壳**由 [src-tauri](src-tauri) 注册 Tauri 命令，校验调用窗口并衔接系统能力，业务编排交给工作台。
-- **应用编排层**：[crates/workbench](crates/workbench) 负责安装扫描、路径白名单检查、进程状态检查、流程编排与审计记录，不依赖桌面框架即可独立测试。
-- **八个基础库**位于 `crates/foundation`
-  - [fs-guard](crates/foundation/fs-guard) 检查路径、重解析点和文件身份。[binary-inspect](crates/foundation/binary-inspect) 检查二进制格式并统一比较客户端版本。
-  - [tx-engine](crates/foundation/tx-engine)：跨进程路径锁、Windows 文件锁重试、原子替换、通用事务日志与审计数据结构；
-  - [asar-core](crates/foundation/asar-core)：Electron ASAR 解析与重包、分块 SHA-256 完整性计算、可执行文件摘要同步与测试辅助工具；
-  - [endpoint-policy](crates/foundation/endpoint-policy) 统一处理 API 版本路径、门户主机与公网地址判断，[http-transport](crates/foundation/http-transport) 负责请求时的地址校验和连接复用；
-  - [privacy-redact](crates/foundation/privacy-redact)：文本和 URL 脱敏、凭据遮蔽与内存清零；
-  - [i18n-pack](crates/foundation/i18n-pack) 管理[三地区词条主库](crates/foundation/i18n-pack/catalog)、离线词库和热更新校验。修改译文后运行 `npm run i18n:build`，详见[编译与验证说明](docs/design/localization.md#词条主库与编译)。
-- **四个引擎**位于 `crates/engines`
-  - [connections](crates/engines/connections) 管理线路、凭据、历史同步与恢复。
-  - [electron-state](crates/engines/electron-state)：Electron 应用的七种状态基线识别、版本化备份集与受保护的补丁/还原事务；
-  - [installer](crates/engines/installer)：开放软件清单与摘要校验、多源断点续传下载器、防越界 ZIP 解压、两代目录切换发布、命令行工具与共享 `PATH` 引用计数、系统安装程序意图核对与 L1–L4 分级安全卸载；
-  - [verifier](crates/engines/verifier)：完全只读的模型与接口核验引擎，与本地配置写入模块物理隔离。
-- **六个适配与宿主模块**位于 `crates/adapters`。[adapter-shared](crates/adapters/shared) 提供共享检测与门户规则。[codex](crates/adapters/codex)、[claude](crates/adapters/claude) 和 [antigravity](crates/adapters/antigravity) 各自识别安装并生成内容变换计划。Windows 便携启动器与原生模块分别见 [codex-launcher](crates/adapters/codex-launcher) 和 [codex-sidebar-native](crates/adapters/codex-sidebar-native)。
-- **自建双轨镜像套件（`mirror-kit`）**：[mirror-kit/README.md](mirror-kit/README.md) 提供零外部依赖的官方上游定时同步脚本、`catalog.json` / `SHA256SUMS.txt` 生成器、兼容 R2 / OSS / COS 的 AWS SigV4 上传器以及 Cloudflare Worker 地域分流路由模板（\$0 起步、平滑扩容，不绑定任何第三方在线镜像域名）。
+- **桌面前端（`src/`）**：[src/app](src/app) 负责顶层导航、双布局切换与跨页会话状态；[src/features](src/features) 按业务划分为汉化（`localization`）、安装生命周期（`lifecycle`）、接口连接（`connections`）、模型核验（`verification`）、操作审计（`audit`）、高级工具（`advanced`）与管理器自更新（`updates`）七个模块，统一经 [src/shared/ipc](src/shared/ipc) 调用后端命令。
+- **桌面外壳（`src-tauri/`）**：[src-tauri](src-tauri) 负责注册 Tauri v2 命令、校验调用窗口权限并衔接操作系统原生能力（深链激活、钥匙串交互、安装器拉起与 macOS/Linux 生命周期守卫），核心业务全部委派给工作台层。
+- **应用编排层（`crates/workbench`）**：[crates/workbench](crates/workbench) 负责本机安装扫描、路径白名单守卫、进程占用核验、跨引擎事务编排与审计账本存储，脱离桌面 GUI 环境即可独立运行全套集成测试。
+- **基础底座层（`crates/foundation`，8 个无业务耦合通用库）**：
+  - [fs-guard](crates/foundation/fs-guard)：路径链无跟随检查、Windows 重解析点标签甄别（放行 WOF/云同步过滤文件、拦截符号链接与目录联接）及句柄文件身份核对；
+  - [binary-inspect](crates/foundation/binary-inspect)：PE / `ARM64EC`、Thin/Universal Mach-O、ELF 二进制架构检查、Electron Fuses 校验位扫描与统一客户端语义版本比较器；
+  - [tx-engine](crates/foundation/tx-engine)：跨进程有序路径锁、Windows 文件占用退避重试、原子替换、通用写前日志（WAL）状态机与私有加密存储；
+  - [asar-core](crates/foundation/asar-core)：Electron ASAR 解析、零拷贝内存叠层（`AsarOverlay`）、流式重打包、4 MiB 分块哈希及 PE / Mach-O / `Info.plist` 完整性摘要槽同步；
+  - [endpoint-policy](crates/foundation/endpoint-policy)：API 版本路径规范化、本机回环 HTTP 字面量校验、同源判定与公网 IP 策略（纯解析无网络 I/O）；
+  - [http-transport](crates/foundation/http-transport)：逐跳 DNS 地址安全核验、连接 IP 固定（防 DNS 重绑定）、双栈 Fake-IP 过滤与连接池复用；
+  - [privacy-redact](crates/foundation/privacy-redact)：URL、本机路径、回显凭据与诊断文本脱敏，以及敏感密钥内存自动清零；
+  - [i18n-pack](crates/foundation/i18n-pack)：管理[三地区词条主库](crates/foundation/i18n-pack/catalog)、内置离线词库、Oxc 跨模块保护分析与 ICU 消息质检（修改译文后需运行 `npm run i18n:build`，详见[词条主库与编译](docs/design/localization.md#词条主库与编译)）。
+- **核心引擎层（`crates/engines`，4 个彼此独立的垂直能力引擎）**：
+  - [electron-state](crates/engines/electron-state)：Electron 客户端七态基线识别、版本绑定备份集、三态归档提交事务与官方代码签名校验；
+  - [installer](crates/engines/installer)：开放软件清单与摘要校验、多源断点续传下载、防越界解压、两代便携目录原子发布、CLI 与共享 `PATH` 引用计数、系统安装器交接及 L1–L4 分级安全卸载；
+  - [connections](crates/engines/connections)：四端官方与第三方线路切换预览/确认、系统凭据库分片存储、受管字段无损回退及 Codex / Claude 会话历史同步；
+  - [verifier](crates/engines/verifier)：严格只读的 L0–L3 模型与接口核验引擎，与一切本地配置写入模块物理隔离。
+- **客户端适配与宿主层（`crates/adapters`，6 个模块）**：
+  - [adapter-shared](crates/adapters/shared)：三端共享的系统架构检测、CLI 定位与进程内门户 JS/Rust 安全辅助内核；
+  - [codex](crates/adapters/codex)、[claude](crates/adapters/claude)、[antigravity](crates/adapters/antigravity)：各客户端专属的安装探测、语义 AST 汉化规划与进程内门户补丁规则（纯规划层，不直接持锁写盘）；
+  - [codex-launcher](crates/adapters/codex-launcher)、[codex-sidebar-native](crates/adapters/codex-sidebar-native)：Windows 双架构（`x64` + `ARM64`）便携隔离启动器与进程内原生门户 Node-API 模块。
+- **自建双轨镜像套件（`mirror-kit/`）**：[mirror-kit/README.md](mirror-kit/README.md) 提供零外部依赖的官方上游定时探测同步脚本、五版本 `catalog.json` / `SHA256SUMS.txt` 生成器、兼容 R2 / OSS / COS 的 AWS SigV4 上传器及 Cloudflare Worker 地域分流模板（\$0 起步，不绑定任何第三方镜像域名）。
 
 ## 本地构建与测试
 
-构建环境需要 Node.js（CI 使用 24）与稳定版 Rust。Windows 需要 Visual Studio C++ Build Tools、x64 与 ARM64 链接工具及 WebView2。运行 `rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc` 准备双架构载荷。macOS 需要 Xcode Command Line Tools。
+- **通用前置**：Node.js（CI 使用 v24）与稳定版 Rust 工具链。
+- **Windows 前置**：Visual Studio C++ Build Tools（含 `x64` 与 `ARM64` MSVC 编译链接组件）及 WebView2 运行时；构建前执行 `rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc` 以准备双架构原生载荷。
+- **macOS 前置**：Xcode Command Line Tools。
 
 ```bash
 npm ci
@@ -87,14 +84,14 @@ cargo check --workspace --all-targets --locked
 npm run tauri:dev
 ```
 
-在 Linux 上构建 DEB 和 RPM 时，使用项目的 npm 入口。打包进程会使用标准的 `022` 文件权限掩码，安装后普通用户可以启动程序和读取桌面入口。使用专用的发布构建目录可以避免复用其他掩码创建的二进制。CI 会检查包内权限。
+在 Linux 上打包 DEB、RPM 与 AppImage 时，请通过项目封装的 npm 脚本执行。打包入口会自动应用标准 `022` 权限掩码，确保安装后普通用户具备可执行权限并能正常读取桌面协议入口；建议配合独立 `CARGO_TARGET_DIR` 避免复用非标准掩码生成的旧构建产物（CI 会自动核验包内文件权限）：
 
 ```bash
-CARGO_TARGET_DIR="$PWD/target/linux-release" npm run tauri:build -- --bundles deb,rpm -- --locked
+CARGO_TARGET_DIR="$PWD/target/linux-release" npm run tauri:build -- --bundles deb,rpm,appimage -- --locked
 ```
 
 ## 开源合规与安全反馈
 
-本项目为独立开源工具，与 OpenAI、Anthropic、Google 均无任何官方从属或合作关系。公开仓库不存储、也不分发任何第三方商业安装包或客户端专有文件。
+本项目为独立开源工具，与 OpenAI、Anthropic、Google 均无任何官方从属或合作关系。公开仓库不存储、也不分发任何第三方商业软件安装包或客户端专有文件。
 
-[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md) · [0.1.0 构建说明](docs/release-notes-v0.1.0.md)
+[开源许可证](LICENSE) · [商标与品牌声明](TRADEMARK.md) · [第三方开源致谢](THIRD_PARTY_NOTICES.md) · [安全说明与漏洞反馈](SECURITY.md)

@@ -1,6 +1,6 @@
 # CCA-App-Manager 验签与并行审查联合复核
 
-起点为本地 `46fd782`。本次 P0–P3 是并行审查的优先级。[Phase 0–4 验收](phase-4-joint-acceptance-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)和[重构蓝图](../design/architecture-review-2026-12-25.md)给出此前的范围。以下集中列出本次增量、测试及保留条件。测试路径省略相应 crate 的 `src/` 或 `tests/` 前缀。
+起点为本地 `46fd782`。本次 P0–P3 是并行审查的优先级。[Phase 0–4 验收](phase-4-joint-acceptance-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)和[重构蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)给出此前的范围。以下集中列出本次增量、测试及保留条件。测试路径省略相应 crate 的 `src/` 或 `tests/` 前缀。
 
 ## 首次验签与异常分类
 

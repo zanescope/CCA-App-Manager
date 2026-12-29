@@ -1,6 +1,6 @@
 # CCA-App-Manager · Phase 3 审查复核
 
-基于 `7c5d3e2`，沿用[原 Phase 3 验收记录](phase-3-acceptance-2026-12-28.md)与[架构蓝图](../design/architecture-review-2026-12-25.md)。本轮核对 AGY 报告的 4 组 P1、3 组 P2 和 4 项 P3。只处理本阶段的具体问题，没有进入 Phase 4。
+基于 `7c5d3e2`，沿用[原 Phase 3 验收记录](phase-3-acceptance-2026-12-28.md)与[架构蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)。本轮核对 AGY 报告的 4 组 P1、3 组 P2 和 4 项 P3。只处理本阶段的具体问题，没有进入 Phase 4。
 
 ## 逐项结论
 

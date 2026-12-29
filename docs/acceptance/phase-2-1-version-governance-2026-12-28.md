@@ -1,6 +1,6 @@
 # CCA-App-Manager Phase 2.1 版本治理验收
 
-基线为本地 `84e3ecc`。本轮沿用[架构评审](../design/architecture-review-2026-12-25.md)的 §1.2、§3.2.1、§3.3、§3.6、§4.2、§4.4、§5、§6.0 和[上一轮验收](phase-2-acceptance-2026-12-28.md)。本轮只处理版本、安装来源、更新与回退决策。没有改写三端注入管线或启动 Phase 3。
+基线为本地 `84e3ecc`。本轮沿用[架构评审（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)的 §1.2、§3.2.1、§3.3、§3.6、§4.2、§4.4、§5、§6.0 和[上一轮验收](phase-2-acceptance-2026-12-28.md)。本轮只处理版本、安装来源、更新与回退决策。没有改写三端注入管线或启动 Phase 3。
 
 ## 如何读版本
 

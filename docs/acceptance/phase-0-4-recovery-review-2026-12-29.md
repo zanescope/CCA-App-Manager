@@ -1,6 +1,6 @@
 # CCA-App-Manager 跨模块与异常恢复复核
 
-以 `27944014f5bebc6e172b620ef0327fc6d12f3bfd` 为对照。[原设计](../design/architecture-review-2026-12-25.md)、[上一轮核销及测试](phase-0-4-cross-review-2026-12-29.md)、[历史分支迁移](phase-4-branches-2026-12-29.md)和[本轮 macOS 交接](macos-handoff-2026-12-18.md#调用链与中断恢复复验)共同记录验收边界。原始快照为 `2f73fd8`，Mac 合流为 `6b77e13`。本次保留此前提交链。
+以 `27944014f5bebc6e172b620ef0327fc6d12f3bfd` 为对照。[原设计（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)、[上一轮核销及测试](phase-0-4-cross-review-2026-12-29.md)、[历史分支迁移](phase-4-branches-2026-12-29.md)和[本轮 macOS 交接](macos-handoff-2026-12-18.md#调用链与中断恢复复验)共同记录验收边界。原始快照为 `2f73fd8`，Mac 合流为 `6b77e13`。本次保留此前提交链。
 
 ## 本地提交链
 

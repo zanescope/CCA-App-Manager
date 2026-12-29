@@ -1,6 +1,6 @@
 # CCA-App-Manager Phase 2.1 审查复核
 
-2026-12-28，对照 `6e4b7e4`、[蓝图](../design/architecture-review-2026-12-25.md)和[版本治理交付](phase-2-1-version-governance-2026-12-28.md)，逐项检查审查报告的 8 组 P1、5 组 P2 和 4 组 P3。下表区分复现条件、原有防护、修复及需要现场验证的部分。测试用合成应用、隔离目录、临时签名样本和测试凭据库。
+2026-12-28，对照 `6e4b7e4`、[蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)和[版本治理交付](phase-2-1-version-governance-2026-12-28.md)，逐项检查审查报告的 8 组 P1、5 组 P2 和 4 组 P3。下表区分复现条件、原有防护、修复及需要现场验证的部分。测试用合成应用、隔离目录、临时签名样本和测试凭据库。
 
 ## 逐项结论
 

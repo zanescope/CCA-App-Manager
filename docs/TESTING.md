@@ -1,0 +1,60 @@
+# 验证体系与跨平台交付标准
+
+[架构设计](ARCHITECTURE.md) · [安装生命周期](design/lifecycle.md) · [文件事务与恢复](design/transactions.md) · [接口配置与发行版定制](design/connections.md) · [客户端快捷入口](design/client-portal.md) · [模型核验](design/verification.md)
+
+本文档定义 `CCA-App-Manager` 的持续集成质量门禁、五大核心自动化回归测试套件（套件 A–E）、测试代码拓扑以及跨平台可信发布流水线规范。所有自动化测试均在隔离临时目录与本机回环模拟服务中运行，绝不触碰开发者本机的真实客户端安装目录、用户配置或公网服务。
+
+## 持续集成质量门禁
+
+每次推送与合并请求均须通过 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 定义的全链路门禁：
+
+| 门禁维度 | 校验命令与覆盖范围 |
+|---|---|
+| 前端构建与组件测试 | `npm run build`（TypeScript 编译 + Vite 生产打包）与 `vitest`（`happy-dom` 双布局交互、下载队列、核验状态与并发恢复测试）。 |
+| 隐私、门户、词库与镜像单测 | `npm run test:privacy`、三端门户运行时单测（Codex / Claude / Antigravity）、`scripts/test-regional-packs.mjs`（简中/台繁/港繁三地词库结构与 ICU 校验）、`scripts/test-compatibility.mjs` 与 `scripts/test-mirror-kit.mjs`。 |
+| Rust 格式与双发行配置静态检查 | `cargo fmt --all -- --check`；默认开源配置与 `CCA_FLAVOR_CONFIG=src-tauri/tests/fixtures/portal-locked.json` 锁定定制配置分别执行 `cargo clippy --all-targets --locked -- -D warnings`。 |
+| 全工作区单元与集成测试 | Ubuntu `24.04`、Windows、macOS Apple Silicon（`arm64`）与 Intel（`x86_64`）四套原生环境全量执行 `cargo test --workspace --locked --no-fail-fast`。 |
+| 锁定配置与 IPC 契约锁死 | `cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract`，逐字节核对 [generated.ts](../src/shared/ipc/generated.ts) 与真实 Tauri 分发器命令签名。 |
+| Windows 双架构原生载荷与浏览器实测 | 同时校验 `x86_64-pc-windows-msvc` 与 `aarch64-pc-windows-msvc` 下的 `codex-launcher` 与 `codex-sidebar-native`；运行真实 WebView2 取消与窗口隔离测试、无头 Edge Antigravity Shadow DOM 隔离测试（`npm run test:dom-edge`）、分级卸载预览测试与 Codex 侧栏指针导航回归。 |
+| macOS 原生双架构与包结构核验 | 在 `arm64` 与 `x86_64` Runner 上分别运行原生 WKWebView 核验界面测试、并发 SQLite 写入下的缓存清理保护测试，以及锁定配置 `.app` 构建与 `scripts/check-macos-bundle.mjs` URL 协议/架构核验（真机交接步骤见 [macOS 实机交接说明](acceptance/macos-handoff-2026-12-18.md)）。 |
+| Linux 严格掩码打包与桌面协议校验 | 在 `umask 077` 严格环境下构建 `deb`、`rpm`、`appimage`，由 `scripts/verify-linux-package-modes.py` 校验包内 `022` 标准可执行权限与 `.desktop` 深链协议入口，并运行 Linux Antigravity App 插件安装集成测试。 |
+
+## 核心自动化回归套件（套件 A–E）
+
+1. **套件 A — 标准汉化、门户叠层与逐字节还原回环（Codex / Claude / Antigravity）**
+   - 计算初始安装目录全量 SHA-256 快照 → 执行汉化（及 Windows 进程内门户叠层）→ 验证补丁生效、外置解包目录（`unpacked`）与符号链接无丢失、宿主可执行文件长度不变且内嵌摘要槽匹配（Antigravity 为纯 ASAR 注入且主程序字节零变更）、JS 结构关键字与用户内容区未被误改 → 重复执行验证幂等（不覆盖初始 `BackupSet` 与首次语言撤销记录）→ 执行完整还原 → 验证整个目录与初始快照 **100% 字节一致**。
+2. **套件 B — 用户配置双向冲突保护与精准撤销**
+   - 初始快照 → 执行汉化 → 模拟用户在 `config.toml` 中新增模型、服务商、项目配置和注释（覆盖用户手动改回 `"ja-JP"` 等其他语言、带空格表头 `[ desktop ]` 与带引号键名）→ 再次汉化（验证保留用户手动设置的语言值，不强行覆盖，且不破坏首次撤销基线）→ 执行还原 → 验证程序资源 100% 还原、未改过语言时精准撤销 `desktop.localeOverride`、改过语言时保留用户值并提示冲突、用户新增配置与注释完整保留。
+3. **套件 C — 崩溃恢复、终态收尾、跨进程锁与七态基线**
+   - **准备阶段（`PREPARING`）中断**：目标文件未改动时推进为 `ROLLED_BACK`、记审计并清理预像；目标文件已被外部修改时保留现场并转入 `RECOVERY_BLOCKED_EXTERNAL_CHANGE`。
+   - **终态收尾幂等**：模拟已提交或已回滚后在写审计或清理前崩溃，连续重启验证目标文件零二次改动、跨轮转审计日志恰好记录一次、临时文件清空。
+   - **升级中断与二次崩溃回滚**：已汉化版本 A 升级至版本 B 中断且回滚途中再次崩溃时，重启后准确恢复至操作前的版本 A，而非退回出厂备份或误判外部修改。
+   - **锁内重读与跨进程互斥**：多进程并发争用同一目录锁时，后获锁进程通过锁内重读识别前序已提交状态而不误回滚；受阻状态持续拦截后续写操作直至人工解除。
+   - **七态基线与签名分界**：覆盖官方已验签基线、官方升级、未验证本机基线、未验证版本变化（`UnverifiedVersionChange`，必须经用户确认才建立新本机基线）、更新不完整、已汉化及未知外部修改七种状态。
+4. **套件 D — 四层模型与接口核验套件**
+   - 基于本机回环模拟服务验证：① 远程明文 `http://` 在建连前即被拦截，仅放行公网 `https://` 与合规本机回环字面量；② OpenAI、Anthropic 与 Gemini 三协议默认拦截 3xx 重定向且绝不跨源转发鉴权头，并对跳转地址与上游错误回显脱敏；③ L0 模型列表严格拦截返回 HTTP 200 的 HTML 登录页、错误 JSON 与超限/截断响应体；④ Claude 命中提示词缓存（Prompt Cache）时按总输入 Token 口径准确核算；⑤ L1–L3 协议特征、三档长上下文海捞针、三态统计结论、请求预算确认、中途取消与密钥清空零残留全链路闭合。
+5. **套件 E — 桌面端与命令行工具全生命周期套件**
+   - 验证：① 多源故障切换、`Range` 断点续传、SHA-256 摘要不匹配拦截与跨源重定向白名单；② 便携包首次安装、升级换代与自动恢复衔接；③ 独立 CLI 安装、升级、未提交 WAL 恢复与共享用户 `PATH` 引用计数；④ 目标目录尚不存在时的双进程并发安装抢锁，以及系统安装器退出状态丢失后的重启实际版本核查；⑤ L1–L4 分级卸载只读预览与执行（默认 L1+L2 100% 保留 L4 用户配置与会话历史，拦截重解析点越界删除，勾选 L4 强制二次确认）；⑥ 两代便携目录切换空窗期崩溃恢复；⑦ 清单摘要与安装包哈希信任分离防护。
+
+## 测试代码分布
+
+- **套件 A、B 与三端汉化/门户集成回归**：[codex_localization.rs](../crates/workbench/tests/codex_localization.rs) · [suite_a_claude_antigravity.rs](../crates/workbench/tests/suite_a_claude_antigravity.rs) · [suite_f_portal_and_claude_portable.rs](../crates/workbench/tests/suite_f_portal_and_claude_portable.rs) · [antigravity_app_windows.rs](../crates/workbench/tests/antigravity_app_windows.rs)
+- **套件 C 状态机、WAL 与跨进程锁回归**：[electron-state/src/tests.rs](../crates/engines/electron-state/src/tests.rs) · [multiprocess_lock.rs](../crates/engines/electron-state/tests/multiprocess_lock.rs) · [tx-engine/src/journal.rs](../crates/foundation/tx-engine/src/journal.rs) · [tx-engine/src/shared_state.rs](../crates/foundation/tx-engine/src/shared_state.rs)
+- **套件 D 模型核验与真实 WebView 回归**：[verifier/src/lib.rs](../crates/engines/verifier/src/lib.rs) · [verifier/tests/evidence.rs](../crates/engines/verifier/tests/evidence.rs) · [deep_verification_webview.rs](../src-tauri/tests/deep_verification_webview.rs) · [macos_verification_webview.rs](../src-tauri/tests/macos_verification_webview.rs)
+- **套件 E 安装、更新、回退快照与分级卸载回归**：[suite_e_offline.rs](../crates/engines/installer/tests/suite_e_offline.rs) · [suite_e_network.rs](../crates/engines/installer/tests/suite_e_network.rs) · [suite_e_lifecycle.rs](../crates/workbench/tests/suite_e_lifecycle.rs) · [downgrade_snapshots.rs](../crates/workbench/tests/downgrade_snapshots.rs) · [suite_g_i18n_hot_update.rs](../crates/workbench/tests/suite_g_i18n_hot_update.rs)
+- **桌面 IPC 契约、发行配置与门户交互测试**：[src-tauri/tests/](../src-tauri/tests) · [audit_store.rs](../crates/workbench/src/audit_store.rs)
+- **Node 专项与跨平台打包校验脚本**：[scripts/test-privacy.mjs](../scripts/test-privacy.mjs) · [scripts/test-regional-packs.mjs](../scripts/test-regional-packs.mjs) · [scripts/test-compatibility.mjs](../scripts/test-compatibility.mjs) · [scripts/test-mirror-kit.mjs](../scripts/test-mirror-kit.mjs) · [scripts/test-macos-bundle.mjs](../scripts/test-macos-bundle.mjs) · [tests/macos-acceptance/](../tests/macos-acceptance)
+
+## 跨平台打包与可信发布流水线
+
+正式发布由 [.github/workflows/release.yml](../.github/workflows/release.yml) 承载，严格执行以下交付约束：
+
+1. **手动触发与提交锁定**：仅允许通过 `workflow_dispatch` 手动传入已存在的版本标签（`release_tag`）与经人工批准的 40 位完整提交哈希（`approved_commit`）。流水线在构建前与汇总发布前两次核对标签指向的 `HEAD` 与 `approved_commit` 完全一致。
+2. **预发布双发行配置全检**：在 Ubuntu、Windows 与 macOS 三平台上先通过前端构建、隐私测试、原生构建脚本单测、`cargo fmt`、双配置 `clippy -D warnings`、全工作区测试及锁定发行契约测试，任一失败立即阻断打包。
+3. **五目标跨平台产物矩阵**：
+   - `windows-x64`（`x86_64-pc-windows-msvc`）：NSIS `.exe` 与 MSI 安装包（内嵌 `x64` + `ARM64` 双架构原生辅助载荷）；
+   - `windows-arm64`（`aarch64-pc-windows-msvc`）：NSIS `.exe` 与 MSI 安装包（内嵌 `x64` + `ARM64` 双架构原生辅助载荷）；
+   - `macos-arm64`（`aarch64-apple-darwin`）：Apple Silicon DMG 磁盘映像（构建后经 `check-macos-bundle.mjs` 只读挂载复验架构与包结构）；
+   - `macos-x64`（`x86_64-apple-darwin`）：Intel DMG 磁盘映像（构建后经只读挂载复验架构与包结构）；
+   - `linux-x64`（`x86_64-unknown-linux-gnu`）：DEB、RPM 与 AppImage（在 `umask 077` 外壳下构建并经 `verify-linux-package-modes.py` 校验 `022` 包内权限与桌面协议）。
+4. **摘要清单、SLSA 溯源与草稿门禁**：发布任务在隔离目录汇总五目标产物，生成按文件名排序的 `SHA256SUMS.txt`，调用 `actions/attest-build-provenance` 签发 SLSA 构建来源证明，并固定以 `draft: true` 生成 GitHub Release 草稿，由维护者人工复核并单独确认后方可公开。

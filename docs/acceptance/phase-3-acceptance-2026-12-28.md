@@ -1,6 +1,6 @@
 # CCA-App-Manager · Phase 3 验收
 
-范围为 [2026-12-25 架构蓝图](../design/architecture-review-2026-12-25.md) 的 1.2、1.3、3.2.2 和第六章 Phase 3。基线 `d359ba1`。保留 Phase 0 合流、Phase 1 的组合事务、Phase 2 的否决规则和 Phase 2.1 的应用版本口径。本次没有进入 Phase 4，没有改动管理器版本、创建标签、发布或签发兼容快照。
+范围为 [2026-12-25 架构蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md) 的 1.2、1.3、3.2.2 和第六章 Phase 3。基线 `d359ba1`。保留 Phase 0 合流、Phase 1 的组合事务、Phase 2 的否决规则和 Phase 2.1 的应用版本口径。本次没有进入 Phase 4，没有改动管理器版本、创建标签、发布或签发兼容快照。
 
 ## 设计与实现对照
 

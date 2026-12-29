@@ -4,7 +4,7 @@
 
 首轮发现更换目标或基线的服务商后，确认核验仍可能把原密钥交给新服务商。L0 也会将误填在地址路径里的密钥发给服务器。
 
-验收依据为[套件 D](../roadmap.md)和[模型与接口核验设计](../design/verification.md)。测试对象为 `801a890` 上叠加了本机未提交改动的工作区，使用 Rust 1.100.0 和 Node.js 24.18.0。此前的 [M3B 签收记录](m3b-windows-suite-d.json)只描述当时版本。本轮没有向真实服务商发出核验请求，没有使用真实密钥或消耗 API 额度。macOS 和 Linux 未测。
+验收依据为[套件 D（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/roadmap.md)和[模型与接口核验设计](../design/verification.md)。测试对象为 `801a890` 上叠加了本机未提交改动的工作区，使用 Rust 1.100.0 和 Node.js 24.18.0。此前的 [M3B 签收记录](m3b-windows-suite-d.json)只描述当时版本。本轮没有向真实服务商发出核验请求，没有使用真实密钥或消耗 API 额度。macOS 和 Linux 未测。
 
 ## 执行结果
 

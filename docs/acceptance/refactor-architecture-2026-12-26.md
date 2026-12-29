@@ -1,6 +1,6 @@
 # CCA-App-Manager 架构重构验收记录
 
-本记录按[重构蓝图](../design/architecture-review-2026-12-25.md)区分已验证范围和待验项。Windows 上的模拟应用包测试不能代替 Mac 签名和系统事件真机验收。
+本记录按[重构蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)区分已验证范围和待验项。Windows 上的模拟应用包测试不能代替 Mac 签名和系统事件真机验收。
 
 ## Phase 0 开工现场
 

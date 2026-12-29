@@ -14,7 +14,7 @@
 flowchart LR
     UP["官方上游<br/>(Anthropic / OpenAI / Google)"] -->|定时探测 + 流式 SHA-256| ACT["公开 GitHub 镜像仓<br/>GitHub Actions (免费)"]
     ACT -->|轨道 1: 原样归档| GHR["GitHub Releases + catalog.json<br/>(管理器直连 / 第三方 GitHub 代理前缀)"]
-    ACT -->|轨道 2 · 阶段 1: \$0 流量费| R2["Cloudflare R2<br/>(10 GB 免费 / 零出站费)"]
+    ACT -->|轨道 2 · 阶段 1: $0 流量费| R2["Cloudflare R2<br/>(10 GB 免费 / 零出站费)"]
     ACT -.->|轨道 2 · 阶段 2: 可选放量| CNS3["国内 S3 兼容存储<br/>(阿里云 OSS / 腾讯云 COS)"]
 
     CLIENT["CCA-App-Manager 客户端"] -->|/catalog.json (200 OK 直出)| WORKER["Cloudflare Worker<br/>download-router.mjs"]
@@ -40,21 +40,22 @@ flowchart LR
 
 ---
 
-## 桌面客户端的版本选择
+## 桌面客户端版本选取与归档规则
 
-Windows Codex 的 `codex-msix` 目标从 [OpenAI 官方离线部署文档](https://learn.chatgpt.com/docs/enterprise/windows-deployment)列出的 x64 和 Arm64 地址获取原包。已有镜像仓升级时，请同步 `scripts/`（含 `lib/`）及镜像工作流模板，将配置中旧的 Windows Codex 目标替换为示例里的两条 `codex-msix` 记录，保留原有 `state/manifest-state.json`。
+Windows Codex 的两条 `codex-msix` 目标分别对应 [OpenAI 官方离线部署文档](https://learn.chatgpt.com/docs/enterprise/windows-deployment)列出的 `x64` 与 `Arm64` 官方安装包源。
 
-- 每次探测都检查包标识、架构、包版本、大小与 ETag。只有版本源的构建号匹配时才采用应用版本，否则沿用已确定的同一包版本标签或使用四段 MSIX 包版本。下载期间文件发生变化时会停止本轮同步。
-- `entries` 记录当前版本，`history` 按客户端和平台保存之前的安装包。`desktopVersionLimit` 可设为 1 到 5，默认 5，包含当前版本。Sparkle 每次从新到旧选取稳定版完整包，跳过增量包、预发布通道和重复内容。每次最多检查 20 个候选，归档链接返回 404 或 410 时继续检查更旧版本。只提供当前包的其他上游随每次同步积累历史。命令行工具和 Claude Code 运行组件沿用单版策略。
-- `catalog.json` 保持 `schemaVersion: 1`。桌面条目保留原来的 `version` 标签，另按已核验的上游信息提供 `appVersion`、`packageVersion` 和小写 `packageFormat`。无法确认的字段省略。Windows Codex 的三段标签对应应用版本，四段标签对应 MSIX 包版本。Sparkle 分别使用短版本和构建号。旧管理器可忽略这些可选字段，清单摘要仍覆盖完整原始字节。
-- 每个客户端和平台列出最多五个独立稳定版，相同 SHA-256 只保留一条。已知应用版本优先，按应用版本降序排列，同一应用版本只展示最高包修订。应用版本未知的条目填补余下名额，使用可比较的包版本排序，旧目录同一天混用两种构建号时保留发布顺序。某个平台不足五版时，顶层可选的 `desktopHistory` 数组列出其 `id`、`platform`、`available`、`limit` 和 `note`。历史包仅使用按版本归档的镜像路径，启用 `--include-official-fallback` 也不会把滚动更新的官方直链写入历史项。
-- 应用和包版本均已确认且标签使用应用版本时，首次发布即在镜像文件名附加包修订号。旧对象保持不变，同一修订若变更摘要，探测器拒绝覆盖。滚动源短暂回到已淘汰的旧包修订时不重复下载，检查和下载之间升级或传输中断时仅重试受影响的目标。
-- 请保留清单中引用的 Release 附件和存储对象。若删除旧文件或迁移镜像，请同步调整 `history` 后重建清单。已记录的同版本文件摘要变化时，探测器会停止，以免覆盖旧包。
-- 探测器逐跳检查 HTTPS 地址，并在建立连接时验证解析出的全部地址。仅允许有摘要的 Microsoft Store 交付请求使用指定交付主机的 HTTP 地址。元数据每次限 2 MiB，Store 数据限 4 MiB，下载超时 15 分钟，单包最大 2 GiB。临时网络错误写入结果的 `failed`，保留原槽位并继续其他目标。全部失败、离线 MSIX 架构或摘要校验异常时返回错误。
+- **元数据与一致性核验**：每次探测都会核对包标识、架构、包版本、体积与 `ETag`。只有当版本源的构建号匹配时才采用内部应用版本号，否则采用已确认的同包版本标签或四段 MSIX 包版本号；下载期间若远端文件发生变化，立即中止本轮同步。
+- **当前版与历史版（`desktopVersionLimit`）**：`entries` 记录各平台当前推荐版本，`history` 按客户端和平台归档历史稳定版（`desktopVersionLimit` 取值 `1..=5`，默认 `5`，含当前版本）。Sparkle 源从新到旧选取完整稳定版安装包，自动跳过增量包、预发布通道与重复摘要（单轮最多检查 20 个候选，归档地址返回 `404`/`410` 时继续向后探测）；仅暴露当前包的上游源随历次同步自动沉淀历史版本。命令行工具与 Claude Code 运行组件保持单版策略。
+- **`catalog.json` 字段规范（`schemaVersion: 1`）**：桌面条目除 `version` 标签外，按已核验的上游元数据输出可选的 `appVersion`、`packageVersion` 与小写 `packageFormat`（无法确认时省略；Windows Codex 三段标签对应应用版本、四段标签对应 MSIX 包版本；Sparkle 分别对应短版本与构建号）。清单摘要始终覆盖完整的 `catalog.json` 原始字节。
+- **五版本去重与排序**：每个客户端与平台最多保留 5 个不同 SHA-256 的独立稳定版。已知应用版本的条目优先并按应用版本降序排列（同一应用版本仅保留最高包修订号）；未知应用版本的条目按可比较的包版本排序补齐剩余槽位（不可比较时保留归档发布顺序）。某平台可用稳定版不足上限时，顶层 `desktopHistory` 数组会记录其 `id`、`platform`、`available`、`limit` 与 `note`。历史条目仅引用按版本归档的镜像地址，即使启用 `--include-official-fallback` 也不会向 `history` 写入滚动更新的官方直链。
+- **包修订隔离与防覆盖保护**：当应用版本与包版本均已确认且主标签采用应用版本时，镜像对象名自动附加包修订号；同一修订若出现摘要变化，探测器立即报错停止，绝不静默覆盖既有归档对象。上游滚动源短暂回退至已淘汰的旧包修订时自动跳过；探测与下载间隙发生上游发版或网络中断时，仅重试受影响的目标。清理存储桶对象或 GitHub Release 附件前，请同步裁剪 `state/manifest-state.json` 中的 `history` 并重建清单。
+- **传输安全与限额护栏**：探测器逐跳校验 HTTPS 地址并在连接阶段核验解析出的全部 IP（仅对带摘要的 Microsoft Store 交付请求放行指定交付主机的 HTTP 地址）。单次元数据上限 2 MiB、Store 元数据上限 4 MiB、单包下载超时 15 分钟、单包体积上限 2 GiB。单目标临时网络故障记入 `failed` 并保留原槽位；全部目标失败或离线 MSIX 架构/摘要校验异常时以非零退出码告警。
 
 ### 兼容源的镜像授权
 
-管理器的兼容预检默认仅接受指定 GitHub 镜像仓。若需要 GitCode 或 Worker 分发，需在管理器仓库单独设置与镜像构建端一致的 `MIRROR_GITCODE_REPO` 或 `MIRROR_WORKER_BASE_URL`。使用国内对象存储跳转时，还需设置 `CN_S3_ENDPOINT`、`CN_S3_BUCKET` 和 `CN_S3_ADDRESSING_STYLE`，寻址方式默认 `virtual-host`。脚本验证仓库、路径和精确跳转主机。修改上述配置不会启用签发。仅在首次预检的兼容清单地址返回 404 时，本地预览序号 1，已有签名的资源缺失仍会中止。
+管理器的兼容预检脚本默认仅信任指定 GitHub 镜像仓。如需同时授权 GitCode 或 Cloudflare Worker 分发域名，可在管理器仓库配置与镜像构建端一致的 `MIRROR_GITCODE_REPO` 或 `MIRROR_WORKER_BASE_URL`；启用国内对象存储 302 跳转时，同步配置 `CN_S3_ENDPOINT`、`CN_S3_BUCKET` 与 `CN_S3_ADDRESSING_STYLE`（默认 `virtual-host`）。预检脚本会严格校验仓库路径与跳转主机白名单。配置上述环境变量不会自动开启正式签发；仅当首次预检时远端兼容清单返回 `404` 才会以序号 `1` 生成本地预览，已签名源出现资源缺失仍会立即中止。
+
+---
 
 ## 快速部署步骤
 

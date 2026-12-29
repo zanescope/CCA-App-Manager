@@ -1,209 +1,112 @@
 # 客户端适配规则与词库管理
 
-[架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md)
+[架构设计](../ARCHITECTURE.md) · [验证与交付标准](../TESTING.md) · [兼容规则与同步](compatibility-feed.md) · [文件事务与恢复](transactions.md)
 
-本文档说明 Codex、Claude、Antigravity 三款客户端的适配规则及离线词库的质量控制标准。默认发布版只内嵌三端简体中文词库。详见[三端版本、验收范围与操作说明](../acceptance/client-lifecycle-localization-2026-12-13.md)。
+本文档定义 Codex、Claude、Antigravity 三款客户端的本地化适配规范、四道写前安全护栏、三地区词条主库编译流水线以及跨模块 AST 保护分析缓存机制。默认 Release 构建仅内嵌三端简体中文（`zh-CN`）词库；显式启用 `traditional` 特性后可同时提供台湾正体（`zh-TW`）与香港繁体（`zh-HK`）。
 
-在四层架构中，三个客户端适配器位于 [crates/adapters/](../../crates/adapters)，只负责安装探测、目录校验与内容变换规划，不直接持锁或写入磁盘；所有写盘、崩溃恢复和审计操作均由 [crates/workbench](../../crates/workbench) 统一调度。
+在四层架构中，三个客户端适配器位于 [crates/adapters/](../../crates/adapters)，属于**纯规则规划层**：仅负责安装探测、目录校验与内容变换规划，自身不持有目标目录锁或写盘权限；一切加锁、暂存重打包、崩溃恢复与审计落盘均由 [crates/workbench](../../crates/workbench) 统一编排。
 
-## 开源参考项目与合规边界（2026-11-23 核对）
+## 开源参考与洁净室合规边界
 
-| 用途 | 参考仓库 | 核对提交 | 根目录协议 | 对应模块 | 借鉴思路与边界 |
-|---|---|---|---|---|---|
-| 桌面框架与重试策略 | `Wangnov/Codex-App-Manager` | `82887d8` | **MIT** | `tx-engine`、`asar-core`、`adapters/codex`、`workbench` | Tauri v2 工作区组织、Windows 微软商店版便携目录方案、Windows 文件锁 8 档退避重试与 macOS 签名思路 |
-| 配置与深链格式 | `farion1231/cc-switch` | `721ca8e` | **MIT** | `engines/connections`、`adapters/claude`、`adapters/codex` | 不直接 Fork，仅参考 Claude Code 局部配置合并与热重载方案、Claude Desktop 第三方网关配置结构、`toml_edit` 无损改写与 `ccswitch://` 深链格式 |
-| Codex 底层补丁 | `xqnode/codex-zh-CN` | `0e39c30` | **MIT** | `asar-core`、`adapters/codex` | ASAR 文件头 4 字节对齐重算、4 MiB 分块 SHA-256 完整性计算、`Codex.exe` 64 字节内嵌哈希原地同步与菜单补丁思路 |
-| Codex 安全门控 | `turingcat/codex-zh-CN-portable-x64` | `82f0d1e` | **MIT** | `adapters/codex` | `enable_i18n` 开关特征的安全歧义检测（遇到未识别形态立即中止）；配置改写升级为 `toml_edit` 语义编辑与字段级冲突保护，避免整文件覆盖导致用户后续配置丢失 |
-| Claude 桌面汉化 | `javaht/claude-desktop-zh-cn` | `65fb23f` | **MIT** | `adapters/claude`、`asar-core`、`i18n-pack` | Claude Desktop 第三方 API 模式下的 `app.asar` 与 `ion-dist.asar` 双包汉化、JS 结构标识符保护清单、`cowork-svc.exe` 进程检查与 macOS Electron 37+ 摘要槽位同步 |
-| Antigravity 注入机制 | `qqxpee/antigravity2-cn` | `ae290fc` | **MIT** | `adapters/antigravity`、`asar-core`、`i18n-pack` | 纯 ASAR 运行时注入（不修改主程序文件、保留 `unpacked` 与符号链接）、Shadow DOM 穿透、多级字节码缓存清理与品牌标题选项 |
-| Antigravity 质量保护 | `yiheng8023/antigravity-chinese` | `baa7b25` | **MIT** | `adapters/antigravity`、`asar-core`、`i18n-pack` | 外置 `unpacked` 一致性核对、缺备份中止机制、用户内容区域隔离规则（绝不改写代码区、终端、消息正文和文件树） |
-| 无许可源码隔离 | `yin-yizhen/codex-api-switcher` | `c3421d2` | **无开源协议** | `adapters/codex`（仅黑盒数据结构） | **严禁阅读或复制其源码**；仅基于黑盒验证的数据库路径与表结构（`<CODEX_HOME>\sqlite\state_5.sqlite`、`threads.model_provider`、`has_user_event` 及会话 JSONL 首行），使用纯 Rust `rusqlite` 独立重写 |
-| 明确排除 | `Win-Hao/ClaudeCN` / `BigPizzaV3/CodexPlusPlus` | — | 禁止商用 / 本地代理 | 无 | 不参考、不引入 |
+| 领域 | 参考仓库 | 许可证 | 对应模块与借鉴边界 |
+|---|---|---|---|
+| 桌面框架与重试策略 | `Wangnov/Codex-App-Manager`（`82887d8`） | **MIT** | `tx-engine`、`asar-core`、`adapters/codex`、`workbench`：Tauri v2 工作区组织、Windows 商店版便携克隆思路、文件锁 8 档退避重试与 macOS 重签流程 |
+| 配置与深链格式 | `farion1231/cc-switch`（`721ca8e`） | **MIT** | `engines/connections`、`adapters/claude`、`adapters/codex`：Claude Code 局部配置合并、Claude Desktop 3P 配置结构、`toml_edit` 无损改写与 `ccswitch://` 深链格式 |
+| Codex 底层补丁 | `xqnode/codex-zh-CN`（`0e39c30`） | **MIT** | `asar-core`、`adapters/codex`：ASAR 文件头 4 字节对齐重算、4 MiB 分块 SHA-256 计算、PE 64 字节内嵌摘要原地同步与助记符菜单补丁思路 |
+| Codex 语言门控 | `turingcat/codex-zh-CN-portable-x64`（`82f0d1e`） | **MIT** | `adapters/codex`：`enable_i18n` 门控特征安全歧义检测与 `localeOverride` 语言覆盖机制（升级为 `toml_edit` 语法树双向冲突保护） |
+| Claude 双归档汉化 | `javaht/claude-desktop-zh-cn`（`65fb23f`） | **MIT** | `adapters/claude`、`asar-core`、`i18n-pack`：`app.asar` + `ion-dist.asar` 双归档汉化、JS 结构标识符保护、`cowork-svc.exe` 进程检查与 macOS Electron 37+ 摘要槽同步 |
+| Antigravity 运行时注入 | `qqxpee/antigravity2-cn`（`ae290fc`） | **MIT** | `adapters/antigravity`、`asar-core`、`i18n-pack`：纯 ASAR 运行时注入（零二进制修改、保留 `unpacked` 与软链）、Shadow DOM 穿透、多级字节码缓存清理与品牌标题开关 |
+| Antigravity 内容区隔离 | `yiheng8023/antigravity-chinese`（`baa7b25`） | **MIT** | `adapters/antigravity`、`asar-core`、`i18n-pack`：外置 `unpacked` 一致性核对、缺备份中止机制与用户内容区（编辑器、终端、消息正文、文件树）隔离规则 |
+| 黑盒数据结构核验 | `yin-yizhen/codex-api-switcher` | 无开源协议 | **严禁阅读或复制源码**；仅基于本机黑盒观测的 SQLite 表字段（`state_*.sqlite`、`threads.model_provider`）与会话 JSONL 首行格式，以纯 Rust `rusqlite` 洁净室实现 |
+| 明确排除方案 | 非商用限制项目或常驻中间人代理方案 | — | 不参考、不引入 |
 
-## 预探测与四道写入检查
+## 预探测分级与四道写前硬护栏
 
-工作台在后台只读分析当前副本和完整备份。最近五个稳定版本是回归范围，其他版本、热修和重新打包的客户端同样可以试探。L0 表示精确命中，L1 表示按结构完整通过，L2 列出跳过的可选增强。禁止写入、缺少词库、无法识别与标记损坏分别处理。提交前还要重新核对路径、进程、签名、来源与原件。
+`workbench` 在后台线程对当前副本与活动备份执行纯只读预探测：除主动覆盖每个支持平台最近 **5 个稳定版本（`N .. N-4`）**外，超出目录窗口的任意未知新版、热修构建或重打包客户端均可不限跨度地自动试探。探测结果按就绪度分为 **`L0`（签名快照精确覆盖全量通过）**、**`L1`（本地语义结构完整通过）** 与 **`L2`（核心可用，自动跳过不兼容可选增强项并展示明细）**；正式写盘前还会在锁内二次复核物理路径、运行进程、代码签名、基线来源与原件摘要。
 
-1. 检查 Electron Fuses 和目标平台的完整性记录。启用嵌入式归档完整性而找不到可同步的摘要槽时拒绝修改归档。
-2. 逐项检查将要修改的入口。可选项受伴生 `.jsc` 遮蔽则跳过，必要入口没有安全上游钩子才中止。只处理引用本次改写脚本的 SRI 或 CSP 哈希，本地静态 SRI 可重算，无法同步的约束阻止写入。预加载脚本按 CommonJS 或 ESM 生成。
-3. 按 ASAR 头声明检查 `unpacked` 文件的路径、长度和完整性。未声明的系统元数据文件不影响结果。拒绝重定向，受文件系统过滤器管理的普通数据仍参与摘要计算。
-4. 按原脚本的 Oxc `SourceType` 重解析生成内容，检查语法及不应新增的模块全局引用。规划出现歧义时不提交该目标。
+写入前必须依次通过以下**四道硬护栏**（核心失守立即 Fail-Closed 零写盘）：
 
-macOS 上自带相应语言资源的 Codex（如 `26.1215+`）只需设置 `$CODEX_HOME/config.toml` 的 `desktop.localeOverride`，保留原归档和签名。受限应用可打开[离线查词](../../src/features/localization/ChineseReference.tsx)对照内置中英文词条。不会为此修改应用包。
+1. **Electron Fuses 与平台完整性槽对齐检查**：扫描宿主二进制与 Framework 的 `@electron/fuses` 校验位及目标平台完整性记录——凡开启嵌入式归档完整性校验（`EnableEmbeddedAsarIntegrityValidation = 1`）却无法定位可同步更新的摘要槽时，立即拒绝改写归档以防启动闪退。
+2. **受改目标级伴生 `.jsc`、SRI/CSP 哈希与模块制式适配**：严格按本次计划实际改写的脚本条目逐一核查——① 可选增强条目若存在同名 `.jsc` V8 字节码遮蔽则仅跳过该增强组（`L2`），仅在必改核心入口被遮蔽且无安全上游钩子时才整包中止；② 未触碰的第三方脚本带 SRI/CSP 哈希一律放行，指向本地受改脚本的静态 HTML `integrity` 属性在暂存重包时同步重算，仅在受不可重算的外部约束锁定时阻断写入；③ 预加载脚本按原文件制式自动生成 CommonJS 或 ESM 兼容代码。
+3. **`app.asar.unpacked` 声明条目与重解析点校验**：结合 ASAR 文件头声明的 `unpacked: true` 清单核验外置原生模块的路径、长度与完整性——操作系统自动生成的未声明桌面元数据文件（如 `.DS_Store`、`Thumbs.db`）不会误判为第三方篡改；严格拒绝符号链接与目录联接重定向，而由操作系统过滤驱动管理的无重定向普通文件（如 Windows WOF 压缩或云盘同步文件）仍按真实文件字节计算 SHA-256。
+4. **保留原 `SourceType` 的 Oxc 语法树复验**：所有生成或改写后的 JS 均按原脚本的 `SourceType`（CJS / ESM）经 `oxc_parser` 重新解析，强制要求零语法错误且不意外引入越界模块全局引用；任何规划阶段出现的多锚点歧义均中止提交。
+
+对于 macOS 上自带原生中文词表的 Codex 构建，仅需写入 `$CODEX_HOME/config.toml` 的 `desktop.localeOverride` 即可启用中文，**全程零归档修改、零重签**（100% 保留原厂签名与公证）；因受限系统权限暂停改包的 macOS 客户端则可直接打开内置[离线中英对照查词](../../src/features/localization/ChineseReference.tsx)，同样不会触碰应用包。
 
 ## 三大客户端的差异化适配规则
 
 ### 1. Codex Desktop
 
-- **Windows 微软商店版便携副本保护**：检测到 `WindowsApps` 目录中的商店版时，绝不破坏系统权限去直接修改原目录，而是引导用户先复制一份到用户可写目录创建便携副本，避免微软商店自动更新覆盖汉化或触发权限锁冲突。
-- **菜单与内置插件**使用 Oxc 检查语言开关、菜单和助记符的实际语义。跳过注释、正则、导入和结构属性名。插件展示元数据与资源变更进入同一事务，按原件摘要隔离快照，保留 `hooks`、`mcpServers` 和 `skills`。Windows 改写归档后同步可执行文件内的完整性摘要。
+- **Windows 微软商店版便携副本保护**：检测到 `WindowsApps` 只读目录中的商店版时，绝不破坏系统权限直接改写原目录，而是引导用户克隆至用户可写目录创建受管便携副本（校验包级微软商店 `CodeIntegrity.cat` 溯源与 `codexWindowsAppContainedCore` 可启动性，自动选定权威主程序并配套双架构 `LaunchCodex.exe`）。排查 Windows 版本时严格区分 MSIX 四段包版本号与应用内部三段版本号。
+- **语义 AST 菜单、语言开关与外置内置插件保护**：使用 Oxc AST 解析语言开关、菜单项与快捷键助记符的真实语法语义（跳过注释、正则字面量、模块导入路径与结构属性键名；自带原生中文菜单的构建按消息 ID 增量补齐缺漏词条并保留助记符）。外置 `openai-bundled` 插件展示元数据与归档变更纳入同一笔事务，按原件摘要隔离备份快照，完整保留 `hooks`、`mcpServers` 与 `skills`；Windows 改写归档后同步更新主程序 PE 内嵌完整性摘要槽。
+- **主渲染分离架构（`webview.asar` 只读桥接）与逐条 ICU 签名复验**：针对主进程 `app.asar` 与渲染层 `webview.asar` 分离的客户端架构，管理器以**纯只读方式**解析同级 `webview.asar`，通过 Oxc AST 属性集动态定位语言 Provider、模块依赖编号及简中/台繁/港繁三套语言分块，在主包预加载脚本中以版本化独立哨兵注入桥接逻辑（`webview.asar` 保持零字节修改，覆盖推理强度、用量重置、工作树弹窗、通知与更新重启倒计时等词条；可通过 `CCA_CODEX_WEBVIEW_ASAR` 运行 `node --test scripts/test-codex-renderer.mjs` 验证）。**覆盖任意 `catalog[key]` 前，均会逐条比对现网英文原句与译文的完整 ICU 语法树（占位变量、`plural`/`select` 分支、富文本标签、`<br/>` 换行与 `''` 单引号转义）——单条签名不兼容即自动回退英文原句**，杜绝 FormatJS 渲染白屏。
+- **左下角用量菜单与外置悬浮提示（`usage_menu.js`）**：[用量补丁](../../crates/adapters/codex/src/usage_menu.js)同时识别独立用量菜单（含数值与「管理用量」操作）和账号内嵌用量菜单（含用量标题、已知行标签及同行数值），在鼠标切换行复用菜单外 `rows[].hover.text` 文本节点时同步更新可见提示与无障碍读屏副本，保留倒计时原始数字并按天/时/分/秒顺序匹配（未识别提示保留原文，由 `scripts/test-codex-usage.mjs` 回归覆盖）。
 - **语义化 TOML 语言配置与双向冲突保护（`LocaleFieldPatch`）**：
-  - 使用 `toml_edit` 按语法树精准读写 `[desktop] localeOverride = "zh-CN"`，正确兼容带空格的表头（如 `[ desktop ]`）、带引号键名和用户注释，绝不做正则硬替换或整文件覆盖。
-  - **不可变的首次撤销记录**：仅在首次写入语言字段前，将配置原先的状态（`configExistedBefore`、`desktopTableExistedBefore`、`previousValue` 与 `writtenValue`）保存到跨发行版持久状态目录；重复执行汉化不会覆盖这份首次记录，只有完成干净还原或用户明确解除冲突后才清理。
-  - **再次汉化前检查冲突**：如果用户后来把 `desktop.localeOverride` 手动改成了其他语言（例如 `"ja-JP"`），再次执行汉化时会保留用户的手动设置，不会强行改回 `"zh-CN"`，除非用户明确勾选强制覆盖。
-  - **一键还原前检查冲突**：还原时只检查 `desktop.localeOverride` 这一项——如果它仍是本工具写入的 `"zh-CN"`，则恢复为原值或删除该键（仅当 `[desktop]` 表原本不存在且删除该键后已变为空表时才移除表头）；如果用户后来手动修改过该字段，则保留用户最新值并提示冲突，**绝不会影响用户后续新增的模型、服务商或项目配置**。
+  - 使用 `toml_edit` 按语法树精准读写 `[desktop] localeOverride = "zh-CN"`，兼容带空格表头（`[ desktop ]`）、带引号键名与用户注释。
+  - **不可变的首次撤销记录**：仅在首次写入前将原始状态（`configExistedBefore`、`desktopTableExistedBefore`、`previousValue`、`writtenValue`）持久化至共享状态目录；重复汉化不覆盖该记录，仅在干净还原或人工解除冲突后清理。
+  - **双向冲突检测**：若用户后续将 `desktop.localeOverride` 手动改为其他语言（如 `"ja-JP"`），再次汉化默认保留用户设置（除非显式勾选强制覆盖）；一键还原时仅检查该单字段——未被外部改写则精确恢复原值或删除空键，已被用户改写则保留用户值并提示冲突，100% 保全用户新增的模型、服务商与项目配置。
 
-Codex Desktop 26.1209.22210 已移除旧语言开关。带原生中文菜单的构建可由资源与配置识别。管理器按消息 ID 补齐缺项，语法树定位菜单文案并保留助记键。单个版本的归档摘要不足以决定新构建能否汉化。
+### 2. Claude Desktop（网关与官方订阅双界面）
 
-26.1212.32238 和 26.1212.42035 使用不同的渲染分块。管理器只读解析相邻的 `webview.asar`，按属性集合确定语言 Provider、依赖编号和三地区的实际语言分块。预加载桥接使用独立哨兵。覆盖前逐条比对当前英文消息与译文的 ICU 语法树，包括变量、复数分支、富文本标签、换行和转义。不兼容时该条保留英文。保留宿主数字格式和原始渲染归档。
-
-重复汉化从活动备份规划，提交时绑定当前文件并保留已安装的侧栏。归档回归测试可将 `CCA_CODEX_ASAR` 指向原包或活动备份中的 `primary_asar.bak`，用 `CCA_CODEX_WEBVIEW_ASAR` 指定原版渲染归档。
-
-Windows MSIX 的包版本、应用内版本和镜像目录标称版本可能不同。例如包 26.1212.5555.0 内含应用 26.1212.42035。排查时先核对所启动副本的路径和应用内版本。菜单替换数只反映本次写入，检查主界面语言还要核对语言设置写入结果和渲染器的词典加载情况。
-
-左下角用量菜单由行标签、数值和单独挂载的悬浮提示组成。`rows[].hover.text` 在菜单外渲染，鼠标切换行时可能复用文本节点。[用量补丁](../../crates/adapters/codex/src/usage_menu.js)识别两种入口。独立菜单需要数值和「管理用量」操作。账号菜单需要用量标题、已知行标签和同一行内的数值，只改写命中的明细行。两个入口均会同步更新可见提示和读屏副本。倒计时保留原始数字，按天、小时、分钟、秒顺序匹配。未识别的提示保留原文。可运行 `node --test scripts/test-codex-usage.mjs scripts/test-regional-packs.mjs` 检查延迟挂载、重复悬停、数值更新、受保护内容和地区词条。
-
-两版的三套官方语言模块还按消息 ID 覆盖推理强度、用量重置、工作树弹窗、奖励通知和更新重启倒计时等文案。旧词库缺少新 ID 时使用相同地区的内置值。将 `CCA_CODEX_WEBVIEW_ASAR` 指向原版 webview.asar，运行 `node --test scripts/test-codex-renderer.mjs` 检查三地压缩词典及缺少远端设置时的加载结果。默认使用仓库内置词库，可通过 `CCA_PACK_DIR` 指定导出的九份词库目录。
-
-### 2. Claude Desktop（订阅与网关）
-
-网关从本地 `ion-dist.asar` 读取消息。订阅界面由 Claude 官方页面提供，语言由账号菜单单独选择。管理器在双归档客户端的 `.vite/build/mainView.js` 中写入独立的[订阅界面对齐脚本](../../crates/adapters/claude/src/subscription.js)，只在 `https://claude.ai` 顶层页面运行。它与线路切换组件分开，重新汉化会替换原有的对齐脚本。
-
-脚本根据页面语言目录的版本标识，以 `only-if-cached` 模式查找同源静态中文资源，禁止带凭据、重定向和网络回退。缓存命中时，将官方中文和网关译文按消息 ID 配对。缓存不可用时，仍按复核过的常见原文和消息 ID 匹配。思考深度的档位需要模型菜单上下文，保留订阅页的用量倍率和套餐名。计数以实际显示为准，词库条数不代表在线页面的覆盖率。
-
-带链接的说明与普通标签分开处理。脚本将整段说明拆分为正文和链接文字，核对原文、标签顺序和每个链接边界。隐私中心和隐私政策使用两个具名占位符，分别从当前地区的词库读取链接名。19.9903.1 的“直播模式”没有可复用的网关整句，使用三地分别校对过的补充说明，并复用名字、城市、记忆三个链接的词条。
-
-设置页的外部帮助链接可能带有图标、读屏提示，或与开关共用容器。脚本跳过装饰节点，对复核过的设置行逐段检查正文与链接，只在整组匹配时替换。组织角色说明中的加粗文字、批准提示中的加号图标有独立的标签顺序，不能和链接互换。译文需要补字而原文没有对应文本节点时，只在位置明确的链接旁添加文本，页面复用控件时重新匹配并撤回失效的补字。脚本不解析 HTML，不重建链接，不改写链接地址或事件。
-
-[动态链接清单](../../crates/adapters/claude/src/subscription_dynamic.json)的键是已复核的 154 个消息 ID。数组保存 19.9903.1 的英文原文和需要兼容的旧译。重新汉化时，本机双归档中的 en-US.json 可能已经被翻译，因此需要保留原版句式。管理器还会从本机归档和内置的其他地区词库提取同 ID 的模板。目标译文仍取自当前选区。页面已有语言缓存中的同 ID 模板也可作为匹配来源。
-
-动态匹配支持具名变量、数字、换行和有限的 ICU `select`、`plural` 分支。脚本按分支键对照两侧的整句、链接边界和参数名，并复用页面已显示的值。它不会重新计算金额、时间或复数形式。两个零数量分支没有链接，按完整提示匹配。遇到未知 ID、未支持的结构、变量冲突或链接换序时放弃动态替换。可在导出九份词库后设置 `CCA_PACK_DIR` 并运行 `node --test scripts/test-claude-subscription.mjs`，以覆盖三地版本。
-
-模型说明、输入框轮换提示、侧栏和设置项复用当前地区的网关词条。遇到“您”和“你”差异时，仅在整句匹配已有的网关短句、且该词库没有对应敬语原文时使用称呼规则。手工复核的固定词条和静态消息 ID 的匹配优先。聊天正文、项目名称和输入内容不参与替换。验证时应同时检查菜单重新挂载、悬浮提示复用和切换输入提示后的显示，参见[订阅界面回归测试](../../scripts/test-claude-subscription.mjs)。
-
-运行 `node --test scripts/test-claude-subscription.mjs` 检查菜单重开、动态更新、受保护区域、缓存缺失和来源限制。设置 `CCA_PACK_DIR` 指向导出的九份词库目录时，测试包含港繁。切换线路或提交对话均非测试前提。
-
-- **按数值版本号探测安装目录**：拒绝按文件夹名称字母顺序排序（防止 `app-1.0.9` 排在 `app-1.0.10` 之后导致选中旧版）；优先识别当前活动安装目标，对 `app-*` 目录按数值语义版本号排序，并核验目录内是否存在有效的 `Claude.exe` 和 `resources/(app|ion-dist).asar`。
-- **双包与语言选择**在确认桌面程序和相关后台进程已退出后，分别规划 `app.asar`（主进程和菜单）与 `ion-dist.asar`（前端资源）。Oxc 识别语言列表和上下文，允许列表顺序、数量和局部变量变化。按当前地区增量合并壳层词典、前端消息及香港繁体资源。保留图标、枚举、结构属性和密钥相关数据。Windows 同步双摘要槽，macOS 按包结构同步 plist 和完整性槽。
-- 若主进程使用字节码，优先检查上游 `launcher.js`。订阅页增强和门户分别检测。预加载支持来自 `electron` 和 `electron/renderer` 的具名、别名和命名空间导入，核对实际调用绑定。
-
-每条消息以当前构建中的英文资源为准，核对占位符、ICU 参数类型、复数与选择分支及标签。遇到不兼容的译文会保留原文并报告消息 ID。
-
-[复核规则](../../crates/adapters/claude/src/reviewed)来自已确认的显示位置与英文键值。通过共同出现的字段、字面量和语法上下文定位，位置移动或模块改名可以重新识别。显示文案与条件消息各自检查哨兵，先应用其中一组仍可补齐另一组。令牌计数和模型钩子也按各自上下文判断。
+- **按数值语义版本号探测安装目录**：对 `app-*` 目录按数值语义版本号排序（杜绝字母序将 `app-1.0.9` 排在 `app-1.0.10` 之后），优先识别活动安装目标并核验 `Claude.exe` 与 `resources/(app|ion-dist).asar`。
+- **主副双归档联合规划与动态语言白名单**：确认主程序与配套 `cowork-svc.exe` 等后台服务完全退出后，联合规划 `app.asar`（主进程与原生菜单）与 `ion-dist.asar`（前端渲染资源）。通过 Oxc AST 动态定位 BCP-47 语言白名单数组，按所选地区增量合并壳层词典、前端 `jsonCatalog` 及港繁差异词条（完整保留官方独有键、图标、枚举、结构属性与密钥字段），同步更新 Windows `Claude.exe` 双 PE 摘要槽或 macOS `Info.plist` / `Electron Framework` 66 字节摘要槽。
+- **字节码上游钩子、多制式预加载与带哨兵语义复核规则**：主进程入口存在 `.jsc` 字节码时自动经上游明文 `launcher.js` 介入；预加载脚本同时识别来自 `electron` 与 `electron/renderer` 的具名、别名与命名空间导入并核对真实调用接收者。每条 `jsonCatalog` 译文均核对现网英文原句的完整 ICU 签名（不兼容自动回退英文并记录 ID）；[手工复核规则](../../crates/adapters/claude/src/reviewed)通过兄弟字段、特征字面量（如 `"secret:*"`）与语法上下文动态定位，常规显示组与条件门控组各自持有独立版本化哨兵，令牌计数与模型桥接钩子同样精确可逆。
+- **官方订阅页无凭据缓存对齐（`subscription.js` + `subscription_dynamic.json`）**：网关界面直接读取本地 `ion-dist.asar` 消息，而官方订阅界面运行在 `https://claude.ai` 顶层页面。管理器在 `.vite/build/mainView.js` 写入与门户完全独立的[订阅界面对齐脚本](../../crates/adapters/claude/src/subscription.js)：
+  - 仅以 `only-if-cached` 模式读取同源静态语言资源（禁止携带凭据、禁止重定向与网络回退），结合消息 ID、复核原文与模型菜单上下文匹配译文，保留套餐名与用量倍率，绝不触碰聊天正文、项目名与用户输入。
+  - 带链接段落与设置行拆分为正文与链接边界逐段核对（跳过装饰图标，保留加粗标签与图标顺序，不解析 `innerHTML`、不重建 `<a>` 节点、不改写 `href` 或事件监听器；复用控件时自动撤回失效补字）。
+  - [动态链接清单](../../crates/adapters/claude/src/subscription_dynamic.json)维护经核对的 154 个消息 ID 句式模板（支持具名变量、数字、换行及有限 ICU `select`/`plural` 分支，直接复用页面已渲染的金额与时间值，遇到未知结构或链接换序立即放弃替换；可通过 `node --test scripts/test-claude-subscription.mjs` 覆盖三地词库回归）。
 
 ### 3. Antigravity Desktop
 
-2.40 的更新公告可以独立挂载到窗口，还可能用 Markdown 加粗版本号。通知正文按完整句子匹配，保留版本号、预发布后缀及构建号。仅在 `toast-notification` 中对更新公告开放 Markdown 文本匹配，代码、聊天和输入区仍受保护。停止任务、删除录音、导入 Cookie、推送分支和达到用量上限等弹窗使用独立规则。浏览器回归测试覆盖反复挂载、已打开公告的版本更新和保护区内的相同文案。
-
-Antigravity 词库中的 `preloadAnchors` 记录应用版本、ASAR 摘要和预加载入口。未知构建继续按语法树跟踪窗口的实际 `webPreferences.preload`，区分主窗口和辅助窗口，门户复用同一解析器。入口必须唯一且为可修改的内嵌脚本，拒绝外置、链接和依赖包路径。原生菜单逐文件核对显示上下文。
-
-Windows 2.38.0 的隔离副本曾通过应用汉化、重复应用和逐字节还原，并在真实启动页验证运行时载入。当前的多版本离线回放仅验证归档和事务，登录后的交互仍需实机检查。
-
-macOS 分别枚举系统和用户 Applications 目录下的合法副本，允许切换。Antigravity App 使用 `com.google.antigravity`。Antigravity IDE 的 `com.google.antigravity-ide` 和解包资源走独立扩展入口。
-
-macOS App 2.38.0 的 Apple Silicon 和 Intel ASAR 曾与各自 CodeResources 摘要及 Windows 归档对上。历史样本记录只描述这些文件，其他构建重新预探测。签名、启动、写入和还原见[实机交接](../acceptance/macos-handoff-2026-12-18.md)。
-
-重复汉化和切换品牌标题时，工作台在目标锁内核对活动备份的原始摘要及上次提交后的摘要。当前 ASAR 与已记录的提交结果一致时，从原始归档重新规划，并保留正在使用的入口补丁。安装目录发生独立改写后需重新核对构建。
-
-Windows App 2.40.0 的主窗口使用 `dist/preload.js`。入口分析会跟踪窗口构造时实际使用的 `webPreferences.preload`。针对已核验的 2.40.0 归档，还会在 10 个原生模块中替换菜单、按钮及对话框等显示字段。[主库](../../crates/foundation/i18n-pack/catalog/index.json)每个地区有 9,739 条静态词条和 164 条动态规则。运行时覆盖已识别的标题菜单、导航按钮、设置、工具栏、弹窗和提示。会话标题、自动化名称、输入值、正文、文件树和代码区受保护。[早期版本的安装、启动与还原记录](../acceptance/native-bottom-windows.json)
-
-- **纯 ASAR 运行时注入**：不修改主程序二进制文件，在 `app.asar` 的稳定入口处以幂等起止标记注入表驱动的本地化运行时。运行时支持 Shadow DOM 穿透，并严格隔离用户内容区域（跳过 `<pre>`、`<code>`、Monaco 编辑器、xterm 终端、聊天消息正文、文件树和路径面包屑）。
-- **品牌标题选项与缓存清理**：提供品牌标题三态开关（默认保留英文 `Antigravity`，可选隐藏或中文化）；汉化与还原完成后自动清理 `Cache`、`Code Cache`、`GPUCache` 及 `Partitions/hub-browser-*` 等多级 Electron 字节码缓存，确保界面变更即时生效。
+- **滑动预加载锚点快路径与主窗口 AST 自动回退**：词库 `preloadAnchors` 内嵌已知版本的 `(版本, ASAR 摘要, 预加载入口)` 快路径；遇到未知新构建时，自动通过 Oxc AST 追踪窗口构造器传入的 `webPreferences.preload`，精确区分主工作台窗口与辅助弹窗（强制要求目标入口唯一且为包内可修改脚本，拒绝外置文件、软链与 `node_modules` 路径），10 类原生菜单模块逐文件按 AST 显示上下文无副作用核验。
+- **纯 ASAR 表驱动运行时注入与闭合 Shadow DOM 防护**：**主程序二进制零字节改动**，在 `app.asar` 稳定入口处以幂等起止哨兵注入表驱动运行时。运行时穿透开放 Shadow DOM（组合树祖先深度上限 4096，内置与自定义宿主对归属无法验证的 `<slot>` 插槽统一 Fail-Closed 保留原文，`<slot>` 祖先保护属性动态切换时经 `assignedNodes` 双向还原并保留用户手动编辑，使用 `WeakSet` + `WeakRef` 零泄漏回收），严格隔离 `<pre>`、`<code>`、Monaco 编辑器、xterm 终端、聊天消息正文、文件树与路径面包屑；仅在 `toast-notification` 更新公告中开放完整句式 Markdown 版本号加粗匹配。
+- **多副本隔离、品牌标题三态开关与字节码缓存清理**：macOS 同时识别 `/Applications` 与 `~/Applications` 下的 `com.google.antigravity` 应用包（IDE `com.google.antigravity-ide` 独立走 VSIX 通道）。提供品牌标题三态选项（默认保留英文 `Antigravity`，可选隐藏或中文化）；汉化与还原完成后自动清理 `Cache`、`Code Cache`、`GPUCache` 及 `Partitions/hub-browser-*` 等多级 Electron 缓存使界面即时生效。
 
 ## 离线词库与质量门禁（`crates/foundation/i18n-pack`）
 
 ### 词条主库与编译
 
-[主库索引](../../crates/foundation/i18n-pack/catalog/index.json)只在顶层维护一个词库版本 `packVersion`。三端共用这个版本，按客户端和地区输出九份文件。`clientVersions` 记录适配的客户端版本，仅供维护时查阅。各客户端还可配置保护选择器和输出分区。
-
-修改译文时，直接编辑 [catalog](../../crates/foundation/i18n-pack/catalog) 下对应客户端的 JSONL。每行用同一个键标识一条记录，简中、台繁、港繁三列都必须填写。不同客户端的同名键彼此独立。主库只保留当前内容，历史修订由 Git 管理。
+[词条主库索引](../../crates/foundation/i18n-pack/catalog/index.json)在顶层统一维护单一词库版本号 `packVersion`（`clientVersions` 仅记录参考适配版本），按客户端与地区编译生成 [packs/](../../crates/foundation/i18n-pack/packs) 下的九份离线词库文件与清单。修改译文时直接编辑 [catalog/](../../crates/foundation/i18n-pack/catalog) 下对应客户端的 JSONL（每行以唯一键同时维护 `zh-CN`、`zh-TW`、`zh-HK` 三列；不同客户端同名键彼此独立）：
 
 | 分区 | 匹配依据 | 三地分别维护的内容 |
 | --- | --- | --- |
-| `entries` | 键、原文、作用域、是否匹配静态 JS | 显示译文 |
-| `jsonCatalog` | 官方消息 ID | 含 ICU 参数和链接标记的译文 |
-| `dynamicPatterns` | 键、正则、作用域 | 动态输出模板 |
-| `pluginMetadata` | 插件 ID | 显示名、描述、分类、提示词 |
+| `entries` | 键、英文原文、作用域、`staticJs` 标记 | 界面静态显示译文 |
+| `jsonCatalog` | 官方消息 ID（可附已核实 `source`） | 含 ICU 参数与富文本链接标记的译文 |
+| `dynamicPatterns` | 键、正则表达式、作用域 | 保留捕获组引用的动态输出模板 |
+| `pluginMetadata` | 内置插件 ID | 显示名、描述、分类与等长提示词数组 |
 
-匹配原文由静态条目保存。仅以 ID 查找的消息可以补充已核实的 `source`，没有原文时保留 ID。各客户端专用的脚本、兼容句式、归档摘要及代码保护由适配器管理。
-
-在仓库根目录执行下列命令。离线编译结果随源码提交，Rust 构建直接读取这些文件。改动主库后重新编译并一起提交生成结果。`npm run build` 和 CI 的隐私测试都会先核对主库与生成结果，手改生成文件或遗漏重新编译会失败。
+离线编译产物随源码入库供 Rust 编译期直接嵌入；`npm run build` 与 CI `npm run test:privacy` 均会在内存中重编译并逐字节校验九包与清单，手改生成文件或漏跑编译均会直接阻断门禁：
 
 | 命令 | 用途 |
 | --- | --- |
-| `npm run i18n:build` | 重新生成 [packs](../../crates/foundation/i18n-pack/packs) 九包和清单 |
-| `npm run i18n:build -- --app claude` | 只编译一个客户端的三个地区到 `target/i18n-packs/claude`。客户端还可选 `codex` 或 `antigravity` |
-| `npm run i18n:check` | 在内存重新编译并逐字节核对九包与清单 |
-| `npm run test:i18n` | 运行一致性检查、独立改译、错误输入、发布兼容及对比工具测试 |
-| `npm run i18n:remote` | 在固定目录 `target/packs` 覆盖生成紧凑九包和热更新清单。另存时可指定 `-- --out <目录>` |
-| `node scripts/compare-i18n-packs.mjs before after --out report.json` | 比较两份同格式九包快照，检查内容、顺序、文件摘要及清单，仅忽略清单发布时间 |
+| `npm run i18n:build` | 从主库重新编译生成 `packs/` 九包与清单（可通过 `-- --app codex\|claude\|antigravity` 单编某端至 `target/i18n-packs/<app>`） |
+| `npm run i18n:check` | 在内存中重新编译并逐字节核对九包与清单一致性 |
+| `npm run test:i18n` | 运行三地结构对齐、港繁差异、ICU 分支、助记符、叠词拦截与对比工具回归测试 |
+| `npm run i18n:remote` | 在 `target/packs`（或 `-- --out <目录>`）生成紧凑格式热更新九包与远端清单 |
+| `node scripts/compare-i18n-packs.mjs before after --out report.json` | 对比两份同格式九包快照的内容、顺序、摘要与清单差异（仅忽略 `publishedAt`） |
 
-离线和标准热更新清单共用索引的 `publishedAt`。相同主库重复编译时，各自的清单摘要保持不变。发布时更新索引的日期与版本。显式改版、补词或使用外部目录时，热更新清单采用实际构建时间。离线文件和紧凑文件的排版不同，发布时应使用对应清单的摘要。
+### 地区选择、叠词拦截与 SHA-256 钉扎热更新
 
-编译时会检查缺失地区、键冲突、叠词、链接标记、参数和动态规则的捕获组。有原文的记录还会检查原文中的参数与标记。客户端归档测试另行核对实际消息 ID 及 ICU 参数。
-
-[首次迁移对照记录](../acceptance/i18n-catalog-migration-2026-12-18.json)保留了旧版和新版九包的逐文件摘要、各类词条数量、离线清单变化及三端原版归档的补丁比对结果。
-
-### 构建与地区选择
-
-默认 Release 仅提供 `zh-CN`。仓库保留三端九份编译结果，调试构建或显式启用 `i18n-pack/traditional` 的测试构建支持以下三种请求。命令、词库解析、热更新和升级后的自动汉化共用 [PackLocale::bundled](../../crates/foundation/i18n-pack/src/lib.rs)。旧配置与清单中的繁体标识仍可读取，简中构建明确拒绝手动选择不支持的地区，自动重汉化使用简中。
-
-| 请求 | 离线词库 | Codex 原生菜单 | Claude 资源 | Antigravity |
+| 地区代码 | 离线词库 | Codex 原生菜单 | Claude 资源目录 | Antigravity |
 | --- | --- | --- | --- | --- |
-| `zh-CN` | 简中 | `zh-CN.json` | `zh-Hans` | 简中规则 |
-| `zh-TW` | 台繁 | `zh-TW.json` | `zh-Hant` | 繁中规则 |
-| `zh-HK` | 香港用语 | `zh-HK.json` | `zh-Hant`（壳层与前端使用港繁） | 港繁静态与动态规则 |
+| `zh-CN` | 简体中文 | `zh-CN.json` | `zh-Hans` | 简中静态与动态规则 |
+| `zh-TW` | 台湾正体 | `zh-TW.json` | `zh-Hant` | 台繁静态与动态规则 |
+| `zh-HK` | 香港繁体 | `zh-HK.json` | `zh-Hant`（壳层与前端注入港繁词条） | 港繁静态与动态规则 |
 
-桌面端可用 `cargo build -p cca-app-manager --release --features traditional` 启用繁体资源。支持繁体的构建在「更多汉化操作 → 更新词库」中按客户端选择下次汉化语言。本次运行期间保留选择，关闭弹窗后用「一键汉化」或「重新汉化」应用。默认简中发布构建不显示选择器。
+- **构建特性门控**：命令、词库解析、热更新与升级自动恢复统一由 [PackLocale::bundled](../../crates/foundation/i18n-pack/src/lib.rs) 裁决。默认简中构建拒绝手动选择繁体并在自动恢复时归一为 `zh-CN`；使用 `cargo build -p cca-app-manager --release --features traditional` 构建后，「更多汉化操作 → 更新词库」开放按客户端切换下次汉化语言（外部清单有独立 `zh-HK` 包时优先核验采用，缺失时校验同应用 `zh-TW` 包后结合[香港用语转换表](../../crates/foundation/i18n-pack/regions/zh-HK.json)派生兼容结果）。
+- **连续叠词与语法质检**：编译与热更新打包期间，[重复词检查器](../../scripts/i18n-repetitions.mjs)逐条扫描三地译文、动态模板与插件提示词，一旦检出非原文固有的 2–16 字连续重复词组（如“电子电邮”“资料资料夹”），立即输出文件名与键名并中止构建。
+- **公网 HTTPS 钉扎热更新**：独立词库热更新强制要求公网 HTTPS、禁止任何 `3xx` 重定向，先核对用户传入的 64 位清单 SHA-256，再逐包校验文件 SHA-256、客户端、语种与版本号（低于内置版本的托管包不覆盖内置译文，同版本修订可生效），全部通过 `lint_pack` 占位符、结构标识符、动态捕获组与冲突检查后，在跨进程锁内先落盘摘要命名文件再原子替换清单（中途失败完整保留旧快照）。
 
-内嵌港繁直接读取主库编译出的独立文件。外部清单有港繁包时优先校验并采用，校验失败则终止。旧清单缺少港繁包时，校验同应用台繁包后才使用[香港用语表](../../crates/foundation/i18n-pack/regions/zh-HK.json)生成兼容结果。两者均缺少时读取内嵌港繁。Claude 官方壳层原有繁体文案仍沿用地区转换，主库港繁译文不会再转换。
+### 跨模块保护分析与加密增量缓存
 
-### 差异词条与热更新
+对 Claude 等大型归档进行静态 JS 替换前，[模块批次分析器](../../crates/foundation/i18n-pack/src/js_patch/archive.rs)基于对齐 Node.js v24 模块解析规范的 `js_module_resolver` 构建全归档跨文件依赖图（[graph.rs](../../crates/foundation/i18n-pack/src/js_patch/graph.rs)、[calls.rs](../../crates/foundation/i18n-pack/src/js_patch/calls.rs)、[properties.rs](../../crates/foundation/i18n-pack/src/js_patch/properties.rs) 采用分页紧凑索引与 65,536 节点分区队列传播，建图完成后无候选替换的只读依赖模块可提前释放源码内存，超 `2 MiB` 只读文件执行线性静态导入扫描，未收敛或动态未知路径一律保守保护）。
 
-生成内嵌词库清单和构建远程地区包时，[重复词检查](../../scripts/i18n-repetitions.mjs)逐一核对目标文案，包括地区转换后的消息、动态模板和插件提示词。出现连续重复的 2 至 16 字词组时，脚本给出文件名和键并停止写入。结合英文和界面上下文改写译文。确实需要重复的用法按消息 ID 和原句限定，避免全局豁免或自动删字。
+大于 `1 MiB` 的 JS 批次依次查询[进程内有界 LRU 缓存](../../crates/foundation/i18n-pack/src/js_patch/cache.rs)（逐模块扫描上限 `16,384` 项 / `24 MiB`，整包保护求解上限 `4` 项 / `32 MiB`，独立扫描最多 3 线程并行并按原序归并）与管理器[本地加密磁盘缓存](../../crates/workbench/src/analysis_cache.rs)（缓存不存完整源文件、AST 或译文，每次命中后仍重验源码 SHA-256 并用当前词典实时生成补丁）：
 
-远程编译默认直接使用主库。可选的 `--hk-overrides <文件路径>` 只修改本次发布的独立港繁包。传入 `--builtin-dir` 自定义目录时保留旧行为，只有显式提供差异且译文变化时才从台繁新增香港包。差异 JSON 最外层使用 `codex`、`claude`、`antigravity` 中的一个或多个应用名。每个应用按下表指定要替换的文字。
+- **严守 R8 只读零写盘纪律**：只读扫描、变更预览与后台兼容性预探测**仅查询已存在的磁盘缓存条目，未命中时仅在内存计算，绝不创建目录、密钥或 `cache.lock` 锁文件**；仅在用户显式发起补丁写操作时才允许向 `<SharedStateRoot>/js-analysis-cache` 持久化分析结果。缓存键同时绑定记录类别、格式版本与[分析引擎构建指纹](../../crates/foundation/i18n-pack/build.rs)，解析器或求解器升级后旧缓存自动失效。
+- **跨平台 AEAD 加密密封与有界配额**：磁盘缓存统一加密（Windows 使用当前用户 DPAPI，macOS 与 Linux 使用私有目录下 `0600` 独立密钥加 `ChaCha20-Poly1305`，[seal.rs](../../crates/workbench/src/analysis_cache/seal.rs) 将 AAD 绑定预期文件键，[codec.rs](../../crates/foundation/i18n-pack/src/js_patch/codec.rs) 二次校验长度、词典槽位与 UTF-8 字符边界；校验失败或锁争用自动退回内存实时重析）。单对象原始载荷上限 **32 MiB**，磁盘最多保留 **32 个**加密文件、总容量上限 **128 MiB**，写缓存时自动清理超 **30 天**条目与异常暂存并按写入时间淘汰旧项。
 
-| 字段 | 允许修改的内容 |
-| --- | --- |
-| `entries` | 按已有词条键替换目标文字 |
-| `jsonCatalog` | 按已有消息 ID 替换译文 |
-| `dynamicPatterns` | 按已有规则键替换输出模板，保留正则和捕获引用 |
-| `pluginMetadata` | 按插件 ID、字段名覆盖已有显示文案，提示词数组保持等长 |
+## 单事务叠层写入与语言冲突恢复
 
-[远程构建脚本](../../scripts/build-remote-i18n-packs.mjs)保留原有的外部补词参数。Claude 的消息 ID 和 Antigravity 的英文原文均以主库为准，只有新增的上游台繁补词需要为港繁生成兼容译文。已维护的港繁条目不随台繁值联动。编译时检查重复键、地区缺失、变量、动态引用、插件结构及重复词。可用[清单脚本](../../scripts/generate-i18n-pack-manifest.mjs)复核文件摘要。
-
-手动更新词库与可配置的[兼容源同步](compatibility-feed.md)分别处理。生产环境使用公网 HTTPS，禁止重定向。先验证指定的清单 SHA-256 和完整索引，再下载当前构建支持的语言。对每份文件核对 SHA-256、应用、语言和版本，执行 `lint_pack` 检查占位符、结构标识符、动态规则、保留标记和冲突。全部通过后才在跨进程锁内发布。先保存按摘要命名的文件，最后原子替换清单，更新失败时保留旧快照。低于内嵌版本的托管包不会覆盖内嵌译文，同版本修订可以生效。
-
-### 跨模块保护分析
-
-Claude 加载归档时，通过[模块批次](../../crates/foundation/i18n-pack/src/js_patch/archive.rs)复用普通 JS 的首次解析结果，同时提取依赖、模块语法和候选替换。TypeScript 文件仍按扩展名选择语法。所有模块注册后再构建跨文件依赖，建图完成的模块若无候选替换，且适配器无需原文，可以提前释放其源字符串。只读依赖仍参与保护分析。
-
-[依赖图](../../crates/foundation/i18n-pack/src/js_patch/graph.rs)按模块连续记录节点归属。每 255 个节点共用一页，节点用一个字节指向页内非空集合，单值内联，多值才分配列表。邻接表仅为非空行存储偏移，按实际范围选择索引宽度。传播时每 65,536 个节点为一分区，本地队列只保存 16 位偏移。跨区边会调度对应分区，已有分区可再次入队。
-
-[函数调用](../../crates/foundation/i18n-pack/src/js_patch/calls.rs)和[属性读写](../../crates/foundation/i18n-pack/src/js_patch/properties.rs)按插入顺序紧凑存储，超出紧凑表示范围时保留原始宽度。若初始边已达到增量预算，求解器仍执行完整的首轮传播，按需为该轮会读取的属性写入建索引。引用解析、预算和保护状态覆盖整个归档，动态导入和无法完全求解的路径仍按保守规则处理。
-
-构图时，短标识符、小作用域的前三个绑定和常见参数列表采用内联存储。函数结束后释放局部绑定，闭包仍持有分析节点之间的边。对普通标识符参数，值和静态键查询共用一次作用域查找。只有需要常量键的调用才分配对应列表，保留参数位置与展开语义。
-
-[函数签名及数组元素](../../crates/foundation/i18n-pack/src/js_patch/storage.rs)按连续区间保存，容器类别每节点占两位。单值集合直接沿边传播，遇到多个值仍按原有顺序合并并检查传播预算。超出紧凑编码范围时切换到完整宽度，保留数组空位、展开参数和嵌套结构。
-
-### 增量分析缓存
-
-小于 1 MiB 的 JS 批次直接分析。其余批次优先查[进程内缓存](../../crates/foundation/i18n-pack/src/js_patch/cache.rs)，再查管理器提供的[本地缓存](../../crates/workbench/src/analysis_cache.rs)。磁盘命中后将结果放回内存。未接入管理器存储的库调用仅使用内存。下表为内存上限，按最近使用顺序淘汰。
-
-| 层级 | 复用条件 | 保留内容及上限 |
-| --- | --- | --- |
-| [逐模块扫描](../../crates/foundation/i18n-pack/src/js_patch/prepass.rs) | 模块路径、完整源字节、只读标志、扫描模式、结构属性列表、词典槽位及角色一致 | 语法标志、显式依赖、候选位置和角色。最多 16,384 项，载荷最多 24 MiB |
-| 整包保护 | 所有模块内容、路径、只读标志和顺序一致，且包元数据、遗漏路径、受限导入、动态加载与降级信息一致 | 受保护的位置和保守导出标志。最多 4 项，载荷最多 32 MiB |
-
-大批次的独立扫描最多使用 3 个线程，解析器的临时内存由各线程独立复用。结果按原始顺序交还调用线程。需要动态选择第三方依赖时仍按原有顺序收集完整包提示。显式依赖和模块语法解析继续分别遵循 JS 和对应文件扩展名的规则。
-
-缓存不保存整份源文件、AST、译文、回调返回值或依赖图。每次都用当前词典重新生成补丁并执行当前保护回调。即使只有一个只读消费者发生变化，也会重新分析整包的跨文件引用。可复用的局部扫描结果不会替代跨模块保护。
-
-Claude 在完整加载第三方依赖、需要解析显式导入的批次中，达到缓存阈值且首个模块命中时逐个读取和回放。每个模块仍校验归档条目并计算源码摘要。除适配器需要的原文外，回放后仅保留依赖、候选、摘要和 UTF-8 边界等信息。整包保护命中后，先过滤受保护位置，再重读需要修改的源码。整包未命中则恢复所有已释放的源码并重新求解。所有重读均须在发出首份 JS 补丁前通过摘要比对。
-
-归档中只有一个数据块的文件可共用一次 SHA-256 计算，仍分别比对整文件和分块声明。Claude 的两份归档独立并行计算完整 SHA-256，线程不可用时顺序计算。摘要用于核对来源、绑定备份和复查提交结果。脚本定位使用当前模块的语义和原文。
-
-只读扫描、预览和预探测仅查询已有条目，未命中时在内存中计算，不创建目录、密钥或锁。显式写入操作可将分析结果保存到当前用户的共享状态目录 `js-analysis-cache`。每种扫描策略的最近一批模块合成一个文件，读取时按模块的 SHA-256 独立匹配。整包保护结果按完整输入另存。文件键包含记录种类、格式版本和[分析引擎构建指纹](../../crates/foundation/i18n-pack/build.rs)，解析器、模块解析规则、求解器、编解码或锁定依赖变化都会使旧记录失效。旧记录按相同配额和期限自然淘汰。
-
-显式依赖可能包含本地路径。Windows 使用当前用户 DPAPI，macOS 和 Linux 使用私有目录下的 0600 密钥和 ChaCha20-Poly1305。[密封层](../../crates/workbench/src/analysis_cache/seal.rs)将认证绑定到预期文件键。[解码器](../../crates/foundation/i18n-pack/src/js_patch/codec.rs)再校验长度、槽位、UTF-8 边界和保护区间。认证失败、损坏、过期、锁冲突或目录不可用时重新分析。跨进程锁仅覆盖短暂的文件操作，不覆盖建图、求解或汉化写入。
-
-每个对象原始载荷最多 32 MiB。已发布的加密文件最多 32 个，合计不超过 128 MiB。获准写入缓存时清除超过 30 天、异常大小及中断遗留的暂存文件，容量不足按写入时间从旧到新淘汰。命中不续期。同目录暂存并原子替换，遇到不认识的文件名、目录或链接保持原样。
-
-用 `scripts/measure-localization.ps1 -SimplifiedOnly -MeasureRestart -OutputDir <新目录>` 复测。每端用空目录启动，原进程再执行一次，然后新进程复用同一目录。报告分别保存在输出目录、`warm/` 和 `restart/`。以模块和整包的实际内存命中、磁盘命中及重算计数辨别复用，非分析路径只能比较重复执行开销。
-
-## 组合写入与冲突处理
-
-汉化和门户使用同一份已核验的原版视图分层规划。主包和副包分别选择保留现场、原样还原或重新打包，最终视图统一复核后进入事务。关闭汉化和完全还原是两个独立动作。Codex 侧栏标记必须同时匹配应用版本、主入口和可信原件。标记缺失且残留注入模块、字段不完整或未知格式时停止。
-
-Codex 用户手动修改语言后，可在「高级工具 → 词库与路径」选择 Codex，或在侧栏相应安装位置的词库区域点击「处理 Codex 语言设置冲突」。确认前核对实际安装位置。取消或切换副本不会清除旧还原记录，确认后保留当前语言。
+- **单事务 `AsarOverlay` 叠层与组件解耦**：汉化与进程内配置门户统一在经 SHA-256 校验的同版 `BackupSet` 原件视图上按序分层规划，主包与副包各自独立决策执行 `KeepLive`、`RestoreExactStock` 或 `RepackStock`，经四道写前护栏对合成视图整体复核后在同一笔 WAL 事务内原子提交。「单独关闭汉化（保留插件）」「单独移除插件（保留汉化）」与「完整还原原版」严格正交解耦。
+- **双布局可达的 Codex 语言冲突处理**：当外部手动修改 Codex `config.toml` 的 `desktop.localeOverride` 触发双向保护提示时，用户可在默认布局「高级工具 → 词库与路径」或侧栏布局对应副本的词库面板点击「处理 Codex 语言设置冲突」——执行前精确核对当前选定副本与冲突状态，确认解除后保留用户当前自选语言并安全结清首次撤销基线。

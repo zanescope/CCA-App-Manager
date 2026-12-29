@@ -1,6 +1,6 @@
 # CCA-App-Manager Phase 0–4 联合复核
 
-本轮以 `4a52010` 为交付基线，回看 `2f73fd8` 的在途快照、`53f57e2` 的实机合流成果和各阶段提交。详细的原始需求与旧提交链见[设计蓝图](../design/architecture-review-2026-12-25.md)、[前次联合验收](phase-4-joint-acceptance-2026-12-29.md)及[旧分支记录](phase-4-branches-2026-12-29.md)。本轮按真实使用顺序补测，重点检查跨次启动、同版覆盖、异步重试、回执失效和跨平台条件编译。
+本轮以 `4a52010` 为交付基线，回看 `2f73fd8` 的在途快照、`53f57e2` 的实机合流成果和各阶段提交。详细的原始需求与旧提交链见[设计蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)、[前次联合验收](phase-4-joint-acceptance-2026-12-29.md)及[旧分支记录](phase-4-branches-2026-12-29.md)。本轮按真实使用顺序补测，重点检查跨次启动、同版覆盖、异步重试、回执失效和跨平台条件编译。
 
 ## 条款与回归证据
 

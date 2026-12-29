@@ -1,70 +1,75 @@
 # 三端兼容规则的离线签发与远端同步
 
-CCA-App-Manager 使用构建时确定的地址和公钥，读取带 Ed25519 签名的兼容清单。发布者可以暂停特定客户端构建的汉化或插件安装、声明最低管理器版本、标记已验证构建，或更新安装目录和词库的摘要。规则只能选择本机已有能力。新增解析算法、插件代码和信任公钥需要交付新的管理器构建。
+[架构设计](../ARCHITECTURE.md) · [验证与交付标准](../TESTING.md) · [安装生命周期](lifecycle.md) · [客户端适配与词库](localization.md)
 
-## 本地识别与恢复
+`CCA-App-Manager` 通过编译期固化的同步地址与 Ed25519 验签公钥，拉取并校验离线签名的兼容清单（`compatibility.json`）。发行方无需重发管理器安装包，即可远端熔断特定客户端构建的汉化或插件写入、提高最低管理器版本要求、标记已实测构建，或同步更新软件目录与三地离线词库摘要。
 
-### 如何决定某项操作是否可用
+> [!IMPORTANT]
+> **远端兼容源的能力边界**：签名清单仅用于开关和调度本机已内置的适配能力，**绝不下发或执行任何外部解析脚本、插件二进制或新公钥**——新增 AST 解析算法、更新原生插件模块或轮换信任公钥，均须通过发布新版管理器构建完成。
 
-1. **识别副本。** 按客户端、当前物理安装根、系统平台和主 ASAR 中的内部版本匹配。`platform` 使用 [host_platform](../../crates/workbench/src/installer_trust.rs) 报告的系统架构。Windows ARM64 上的 x64 仿真进程和 macOS Apple Silicon 上识别为 Rosetta 的进程均按原生 arm64 匹配。进程内插件另行核对宿主 ABI。Windows Codex 的特定 MSIX 包版本证据只能追加限制，不能授予已验证状态、当作应用版本区间或触发插件更新。版本证据缺失时，可能命中的禁令仍须检查。
-2. **核对原始文件。** 仅当同一客户端、同一版本的活动备份中，某个归档的最后提交摘要与现网文件一致时，才用该归档的原件摘要匹配规则。主包和副包分别判断。没有相应证据时使用当前文件摘要。
-3. **合并所有命中规则。** `localization` 与 `plugin` 分别取交集。任一规则关闭该功能，精确版本或双摘要规则也无法解禁。`minimumManagerVersion` 和 `pluginRevision` 分别取最高值，对应 Rust 的 `minimum_manager_version` 和 `plugin_revision`。管理器低于最低版本时两项写入都暂停，用户仍可还原和移除插件。要解除否决，发布者必须在更高序号的完整清单中撤销或缩小对应限制。
-4. **判定验证证据。** 按是否给出副摘要、主摘要、精确版本、版本区间、平台依次比较具体程度，从最具体的命中规则读取 `verified`。它只描述发布者的验证范围。macOS 要求匹配明确的平台与主摘要，双包安装还要匹配副摘要。旧版未指定平台的禁令继续生效。
-5. **运行本地预探测。** 有效签名快照精确覆盖全部归档且本地检查通过时可显示 `L0`。结构完整通过可显示 `L1`。跳过不兼容增强项时显示 `L2` 并列出明细。核心入口、完整性槽或签名等关键条件不满足时暂停写入。没有命中规则的未知构建也要经过本地检查。详见[规则合并](../../crates/workbench/src/compatibility_feed.rs)、[本地策略](../../crates/workbench/src/compatibility/policy.rs)和[预探测](../../crates/workbench/src/compatibility/probe.rs)。
+## 本地识别与恢复机制
 
-例如，全局规则暂停 Claude 插件，版本区间要求管理器至少为 `1.0.0`，某个精确构建声明 `verified` 并要求插件修订号 3。该构建仍禁止安装插件。满足管理器版本和本地检查后，汉化可单独进行。
+### 五步准入与兼容性裁决流程
 
-### 用户选择、词库和组合恢复
+1. **绑定物理副本与系统原生平台**：按客户端类型、当前选中的物理安装根目录、操作系统原生架构及主包 `app.asar` 内部应用版本号进行匹配。其中 `platform` 统一取 [host_platform](../../crates/workbench/src/installer_trust.rs) 识别的操作系统原生架构（Windows ARM64 上运行的 x64 WOW64 进程、macOS Apple Silicon 上通过 Rosetta 运行的进程均按原生 `arm64` 匹配规则；进程内原生插件在部署前会额外独立核验宿主二进制真实 ABI）。对于 Windows Codex，特定 MSIX 四段包版本证据**仅可叠加额外限制**，不能单独授予 `verified` 状态、充当应用版本区间或触发插件修订升级；即使无法提取版本号，所有可能命中的负面禁令仍会照常求值。
+2. **还原原件摘要进行规则匹配**：仅当同客户端、同版本的活动备份集（`BackupSet`）中记录的「上次提交后归档摘要」与当前现网文件一致时，才取备份集中保存的**原版（`Stock`）归档摘要**去匹配兼容规则（主包与副包各自独立核对）；若无匹配的已提交备份证据，则直接按当前磁盘文件摘要匹配。
+3. **全命中规则单调否决合并（取交集）**：对命中当前副本的全部规则执行**单调否决求交集**——`localization` 与 `plugin` 任一命中规则设为 `false` 即全局否决（即便另有更具体的精确版本或双摘要规则设为允许也无法解禁）；`minimumManagerVersion`（Rust `minimum_manager_version`）与 `pluginRevision`（Rust `plugin_revision`）分别取所有命中规则中的**最大值**。当本机管理器版本低于 `minimumManagerVersion` 时，汉化与插件写入一律暂停，但用户仍可正常执行一键还原或卸载已有插件。若要解除既有否决，发行方必须签发更高 `revision` 的完整新清单显式撤回或收窄对应限制。
+4. **按具体程度读取正向 `verified` 范围**：在未被否决的前提下，按「副包摘要 → 主包摘要 → 精确版本 → 版本区间 → 平台」的具体程度排序，从最具体的一条命中规则读取 `verified` 标记（仅代表发行方已完成该构建的实测验证）。签发 macOS `verified` 规则必须明确指定平台与主包摘要，双归档客户端（Claude）还必须同时匹配副包摘要；未限定 `platform` 的跨平台负面禁令全局生效。
+5. **执行本地零副作用预探测（Dry-Run Probe）**：
+   - **`L0`（已验签全量通过）**：处于有效期内的签名快照精确覆盖全部目标归档，且本机结构与安全检查全部通过；
+   - **`L1`（结构试探完整通过）**：核心入口、完整性槽与全部可选增强项均通过本地语义 AST 预探测；
+   - **`L2`（降级可用）**：必改核心入口唯一命中且安全护栏通过，但部分可选增强项失配或被伴生 `.jsc` 遮蔽——自动原子跳过该增强组并在界面展示跳过明细；
+   - **暂停写入（Fail-Closed）**：核心入口缺失或歧义、找不到可同步的完整性摘要槽、二进制 ABI 或签名不满足要求时立即中止，保持目标目录零写盘。未命中任何远端规则的未知新版构建同样须完整通过上述本地预探测。详见[规则合并](../../crates/workbench/src/compatibility_feed.rs)、[本地策略](../../crates/workbench/src/compatibility/policy.rs)与[预探测实现](../../crates/workbench/src/compatibility/probe.rs)。
 
-- `client-compatibility/<渠道状态标识>/<app>-<root_id>.json` 记录用户选择。定制渠道目录哈希保留 `flavor_id` 原始字节。Claude Squirrel 同一父目录下的数字 `app-X.Y.Z` 目录延续同一份选择。只读商店目录和可写便携副本分别判断。旧记录缺失时不会在扫描阶段猜测语言并写入。
-- 用户确认使用外部词库后，管理器将已验证且按地区处理的词库序列化，原子保存到 `<SharedStateRoot>/custom-packs/<app>-<sha256>.json`。`Intent` 保存摘要、语种、品牌与配置选项，写入前限制为小于 8192 字节。原导入路径及每次跳过的增强项不写入该记录。恢复时重新核对摘要、客户端、地区和词库质量。旧记录没有快照或快照损坏时，保留选择，提示重新选择目录或显式切换内置词库。可独立恢复的插件仍可处理。[快照读写](../../crates/workbench/src/compatibility/language.rs)
-- 只读检查会复核安装位置、版本、主副包及外部树、插件配置、词库与兼容状态。JS 分析只读取已有磁盘缓存并更新有界内存缓存。只有已确认的补丁操作才可保存分析结果。用户启用自动恢复后，只有具备可信基线、可核验原件和历史选择的副本才进入写入阶段。运行中、未结算事务、签名验证器暂不可用或文件变化都会使恢复推迟或停止。
-- 同时恢复汉化和插件时，[ClientDriver](../../crates/workbench/src/coordinator/composition.rs) 从校验过的原件建立 `AsarOverlay`，先规划语言层，再在其结果上规划插件层。主副包各自选择 `KeepLive`、`RestoreExactStock` 或 `RepackStock`。每个需重包的归档最多重包一次，归档及关联的完整性变更由同一事务提交。事务预像绑定操作前的现网文件。仅一项兼容且获授权时可单独恢复，另一项偏好保留。Codex 侧栏要求完整的安装标记与匹配的已核验原件，未满足条件时禁止重写。
-- 同版重装和受控回退须先完成[安装后的启动确认](lifecycle.md)。管理器重新核对版本、安装根、基线及选择，按实际生效的组件记录结果。自动恢复不会主动关闭客户端或采纳新的本机初始基线。
+> **求值示例**：假设全局规则暂停了 Claude 插件（`plugin: false`），某版本区间规则要求 `minimumManagerVersion: "0.1.0"`，而某精确构建规则声明了 `verified: true` 与 `pluginRevision: 3`——合并后该构建**依然禁止安装插件**；在满足管理器版本 `>= 0.1.0` 且本地预探测通过时，汉化可单独正常执行。
 
-## 快照、资产与时间
+### 用户意图、自定义词库快照与单事务组合恢复
 
-缓存目录为 `<SharedStateRoot>/compatibility-<渠道缓存标识>`。默认渠道沿用历史 `cacheId`。独立密钥按公钥字节及原始发行标识隔离。读取时复验签名，旧版仅有 `active.json` 的缓存也能提供序号下限。扫描和预览不会为此迁移文件。[缓存与过期处理](../../crates/workbench/src/compatibility_feed/retention.rs)
+- **按物理实例与原始渠道字节隔离意图**：用户偏好保存在 `client-compatibility/<渠道状态标识>/<app>-<root_id>.json`。派生渠道目录哈希时严格保留 `flavor_id` **原始字节**；Windows Claude Squirrel 同一父目录下的版本目录 `app-X.Y.Z` 自动延续同一份偏好，只读商店目录与可写便携副本彼此独立；偏好记录不存在时，只读扫描绝不会猜测默认语种落盘。
+- **自定义词库编译快照与 `8 KiB` 意图上限**：用户导入并确认外部自定义词库后，管理器将通过质检并完成地区处理的词库原子缓存至 `<SharedStateRoot>/custom-packs/<app>-<sha256>.json`；`Intent` 文件仅记录词库摘要、语种、品牌标题与配置开关（写入前强制校验序列化总大小 `< 8192` 字节，不保存原始导入路径，也不落盘每次动态预探测跳过的增强项）。自动恢复时会重新核验快照摘要、客户端、地区与词库质量；若自定义记录缺少缓存快照或快照损坏，管理器保留原偏好并弹窗提供**「重新选择自定义词库目录」或「切换为内置词库」**双选项（可独立恢复的插件不受阻塞，照常恢复），详见[语言快照读写](../../crates/workbench/src/compatibility/language.rs)。
+- **只读预检零写盘与自动恢复前置门控**：只读扫描与预探测会联合校验安装路径、版本号、主副归档、外置 `unpacked` 目录树、插件配置、词库摘要及兼容源状态；其间 JS 跨模块分析**仅查询已有磁盘缓存并更新有界内存 LRU**，只有用户确认执行的补丁写操作才允许持久化分析缓存。开启自动恢复后，仅同时具备「可信基线 + 可核验原件备份 + 已存启用意图」的副本才会进入写入阶段；客户端仍在运行、存在未结算 WAL、系统签名验证器暂不可用或现场文件已漂移时，自动恢复会自动推迟或中止。
+- **`AsarOverlay` 单事务叠层与三态归档提交**：同时恢复汉化与配置插件时，[ClientDriver](../../crates/workbench/src/coordinator/composition.rs) 以校验通过的原版（`Stock`）为底包构建内存 `AsarOverlay`，先叠加语言层，再在其输出视图上叠加插件层；随后主包与副包各自独立决策执行 **`KeepLive`（与现网一致，零重写）**、**`RestoreExactStock`（原样退回原版，如关闭 Claude 汉化仅留主包插件时还原 `ion-dist.asar`）** 或 **`RepackStock`（从原版单次流式重打包）**。归档替换与 PE / Mach-O / `Info.plist` 完整性槽同步在同一笔 WAL 事务内原子提交（崩溃回滚预像 `preimages/` 始终绑定变更前的现网文件）。当汉化与插件仅有一项兼容且获授权时，只单独提交兼容项并完整保留另一项的用户原始偏好。
+- **重装与回退后的启动确认衔接**：执行同版重装或历史版本受控回退后，须先完成[安装后的健康启动确认](lifecycle.md)；确认通过后管理器重新核对实际版本、物理安装根、基线与用户偏好，并按实际生效的归档层更新收据。自动恢复全程不会强关运行中的客户端，也不会静默接纳未经核实的本机初始基线。
 
-| 状态 | 已持久化的证据 | 允许使用的内容 |
+## 快照生命周期、资产落盘与防回拨时间校准
+
+兼容源本地缓存位于 `<SharedStateRoot>/compatibility-<渠道缓存标识>`（默认渠道使用固定 `cacheId`，独立密钥渠道按公钥字节与原始 `flavorId` 隔离）。每次读取均重新验签（仅含 `active.json` 的目录同样可派生序号下界保护，且只读扫描与预览绝不改写磁盘文件），详见[缓存与过期锁存实现](../../crates/workbench/src/compatibility_feed/retention.rs)。
+
+| 快照状态 | 磁盘已持久化证据 | 允许生效的能力边界 |
 |---|---|---|
-| 已激活 | `active.json` 和当前下限对应同一已验签序号，且仍在有效期内 | 当前规则、目录引用及完整词库。自动恢复还需满足本地准入条件 |
-| 等待词库（`PendingAssets`，报告字段 `pendingAssets`） | 新清单先写入 `veto_floor.json`。`active.json` 仍指向上一批，首次同步时可能为空 | 合并新旧两批禁令和最低管理器版本。保留上次已验证词库，暂停自动恢复和正向验证授权 |
-| 已过期 | `expired_latch` 记录已观察到过期的 `revision`。过期与等待资产可以同时发生 | 保留否决、最低管理器版本及上一批完整的本地词库。停用正向验证、插件升级提示所用的远端修订要求和过期目录引用。自动恢复暂停 |
-| 校验失败 | 本地签名、下限或载荷无法核验 | 暂停相关写入并提示重新同步。不会根据未验证的内容解除禁令 |
+| **已激活（`Fresh`）** | `active.json` 与 `veto_floor.json` 指向同一已验签 `revision`，且当前处于有效期内 | 完整启用当前规则、软件目录引用与该批签名词库；后台自动恢复在满足本机准入条件时正常放行 |
+| **等待附属词库（`PendingAssets`，字段 `pendingAssets`）** | 新清单验签通过后已先行写入 `veto_floor.json`；`active.json` 仍指向上一批可用快照（首次同步时可为空） | **立即合并执行新旧两批负面禁令与最高最低管理器版本要求**；继续保留上一批已校验词库，暂停自动恢复与新快照的正向 `verified` 放行 |
+| **已过期（`Expired`）** | `expired_latch` 已持久化锁存当前观察到过期的 `revision`（可与 `PendingAssets` 同时存在） | **永久保留已验签负面否决、最低管理器版本要求与上一批完整本地词库**；撤回正向 `verified` 自动放行、远端插件修订升级提示及过期软件目录引用，暂停后台静默恢复 |
+| **校验失败** | 本地签名、序号下界或资产载荷校验不通过 | 立即暂停关联写入并提示重新同步；绝不依据未通过验签的数据解除任何既有禁令 |
 
-### 发布顺序
+### 三步原子同步与发布顺序
 
-1. 同步在跨进程锁内校验签名、渠道、格式、有效期和序号。拒绝低于已知下限的序号，以及同序号不同原始载荷。通过检查后先原子写入 `veto_floor.json`，其中保存签名原文和序号下限。词库下载中断后，禁令仍有效。
-2. 存在词库引用时，以 `manifestSha256` 命名 `packs-<hash>`，核对清单及每个文件的摘要、内容和元数据。若主清单请求遇到网络故障，仍可用本地已验签且未过期的待完成清单重试获取资源。下载期间跨过有效期会阻止激活。
-3. 资源全部可用后原子替换 `active.json`，再清理旧目录，保留当前和上一份词库。安装目录由安装流程按 `catalogUrl` 和 `catalogSha256` 另行取用。旧版本只记录单份活动清单，读取时仍保留其防回退作用。
+1. **先落盘否决下界（`veto_floor.json`）**：在跨进程文件锁内依次校验 Ed25519 签名、渠道 `flavorId`、Schema 版本、有效期与单调递增 `revision`（严格拒绝低于已知下界的旧序号，以及同序号但字节不同的篡改载荷）。校验通过后**第一时间原子写入 `veto_floor.json`**，确保即便后续词库下载因断网失败，紧急熔断禁令也已持久生效。
+2. **按摘要隔离校验词库资产（`packs-<manifestSha256>`）**：当清单包含词库引用时，在独立目录 `packs-<hash>` 下逐一校验词库清单与每份词库文件的字节摘要、元数据及质量门禁。若主清单请求临时断网，允许复用本地已验签且未过期的待完成清单续取缺失词库；若下载耗时跨越了清单 `expiresAt`，则自动阻止激活为 `Fresh`。
+3. **资源齐备后切换活动指针（`active.json`）**：全部词库核验落盘后原子替换 `active.json`，并按「当前活动 + 上一份可用备份」保留策略清理更早的词库目录。软件安装目录（`catalog.json`）由安装模块按 `catalogUrl` 与 `catalogSha256` 按需拉取校验。
 
-### 时钟回拨与过期确认
+### 防时钟回拨锁存与可自愈时间校准
 
-- 纯读取可以报告过期。同步或显式的过期观察会在锁内把观察结果写入当前序号的 `expired_latch`。即使手动回拨系统时间或再次下载同一清单，该序号也不能重新取得有效状态。
-- 新序号按当次时间重新评估。只有无跳转的公网 HTTPS 请求可提供 `Date` 样本。镜像转发和回环测试响应不能校准时间。同一序号沿用已有样本。系统时钟过快且已越过新清单有效期时，向后校准还需要此前可信观察支持。校准保留经过的时间，错误的未来时间不会成为跨序号的永久下限。
-- 已开启自动恢复、仍有已发布快照且词库证据完整时，界面可提供一次性过期恢复确认。确认绑定下限序号、已发布序号及词库摘要。任一项变化都需重新确认。该操作仍执行禁令和本地检查，不会刷新渠道、重置过期状态或更改用户偏好。
+- **按代次单向锁存过期状态**：只读检查可即时报告过期；同步流程或显式过期观测会在锁内将该 `revision` 记入 `expired_latch`——一旦锁存，即便用户手动将系统时钟往回调拨或重下同一序号清单，该代快照也绝不会复活为有效状态。
+- **高版本快照时间自愈校准**：拉取到更高 `revision` 的合法新清单时重新评估时间基线。仅**无重定向的公网直连 HTTPS 响应**可提供可信 `Date` 头样本（镜像代理跳转与本机回环响应一律不参与时间校准）。若本机系统时钟曾被短暂调快导致误越过新清单有效期，在结合此前可信时间观测佐证后可安全向后校准时间基线（保留真实流逝时长），避免用户修正系统日期后仍被错误的未来时间永久锁死。
+- **过期状态下的一次性手动确认恢复**：当用户开启了自动恢复、本地仍持有完整已验签快照与词库证据但快照已过期时，顶部横幅提供**一次性手动确认恢复**入口。该确认精确绑定「当前否决下界序号 + 已发布快照序号 + 词库摘要」（任一变化均须重新确认），执行时依然严格遵守全部负面禁令与本地四道安全护栏，且不会篡改渠道过期状态或用户原始偏好。
 
-## GitHub 兼容规则预检与同步
+## 官方 GitHub 兼容源预检与发布流水线
 
-构建管理器时，默认从 [default.json](../../compatibility/default.json) 读取并嵌入公开地址和验签公钥。正式源为[签名兼容清单](https://raw.githubusercontent.com/zanescope/CCA-App-Manager/compatibility-feed/compatibility.json)。定制构建需单独配置验签公钥。显式设置编译变量可覆盖内置配置，将地址和公钥同时设置为空字符串可构建离线版。
+默认构建在编译期从 [default.json](../../compatibility/default.json) 嵌入官方兼容源地址（[compatibility.json](https://raw.githubusercontent.com/zanescope/CCA-App-Manager/compatibility-feed/compatibility.json)）与 Ed25519 公钥；定制发行版需配置自有同步地址与独立验签公钥（将地址与公钥同时置为空字符串即可编译纯离线版）。默认渠道使用 [policy.json](../../compatibility/policy.json) 定义的 `"default"` 标识、目录摘要（`stateId` / `cacheId`）及可选前序载荷链校验字段 `previousPayloadSha256`（仅内置公钥与默认渠道可用，先验 Ed25519 原始签名再校验载荷摘要链）。
 
-默认渠道使用 [policy.json](../../compatibility/policy.json) 的 `default` 标识。原有 `stateId` 和 `cacheId` 是已安装设备的目录摘要，分别用于恢复偏好、CC Switch 导入选择和系统关联，以及签名缓存和版本下限。改名时保留这些目录，无需复制或重置用户数据。定制渠道和使用独立密钥的缓存继续单独存储。
+- **输入与换行规范**：在主分支更新 [policy.json](../../compatibility/policy.json) 或提交重新编译的九份词库及 `manifest.json`（仅在完成实包验证后才可标记 `verified: true`）；所有纳入摘要计算的文件必须保持 **LF 换行**。
+- **双触发定时预检**：[publish-compatibility.yml](https://github.com/zanescope/CCA-App-Manager/actions/workflows/publish-compatibility.yml) 在兼容策略、签名脚本、工作流或词库合入主分支时触发，并每 6 小时定时巡检[上游镜像目录](https://github.com/zanescope/cca-app-mirror/blob/main/catalog/catalog.json)（仅接受发布端白名单允许的镜像源；目录时间戳倒退、签名无效、词库缺失或摘要不符均立即中止）。
+- **只读预检门控（`CCA_COMPATIBILITY_PUBLISH`）**：当仓库变量 `CCA_COMPATIBILITY_PUBLISH` 未设置、为 `paused` 或为其他非 `enabled` 值时，工作流**仅运行只读预检**（核验密钥、线上快照与全部资产并试算下一序号，手动触发与 `renew` 均不可绕过）。仅按 [AGENTS.md](../../AGENTS.md) 获得明确授权并将变量设为 `enabled` 且预检全绿后，才会向数据分支执行快进提交。
+- **120 天有效期与续期规则**：每批签名有效期为 **120 天**；输入未变且剩余有效期 `> 30 天` 时仅复验线上已发布内容，需提前续期可在 Actions 手动勾选 `renew` 分配新 `revision` 签发。严禁强制重置数据分支、删除历史序号目录或回退分支指针。
+- **私钥隔离与发布后回读核验**：GitHub Actions `signed-compatibility` 环境仅向主分支的离线密钥自检（一次性随机挑战，不打印任何签名值）与离线签发两步注入 `CCA_COMPATIBILITY_PKCS8`（Base64 编码的 Ed25519 PKCS#8 DER），严禁将私钥写入代码库、普通变量或日志。发布完成后工作流自动从公网 URL 回读逐项校验（GitHub Raw CDN 节点可能存在约 5 分钟缓存延迟，已收到高序号快照的客户端会自动拒绝旧序号回包；如需回滚策略，请修正输入后以更高 `revision` 重新签发）。
 
-切换期间先验证原始 Ed25519 签名，再比对 `previousPayloadSha256` 中 r1、r2 的原始载荷摘要。只有内置公钥和默认渠道可以使用这两份历史清单。缓存保留原始签名字节，已过期清单仍约束否决和防回退下限。即使规则和词库没有变化，切换标识也需要递增序号。只识别旧标识的管理器需要升级一次才能接收切换后的快照。
+## 为定制发行版配置独立签名源
 
-- 在主分支修改 [policy.json](../../compatibility/policy.json) 中的兼容选择，或者提交已重新编译的九份词库和清单。仅在完成对应构建验证后添加 `verified` 规则。文件内容按原始字节计算摘要，须保留 LF 换行。
-- [同步工作流](https://github.com/zanescope/CCA-App-Manager/actions/workflows/publish-compatibility.yml) 在兼容配置、签名脚本、工作流或词库合入主分支后执行，也会每六小时检查 [安装目录](https://github.com/zanescope/cca-app-mirror/blob/main/catalog/catalog.json)。仅接收发布端许可的来源。目录时间回退、签名无效、词库缺失或摘要不一致都会中止发布。
-- 仓库变量 `CCA_COMPATIBILITY_PUBLISH` 缺失、值为 `paused` 或其他未识别值时，仅执行只读预检。预检验证密钥、已有快照和全部资源，计算下一个序号。手动运行和 `renew` 均无法越过此开关。只有该变量等于 `enabled` 且预检通过，写入数据分支的任务才会运行。迁移上线须先取得明确确认。
-- 签名有效期 120 天。输入不变且剩余有效期超过 30 天时只验收已发布内容。需要提前续期时，在 Actions 手动运行工作流并勾选 `renew`。发布会分配新序号，单次快进提交切换清单和全部资源。切勿重建数据分支、删除已签发的目录或回退分支指针。
-- GitHub Actions 的 `signed-compatibility` 环境仅允许主分支使用密钥 `CCA_COMPATIBILITY_PKCS8`（Ed25519 PKCS#8 DER 的 Base64）。密钥只注入离线密钥校验及签名步骤。校验使用独立于清单格式的一次性随机挑战，不输出签名。禁止把私钥写入仓库、构建日志或普通变量。更新签名脚本及工作流前应审核差异。
-- 发布后工作流从公开地址逐项校验。GitHub Raw 的地区缓存节点可能在约 5 分钟内继续返回上一个签名版本。管理器会保留可用的已签名快照，已经接收新版的设备拒绝旧序号。若线上内容不正确，恢复正确的策略、词库或镜像配置，再以更高序号签发。维护者应关注定时工作流运行情况和过期提示。
+> [!NOTE]
+> 启用远端发布开关、签发正式快照或写入发布分支前，须按 [AGENTS.md](../../AGENTS.md) 单独征得确认（与管理器本体发布分开确认）。
 
-## 为定制构建配置独立签名源
-
-以下命令说明独立渠道的准备流程。兼容数据迁移期间仅运行只读预检。启用平台写入、签发正式快照或写入 `compatibility-feed` 前，须按 [AGENTS.md](../../AGENTS.md) 另行取得明确确认。管理器发布单独确认。
-
-准备一个只读的公网 HTTPS 静态文件地址和独立的 Ed25519 发行密钥。每个渠道单独保管密钥。以下 PowerShell 示例使用保存在仓库外的密钥文件。生成命令只运行一次，已存在的文件会被拒绝覆盖。
+准备一个公网只读 HTTPS 静态站点及渠道专属的 Ed25519 密钥对（私钥保存在仓库外的受控签发机并收紧文件权限，`keygen` 遇到同名文件会自动拒绝覆盖）：
 
 ```powershell
 $env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-example-signing.pem'
@@ -72,20 +77,20 @@ $env:CCA_COMPATIBILITY_PUBLIC_KEY = node scripts/sign-compatibility.mjs keygen $
 $env:CCA_COMPATIBILITY_PUBLIC_KEY
 ```
 
-公钥是 64 位十六进制字符串，保留在构建配置中。私钥仅放在签发端，限制文件访问权限，禁止提交到仓库、构建目录或上传到静态服务器。以下示例沿用[定制构建配置](connections.md)中的 `flavorId`，在构建端额外设置同步地址和公钥。
+随后在构建管理器时，配合[定制构建配置](connections.md)的 `CCA_FLAVOR_CONFIG` 传入同步地址与上一步生成的 64 位十六进制公钥（编译管理器无需接触私钥）：
 
 ```powershell
 $env:CCA_FLAVOR_CONFIG = Join-Path $HOME 'flavor.json'
 $env:CCA_COMPATIBILITY_URL = 'https://updates.example.org/example/compatibility.json'
-$env:CCA_COMPATIBILITY_PUBLIC_KEY = '<替换成上一步输出的公钥>'
+$env:CCA_COMPATIBILITY_PUBLIC_KEY = '<替换为 64 位十六进制公钥>'
 npm run tauri:build
 ```
 
-这两个变量在 Rust 编译时读取。定制构建未配置时使用内置规则，不产生兼容规则网络请求。源站直连须直接返回响应。支持镜像的 GitHub 资源按所选镜像的跳转白名单逐跳校验。不要附加用户信息、查询参数或片段。构建时不需要私钥。
+源站 `CCA_COMPATIBILITY_URL` 必须支持无重定向公网 HTTPS 直连，且 URL 中不得包含用户信息、查询参数或 `#` 片段（定制构建未配置这两个编译变量时自动退回内置离线规则，零兼容源网络请求）。
 
-## 为已发布管理器更新适配规则
+## 适配规则清单格式（`release.json`）
 
-以下 `release.json` 是签发工具的示例输入。工具根据随附的安装目录和词库清单补齐两份 SHA-256。发行前需改为对应的 `flavorId`、版本和验证结果。生产构建的发行标识必须与签名内容完全一致。每次发布都要提高 `revision`，包括单纯延长有效期或撤销规则。
+以下为签发工具的输入模板（签发脚本会自动读取随附的 `catalog.json` 与词库 `manifest.json` 填入对应 `Sha256` 字段；每次签发——包括单纯续期或撤回规则——都必须递增 `revision`，且 `flavorId` 必须与目标定制构建完全一致）：
 
 ```json
 {
@@ -100,36 +105,33 @@ npm run tauri:build
     { "app": "codex", "version": "26.1212.32238", "verified": true },
     { "app": "claude", "minVersion": "19.0.0-beta.2", "maxVersion": "19.9903.1", "pluginRevision": 2 },
     { "app": "antigravity", "version": "2.41.0", "plugin": false },
-    { "app": "antigravity", "version": "2.42.0", "minimumManagerVersion": "1.1.0" }
+    { "app": "antigravity", "version": "2.42.0", "minimumManagerVersion": "0.2.0" }
   ]
 }
 ```
 
-| 字段 | 约束和含义 |
-| --- | --- |
-| `schemaVersion`、`flavorId`、`revision` | 格式为 1，发行标识须匹配渠道。序号为大于零的 32 位无符号整数。同序号的签名载荷须逐字节一致 |
-| `expiresAt` | 带时区的 RFC 3339 时间。到期后按序号锁存，继续执行禁令，保留本地已验证词库 |
-| `managerUrl` | 可选的公网 HTTPS 管理器升级页面。由用户主动打开，仍须通过当前构建的渠道检查 |
-| `catalogUrl`、`catalogSha256` | 安装目录地址与原始文件摘要，成对提供。安装包另行检查大小、摘要和发布者 |
-| `manifestUrl`、`manifestSha256` | 词库清单地址与原始文件摘要，成对提供。清单中的词库文件同源并分别核验 |
-| `rules[].app`、`platform` | 客户端为 `codex`、`claude` 或 `antigravity`。可选平台为 `windows-x64`、`windows-arm64`、`macos-x64`、`macos-arm64`、`linux-x64`、`linux-arm64`。省略平台的规则跨平台匹配 |
-| `version` | 精确客户端版本，按版本比较器判等。与 `minVersion`、`maxVersion` 互斥 |
-| `minVersion`、`maxVersion` | 含两端的应用版本区间，可只设置下限或上限。下限不能高于上限 |
-| `asarSha256`、`secondaryAsarSha256` | 原版主包与副包的 64 位十六进制 SHA-256。副摘要只适用于 Claude 且须同时提供主摘要。填写的版本、平台和摘要需全部匹配 |
-| `localization`、`plugin` | 两项分别默认允许，所有命中规则逐项取交集 |
-| `verified` | 默认关闭。启用时需给出精确版本或主摘要。新签发的 macOS 验证规则必须包含主摘要，Claude 还须包含副摘要 |
-| `pluginRevision` | 正整数，未指定时按 1 处理。命中项取最大值，用于检查现有插件是否需要重新应用。清单不包含可执行插件代码 |
-| `minimumManagerVersion` | 命中项取最高版本。低于该版本时暂停汉化和插件写入 |
+| 字段 | 约束与求值语义 |
+|---|---|
+| `schemaVersion` / `flavorId` / `revision` | `schemaVersion` 固定为 `1`；`flavorId` 须精确匹配渠道标识；`revision` 为 `> 0` 的 `u32` 单调递增序号，同序号签名载荷必须逐字节一致 |
+| `expiresAt` | 带时区的 RFC 3339 时间戳；到期后按 `revision` 锁存，继续保留全部负面禁令与本地已验证词库 |
+| `managerUrl` | 可选的公网 HTTPS 管理器下载/发布页，仅在用户主动点击升级提示时经当前渠道规则校验后打开 |
+| `catalogUrl` / `catalogSha256` | 成对提供的软件安装目录地址与原始字节 SHA-256；实际下载安装包时仍独立校验包大小、SHA-256 与官方发布者签名 |
+| `manifestUrl` / `manifestSha256` | 成对提供的远端词库清单地址与原始字节 SHA-256；清单引用的各端词库须同源并逐文件核验 |
+| `rules[].app` / `platform` | `app` 取 `codex`、`claude` 或 `antigravity`；可选 `platform` 取 `windows-x64`、`windows-arm64`、`macos-x64`、`macos-arm64`、`linux-x64`、`linux-arm64`（省略 `platform` 表示跨平台生效） |
+| `version` | 精确客户端版本号（按共享语义版本比较器判等），与 `minVersion` / `maxVersion` 互斥 |
+| `minVersion` / `maxVersion` | 闭区间应用版本范围（可单设下限或上限，要求 `minVersion <= maxVersion`） |
+| `asarSha256` / `secondaryAsarSha256` | 原版主包与副包的 64 位小写十六进制 SHA-256（`secondaryAsarSha256` 仅适用于 Claude 且须同时声明 `asarSha256`）；同一规则内声明的版本、平台与摘要条件须同时满足 |
+| `localization` / `plugin` | 布尔开关，缺省为 `true`；对所有命中规则逐项取交集（任一 `false` 即否决） |
+| `verified` | 缺省为 `false`；设为 `true` 时须提供精确 `version` 或 `asarSha256`（macOS `verified` 规则须含 `asarSha256`，Claude 还须含 `secondaryAsarSha256`） |
+| `pluginRevision` | 正整数（缺省按 `1` 处理），所有命中规则取最大值，用于提示已装低修订号插件的客户端执行更新（不包含任何可执行代码） |
+| `minimumManagerVersion` | 所有命中规则取最高版本；本机管理器低于该版本时自动暂停汉化与插件写入 |
 
-版本字段最长 64 个字符，允许单个 `v` 或 `V` 前缀，主体含 1 至 4 段十进制数字，可带 `-beta.2`、`-rc.1` 等预发布后缀和 `+build.7` 等构建信息。数字分段按数值比较，预发布版早于同号稳定版，末尾零段和构建信息不改变顺序。例如 `v2.4.0-beta.2 < 2.4.0-rc.1 < 2.4.0`，`2.4.0+build.7` 与 `2.4` 比较相等。详见[共享比较器](../../crates/foundation/binary-inspect/src/client_version.rs)和[签发校验](../../scripts/sign-compatibility.mjs)。
+- **统一版本号比较规则**：版本字符串最长 64 字符，支持可选 `v`/`V` 前缀、1–4 段十进制整数、`-beta.2` / `-rc.1` 等预发布标签及 `+build.7` 构建元数据。数字段按数值大小比较，预发布版早于同号正式版，尾随零段与 `+build` 元数据不影响排序（例如 `v2.4.0-beta.2 < 2.4.0-rc.1 < 2.4.0`，且 `2.4.0+build.7 == 2.4`），Rust 端与签发脚本共用同一规范（见 [client_version.rs](../../crates/foundation/binary-inspect/src/client_version.rs) 与 [sign-compatibility.mjs](../../scripts/sign-compatibility.mjs)）。
+- **规则唯一性校验**：每条规则的选择器元组 `(app, platform, version/range, asarSha256, secondaryAsarSha256)` 不得重复（重复即整批拒签），不同粒度的规则允许正常重叠；如需清空全部规则，须在更高 `revision` 中显式签发 `rules: []` 并完成激活。
 
-选择条件由应用、平台、版本或区间、主副摘要组成。重复条件会导致整批拒绝。不同条件可以重叠。清空规则需在更高序号的完整清单中发布空数组，并完成该批资源激活。
+## 一键暂存与静态目录发布
 
-## 一键准备静态发布目录
-
-发布端设置与构建端一致的 `CCA_COMPATIBILITY_URL` 和 `CCA_COMPATIBILITY_PUBLIC_KEY`，并设置私钥文件位置。此流程使用以 `/compatibility.json` 结尾的固定地址。在上面的示例里，可以省略 `catalogUrl` 和 `manifestUrl`，脚本会从固定地址和序号推导这两个地址。
-
-以下命令在本地生成第 7 批数据。首次发布可省略 `--previous`，以后传入上一次实际发布的签名文件。即使该文件已经过期，工具也会先验证签名、发行标识及序号，阻止误用其他渠道、复用旧序号或回退版本。
+当同步地址以固定的 `/compatibility.json` 结尾时，可在 `release.json` 中省略 `catalogUrl` 与 `manifestUrl`，由 `compatibility:stage` 按固定根地址与 `revision` 自动推导目录布局（首次签发可省略 `--previous`，后续签发传入上一版线上 `compatibility.json` 以强制校验渠道一致性与序号递增）：
 
 ```powershell
 $env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-example-signing.pem'
@@ -139,9 +141,7 @@ npm run compatibility:stage -- release.json target/public-7 --previous target/pu
 node scripts/sign-compatibility.mjs verify target/public-7/compatibility.json
 ```
 
-`catalog-input.json` 是安装目录生成器的输入配置。已有正式的安装目录和词库清单时，可以直接传入它们的路径。只更新规则时，保留上一批完整的地址和摘要即可继续引用原来的不可变资源。如果要撤下特定资源，请在新序号中同时移除其地址和摘要，省略对应参数。
-
-工具只在本地操作。它检查安装目录、词库元数据和文件摘要，拒绝路径穿越、符号链接文件、重复语言项和超过客户端大小限制的文件。验签成功后写入一个新目录，拒绝覆盖已有目录。上例的目录结构如下。
+若仅调整兼容规则而不改动软件目录或词库，可在 `release.json` 中原样保留上一批不可变资源的 URL 与 SHA-256；若需下线某类附属清单，则在新 `revision` 中同时移除对应的 URL 与摘要并省略命令行参数。暂存脚本全程离线运行，自动拦截路径穿越、符号链接、重复语种及超限文件，并输出到全新目录（拒绝覆盖既有目录）：
 
 ```text
 target/public-7/
@@ -150,14 +150,14 @@ target/public-7/
     catalog.json
     packs/
       manifest.json
-      ...清单列出的各端词库
+      ...（清单列出的各客户端地区词库文件）
 ```
 
-只向静态站点发布该目录中的文件，保留原有的版本目录。私钥、输入配置和安装程序本身均不在这些输出文件中。建议仅在受控签发机执行该步骤，构建和上传环境只接触公钥及发布文件。不要把私钥以命令行参数、环境变量值或 CI 日志的形式传递。
+部署时仅将该目录下的生成物增量上传至静态服务器（保留历史序号子目录不删；输出物不含私钥、输入草稿或商业安装包本体）。
 
-## 独立签发与部署
+## 独立手动签发与上线核对步骤
 
-先生成安装目录和词库清单，可参考 [安装目录生成工具](../../scripts/generate-catalog-manifest.mjs) 和 [远端词库构建工具](../../scripts/build-remote-i18n-packs.mjs)。以下命令计算清单文件的真实字节摘要，写入签名载荷。无需下发某份清单时，删除对应地址和参数。仅发布规则可以省略两个参数。
+也可分别调用 [generate-catalog-manifest.mjs](../../scripts/generate-catalog-manifest.mjs)、[build-remote-i18n-packs.mjs](../../scripts/build-remote-i18n-packs.mjs) 与 `sign-compatibility.mjs` 独立签发：
 
 ```powershell
 $env:CCA_COMPATIBILITY_PRIVATE_KEY_FILE = Join-Path $HOME 'cca-example-signing.pem'
@@ -165,33 +165,30 @@ node scripts/sign-compatibility.mjs sign release.json compatibility.json --catal
 node scripts/sign-compatibility.mjs verify compatibility.json
 ```
 
-验签命令需要 `CCA_COMPATIBILITY_PUBLIC_KEY`。签发时若配置了公钥，会检查其与私钥一致。签名对象为固定前缀 `CCA compatibility feed v1`、一个 LF 字节和 `payload` 原始 UTF-8 字符串。输出仅含 `payload` 与十六进制 `signature`，总大小不能超过 256 KiB。
+签名原文格式固定为 `"CCA compatibility feed v1\n" + payload_raw_utf8`，输出 JSON 仅含 `payload` 与十六进制 `signature` 两项，整文件体积上限为 **256 KiB**。上线时按以下顺序操作：
 
-1. 将安装包放在安装目录声明的 HTTPS 地址。将词库和两份清单发布到按序号分隔的只读目录，保留原始字节和文件名。
-2. 核对线上清单的摘要与签发输入一致。将 `compatibility.json` 最后发布到固定地址，建议为该文件配置短缓存。
-3. 用同渠道管理器手动同步并检查序号、到期时间及三个客户端的结果。需要回滚时将原内容以更高序号重新签发。
-4. 在到期前发布下一份签名文件。旧客户端仍需要格式 1，遇到不支持的字段或格式会拒绝新文件。需要新格式时保留现有地址供旧管理器使用，并给新版本配置独立地址。轮换公钥需要发布包含新公钥的管理器，并为仍受支持的旧版本继续维护原渠道。
+1. **先传不可变资产**：将安装包上传至 `catalog.json` 声明的 HTTPS 地址，再将词库与 `catalog.json`、`manifest.json` 上传至按 `revision` 隔离的只读目录（保持原始字节与文件名不变）。
+2. **最后更新入口清单**：核对线上附属清单摘要无误后，最后覆盖固定地址的 `compatibility.json`（建议为该入口文件配置较短的 CDN 缓存 TTL）。
+3. **客户端实测验签**：使用同渠道管理器点击「立即同步」，核对展示的序号、到期时间与三端兼容状态（如需回滚，将目标策略以更高 `revision` 重新签发即可）。
+4. **到期前平滑续签与版本隔离**：在 `expiresAt` 到期前签发下一版；需要引入不兼容的新 Schema 或轮换公钥时，保留原地址继续服务存量 `schemaVersion: 1` 构建，并为新构建配置独立的新同步地址。
 
-## 失败与离线行为
+## 轮询节流、失败回退与隐私边界
 
-- 窗口可见时每 15 分钟检查，回到前台有 60 秒冷却，完整扫描后也会检查。首次同步或等待资产时，界面按 1、2、4、8 分钟的间隔安排重试。退出管理器后没有驻留轮询。
-- 后端独立限频。完整有效快照在成功检查后 6 小时内复用。已有活动快照且未等待资产时，失败重试通常间隔至少 15 分钟。没有活动快照或仍等待资产时为 60 秒。手动刷新可立即重试。
-- 关闭自动同步后仍会读取本地缓存。手动刷新可以主动联网。未配置签名渠道的构建使用内置策略。已配置渠道却尚无可核验的活动快照时，保留用户选择，暂停自动恢复。关闭自动恢复后仍可检查兼容状态和手动操作。
-- 当同步请求失败时，继续按本地已验签状态执行。已激活的词库在使用前须通过完整性检查，损坏时需要重新获取。手动覆盖、签名渠道和内置词库按应用与语言分别选择。缺失或过旧的手动词库不会遮挡可用的签名词库。
-- 同步同一渠道无需上传本机安装路径、客户端版本或账户信息。全局开关、规则和摘要验证无法绕过本机的结构、备份、路径、进程与签名检查。
+- **前端轮询与退避节奏**：窗口可见期间每 **15 分钟**检查一次，切回前台设 **60 秒**冷却，每次完整扫描后也会触发复查；首次同步或处于 `PendingAssets` 时，前端按 `1 → 2 → 4 → 8 分钟` 指数退避安排重试，退出管理器后零后台轮询。
+- **后端独立限频**：完整有效的快照在成功检查后 **6 小时**内直接复用；已有活动快照且无待续取词库时，失败重试间隔至少 **15 分钟**（尚无活动快照或处于 `PendingAssets` 时为 **60 秒**）；用户手动点击「立即同步」可随时绕过冷却立即联网。
+- **离线与词库优先级保护**：关闭自动同步仍正常读取本地已验签缓存；已配置签名源但尚未取得首个可核验快照时，保留用户意图并暂停自动静默恢复。每次加载已激活词库前均复核完整性（损坏则要求重取）；手动导入词库、远端签名词库与内置离线词库按 `(客户端, 语言)` 独立择优，缺失或版本更低的手导入词库不会遮蔽更高版本的签名词库。
+- **零遥测与本机安全底线**：拉取静态兼容清单全程不向服务端上传本机安装路径、客户端版本或账号信息；远端规则与摘要放行永远不能跳过本机的 AST 语法复验、备份核对、路径守卫、进程检查与代码签名门禁。
 
-## 本地验证
+## 本地验证命令
 
 ```powershell
 node --test scripts/test-compatibility.mjs
 cargo test --locked -p workbench --lib -- compatibility pack_updates
 cargo test --locked -p workbench --test plugin_compatibility -- --nocapture
-# 从正式地址下载到临时目录，检查签名、安装目录、九份词库、篡改拒绝和离线缓存
+# 在线拉取正式签名源到隔离临时目录，核验签名、目录、九份词库、篡改拦截与离线缓存
 cargo test --locked -p workbench --lib github_signed_compatibility_roundtrip -- --ignored --nocapture --test-threads=1
 ```
 
-跨版本验收时，将 `CCA_TEST_COMPATIBILITY_PREVIOUS_URL` 设置为数据分支上一次发布提交对应的 GitHub Raw 清单地址（URL 中使用完整提交 SHA），并将 `CCA_TEST_COMPATIBILITY_REVISION` 设置为期望的新序号。等本地缓存节点显示新版本后运行上面的正式源测试。它会先在临时目录初始化旧版，按正式渠道更新，再确认旧版真签名和伪造的高序号都无法覆盖当前缓存。不指定这两个变量时只检查最新发布。
-
-Windows 可在有签名渠道的构建中运行原版升级验收。将 `CCA_TEST_ANTIGRAVITY_STOCK` 和 `CCA_TEST_ANTIGRAVITY_UPGRADE` 分别指向两个原版安装根目录，新版内部版本必须更高。运行 `cargo test --locked -p cca-app-manager --test ipc_contract first_install::signed_upgrade -- --ignored --nocapture`。测试只复制客户端文件到临时用户目录，通过 Tauri 命令完成断网首装、升级、联网验签、恢复、离线重启和手动还原。启用插件的构建还会检查插件恢复。只为测试子进程设置离线代理，不启动客户端或安装器。
-
-测试使用临时密钥、本地回环响应及跨语言公开验签样本，不依赖真实发布凭据。三端结构回归默认使用未知版本的模拟归档。需要验证原版文件时，可设置 `CCA_TEST_CODEX_ASAR`、`CCA_TEST_CLAUDE_ASAR`、`CCA_TEST_ANTIGRAVITY_ASAR` 为对应归档的绝对路径。测试会对比探测前后的文件摘要。
+- **跨代防回退在线复验**：将 `CCA_TEST_COMPATIBILITY_PREVIOUS_URL` 设为数据分支前一提交的完整 SHA Raw 清单地址、`CCA_TEST_COMPATIBILITY_REVISION` 设为期望的新序号后运行上述 `--ignored` 用例，可在临时目录完整验证「初始化 → 正式源升级 → 拒绝低序号真签名回退与伪造高序号覆盖」。
+- **Windows 真包升级恢复校验**：在配置了签名渠道的构建中，将 `CCA_TEST_ANTIGRAVITY_STOCK` 与 `CCA_TEST_ANTIGRAVITY_UPGRADE` 指向两份原版安装根目录（后者内部版本更高），运行 `cargo test --locked -p cca-app-manager --test ipc_contract first_install::signed_upgrade -- --ignored --nocapture`，可在临时用户目录自动走完「断网首装 → 升级 → 联网同步 → 自动恢复 → 离线重启 → 手动还原」全链路。
+- **原版 ASAR 零副作用预探测校验**：默认回归使用合成归档；设置 `CCA_TEST_CODEX_ASAR`、`CCA_TEST_CLAUDE_ASAR`、`CCA_TEST_ANTIGRAVITY_ASAR` 指向本机原版归档绝对路径后，测试会额外比对预探测前后原文件 SHA-256 100% 零变化。

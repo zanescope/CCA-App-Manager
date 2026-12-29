@@ -1,6 +1,6 @@
 # CCA-App-Manager Phase 2 联合验收
 
-本次从本地提交 `809668761421c651e4fc0e9f7c9a3f52ee4b218f` 开始。沿用已冻结的工作树和单独完成的 macOS 合流。范围以[架构评审](../design/architecture-review-2026-12-25.md)第六章 Phase 2 为准。签名测试只用临时夹具，未签发正式快照、运行发布流程或写入远端。
+本次从本地提交 `809668761421c651e4fc0e9f7c9a3f52ee4b218f` 开始。沿用已冻结的工作树和单独完成的 macOS 合流。范围以[架构评审（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)第六章 Phase 2 为准。签名测试只用临时夹具，未签发正式快照、运行发布流程或写入远端。
 
 ## 功能和故障复核
 

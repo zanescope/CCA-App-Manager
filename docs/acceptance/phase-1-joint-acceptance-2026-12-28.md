@@ -6,7 +6,7 @@
 
 **Phase 1 联合源码验收通过。** 在核对范围内，没有发现仍可复现的实现遗漏、设计冲突或能力回退。九道门禁全部通过。重复行较 Phase 0 分别减少 28.5% 和 41.2%。此次没有签收真实上游能力或新的安装包。交接遗留事项和实机边界见文末。
 
-本次对照[重构蓝图](../design/architecture-review-2026-12-25.md)第 1.2、3、4、5、6 章、[上次交叉复核](phase-0-1-cross-review-2026-12-27.md)和[三端模型支持设计](../design/desktop-model-support.md)验收 Phase 0、Phase 1 与并行功能的交集。未进入 Phase 2。后续版本目录、兼容签发、通用语义探测、ARM64 交付和旧代码退役未计入本轮完成范围。
+本次对照[重构蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)第 1.2、3、4、5、6 章、[上次交叉复核](phase-0-1-cross-review-2026-12-27.md)和[三端模型支持设计](../design/desktop-model-support.md)验收 Phase 0、Phase 1 与并行功能的交集。未进入 Phase 2。后续版本目录、兼容签发、通用语义探测、ARM64 交付和旧代码退役未计入本轮完成范围。
 
 - 基线为 `95e5295`，包含此前 `2f73fd8` 在途冻结、`6b77e13` 独立 macOS 合流（含 `53f57e2`）、`38a9989` Phase 0 和 `0a744e7` Phase 1。原有两个阶段的验收表见 [Phase 0](refactor-architecture-2026-12-26.md) 及 [Phase 1](refactor-phase1-2026-12-27.md)。
 - `446dfab` 单独保留交接时的 51 个已跟踪改动、11 个新增文件。核对了 62 份内容摘要，原始文件未被覆盖。随后补到的[候选包交接事项](desktop-candidate-2026-12-28.md#待解决问题与交接)另行收录。文档中的下游标识统一改为构建配置及功能开关。

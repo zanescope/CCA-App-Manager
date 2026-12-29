@@ -1,6 +1,6 @@
 # CCA-App-Manager Phase 0 至 Phase 4 联合验收
 
-本轮以 [架构审查蓝图](../design/architecture-review-2026-12-25.md) 的第 3 至 6 章验收。起点为 `015a10e`，执行分支为 `codex/refactor-architecture-2026-12-26`。本记录区分源码与本机实测、旧版样本回放和需要平台现场签收的项目。未启动发布流程、未推送任何分支或标签、未签发兼容快照。
+本轮以 [架构审查蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md) 的第 3 至 6 章验收。起点为 `015a10e`，执行分支为 `codex/refactor-architecture-2026-12-26`。本记录区分源码与本机实测、旧版样本回放和需要平台现场签收的项目。未启动发布流程、未推送任何分支或标签、未签发兼容快照。
 
 ## 本地基线和验收索引
 

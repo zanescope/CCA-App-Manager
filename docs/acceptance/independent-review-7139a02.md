@@ -6,7 +6,7 @@
 
 先在四份隔离源码副本上从用户动作、配置和持久化结果复核。对共享 CLI 卸载使用同一输入在两次提交分别执行，对其余问题记录了实际复现的基线，不据此推断所有问题都由上次差异引入。取证完成后再集中修复。测试中的档案、网关与账户均为合成输入。未启动原厂客户端。
 
-复核依据包括[重构蓝图](../design/architecture-review-2026-12-25.md)、[上轮审查核销](joint-signature-portal-review-2026-12-29.md)和[验签实验](signature-verification-2026-12-29.md)。
+复核依据包括[重构蓝图（历史提交 019fc6f）](https://github.com/zanescope/CCA-App-Manager/blob/019fc6f62660d7291868e08aaab06da115d2022a/docs/design/architecture-review-2026-12-25.md)、[上轮审查核销](joint-signature-portal-review-2026-12-29.md)和[验签实验](signature-verification-2026-12-29.md)。
 
 ## 控制流与复现证据
 
