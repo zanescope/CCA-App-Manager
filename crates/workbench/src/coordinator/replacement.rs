@@ -103,6 +103,9 @@ impl Health {
         if self.status.confirmation != confirmation {
             return Err(changed());
         }
+        self.require_idle()
+    }
+    fn require_idle(&self) -> Result<(), WorkbenchError> {
         if self
             .owner
             .is_some_and(|(pid, t)| installer::process_identity::may_be_running(pid, t))
@@ -184,6 +187,7 @@ pub(crate) struct Approval {
     msix: Option<StoreReview>,
     l1: Option<String>,
     archive: PathBuf,
+    deployment_snapshot: Option<String>,
 }
 
 struct Ticket {
@@ -256,6 +260,17 @@ fn official_only() -> DeepCleanSelection {
 }
 
 impl Approval {
+    pub(crate) fn verify_deployment_snapshot(
+        &self,
+        manager: &OperationCoordinator,
+    ) -> Result<(), WorkbenchError> {
+        if self.preview.downgrade {
+            let snapshot = self.deployment_snapshot.as_deref().ok_or_else(changed)?;
+            manager.require_available_snapshot(self.preview.app, snapshot)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn native_tx_id(&self) -> &str {
         &self.preview.confirmation
     }
@@ -341,7 +356,37 @@ impl OperationCoordinator {
     pub fn pending_install_health(&self, app: &str) -> Result<bool, WorkbenchError> {
         Ok(self.health_path(app)?.try_exists()?)
     }
+    pub(super) fn require_inactive_replacement(
+        &self,
+        app: TargetApp,
+    ) -> Result<(), WorkbenchError> {
+        if let Some(health) = self.replacement_health(app)? {
+            health.require_idle()?;
+        }
+        Ok(())
+    }
     fn replacement_health(&self, app: TargetApp) -> Result<Option<Health>, WorkbenchError> {
+        let health = self.shared_replacement_health(app)?;
+        if health.as_ref().is_some_and(|h| h.flavor != self.flavor_id) {
+            return Err(changed());
+        }
+        Ok(health)
+    }
+    // All builds share the physical audit ledger. Only check whether a
+    // deployment still needs its capture seal, never expose another build's
+    // status or allow this build to settle its handoff.
+    pub(super) fn require_unleased_snapshot_receipts(&self) -> Result<(), WorkbenchError> {
+        for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
+            if let Some(health) = self
+                .shared_replacement_health(app)?
+                .filter(|h| h.status.snapshot_id.is_some())
+            {
+                health.require_idle()?;
+            }
+        }
+        Ok(())
+    }
+    fn shared_replacement_health(&self, app: TargetApp) -> Result<Option<Health>, WorkbenchError> {
         let p = self.health_path(app.as_str())?;
         if !p.try_exists()? {
             return Ok(None);
@@ -350,7 +395,7 @@ impl OperationCoordinator {
             return Err(changed());
         }
         let h: Health = serde_json::from_slice(&fs::read(p)?)?;
-        if h.flavor != self.flavor_id || h.status.app != app {
+        if h.status.app != app {
             return Err(changed());
         }
         Ok(Some(h))
@@ -591,6 +636,7 @@ impl OperationCoordinator {
             msix,
             l1,
             archive,
+            deployment_snapshot: None,
         };
         review.verify_origin(self, probe)?;
         Ok(Ticket {
@@ -807,7 +853,11 @@ impl OperationCoordinator {
             snapshot_id: snapshot,
             confirmation: tx_engine::next_tx_id("health"),
         };
-        let lease = self.health_lock(plan.app)?;
+        let lease = if status.snapshot_id.is_some() {
+            self.lock_snapshot_handoff(plan.app, id)?
+        } else {
+            vec![self.health_lock(plan.app)?]
+        };
         if self.pending_install_health(plan.app.as_str())? {
             return Err(changed());
         }
@@ -846,6 +896,10 @@ impl OperationCoordinator {
         tx_engine::create_synced_directories(path.parent().ok_or_else(changed)?)?;
         tx_engine::write_atomic_json(&path, &health, id)?;
         drop(lease);
+        let mut deployment = review.clone();
+        deployment
+            .deployment_snapshot
+            .clone_from(&status.snapshot_id);
         let mut deployment_owner = None;
         let result = (|| -> Result<(), WorkbenchError> {
             // From this point even an interrupted installer leaves a visible
@@ -868,7 +922,7 @@ impl OperationCoordinator {
                         verifier.as_ref(),
                         probe,
                         installer::DirPublishFault::None,
-                        Some(review),
+                        Some(&deployment),
                     )?;
                 }
                 ReplacementTrack::Store => {
@@ -884,12 +938,14 @@ impl OperationCoordinator {
                         &WindowsStoreUpgradeDriver,
                         probe,
                         Some(msix),
+                        status.snapshot_id.as_deref(),
                         &mut deployment_owner,
                     )?;
                 }
                 ReplacementTrack::Native => {
                     let (file, _lock) = native.ok_or_else(changed)?;
                     if let Some(digest) = review.l1.as_deref() {
+                        deployment.verify_deployment_snapshot(self)?;
                         let report =
                             self.execute_deep_clean(plan.app, digest, &official_only(), probe)?;
                         if !report.failed_items.is_empty() || review.source.try_exists()? {
@@ -903,7 +959,7 @@ impl OperationCoordinator {
                         &file,
                         probe,
                         || launch(&file),
-                        Some(review),
+                        Some(&deployment),
                     )?;
                     self.record_verified_installer_launch(&result)?;
                     if matches!(
@@ -918,9 +974,16 @@ impl OperationCoordinator {
             }
             Ok(())
         })();
-        // Re-enter the short critical section on success and failure alike.
-        // A crash leaves a recoverable receipt bound to the former process.
-        let _lease = self.health_lock(plan.app)?;
+        // An audit scan may briefly hold this target shared. Use the bounded
+        // wait only for finalization, or an already finished installation
+        // could stay bound to the manager PID until the manager exits.
+        let _lease = self.shared_state.acquire_lock_waiting_for(
+            &path,
+            &self.flavor_id,
+            id,
+            "install-health",
+            |_| true,
+        )?;
         if self
             .replacement_health(plan.app)?
             .is_none_or(|h| h.status.confirmation != status.confirmation || h.owner != health.owner)

@@ -5,6 +5,7 @@ use tx_engine::TargetLockGuard;
 
 pub(super) const MARKER: &str = "delete-intent.json";
 const DELETE: &str = "delete-downgrade-snapshot";
+const APPROVE: &str = "approve-downgrade-snapshot-deletion";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +74,10 @@ fn files(
     })
 }
 
+pub(super) fn snapshot_seal(dir: &Path, manifest: &Manifest) -> Result<String, WorkbenchError> {
+    digest(&files(dir, manifest, None)?)
+}
+
 fn proof(dir: &Path) -> Result<Option<Approval>, WorkbenchError> {
     if !pending(dir)? {
         return Ok(None);
@@ -87,7 +92,125 @@ fn proof(dir: &Path) -> Result<Option<Approval>, WorkbenchError> {
     ))
 }
 
+// The original cleanup order could leave just the marker or an empty
+// directory. Neither is evidence of ownership. A retry also needs the
+// approval and the completed deletion for this exact profile and id.
+pub(super) fn completed_residue(
+    manager: &OperationCoordinator,
+    scope: &Scope,
+    id: &str,
+    dir: &Path,
+) -> Result<Option<ApprovedResidue>, WorkbenchError> {
+    if tx_engine::checked_path(dir)? != dir || !dir.is_dir() {
+        return Ok(None);
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != MARKER {
+            return Ok(None);
+        }
+    }
+    let marker = proof(dir)?;
+    let seal = marker.as_ref().map(digest).transpose()?;
+    let tx = format!("delete-{id}");
+    let primary = manager.shared_state.install_dir_for(scope.primary()?)?.0;
+    let matches = |r: &AuditRecord| {
+        r.app == scope.app.as_str()
+            && r.tx_id.as_ref() == Some(&tx)
+            && r.target_path == id
+            && r.root_id.as_ref() == Some(&primary)
+            && r.before_sha256
+                .as_deref()
+                .is_some_and(tx_engine::is_sha256_hex)
+    };
+    let complete = manager.audit_store.contains_receipt(|r| {
+        matches(r)
+            && r.action == DELETE
+            && marker
+                .as_ref()
+                .is_none_or(|p| r.before_sha256.as_ref() == Some(&p.manifest))
+    })? && manager.audit_store.contains_receipt(|r| {
+        matches(r)
+            && r.action == APPROVE
+            && seal
+                .as_ref()
+                .is_none_or(|seal| r.before_sha256.as_ref() == Some(seal))
+    })?;
+    Ok(complete.then_some(ApprovedResidue(marker)))
+}
+
+pub(super) struct ApprovedResidue(Option<Approval>);
+
+fn remove_residue(dir: &Path, receipt: ApprovedResidue) -> Result<(), WorkbenchError> {
+    if proof(dir)? != receipt.0 {
+        return Err(changed());
+    }
+    if receipt.0.is_some() {
+        safe_file(&dir.join(MARKER))?;
+        fs::remove_file(dir.join(MARKER))?;
+    }
+    // Never recurse. Any additional entry must survive even if it appeared
+    // after the caller verified the directory and its deletion receipts.
+    fs::remove_dir(dir)?;
+    tx_engine::sync_parent(dir)?;
+    Ok(())
+}
+
 impl OperationCoordinator {
+    /// A ledger clear is the last chance to identify a completed, interrupted
+    /// cleanup. Only finish work already approved and recorded as complete.
+    pub(in crate::coordinator) fn settle_retired_snapshots(
+        &self,
+        tx: &str,
+    ) -> Result<(), WorkbenchError> {
+        let root = snapshot_root(self)?;
+        if !root.try_exists()? {
+            return Ok(());
+        }
+        for item in fs::read_dir(root)? {
+            let item = item?;
+            let Some(id) = item
+                .file_name()
+                .to_str()
+                .filter(|s| valid_id(s))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let dir = item.path();
+            if !item.file_type()?.is_dir()
+                || tx_engine::checked_path(&dir.join("manifest.json"))?.try_exists()?
+            {
+                continue;
+            }
+            for app in [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity] {
+                if !self.audit_store.contains_receipt(|r| {
+                    r.action == DELETE && r.app == app.as_str() && r.target_path == id
+                })? {
+                    continue;
+                }
+                let _selection = self.hold_selection(app.as_str())?;
+                let scope = Scope::new(self, app)?;
+                let mut targets = scope.handoff_resources(self);
+                targets.push(dir.clone());
+                let _locks = self.shared_state.acquire_ordered_locks(
+                    &targets,
+                    &self.flavor_id,
+                    tx,
+                    DELETE,
+                )?;
+                if let Some(residue) = completed_residue(self, &scope, &id, &dir)? {
+                    scope.check_pending(self, None)?;
+                    if self.pending_install_health(app.as_str())? {
+                        return Err(homes::pending());
+                    }
+                    remove_residue(&dir, residue)?;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn delete_downgrade_snapshot(
         &self,
         app: TargetApp,
@@ -116,6 +239,21 @@ impl OperationCoordinator {
         let scope = Scope::new(self, app)?;
         let root = snapshot_root(self)?;
         let dir = root.join(id);
+        let mut targets = scope.handoff_resources(self);
+        targets.push(dir.clone());
+        if !tx_engine::checked_path(&dir.join("manifest.json"))?.try_exists()? {
+            let _locks =
+                self.shared_state
+                    .acquire_ordered_locks(&targets, &self.flavor_id, &tx, DELETE)?;
+            scope.check_pending(self, None)?;
+            if self.pending_install_health(app.as_str())? {
+                return Err(invalid());
+            }
+            let residue = completed_residue(self, &scope, id, &dir)?.ok_or_else(invalid)?;
+            op.transition(OperationPhase::Committing)?;
+            op.transition(OperationPhase::Finishing)?;
+            return remove_residue(&dir, residue);
+        }
         let manifest = archive::read(&root, id)?;
         let bindings = scope.bindings()?;
         if manifest.snapshot.app != app
@@ -124,14 +262,6 @@ impl OperationCoordinator {
         {
             return Err(changed());
         }
-        let mut targets = scope.resources.clone();
-        targets.push(dir.clone());
-        targets.push(
-            self.shared_state
-                .base_dir()
-                .join("installation-health")
-                .join(format!("{}.json", app.as_str())),
-        );
         let available = || {
             scope.check_pending(self, None)?;
             if self.pending_install_health(app.as_str())? {
@@ -186,7 +316,7 @@ impl OperationCoordinator {
                     .append_idempotent(AuditRecord {
                         timestamp: chrono::Utc::now().to_rfc3339(),
                         app: app.as_str().to_owned(),
-                        action: "approve-downgrade-snapshot-deletion".into(),
+                        action: APPROVE.into(),
                         tx_id: Some(tx.clone()),
                         root_id: Some(primary.clone()),
                         target_path: id.to_owned(),
@@ -205,7 +335,7 @@ impl OperationCoordinator {
             // Prove the actual seal before retiring the vault entry, and on
             // every retry after a lost response.
             if !self.audit_store.contains_receipt(|r| {
-                r.action == "approve-downgrade-snapshot-deletion"
+                r.action == APPROVE
                     && r.app == app.as_str()
                     && r.tx_id.as_deref() == Some(tx.as_str())
                     && r.before_sha256.as_ref() == Some(&seal)
@@ -251,25 +381,33 @@ impl OperationCoordinator {
             safe_file(&hint)?;
             fs::remove_file(hint)?;
         }
+        let primary = self.shared_state.install_dir_for(scope.primary()?)?.0;
         self.audit_store
             .append_idempotent(AuditRecord {
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 app: app.as_str().to_owned(),
                 action: DELETE.into(),
                 tx_id: Some(tx.clone()),
-                root_id: Some(self.shared_state.install_dir_for(scope.primary()?)?.0),
+                root_id: Some(primary.clone()),
                 target_path: id.into(),
-                before_sha256: Some(approved.manifest),
+                before_sha256: Some(approved.manifest.clone()),
                 after_sha256: None,
                 backup_path: None,
                 files: Vec::new(),
                 note: "已删除指定快照的密文及本地密钥。".into(),
             })
             .map_err(WorkbenchError::unknown)?;
+        if !self.audit_store.contains_receipt(|r| {
+            r.action == DELETE
+                && r.tx_id.as_ref() == Some(&tx)
+                && r.root_id.as_ref() == Some(&primary)
+                && r.target_path == id
+                && r.app == app.as_str()
+                && r.before_sha256.as_ref() == Some(&approved.manifest)
+        })? {
+            return Err(invalid());
+        }
         fs::remove_file(dir.join("manifest.json"))?;
-        fs::remove_file(marker)?;
-        fs::remove_dir(&dir)?;
-        tx_engine::sync_parent(&dir)?;
-        Ok(())
+        remove_residue(&dir, ApprovedResidue(Some(approved)))
     }
 }

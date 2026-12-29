@@ -113,6 +113,49 @@ fn hot_journal(path: &Path) -> Result<bool, WorkbenchError> {
     Ok(header != [0; 28])
 }
 
+pub(super) fn require_cold_database(db: &Path) -> Result<(), WorkbenchError> {
+    let name = db
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(unsafe_path)?;
+    if hot_journal(&db.with_file_name(format!("{name}-journal")))? {
+        return Err(pending());
+    }
+    Ok(())
+}
+
+// Keep v1 logical names in the manifest. A differently cased WAL belongs
+// to this DB only on a volume where both spellings open the same file.
+fn sqlite_name(dir: &Path, name: &str) -> Result<Option<String>, WorkbenchError> {
+    let logical = name.to_ascii_lowercase();
+    if database_for(&logical).is_none()
+        && !logical.strip_suffix("-journal").is_some_and(is_database)
+    {
+        return Ok(None);
+    }
+    if name != logical {
+        let normal = tx_engine::checked_path(&dir.join(&logical))?;
+        if !normal.try_exists()? {
+            return Ok(None);
+        }
+        let actual = tx_engine::checked_path(&dir.join(name))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let first = fs::metadata(normal)?;
+            let second = fs::metadata(actual)?;
+            if (first.dev(), first.ino()) != (second.dev(), second.ino()) {
+                return Ok(None);
+            }
+        }
+        #[cfg(not(unix))]
+        if normal != actual {
+            return Ok(None);
+        }
+    }
+    Ok(Some(logical))
+}
+
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
@@ -264,6 +307,18 @@ impl Inventory {
 }
 
 impl Scope {
+    pub(super) fn handoff_resources(&self, manager: &OperationCoordinator) -> Vec<PathBuf> {
+        let mut paths = self.resources.clone();
+        paths.push(
+            manager
+                .shared_state
+                .base_dir()
+                .join("installation-health")
+                .join(format!("{}.json", self.app.as_str())),
+        );
+        paths
+    }
+
     pub fn new(manager: &OperationCoordinator, app: TargetApp) -> Result<Self, WorkbenchError> {
         let homes = match app {
             TargetApp::Codex => {
@@ -448,15 +503,15 @@ impl Scope {
                         for entry in fs::read_dir(dir)? {
                             let leaf = entry?.file_name();
                             let Some(name) = leaf.to_str() else { continue };
+                            let Some(name) = sqlite_name(&root.join(prefix), name)? else {
+                                continue;
+                            };
                             if let Some(main) = name
                                 .strip_suffix("-journal")
                                 .filter(|main| is_database(main))
                             {
-                                if hot_journal(&root.join(format!("{prefix}{main}-journal")))? {
-                                    return Err(pending());
-                                }
-                            }
-                            if database_for(name).is_some() {
+                                require_cold_database(&root.join(format!("{prefix}{main}")))?;
+                            } else {
                                 names.push(format!("{prefix}{name}"));
                             }
                         }

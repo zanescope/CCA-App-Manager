@@ -100,6 +100,7 @@ fn plan(
     scope: &Scope,
     id: &str,
 ) -> Result<RestorePlan, WorkbenchError> {
+    manager.require_inactive_replacement(scope.app)?;
     let manifest = manager.available_snapshot(scope, id)?;
     let pending = scope.check_pending(manager, Some(id))?;
     // A torn transaction may currently lack one of the sidecars. The journal
@@ -126,16 +127,19 @@ fn plan(
 struct Item {
     path: PathBuf,
     source: Option<(usize, String)>,
+    database: bool,
 }
 
 fn targets(scope: &Scope, manifest: &Manifest) -> Result<Vec<Item>, WorkbenchError> {
     let mut items = Vec::new();
     for (index, file) in manifest.inventory.files.iter().enumerate() {
+        let database = file.home == homes::Home::Codex && homes::is_database(&file.name);
         items.push(Item {
             path: scope.target(file.home, &file.name)?,
             source: Some((index, file.digest.clone())),
+            database,
         });
-        if file.home == homes::Home::Codex && homes::is_database(&file.name) {
+        if database {
             // A newer live WAL must never attach to a clean, older main DB.
             for suffix in ["-wal", "-shm"] {
                 let name = format!("{}{suffix}", file.name);
@@ -148,6 +152,7 @@ fn targets(scope: &Scope, manifest: &Manifest) -> Result<Vec<Item>, WorkbenchErr
                     items.push(Item {
                         path: scope.target(file.home, &name)?,
                         source: None,
+                        database: false,
                     });
                 }
             }
@@ -182,6 +187,14 @@ fn settle(
     }
     if load_journal_under_lock(lock, &journal.tx_id)? != *journal {
         return Err(changed());
+    }
+    // Recovery can bypass the full inventory because a sidecar may be
+    // between swaps. A rollback journal is outside the WAL's target set,
+    // however, and would be replayed against the wrong database image.
+    if matches!(journal.state, TxState::Committing | TxState::RollingBack) {
+        for item in items.iter().filter(|item| item.database) {
+            homes::require_cold_database(&item.path)?;
+        }
     }
     Ok(
         recover_journal_under_lock(lock, &journal.tx_id, &manager.audit_store, &|path| {
@@ -262,7 +275,7 @@ impl OperationCoordinator {
         }
         let key = archive::ArchiveKey::load(&preview.manifest, vault)?;
         let mut locks = self.shared_state.acquire_ordered_locks(
-            &scope.resources,
+            &scope.handoff_resources(self),
             &self.flavor_id,
             &tx,
             RESTORE,

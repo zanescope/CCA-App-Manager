@@ -689,6 +689,7 @@ impl OperationCoordinator {
             {
                 return Err(blocked);
             }
+            approval.verify_deployment_snapshot(self)?;
             driver.replacement_from = current;
             DesktopAction::Launch
         } else {

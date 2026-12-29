@@ -1557,6 +1557,7 @@ impl OperationCoordinator {
             if let Some(permit) = approval {
                 permit
                     .verify_origin(self, probe)
+                    .and_then(|_| permit.verify_deployment_snapshot(self))
                     .map_err(|e| InstallerError::Hook(Box::new(e)))?;
             }
             phase_guard

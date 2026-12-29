@@ -60,6 +60,8 @@ impl OperationCoordinator {
         let base = tx_engine::checked_path(self.shared_state.base_dir())?;
         let clear = || {
             self.audit_store.clear_checked(|| {
+                self.require_unleased_snapshot_receipts()
+                    .map_err(std::io::Error::other)?;
                 if super::downgrade::pending_deletion(&base)? {
                     return Err(std::io::Error::other("请先完成回退快照删除，再清空审计。"));
                 }
@@ -69,6 +71,7 @@ impl OperationCoordinator {
         if !base.try_exists()? {
             return clear();
         }
+        self.settle_retired_snapshots(&tx)?;
         let mut known = self
             .path_guard
             .snapshot_roots()

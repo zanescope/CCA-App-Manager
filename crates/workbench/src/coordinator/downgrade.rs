@@ -127,6 +127,7 @@ fn capture_plan(
     to: &str,
 ) -> Result<(DowngradeSnapshotPreview, Inventory), WorkbenchError> {
     versions(from, to)?;
+    manager.require_inactive_replacement(scope.app)?;
     scope.check_pending(manager, None)?;
     let current = scope.inventory(manager)?;
     let (file_count, database_count, total_bytes) = current.counts()?;
@@ -163,18 +164,51 @@ pub(super) struct CaptureRequest<'a> {
 }
 
 impl OperationCoordinator {
-    /// Called with the installation-health lease held, before publishing the
-    /// receipt. The deletion coordinator must hold that same lease to begin
-    /// retirement. This read acquires no file locks and never opens the vault.
-    pub(super) fn require_available_snapshot(
+    /// Check under the installation-health lease before publishing a receipt,
+    /// and again at the last deployment gate. Deletion requires the same lease
+    /// and refuses an active receipt. This read never opens the vault.
+    pub(crate) fn require_available_snapshot(
         &self,
         app: TargetApp,
         id: &str,
     ) -> Result<(), WorkbenchError> {
         let scope = Scope::new(self, app)?;
-        self.available_snapshot(&scope, id)?;
+        let manifest = self.available_snapshot(&scope, id)?;
         scope.check_pending(self, None)?;
+        // This gate is only for a new deployment. Historical restores remain
+        // independent of audit retention and use the authenticated vault key.
+        let seal = deletion::snapshot_seal(&snapshot_root(self)?.join(id), &manifest)?;
+        let primary = self.shared_state.install_dir_for(scope.primary()?)?.0;
+        if !self.audit_store.contains_receipt(|r| {
+            r.action == CREATE
+                && r.app == app.as_str()
+                && r.tx_id.as_deref() == Some(id)
+                && r.root_id.as_ref() == Some(&primary)
+                && r.target_path == id
+                && r.after_sha256.as_ref() == Some(&seal)
+        })? {
+            return Err(invalid());
+        }
+        if scope.inventory(self)? != manifest.inventory {
+            return Err(changed());
+        }
         Ok(())
+    }
+
+    /// Keep restoration and a new deployment from crossing between the last
+    /// profile check and publication of the installation-health receipt.
+    pub(super) fn lock_snapshot_handoff(
+        &self,
+        app: TargetApp,
+        tx: &str,
+    ) -> Result<Vec<TargetLockGuard>, WorkbenchError> {
+        let scope = Scope::new(self, app)?;
+        Ok(self.shared_state.acquire_ordered_locks(
+            &scope.handoff_resources(self),
+            &self.flavor_id,
+            tx,
+            "install-health",
+        )?)
     }
 
     fn available_snapshot(&self, scope: &Scope, id: &str) -> Result<Manifest, WorkbenchError> {
@@ -330,9 +364,9 @@ impl OperationCoordinator {
             },
             inventory,
         };
-        archive::with_key(self, &manifest, vault, |key| {
+        let seal = archive::with_key(self, &manifest, vault, |key| {
             let locks = self.shared_state.acquire_ordered_locks(
-                &scope.resources,
+                &scope.handoff_resources(self),
                 &self.flavor_id,
                 &manifest.snapshot.id,
                 CREATE,
@@ -373,7 +407,7 @@ impl OperationCoordinator {
                 root_id: Some(self.shared_state.install_dir_for(scope.primary()?)?.0),
                 target_path: snapshot.id.clone(),
                 before_sha256: None,
-                after_sha256: None,
+                after_sha256: Some(seal),
                 backup_path: None,
                 files: Vec::new(),
                 note: format!(
@@ -419,6 +453,12 @@ impl OperationCoordinator {
                 continue;
             };
             let Ok(manifest) = archive::read(&root, &id) else {
+                if matches!(
+                    deletion::completed_residue(self, &scope, &id, &item.path()),
+                    Ok(Some(_))
+                ) {
+                    continue;
+                }
                 match archive::owner_hint(&item.path()) {
                     Some(origin) if origin == expected => damaged = damaged.saturating_add(1),
                     Some(_) => foreign = true,

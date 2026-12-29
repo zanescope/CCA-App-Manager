@@ -1310,7 +1310,7 @@ impl OperationCoordinator {
         review: Option<&StoreReview>,
     ) -> Result<CodexStoreUpgradeResult, WorkbenchError> {
         let mut owner = None;
-        self.deploy_store_tracked(options, driver, probe, review, &mut owner)
+        self.deploy_store_tracked(options, driver, probe, review, None, &mut owner)
     }
 
     pub(crate) fn deploy_store_tracked(
@@ -1319,6 +1319,7 @@ impl OperationCoordinator {
         driver: &dyn StoreUpgradeDriver,
         probe: &dyn ProcessProbe,
         review: Option<&StoreReview>,
+        snapshot_id: Option<&str>,
         timed_out_owner: &mut Option<(u32, u64)>,
     ) -> Result<CodexStoreUpgradeResult, WorkbenchError> {
         validate_store_product_id(options.store_product_id.as_deref())?;
@@ -1426,6 +1427,9 @@ impl OperationCoordinator {
                 );
                 if let Some(blocked) = report.into_blocking_error() {
                     return Err(blocked);
+                }
+                if let Some(id) = snapshot_id {
+                    self.require_available_snapshot(i18n_pack::TargetApp::Codex, id)?;
                 }
                 guard.transition(OperationPhase::Committing)?;
                 let mut owner = None;

@@ -409,7 +409,7 @@ pub(super) fn publish(
     lock: &TargetLockGuard,
     key: &ArchiveKey,
     gate: &dyn Fn() -> Result<(), WorkbenchError>,
-) -> Result<(), WorkbenchError> {
+) -> Result<String, WorkbenchError> {
     let root = snapshot_root(manager)?;
     tx_engine::create_synced_directories(&root)?;
     let dest = root.join(&manifest.snapshot.id);
@@ -438,6 +438,7 @@ pub(super) fn publish(
         owner(manifest)?.as_bytes(),
     )?;
     tx_engine::write_synced_bytes(&staging.path().join("manifest.json"), &body)?;
+    let seal = deletion::snapshot_seal(staging.path(), manifest)?;
     drop(unpack(manifest, staging.path(), lock, key, false)?);
     gate()?;
     if dest.try_exists()? || tx_engine::checked_path(&dest)? != dest {
@@ -448,7 +449,7 @@ pub(super) fn publish(
     #[cfg(not(windows))]
     fs::rename(staging.path(), &dest)?;
     tx_engine::sync_parent(&dest)?;
-    Ok(())
+    Ok(seal)
 }
 
 /// Reserve and verify the key before acquiring any target lock. On error
@@ -457,8 +458,8 @@ pub(super) fn with_key(
     manager: &OperationCoordinator,
     manifest: &Manifest,
     vault: &dyn CredentialVault,
-    operation: impl FnOnce(&ArchiveKey) -> Result<(), WorkbenchError>,
-) -> Result<(), WorkbenchError> {
+    operation: impl FnOnce(&ArchiveKey) -> Result<String, WorkbenchError>,
+) -> Result<String, WorkbenchError> {
     let dest = snapshot_root(manager)?.join(&manifest.snapshot.id);
     let body = serde_json::to_vec(manifest)?;
     let id = slot(manifest);

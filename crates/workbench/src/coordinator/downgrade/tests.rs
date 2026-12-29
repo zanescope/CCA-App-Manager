@@ -1083,3 +1083,419 @@ fn mismatched_old_approval_never_authorizes_retiring_a_live_snapshot_key() {
     assert!(!f.path(&snapshot.id).join("delete-intent.json").exists());
     assert!(f.path(&snapshot.id).join("0.bin").is_file());
 }
+
+#[test]
+fn chain_damaged_ciphertext_cannot_back_the_installation() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "before").unwrap();
+    let snap = f.capture(&f.preview()).unwrap();
+    let member = f.path(&snap.id).join("0.bin");
+    fs::rename(&member, f.root.join("quarantine")).unwrap();
+    let check = f.manager.require_available_snapshot(APP, &snap.id);
+    assert!(f.restore(&snap.id).is_err());
+    fs::copy(f.root.join("quarantine"), &member).unwrap();
+    let mut data = fs::read(&member).unwrap();
+    data[0] ^= 1;
+    fs::write(&member, data).unwrap();
+    assert!(f.manager.require_available_snapshot(APP, &snap.id).is_err());
+
+    assert!(check.is_err());
+}
+
+#[test]
+fn chain_recovery_must_not_recombine_an_active_sqlite_rollback_journal() {
+    let f = Fixture::new();
+    let main = f.home.join("state_6.sqlite");
+    sql(&main).execute_batch("CREATE TABLE a(id INT);").unwrap();
+    let snap = f.capture(&f.preview()).unwrap();
+    sql(&main)
+        .execute_batch("INSERT INTO a(id) VALUES (4);")
+        .unwrap();
+    let before = fs::read(&main).unwrap();
+    assert!(
+        tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || f.restore(&snap.id))
+            .is_err()
+    );
+    let torn = fs::read(&main).unwrap();
+    assert_ne!(torn, before);
+    let hot = f.home.join("state_6.sqlite-journal");
+    fs::write(&hot, [1u8; 1024]).unwrap();
+    assert!(f.restore(&snap.id).is_err());
+
+    assert!(fs::read(&main).unwrap() == torn);
+    assert!(f.saved()[0].restore_pending);
+    fs::remove_file(hot).unwrap();
+    assert!(f.restore(&snap.id).unwrap_err().message.contains("已回滚"));
+    assert_eq!(fs::read(&main).unwrap(), before);
+}
+
+#[test]
+fn chain_marker_only_retirement_retries_after_last_manifest() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "synthetic").unwrap();
+    let snap = f.capture(&f.preview()).unwrap();
+    let other = f.capture(&f.preview()).unwrap();
+    let path = f.path(&snap.id);
+    let approval = serde_json::to_vec(&serde_json::json!({
+        "manifest":tx_engine::file_sha256_hex(&path.join("manifest.json")).unwrap(),
+        "ciphertext":[tx_engine::file_sha256_hex(&path.join("0.bin")).unwrap()]
+    }))
+    .unwrap();
+    let remove = || {
+        f.manager
+            .delete_downgrade_snapshot_with_vault(APP, &snap.id, true, &f.vault)
+    };
+    remove().unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("delete-intent.json"), approval).unwrap();
+    let shown = f.saved();
+    assert!(path.join("delete-intent.json").exists());
+    assert_eq!(shown, f.saved());
+    let retry = remove();
+
+    assert_eq!(shown, vec![other]);
+    assert!(retry.is_ok());
+    assert!(!path.exists());
+}
+
+#[test]
+fn chain_mixed_case_wal_is_an_authenticated_part_of_its_database() {
+    let f = Fixture::new();
+    let seed = f.root.join("seed");
+    fs::create_dir(&seed).unwrap();
+    let source = sql(&seed.join("state_6.sqlite"));
+    source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;CREATE TABLE history(v);INSERT INTO history VALUES(8);").unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        fs::copy(
+            seed.join(format!("state_6.sqlite{suffix}")),
+            f.home
+                .join(format!("state_6.sqlite{}", suffix.to_uppercase())),
+        )
+        .unwrap();
+    }
+    drop(source);
+    let alias = f.home.join("state_6.sqlite-wal").exists();
+    let preview = f.preview();
+    let snap = f.capture(&preview).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        fs::remove_file(
+            f.home
+                .join(format!("state_6.sqlite{}", suffix.to_uppercase())),
+        )
+        .unwrap();
+    }
+    f.restore(&snap.id).unwrap();
+    let live = sql(&f.home.join("state_6.sqlite"));
+    let row = live.query_row("select v from history", [], |row| row.get::<_, i64>(0));
+
+    if alias {
+        assert_eq!(row.unwrap(), 8);
+        assert_eq!(snap.file_count, 3);
+    } else {
+        assert_eq!(snap.file_count, 1);
+        assert!(row.is_err());
+    }
+}
+
+#[test]
+fn chain_claude_profile_quiescence_during_an_interrupted_restore() {
+    interrupted_claude_restore(false);
+}
+
+#[test]
+fn chain_claude_1p_only_restore_preserves_the_bound_empty_3p_generation() {
+    interrupted_claude_restore(true);
+}
+
+fn interrupted_claude_restore(first_party_only: bool) {
+    use ::connections::{ConnectionEngine, EndpointPolicy, ProviderProfile};
+    let f = Fixture::new();
+    let desktop = f.root.join("Claude");
+    let gateway = f.root.join("Claude-3p");
+    fs::create_dir(&desktop).unwrap();
+    fs::create_dir(&gateway).unwrap();
+    let scope = Scope::from_homes(
+        &f.manager,
+        TargetApp::Claude,
+        BTreeMap::from([
+            (Home::Desktop, desktop.clone()),
+            (Home::DesktopLocal3p, gateway.clone()),
+        ]),
+    )
+    .unwrap();
+    let initial = scope.generation(&f.manager).unwrap();
+    let restore_id = "downgrade-12345678901234567890123456789011";
+    let tx = format!("restore-{restore_id}-12345678901234567890123456789012");
+    let config = "claude_desktop_config.json";
+    let content = br#"{"deploymentMode":"1p"}"#;
+    let snapshot_vault = MemoryVault::default();
+    let target_path = if first_party_only {
+        let path = desktop.join(config);
+        fs::write(&path, content).unwrap();
+        let manifest = Manifest {
+            schema_version: 1,
+            flavor_digest: sha256_hex(f.manager.flavor_id.as_bytes()),
+            inventory: scope.inventory(&f.manager).unwrap(),
+            snapshot: DowngradeSnapshot {
+                id: restore_id.into(),
+                app: TargetApp::Claude,
+                from_version: FROM.into(),
+                to_version: TO.into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                file_count: 1,
+                database_count: 0,
+                total_bytes: content.len() as u64,
+                restore_pending: false,
+                damaged_count: None,
+            },
+        };
+        archive::with_key(&f.manager, &manifest, &snapshot_vault, |key| {
+            let lock = f
+                .manager
+                .shared_state
+                .try_acquire_lock(&desktop, "Fixture", restore_id, CREATE)?;
+            archive::publish(&f.manager, &scope, &manifest, &lock, key, &|| Ok(()))
+        })
+        .unwrap();
+        f.manager.available_snapshot(&scope, restore_id).unwrap();
+        fs::write(&path, b"latest").unwrap();
+        path
+    } else {
+        gateway.join(config)
+    };
+    let writes = vec![StagedFileWrite {
+        target_path,
+        role: "profile-0".into(),
+        payload: Some(tx_engine::StagedPayload::Bytes(content.to_vec())),
+    }];
+    {
+        let mut lock = f
+            .manager
+            .shared_state
+            .try_acquire_lock(scope.primary().unwrap(), "Fixture", &tx, RESTORE)
+            .unwrap();
+        if !first_party_only {
+            lock.allow_external_file(&writes[0].target_path).unwrap();
+        }
+        let result = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+            tx_engine::TxRequest::new(&tx, "claude", RESTORE, "Fixture", &writes)
+                .execute(&lock, &f.manager.audit_store)
+        });
+        assert!(result.is_err());
+    }
+    assert!(scope
+        .check_pending(&f.manager, Some(restore_id))
+        .unwrap()
+        .is_some());
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let engine = ConnectionEngine {
+        shared: &f.manager.shared_state,
+        vault: &f.vault,
+        audit: &f.manager.audit_store,
+        flavor: "Fixture",
+        endpoints: &policy,
+    };
+    let profile = ProviderProfile {
+        base_url: "https://gateway.example".into(),
+        model: "fixture".into(),
+        opus_model: None,
+        sonnet_model: None,
+        haiku_model: None,
+        subagent_model: None,
+        wire_protocol: None,
+        context_window: None,
+    };
+    let res = engine.save_provider(&gateway, Client::ClaudeDesktop, &profile, "synthetic-test");
+
+    assert!(res.is_err());
+    assert_eq!(initial, scope.generation(&f.manager).unwrap());
+    assert!(f.vault.0.lock().unwrap().is_empty());
+    if first_party_only {
+        let manifest = f.manager.available_snapshot(&scope, restore_id).unwrap();
+        archive::ArchiveKey::load(&manifest, &snapshot_vault).unwrap();
+        let other = f.root.join("unrelated/Claude-3p");
+        fs::create_dir_all(&other).unwrap();
+        engine
+            .save_provider(&other, Client::ClaudeDesktop, &profile, "synthetic-test")
+            .unwrap();
+    }
+    let mut lock = f
+        .manager
+        .shared_state
+        .try_acquire_lock(scope.primary().unwrap(), "Fixture", "settle", RESTORE)
+        .unwrap();
+    if !first_party_only {
+        lock.allow_external_file(&writes[0].target_path).unwrap();
+    }
+    recover_journal_under_lock(&lock, &tx, &f.manager.audit_store, &|_| Ok(())).unwrap();
+    drop(lock);
+    if first_party_only {
+        assert_eq!(fs::read(desktop.join(config)).unwrap(), b"latest");
+    }
+    engine
+        .save_provider(&gateway, Client::ClaudeDesktop, &profile, "synthetic-test")
+        .unwrap();
+    assert_ne!(initial, scope.generation(&f.manager).unwrap());
+}
+
+#[test]
+fn chain_completed_deletion_recovers_an_empty_holder_only_with_its_receipt() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "synthetic").unwrap();
+    let a = f.capture(&f.preview()).unwrap();
+    let b = f.capture(&f.preview()).unwrap();
+    let remove = |id: &str| {
+        f.manager
+            .delete_downgrade_snapshot_with_vault(APP, id, true, &f.vault)
+    };
+    remove(&a.id).unwrap();
+    assert_eq!(f.saved(), vec![b.clone()]);
+    let dir = f.path(&a.id);
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(f.saved(), vec![b.clone()]);
+    assert!(dir.exists());
+    fs::write(dir.join("foreign"), b"keep").unwrap();
+    assert!(remove(&a.id).is_err());
+    assert_eq!(fs::read(dir.join("foreign")).unwrap(), b"keep");
+    fs::remove_file(dir.join("foreign")).unwrap();
+    remove(&a.id).unwrap();
+    assert!(!dir.exists());
+    assert!(remove(&a.id).is_err());
+    let orphan = format!("downgrade-{}", uuid::Uuid::new_v4().simple());
+    let unknown = f.path(&orphan);
+    fs::create_dir(&unknown).unwrap();
+    assert!(remove(&orphan).is_err());
+    assert!(unknown.exists());
+    assert_eq!(f.saved()[0].damaged_count, Some(1));
+    assert_eq!(f.saved()[0].id, b.id);
+    f.restore(&b.id).unwrap();
+}
+
+#[test]
+fn chain_audit_clear_settles_only_completed_deletions_before_erasing_receipts() {
+    let f = Fixture::new();
+    fs::write(f.home.join("config.toml"), "profile").unwrap();
+    let removed = f.capture(&f.preview()).unwrap();
+    let saved = f.capture(&f.preview()).unwrap();
+    f.manager
+        .delete_downgrade_snapshot_with_vault(APP, &removed.id, true, &f.vault)
+        .unwrap();
+    let dir = f.path(&removed.id);
+    fs::create_dir(&dir).unwrap();
+    let foreign = f.path(&format!("downgrade-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir(&foreign).unwrap();
+    assert!(f.manager.clear_settled_audit().unwrap() > 0);
+    assert!(foreign.exists());
+    assert!(!dir.exists());
+    f.restore(&saved.id).unwrap();
+}
+
+#[test]
+fn chain_library_writes_respect_an_interrupted_desktop_restore_across_homes() {
+    use ::connections::{ConnectionEngine, ConnectionError, EndpointPolicy, ProviderProfile};
+    let f = Fixture::new();
+    let desktop = f.root.join("Claude");
+    let gateway = f.root.join("Claude-3p");
+    fs::create_dir(&desktop).unwrap();
+    fs::create_dir(&gateway).unwrap();
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let engine = ConnectionEngine {
+        shared: &f.manager.shared_state,
+        vault: &f.vault,
+        audit: &f.manager.audit_store,
+        flavor: "Fixture",
+        endpoints: &policy,
+    };
+    let profile = ProviderProfile {
+        base_url: "https://gateway.example".into(),
+        model: "fixture".into(),
+        opus_model: None,
+        sonnet_model: None,
+        haiku_model: None,
+        subagent_model: None,
+        wire_protocol: None,
+        context_window: None,
+    };
+    let app = Client::ClaudeDesktop;
+    let id = engine
+        .save_provider_profile(
+            &gateway,
+            app,
+            None,
+            Some("first"),
+            &profile,
+            "synthetic-first",
+        )
+        .unwrap();
+    let before = f.vault.0.lock().unwrap().clone();
+    let tx = "restore-downgrade-12345678901234567890123456789011-12345678901234567890123456789012";
+    let writes = [StagedFileWrite {
+        target_path: gateway.join("claude_desktop_config.json"),
+        role: "profile-0".into(),
+        payload: Some(tx_engine::StagedPayload::Bytes(
+            br#"{"deploymentMode":"1p"}"#.to_vec(),
+        )),
+    }];
+    {
+        let mut lock = f
+            .manager
+            .shared_state
+            .try_acquire_lock(&desktop, "Fixture", tx, RESTORE)
+            .unwrap();
+        lock.allow_external_file(&writes[0].target_path).unwrap();
+        let result = tx_engine::fault_injection::with(CrashPoint::MidCommittingAfter(1), || {
+            tx_engine::TxRequest::new(tx, "claude", RESTORE, "Fixture", &writes)
+                .execute(&lock, &f.manager.audit_store)
+        });
+        assert!(result.is_err());
+    }
+    let alias = f.root.join("CLAUDE-3P");
+    let live = if alias.exists() { &alias } else { &gateway };
+    let delete = engine.delete_provider_profile(live, app, &id);
+    let edit = engine.save_provider_profile(
+        live,
+        app,
+        None,
+        Some("second"),
+        &profile,
+        "synthetic-second",
+    );
+    let import =
+        engine.import_provider_profile(live, app, &profile, "synthetic-third", Some("third"));
+    assert!(
+        matches!(
+            (&delete, &edit, &import),
+            (
+                Err(ConnectionError::Pending),
+                Err(ConnectionError::Pending),
+                Err(ConnectionError::Pending)
+            )
+        ),
+        "delete={delete:?}, edit={edit:?}, import={import:?}"
+    );
+    assert!(*f.vault.0.lock().unwrap() == before);
+    let other = f.root.join("unrelated").join("Claude-3p");
+    fs::create_dir_all(&other).unwrap();
+    let malformed = f.manager.shared_state.base_dir().join("f".repeat(64));
+    fs::create_dir_all(&malformed).unwrap();
+    fs::write(malformed.join("tx"), b"unrelated").unwrap();
+    engine
+        .save_provider(&other, app, &profile, "synthetic-control")
+        .unwrap();
+    let mut lock = f
+        .manager
+        .shared_state
+        .try_acquire_lock(&desktop, "Fixture", "settle", RESTORE)
+        .unwrap();
+    lock.allow_external_file(&writes[0].target_path).unwrap();
+    recover_journal_under_lock(&lock, tx, &f.manager.audit_store, &|_| Ok(())).unwrap();
+    drop(lock);
+    engine.delete_provider_profile(live, app, &id).unwrap();
+    assert!(engine.list_provider_profiles(live, app).unwrap().is_empty());
+}

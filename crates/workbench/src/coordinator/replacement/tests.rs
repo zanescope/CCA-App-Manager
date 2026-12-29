@@ -487,3 +487,236 @@ fn plain_zip_with_opposite_host_cpu_is_rejected_before_publication() {
     assert!(result.is_err());
     assert!(!dest.exists());
 }
+
+#[test]
+fn chain_restores_wait_for_installation_owner() {
+    let (_temp, base, config, dest, coord) = portable_fixture();
+    let vault = MemoryVault::default();
+    let latest = base.join("current.zip");
+    fs::write(&latest, package("3.0.5")).unwrap();
+    coord
+        .install_or_update_codex_portable_from_archive(
+            &latest,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &Official,
+            &Idle,
+        )
+        .unwrap();
+    let name = "verified-3.0.2.zip";
+    let (entry, sha, _file) = register_zip(&coord, &base, "3.0.2", name, &package("3.0.2"));
+    let req = ReplacementRequest {
+        app_id: entry.id.clone(),
+        version: entry.version.clone(),
+        file_name: name.into(),
+        sha256: sha.clone(),
+        install_root: dest.display().to_string(),
+        track: ReplacementTrack::Portable,
+    };
+    let preview = coord.preview_catalog_replacement(req, &Idle).unwrap();
+    let done = coord
+        .apply_review(
+            &preview.confirmation,
+            (true, true, false),
+            None,
+            &Idle,
+            |_| panic!("native"),
+            &vault,
+        )
+        .unwrap();
+    let id = done.snapshot_id.unwrap();
+    let handoff = coord.health_path("codex").unwrap();
+    let mut active: serde_json::Value =
+        serde_json::from_slice(&fs::read(&handoff).unwrap()).unwrap();
+    let pid = std::process::id();
+    let birth = installer::process_identity::creation_time(pid).unwrap();
+    active["owner"] = serde_json::json!([pid, birth]);
+    fs::write(&handoff, serde_json::to_vec(&active).unwrap()).unwrap();
+    fs::write(&config, b"user").unwrap();
+    let restore = coord
+        .preview_downgrade_restore(TargetApp::Codex, &id, &Idle)
+        .and_then(|p| {
+            coord.restore_downgrade_snapshot_with_vault(
+                TargetApp::Codex,
+                &id,
+                &p.confirmation,
+                true,
+                &Idle,
+                &vault,
+            )
+        });
+
+    assert!(restore.is_err());
+    assert_eq!(fs::read(&config).unwrap(), b"user");
+    assert!(coord
+        .preview_downgrade_snapshot(TargetApp::Codex, "3.0.2", "3.0.1", &Idle)
+        .is_err());
+    // A restarted coordinator has an independent operation tracker. It
+    // cannot erase the capture seal while the installer still owns it.
+    let other = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(base.join("shared")),
+        PathGuard::empty(),
+        AuditStore::open(base.join("audit.jsonl")),
+        "fixture",
+    );
+    let before = fs::read(base.join("audit.jsonl")).unwrap();
+    assert!(other.clear_settled_audit().is_err());
+    assert_eq!(fs::read(base.join("audit.jsonl")).unwrap(), before);
+    active["owner"] = serde_json::Value::Null;
+    fs::write(&handoff, serde_json::to_vec(&active).unwrap()).unwrap();
+    let preview = coord
+        .preview_downgrade_restore(TargetApp::Codex, &id, &Idle)
+        .unwrap();
+    active["owner"] = serde_json::json!([pid, birth]);
+    fs::write(&handoff, serde_json::to_vec(&active).unwrap()).unwrap();
+    assert!(coord
+        .restore_downgrade_snapshot_with_vault(
+            TargetApp::Codex,
+            &id,
+            &preview.confirmation,
+            true,
+            &Idle,
+            &vault
+        )
+        .is_err());
+    assert_eq!(fs::read(&config).unwrap(), b"user");
+    active["owner"] = serde_json::Value::Null;
+    fs::write(&handoff, serde_json::to_vec(&active).unwrap()).unwrap();
+    coord
+        .restore_downgrade_snapshot_with_vault(
+            TargetApp::Codex,
+            &id,
+            &preview.confirmation,
+            true,
+            &Idle,
+            &vault,
+        )
+        .unwrap();
+    assert_ne!(fs::read(&config).unwrap(), b"user");
+    assert!(other.clear_settled_audit().unwrap() > 0);
+}
+
+#[test]
+fn chain_profile_changes_after_snapshot_before_lease() {
+    profile_drift(false, false);
+}
+
+#[test]
+fn chain_profile_changes_after_receipt_before_deployment() {
+    profile_drift(true, false);
+}
+
+#[test]
+fn chain_audit_reader_cannot_strand_a_failed_deployment_owner() {
+    profile_drift(true, true);
+}
+
+fn profile_drift(after_handoff: bool, audit_reader: bool) {
+    struct Drift {
+        snapshots: PathBuf,
+        after_handoff: bool,
+        path: PathBuf,
+        reader: Option<PathBuf>,
+        task: Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+    impl ProcessProbe for Drift {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            if (!self.after_handoff
+                || self
+                    .snapshots
+                    .parent()
+                    .unwrap()
+                    .join("installation-health/codex.json")
+                    .is_file())
+                && self.snapshots.exists()
+                && fs::read_dir(&self.snapshots)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().starts_with("downgrade-"))
+            {
+                fs::write(&self.path, b"changed = true").unwrap();
+                if let Some(reader) = &self.reader {
+                    let mut task = self.task.lock().unwrap();
+                    if task.is_none() {
+                        // clear_settled_audit holds orphaned target locks shared
+                        // until it has inspected the remaining state directories.
+                        let file = fs::File::open(reader).unwrap();
+                        tx_engine::lock_file_shared(&file).unwrap();
+                        *task = Some(std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(500));
+                            drop(file);
+                        }));
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+    }
+    let (_temp, base, config, dest, coord) = portable_fixture();
+    let vault = MemoryVault::default();
+    let latest = base.join("current.zip");
+    fs::write(&latest, package("3.0.5")).unwrap();
+    coord
+        .install_or_update_codex_portable_from_archive(
+            &latest,
+            &dest,
+            &CodexArchiveInstallOptions::default(),
+            &Official,
+            &Idle,
+        )
+        .unwrap();
+    let name = "verified-3.0.2.zip";
+    let (entry, sha, _file) = register_zip(&coord, &base, "3.0.2", name, &package("3.0.2"));
+    let req = ReplacementRequest {
+        app_id: entry.id.clone(),
+        version: entry.version.clone(),
+        file_name: name.into(),
+        sha256: sha.clone(),
+        install_root: dest.display().to_string(),
+        track: ReplacementTrack::Portable,
+    };
+    let preview = coord.preview_catalog_replacement(req, &Idle).unwrap();
+    let drift = Drift {
+        snapshots: base.join("shared/downgrade-snapshots"),
+        path: config.clone(),
+        after_handoff,
+        reader: audit_reader.then(|| {
+            coord
+                .shared_state
+                .install_dir_for(&coord.health_path("codex").unwrap())
+                .unwrap()
+                .1
+                .join("target.lock")
+        }),
+        task: Default::default(),
+    };
+    let result = coord.apply_review(
+        &preview.confirmation,
+        (true, true, false),
+        None,
+        &drift,
+        |_| panic!("native"),
+        &vault,
+    );
+    let (version, _) = core_image(&coord, TargetApp::Codex, &dest).unwrap();
+
+    assert_eq!(fs::read(&config).unwrap(), b"changed = true");
+    assert_eq!(version, "3.0.5");
+    assert_eq!(
+        coord.pending_install_health("codex").unwrap(),
+        after_handoff
+    );
+    assert!(result.is_err());
+    if audit_reader {
+        drift.task.into_inner().unwrap().unwrap().join().unwrap();
+        let health = coord.replacement_health(TargetApp::Codex).unwrap().unwrap();
+        assert_eq!(health.owner, None);
+        assert!(coord
+            .preview_downgrade_restore(
+                TargetApp::Codex,
+                health.status.snapshot_id.as_deref().unwrap(),
+                &Idle,
+            )
+            .is_ok());
+    }
+}
