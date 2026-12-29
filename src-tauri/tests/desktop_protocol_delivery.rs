@@ -204,7 +204,17 @@ mod windows {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "support/linux_activation.rs"]
+mod linux_activation;
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|arg| arg == "--check-linux-activation")
+        || std::env::var_os("CCA_TEST_PRIVATE_ACTIVATION").is_some()
+    {
+        linux_activation::run();
+    }
     #[cfg(windows)]
     windows::run();
 }
