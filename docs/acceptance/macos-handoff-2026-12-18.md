@@ -127,7 +127,7 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 1. 核对 Cargo、前端、Tauri、插件清单与内嵌侧栏握手版本。核对九份内置词库的版本和清单摘要。保持 MCP 协议版本、应用版本、商店包版本和渠道修订号各自独立。
 2. 在空状态目录创建当前事务、备份和档案。对准备、提交、配置移交与收尾阶段逐一注入中断。确认操作可重复恢复，未知格式和不完整标记被拒，已有数据与明文配置不会被覆盖。不要在个人状态目录测试旧数据。
-3. Q9 只使用已独立核对的本轮导出包。按实际包设置 `CCA_MAC_Q9_CODEX_SHA256`、`CCA_MAC_Q9_CLAUDE_SHA256`、`CCA_MAC_Q9_ANTIGRAVITY_SHA256`。任一缺失或不匹配均停止。核对侧栏市场名称、插件名与缓存路径。保持原有模板校验和用户授权边界。
+3. Q9 只使用已独立核对的本轮导出包。按实际包设置 `CCA_MAC_Q9_CODEX_SHA256`、`CCA_MAC_Q9_CLAUDE_SHA256`、`CCA_MAC_Q9_ANTIGRAVITY_SHA256`。任一缺失或不匹配均停止。核对侧栏市场名称、插件名与缓存路径。执行失败或中断返回 1，仍有待处理项时返回 2。回执写入失败应报告错误。退出码 0 也可能仅表示取消或收尾完成，须核对本轮 `run.completed`、`end` 和各分项结果。保持原有模板校验和用户授权边界。
 4. macOS 真实启动、系统授权与服务菜单必须另行取证。非独立虚拟机禁止用临时 `HOME` 或 `CFFIXED_USER_HOME` 启动原厂 `Claude.app`。
 
 ### 取得本轮源码

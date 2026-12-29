@@ -702,32 +702,39 @@ def main():
         s = Session(home, kit, parts, emit)
         emit("Q9.R58", digest(bundle))
         emit("claude.adapter.sha256", digest(parts["claude"][""]))
-        done = False
-        sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-        def abort(*_):
-            raise Stop()
+        return run_session(s)
+
+
+def run_session(s):
+    emit, kit = s.emit, s.kit
+    done = False
+    status = 1
+    sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    def abort(*_):
+        raise Stop()
+    for sig in sigs:
+        signal.signal(sig, abort)
+    try:
+        done = execute(s)
+        status = 0
+    except (Stop, EOFError, KeyboardInterrupt):
+        emit("run", "INTERRUPTED")
+    except BaseException as exc:
+        emit("run", reason(exc))
+    finally:
         for sig in sigs:
-            signal.signal(sig, abort)
-        try:
-            done = execute(s)
-        except (Stop, EOFError, KeyboardInterrupt):
-            emit("run", "INTERRUPTED")
-        except BaseException as exc:
-            emit("run", reason(exc))
-        finally:
-            for sig in sigs:
-                signal.signal(sig, signal.SIG_IGN)
-            s.cleanup()
-            if "manual" in s.state:
-                print("如已安装，请在 Claude 内只移除本轮 cca-r58-q9。再次运行同一命令可确认清理。")
-            emit("run.completed", "FINISHED" if done else "NOT_FULL_RUN")
-            emit("end", "CHECK_CLEANUP" if s.state else "SESSION_FILES_CLEAN")
-            print("回执目录", kit)
-            if s.state:
-                print("有项目需复核，保留现场。请不要手动覆盖配置或重装。")
-                return 2
-            print("本轮临时文件已收尾。插件页面与服务加载结果以回执中的分项为准。")
-            return 0
+            signal.signal(sig, signal.SIG_IGN)
+        s.cleanup()
+        if "manual" in s.state:
+            print("如已安装，请在 Claude 内只移除本轮 cca-r58-q9。再次运行同一命令可确认清理。")
+        emit("run.completed", "FINISHED" if done else "NOT_FULL_RUN")
+        emit("end", "CHECK_CLEANUP" if s.state else "SESSION_FILES_CLEAN")
+        print("回执目录", kit)
+    if s.state:
+        print("有项目需复核，保留现场。请不要手动覆盖配置或重装。")
+        return 2
+    print("本轮临时文件已收尾。插件页面与服务加载结果以回执中的分项为准。")
+    return status
 
 
 if __name__ == "__main__":

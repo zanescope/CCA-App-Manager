@@ -42,6 +42,43 @@ def marketplace(version, catalog_version):
             **{prefix + str(n): b"fixture" for n in range(11)}}
 
 
+class ReceiptTests(unittest.TestCase):
+    def finish(self, session, result):
+        with mock.patch.object(q, "signal"), mock.patch.object(q, "execute") as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            if isinstance(result, BaseException):
+                run.side_effect = result
+            else:
+                run.return_value = result
+            return q.run_session(session)
+
+    def test_receipt_failure_is_not_hidden_by_cleanup(self):
+        for state in ({}, {"pending": True}):
+            with self.subTest(state=state):
+                session = mock.Mock(state=state)
+                session.emit.side_effect = [OSError("receipt unavailable"), None, None]
+                with self.assertRaisesRegex(OSError, "receipt unavailable"):
+                    self.finish(session, q.Stop())
+                session.cleanup.assert_called_once_with()
+                self.assertIn(mock.call("run.completed", "NOT_FULL_RUN"), session.emit.call_args_list)
+
+    def test_completed_declined_failed_and_pending_are_distinct(self):
+        for result, pending, status, label in [
+            (True, False, 0, "FINISHED"),
+            (None, False, 0, "NOT_FULL_RUN"),
+            (q.Stop(), False, 1, "NOT_FULL_RUN"),
+            (OSError("fixture"), False, 1, "NOT_FULL_RUN"),
+            (OSError("fixture"), True, 2, "NOT_FULL_RUN"),
+            (True, True, 2, "FINISHED"),
+        ]:
+            with self.subTest(result=result, pending=pending):
+                session = mock.Mock(state={"pending": True} if pending else {})
+                self.assertEqual(self.finish(session, result), status)
+                session.cleanup.assert_called_once_with()
+                session.emit.assert_any_call("run.completed", label)
+                session.emit.assert_any_call("end", "CHECK_CLEANUP" if pending else "SESSION_FILES_CLEAN")
+
+
 class PackageTests(unittest.TestCase):
     def package(self, version, catalog_version, tamper=False, claude="0.1.0", ag="0.1.0"):
         manifest = {"name": q.BASE, "version": claude, "author": {}, "prompts": [
