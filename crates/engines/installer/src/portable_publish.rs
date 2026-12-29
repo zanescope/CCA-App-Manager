@@ -467,20 +467,27 @@ fn has_codex_launcher_pair(dir: &Path, owned: &BTreeSet<String>) -> Result<bool>
     Ok(bytes.starts_with(b"MZ") && bytes.windows(MARKER.len()).any(|w| w == MARKER))
 }
 
+fn owned_with_launcher(dir: &Path, app_id: &str) -> Result<Option<BTreeSet<String>>> {
+    let Some(mut owned) = load_owned_files_manifest(dir)? else {
+        return Ok(None);
+    };
+    if app_id == "codex" && has_codex_launcher_pair(dir, &owned)? {
+        owned.insert(normalize_manifest_key("LaunchCodex.exe"));
+        owned.insert(normalize_manifest_key("cca-portable-launch.txt"));
+    }
+    Ok(Some(owned))
+}
+
 /// Uninstall has no replacement tree or user-file migration step. For packages
 /// carrying an ownership manifest, fail before removing any newly added files.
 /// Legacy copies predate the manifest and still rely on the install-root guards.
 pub fn ensure_no_unowned_files(dir: &Path, app_id: &str) -> Result<()> {
     checked_path(dir)?;
-    let Some(mut owned) = load_owned_files_manifest(dir)? else {
+    let Some(owned) = owned_with_launcher(dir, app_id)? else {
         return Ok(());
     };
     let mut files = Vec::new();
     collect_relative_regular_files(dir, dir, &mut files)?;
-    if app_id == "codex" && has_codex_launcher_pair(dir, &owned)? {
-        owned.insert(normalize_manifest_key("LaunchCodex.exe"));
-        owned.insert(normalize_manifest_key("cca-portable-launch.txt"));
-    }
     let extra = files
         .iter()
         .filter(|rel| !owned.contains(&normalize_manifest_key(rel)))
@@ -508,9 +515,10 @@ pub fn ensure_no_unowned_files(dir: &Path, app_id: &str) -> Result<()> {
 fn preserve_unowned_user_files_before_cleanup(
     dest: &Path,
     old_backup_dir: &Path,
+    app_id: &str,
     tx_id: &str,
 ) -> Result<Option<PathBuf>> {
-    let owned = load_owned_files_manifest(old_backup_dir)?.unwrap_or_default();
+    let owned = owned_with_launcher(old_backup_dir, app_id)?.unwrap_or_default();
     let mut all_files = Vec::new();
     collect_relative_regular_files(old_backup_dir, old_backup_dir, &mut all_files)?;
     let to_preserve: Vec<String> = all_files
@@ -637,9 +645,12 @@ fn retire_previous_generation(
                 "首次安装发现意外的旧目录，已保留。".into(),
             ));
         }
-        if let Some(preserved) =
-            preserve_unowned_user_files_before_cleanup(dest, old_backup_dir, &jrn.tx_id)?
-        {
+        if let Some(preserved) = preserve_unowned_user_files_before_cleanup(
+            dest,
+            old_backup_dir,
+            &jrn.app_id,
+            &jrn.tx_id,
+        )? {
             jrn.preserved_user_files_dir = Some(preserved.display().to_string());
             write_atomic_json(marker, jrn, &format!("pub-{}", jrn.tx_id))?;
         }

@@ -32,7 +32,7 @@ fn is_tun_fake_ip_v4(ip: Ipv4Addr) -> bool {
 
 fn local_host(url: &Url) -> bool {
     match url.host() {
-        Some(Host::Domain(h)) => h.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
@@ -46,6 +46,11 @@ impl AddressPolicy {
         }
         if !url.username().is_empty() || url.password().is_some() {
             return Err("URL 不得内嵌凭据");
+        }
+        if url.domain().is_some_and(|host| {
+            host.ends_with('.') && host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }) {
+            return Err("本机地址必须使用不带尾点的 localhost");
         }
         let local = local_host(url);
         if !(url.scheme() == "https"
@@ -500,7 +505,7 @@ impl PinnedClients {
             .proxy(proxy)
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
-            .user_agent("CCA-App-Manager/0.1.0")
+            .user_agent(concat!("CCA-App-Manager/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(read_timeout);
         let builder = if single_attempt {
@@ -531,7 +536,11 @@ impl PinnedClients {
         read_timeout: Duration,
         single_attempt: bool,
     ) -> Result<Client, TransportError> {
-        if policy == AddressPolicy::PublicHttpsOrLocalService && url.domain() == Some("localhost") {
+        if policy == AddressPolicy::PublicHttpsOrLocalService
+            && url
+                .domain()
+                .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+        {
             // macOS /etc/hosts includes fe80::1%lo0 next to ::1. Never dial
             // it. A different link-local, public or LAN answer still fails.
             addresses.retain(|addr| {
@@ -574,7 +583,7 @@ impl PinnedClients {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
-            .user_agent("CCA-App-Manager/0.1.0")
+            .user_agent(concat!("CCA-App-Manager/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(read_timeout)
             .dns_resolver(Arc::new(PinnedDns { host, addresses }));
@@ -602,6 +611,35 @@ impl PinnedClients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localhost_is_case_insensitive_but_not_a_dotted_alias() {
+        let policy = AddressPolicy::PublicHttpsOrLocalService;
+        let pool = PinnedClients::default();
+        let url = Url::parse("http://LOCALHOST/").unwrap();
+        assert!(policy.validate(&url).is_ok());
+        assert!(pool
+            .for_answers(
+                policy,
+                &url,
+                vec![
+                    "[fe80::1%1]:80".parse().unwrap(),
+                    "127.0.0.1:80".parse().unwrap()
+                ],
+                READ_TIMEOUT,
+                false
+            )
+            .is_ok());
+        for input in [
+            "http://localhost./",
+            "http://LOCALHOST../",
+            "https://localhost./",
+        ] {
+            let url = Url::parse(input).unwrap();
+            assert!(policy.validate(&url).is_err(), "{url}");
+            assert!(AddressPolicy::PublicHttps.validate(&url).is_err(), "{url}");
+        }
+    }
 
     #[tokio::test]
     async fn dual_stack_tun_answers_pin_only_the_supported_ipv4_address() {

@@ -424,6 +424,39 @@ async fn suite_e1_failover_range_resume_tamper_rejection_and_redirect_blocking()
 mod tls_fixture;
 
 #[tokio::test]
+async fn loopback_tls_date_is_not_a_time_anchor_and_agent_uses_package_version() {
+    let response = "HTTP/1.1 200 OK\r\nDate: Mon, 07 Dec 2026 12:00:00 GMT\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let (origin, pool, server) = tls_fixture::tls_origin(vec![response.into()]);
+    let (body, _, date) = super::fetch_bounded_bytes_with_options(
+        &pool,
+        &origin,
+        16,
+        10,
+        AddressPolicy::PublicHttpsOrLocalService,
+        &[],
+        false,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = server.join().unwrap();
+    let ua = requests[0].lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("user-agent")
+            .then_some(value.trim())
+    });
+    assert_eq!(body, b"ok");
+    assert_eq!(
+        (date, ua),
+        (
+            None,
+            Some(concat!("CCA-App-Manager/", env!("CARGO_PKG_VERSION")))
+        )
+    );
+}
+
+#[tokio::test]
 async fn protected_partial_pausing_a_live_body_preserves_the_written_bytes() {
     let dir = fresh_temp_dir("pause-live");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

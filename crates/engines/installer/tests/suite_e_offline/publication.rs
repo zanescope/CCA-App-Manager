@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn portable_upgrade_recognizes_only_a_complete_codex_launcher_pair() {
+    for (app, valid) in [("codex", true), ("codex", false), ("claude", true)] {
+        let dir = fresh_temp_dir("portable-launcher");
+        let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+        let root = dir.join("portable");
+        let audit = MemoryAuditSink::new();
+        let publish = |version: &str| {
+            let bytes = zip_from_pairs(&[("ChatGPT.exe", version.as_bytes())]);
+            let sha = sha256_hex(&bytes);
+            let path = dir.join("fixture.zip");
+            fs::write(&path, &bytes).unwrap();
+            publish_portable_zip_install(
+                &shared,
+                "test-app",
+                app,
+                version,
+                &path,
+                &sha,
+                ManifestProvenance::UserSuppliedLocal {
+                    source_path: path.clone(),
+                    manifest_sha256: sha.clone(),
+                },
+                &root,
+                &[],
+                &format!("install-{version}"),
+                "test",
+                &audit,
+                None,
+                DirPublishFault::None,
+            )
+            .unwrap()
+        };
+        publish("1");
+        let launcher = b"MZ-CCA_PORTABLE_LAUNCHER_V1_4e7b9a21";
+        let target = if valid { "ChatGPT.exe" } else { "Codex.exe" };
+        fs::write(root.join("LaunchCodex.exe"), launcher).unwrap();
+        fs::write(
+            root.join("cca-portable-launch.txt"),
+            format!("{target}\nrequire-cli=1\n"),
+        )
+        .unwrap();
+        let outcome = publish("2");
+        let preserved = outcome.preserved_user_files_dir;
+        if app == "codex" && valid {
+            assert!(preserved.is_none());
+            assert!(!dir.join("portable-Preserved-Files-install-2").exists());
+        } else {
+            let saved = preserved.unwrap();
+            assert_eq!(fs::read(saved.join("LaunchCodex.exe")).unwrap(), launcher);
+            assert!(saved.join("cca-portable-launch.txt").is_file());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn suite_e7_two_generation_dir_publish_crash_roll_forward_and_roll_back() {
     let dir = fresh_temp_dir("suite-e7");
     let shared = SharedStateRoot::with_base_dir(dir.join("shared"));

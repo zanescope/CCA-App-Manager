@@ -320,23 +320,32 @@ fn models_from_json(
     };
 
     let mut sample_models = Vec::new();
+    let mut visible = 0;
     for (idx, item) in arr.iter().enumerate() {
-        let Some(model_id) = item
-            .get(item_key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(format!(
-                "响应 `{array_key}[{idx}]` 缺少非空字符串 `{item_key}` 字段"
-            ));
+        let model_id = match item.get(item_key) {
+            Some(Value::String(id)) => id.trim(),
+            None | Some(Value::Null) if item.is_object() => continue,
+            _ => {
+                return Err(format!(
+                    "响应 `{array_key}[{idx}]` 的 `{item_key}` 字段类型无效"
+                ))
+            }
         };
+        if model_id.is_empty() {
+            continue;
+        }
+        visible += 1;
         if sample_models.len() < 12 {
             sample_models.push(scrub_error_detail(model_id, secret));
         }
     }
 
-    Ok((arr.len(), sample_models))
+    if !arr.is_empty() && visible == 0 {
+        return Err(format!(
+            "响应 `{array_key}` 中没有非空字符串 `{item_key}` 字段"
+        ));
+    }
+    Ok((visible, sample_models))
 }
 
 /// Zero-cost Layer 0 endpoint connectivity and response-structure check using the safe default

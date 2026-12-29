@@ -862,6 +862,7 @@ pub async fn fetch_bounded_bytes_with_policy(
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, String)> {
     fetch_bounded_bytes_with_options(
+        PinnedClients::shared(),
         raw_url,
         max_bytes,
         timeout_secs,
@@ -885,6 +886,7 @@ pub async fn fetch_bounded_bytes_with_https_date(
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, Option<String>)> {
     fetch_bounded_bytes_with_options(
+        PinnedClients::shared(),
         raw_url,
         max_bytes,
         timeout_secs,
@@ -911,6 +913,7 @@ pub async fn fetch_bounded_bytes_with_redirects(
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, String)> {
     fetch_bounded_bytes_with_options(
+        PinnedClients::shared(),
         raw_url,
         max_bytes,
         timeout_secs,
@@ -926,6 +929,7 @@ pub async fn fetch_bounded_bytes_with_redirects(
 
 #[allow(clippy::too_many_arguments)]
 async fn fetch_bounded_bytes_with_options(
+    pool: &PinnedClients,
     raw_url: &str,
     max_bytes: usize,
     timeout_secs: u64,
@@ -951,8 +955,7 @@ async fn fetch_bounded_bytes_with_options(
     let mut response = {
         let mut hops = 0usize;
         loop {
-            let request =
-                PinnedClients::shared().get(address_policy, &url, headers.clone(), timeout);
+            let request = pool.get(address_policy, &url, headers.clone(), timeout);
             let resp = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(InstallerError::Cancelled),
@@ -1025,7 +1028,10 @@ async fn fetch_bounded_bytes_with_options(
         }
         out.extend_from_slice(&chunk);
     }
-    let date = if !allow_redirects && url.scheme() == "https" {
+    let date = if address_policy == AddressPolicy::PublicHttps
+        && !allow_redirects
+        && url.scheme() == "https"
+    {
         response
             .headers()
             .get(reqwest::header::DATE)

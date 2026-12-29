@@ -280,19 +280,7 @@ fn response_protocol(json: &Value) -> ApiProtocol {
 }
 
 fn valid_portal_models(protocol: ApiProtocol, json: &Value, key: &str) -> bool {
-    if signals_error(json) {
-        return false;
-    }
-    let (array, field) = if protocol == ApiProtocol::Gemini {
-        ("models", "name")
-    } else {
-        ("data", "id")
-    };
-    let mut valid = json.clone();
-    if let Some(rows) = valid[array].as_array_mut() {
-        rows.retain(|row| !row[field].as_str().is_some_and(|id| id.trim().is_empty()));
-    }
-    models_from_json(protocol, &valid, key).is_ok_and(|(count, _)| count > 0)
+    !signals_error(json) && models_from_json(protocol, json, key).is_ok_and(|(count, _)| count > 0)
 }
 
 fn collect_protocol_models(

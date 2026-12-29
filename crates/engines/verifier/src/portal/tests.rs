@@ -6,6 +6,30 @@ use std::net::TcpListener;
 const FAKE_KEY: &str = "local-synthetic-private-value";
 
 #[test]
+fn model_validation_counts_only_valid_rows_and_keeps_portal_in_sync() {
+    for (protocol, array, field) in [
+        (ApiProtocol::OpenAi, "data", "id"),
+        (ApiProtocol::Anthropic, "data", "id"),
+        (ApiProtocol::Gemini, "models", "name"),
+    ] {
+        let json = serde_json::json!({(array): [{(field):" first "},{(field):null},{},{(field):" "},{(field):"second"}]});
+        let (count, names) = models_from_json(protocol, &json, FAKE_KEY).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(names, ["first", "second"]);
+        assert!(valid_portal_models(protocol, &json, FAKE_KEY));
+        let mut picker = vec![];
+        collect_protocol_models(&json, FAKE_KEY, &mut picker, protocol);
+        assert_eq!(picker, names);
+        let empty = serde_json::json!({(array): [{(field):""},{(field):null},{}]});
+        assert!(!valid_portal_models(protocol, &empty, FAKE_KEY));
+        assert!(!models_from_json(protocol, &empty, FAKE_KEY).is_ok_and(|(n, _)| n > 0));
+        let invalid = serde_json::json!({(array): [{(field): "valid"}, {(field): 123}]});
+        assert!(models_from_json(protocol, &invalid, FAKE_KEY).is_err());
+        assert!(!valid_portal_models(protocol, &invalid, FAKE_KEY));
+    }
+}
+
+#[test]
 fn picker_filters_untrusted_ids_and_preserves_order_beyond_probe_sample() {
     let mut rows: Vec<_> = (0..20)
         .map(|i| serde_json::json!({"id":format!("vendor/model-{i}")}))

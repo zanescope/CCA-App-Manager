@@ -20,6 +20,26 @@ pub struct PrivacyMode {
     gate: Mutex<SidebarGate>,
 }
 
+#[test]
+fn privacy_reader_never_creates_a_guard_and_preserves_busy_or_failed_writer_masking() {
+    let temp = tempfile::tempdir().unwrap();
+    let privacy = PrivacyMode::new(temp.path());
+    let path = temp.path().join("privacy-display.guard");
+    fs::write(temp.path().join("privacy-mode.json"), b"false").unwrap();
+    assert!(!privacy.read().unwrap());
+    assert!(!privacy.sidebar_hidden());
+    assert!(!path.exists());
+    fs::write(&path, []).unwrap();
+    let guard = File::open(&path).unwrap();
+    guard.try_lock().unwrap();
+    assert!(privacy.read().unwrap());
+    drop(guard);
+    assert!(!privacy.read().unwrap());
+    fs::write(&path, [1]).unwrap();
+    assert!(privacy.read().unwrap());
+    assert_eq!(fs::read(&path).unwrap(), [1]);
+}
+
 impl PrivacyMode {
     pub fn new(state_root: &Path) -> Self {
         Self {
@@ -46,16 +66,27 @@ impl PrivacyMode {
         };
         // Hold the same file across preference replacement so a new process
         // never reads an old opt-out alongside a newer writer's completion.
-        let guard = self.display_guard()?;
-        if guard.try_lock_shared().is_err() || guard.metadata()?.len() != 0 {
-            return Ok(true);
-        }
+        let path = self.path.with_file_name("privacy-display.guard");
+        let guard = match fs_guard::open_read(&path) {
+            Ok(file) => {
+                if file.try_lock_shared().is_err() || file.metadata()?.len() != 0 {
+                    return Ok(true);
+                }
+                Some(file)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
         let mut bytes = Vec::new();
         fs_guard::open_read(&self.path)?
             .take(65)
             .read_to_end(&mut bytes)?;
         if bytes.len() > 64 {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        // The first writer might have created the guard during this read.
+        if guard.is_none() && path.try_exists()? {
+            return Ok(true);
         }
         serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
     }

@@ -347,6 +347,36 @@ impl Collector {
     }
 }
 
+#[test]
+fn msix_matches_exact_package_and_thirteen_alphanumeric_publisher_characters() {
+    let base = tempfile::tempdir().unwrap();
+    let packages = base.path().join("Packages");
+    let approved = [
+        "Claude_aBC1234567890",
+        "Anthropic.Claude_bBC1234567890",
+        "OpenAI.Codex_cBC1234567890",
+    ];
+    for name in approved.into_iter().chain([
+        "claude_other_aBC1234567890",
+        "Claude_aBC123456789",
+        "claude_aBC12345678901",
+        "Claude_aBC123456789-",
+        "OpenAI.Codex_unrelated_x",
+        "OpenAI.CodexPrimaryRuntime_aBC1234567890",
+    ]) {
+        fs::create_dir_all(packages.join(name)).unwrap();
+    }
+    let mut expected = approved.map(|name| packages.join(name));
+    expected.sort();
+    assert_eq!(
+        matching_msix_package_dirs(
+            base.path(),
+            &["claude_", "anthropic.claude_", "openai.codex_"]
+        ),
+        expected
+    );
+}
+
 fn matching_msix_package_dirs(local_app_data: &Path, prefixes: &[&str]) -> Vec<PathBuf> {
     let packages = local_app_data.join("Packages");
     if !packages.is_dir() || is_symlink_or_reparse(&packages).unwrap_or(true) {
@@ -363,7 +393,11 @@ fn matching_msix_package_dirs(local_app_data: &Path, prefixes: &[&str]) -> Vec<P
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            if prefixes.iter().any(|p| lower.starts_with(p)) {
+            if prefixes.iter().any(|prefix| {
+                lower.strip_prefix(prefix).is_some_and(|publisher| {
+                    publisher.len() == 13 && publisher.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            }) {
                 out.push(path);
             }
         }
