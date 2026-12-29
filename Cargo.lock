@@ -30,6 +30,7 @@ version = "1.0.0"
 dependencies = [
  "adapter-shared",
  "asar-core",
+ "binary-inspect",
  "directories",
  "endpoint-policy",
  "i18n-pack",
@@ -2330,6 +2331,7 @@ dependencies = [
 name = "installer"
 version = "1.0.0"
 dependencies = [
+ "binary-inspect",
  "chrono",
  "crc32fast",
  "directories",

@@ -195,8 +195,7 @@ fn parse_msix_version_tuple(dir_name: &str) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-#[path = "../../../foundation/client_version.rs"]
-mod client_version;
+use binary_inspect::client_version;
 
 /// Preserve the original numeric tuple for detector consumers. Precedence
 /// uses the exact same parser as catalog and compatibility decisions.

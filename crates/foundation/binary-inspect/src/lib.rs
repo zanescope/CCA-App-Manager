@@ -1,4 +1,6 @@
 //! Bounded, read-only inspection. Never load a client or its plugin.
+pub mod client_version;
+
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

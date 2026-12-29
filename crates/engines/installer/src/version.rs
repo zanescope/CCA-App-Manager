@@ -1,5 +1,4 @@
-#[path = "../../../foundation/client_version.rs"]
-mod client_version;
+use binary_inspect::client_version;
 pub use client_version::compare_dotted_versions;
 #[cfg(test)]
 use std::cmp::Ordering;
