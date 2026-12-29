@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -211,8 +212,10 @@ class HandlerPreflight(unittest.TestCase):
             exe.parent.mkdir(parents=True)
             exe.write_bytes(b"reviewed")
             digest = hashlib.sha256(b"reviewed").hexdigest()
+            manifest = Path(__file__).resolve().parents[2] / "src-tauri/tauri.conf.json"
+            version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
             info = {"CFBundleIdentifier": "com.example.workbench", "CFBundleExecutable": exe.name,
-                    "CFBundleShortVersionString": "1.0.0"}
+                    "CFBundleShortVersionString": version}
             plist = app / "Contents/Info.plist"
             with patch("service_probe._default_manager") as handler, patch("service_probe.subprocess.run") as verify:
                 handler.return_value = str(app)
