@@ -109,47 +109,73 @@ pub fn verify_windows_product_identity(
     install_root: &Path,
     pin: &OfficialPublisherPin,
 ) -> std::result::Result<(), String> {
-    let manifest_path = install_root.join("AppxManifest.xml");
-    if manifest_path.is_file() {
-        if let Some(ref expected_id) = pin.windows_expected_appx_identity {
-            let xml = std::fs::read_to_string(&manifest_path)
-                .map_err(|e| format!("无法读取 AppxManifest.xml 以核验产品身份：{e}"))?;
-            let actual = extract_xml_identity_name(&xml)
-                .ok_or_else(|| "AppxManifest.xml 缺少 Identity Name 字段".to_string())?;
-            if !actual.eq_ignore_ascii_case(expected_id) {
-                return Err(format!(
-                    "Windows 包产品身份不匹配：实际 {actual}，期望 {expected_id}"
-                ));
-            }
-            // A mismatch can reject a package, but unsigned adjacent text
-            // cannot establish the identity of a shared-publisher host.
+    check_product(install_root, pin).map_err(|reason| reason.to_string())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ProductError {
+    #[error("{0}")]
+    Mismatch(String),
+    #[error("产品元数据暂时无法读取，请稍后重试。")]
+    Unavailable,
+}
+
+impl From<asar_core::AsarError> for ProductError {
+    fn from(value: asar_core::AsarError) -> Self {
+        match value {
+            asar_core::AsarError::Io(_) => Self::Unavailable,
+            _ => Self::Mismatch("无法从 app.asar 解析有效的产品元数据。".into()),
         }
     }
+}
 
+fn product_file(path: &Path) -> Result<Option<PathBuf>, ProductError> {
+    let path = tx_engine::checked_path(path).map_err(|error| match error {
+        tx_engine::TxError::Io(_) => ProductError::Unavailable,
+        _ => ProductError::Mismatch("产品文件路径不安全。".into()),
+    })?;
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ProductError::Unavailable),
+        Ok(metadata)
+            if metadata.is_file()
+                && !fs_guard::is_redirect(&path, &metadata)
+                    .map_err(|_| ProductError::Unavailable)? =>
+        {
+            Ok(Some(path))
+        }
+        Ok(_) => Err(ProductError::Mismatch(
+            "产品文件必须为非重定向的普通文件。".into(),
+        )),
+    }
+}
+
+fn check_product(install_root: &Path, pin: &OfficialPublisherPin) -> Result<(), ProductError> {
+    use ProductError::Mismatch;
+    if let Some(ref expected) = pin.windows_expected_appx_identity {
+        if let Some(path) = product_file(&install_root.join("AppxManifest.xml"))? {
+            let xml = std::fs::read_to_string(path).map_err(|_| ProductError::Unavailable)?;
+            let actual = extract_xml_identity_name(&xml)
+                .ok_or_else(|| Mismatch("AppxManifest.xml 缺少 Identity Name 字段".into()))?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(Mismatch(format!(
+                    "Windows 包产品身份不匹配：实际 {actual}，期望 {expected}"
+                )));
+            }
+        }
+    }
+    // A matching adjacent manifest cannot stand in for the product itself.
     if let Some(ref expected_marker) = pin.windows_expected_package_marker {
-        let asar_candidates = [
-            install_root.join("resources").join("app.asar"),
-            install_root.join("app").join("resources").join("app.asar"),
-        ];
         let mut found = false;
-        for asar_path in asar_candidates {
-            tx_engine::checked_path(&asar_path).map_err(|_| "app.asar 路径不安全")?;
-            if !asar_path.try_exists().map_err(|_| "无法检查 app.asar")? {
+        for relative in ["resources/app.asar", "app/resources/app.asar"] {
+            let Some(asar_path) = product_file(&install_root.join(relative))? else {
                 continue;
-            }
-            if fs_guard::is_symlink_or_reparse(&asar_path).map_err(|_| "无法核对 app.asar 路径")?
-                || !asar_path.is_file()
-            {
-                return Err("app.asar 必须为非重定向的普通文件".into());
-            }
+            };
             found = true;
-            let parsed = asar_core::open_header(&asar_path)
-                .map_err(|e| format!("无法解析 app.asar 以核验产品身份：{e}"))?;
-            let pkg_raw = parsed
-                .read_entry_utf8("package.json")
-                .map_err(|e| format!("app.asar 缺少 package.json 以核验产品身份：{e}"))?;
+            let parsed = asar_core::open_header(&asar_path)?;
+            let pkg_raw = parsed.read_entry_utf8("package.json")?;
             let pkg: serde_json::Value = serde_json::from_str(&pkg_raw)
-                .map_err(|e| format!("无法解析 package.json：{e}"))?;
+                .map_err(|_| Mismatch("无法解析 package.json。".into()))?;
             let name = pkg
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -162,17 +188,34 @@ pub fn verify_windows_product_identity(
                 .to_ascii_lowercase();
             let marker = expected_marker.to_ascii_lowercase();
             if !name.contains(&marker) && !product.contains(&marker) {
-                return Err(format!(
+                return Err(Mismatch(format!(
                     "产品元数据与受信锚点不匹配（name='{name}', productName='{product}', 期望包含 '{marker}'）"
-                ));
+                )));
             }
         }
         if !found {
-            return Err("缺少核对 Windows 产品身份所需的 app.asar".into());
+            return Err(Mismatch("缺少核对 Windows 产品身份所需的 app.asar".into()));
         }
     }
 
     Ok(())
+}
+
+// An unfamiliar SignatureStatus is not a completed signer verdict.
+pub(super) fn incomplete_signature(status: &str, subject: &str, issuer: &str) -> bool {
+    let status = status.trim();
+    if status.eq_ignore_ascii_case("Valid") {
+        return subject.trim().is_empty() || issuer.trim().is_empty();
+    }
+    ![
+        "NotSigned",
+        "HashMismatch",
+        "NotTrusted",
+        "NotSupportedFileFormat",
+        "Incompatible",
+    ]
+    .iter()
+    .any(|name| status.eq_ignore_ascii_case(name))
 }
 
 /// Parse JSON output emitted by `build_windows_authenticode_ps_script`.
@@ -206,12 +249,8 @@ pub(super) fn parse_authenticode_with_format_check(
     {
         status = "NotSupportedFileFormat".into();
     }
-    if status.is_empty()
-        || status.eq_ignore_ascii_case("UnknownError")
-        || (status.eq_ignore_ascii_case("Valid")
-            && ["subject", "issuer", "thumbprint"]
-                .iter()
-                .any(|key| field(key).is_empty()))
+    if incomplete_signature(&status, &field("subject"), &field("issuer"))
+        || (status.eq_ignore_ascii_case("Valid") && field("thumbprint").is_empty())
     {
         return Err("Authenticode 未返回完整的签名结论".into());
     }
@@ -233,6 +272,13 @@ pub fn evaluate_authenticode_report_with_root(
     pin: &OfficialPublisherPin,
     install_root: Option<&Path>,
 ) -> CodeSignatureStatus {
+    if incomplete_signature(&report.status, &report.subject, &report.issuer)
+        || (report.status.eq_ignore_ascii_case("Valid") && report.thumbprint.trim().is_empty())
+    {
+        return CodeSignatureStatus::VerificationUnavailable {
+            reason: "Authenticode 未返回完整的签名结论".into(),
+        };
+    }
     if report.status.eq_ignore_ascii_case("NotSigned") {
         return CodeSignatureStatus::UnsignedOrUnverified;
     }
@@ -255,6 +301,25 @@ pub fn evaluate_authenticode_report_with_root(
     let subject_parts = normalized_dn_components(&report.subject);
     let issuer_parts = normalized_dn_components(&report.issuer);
 
+    // Standalone installers and Store packages have their own identity
+    // checks. Installed hosts must check their marker on both signing paths.
+    let verified = |publisher: String, require_identity: bool| {
+        if let Some(root) = install_root
+            .filter(|_| require_identity || pin.windows_expected_package_marker.is_some())
+        {
+            if let Err(error) = check_product(root, pin) {
+                return match error {
+                    ProductError::Mismatch(reason) => {
+                        CodeSignatureStatus::VerificationFailed { reason }
+                    }
+                    ProductError::Unavailable => CodeSignatureStatus::VerificationUnavailable {
+                        reason: error.to_string(),
+                    },
+                };
+            }
+        }
+        CodeSignatureStatus::VerifiedOfficial { publisher }
+    };
     if matches_windows_profile(
         &subject_norm,
         &subject_parts,
@@ -264,9 +329,7 @@ pub fn evaluate_authenticode_report_with_root(
         &pin.windows_issuer_required_prefixes,
         &pin.windows_issuer_required_exact,
     ) {
-        return CodeSignatureStatus::VerifiedOfficial {
-            publisher: format!("{} ({})", pin.display_name, report.subject),
-        };
+        return verified(format!("{} ({})", pin.display_name, report.subject), false);
     }
 
     for profile in &pin.windows_additional_profiles {
@@ -279,19 +342,13 @@ pub fn evaluate_authenticode_report_with_root(
             &profile.issuer_required_prefixes,
             &profile.issuer_required_exact,
         ) {
-            if profile.require_product_identity {
-                if let Some(root) = install_root {
-                    if let Err(reason) = verify_windows_product_identity(root, pin) {
-                        return CodeSignatureStatus::VerificationFailed { reason };
-                    }
-                }
-            }
-            return CodeSignatureStatus::VerifiedOfficial {
-                publisher: format!(
+            return verified(
+                format!(
                     "{} - {} ({})",
                     pin.display_name, profile.label, report.subject
                 ),
-            };
+                profile.require_product_identity,
+            );
         }
     }
 

@@ -1,3 +1,4 @@
+use super::authenticode::incomplete_signature;
 use super::*;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -193,14 +194,6 @@ pub fn parse_windows_store_discovery_json(stdout: &str) -> Result<Vec<PathBuf>, 
         _ => {}
     }
     Ok(out)
-}
-
-fn incomplete_signature(status: &str, subject: &str, issuer: &str) -> bool {
-    let status = status.trim();
-    status.is_empty()
-        || status.eq_ignore_ascii_case("UnknownError")
-        || (status.eq_ignore_ascii_case("Valid")
-            && (subject.trim().is_empty() || issuer.trim().is_empty()))
 }
 
 /// Evaluate OS-registered Store package metadata AND `AppxMetadata\CodeIntegrity.cat`
@@ -1267,5 +1260,22 @@ mod p7x_and_discovery_tests {
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn joint_unknown_catalog_signature_is_incomplete() {
+    for status in [
+        "Valid",
+        "NotSigned",
+        "HashMismatch",
+        "Incompatible",
+        "NotTrusted",
+        "NotSupportedFileFormat",
+    ] {
+        assert!(!incomplete_signature(status, "known", "known"));
+    }
+    for status in ["UnknownError", "Pending", "0", "unexpected-result"] {
+        assert!(incomplete_signature(status, "", ""), "{status}");
     }
 }

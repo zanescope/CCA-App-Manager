@@ -869,3 +869,95 @@ fn interrupted_store_registration_is_not_a_missing_registration() {
         .is_none());
     }
 }
+
+#[test]
+fn joint_primary_profiles_check_the_installed_product_as_well_as_the_signer() {
+    let root = std::env::temp_dir().join(tx_engine::next_tx_id("primary-product"));
+    let asar = root.join("resources/app.asar");
+    std::fs::create_dir_all(asar.parent().unwrap()).unwrap();
+    let pin = OfficialPublisherPin::anthropic_claude_windows();
+    let report = parse_authenticode_json(r#"{"status":"Valid","subject":"CN=\"Anthropic, PBC\", O=\"Anthropic, PBC\"","issuer":"CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\"","thumbprint":"ABC"}"#).unwrap();
+    assert!(matches!(
+        evaluate_authenticode_report(&report, &pin),
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+    let assess = || evaluate_authenticode_report_with_root(&report, &pin, Some(&root));
+    let missing = assess();
+    asar_core::fixture::AsarFixtureBuilder::new()
+        .with_package_version("other-app", "1.0.0")
+        .write_to_disk(&asar)
+        .unwrap();
+    let wrong = assess();
+    asar_core::fixture::AsarFixtureBuilder::new()
+        .with_package_version("claude-desktop", "1.0.0")
+        .write_to_disk(&asar)
+        .unwrap();
+    let matching = assess();
+    std::fs::remove_file(&asar).unwrap();
+    std::fs::remove_dir(asar.parent().unwrap()).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    assert!(matches!(
+        matching,
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+    assert!(
+        matches!(wrong, CodeSignatureStatus::VerificationFailed { .. }),
+        "{wrong:?}"
+    );
+    assert!(!matches!(
+        missing,
+        CodeSignatureStatus::VerifiedOfficial { .. }
+    ));
+}
+
+#[test]
+fn joint_unrecognized_probe_status_cannot_become_a_completed_decision() {
+    for status in [
+        "NotSigned",
+        "HashMismatch",
+        "NotTrusted",
+        "NotSupportedFileFormat",
+        "Incompatible",
+    ] {
+        assert!(parse_authenticode_json(&format!(r#"{{"status":"{status}"}}"#)).is_ok());
+    }
+    for status in ["UnknownError", "Pending", "0", "unexpected-result"] {
+        let report = format!(r#"{{"status":"{status}"}}"#);
+        assert!(parse_authenticode_json(&report).is_err(), "{status}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn joint_busy_archive_does_not_mean_product_mismatch() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = std::env::temp_dir().join(tx_engine::next_tx_id("identity-busy"));
+    let asar = root.join("resources/app.asar");
+    std::fs::create_dir_all(asar.parent().unwrap()).unwrap();
+    let pin = OfficialPublisherPin::google_antigravity_windows();
+    let report = parse_authenticode_json(r#"{"status":"Valid","subject":"CN=Google LLC, O=Google LLC","issuer":"CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, O=\"DigiCert, Inc.\"","thumbprint":"ABC"}"#).unwrap();
+    asar_core::fixture::AsarFixtureBuilder::new()
+        .with_package_version("antigravity", "2.43.1")
+        .write_to_disk(&asar)
+        .unwrap();
+    let assess = || evaluate_authenticode_report_with_root(&report, &pin, Some(&root));
+    let guard = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&asar)
+        .unwrap();
+    let busy = assess();
+    drop(guard);
+    let ready = assess();
+    std::fs::remove_file(&asar).unwrap();
+    std::fs::remove_dir(asar.parent().unwrap()).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    assert!(
+        matches!(ready, CodeSignatureStatus::VerifiedOfficial { .. }),
+        "{ready:?}"
+    );
+    assert!(
+        matches!(busy, CodeSignatureStatus::VerificationUnavailable { .. }),
+        "{busy:?}"
+    );
+}
