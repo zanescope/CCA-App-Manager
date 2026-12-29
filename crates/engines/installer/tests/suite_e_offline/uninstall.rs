@@ -1067,6 +1067,105 @@ fn managed_uninstall_fixture(dir: &Path) -> (SharedStateRoot, installer::Managed
     (shared, record)
 }
 
+#[test]
+fn l2_replay_removes_only_settled_history_and_file_provenance() {
+    for remove in [true, false] {
+        let dir = fresh_temp_dir("l2-settled");
+        let (shared, record) = managed_uninstall_fixture(&dir);
+        let audit = MemoryAuditSink::new();
+        let (_, state) = shared.install_dir_for(&record.install_root).unwrap();
+        let archive = state.join("tx-archive");
+        let hot = shared.tx_dir_for(&state);
+        let provenance = state.join("store-provenance.json");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("settled"), b"history").unwrap();
+        fs::write(&provenance, b"receipt").unwrap();
+        fs::create_dir_all(&hot).unwrap();
+        fs::write(hot.join("keep"), b"not archived").unwrap();
+        let selection = UninstallSelection {
+            include_l2_tool_state: remove,
+            ..UninstallSelection::default()
+        };
+        let preview = || build_uninstall_plan(&shared, &record, &selection, &[], &[]).unwrap();
+        let plan = preview();
+        for path in [&archive, &provenance] {
+            assert!(
+                plan.items
+                    .iter()
+                    .any(|i| i.path == *path && i.will_remove == remove),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(!plan.items.iter().any(|i| i.path == hot));
+        let run = |plan: &installer::UninstallPlan, fault| {
+            execute_uninstall_plan_with_fault(
+                &shared,
+                plan,
+                &selection,
+                None,
+                None,
+                "uninstall",
+                "unlocked",
+                &audit,
+                fault,
+            )
+        };
+        assert!(run(&plan, UninstallFault::BeforeDeleteAfterJournal)
+            .unwrap_err()
+            .to_string()
+            .contains("BeforeDeleteAfterJournal"));
+        let resumed = preview();
+        assert!(resumed.resuming_interrupted_tx);
+        if remove {
+            fs::remove_file(&provenance).unwrap();
+            fs::create_dir(&provenance).unwrap();
+            fs::write(provenance.join("unowned"), b"user").unwrap();
+            assert!(run(&resumed, UninstallFault::None).is_err());
+            assert_eq!(fs::read(provenance.join("unowned")).unwrap(), b"user");
+            assert!(record.install_root.is_dir() && archive.is_dir());
+            fs::remove_file(provenance.join("unowned")).unwrap();
+            fs::remove_dir(&provenance).unwrap();
+            fs::write(&provenance, b"receipt").unwrap();
+        }
+        run(&resumed, UninstallFault::None).unwrap();
+        assert_eq!(archive.exists(), !remove);
+        assert_eq!(provenance.exists(), !remove);
+        assert!(hot.is_dir());
+        assert_eq!(fs::read(hot.join("keep")).unwrap(), b"not archived");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn unregister_releases_only_the_matching_settled_publication() {
+    let dir = fresh_temp_dir("l2-publish");
+    let (shared, record) = managed_uninstall_fixture(&dir);
+    let (_, state) = shared.install_dir_for(&record.install_root).unwrap();
+    let marker = state.join("dir-publish.json");
+    let index = shared.base_dir().join(format!(
+        "publish-{}.json",
+        sha256_hex(record.install_id.as_bytes())
+    ));
+    let other = shared
+        .base_dir()
+        .join(format!("publish-{}.json", sha256_hex(b"other")));
+    fs::write(&other, b"untouched").unwrap();
+    let expected = fs::read(&index).unwrap();
+    fs::write(&marker, b"pending").unwrap();
+    assert!(installer::remove_managed_install(&shared, &record.install_id).is_err());
+    assert_eq!(fs::read(&index).unwrap(), expected);
+    assert_eq!(
+        get_managed_install(&shared, &record.install_id).unwrap(),
+        Some(record.clone())
+    );
+    fs::remove_file(marker).unwrap();
+    installer::remove_managed_install(&shared, &record.install_id).unwrap();
+    assert!(!index.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"untouched");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 // Freeze the actual v1 reader from 0a744e7. In particular this reader accepts
 // unknown keys. Merely adding a field to its top-level shape is unsafe.
 #[derive(serde::Deserialize, serde::Serialize)]

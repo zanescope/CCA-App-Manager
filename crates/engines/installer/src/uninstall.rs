@@ -313,7 +313,10 @@ impl UninstallTxJournal {
             .filter(|i| i.tier == UninstallTier::L1AppBody)
             .map(|i| &i.path);
         let (_, state) = shared.install_dir_for(root)?;
-        let allowed_l2 = [shared.backups_dir_for(&state), shared.tx_dir_for(&state)];
+        let allowed_l2 = l2_targets(shared, &state).map(|(path, _)| path);
+        // Existing v1 plans named the hot directory. Preserve their exact
+        // scope, still subject to the pending-work barrier before replay.
+        let legacy_tx = shared.tx_dir_for(&state);
         if record.install_root != plan.install_root
             || record.app_id != plan.app_id
             || record.install_method != plan.install_method
@@ -322,10 +325,11 @@ impl UninstallTxJournal {
             || record.artifact_sha256 != plan.artifact_sha256
             || record.owned_path_entries != self.owned_path_entries
             || !registered_l1.eq(planned_l1)
-            || plan
-                .items
-                .iter()
-                .any(|i| i.tier == UninstallTier::L2ToolState && !allowed_l2.contains(&i.path))
+            || plan.items.iter().any(|i| {
+                i.tier == UninstallTier::L2ToolState
+                    && i.path != legacy_tx
+                    && !allowed_l2.contains(&i.path)
+            })
         {
             return Err(invalid());
         }
@@ -462,11 +466,18 @@ fn verify_removal_target(path: &Path) -> Result<()> {
 }
 
 fn is_file_target(plan: &UninstallPlan, path: &Path) -> bool {
-    (plan.install_method == InstallerKind::CliBinary || path != plan.install_root)
-        && plan
-            .items
-            .iter()
-            .any(|i| i.tier == UninstallTier::L1AppBody && i.path == path)
+    plan.items.iter().any(|item| {
+        item.path == path
+            && match item.tier {
+                UninstallTier::L1AppBody => {
+                    plan.install_method == InstallerKind::CliBinary || path != plan.install_root
+                }
+                UninstallTier::L2ToolState => {
+                    path.file_name().is_some_and(|name| name == PROVENANCE)
+                }
+                _ => false,
+            }
+    })
 }
 
 fn verify_app_body(plan: &UninstallPlan) -> Result<()> {
@@ -478,11 +489,7 @@ fn verify_app_body(plan: &UninstallPlan) -> Result<()> {
         }
         crate::portable_publish::ensure_no_unowned_files(&plan.install_root, &plan.app_id)?;
     }
-    for item in plan
-        .items
-        .iter()
-        .filter(|i| i.tier == UninstallTier::L1AppBody)
-    {
+    for item in plan.items.iter().filter(|i| i.will_remove) {
         if is_file_target(plan, &item.path) && item.path.try_exists()? && !item.path.is_file() {
             return Err(InstallerError::PreconditionFailed(format!(
                 "受管文件 {} 已被目录或其他类型的对象替换，已中止卸载。",
@@ -634,6 +641,16 @@ pub fn build_uninstall_plan(
     current_uninstall_plan(shared, record, selection, cache_paths, user_data_paths)
 }
 
+const PROVENANCE: &str = "store-provenance.json";
+
+fn l2_targets(shared: &SharedStateRoot, state: &Path) -> [(PathBuf, &'static str); 3] {
+    [
+        (shared.backups_dir_for(state), "本工具创建的版本绑定备份集"),
+        (state.join("tx-archive"), "已完成的历史事务日志目录"),
+        (state.join(PROVENANCE), "商店安装包来源记录"),
+    ]
+}
+
 fn current_uninstall_plan(
     shared: &SharedStateRoot,
     record: &ManagedInstallRecord,
@@ -694,29 +711,14 @@ fn current_uninstall_plan(
     }
 
     // L2: Tool state (BackupSet & completed tx history under shared state)
-    if let Ok((_, state_dir)) = shared.install_dir_for(&record.install_root) {
-        let backups_dir = shared.backups_dir_for(&state_dir);
-        if backups_dir.exists() {
+    let (_, state_dir) = shared.install_dir_for(&record.install_root)?;
+    for (path, description) in l2_targets(shared, &state_dir) {
+        if path.try_exists()? {
             items.push(UninstallPlanItem {
                 tier: UninstallTier::L2ToolState,
-                path: backups_dir.clone(),
-                description: "本工具创建的版本绑定备份集".into(),
-                bytes: measure_path_bytes_no_follow(&backups_dir),
-                will_remove: selection.include_l2_tool_state,
-            });
-        }
-        let tx_dir = shared.tx_dir_for(&state_dir);
-        if tx_dir.is_dir()
-            && fs::read_dir(&tx_dir)
-                .ok()
-                .and_then(|mut it| it.next())
-                .is_some()
-        {
-            items.push(UninstallPlanItem {
-                tier: UninstallTier::L2ToolState,
-                path: tx_dir.clone(),
-                description: "已完成的历史事务日志目录".into(),
-                bytes: measure_path_bytes_no_follow(&tx_dir),
+                bytes: measure_path_bytes_no_follow(&path),
+                path,
+                description: description.into(),
                 will_remove: selection.include_l2_tool_state,
             });
         }

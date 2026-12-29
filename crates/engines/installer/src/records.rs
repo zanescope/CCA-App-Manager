@@ -152,16 +152,18 @@ fn reservation_path(shared: &SharedStateRoot, id: &str) -> Result<PathBuf> {
     )?)
 }
 
+/// Called under the registry lock. Only a missing publication marker proves
+/// that an existing, validated index is free to retire on unregistration.
 fn check_reservation(
     shared: &SharedStateRoot,
     id: &str,
     requested: Option<(&str, &Path)>,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let index = reservation_path(shared, id)?;
     if !index.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
-    let held: Reservation = serde_json::from_slice(&fs::read(index)?)?;
+    let held: Reservation = serde_json::from_slice(&fs::read(&index)?)?;
     if held.install_id != id || !tx_engine::is_sha256_hex(&held.root_id) {
         return Err(InstallerError::ManualReviewRequired(
             "安装预约记录无效。".into(),
@@ -174,12 +176,12 @@ fn check_reservation(
             .join("dir-publish.json"),
     )?;
     if !marker.try_exists()? {
-        return Ok(());
+        return Ok(Some(index));
     }
     let journal = crate::portable_publish::DirPublishJournal::decode(&fs::read(marker)?)?;
     if journal.install_id != id {
         // A later publish under the same physical lock superseded this marker.
-        return Ok(());
+        return Ok(None);
     }
     if journal.tx_id != held.tx_id
         || tx_engine::canonical_install_root_id(Path::new(&journal.dest_root))?.1 != held.root_id
@@ -190,7 +192,7 @@ fn check_reservation(
     }
     if let Some((app, root)) = requested {
         if app == journal.app_id && tx_engine::canonical_install_root_id(root)?.1 == held.root_id {
-            return Ok(());
+            return Ok(None);
         }
     }
     Err(InstallerError::InstallIdConflict(format!(
@@ -348,7 +350,7 @@ pub fn remove_managed_install(
     install_id: &str,
 ) -> Result<Vec<ManagedInstallRecord>> {
     let lock_file = registry_lock(shared)?;
-    check_reservation(shared, install_id, None)?;
+    let settled = check_reservation(shared, install_id, None)?;
 
     let path = registry_path(shared);
     let mut reg = if path.is_file() {
@@ -358,6 +360,12 @@ pub fn remove_managed_install(
     };
     reg.schema_version = 1;
     reg.records.retain(|r| r.install_id != install_id);
+    // Retire the stale index before unregistering. An interrupted registry
+    // replacement still leaves the managed record available for replay.
+    if let Some(index) = settled {
+        tx_engine::retry_transient_fs(|| fs::remove_file(&index))?;
+        tx_engine::sync_parent(&index)?;
+    }
     write_atomic_json(&path, &reg, "managed-installs")?;
     let remaining = reg.records;
     drop(lock_file);
