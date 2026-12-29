@@ -142,10 +142,15 @@ def service_files(host, info, workflow, url):
 
 
 def pbs_entry(parsed, host):
+    # pbs may print NSString characters as four-digit Unicode escapes.
+    labels = re.findall(r'\bdefault\s*=\s*"([^"]*)"\s*;', parsed)
+    if len(labels) != 1:
+        return False
+    label = re.sub(r"\\U([a-fA-F0-9]{4})", lambda m: chr(int(m[1], 16)), labels[0])
     return (parsed.count("NSMessage = runWorkflowAsService;") == 1
             and parsed.count("NSApplicationIdentifier = ") == 1
             and 'NSApplicationIdentifier = "' + HOSTS[host] + '";' in parsed
-            and 'default = "CCA-App-Manager ' in parsed)
+            and label == "CCA-App-Manager · 预览切回官方")
 
 
 def cache_entry(dump, path):

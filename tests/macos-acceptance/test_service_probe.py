@@ -196,6 +196,11 @@ class HandlerPreflight(unittest.TestCase):
         self.assertTrue(pbs_entry(sample, "codex"))
         self.assertFalse(pbs_entry(sample, "claude"))
         self.assertFalse(pbs_entry(sample.replace("CCA-App-Manager", "Other"), "codex"))
+        self.assertFalse(pbs_entry(sample.replace("预览切回官方", "无关操作"), "codex"))
+        self.assertFalse(pbs_entry(sample + '\ndefault = "Other";', "codex"))
+        escaped = "".join(ch if ch.isascii() else f"\\U{ord(ch):04x}" for ch in sample)
+        self.assertTrue(pbs_entry(escaped, "codex"))
+        self.assertTrue(pbs_entry(escaped.replace("\\U00b7", "\\U00B7"), "codex"))
 
     def test_same_version_is_not_evidence_of_the_right_build_or_default(self):
         with tempfile.TemporaryDirectory() as folder:
