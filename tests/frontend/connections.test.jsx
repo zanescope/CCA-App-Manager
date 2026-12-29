@@ -251,6 +251,22 @@ test("a bound key cannot follow another loopback port", async () => {
   expect(byId("connection-api-key").value).toBe("");
 });
 
+test.each(["http://localhost", "http://localhost:808"])(
+  "leaving a complete local address %s ends the initial placeholder draft",
+  async url => {
+    await render();
+    await input("connection-api-key", "local");
+    await act(async () => byId("connection-url").focus());
+    await input("connection-url", url);
+    await act(async () => byId("connection-model").focus());
+    expect(byId("connection-api-key").value).toBe("local");
+    await act(async () => byId("connection-url").focus());
+    await input("connection-url", "http://localhost:8080");
+    expect(byId("connection-api-key").value).toBe("");
+    expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
+  },
+);
+
 test("manual local entry rejects non-literal hosts, malformed ports and credentials in the path", async () => {
   await render();
   for (const host of ["127.1", "127.0.0.2", "2130706433", "[::ffff:127.0.0.1]", "[::1", "localhost:0", "localhost:", "localhost:65536", "localhost:1/v1/local", "a.localhost", "192.168.0.1"]) {

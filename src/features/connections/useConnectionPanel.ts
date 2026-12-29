@@ -584,6 +584,10 @@ export function useConnectionPanel({
     }
   }
 
+  function finishAddressDraft() {
+    if (isLocalGateway(activeRoute.baseUrl)) enteringLocalAddress.current = false;
+  }
+
   function changePreset(value: string) {
     const nextPreset = presets.find((p) => p.id === value);
     edit(true);
@@ -1465,6 +1469,7 @@ export function useConnectionPanel({
     syncProfiles,
     removeProfile,
     changeRoute,
+    finishAddressDraft,
     changePreset,
     changeProfileName,
     enteredKey,

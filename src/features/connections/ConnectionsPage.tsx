@@ -554,6 +554,7 @@ function ConnectionPanel({
                 onPreset={vm.changePreset}
                 route={vm.activeRoute}
                 onField={vm.changeRoute}
+                onAddressBlur={vm.finishAddressDraft}
                 password={vm.password}
                 hasKey={vm.hasKey}
                 onKeyInput={vm.enteredKey}

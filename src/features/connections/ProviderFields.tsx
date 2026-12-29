@@ -108,6 +108,7 @@ type Props = {
   onPreset: (id: string) => void;
   route: RouteFields;
   onField: (key: keyof RouteFields, value: string) => void;
+  onAddressBlur: () => void;
   password: Ref<HTMLInputElement>;
   hasKey?: boolean;
   onKeyInput: () => void;
@@ -196,6 +197,7 @@ export function ProviderFields({
   onPreset,
   route,
   onField,
+  onAddressBlur,
   password,
   hasKey,
   onKeyInput,
@@ -327,6 +329,7 @@ export function ProviderFields({
                   }
                   placeholder={urlPlaceholder}
                   onChange={baseUrlLocked ? undefined : (e) => onField("baseUrl", e.target.value)}
+                  onBlur={onAddressBlur}
                 />
                 {!baseUrlLocked && !privacyMode && /^http:/i.test(effectiveBaseUrl.trim()) && (
                   <span className="hint">本机网关（余额不可用）。建议填写 127.0.0.1 或 [::1]，确保连接到指定服务。</span>
