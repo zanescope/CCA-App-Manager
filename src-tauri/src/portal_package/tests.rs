@@ -7,7 +7,7 @@ use tempfile::{tempdir, TempDir};
 
 pub(super) fn flavor() -> BuildFlavor {
     serde_json::from_value(json!({
-        "schemaVersion": 2, "flavorId": "North_1", "allowCustomEndpoints": false,
+        "schemaVersion": 1, "flavorId": "North_1", "allowCustomEndpoints": false,
         "alwaysAllowOfficialSubscription": true, "branding": Branding::default(),
         "presets": [{"id": "private-endpoint","name":"unused-preset","baseUrl":"https://private.invalid","model":"private-model"}],
         "clientPortal": {"portalId":"my-portal","displayName":"服务入口","defaultOptIn":false,
@@ -124,6 +124,7 @@ fn codex_marketplace_resolves_optional_local_plugin_and_explicit_only_skill() {
     let root = dir.path().join(entry["source"]["path"].as_str().unwrap());
     let manifest = read_json(&root.join(".codex-plugin/plugin.json"));
     assert_eq!(manifest["name"], entry["name"]);
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     let skill = root
         .join(manifest["skills"].as_str().unwrap())
         .join("cca-portal");
@@ -245,6 +246,7 @@ fn antigravity_app_account_panel_exports_only_the_approved_remote_server() {
     assert!(!connector.contains(url));
     let manifest = read_json(&dir.path().join("plugin.json"));
     assert_eq!(manifest["version"], ANTIGRAVITY_APP_PLUGIN_VERSION);
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]
@@ -323,6 +325,7 @@ fn claude_bundle_serves_only_a_user_selected_mcp_prompt_over_stdio() {
     let dir = unpack(&flavor(), PortalClient::Claude, "claude.mcpb");
     let manifest = read_json(&dir.path().join("manifest.json"));
     assert_eq!(manifest["manifest_version"], "0.3");
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     assert!(manifest.get("tools").is_none());
     assert!(manifest.get("user_config").is_none());
     let server = &manifest["server"];

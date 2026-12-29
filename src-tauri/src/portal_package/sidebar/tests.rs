@@ -287,6 +287,7 @@ fn preview_buttons_and_routes_follow_the_enabled_actions_independently_of_accoun
 #[test]
 fn labels_remain_html_text_and_cannot_create_controls_or_replace_template_slots() {
     let rendered = page(
+        CODEX_PLUGIN_VERSION,
         "<i> <!--links-->",
         &[(
             "</button><script>'\"&",

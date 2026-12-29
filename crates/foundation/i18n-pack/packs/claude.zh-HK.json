@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "app": "claude",
   "locale": "zh-HK",
-  "packVersion": "1.0.0",
+  "packVersion": "0.1.0",
   "description": "Claude 桌面版繁體中文詞庫，合併官方 zh-Hant 資源並補齊 19.9903.1 主程式、前端及動態訊息。",
   "contentSkipSelectors": [],
   "entries": [

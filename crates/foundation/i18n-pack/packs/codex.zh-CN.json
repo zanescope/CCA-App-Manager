@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "app": "codex",
   "locale": "zh-CN",
-  "packVersion": "1.0.0",
+  "packVersion": "0.1.0",
   "description": "Codex 桌面版简体中文词库，补充 26.1209 和 26.1212 用量菜单、原生菜单、浏览器、工作树、诊断和插件显示信息。",
   "contentSkipSelectors": [],
   "entries": [

@@ -28,8 +28,9 @@ if not parts:
 SCHEME, FLAVOR_ID, PORTAL_ID = parts.groups()
 BASE = "cca-portal-" + hashlib.sha256((FLAVOR_ID + "\0" + PORTAL_ID).encode()).hexdigest()[:24]
 SIDE = BASE + "-sidebar"
-VERSION = "0.1.8"
 QNAME = "cca-r58-q9"
+# Defaults identify the original acceptance samples. For a new export supply
+# the independently reviewed SHA-256 of each package via CCA_MAC_Q9_*_SHA256.
 PIN = {
     "Codex-sidebar.zip": os.getenv("CCA_MAC_Q9_CODEX_SHA256", "3f83fb6beb3224bc38a49dc7bdcd8c10a7af7e34fa7a7386a77ac6c8e19cc791"),
     "Claude.mcpb": os.getenv("CCA_MAC_Q9_CLAUDE_SHA256", "02da3f275f4564b986e9e93da34bd9330a8b1969fa01dbb04aec8daa9f727d5d"),
@@ -139,6 +140,20 @@ def gateway(original):
     return out.getvalue()
 
 
+def codex_cache_version(market):
+    # The enclosing archive has already passed the digest check. Its cache
+    # identity follows the shipped plugin, even when testing a historical ZIP.
+    prefix = "plugins/" + SIDE + "/"
+    manifest = json.loads(market[prefix + ".codex-plugin/plugin.json"])
+    catalog = json.loads(market[prefix + "server/catalog.json"])
+    version = manifest.get("version")
+    require(isinstance(version, str) and len(version) < 40 and
+            re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) and
+            manifest.get("name") == catalog.get("name") == SIDE and
+            catalog.get("version") == version, "WRONG_PACKAGE")
+    return version
+
+
 def builds(folder):
     if isinstance(folder, bytes):
         with zipfile.ZipFile(io.BytesIO(folder)) as z:
@@ -148,7 +163,8 @@ def builds(folder):
     require({k: digest(v) for k, v in b.items()} == PIN, "WRONG_PACKAGE")
     market = unpack(b["Codex-sidebar.zip"])
     prefix = "plugins/" + SIDE + "/"
-    cached = {SIDE + "/" + VERSION + "/" + k[len(prefix):]: v
+    version = codex_cache_version(market)
+    cached = {SIDE + "/" + version + "/" + k[len(prefix):]: v
               for k, v in market.items() if k.startswith(prefix)}
     cl = unpack(b["Claude.mcpb"])
     ag = unpack(b["Antigravity-App.zip"])
@@ -495,7 +511,8 @@ class Session:
                 if observe("D2.view", "从侧栏打开 CCA-App-Manager，看到了服务目录和「充值、使用记录、密钥」三项（不发消息）"):
                     observe("D2.focus", "切到终端再切回，面板可正常显示且敏感信息未意外露出")
                     observe("D5.preview_entries", "页面能看到线路切换或官方预览入口，只看文字，别点击")
-            self.emit("codex.D2.runtime", "NODE_CWD_MATCH" if codex_node(self.paths["cache"]/SIDE/VERSION)
+            version = codex_cache_version(self.parts["market"])
+            self.emit("codex.D2.runtime", "NODE_CWD_MATCH" if codex_node(self.paths["cache"]/SIDE/version)
                       else "NOT_OBSERVED")
             observe("B1.B2.locale", "菜单、设置、用量与插件页符合当前语言")
             observe("C2.C3.identity", "仍是原登录账户，活动列表和归档列表都正常")

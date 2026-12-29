@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to build (e.g. v1.0.0)"
+        description: "Existing release tag to build (e.g. v0.1.0)"
         required: true
         type: string
       approved_commit:

@@ -41,6 +41,8 @@ function mount() {
 
 const { calls, buttons, status, preview, savedPreview, deliver, init, gesture, timers, advance } = mount();
 assert.deepEqual(calls.map(m => m.method), ['ui/initialize']);
+assert.equal(calls[0].params.appInfo.version, catalog.version);
+assert.equal(calls[0].params.protocolVersion, '2026-01-26');
 const web = buttons.find(button => button.dataset.url.startsWith('https://'));
 init({ serverTools: {} }, {});
 web.click();

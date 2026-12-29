@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "app": "codex",
   "locale": "zh-TW",
-  "packVersion": "1.0.0",
+  "packVersion": "0.1.0",
   "description": "Codex 桌面版繁體中文詞庫，補充 26.1209 與 26.1212 用量選單、原生選單、瀏覽器、工作樹、診斷與外掛程式顯示資訊。",
   "contentSkipSelectors": [],
   "entries": [

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "packVersion": "1.0.0",
+  "packVersion": "0.1.0",
   "publishedAt": "2026-12-18T09:24:04Z",
   "clients": {
     "antigravity": {

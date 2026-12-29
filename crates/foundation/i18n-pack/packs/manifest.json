@@ -6,64 +6,64 @@
       "app": "antigravity",
       "locale": "zh-CN",
       "filename": "antigravity.zh-CN.json",
-      "packVersion": "1.0.0",
-      "sha256": "d210cc787ab9e56fa37696d4978c344fe85d906fffb4d5913cba3e536540668c"
+      "packVersion": "0.1.0",
+      "sha256": "335da72dbf41ab14575e9f1dfc24528d1aed2dfcd6433418396925464f2ad568"
     },
     {
       "app": "antigravity",
       "locale": "zh-HK",
       "filename": "antigravity.zh-HK.json",
-      "packVersion": "1.0.0",
-      "sha256": "11ee9bc7ba4f444d208020059d9851e64492ef6000510c14b72576b9be7193d1"
+      "packVersion": "0.1.0",
+      "sha256": "dfebcd49ebedd9a8df8e8ad801d05f50f83f19e9ac965ab2595ecd8b97424569"
     },
     {
       "app": "antigravity",
       "locale": "zh-TW",
       "filename": "antigravity.zh-TW.json",
-      "packVersion": "1.0.0",
-      "sha256": "5d6291a84dfaf10dcf84c8da10d181d3ed5203a7396e718cd3a0a76b83eec48d"
+      "packVersion": "0.1.0",
+      "sha256": "f2e4304d03bbcc6292997e57bed9696fc5d9512338297441fd519f8429a261dd"
     },
     {
       "app": "claude",
       "locale": "zh-CN",
       "filename": "claude.zh-CN.json",
-      "packVersion": "1.0.0",
-      "sha256": "b8932be105126eb906588f0dd84364fca5c5176ba0bf13ce52de7d6eb4f9afb7"
+      "packVersion": "0.1.0",
+      "sha256": "1bc8cb4143f5bc02fd588b83908eaa4ec73be541e3f92b3d055af886d6880da3"
     },
     {
       "app": "claude",
       "locale": "zh-HK",
       "filename": "claude.zh-HK.json",
-      "packVersion": "1.0.0",
-      "sha256": "ed67ad8b76a1261470c967efbe4897fc8eb76f2f822db421322ec20e41e8765b"
+      "packVersion": "0.1.0",
+      "sha256": "4a02da11b2e2caa0a21d9cf5cdc47a999aacfdaa326371ba6d79260347755307"
     },
     {
       "app": "claude",
       "locale": "zh-TW",
       "filename": "claude.zh-TW.json",
-      "packVersion": "1.0.0",
-      "sha256": "d545445eeec3e4184151faa9ec3ca16a422ff1e72881eea8208a631681d4a772"
+      "packVersion": "0.1.0",
+      "sha256": "a4fd6468e7621b0bb99c14e0527c7df5958617a7d611ff7b44e079351b2c015f"
     },
     {
       "app": "codex",
       "locale": "zh-CN",
       "filename": "codex.zh-CN.json",
-      "packVersion": "1.0.0",
-      "sha256": "f81777801041199c37c8d73b0ab47c47d696d54c2b9a645eab0069e32d2a1407"
+      "packVersion": "0.1.0",
+      "sha256": "b979d211a7bba964d7734f418b2037c4abdf2bbcd4c61761676836fc4845cf55"
     },
     {
       "app": "codex",
       "locale": "zh-HK",
       "filename": "codex.zh-HK.json",
-      "packVersion": "1.0.0",
-      "sha256": "6431e0bec5e3b5d166b4774ae31a2a2912b59251e7c529c30070850ed1b45f8c"
+      "packVersion": "0.1.0",
+      "sha256": "f35875e8c1e0542e0749a2210d974c338e04aa0de2ae65deab63c4fb704b3cfd"
     },
     {
       "app": "codex",
       "locale": "zh-TW",
       "filename": "codex.zh-TW.json",
-      "packVersion": "1.0.0",
-      "sha256": "74bded4d9f4e5d40701922108cc58b0ad34ddf53557524df7c97125c844d2234"
+      "packVersion": "0.1.0",
+      "sha256": "ce80f403469878a54467e862ace34d1d4be52b8aa4c52158c1e00308a90a37d3"
     }
   ]
 }

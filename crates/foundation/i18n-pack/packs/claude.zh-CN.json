@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "app": "claude",
   "locale": "zh-CN",
-  "packVersion": "1.0.0",
+  "packVersion": "0.1.0",
   "description": "Claude 桌面版简体中文词库，合并官方 zh-Hans 资源并补齐 19.9903.1 主程序、前端和动态消息。",
   "contentSkipSelectors": [],
   "entries": [

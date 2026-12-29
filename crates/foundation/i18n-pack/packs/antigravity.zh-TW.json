@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "app": "antigravity",
   "locale": "zh-TW",
-  "packVersion": "1.0.0",
+  "packVersion": "0.1.0",
   "description": "Antigravity 桌面版繁體中文詞庫，涵蓋 2.37 至 2.43 的主視窗、設定、外掛程式與工作區。",
   "contentSkipSelectors": [
     "script",

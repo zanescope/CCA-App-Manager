@@ -2,18 +2,77 @@
 """macOS only. Every target is a disposable fixture, including config.toml."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
-if sys.version_info < (3, 11) or sys.platform != 'darwin':
-    raise unittest.SkipTest("Q9 requires macOS with Python 3.11+")
+if sys.version_info < (3, 11):
+    raise unittest.SkipTest("Q9 requires Python 3.11+")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import q9_session as q
+if sys.platform == "win32":
+    # Only the in-memory package checks run here. No POSIX or macOS system calls.
+    with mock.patch.dict(sys.modules, fcntl=mock.Mock(), pwd=mock.Mock()), mock.patch.object(
+            os, "getuid", return_value=1, create=True):
+        import q9_session as q
+else:
+    import q9_session as q
+
+
+def archive(files):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for name, body in files.items():
+            z.writestr(name, body)
+    return data.getvalue()
+
+
+def marketplace(version, catalog_version):
+    prefix = "plugins/" + q.SIDE + "/"
+    manifest = {"name": q.SIDE, "version": version}
+    catalog = {"name": q.SIDE, "version": catalog_version,
+               "officialPreviewUrl": q.PORTAL + "&app=codex&action=switch_official"}
+    return {prefix + ".codex-plugin/plugin.json": json.dumps(manifest).encode(),
+            prefix + "server/catalog.json": json.dumps(catalog).encode(),
+            **{prefix + str(n): b"fixture" for n in range(11)}}
+
+
+class PackageTests(unittest.TestCase):
+    def package(self, version, catalog_version, tamper=False):
+        manifest = {"version": "0.1.0", "author": {}, "prompts": [
+            {"text": q.PORTAL + "&app=claude&action=switch_official"}]}
+        files = {
+            "Codex-sidebar.zip": archive(marketplace(version, catalog_version)),
+            "Claude.mcpb": archive({"manifest.json": json.dumps(manifest), "server/index.cjs": ""}),
+            "Antigravity-App.zip": archive({"plugin.json": json.dumps({"name": q.BASE})}),
+            "info.plist": "<plist><dict/></plist>",
+            "document.wflow": "<plist><dict/></plist>",
+        }
+        files = {k: v.encode() if isinstance(v, str) else v for k, v in files.items()}
+        pins = {k: q.digest(v) for k, v in files.items()}
+        if tamper:
+            files["Codex-sidebar.zip"] += b"changed"
+        with mock.patch.dict(q.PIN, pins):
+            return q.builds(archive(files))
+
+    def test_cache_matches_pinned_package_version(self):
+        for version in ("0.1.0", "0.1.8"):
+            with self.subTest(version=version):
+                parts = self.package(version, version)
+                self.assertEqual(len(parts["cache"]), 13)
+                self.assertTrue(all(path.startswith(q.SIDE + "/" + version + "/") for path in parts["cache"]))
+
+    def test_inconsistent_packages_cannot_select_a_cache_directory(self):
+        with self.assertRaisesRegex(q.Blocked, "WRONG_PACKAGE"):
+            self.package("0.1.0", "0.1.0", tamper=True)
+        for version, catalog in [("0.1.0", "0.1.8"), ("../other", "../other"), (None, None)]:
+            with self.subTest(version=version), self.assertRaises(q.Blocked):
+                self.package(version, catalog)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "uses renamex_np")
@@ -33,6 +92,7 @@ class SessionTests(unittest.TestCase):
         self.kit = self.home / "kit"
         self.kit.mkdir(mode=0o700)
         self.files = {n: {"dir/plugin.json": b"test"} for n in q.targets(self.home, self.kit)}
+        self.files["market"].update(marketplace("0.1.0", "0.1.0"))
         self.files["claude"] = {"": b"local package"}
         self.events = {}
         self.session = self.reopen()

@@ -13,17 +13,9 @@ use crate::portal::{
 };
 
 const DESCRIPTION: &str = "选择并打开此发行版的公开服务链接。";
-const CLAUDE_MCPB_VERSION: &str = if cfg!(target_os = "macos") {
-    "0.1.4"
-} else {
-    "0.1.3"
-};
-const CODEX_DIRECTORY_VERSION: &str = if cfg!(target_os = "macos") {
-    "0.1.3"
-} else {
-    "0.1.2"
-};
-const ANTIGRAVITY_APP_PLUGIN_VERSION: &str = "0.1.1";
+const CLAUDE_MCPB_VERSION: &str = env!("CARGO_PKG_VERSION");
+const CODEX_DIRECTORY_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ANTIGRAVITY_APP_PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROMPT: &str = "显示此发行版的服务链接。";
 const DISPLAY_ONLY: &str = "向用户展示以下链接，保留每个地址，供用户自行点击。仅展示目录，不调用工具、不访问网站、不读取账户或配置。";
 const SKILL: &str =

@@ -3,7 +3,7 @@
 use super::*;
 
 // Codex stores installed plugins by manifest version. Bump when its bundled reader or UI changes.
-pub(super) const CODEX_PLUGIN_VERSION: &str = "0.1.8";
+pub(super) const CODEX_PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) fn export(
     flavor: &BuildFlavor,
@@ -174,6 +174,7 @@ pub(crate) fn export(
     files.insert(
         format!("{server_dir}view.html"),
         page(
+            version,
             &portal.display_name,
             &links,
             account.as_deref(),
@@ -194,6 +195,7 @@ fn html(text: &str) -> String {
 }
 
 fn page(
+    version: &str,
     title: &str,
     links: &[(&str, String)],
     account_link: Option<&str>,
@@ -266,7 +268,9 @@ fn page(
         } else {
             ("null", "")
         };
-    let tail = tail.replace("/*bind-local*/", bind);
+    let tail = tail
+        .replace("/*bind-local*/", bind)
+        .replace("/*app-version*/", version);
     format!(
         "{head}{}{body}{buttons}{before_account}{panel}{before_nav}{navigation}{before_script}{script}{tail}",
         html(title)
