@@ -31,36 +31,19 @@ pub(super) fn supports(source: &str, catalog: &BTreeMap<String, String>) -> bool
     if crate::syntax::imported_bridge(&program) {
         return true;
     }
+    // The legacy preload consists of a single global assignment. Generated
+    // layers can follow it. Never infer other calls from a matching token.
     let tokens = &program.tokens;
-    let token = |index: usize| tokens.get(index).map(|t| t.span().source_text(source));
-    tokens.iter().enumerate().any(|(i, t)| {
-        if t.span().source_text(source) != "contextBridge" {
-            return false;
-        }
-        // Preserve the original single global assignment fixture. Actual
-        // method receivers (including the bare global) were resolved above.
-        if i < 3
-            || token(i - 1) != Some("=")
-            || !matches!(token(i - 3), Some("const" | "var" | "let"))
-        {
-            return false;
-        }
-        let Some(binding) = token(i - 2) else {
-            return false;
-        };
-        token(i + 1) == Some(";")
-            && (i == 3 && tokens.len() <= 6
-                || source.contains(START)
-                || source.contains(crate::CCA_CLAUDE_PORTAL_BEGIN)
-                || tokens.windows(4).any(|items| {
-                    items.iter().map(|t| t.span().source_text(source)).eq([
-                        binding,
-                        ".",
-                        "exposeInMainWorld",
-                        "(",
-                    ])
-                }))
-    })
+    let token = |i: usize| tokens.get(i).map(|t| t.span().source_text(source));
+    if !matches!(token(0), Some("const" | "var" | "let"))
+        || token(2) != Some("=")
+        || token(3) != Some("contextBridge")
+        || token(4) != Some(";")
+    {
+        return false;
+    }
+    let rest = source[tokens[4].span().end as usize..].trim_start();
+    tokens.len() <= 6 || rest.starts_with(START) || rest.starts_with(crate::CCA_CLAUDE_PORTAL_BEGIN)
 }
 
 pub(super) fn align(
@@ -309,5 +292,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[test]
+fn joint_legacy_bridge_assignment_must_resolve_to_its_actual_receiver() {
+    let catalog = BTreeMap::from([("4Ra8/3GqME".into(), "test".into())]);
+    for src in [
+        "const x = contextBridge;",
+        "const b=contextBridge;b.exposeInMainWorld('a',{});",
+    ] {
+        assert!(supports(src, &catalog), "{src}");
+    }
+    for src in [
+        "import {contextBridge} from 'other';const b=contextBridge;b.exposeInMainWorld('a',{});",
+        "const b=contextBridge;other.b.exposeInMainWorld('a',{});",
+        "const b=contextBridge;function f(b){b.exposeInMainWorld('a',{});}",
+        "function f(contextBridge){const b=contextBridge;b.exposeInMainWorld('a',{});}",
+        "import * as e from 'electron';let b=e.contextBridge;b=other;b.exposeInMainWorld('a',{});",
+        "const b=contextBridge;function f(){const contextBridge=other;contextBridge.exposeInMainWorld('a',{});}",
+    ] {
+        assert!(!supports(src,&catalog),"{src}");
+    }
+}
+
+#[test]
+fn joint_electron_bindings_keep_working_across_direct_aliases() {
+    let catalog = BTreeMap::from([("4Ra8/3GqME".into(), "test".into())]);
+    for src in [
+        "import {contextBridge as bridge} from 'electron/renderer';const b=bridge;b.exposeInMainWorld('a',{});",
+        "import * as e from 'electron';const b=e.contextBridge;b.exposeInMainWorld('a',{});",
+        "const b = require('electron').contextBridge;b.exposeInMainWorld('a',{});",
+        "import {contextBridge as b} from 'electron';(b).exposeInMainWorld('a',{});",
+    ] {
+        assert!(supports(src,&catalog),"{src}");
     }
 }

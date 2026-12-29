@@ -73,7 +73,7 @@ pub fn calls_module_export(
     };
     let imported = |value: Option<&str>| value.is_some_and(|name| modules.contains(&name));
     let require = |expr: &Expression<'_>| {
-        matches!(expr,Expression::CallExpression(call)
+        matches!(expr.without_parentheses(),Expression::CallExpression(call)
         if matches!(&call.callee,Expression::Identifier(i) if i.name=="require" && symbol(i).is_none())
         && matches!(call.arguments.as_slice(),[Argument::StringLiteral(s)] if imported(s.value.as_str())))
     };
@@ -119,30 +119,45 @@ pub fn calls_module_export(
             _ => {}
         }
     }
+    let stable = |id| !semantic.scoping().symbol_is_mutated(id);
+    let is_namespace = |expr: &Expression<'_>| match expr.without_parentheses() {
+        Expression::Identifier(id) => {
+            symbol(id).is_some_and(|s| namespaces.contains(&s) && stable(s))
+        }
+        expr => require(expr),
+    };
+    let is_bridge = |expr: &Expression<'_>, bindings: &HashSet<_>| match expr.without_parentheses()
+    {
+        Expression::Identifier(id) => {
+            symbol(id).map_or(id.name == export, |s| bindings.contains(&s) && stable(s))
+        }
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == export && is_namespace(&member.object)
+        }
+        _ => false,
+    };
+    // Resolve direct aliases after collecting imports. A same-spelled
+    // property or a parameter in a different scope has no such symbol.
+    for node in semantic.nodes().iter() {
+        let AstKind::VariableDeclarator(decl) = node.kind() else {
+            continue;
+        };
+        let (BindingPattern::BindingIdentifier(binding), Some(init)) = (&decl.id, &decl.init)
+        else {
+            continue;
+        };
+        if is_bridge(init, &bridge) {
+            bridge.extend(binding.symbol_id.get());
+        }
+    }
     let matched = semantic.nodes().iter().any(|node| {
         let AstKind::CallExpression(call) = node.kind() else {
             return false;
         };
-        let Expression::StaticMemberExpression(callee) = &call.callee else {
+        let Expression::StaticMemberExpression(callee) = call.callee.without_parentheses() else {
             return false;
         };
-        if callee.property.name != method {
-            return false;
-        }
-        match &callee.object {
-            Expression::Identifier(id) => {
-                symbol(id).map_or(id.name == export, |s| bridge.contains(&s))
-            }
-            Expression::StaticMemberExpression(member) if member.property.name == export => {
-                match &member.object {
-                    Expression::Identifier(id) => {
-                        symbol(id).is_some_and(|s| namespaces.contains(&s))
-                    }
-                    expr => require(expr),
-                }
-            }
-            _ => false,
-        }
+        callee.property.name == method && is_bridge(&callee.object, &bridge)
     });
     matched
 }
