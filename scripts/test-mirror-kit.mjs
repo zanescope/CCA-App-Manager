@@ -986,3 +986,9 @@ test("mirror CLI retains scoped desktop versions and never points old releases a
   });
   assert.equal(upstreamOnly.manifest.apps.length, 4, "history requires an immutable mirror");
 });
+
+test("catalog job forwards the optional GitCode repository to the builder", () => {
+  const flow = fs.readFileSync(new URL("../mirror-kit/workflows/sync-mirror.example.yml", import.meta.url), "utf8");
+  const step = flow.slice(flow.indexOf("- name: Build canonical catalog"), flow.indexOf("node scripts/build-catalog.mjs"));
+  assert.ok(step.includes("MIRROR_GITCODE_REPO: ${{ vars.MIRROR_GITCODE_REPO }}"));
+});

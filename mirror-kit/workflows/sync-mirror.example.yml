@@ -118,6 +118,7 @@ jobs:
         env:
           MIRROR_WORKER_BASE_URL: ${{ vars.MIRROR_WORKER_BASE_URL }}
           MIRROR_GITHUB_REPO: ${{ github.repository }}
+          MIRROR_GITCODE_REPO: ${{ vars.MIRROR_GITCODE_REPO }}
           CN_S3_ENDPOINT: ${{ vars.CN_S3_ENDPOINT }}
           CN_S3_BUCKET: ${{ vars.CN_S3_BUCKET }}
           CN_S3_ADDRESSING_STYLE: ${{ vars.CN_S3_ADDRESSING_STYLE || 'virtual-host' }}
