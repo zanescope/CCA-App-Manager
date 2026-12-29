@@ -56,7 +56,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({
-    schemaVersion: 2, flavorId, allowCustomEndpoints: true, alwaysAllowOfficialSubscription: true,
+    schemaVersion: 1, flavorId, allowCustomEndpoints: true, alwaysAllowOfficialSubscription: true,
     allowedEndpointHosts: [], defaultPresetId: null, presets: [],
   });
   ipc.getCcSwitchImportEnabled.mockResolvedValue(false);

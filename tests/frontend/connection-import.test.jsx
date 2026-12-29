@@ -849,7 +849,7 @@ const portal = {
   ],
 };
 const locked = {
-  schemaVersion: 2, flavorId: "team", branding: brand, clientPortal: portal,
+  schemaVersion: 1, flavorId: "team", branding: brand, clientPortal: portal,
   allowCustomEndpoints: false, alwaysAllowOfficialSubscription: true, allowedEndpointHosts: [], presets: [],
 };
 async function chooseSelect(selector, value) {

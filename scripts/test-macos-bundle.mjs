@@ -103,9 +103,9 @@ test("manager verification rejects linker-only bundles without requiring a Devel
   }
 });
 
-test("manager parity checks the full compiled policy in both executables", () => {
+for (const schemaVersion of [1, 2]) test("manager parity checks the full compiled policy in both executables, schema " + schemaVersion, () => {
   const policy = {
-    schemaVersion: 2, flavorId: "example", branding: { appName: "Example", logoDataUrl: "icon-A" },
+    schemaVersion, flavorId: "example", branding: { appName: "Example", logoDataUrl: "icon-A" },
     presets: [{ clients: ["codex"], model: "example-model" }],
   };
   const encode = value => Buffer.from(JSON.stringify(value));
@@ -113,7 +113,12 @@ test("manager parity checks the full compiled policy in both executables", () =>
   const exe = value => Buffer.concat([Buffer.from([0, 255]), encode(value), Buffer.from([0])]);
   const reference = exe(policy);
   assert.match(verifyEmbeddedFlavor(compiled, reference, exe(policy)), /^[a-f0-9]{64}$/);
+  for (const unsupported of [0,3]) {
+    const unsupportedPolicy = encode({...policy, schemaVersion: unsupported});
+    assert.throws(() => verifyEmbeddedFlavor(unsupportedPolicy, unsupportedPolicy, unsupportedPolicy), /complete compiled/);
+  }
   for (const stale of [
+    {...policy, schemaVersion: schemaVersion === 1 ? 2 : 1},
     { ...policy, presets: [{ ...policy.presets[0], clients: [] }] },
     { ...policy, branding: { ...policy.branding, logoDataUrl: "icon-B" } },
   ]) {

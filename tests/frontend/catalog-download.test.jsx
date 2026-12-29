@@ -106,7 +106,7 @@ test("pack route masks custom names and never proxies a third-party manifest", (
 test("buildDefaultDownloadSources treats flavor mirrorBaseUrls as standalone manifests without proxy concatenation", () => {
   const pin = "e".repeat(64);
   const sources = buildDefaultDownloadSources({
-    schemaVersion: 2,
+    schemaVersion: 1,
     flavorId: "custom-cn",
     allowCustomEndpoints: false,
     alwaysAllowOfficialSubscription: true,

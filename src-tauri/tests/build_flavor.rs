@@ -102,7 +102,7 @@ use serde_json::{json, Value};
 
 fn locked_source() -> Value {
     json!({
-        "schemaVersion": 2,
+        "schemaVersion": 1,
         "flavorId": "fixture-locked",
         "allowCustomEndpoints": false,
         "alwaysAllowOfficialSubscription": true,
@@ -113,6 +113,23 @@ fn locked_source() -> Value {
             "model":"model-test", "sonnetModel":"sonnet-test"
         }]
     })
+}
+
+#[test]
+fn current_and_legacy_flavors_project_the_same_canonical_policy() {
+    let mut source = locked_source();
+    source["flavorId"] = json!("Fixture_Case");
+    let public = |s: &Value| compile(Some(&serde_json::to_vec(s).unwrap())).unwrap();
+    let v1 = public(&source);
+    assert_eq!(v1.schema_version, 1);
+    assert_eq!(v1.flavor_id, "Fixture_Case");
+    assert_eq!(compile(None).unwrap().schema_version, 1);
+    source["schemaVersion"] = json!(2);
+    assert_eq!(public(&source), v1);
+    source["alwaysAllowOfficialSubscription"] = json!(false);
+    assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
+    let repeated = br#"{"schemaVersion":2,"flavorId":"f","allowCustomEndpoints":false,"allowCustomEndpoints":true,"alwaysAllowOfficialSubscription":true}"#;
+    assert!(compile(Some(repeated)).is_err());
 }
 
 #[test]
@@ -179,7 +196,7 @@ fn locked_policy_uses_exact_normalized_hosts_and_includes_preset_hosts() {
             .map(String::from)
             .into()
     );
-    let minimal = json!({"schemaVersion":2,"flavorId":"locked","allowCustomEndpoints":false,"alwaysAllowOfficialSubscription":true});
+    let minimal = json!({"schemaVersion":1,"flavorId":"locked","allowCustomEndpoints":false,"alwaysAllowOfficialSubscription":true});
     let no_routes = compile(Some(&serde_json::to_vec(&minimal).unwrap())).unwrap();
     assert!(!no_routes.allow_custom_endpoints && no_routes.always_allow_official_subscription);
     assert!(no_routes.allowed_endpoint_hosts.is_empty());
@@ -231,7 +248,8 @@ fn private_material_and_future_feature_data_never_enter_public_projection_or_err
 #[test]
 fn malformed_or_ambiguous_policies_fail_closed() {
     for (field, value) in [
-        ("schemaVersion", json!(1)),
+        ("schemaVersion", json!(0)),
+        ("schemaVersion", json!(3)),
         ("allowCustomEndpoints", json!("false")),
         ("alwaysAllowOfficialSubscription", json!(false)),
         ("authorizedEndpointHosts", json!(["typo.example"])),
@@ -263,7 +281,7 @@ fn malformed_or_ambiguous_policies_fail_closed() {
             "preset.{patch_key}"
         );
     }
-    let repeated = br#"{"schemaVersion":2,"flavorId":"f","allowCustomEndpoints":false,"allowCustomEndpoints":true,"alwaysAllowOfficialSubscription":true}"#;
+    let repeated = br#"{"schemaVersion":1,"flavorId":"f","allowCustomEndpoints":false,"allowCustomEndpoints":true,"alwaysAllowOfficialSubscription":true}"#;
     assert!(compile(Some(repeated)).is_err());
 }
 
@@ -481,4 +499,20 @@ fn window_logo_and_compiled_flavor_share_the_config_directory() {
         flavor_config::resolve_asset_path(None, logo),
         Path::new(".").join(logo)
     );
+}
+
+#[test]
+fn manager_metadata_uses_the_workspace_version_in_each_shell() {
+    let current = env!("CARGO_PKG_VERSION");
+    let package: Value = serde_json::from_str(include_str!("../../package.json")).unwrap();
+    let npm_lock: Value = serde_json::from_str(include_str!("../../package-lock.json")).unwrap();
+    let tauri: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    for recorded in [
+        &package["version"],
+        &npm_lock["version"],
+        &npm_lock["packages"][""]["version"],
+        &tauri["version"],
+    ] {
+        assert_eq!(recorded, current);
+    }
 }

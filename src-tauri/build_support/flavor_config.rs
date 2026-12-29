@@ -94,7 +94,7 @@ pub fn compile(
     let source = match input {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "invalid flavor fields")?,
         None => Source {
-            schema_version: 2,
+            schema_version: 1,
             flavor_id: identity::default_flavor_id().into(),
             allow_custom_endpoints: true,
             always_allow_official_subscription: true,
@@ -138,8 +138,13 @@ pub fn compile(
         preset_host(&raw)?;
         mirror_base_urls.push(raw);
     }
+    // Configurations from the previous release remain valid inputs.
+    // Both producers serialize the same current wire format after validation.
+    if !matches!(source.schema_version, 1 | 2) || !valid_id(&source.flavor_id) {
+        return Err("invalid flavor identity or schemaVersion");
+    }
     let mut flavor = BuildFlavor {
-        schema_version: source.schema_version,
+        schema_version: 1,
         flavor_id: source.flavor_id,
         allow_custom_endpoints: source.allow_custom_endpoints,
         always_allow_official_subscription: source.always_allow_official_subscription,
@@ -152,9 +157,6 @@ pub fn compile(
         branding: Default::default(),
         client_portal: None,
     };
-    if flavor.schema_version != 2 || !valid_id(&flavor.flavor_id) {
-        return Err("invalid flavor identity or schemaVersion");
-    }
     // A retired built-in ID must never become a custom build with access to
     // the default user's preferences or permission to enable a portal.
     let id = flavor.flavor_id.to_ascii_lowercase();

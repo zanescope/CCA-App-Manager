@@ -89,7 +89,7 @@ export function verifyManagerSignature(result, product, distribution) {
 // logo and client-scoped presets. Never execute the reference or print its policy.
 export function verifyEmbeddedFlavor(compiled, reference, candidate) {
   const policy = JSON.parse(compiled.toString("utf8"));
-  requireCheck(policy?.schemaVersion === 2 && typeof policy.flavorId === "string" &&
+  requireCheck([1, 2].includes(policy?.schemaVersion) && typeof policy.flavorId === "string" &&
     policy.flavorId.length > 0 && Array.isArray(policy.presets) && policy.branding?.appName,
     "expected a complete compiled connection flavor");
   requireCheck(reference.includes(compiled), "reference build does not contain this flavor");

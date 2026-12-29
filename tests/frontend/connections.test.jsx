@@ -16,7 +16,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const fakeKey = "synthetic-private-value-119907";
 const host = "api.fixture.test";
 const defaultBuild = {
-  schemaVersion: 2, flavorId: defaultFlavorId, allowCustomEndpoints: true,
+  schemaVersion: 1, flavorId: defaultFlavorId, allowCustomEndpoints: true,
   alwaysAllowOfficialSubscription: true, allowedEndpointHosts: [], defaultPresetId: null, presets: [],
 };
 const official = { slot: "Official", hasSavedProvider: false, hasStagedProvider: false, recoveryPending: false, canReturnOfficial: false };

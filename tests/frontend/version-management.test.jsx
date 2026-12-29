@@ -47,7 +47,7 @@ beforeEach(() => {
 
   ipc.isTauriRuntime.mockReturnValue(true);
   ipc.getBuildFlavor.mockResolvedValue({
-    schemaVersion: 2,
+    schemaVersion: 1,
     flavorId: "default",
     allowCustomEndpoints: true,
     alwaysAllowOfficialSubscription: true,
