@@ -23,14 +23,15 @@ fn snapshot(home: &Path) -> io::Result<Option<(u64, SystemTime)>> {
     }
     for dir in home.ancestors().collect::<Vec<_>>().into_iter().rev() {
         match fs::symlink_metadata(dir) {
-            Ok(m) if !m.is_dir() || fs_guard::metadata_is_link(&m) => return Err(invalid()),
+            Ok(m) if !m.is_dir() || fs_guard::is_redirect(dir, &m)? => return Err(invalid()),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         }
     }
-    let db = match fs::symlink_metadata(home.join(DATABASE)) {
-        Ok(m) if m.is_file() && !fs_guard::metadata_is_link(&m) && m.len() <= MAX_BYTES => m,
+    let path = home.join(DATABASE);
+    let db = match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && !fs_guard::is_redirect(&path, &m)? && m.len() <= MAX_BYTES => m,
         Ok(_) => return Err(invalid()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -40,8 +41,9 @@ fn snapshot(home: &Path) -> io::Result<Option<(u64, SystemTime)>> {
         return Err(invalid());
     }
     for suffix in ["-wal", "-journal", "-shm"] {
-        match fs::symlink_metadata(home.join(format!("{DATABASE}{suffix}"))) {
-            Ok(m) if !m.is_file() || fs_guard::metadata_is_link(&m) => return Err(invalid()),
+        let sidecar = home.join(format!("{DATABASE}{suffix}"));
+        match fs::symlink_metadata(&sidecar) {
+            Ok(m) if !m.is_file() || fs_guard::is_redirect(&sidecar, &m)? => return Err(invalid()),
             Ok(m) if suffix != "-shm" && m.len() != 0 => {
                 return Err(io::ErrorKind::WouldBlock.into())
             }

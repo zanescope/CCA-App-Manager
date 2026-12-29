@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use fs_guard::{is_symlink_or_reparse, metadata_is_link};
+use fs_guard::{is_redirect, is_symlink_or_reparse};
 use installer::{
     download_verified_artifact_controlled, fetch_bounded_bytes_with_policy,
     fetch_bounded_bytes_with_redirects, verify_and_parse_manifest, AddressPolicy, CatalogAppEntry,
@@ -265,7 +265,7 @@ pub fn validate_verified_download_file(
     let meta = fs::symlink_metadata(&target).map_err(|_| {
         WorkbenchError::precondition("在下载目录中未找到该安装包文件（可能已被移动或删除）。")
     })?;
-    if metadata_is_link(&meta) || !meta.is_file() {
+    if is_redirect(&target, &meta)? || !meta.is_file() {
         return Err(WorkbenchError::new(
             ErrorCode::UnsafePath,
             "拒绝访问符号链接、重解析点或非普通文件。",
@@ -726,8 +726,9 @@ impl OperationCoordinator {
         // A pause can land after the last write and atomic rename. This is a
         // display hint only. The downloader rehashes .verified before reuse.
         if bytes == 0 {
-            if let Ok(meta) = fs::symlink_metadata(staging.join(format!("{id}.verified"))) {
-                if !metadata_is_link(&meta) && meta.is_file() {
+            let verified = staging.join(format!("{id}.verified"));
+            if let Ok(meta) = fs::symlink_metadata(&verified) {
+                if !is_redirect(&verified, &meta).unwrap_or(true) && meta.is_file() {
                     bytes = meta.len();
                 }
             }
@@ -1251,7 +1252,7 @@ impl OperationCoordinator {
             let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if metadata_is_link(&meta) || !meta.is_file() {
+            if is_redirect(&entry.path(), &meta).unwrap_or(true) || !meta.is_file() {
                 continue;
             }
             let codex_store_versions = if cfg!(windows)

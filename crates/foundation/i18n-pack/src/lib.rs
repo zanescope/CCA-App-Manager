@@ -971,19 +971,8 @@ pub fn verify_pack_file_sha256(
 }
 
 fn is_link_or_reparse(path: &Path) -> bool {
-    let Ok(md) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        md.file_type().is_symlink() || (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        md.file_type().is_symlink()
-    }
+    fs_guard::is_symlink_or_reparse(path)
+        .unwrap_or_else(|e| e.kind() != std::io::ErrorKind::NotFound)
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {

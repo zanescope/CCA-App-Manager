@@ -140,11 +140,14 @@ pub fn read_appx_manifest_version(install_root: &Path) -> Option<String> {
 fn installed_identity(install_root: &Path) -> Option<AppxIdentity> {
     let path = install_root.join("AppxManifest.xml");
     let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || fs_guard::metadata_is_link(&meta) || meta.len() > MAX_MANIFEST_BYTES {
+    if !meta.is_file()
+        || fs_guard::is_redirect(&path, &meta).ok()?
+        || meta.len() > MAX_MANIFEST_BYTES
+    {
         return None;
     }
     let mut xml = String::new();
-    let bytes = File::open(path)
+    let bytes = fs_guard::open_read(&path)
         .ok()?
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_string(&mut xml)

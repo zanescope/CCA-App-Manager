@@ -98,7 +98,7 @@ pub(super) fn select_desktop_home(
     let mut existing = None;
     for path in candidates {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() && !fs_guard::metadata_is_link(&meta) => {
+            Ok(meta) if meta.is_dir() && !fs_guard::is_redirect(path, &meta)? => {
                 if existing.replace(path.clone()).is_some() {
                     return Err(WorkbenchError::new(
                         ErrorCode::ManualReviewRequired,

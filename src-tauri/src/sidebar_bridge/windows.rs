@@ -6,7 +6,6 @@ use std::{
     mem::size_of,
     os::windows::{
         ffi::OsStrExt,
-        fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
@@ -25,7 +24,7 @@ use windows_sys::Win32::{
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY,
         TOKEN_USER,
     },
-    Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
+    Storage::FileSystem::CreateDirectoryW,
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -155,7 +154,7 @@ pub(super) fn private_directory(dir: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let m = fs::symlink_metadata(dir)?;
-    if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if !m.is_dir() || workbench::is_symlink_or_reparse(dir)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     private_acl(dir)

@@ -2075,6 +2075,7 @@ name = "i18n-pack"
 version = "1.0.0"
 dependencies = [
  "compact_str",
+ "fs-guard",
  "hashlink",
  "oxc_allocator",
  "oxc_ast",

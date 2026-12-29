@@ -40,7 +40,7 @@ pub fn local_profiles(home: &Path, client: Client) -> io::Result<Vec<ProviderPro
 
 fn directory(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !fs_guard::metadata_is_link(&meta) => Ok(true),
+        Ok(meta) if meta.is_dir() && !fs_guard::is_redirect(path, &meta)? => Ok(true),
         Ok(_) => Err(ErrorKind::PermissionDenied.into()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -53,22 +53,15 @@ fn read_config(path: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if !meta.is_file() || fs_guard::metadata_is_link(&meta) {
+    if !meta.is_file() || fs_guard::is_redirect(path, &meta)? {
         return Err(ErrorKind::PermissionDenied.into());
     }
     if meta.len() > MAX_BYTES as u64 {
         return Err(ErrorKind::InvalidData.into());
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options.open(path)?;
+    let file = fs_guard::open_read(path)?;
     let opened = file.metadata()?;
-    if !opened.is_file() || fs_guard::metadata_is_link(&opened) {
+    if !opened.is_file() {
         return Err(ErrorKind::PermissionDenied.into());
     }
     #[cfg(unix)]

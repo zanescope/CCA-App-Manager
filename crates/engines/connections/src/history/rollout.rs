@@ -38,7 +38,7 @@ fn collect_files(home: &Path, deadline: Option<Instant>) -> Result<Vec<PathBuf>>
             let entry = entry?;
             let path = dir.join(entry.file_name());
             let meta = fs::symlink_metadata(entry.path())?;
-            if fs_guard::metadata_is_link(&meta) {
+            if fs_guard::is_redirect(&entry.path(), &meta)? {
                 return Err(HistoryError::UnsafePath);
             }
             if meta.is_dir() {

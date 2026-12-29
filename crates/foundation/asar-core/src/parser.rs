@@ -559,7 +559,22 @@ fn verify_digests(
     Ok(())
 }
 
-pub use fs_guard::metadata_is_link as is_link;
+// Model the attribute exposed on machines where the WOF or Cloud filter
+// leaves FILE_ATTRIBUTE_REPARSE_POINT visible to symlink_metadata.
+#[cfg(test)]
+thread_local! {
+    static REPARSE_TAG: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn sidecar_redirect(path: &Path, meta: &fs::Metadata) -> io::Result<bool> {
+    #[cfg(test)]
+    if meta.is_file() {
+        if let Some(tag) = REPARSE_TAG.get() {
+            return Ok(!fs_guard::non_redirecting_tag(tag));
+        }
+    }
+    fs_guard::is_redirect(path, meta)
+}
 
 /// Derive Electron's external unpacked sidecar directory (`<asar>.unpacked`).
 pub fn unpacked_sidecar_dir(asar_path: &Path) -> PathBuf {
@@ -584,7 +599,7 @@ fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<Stri
     match fs::symlink_metadata(&sidecar) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
-        Ok(meta) if !meta.is_dir() || is_link(&meta) => {
+        Ok(meta) if !meta.is_dir() || fs_guard::is_redirect(&sidecar, &meta)? => {
             return Err(AsarError::UnsafePath(sidecar.display().to_string()))
         }
         _ => {}
@@ -595,7 +610,12 @@ fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<Stri
             let entry = entry?;
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
-            if is_link(&meta) {
+            if sidecar_redirect(&path, &meta)? {
+                // The only filesystem links supported here are native Unix
+                // links within a bundle. Never treat unknown filters as links.
+                if cfg!(windows) || !meta.file_type().is_symlink() {
+                    return Err(AsarError::UnsafePath(path.display().to_string()));
+                }
                 let resolved = fs::canonicalize(&path)?;
                 let target = resolved
                     .strip_prefix(base)
@@ -617,7 +637,7 @@ fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<Stri
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let mut file = File::open(path)?;
+                let mut file = fs_guard::open_read(&path)?;
                 let hash = tx_engine::hash::reader_sha256_hex(&mut file)?;
                 out.insert(rel, (file.stream_position()?, hash));
             }
@@ -1139,7 +1159,7 @@ impl ParsedAsar {
                 sidecar.display().to_string(),
             ));
         }
-        if is_link(&fs::symlink_metadata(&sidecar)?) {
+        if fs_guard::is_symlink_or_reparse(&sidecar)? {
             return Err(AsarError::UnsafePath(sidecar.display().to_string()));
         }
         let physical = fs::canonicalize(&sidecar)?;
@@ -1152,10 +1172,17 @@ impl ParsedAsar {
             let mut probe = physical.clone();
             for comp in Path::new(&meta.relative_path).components() {
                 probe.push(comp);
-                if let Ok(md) = fs::symlink_metadata(&probe) {
-                    if is_link(&md) {
+                match fs::symlink_metadata(&probe) {
+                    Ok(md) if sidecar_redirect(&probe, &md)? => {
                         return Err(AsarError::UnsafePath(probe.display().to_string()));
                     }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(AsarError::UnpackedSidecarMissing(
+                            full.display().to_string(),
+                        ));
+                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
             if !full.is_file() {
@@ -1167,10 +1194,11 @@ impl ParsedAsar {
             if !full.starts_with(&physical) {
                 return Err(AsarError::UnsafePath(full.display().to_string()));
             }
-            let disk_len = fs::metadata(&full)?.len() as usize;
+            let mut pe = fs_guard::open_read(&full)?;
+            let disk_len = pe.metadata()?.len() as usize;
             if disk_len == meta.size {
                 if meta.integrity.is_some() {
-                    copy_verified(meta, &mut File::open(&full)?, &mut io::sink())?;
+                    copy_verified(meta, &mut pe, &mut io::sink())?;
                 }
                 continue;
             }
@@ -1185,7 +1213,6 @@ impl ParsedAsar {
             // 1. File strictly grew (`disk_len > meta.size`) and is a Windows PE (`MZ`), AND
             // 2. Caller explicitly supplied an authenticated Store `AppxBlockMap.xml` whose
             //    64 KiB SHA-256 block digests match 100% of `bytes`.
-            let mut pe = File::open(&full)?;
             let mut signature = [0; 2];
             let verified_store_resigned = if disk_len > meta.size
                 && canonical_bm.is_some()
@@ -1373,4 +1400,83 @@ fn agy_review_case_variants_of_undeclared_metadata_do_not_invalidate_backups() {
     };
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(result, None);
+}
+
+#[test]
+fn unpacked_filtered_bytes_are_hashed_and_verified() {
+    let root = std::env::temp_dir().join(tx_engine::next_tx_id("cca-wof"));
+    let app = root.join("app.asar");
+    let payload = vec![b'a'; 128 * 1024];
+    crate::fixture::AsarFixtureBuilder::new()
+        .add_unpacked_file("native.node", payload.clone())
+        .write_to_disk(&app)
+        .unwrap();
+    let file = unpacked_sidecar_dir(&app).join("native.node");
+    let digest = compute_unpacked_tree_digest(&app).unwrap().unwrap();
+    let header = open_header(&app).unwrap();
+    let observed = [0x8000_0017, 0x8000_0021, 0x9000_001a, 0x9000_f01a].map(|tag| {
+        fs::write(&file, &payload).unwrap();
+        REPARSE_TAG.set(Some(tag));
+        let checked = header.verify_unpacked_sidecar(&app);
+        let compressed = compute_unpacked_tree_digest(&app).unwrap().unwrap();
+        fs::write(&file, vec![b'b'; payload.len()]).unwrap();
+        let changed = compute_unpacked_tree_digest(&app).unwrap().unwrap();
+        REPARSE_TAG.set(None);
+        (tag, checked, compressed, changed)
+    });
+    for tag in [0xa000_0003, 0xa000_000c, 0xb000_001a, 0x8000_1234] {
+        REPARSE_TAG.set(Some(tag));
+        let checked = header.verify_unpacked_sidecar(&app);
+        let blocked = compute_unpacked_tree_digest(&app);
+        REPARSE_TAG.set(None);
+        assert!(matches!(checked, Err(AsarError::UnsafePath(_))));
+        assert!(matches!(blocked, Err(AsarError::UnsafePath(_))));
+    }
+    fs::remove_dir_all(root).unwrap();
+    for (tag, checked, compressed, changed) in observed {
+        assert_ne!(
+            changed, compressed,
+            "same-length rewrite, tag {tag:#x}, sidecar {checked:?}"
+        );
+        assert_eq!(digest, compressed);
+        assert_eq!(checked.unwrap(), 1);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn unpacked_redirects_cannot_substitute_a_declared_member() {
+    let root = std::env::temp_dir().join(tx_engine::next_tx_id("cca-redirect"));
+    let app = root.join("app.asar");
+    crate::fixture::AsarFixtureBuilder::new()
+        .add_unpacked_file("nested/native.node", b"payload".to_vec())
+        .add_symlink("alias", "nested/native.node")
+        .write_to_disk(&app)
+        .unwrap();
+    let sidecar = unpacked_sidecar_dir(&app);
+    let header = open_header(&app).unwrap();
+    assert_eq!(header.verify_unpacked_sidecar(&app).unwrap(), 1);
+    let nested = sidecar.join("nested");
+    let outside = root.join("outside");
+    fs::rename(&nested, &outside).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &nested).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&nested)
+        .arg(&outside)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(matches!(
+        compute_unpacked_tree_digest(&app),
+        Err(AsarError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        header.verify_unpacked_sidecar(&app),
+        Err(AsarError::UnsafePath(_))
+    ));
+    fs::remove_dir_all(root).unwrap();
 }

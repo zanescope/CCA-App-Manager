@@ -35,7 +35,7 @@ fn validate_package_name(name: &str) -> Result<(), WorkbenchError> {
 #[cfg(windows)]
 fn real_directory(path: &Path) -> Result<bool, WorkbenchError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !fs_guard::metadata_is_link(&meta) => Ok(true),
+        Ok(meta) if meta.is_dir() && !fs_guard::is_redirect(path, &meta)? => Ok(true),
         Ok(_) => Err(WorkbenchError::new(
             ErrorCode::UnsafePath,
             "Antigravity 插件目录须为当前用户下的普通目录。",
@@ -60,7 +60,7 @@ fn pin_directory(path: &Path) -> Result<fs::File, WorkbenchError> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = handle.metadata()?;
-    if !meta.is_dir() || fs_guard::metadata_is_link(&meta) {
+    if !meta.is_dir() || fs_guard::handle_is_redirect(&handle)? {
         return Err(WorkbenchError::new(
             ErrorCode::UnsafePath,
             "Antigravity 插件目录须为当前用户下的普通目录。",
@@ -71,15 +71,7 @@ fn pin_directory(path: &Path) -> Result<fs::File, WorkbenchError> {
 
 #[cfg(windows)]
 fn manifest_name(path: &Path) -> Option<String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    read_manifest_name(file)
+    read_manifest_name(fs_guard::open_read(path).ok()?)
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -92,10 +84,7 @@ fn read_manifest_name(file: fs::File) -> Option<String> {
     // The built-in manifests are small. Bound inspection of other installed packages.
     const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file()
-        || fs_guard::metadata_is_link(&metadata)
-        || metadata.len() > MAX_MANIFEST_BYTES
-    {
+    if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
         return None;
     }
     serde_json::from_reader::<_, Manifest>(file.take(MAX_MANIFEST_BYTES))

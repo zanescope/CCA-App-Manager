@@ -18,7 +18,6 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use fs_guard::metadata_is_link;
 use i18n_pack::{
     lint_pack, resolve_pack, verify_pack_file_sha256, LocalizationPack, PackLocale, PackManifest,
     PackSummary, TargetApp,
@@ -145,7 +144,7 @@ pub(crate) fn select_bundled_packs(manifest: &mut PackManifest) -> Result<(), Wo
 fn check_no_symlink_file(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if metadata_is_link(&meta) || !meta.is_file() {
+            if fs_guard::is_redirect(path, &meta)? || !meta.is_file() {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,
                     format!("词库覆盖目录中存在不安全的符号链接或非文件条目：{label}"),
@@ -161,7 +160,7 @@ fn check_no_symlink_file(path: &Path, label: &str) -> Result<bool, WorkbenchErro
 fn check_no_symlink_dir(path: &Path) -> Result<bool, WorkbenchError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if metadata_is_link(&meta) || !meta.is_dir() {
+            if fs_guard::is_redirect(path, &meta)? || !meta.is_dir() {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,
                     "托管词库覆盖目录为不安全的符号链接或非目录。",
@@ -666,7 +665,7 @@ impl OperationCoordinator {
                 }
                 let path = item.path();
                 let meta = fs::symlink_metadata(&path)?;
-                if !metadata_is_link(&meta) && meta.is_file() {
+                if !fs_guard::is_redirect(&path, &meta)? && meta.is_file() {
                     fs::remove_file(path)?;
                     removed_files += 1;
                 }

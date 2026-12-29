@@ -144,7 +144,7 @@ fn inventory(root: &Path, copy_to: Option<&Path>) -> Result<BTreeMap<PathBuf, Me
             let member = entry.path();
             let kind = entry.file_type()?;
             let dest = copy_to.map(|p| p.join(&relative));
-            let value = if asar_core::parser::is_link(&fs::symlink_metadata(&member)?) {
+            let value = if fs_guard::is_symlink_or_reparse(&member)? {
                 let link = fs::read_link(&member)?;
                 if link.is_absolute() || !member.canonicalize()?.starts_with(&canonical_root) {
                     return Err(InstallStateError::UnsafePath(member.display().to_string()));

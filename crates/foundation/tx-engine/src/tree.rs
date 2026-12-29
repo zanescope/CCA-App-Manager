@@ -11,7 +11,7 @@ pub fn ensure_tree_has_no_links(path: &Path) -> Result<()> {
     checked_path(path)?;
     let mut entries = vec![(path.to_owned(), root_meta)];
     while let Some((member, meta)) = entries.pop() {
-        if fs_guard::metadata_is_link(&meta) {
+        if fs_guard::is_redirect(&member, &meta)? {
             return Err(TxError::UnsafePath(format!(
                 "拒绝删除符号链接或重解析点: {}",
                 member.display()
@@ -31,7 +31,7 @@ pub fn ensure_tree_has_no_links(path: &Path) -> Result<()> {
 pub fn remove_tree_no_links(path: &Path) -> Result<()> {
     ensure_tree_has_no_links(path)?;
     match fs::symlink_metadata(path) {
-        Ok(meta) if fs_guard::metadata_is_link(&meta) => {
+        Ok(meta) if fs_guard::is_redirect(path, &meta)? => {
             Err(TxError::UnsafePath(path.display().to_string()))
         }
         Ok(meta) if meta.is_dir() => Ok(retry_transient_fs(|| fs::remove_dir_all(path))?),

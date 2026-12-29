@@ -651,7 +651,7 @@ fn scoped_path(root: &Path, relative: &Path) -> Result<PathBuf> {
 
 fn deny_link(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(m) if fs_guard::metadata_is_link(&m) => Err(HistoryError::UnsafePath),
+        Ok(m) if fs_guard::is_redirect(path, &m)? => Err(HistoryError::UnsafePath),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),

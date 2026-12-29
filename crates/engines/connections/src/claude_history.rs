@@ -26,7 +26,7 @@ pub struct ClaudeCodeSyncReport {
 }
 
 fn is_link(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| fs_guard::metadata_is_link(&m))
+    fs_guard::is_symlink_or_reparse(path).unwrap_or_else(|e| e.kind() != io::ErrorKind::NotFound)
 }
 
 fn is_uuid_dir(name: &str) -> bool {
@@ -279,7 +279,7 @@ fn inventory(root: &Path) -> io::Result<Vec<Bucket>> {
                     continue;
                 }
                 let meta = fs::symlink_metadata(entry.path())?;
-                if !meta.is_file() || fs_guard::metadata_is_link(&meta) {
+                if !meta.is_file() || fs_guard::is_redirect(&entry.path(), &meta)? {
                     continue;
                 }
                 sessions += 1;
@@ -413,7 +413,10 @@ pub struct SessionSync {
 
 fn read_session_activity(path: &Path) -> Option<(String, Option<String>, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if fs_guard::metadata_is_link(&meta) || !meta.is_file() || meta.len() > MAX_CODE_SESSION_BYTES {
+    if fs_guard::is_redirect(path, &meta).ok()?
+        || !meta.is_file()
+        || meta.len() > MAX_CODE_SESSION_BYTES
+    {
         return None;
     }
     let val: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;

@@ -31,11 +31,7 @@ fn require_regular(path: &Path) -> io::Result<()> {
         Ok(m) => {
             #[cfg(windows)]
             {
-                use std::os::windows::fs::MetadataExt;
-                if m.file_attributes()
-                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                    != 0
-                {
+                if workbench::is_symlink_or_reparse(path)? {
                     return Err(denied());
                 }
                 super::windows::private_acl(path)?;

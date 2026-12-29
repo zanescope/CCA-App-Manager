@@ -45,7 +45,7 @@ impl Stamp {
             FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
         };
-        // An existing writer or a reparse point makes this sample ineligible.
+        // Probe only metadata. A writer or a redirect makes the sample ineligible.
         let file = fs::File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
@@ -53,7 +53,7 @@ impl Stamp {
             .open(path)
             .ok()?;
         let info = file.metadata().ok()?;
-        if !info.is_file() || asar_core::parser::is_link(&info) {
+        if !info.is_file() || fs_guard::handle_is_redirect(&file).ok()? {
             return None;
         }
         let mut basic = FILE_BASIC_INFO::default();
@@ -148,7 +148,7 @@ impl TreeStamp {
         let mut files = HashMap::new();
         let mut visited = 0;
         while let Some(dir) = pending.pop() {
-            if asar_core::parser::is_link(&fs::symlink_metadata(&dir).ok()?) {
+            if fs_guard::is_symlink_or_reparse(&dir).ok()? {
                 return None;
             }
             for item in fs::read_dir(dir).ok()? {
@@ -158,10 +158,10 @@ impl TreeStamp {
                 }
                 let item = item.ok()?;
                 let meta = item.metadata().ok()?;
-                if asar_core::parser::is_link(&meta) {
+                let path = item.path();
+                if fs_guard::is_redirect(&path, &meta).ok()? {
                     return None;
                 }
-                let path = item.path();
                 if meta.is_dir() {
                     pending.push(path);
                 } else {

@@ -8,7 +8,6 @@ use std::io::ErrorKind;
 use adapter_claude::{
     plan_claude_code_statusline_patch, plan_claude_code_statusline_remove, ClaudeStatusLinePlan,
 };
-use fs_guard::metadata_is_link;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -34,7 +33,7 @@ pub struct ClaudeStatusLineRemoveResult {
 fn ensure_not_symlink_entry(path: &Path, label: &str) -> Result<bool, WorkbenchError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if metadata_is_link(&meta) {
+            if fs_guard::is_redirect(path, &meta)? {
                 return Err(WorkbenchError::new(
                     ErrorCode::UnsafePath,
                     format!("{label}为符号链接或重解析点，已拒绝写入。"),

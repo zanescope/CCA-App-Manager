@@ -44,7 +44,7 @@ impl Drop for CacheLock {
 fn check_dir(path: &Path) -> io::Result<()> {
     check_parent(path)?;
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || fs_guard::metadata_is_link(&meta) {
+    if !meta.is_dir() || fs_guard::is_redirect(path, &meta)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     #[cfg(unix)]
@@ -92,8 +92,8 @@ fn file_options() -> OpenOptions {
     options
 }
 
-fn regular(meta: &fs::Metadata) -> bool {
-    meta.is_file() && !fs_guard::metadata_is_link(meta)
+fn regular(path: &Path, meta: &fs::Metadata) -> io::Result<bool> {
+    Ok(meta.is_file() && !fs_guard::is_redirect(path, meta)?)
 }
 
 fn usable(meta: &fs::Metadata, now: SystemTime) -> bool {
@@ -145,7 +145,7 @@ impl Store {
         check_dir(&self.root)?;
         let path = self.root.join("cache.lock");
         match fs::symlink_metadata(&path) {
-            Ok(meta) if regular(&meta) => (),
+            Ok(meta) if regular(&path, &meta)? => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         }
@@ -154,7 +154,11 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(path)?;
-        if !regular(&lock.metadata()?) {
+        if !lock.metadata()?.is_file() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(windows)]
+        if fs_guard::handle_is_redirect(&lock)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         lock.try_lock().map_err(io::Error::other)?;
@@ -180,7 +184,7 @@ impl Store {
             }
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
-            if !regular(&meta) {
+            if !regular(&path, &meta)? {
                 continue;
             }
             if tmp || !usable(&meta, now) {
@@ -201,8 +205,10 @@ impl Store {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _lock = self.lock()?;
-        if fs::symlink_metadata(path).is_ok_and(|m| !regular(&m)) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        match fs::symlink_metadata(path) {
+            Ok(meta) if regular(path, &meta)? => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(io::ErrorKind::PermissionDenied.into()),
         }
         self.clean(Some((path, bytes.len() as u64)))?;
         let mut file = tempfile::Builder::new()
@@ -221,12 +227,18 @@ impl AnalysisCacheStore for Store {
     fn load(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         let path = self.path(key);
         let lock = self.lock().ok()?;
-        if !regular(&fs::symlink_metadata(&path).ok()?) {
+        if !regular(&path, &fs::symlink_metadata(&path).ok()?).ok()? {
             return None;
         }
+        #[cfg(windows)]
+        let file = {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            fs_guard::open_read_shared(&path, FILE_SHARE_READ | FILE_SHARE_WRITE).ok()?
+        };
+        #[cfg(not(windows))]
         let file = file_options().open(&path).ok()?;
         let meta = file.metadata().ok()?;
-        if !regular(&meta) || !usable(&meta, SystemTime::now()) {
+        if !meta.is_file() || !usable(&meta, SystemTime::now()) {
             return None;
         }
         let mut data = Vec::new();

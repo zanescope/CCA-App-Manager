@@ -61,11 +61,10 @@ fn manager_alias(name: &str) -> Option<&str> {
 // replaced alias is never cleaned based on its filename alone.
 fn remove_unleased(path: &Path, length: u64, expected: Option<&str>) -> bool {
     #[cfg(windows)]
-    let handle = {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_DELETE only: an existing reader or launch always wins.
-        File::options().read(true).share_mode(4).open(path)
-    };
+    let handle = fs_guard::open_read_shared(
+        path,
+        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+    );
     #[cfg(not(windows))]
     let handle = File::open(path);
     let Ok(lease) = handle else {
@@ -77,7 +76,7 @@ fn remove_unleased(path: &Path, length: u64, expected: Option<&str>) -> bool {
     }
     if !lease
         .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() == length && !metadata_is_link(&m))
+        .is_ok_and(|m| m.is_file() && m.len() == length)
     {
         return false;
     }
@@ -178,7 +177,7 @@ fn maintain(
             // Retire unleased aliases even if an older build has already
             // removed the original .verified file from the cache index.
             if let Ok(meta) = fs::symlink_metadata(item.path()) {
-                if meta.is_file() && !metadata_is_link(&meta) {
+                if meta.is_file() && !is_redirect(&item.path(), &meta)? {
                     if let Ok(_slot) = shared.try_acquire_lock(
                         &root.join(hash),
                         flavor,
@@ -203,7 +202,7 @@ fn maintain(
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        if meta.is_file() && !metadata_is_link(&meta) {
+        if meta.is_file() && !is_redirect(&item.path(), &meta)? {
             sizes.insert(hash.to_owned(), meta.len());
             book.entry(hash.to_owned()).or_insert_with(|| Stamp {
                 client: String::new(),
@@ -261,7 +260,7 @@ fn maintain(
             let Ok(meta) = fs::symlink_metadata(&candidate) else {
                 continue;
             };
-            if !meta.is_file() || metadata_is_link(&meta) || meta.len() != sizes[hash] {
+            if !meta.is_file() || is_redirect(&candidate, &meta)? || meta.len() != sizes[hash] {
                 continue;
             }
             if !remove_unleased(&candidate, meta.len(), None) {
@@ -270,7 +269,9 @@ fn maintain(
             total = total.saturating_sub(meta.len());
             book.remove(hash);
             let receipt = root.join(format!("{hash}.release.json"));
-            if fs::symlink_metadata(&receipt).is_ok_and(|m| m.is_file() && !metadata_is_link(&m)) {
+            if fs::symlink_metadata(&receipt)
+                .is_ok_and(|m| m.is_file() && !is_redirect(&receipt, &m).unwrap_or(true))
+            {
                 fs::remove_file(&receipt)?;
             }
         }

@@ -39,7 +39,7 @@ impl PrivacyMode {
         // distinguish a first install from a user who had enabled the mask.
         match fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Ok(meta) if !meta.is_file() || fs_guard::metadata_is_link(&meta) => {
+            Ok(meta) if !meta.is_file() || fs_guard::is_redirect(&self.path, &meta)? => {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             result => result?,
@@ -51,7 +51,7 @@ impl PrivacyMode {
             return Ok(true);
         }
         let mut bytes = Vec::new();
-        fs::File::open(&self.path)?
+        fs_guard::open_read(&self.path)?
             .take(65)
             .read_to_end(&mut bytes)?;
         if bytes.len() > 64 {
@@ -63,7 +63,7 @@ impl PrivacyMode {
     fn display_guard(&self) -> io::Result<File> {
         let path = self.path.with_file_name("privacy-display.guard");
         if let Ok(meta) = fs::symlink_metadata(&path) {
-            if !meta.is_file() || fs_guard::metadata_is_link(&meta) {
+            if !meta.is_file() || fs_guard::is_redirect(&path, &meta)? {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }

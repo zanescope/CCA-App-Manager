@@ -84,18 +84,10 @@ fn crypt(bytes: &[u8], protect: bool) -> Option<Vec<u8>> {
 
 #[cfg(windows)]
 fn decrypt(path: &Path) -> Option<Vec<u8>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    };
-    let file = fs::File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let file = fs_guard::open_read_shared(path, FILE_SHARE_READ | FILE_SHARE_DELETE).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || fs_guard::metadata_is_link(&meta) || meta.len() > LIMIT {
+    if !meta.is_file() || meta.len() > LIMIT {
         return None;
     }
     let mut bytes = Vec::new();

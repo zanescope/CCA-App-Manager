@@ -431,7 +431,7 @@ pub(crate) fn reject_linked_members(base: &Path, path: &Path) -> Result<()> {
     }
     for current in path.ancestors().take_while(|p| p.starts_with(base)) {
         match fs::symlink_metadata(current) {
-            Ok(meta) if asar_core::parser::is_link(&meta) => {
+            Ok(meta) if fs_guard::is_redirect(current, &meta)? => {
                 return Err(InstallStateError::UnsafePath(current.display().to_string()))
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

@@ -193,20 +193,7 @@ pub fn probe_antigravity_asar(asar_path: &Path) -> asar_core::Result<Antigravity
 }
 
 fn is_real_non_link_dir(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                meta.is_dir() && (meta.file_attributes() & 0x400 == 0)
-            }
-            #[cfg(not(windows))]
-            {
-                meta.is_dir() && !meta.file_type().is_symlink()
-            }
-        }
-        Err(_) => false,
-    }
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) && !adapter_shared::unsafe_link(path)
 }
 
 /// Discover Electron bytecode/HTTP cache directories (`Cache`, `Code Cache`, `GPUCache`,

@@ -59,7 +59,7 @@ fn collect_existing_or_default(
     let mut existing = Vec::new();
     for path in candidates {
         match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() && !fs_guard::metadata_is_link(&meta) => {
+            Ok(meta) if meta.is_dir() && !fs_guard::is_redirect(path, &meta)? => {
                 existing.push(path.clone());
             }
             Ok(_) => {
