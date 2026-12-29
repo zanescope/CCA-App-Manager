@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本轮从 `015a10e` 继续，代码、契约及样本记录截至 `1dc30d5294d115f4b9e81041e4b1c87c46d3fee2`。后续本地里程碑只更新交接和验收文档。接收 [Phase 4 联合验收记录](phase-4-joint-acceptance-2026-12-29.md) 所列代码及其验收文档。未推送。使用本地导出的 `CCA-App-Manager-phase-4-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-phase-4-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮从 `4a52010` 继续，代码和契约截至 `b7143441e3605e608b462e45829c5adc38d1309c`。接收[联合复核记录](phase-0-4-cross-review-2026-12-29.md)及其验收文档。[前次 Phase 4 验收记录](phase-4-joint-acceptance-2026-12-29.md)保留为对照。未推送。使用本地导出的 `CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-phase-4-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-phase-4-macos-source.tar.gz
-cd CCA-App-Manager-phase-4
+shasum -a 256 -c CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz
+cd CCA-App-Manager-phase-4-cross-review
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -241,6 +241,27 @@ cargo test --locked -p cca-app-manager --features macos-webview-test --test maco
 ```sh
 cargo test --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview -- --run-connection-webview --background --antigravity-status
 ```
+
+## 本次联合复核
+
+保留前述 Q30 编号和已有结果。此次在 Windows 与 Ubuntu WSL 复核了共享逻辑，Mac 验收需另记架构、构建配置、源码提交和现场条件。真实安装及破坏性测试仅在独立虚拟机的可丢弃数据上进行。禁止在非独立虚拟机使用临时 HOME 或 CFFIXED_USER_HOME 启动原厂 Claude.app。
+
+### 先跑隔离夹具
+
+```sh
+cargo test -p workbench --locked --lib -- compatibility:: coordinator::downgrade:: deep_clean:: clearing_audit_must_check
+cargo test -p workbench --locked --test codex_localization -- conflict
+cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract
+npm run test:effects -- client-controls.test.jsx connections.test.jsx process-review-ipc.test.jsx
+```
+
+### 新增现场判据
+
+1. 在可丢弃的 Codex 测试配置中应用语言，再在两个布局尝试「处理语言设置冲突」。没有冲突时必须保留原还原记录。手动改变受管语言并增加 MCP 字段，重新核对副本后选择保留。只有确认的语言冲突记录被清理，其他配置不变。配置损坏或记录指向别处时保留现场。核对两个 Applications 目录切换不会沿用旧确认。
+2. 用离线合成归档测试同版本重装。分别仅允许汉化、仅允许门户，核对实际生效与待恢复状态。补测带 v 前缀的版本以及未激活的自定义词库源目录丢失。禁止用真实受限应用改包验证，原有切片权限、签名与只读拒写条件保持。
+3. 在隔离目录重放回退快照删除中断。审批轮转并滑出最近 500 行后仍能按原根、原事务和摘要恢复。待结算时应拒绝清空审计。审批摘要不符时保留密钥与快照。使用合成密钥库，不操作个人钥匙串。
+4. 模拟访达拒绝移动到废纸篓，确认 L2 备份、L3 缓存、L4 配置和凭据不被连带删除。准备收据、签名备份计划或 GC 正在结算时应阻止清理。空的备份准备目录不应永久阻止卸载。模拟配置备份后发生同长度改写，新内容必须保留。
+5. 在默认和受限配置下复跑上文 WKWebView 的数字回环、localhost 与主窗深链。普通关闭与重试仍使用原命令参数。Linux 人工复核票据不能在 Mac 上授权操作。核对真实 DMG、运行时、签名及挂载等未签收项目，区分只读预检与 GUI 验收。
 
 ## 一、拿到真实样本后才能定下来的改动
 

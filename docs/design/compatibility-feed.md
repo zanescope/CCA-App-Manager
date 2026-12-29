@@ -165,3 +165,7 @@ cargo test --locked -p workbench --lib github_signed_compatibility_roundtrip -- 
 Windows 可在有签名渠道的构建中运行原版升级验收。将 `CCA_TEST_ANTIGRAVITY_STOCK` 和 `CCA_TEST_ANTIGRAVITY_UPGRADE` 分别指向两个原版安装根目录，新版内部版本必须更高。运行 `cargo test --locked -p cca-app-manager --test ipc_contract first_install::signed_upgrade -- --ignored --nocapture`。测试只复制客户端文件到临时用户目录，通过 Tauri 命令完成断网首装、升级、联网验签、恢复、离线重启和手动还原。启用插件的构建还会检查插件恢复。只为测试子进程设置离线代理，不启动客户端或安装器。
 
 测试使用临时密钥、本地回环响应及跨语言公开验签样本，不依赖真实发布凭据。三端结构回归默认使用未知版本的模拟归档。需要验证原版文件时，可设置 `CCA_TEST_CODEX_ASAR`、`CCA_TEST_CLAUDE_ASAR`、`CCA_TEST_ANTIGRAVITY_ASAR` 为对应归档的绝对路径。测试会对比探测前后的文件摘要。
+
+## 同版本重装
+
+收到语言或门户单项否决时，用户原选择需要保留，恢复结果按实际生效组件记录。相同版本号不足以证明新安装已经加载上一份语言。已验证的活动备份和归档角色摘要共同约束生效收据。门户单独恢复不能带回被禁语言，语言单独恢复也不能把未安装的门户标为已生效。版本比较统一处理可选的 v/V 前缀，保留原件和授权凭证中的原始值。
