@@ -51,7 +51,6 @@ export interface LocalizationPageProps {
   onConnectionNotice?: (notice: { text: string; error?: boolean; client: string }) => void;
   handleCodexPortableClone?: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
-  renderDialogs?: boolean;
 }
 
 export function LocalizationPage({
@@ -68,7 +67,6 @@ export function LocalizationPage({
   onDismissImport,
   onAuditUpdated,
   onConnectionNotice,
-  renderDialogs = true,
 }: LocalizationPageProps) {
   const uid = useId();
   const codexPluginControl = useRef<HTMLSpanElement>(null);
@@ -409,7 +407,7 @@ export function LocalizationPage({
 
       {versionDialog}
       <ClientDialogs client={focusedClient} scan={scan} privacyMode={privacyMode} actions={actions}
-        lifecycle={lifecycle} showRecovery={renderDialogs} packOpen={packDialogOpen}
+        lifecycle={lifecycle} packOpen={packDialogOpen}
         closePack={() => setPackDialogOpen(false)} />
 
       <ClaudeTrackNotice disabled={installBusy} client={focusedClient} privacyMode={privacyMode} scan={scan} actions={actions} />

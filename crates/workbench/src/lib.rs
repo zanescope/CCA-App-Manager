@@ -89,12 +89,12 @@ pub use connections::{
 };
 pub use coordinator::{
     default_claude_portable_dir, AcceptUnverifiedVersionReport, AntigravityAppPluginInstallResult,
-    AntigravityPortalApplyResult, AntigravityPortalExtras, AntigravityPortalRemoveResult,
-    AntigravityPortalRouteState, AntigravityPortalWebAction, ClaudePortableCloneReport,
-    ClaudePortalApplyResult, ClaudePortalExtras, ClaudePortalRemoveResult, ClaudePortalWebAction,
-    ClaudeRuntimeRequest, ClaudeRuntimeStatus, ClaudeStatusLineApplyResult,
-    ClaudeStatusLineRemoveResult, CodexAccountSidebarAction, CodexAccountSidebarPreview,
-    CodexNativeMcpInstallReport, LaunchDesktopAppReport,
+    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AntigravityPortalRouteState,
+    AntigravityPortalWebAction, ClaudePortableCloneReport, ClaudePortalApplyResult,
+    ClaudePortalExtras, ClaudePortalRemoveResult, ClaudePortalWebAction, ClaudeRuntimeRequest,
+    ClaudeRuntimeStatus, ClaudeStatusLineApplyResult, ClaudeStatusLineRemoveResult,
+    CodexAccountSidebarAction, CodexAccountSidebarPreview, CodexNativeMcpInstallReport,
+    LaunchDesktopAppReport,
 };
 pub use deep_clean::{
     DeepCleanCategory, DeepCleanExecutionReport, DeepCleanFailure, DeepCleanItemKind,

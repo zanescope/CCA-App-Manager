@@ -309,7 +309,6 @@ function Workbench() {
                     onFocusCodexHandled={nav.handleFocusCodexHandled}
                     handleCodexPortableClone={lifecycle.handleCodexPortableClone}
                     handleClaudePortableClone={lifecycle.handleClaudePortableClone}
-                    renderDialogs={false}
                   />
                 )}
 
@@ -382,7 +381,7 @@ function Workbench() {
             <div className="workspace-inner">
               {statusBanners}
 
-              {nav.tab === "start" && <LocalizationPage {...clientPageProps} renderDialogs={false} />}
+              {nav.tab === "start" && <LocalizationPage {...clientPageProps} />}
 
               {nav.tab === "clean" && (
                 <DeepCleanSection privacyMode={privacyMode} lifecycle={lifecycle} />

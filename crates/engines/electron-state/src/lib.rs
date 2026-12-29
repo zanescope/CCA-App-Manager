@@ -44,8 +44,7 @@ pub use platform_signature::{
 };
 pub use tx::{
     default_backup_path, execute_versioned_archive_plan_with_precommit,
-    execute_versioned_asar_patch, execute_versioned_asar_patch_with_bundle_sync,
-    execute_versioned_asar_patch_with_expected_extras, execute_versioned_asar_patch_with_precommit,
+    execute_versioned_asar_patch, execute_versioned_asar_patch_with_precommit,
     execute_versioned_restore, execute_versioned_restore_with_expected_extras,
     execute_versioned_restore_with_precommit, recover_journal_under_lock,
     reread_and_finalize_under_lock, resolve_blocked_journal_manually_under_lock, ArchiveAction,

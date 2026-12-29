@@ -44,15 +44,6 @@ pub struct AntigravityPortalRemoveResult {
     pub already_clean: bool,
 }
 
-/// Optional brand visuals and allowlisted web links compiled from the build flavor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AntigravityPortalExtras {
-    pub balance_helper: Option<(String, String)>,
-    pub badge_icon_data_url: Option<String>,
-    pub theme_accent: Option<String>,
-    pub actions: Vec<AntigravityPortalWebAction>,
-}
-
 /// Non-secret route state file consumed by Antigravity App's `dist/cca-ag-portal.cjs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -460,60 +451,6 @@ impl OperationCoordinator {
         }
         tx_engine::write_atomic_json(&state_path, &next, tx_id)?;
         Ok(state_path)
-    }
-
-    /// Install or idempotently update Antigravity App's in-process sidebar/bottom portal, tray
-    /// switcher, and in-window `language_server` gateway reload hooks via pure-ASAR WAL commit.
-    pub fn apply_antigravity_in_process_portal(
-        &self,
-        asar_path: &Path,
-        brand_name: &str,
-        balance_endpoint_url: Option<String>,
-        website_url: Option<String>,
-        allow_route_switch: bool,
-        probe: &dyn ProcessProbe,
-    ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
-        self.apply_antigravity_in_process_portal_with_extras(
-            asar_path,
-            brand_name,
-            balance_endpoint_url,
-            website_url,
-            allow_route_switch,
-            AntigravityPortalExtras::default(),
-            probe,
-        )
-    }
-
-    /// Install or idempotently update Antigravity App's in-process portal with optional brand
-    /// icon, theme accent, and allowlisted web actions from the build flavor.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_antigravity_in_process_portal_with_extras(
-        &self,
-        asar_path: &Path,
-        brand_name: &str,
-        balance_endpoint_url: Option<String>,
-        website_url: Option<String>,
-        allow_route_switch: bool,
-        extras: AntigravityPortalExtras,
-        probe: &dyn ProcessProbe,
-    ) -> Result<AntigravityPortalApplyResult, WorkbenchError> {
-        let route_state_path = self.antigravity_portal_route_state_path();
-        let config = AntigravityPortalConfig {
-            brand_name: brand_name.trim().to_string(),
-            model_endpoint: None,
-            validation_protocol: None,
-            allow_custom_endpoints: false,
-            route_state_path: route_state_path.display().to_string(),
-            balance_endpoint_url,
-            balance_helper: extras.balance_helper,
-            website_url,
-            allow_route_switch,
-            badge_icon_data_url: extras.badge_icon_data_url,
-            theme_accent: extras.theme_accent,
-            actions: extras.actions,
-        };
-
-        self.apply_antigravity_portal_config(asar_path, config, probe)
     }
 
     /// Use the same distribution configuration as the read-only plugin check.

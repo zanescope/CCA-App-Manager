@@ -48,7 +48,6 @@ export interface SidebarAppManagementPageProps {
   onFocusCodexHandled?: () => void;
   handleCodexPortableClone: (sourceRoot: string | null) => Promise<void>;
   handleClaudePortableClone?: (sourceRoot: string | null) => Promise<void>;
-  renderDialogs?: boolean;
 }
 
 export function SidebarAppManagementPage({
@@ -65,7 +64,6 @@ export function SidebarAppManagementPage({
   onFocusCodexHandled,
   handleCodexPortableClone,
   handleClaudePortableClone,
-  renderDialogs = true,
 }: SidebarAppManagementPageProps) {
   const uid = useId();
   const codexHeading = useRef<HTMLHeadingElement>(null);
@@ -563,7 +561,7 @@ export function SidebarAppManagementPage({
       </div>
 
       <ClientDialogs client={focusedClient} scan={scan} privacyMode={privacyMode} actions={actions}
-        lifecycle={lifecycle} showRecovery={renderDialogs} packOpen={packDialogOpen}
+        lifecycle={lifecycle} packOpen={packDialogOpen}
         closePack={() => setPackDialogOpen(false)} />
     </div>
   );

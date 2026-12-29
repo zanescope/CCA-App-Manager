@@ -235,69 +235,6 @@ pub fn execute_versioned_asar_patch(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn execute_versioned_asar_patch_with_expected_extras(
-    lock: &TargetLockGuard,
-    target: &InstallTargetFiles,
-    primary_spec: &AsarPatchSpec,
-    secondary_spec: Option<&AsarPatchSpec>,
-    extra_writes: &[StagedFileWrite],
-    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
-    tx_id: &str,
-    flavor_id: &str,
-    note: &str,
-    sig_verifier: &dyn SignatureVerifier,
-    audit_sink: &dyn AuditSink,
-) -> Result<VersionedPatchResult> {
-    execute_versioned_asar_patch_with_bundle_sync(
-        lock,
-        target,
-        primary_spec,
-        secondary_spec,
-        extra_writes,
-        extra_expected_before,
-        MacosBundleSyncMode::Disabled,
-        tx_id,
-        flavor_id,
-        note,
-        sig_verifier,
-        audit_sink,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn execute_versioned_asar_patch_with_bundle_sync(
-    lock: &TargetLockGuard,
-    target: &InstallTargetFiles,
-    primary_spec: &AsarPatchSpec,
-    secondary_spec: Option<&AsarPatchSpec>,
-    extra_writes: &[StagedFileWrite],
-    extra_expected_before: Option<&std::collections::BTreeMap<String, Option<String>>>,
-    bundle_sync: MacosBundleSyncMode,
-    tx_id: &str,
-    flavor_id: &str,
-    note: &str,
-    sig_verifier: &dyn SignatureVerifier,
-    audit_sink: &dyn AuditSink,
-) -> Result<VersionedPatchResult> {
-    execute_versioned_asar_patch_with_precommit(
-        lock,
-        target,
-        primary_spec,
-        secondary_spec,
-        extra_writes,
-        extra_expected_before,
-        bundle_sync,
-        tx_id,
-        flavor_id,
-        note,
-        sig_verifier,
-        audit_sink,
-        &crate::PlatformBundleSigner,
-        &mut || Ok(()),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn execute_versioned_asar_patch_with_precommit(
     lock: &TargetLockGuard,
     target: &InstallTargetFiles,

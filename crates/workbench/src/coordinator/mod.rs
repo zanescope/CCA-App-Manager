@@ -154,8 +154,8 @@ pub use antigravity::{
 };
 pub use antigravity_plugin::AntigravityAppPluginInstallResult;
 pub use antigravity_portal::{
-    AntigravityPortalApplyResult, AntigravityPortalExtras, AntigravityPortalRemoveResult,
-    AntigravityPortalRouteState, AntigravityPortalWebAction,
+    AntigravityPortalApplyResult, AntigravityPortalRemoveResult, AntigravityPortalRouteState,
+    AntigravityPortalWebAction,
 };
 pub use claude::{ClaudeLocalizeOptions, ClaudeLocalizeResult};
 pub use claude_portable::{default_claude_portable_dir, ClaudePortableCloneReport};

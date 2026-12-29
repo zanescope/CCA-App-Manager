@@ -28,8 +28,6 @@ const {
 const validateHttpsUrl = (raw) => __ccaShared.validateHttpsUrl(raw);
 const sanitizeActions = (list) => __ccaShared.sanitizeWebActions(list, null, true);
 
-const CCA_CLAUDE_MENU_ID = "cca-claude-portal-menu";
-const CCA_CLAUDE_TRAY_ID = "cca-claude-portal-tray";
 const CCA_MANAGED_PROFILE_ID = "7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b";
 const FIRST_PARTY_FLAG = "--claude-first-party-sign-in";
 const RESTARTED_FLAG = "--restarted-by-app";
@@ -921,11 +919,6 @@ function installClaudePortalMain(electron, options = {}) {
     argvFlags: Array.isArray(argv)
       ? argv.filter((a) => String(a).startsWith("--claude-") || a === RESTARTED_FLAG)
       : [],
-    appMenuHookCount: 0,
-    trayMenuHookCount: 0,
-    popupHookCount: 0,
-    hasAppMenuEntry: false,
-    hasTrayEntry: false,
     footerMounted: false,
   };
   globalThis.__ccaClaudePortalRuntimeState = runtimeTelemetry;
@@ -1081,11 +1074,6 @@ function installClaudePortalMain(electron, options = {}) {
         hasWebsiteUrl: Boolean(websiteUrl),
         maskedBalance: "****",
         balanceEnabled: Boolean(config.balanceHelper),
-        appMenuHookCount: runtimeTelemetry.appMenuHookCount,
-        trayMenuHookCount: runtimeTelemetry.trayMenuHookCount,
-        popupHookCount: runtimeTelemetry.popupHookCount,
-        hasAppMenuEntry: runtimeTelemetry.hasAppMenuEntry,
-        hasTrayEntry: runtimeTelemetry.hasTrayEntry,
       };
     });
 
@@ -1162,8 +1150,6 @@ if (process.versions && process.versions.electron) {
 }
 
 module.exports = {
-  CCA_CLAUDE_MENU_ID,
-  CCA_CLAUDE_TRAY_ID,
   FIRST_PARTY_FLAG,
   RESTARTED_FLAG,
   loadBundledConfig,
