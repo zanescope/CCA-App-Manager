@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { FlavorProvider } from "../../src/app/FlavorContext";
+import { ToastStack } from "../../src/app/ToastStack";
+import { useWorkbench } from "../../src/app/useWorkbench";
 import { AdvancedToolsPage } from "../../src/features/advanced/AdvancedToolsPage";
 import {
   DEFAULT_MANAGER_UPDATE_URL,
@@ -162,6 +164,67 @@ test("update privacy masks release details and installer names before and after 
   await act(async () => latestManagerUpdate.downloadUpdate());
   expect(container.textContent).toContain("已校验");
   expect(container.innerHTML).not.toMatch(/private-file|private-asset|private-name|private-notes/);
+});
+
+test.each(["download", "launch"])("the persistent %s notice follows privacy even across late replies", async step => {
+  const asset = { ...release.asset, fileName: "private-fixture_x64-setup.exe" };
+  const result = Promise.withResolvers();
+  ipc.isTauriRuntime.mockReturnValue(false);
+  ipc.listenQuitBlocked.mockResolvedValue(vi.fn());
+  ipc.listenOperationProgress.mockResolvedValue(vi.fn());
+  ipc.getOperationSnapshot.mockResolvedValue({ busy: false, operations: [] });
+  ipc.scanAllApps.mockResolvedValue(null);
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getAuditLogs.mockResolvedValue([]);
+  ipc.checkManagerUpdate.mockResolvedValue({ ...release, platform: "windows-x64", asset });
+  ipc.downloadManagerUpdate.mockResolvedValue(asset);
+  (step === "launch" ? ipc.launchManagerInstaller : ipc.downloadManagerUpdate).mockReturnValueOnce(result.promise);
+  function Harness({ privacy }) {
+    const vm = useWorkbench(privacy);
+    latestManagerUpdate = vm.managerUpdate;
+    return <FlavorProvider>
+      <ToastStack notifications={vm.notifications} privacyMode={privacy} extraSecrets={[]}
+        onDismiss={vm.dismissNotice} onRequestCloseClient={vi.fn()} />
+    </FlavorProvider>;
+  }
+  const render = privacy => act(async () => root.render(<Harness privacy={privacy} />));
+  await render(false);
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  if (step === "launch") await act(async () => latestManagerUpdate.downloadUpdate());
+  let pending;
+  await act(async () => {
+    pending = step === "launch" ? latestManagerUpdate.launchDownloadedInstaller() : latestManagerUpdate.downloadUpdate();
+  });
+  await render(true);
+  await act(async () => { result.resolve(step === "launch" ? "shell-open" : asset); await pending; });
+  expect(container.textContent).toContain(step === "launch" ? "已启动" : "已下载");
+  expect(container.innerHTML).not.toContain(asset.fileName);
+  await render(false);
+  expect(container.textContent).toContain(asset.fileName);
+  await render(true);
+  expect(container.innerHTML).not.toContain(asset.fileName);
+});
+
+test.each(["openReleasePage", "revealDownloadedInstaller"])("a late %s failure cannot replace a new channel's result", async action => {
+  const pending = Promise.withResolvers();
+  const releaseUrl = "https://updates.example.org/releases";
+  ipc.checkManagerUpdate.mockResolvedValue({ ...release, releaseUrl });
+  ipc.downloadManagerUpdate.mockResolvedValue(release.asset);
+  ipc.openManagerReleaseUrl.mockReturnValue(pending.promise);
+  ipc.revealDownloadedArtifact.mockReturnValue(pending.promise);
+  const notice = await renderUpdates();
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  if (action === "revealDownloadedInstaller") await act(async () => latestManagerUpdate.downloadUpdate());
+  let completion;
+  await act(async () => { completion = latestManagerUpdate[action](); });
+  if (action === "openReleasePage") expect(ipc.openManagerReleaseUrl).toHaveBeenCalledWith(releaseUrl);
+  else expect(ipc.revealDownloadedArtifact).toHaveBeenCalledWith(release.asset.fileName, release.asset.sha256);
+  await act(async () => latestManagerUpdate.setCustomUpdateUrl("https://updates.example.org/new.json"));
+  ipc.checkManagerUpdate.mockResolvedValue({ ...release, latestVersion: "1.3.0" });
+  await act(async () => latestManagerUpdate.checkForUpdate());
+  expect(notice.mock.lastCall[0]).toContain("1.3.0");
+  await act(async () => { pending.reject(new Error("previous channel")); await completion; });
+  expect(notice.mock.lastCall[0]).toContain("1.3.0");
 });
 
 test("an expired execution ticket removes the stale launch action", async () => {

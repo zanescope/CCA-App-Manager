@@ -202,7 +202,7 @@ export function useManagerUpdate({
         const message = privacyMode ? "检查管理器更新失败。" : formatFailureBanner("检查管理器更新失败", err);
         setError(message);
         if (!options?.silent) {
-          onStatus(message, { scope: "manager-update", level: "error" });
+          onStatus(message, { scope: "manager-update", level: "error", privacyMessage: "检查管理器更新失败。" });
         }
         return null;
       } finally {
@@ -265,6 +265,7 @@ export function useManagerUpdate({
       setDownloaded(result);
       onStatus(`管理器安装包 ${result.fileName} 已下载并完成 SHA-256 校验。`, {
         scope: "manager-update",
+        privacyMessage: "管理器安装包已下载并完成 SHA-256 校验。",
         persist: true,
       });
       await refreshAfterUpdate();
@@ -273,6 +274,7 @@ export function useManagerUpdate({
       if (seq !== checkSeq.current || resolveFailure(err).code === "operation_cancelled") return null;
       onStatus(privacyMode ? "下载管理器安装包失败。" : formatFailureBanner("下载管理器安装包失败", err), {
         scope: "manager-update",
+        privacyMessage: "下载管理器安装包失败。",
         level: "error",
       });
       return null;
@@ -289,6 +291,7 @@ export function useManagerUpdate({
       if (seq !== checkSeq.current) return;
       onStatus(`已启动管理器安装程序 ${downloaded.fileName}，请按系统向导完成更新。`, {
         scope: "manager-update",
+        privacyMessage: "已启动管理器安装程序，请按系统向导完成更新。",
         persist: true,
       });
       await refreshAfterUpdate();
@@ -297,20 +300,27 @@ export function useManagerUpdate({
       // The native ticket is single-use. Require fresh evidence after failure.
       setDownloaded(null);
       setReport(null);
-      const message = resolveFailure(err).code === "timeout"
+      const timeout = resolveFailure(err).code === "timeout";
+      const message = timeout
         ? "系统未及时确认安装程序是否已打开。请先检查系统安装窗口，再决定是否重新检查更新。"
         : privacyMode ? "启动管理器安装程序失败。" : formatFailureBanner("启动管理器安装程序失败", err);
-      onStatus(message, { scope: "manager-update", level: "error" });
+      onStatus(message, {
+        scope: "manager-update", level: "error",
+        privacyMessage: timeout ? message : "启动管理器安装程序失败。",
+      });
     }
   }, [downloaded, onStatus, privacyMode, refreshAfterUpdate]);
 
   const revealDownloadedInstaller = useCallback(async () => {
     if (!downloaded) return;
+    const seq = checkSeq.current;
     try {
       await revealDownloadedArtifact(downloaded.fileName, downloaded.sha256);
     } catch (err) {
+      if (seq !== checkSeq.current) return;
       onStatus(privacyMode ? "打开下载目录失败。" : formatFailureBanner("打开下载目录失败", err), {
         scope: "manager-update",
+        privacyMessage: "打开下载目录失败。",
         level: "error",
       });
     }
@@ -323,11 +333,14 @@ export function useManagerUpdate({
         report?.releaseUrl ||
         (isCustomUrl ? "" : compatibilityManagerUrl?.trim() || versionInfo?.defaultReleasePageUrl);
       if (!target) return;
+      const seq = checkSeq.current;
       try {
         await openManagerReleaseUrl(target);
       } catch (err) {
+        if (seq !== checkSeq.current) return;
         onStatus(privacyMode ? "打开发布页失败。" : formatFailureBanner("打开发布页失败", err), {
           scope: "manager-update",
+          privacyMessage: "打开发布页失败。",
           level: "error",
         });
       }

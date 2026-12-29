@@ -28,6 +28,7 @@ export interface ToastCloseRequest {
 export interface WorkbenchNoticeItem {
   source: string;
   message: string;
+  privacyMessage?: string;
   level: "error" | "warning" | "info";
   persist?: boolean;
   allowProcessClose?: boolean;
@@ -43,6 +44,7 @@ interface ToastNotificationProps extends WorkbenchNoticeItem {
 function ToastNotification({
   source,
   message,
+  privacyMessage,
   level,
   persist = false,
   privacyMode,
@@ -60,7 +62,8 @@ function ToastNotification({
     return () => clearTimeout(timer);
   }, [level, persist, hovered, source, message]);
 
-  const parsedBanner = parseStatusBanner(message);
+  // Keep the original message as the dismissal identity across privacy changes.
+  const parsedBanner = parseStatusBanner(privacyMode && privacyMessage ? privacyMessage : message);
   const inferredClient =
     parsedBanner.code === "process_running" ? inferClientFromProcessError(message) : null;
   return (
@@ -149,11 +152,12 @@ export function ToastStack({
           </button>
         </div>
       )}
-      {notifications.map(({ source, message, level, persist, allowProcessClose }) => (
+      {notifications.map(({ source, message, level, persist, privacyMessage, allowProcessClose }) => (
         <ToastNotification
           key={`${source}:${message}`}
           source={source}
           message={message}
+          privacyMessage={privacyMessage}
           level={level}
           persist={persist}
           privacyMode={privacyMode}

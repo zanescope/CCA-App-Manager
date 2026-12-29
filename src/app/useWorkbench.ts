@@ -7,9 +7,11 @@ import { useManagerUpdate } from "../features/updates/useManagerUpdate";
 import { useVerification } from "../features/verification/useVerification";
 import { parseStatusBanner } from "../shared/errorCopy";
 import { isTauriRuntime, listenQuitBlocked } from "../shared/ipc";
+import type { WorkbenchNoticeItem } from "./ToastStack";
 
 export interface StatusNoticeOptions {
   persist?: boolean;
+  privacyMessage?: string;
   level?: "error" | "warning" | "info";
   scope?: string;
   allowProcessClose?: boolean;
@@ -30,14 +32,7 @@ function inferLocalizationScope(message: string): string | undefined {
 // Keep feature state mounted across tab changes, including unfinished verifier inputs.
 export function useWorkbench(privacyMode = false) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  type Notice = {
-    source: string;
-    message: string;
-    level: "error" | "warning" | "info";
-    persist?: boolean;
-    allowProcessClose?: boolean;
-  };
-  const [notices, setNotices] = useState<Notice[]>([]);
+  const [notices, setNotices] = useState<WorkbenchNoticeItem[]>([]);
   const statusOwnerRef = useRef<{ source: string; message: string } | null>(null);
   const statusGeneration = useRef(0);
   const getStatusGeneration = () => statusGeneration.current;
@@ -52,7 +47,10 @@ export function useWorkbench(privacyMode = false) {
     const persist = Boolean(options?.persist);
     setNotices((previous) => {
       const others = previous.filter((notice) => notice.source !== effectiveSource);
-      return message ? [...others, { source: effectiveSource, message, level, persist, allowProcessClose: options?.allowProcessClose }] : others;
+      return message ? [...others, {
+        source: effectiveSource, message, level, persist, allowProcessClose: options?.allowProcessClose,
+        privacyMessage: options?.privacyMessage,
+      }] : others;
     });
     setStatusMessage(message);
   }, []);
@@ -87,6 +85,7 @@ export function useWorkbench(privacyMode = false) {
     refreshAuditLogs,
   });
   const localization = useLocalization({
+    scan: lifecycle.scan,
     compatibilityRevision: lifecycle.compatibility?.report?.revision,
     onStatus: (msg, options) => publishStatus("localization", msg, { scope: inferLocalizationScope(msg), ...options }),
     clearCloseFailure: (client, message) => clearOwnedStatus(`localization:${client}`, message),
