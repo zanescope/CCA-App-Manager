@@ -228,6 +228,8 @@ pub struct OperationCoordinator {
     pub(crate) manager_updates: crate::manager_update::UpdateTickets,
     code_cache: code_cache::CodeCache,
     antigravity_route_mirror: bool,
+    #[cfg(any(windows, test))]
+    unpackaged_claude_host: bool,
     antigravity_config: Option<PathBuf>,
     gateway_store: ::connections::vault::GatewayStore,
     antigravity_portal_warning: std::sync::OnceLock<Box<dyn Fn(&'static str) + Send + Sync>>,
@@ -263,6 +265,8 @@ impl OperationCoordinator {
             manager_updates: Default::default(),
             code_cache: Default::default(),
             antigravity_route_mirror: false,
+            #[cfg(any(windows, test))]
+            unpackaged_claude_host: false,
             antigravity_config: None,
             gateway_store: Default::default(),
             antigravity_portal_warning: Default::default(),

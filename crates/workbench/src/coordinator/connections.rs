@@ -179,6 +179,22 @@ fn gate_error(error: WorkbenchError) -> ConnectionError {
 }
 
 impl OperationCoordinator {
+    /// In-process Claude has no installation scan. Only its trusted native
+    /// entry point can supply this hint, after verifying the host identity.
+    #[cfg(any(windows, test))]
+    pub fn with_unpacked_claude_host(mut self) -> Self {
+        self.unpackaged_claude_host = true;
+        self
+    }
+
+    fn claude_packaged(&self, root: Option<&crate::path_guard::DetectedRoot>) -> Option<bool> {
+        #[cfg(any(windows, test))]
+        if self.unpackaged_claude_host && root.is_none() {
+            return Some(false);
+        }
+        root.map(|selected| selected.read_only)
+    }
+
     pub fn connection_binding(&self, client: Client) -> Result<String, WorkbenchError> {
         let app = match client {
             Client::ClaudeDesktop => "claude",
@@ -207,12 +223,15 @@ impl OperationCoordinator {
             Client::ClaudeCode => claude_code_home(),
             Client::ClaudeDesktop => {
                 let root = self.active_root("claude");
+                let packaged = self.claude_packaged(root.as_ref());
                 #[cfg(windows)]
-                let homes = if let Some(selected) = &root {
+                let homes = if packaged.is_some() {
                     let dirs = directories::BaseDirs::new().ok_or_else(|| {
                         WorkbenchError::precondition("无法定位 Claude 用户目录。")
                     })?;
-                    let family = if selected.read_only {
+                    let family = if let Some(selected) =
+                        root.as_ref().filter(|selected| selected.read_only)
+                    {
                         crate::store_family::claude_family(Some(&selected.path))?
                     } else {
                         None
@@ -223,7 +242,7 @@ impl OperationCoordinator {
                 };
                 #[cfg(not(windows))]
                 let homes = claude_desktop_homes()?;
-                desktop_home_for_installation(&homes, root.map(|r| r.read_only))?
+                desktop_home_for_installation(&homes, packaged)?
             }
             Client::Antigravity => self
                 .antigravity_config

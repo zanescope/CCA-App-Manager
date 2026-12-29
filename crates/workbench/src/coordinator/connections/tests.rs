@@ -120,6 +120,47 @@ fn active_copy_binds_receipts_and_protects_the_selected_plugin_directory() {
 }
 
 #[test]
+fn claude_native_portal_never_selects_or_shares_the_store_profile() {
+    let f = Fixture::new();
+    let dirs = windows_desktop_homes(
+        &f.dir.join("local"),
+        &f.dir.join("roaming"),
+        Some("Claude_example123456"),
+    );
+    let native = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(f.dir.join("state")),
+        PathGuard::new(),
+        AuditStore::open(f.dir.join("native-audit.jsonl")),
+        "fixture",
+    )
+    .with_unpacked_claude_host();
+    let bound = native.claude_packaged(native.active_root("claude").as_ref());
+    assert_eq!(bound, Some(false));
+    assert_eq!(f.coordinator.claude_packaged(None), None);
+    fs::create_dir_all(&dirs[1]).unwrap();
+    assert_eq!(
+        desktop_home_for_installation(&dirs, bound)
+            .unwrap()
+            .as_ref(),
+        Some(&dirs[0])
+    );
+    assert!(!dirs[0].exists());
+    fs::create_dir_all(&dirs[0]).unwrap();
+    assert_eq!(
+        desktop_home_for_installation(&dirs, bound)
+            .unwrap()
+            .as_ref(),
+        Some(&dirs[0])
+    );
+    assert_eq!(
+        desktop_home_for_installation(&dirs, None).unwrap_err().code,
+        ErrorCode::ManualReviewRequired
+    );
+    fs::create_dir_all(&dirs[2]).unwrap();
+    assert!(desktop_home_for_installation(&dirs, bound).is_err());
+}
+
+#[test]
 fn claude_packaged_and_normal_configuration_are_resolved_separately() {
     let f = Fixture::new();
     let dirs = windows_desktop_homes(

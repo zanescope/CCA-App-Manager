@@ -18,7 +18,7 @@ serde_json.workspace = true
 zeroize = "1"
 tokio = { workspace = true, features = ["net", "io-util"] }
 url.workspace = true
-windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Storage_Packaging_Appx"] }
 
 [build-dependencies]
 serde.workspace = true

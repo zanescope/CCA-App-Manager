@@ -441,6 +441,13 @@ fn validation_slots<'a>(
     (proof, pending)
 }
 
+fn unpackaged_claude(exe: &std::path::Path, status: u32) -> bool {
+    status == windows_sys::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE
+        && exe
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Claude.exe"))
+}
+
 fn run(cmd: Command) -> Option<Value> {
     let (flavor, account): (BuildFlavor, Account) =
         serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/policy.json"))).ok()?;
@@ -479,6 +486,19 @@ fn run(cmd: Command) -> Option<Value> {
         flavor.flavor_id.clone(),
     )
     .with_antigravity_route_mirror(portal.clients.antigravity);
+    let state = if matches!(client, PortalClient::Claude) {
+        use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+        let mut size = 0;
+        // A size-only query distinguishes an unpackaged host from a packaged
+        // process or a failed lookup. Never infer a profile from IPC input.
+        let status = unsafe { GetCurrentPackageFullName(&mut size, std::ptr::null_mut()) };
+        if !unpackaged_claude(&std::env::current_exe().ok()?, status) {
+            return None;
+        }
+        state.with_unpacked_claude_host()
+    } else {
+        state
+    };
     let endpoint = account.balance.as_ref().map(|b| b.endpoint.url.as_str());
     let approved = endpoint.or_else(|| account.validation.as_ref().map(|v| v.url.as_str()));
     let base = approved.and_then(|url| url::Url::parse(url).ok());
@@ -1029,6 +1049,21 @@ fn same_origin(base: &url::Url, endpoint: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_host_binding_requires_an_unpacked_claude_executable() {
+        use std::path::Path;
+        use windows_sys::Win32::Foundation::{
+            APPMODEL_ERROR_NO_PACKAGE, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+        };
+        let exe = Path::new("C:/portable/app/Claude.exe");
+        assert!(super::unpackaged_claude(exe, APPMODEL_ERROR_NO_PACKAGE));
+        assert!(!super::unpackaged_claude(exe, ERROR_INSUFFICIENT_BUFFER));
+        assert!(!super::unpackaged_claude(exe, ERROR_ACCESS_DENIED));
+        assert!(!super::unpackaged_claude(
+            Path::new("C:/other.exe"),
+            APPMODEL_ERROR_NO_PACKAGE
+        ));
+    }
     use super::*;
 
     #[derive(Default)]
