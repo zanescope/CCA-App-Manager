@@ -150,6 +150,19 @@ pub struct UninstallExecutionReport {
     pub removed_path_entries: Vec<PathBuf>,
 }
 
+/// Previous v1 plans omitted an empty tx directory. In that case the
+/// reviewed paths alone cannot identify the inventory rules. Keep this
+/// discriminator inside the extensible plan, off the wire and outside the
+/// closed journal envelope. Older readers can still decode the flat plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedPlan {
+    #[serde(flatten)]
+    plan: UninstallPlan,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    archive_inventory: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UninstallTxJournal {
@@ -162,7 +175,7 @@ struct UninstallTxJournal {
     artifact_sha256: String,
     plan_digest: String,
     selection: UninstallSelection,
-    original_plan: UninstallPlan,
+    original_plan: RecordedPlan,
     items_to_delete: Vec<PathBuf>,
     preserved_user_data: Vec<PathBuf>,
     owned_path_entries: Vec<OwnedPathEntry>,
@@ -225,7 +238,7 @@ impl UninstallTxJournal {
         if journal.schema_version != 1
             || (wrapped && !pending)
             || (pending
-                && (journal.original_plan.install_method != InstallerKind::NativeInstaller
+                && (journal.original_plan.plan.install_method != InstallerKind::NativeInstaller
                     || journal.files_deleted
                     || journal.path_cleaned
                     || journal.audit_committed
@@ -258,7 +271,7 @@ impl UninstallTxJournal {
     // The journal contains redundant execution fields, including a raw list
     // of recursive removals. Never treat those fields as independent authority.
     fn validate_replay(&self, shared: &SharedStateRoot, root: &Path) -> Result<()> {
-        let plan = &self.original_plan;
+        let plan = &self.original_plan.plan;
         let invalid = || {
             InstallerError::ManualReviewRequired(
                 "卸载恢复记录与原预览或当前安装登记不一致，已中止操作并保留恢复记录。".into(),
@@ -372,7 +385,7 @@ pub(crate) fn has_unfinished_uninstall_tx(
     if jrn.is_fully_completed() {
         // A completed native receipt may still own its registration if the
         // process stopped between the post-hook checkpoint and unregistering.
-        if jrn.original_plan.install_method == InstallerKind::NativeInstaller {
+        if jrn.original_plan.plan.install_method == InstallerKind::NativeInstaller {
             let parent = state_dir.parent().ok_or_else(|| {
                 InstallerError::UnsafePath("无法核对原生卸载的共享状态目录。".into())
             })?;
@@ -403,12 +416,12 @@ pub fn inspect_pending_uninstall_plan(
     let (jrn, _) = UninstallTxJournal::decode(&fs::read(tx_engine::checked_path(&marker)?)?)?;
     jrn.validate_replay(shared, install_root)?;
     if jrn.is_fully_completed()
-        && (jrn.original_plan.install_method != InstallerKind::NativeInstaller
+        && (jrn.original_plan.plan.install_method != InstallerKind::NativeInstaller
             || get_managed_install(shared, &jrn.install_id)?.is_none())
     {
         return Ok(None);
     }
-    let mut plan = jrn.original_plan;
+    let mut plan = jrn.original_plan.plan;
     plan.files_already_deleted = jrn.files_deleted;
     Ok(Some((plan, jrn.selection)))
 }
@@ -664,7 +677,7 @@ fn current_uninstall_plan(
     selection: &UninstallSelection,
     cache_paths: &[PathBuf],
     user_data_paths: &[PathBuf],
-    native_replay: Option<&UninstallPlan>,
+    native_replay: Option<&RecordedPlan>,
 ) -> Result<UninstallPlan> {
     let mut items = Vec::new();
 
@@ -722,14 +735,15 @@ fn current_uninstall_plan(
     let (_, state_dir) = shared.install_dir_for(&record.install_root)?;
     let [backups, archive, provenance] = l2_targets(shared, &state_dir);
     let hot = shared.tx_dir_for(&state_dir);
-    // Only an already validated, interrupted native handoff naming tx can
-    // predate the archive layout. Rebuild its original inventory from disk
-    // so the normal digest and size checks still cover every reviewed path.
+    // Replay only the layout reviewed before launching the native wizard.
+    // Journals written during the transition may already name archive files.
     let mut targets = vec![backups];
-    if native_replay.is_some_and(|plan| {
-        plan.items
-            .iter()
-            .any(|item| item.tier == UninstallTier::L2ToolState && item.path == hot)
+    if native_replay.is_some_and(|recorded| {
+        !recorded.archive_inventory
+            && !recorded.plan.items.iter().any(|item| {
+                item.tier == UninstallTier::L2ToolState
+                    && (item.path == archive.0 || item.path == provenance.0)
+            })
     }) {
         let hot = tx_engine::checked_path(&hot)?;
         if hot.is_dir() && fs::read_dir(&hot)?.next().transpose()?.is_some() {
@@ -863,7 +877,7 @@ fn finalize_uninstall_tx(
             if !path.try_exists()? {
                 continue;
             }
-            if is_file_target(&jrn.original_plan, path) {
+            if is_file_target(&jrn.original_plan.plan, path) {
                 retry_transient_fs(|| fs::remove_file(path))?;
             } else {
                 tx_engine::remove_tree_no_links(path).map_err(tree_error)?;
@@ -1018,7 +1032,14 @@ fn native_handoff_rechecks_the_original_l2_layout_without_expanding_it() {
         }
     }
 
-    for (legacy, remove) in [(false, true), (true, true), (true, false)] {
+    for (legacy, remove, has_hot) in [
+        (false, true, true),
+        (true, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+    ] {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -1053,9 +1074,11 @@ fn native_handoff_rechecks_the_original_l2_layout_without_expanding_it() {
         let (_, state) = shared.install_dir_for(&record.install_root).unwrap();
         let hot = shared.tx_dir_for(&state);
         fs::create_dir_all(&hot).unwrap();
-        fs::write(hot.join("prior"), b"old").unwrap();
+        if has_hot {
+            fs::write(hot.join("prior"), b"old").unwrap();
+        }
         let mut plan = preview();
-        if legacy {
+        if legacy && has_hot {
             // 46fd782 included the nonempty tx directory even when L2 was unchecked.
             plan.items.push(UninstallPlanItem {
                 tier: UninstallTier::L2ToolState,
@@ -1080,7 +1103,10 @@ fn native_handoff_rechecks_the_original_l2_layout_without_expanding_it() {
             plan_digest: plan.plan_digest.clone(),
             selection: selection.clone(),
             items_to_delete: removal_paths(&plan),
-            original_plan: plan,
+            original_plan: RecordedPlan {
+                plan,
+                archive_inventory: !legacy,
+            },
             preserved_user_data: vec![],
             owned_path_entries: vec![],
             native_handoff: Some(sha256_hex(&serde_json::to_vec(&record).unwrap())),
@@ -1093,6 +1119,14 @@ fn native_handoff_rechecks_the_original_l2_layout_without_expanding_it() {
         };
         let marker = state.join("uninstall-tx.json");
         journal.persist_pending(&marker).unwrap();
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        let flat = &decoded["pendingNativeUninstall"]["originalPlan"];
+        assert_eq!(flat.get("archiveInventory").is_some(), !legacy);
+        assert_eq!(
+            serde_json::from_value::<UninstallPlan>(flat.clone()).unwrap(),
+            journal.original_plan.plan
+        );
         let archive = state.join("tx-archive");
         fs::create_dir_all(&archive).unwrap();
         fs::write(archive.join("history"), b"settled").unwrap();
@@ -1112,14 +1146,14 @@ fn native_handoff_rechecks_the_original_l2_layout_without_expanding_it() {
             )
         };
         if legacy {
-            if remove {
+            if remove && has_hot {
                 fs::write(hot.join("prior"), b"changed length").unwrap();
                 assert!(resume(&reviewed).is_err());
                 assert!(marker.is_file() && hot.is_dir());
             }
             resume(&preview()).unwrap();
             assert!(!marker.exists());
-            assert_eq!(hot.exists(), !remove);
+            assert_eq!(hot.exists(), !remove || !has_hot);
         } else {
             // A new handoff must not accept a changed L2 inventory.
             assert!(resume(&reviewed).is_err());
@@ -1368,7 +1402,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
             }
             existing.validate_replay(shared, lock.install_root())?;
             if existing.is_fully_completed() {
-                if existing.original_plan.install_method == InstallerKind::NativeInstaller
+                if existing.original_plan.plan.install_method == InstallerKind::NativeInstaller
                     && (!plan.resuming_interrupted_tx
                         || !plan.files_already_deleted
                         || plan.plan_digest != existing.plan_digest
@@ -1399,7 +1433,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
                 "当前提交的卸载计划与尚未完成的历史卸载事务范围不一致（可能存在 L4 或清理层级差异），已拒绝继续；请按原中断计划重新预览并确认恢复。".into(),
             ));
             }
-            if existing.original_plan.install_method == InstallerKind::NativeInstaller
+            if existing.original_plan.plan.install_method == InstallerKind::NativeInstaller
                 && (!existing.files_deleted || !existing.path_cleaned)
             {
                 // Inspection stays read-only. Upgrade an already persisted
@@ -1451,6 +1485,7 @@ pub fn execute_uninstall_plan_with_shared_hook(
                     let paths = |tier| {
                         existing
                             .original_plan
+                            .plan
                             .items
                             .iter()
                             .filter(|item| item.tier == tier)
@@ -1473,10 +1508,13 @@ pub fn execute_uninstall_plan_with_shared_hook(
                 if let Some(guard) = pre_delete_guard {
                     guard()?;
                 }
-                verify_app_body(&existing.original_plan)?;
-                verify_cli_binary(&existing.original_plan)?;
+                verify_app_body(&existing.original_plan.plan)?;
+                verify_cli_binary(&existing.original_plan.plan)?;
             }
             if existing.native_handoff.take().is_some() {
+                // Only the wizard needs to re-enumerate the preview. Keep
+                // the post-wizard flat v1 journal exactly as originally stored.
+                existing.original_plan.archive_inventory = false;
                 write_atomic_json(&marker, &existing, &format!("uninst-{}", existing.tx_id))?;
             }
             return finalize_uninstall_tx(
@@ -1585,7 +1623,10 @@ pub fn execute_uninstall_plan_with_shared_hook(
             artifact_sha256: record.artifact_sha256.clone(),
             plan_digest: fresh_plan.plan_digest.clone(),
             selection: selection.clone(),
-            original_plan: fresh_plan.clone(),
+            original_plan: RecordedPlan {
+                plan: fresh_plan.clone(),
+                archive_inventory: native.is_some(),
+            },
             items_to_delete,
             preserved_user_data: fresh_plan.preserved_user_data,
             owned_path_entries: record.owned_path_entries,
