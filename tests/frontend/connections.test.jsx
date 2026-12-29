@@ -200,6 +200,57 @@ test.each([
   expect(ipc.verifyConnectionPreview).toHaveBeenCalledOnce();
 });
 
+test.each([
+  ["http://localhost:11434/v1", "local"],
+  ["http://LOCALHOST:11434/CaseSensitive", "localhost"],
+])("typing the first local URL %s after a placeholder key preserves the draft", async (url, key) => {
+  await render();
+  await input("connection-api-key", key);
+  for (let i = 1; i <= url.length; i++) {
+    const prefix = url.slice(0, i);
+    await input("connection-url", prefix);
+    expect(byId("connection-url").value).toBe(prefix);
+    expect(byId("connection-api-key").value).toBe(key);
+  }
+  await input("connection-model", "demo");
+  await click("保存配置");
+  expect(ipc.stageConnectionProvider).toHaveBeenCalledWith("codex", expect.objectContaining({
+    baseUrl: url, apiKey: key,
+  }));
+});
+
+test.each(["http://local", "http://localhost:", "http://LOCALHOST:11434/v1"])(
+  "editing a loopback authority with a placeholder keeps %s in the input",
+  async url => {
+    await render();
+    await input("connection-url", "http://localhost");
+    await input("connection-api-key", "local");
+    await input("connection-url", url);
+    expect(byId("connection-url").value).toBe(url);
+    expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["http://localhost/v1/local", "http://localhost/%6cocal", "https://local.example", "http://local@localhost"])(
+  "the loopback placeholder exception never exempts a path, public host or userinfo in %s",
+  async url => {
+    await render();
+    await input("connection-api-key", "local");
+    await input("connection-url", url);
+    expect(byId("connection-url").value).toBe("");
+    expect(byId("connection-api-key").value).toBe("");
+    expect(ipc.stageConnectionProvider).not.toHaveBeenCalled();
+  },
+);
+
+test("a bound key cannot follow another loopback port", async () => {
+  await render();
+  await input("connection-url", "http://localhost:8080");
+  await input("connection-api-key", "local");
+  await input("connection-url", "http://localhost:8081");
+  expect(byId("connection-api-key").value).toBe("");
+});
+
 test("manual local entry rejects non-literal hosts, malformed ports and credentials in the path", async () => {
   await render();
   for (const host of ["127.1", "127.0.0.2", "2130706433", "[::ffff:127.0.0.1]", "[::1", "localhost:0", "localhost:", "localhost:65536", "localhost:1/v1/local", "a.localhost", "192.168.0.1"]) {

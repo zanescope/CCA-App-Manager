@@ -168,7 +168,7 @@ function Workbench() {
         canConfigureCodexSidebar={
           portal.codexInProcessSidebar &&
           lifecycle.scan?.os === "windows" &&
-          lifecycle.scan.arch === "x86_64"
+          (lifecycle.scan.arch === "x86_64" || lifecycle.scan.arch === "aarch64")
         }
         onConfigureCodexSidebar={() => navigateToClient(null)}
         onConfigureClient={(target) => {

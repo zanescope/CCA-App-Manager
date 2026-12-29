@@ -17,7 +17,7 @@ pub fn loopback_http(raw: &str) -> Option<Url> {
     {
         return None;
     }
-    let authority = rest.split('/').next()?;
+    let authority = rest.split('/').next()?.to_ascii_lowercase();
     let suffix = ["127.0.0.1", "[::1]", "localhost"]
         .into_iter()
         .find_map(|host| authority.strip_prefix(host))?;
@@ -144,6 +144,24 @@ pub fn openai_gateway(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_host_is_ascii_case_insensitive_without_rewriting_paths() {
+        assert_eq!(
+            loopback_http("HTTP://LOCALhost:11434/CaseSensitive")
+                .unwrap()
+                .as_str(),
+            "http://localhost:11434/CaseSensitive"
+        );
+        for host in [
+            "LOCALHOST.",
+            "LOCALHOST.:80",
+            "app.LOCALHOST",
+            "LOCALHOST@127.0.0.1",
+        ] {
+            assert!(loopback_http(&format!("http://{host}/v1")).is_none());
+        }
+    }
 
     #[test]
     fn only_literal_loopback_and_decimal_effective_ports_round_trip() {

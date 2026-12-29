@@ -42,13 +42,23 @@ export function balanceOrigin(value: string): string | null {
 
 const loopbackNames = ["127.0.0.1", "[::1]", "localhost"];
 
-function loopbackAuthority(authority: string, editing: boolean): boolean {
+function loopbackAuthority(raw: string, editing: boolean): boolean {
+  const authority = raw.toLowerCase();
   return loopbackNames.some((host) => {
     if (authority === host || (editing && host.startsWith(authority))) return true;
     if (!authority.startsWith(host + ":")) return false;
     const port = authority.slice(host.length + 1);
     return (editing && port === "") || (/^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535);
   });
+}
+
+/** Accept prefixes during editing only. Submission still requires routeOrigin. */
+export function loopbackDraft(value: string): boolean {
+  const raw = value.trim().toLowerCase();
+  if ("http://".startsWith(raw)) return true;
+  if (!raw.startsWith("http://")) return false;
+  const rest = raw.slice(7);
+  return loopbackAuthority(rest.split("/")[0], !rest.includes("/"));
 }
 
 /** Inspect the literal host before URL turns e.g. 127.1 into 127.0.0.1. */
@@ -85,9 +95,13 @@ export function publicFieldContainsKey(field: keyof RouteFields, value: string, 
   if (!secret) return false;
   // Only the three fixed loopback authorities can collide with a placeholder.
   // Public hosts still require the full credential check.
-  const candidate = field === "baseUrl" && isLocalGateway(value)
-    ? value.trim().replace(/^http:\/\/[^/]+/i, "")
-    : value;
+  let candidate = value;
+  if (field === "baseUrl") {
+    const raw = value.trim();
+    const lower = raw.toLowerCase();
+    if ("https://".startsWith(lower) || "http://".startsWith(lower)) return false;
+    if (loopbackDraft(raw)) candidate = raw.replace(/^http:\/\/[^/]*/i, "");
+  }
   if (candidate.trim() === secret || (secret.length >= 4 && candidate.includes(secret))) return true;
   if (field !== "baseUrl") return false;
   try {
@@ -115,13 +129,9 @@ export function unsafePublicField(field: keyof RouteFields, value: string, key: 
   if (field !== "baseUrl" || !value) return false;
   const raw = value.trim();
   const url = raw.toLowerCase();
-  if ("https://".startsWith(url) || "http://".startsWith(url)) return false;
+  if ("https://".startsWith(url)) return false;
   if (/[?#\\\s]/.test(url)) return true;
-  if (url.startsWith("http://")) {
-    const rest = raw.slice(7);
-    return !loopbackAuthority(rest.split("/")[0], !rest.includes("/"));
-  }
-  if (!url.startsWith("https://")) return true;
+  if (!url.startsWith("https://")) return !loopbackDraft(raw);
   const authority = url.slice(8).split("/")[0];
   return authority.includes("@") || (!authority.startsWith("[") && /:\D/.test(authority));
 }

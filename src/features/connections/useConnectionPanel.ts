@@ -10,7 +10,7 @@ import {
 } from "./clientIdentity";
 import type { ConnectionNotice, SwitchImport } from "./PendingImportBanner";
 import {
-  balanceOrigin, isLocalGateway, publicFieldContainsKey, routeOrigin,
+  balanceOrigin, isLocalGateway, loopbackDraft, publicFieldContainsKey, routeOrigin,
   sameRoute, sameRouteOrigin, unsafePublicField,
 } from "./routeValidation";
 import { watchBalanceVisibility } from "./balanceVisibility";
@@ -260,7 +260,9 @@ export function useConnectionPanel({
   const busyKey = `ConnectionSwitch:${client}`;
   const switchAction = useBusyAction(busyKey);
 
+  const enteringLocalAddress = useRef(false);
   const clearKey = useCallback(() => {
+    enteringLocalAddress.current = false;
     clearPassword();
     setHasKey(false);
   }, [clearPassword]);
@@ -566,7 +568,15 @@ export function useConnectionPanel({
       return;
     }
     const unsafe = unsafePublicField(field, value, password.current?.value || "");
-    edit(field === "baseUrl" && (unsafe || !sameRouteOrigin(activeRoute.baseUrl, value)));
+    if (field === "baseUrl") {
+      // A local placeholder entered before its first URL has no bound origin yet.
+      // Never carry a saved key or an already bound credential across ports.
+      const composing = enteringLocalAddress.current && value.startsWith(activeRoute.baseUrl) && loopbackDraft(value);
+      enteringLocalAddress.current = composing && !value.slice(7).includes("/");
+      edit(unsafe || (!composing && !sameRouteOrigin(activeRoute.baseUrl, value)));
+    } else {
+      edit();
+    }
     setRoute({ ...activeRoute, [field]: unsafe ? "" : value });
     setRouteSourcePreset(preset?.id ?? null);
     if (unsafe) {
@@ -600,6 +610,7 @@ export function useConnectionPanel({
   function enteredKey() {
     edit();
     const key = password.current?.value.trim() ?? "";
+    enteringLocalAddress.current = !activeRoute.baseUrl && (key === "local" || key === "localhost");
     if (
       key.length >= 8 &&
       (profileName.includes(key) || (Object.keys(activeRoute) as (keyof RouteFields)[]).some(

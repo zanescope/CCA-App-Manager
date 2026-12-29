@@ -1307,7 +1307,7 @@ const windowsCodexScan = {
   claude: { notes: [] }, antigravity: { notes: [] },
 };
 
-test("the Windows Codex portal goes to the integrated config plugin without starting installation", async () => {
+test.each(["x86_64", "aarch64"])("the Windows %s Codex portal goes to the integrated config plugin without starting installation", async arch => {
   const base = useWorkbench.getMockImplementation()();
   const installPlugin = vi.fn().mockResolvedValue(true);
   const removePlugin = vi.fn().mockResolvedValue(true);
@@ -1327,7 +1327,7 @@ test("the Windows Codex portal goes to the integrated config plugin without star
   await openPortal();
   expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
 
-  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: windowsCodexScan } });
+  useWorkbench.mockReturnValue({ ...workbench, lifecycle: { ...workbench.lifecycle, scan: { ...windowsCodexScan, arch } } });
   await render();
   expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("Codex 原侧栏");
   expect(element.textContent).toContain("完成后可关闭管理器");
@@ -1394,6 +1394,7 @@ test("a Codex static export keeps its chosen package when the Windows scan arriv
 
 test.each([
   ["linux", "x86_64", true],
+  ["windows", "i686", true],
   ["windows", "aarch64", true],
   ["windows", "x86_64", false],
 ])("the Codex portal keeps its package flow on %s/%s with native opt-in %s", async (os, arch, codexInProcessSidebar) => {
@@ -1403,6 +1404,10 @@ test.each([
   ipc.getClientPortalStatus.mockResolvedValue({ mode: "official" });
   await render();
   await openPortal();
+  if (os === "windows" && arch === "aarch64" && codexInProcessSidebar) {
+    expect(button("前往设置 Codex 原侧栏")).toBeTruthy();
+    await chooseSelect("#portal-presentation", "");
+  }
   expect(element.querySelector("#portal-presentation").textContent.trim()).toBe("静态快捷入口");
   expect(button("前往设置 Codex 原侧栏")).toBeUndefined();
   expect(button("保存入口安装包")).toBeTruthy();
