@@ -2,11 +2,37 @@
 
 [架构设计](../ARCHITECTURE.md) · [路线图与验收标准](../roadmap.md) · [客户端快捷入口](client-portal.md)
 
-M3A 的 [connections 引擎](../../crates/engines/connections) 覆盖 Codex Desktop / CLI、Claude Code 和 Claude Desktop。Tab 3 经 Tauri 调用工作台，工作台解析配置根、检查进程，并将编译进当前发行版的端点策略交给引擎执行。
+CCA-App-Manager 在「配置接口」（Tab 3）管理四个连接目标。Codex Desktop 与 CLI 共用一套配置，Claude Desktop 与 Claude Code 分开处理，Antigravity App 支持 OpenAI 兼容协议和 GenAI。预览、保存、确认与恢复由工作台调用 [connections 引擎](../../crates/engines/connections)。本页的验收日期和提交记录限定当次测试范围。
+
+## 本机 HTTP 网关的四道检查
+
+1. **入口**　仅当构建允许 `allowCustomEndpoints` 时，用户才能从 Tab 3 手动输入本机 HTTP 地址。预设、深链、CC Switch 兼容导入和本机公开配置同步仍按公网 HTTPS 校验。外部请求即便指向已保存的线路，也不能借此启用本机 HTTP。
+2. **地址**　先检查原始主机，再交给 URL 解析器。仅接受 `localhost`、`127.0.0.1`、`[::1]`，协议和 `localhost` 忽略大小写。省略端口等同于 `80`，显式端口为十进制 `1` 到 `65535`。拒绝带尾点的 `localhost.`、子域、变形 IP、局域网地址、用户信息、查询串和片段。`http://local`、`http://localhost:` 可以作为输入过程中的临时值，提交时必须补全。先填写 `local` 或 `localhost` 占位密钥也能逐字输入地址。路径里的密钥及其编码形式仍会被拦截。
+3. **档案**　按已选档案 ID 取出密钥。新旧地址的协议、主机和有效端口均相同时，改路径可免重输，例如从 `http://LOCALHOST:80/v1` 改为 `http://localhost/proxy/v1`。换协议、换主机或换端口须重新输入密钥，`localhost` 和 `127.0.0.1` 属于不同来源。核验绑定当前档案版本与协议。
+4. **请求**　本机请求绕过系统代理，只连接核准的回环地址。`localhost` 解析时过滤 macOS 的 `fe80::1%lo0`，其余非回环结果会使检查失败。主动核验允许同源重定向，例如同一接口补尾斜杠的 `307`。跨源跳转会被拦截。本机线路不执行后台端口探测或余额轮询，用户可主动核验和读取模型列表。
+
+实现见[输入检查](../../src/features/connections/routeValidation.ts)、[字面地址规则](../../crates/foundation/endpoint-policy/src/lib.rs)、[已保存档案](../../crates/engines/connections/src/switch/provider_library.rs)与[传输层](../../crates/foundation/http-transport/src/lib.rs)。
+
+## Antigravity 的官方与网关线路
+
+`Official ⇄ Provider` 只有一组受管档案和凭据。`ProviderLibrary` 保存可选档案，`current.json` 登记已提交槽位及其恢复依据。端内可以切换实际线路。工作台读取状态时会核对门户指针和凭据，避免仅凭旧收据或 `gateway.enabled` 推断正在使用的线路。
+
+| 使用方式 | 生效位置 | 如何切回官方 |
+| --- | --- | --- |
+| Windows 已装进程内门户且使用系统凭据库 | `flavors/<hash>/antigravity-portal-route.json` 只记录线路、规范化地址、`wireProtocol`、模型、凭据引用和代次等非机密信息。受管 `config.json` 不留明文 `gateway.apiKey`。 | 门户经确认后重启语言服务，成功后更新线路指针。切回官方后可以保留受保护的待用网关。 |
+| 未使用受保护门户的原生模式，包括 macOS 与 Linux | 宿主从 `~/.gemini/config/config.json` 的 `gateway` 读取 `enabled`、`url`、`wireProtocol` 和 `apiKey`。启用第三方线路时这里会有明文密钥。 | 恢复受管字段并使用 Google 官方登录。保留用户另加的插件和无关配置。 |
+
+网关地址、`openai` 或 `genai` 协议及密钥绑定到同一代。先写受保护凭据并回读核实，再发布路由指针。发行配置目录按 `flavor_id` 原始字节派生。Windows 冷启动时，主进程验证 `portal-<sha256>.node` 后同步调用 `readCredential`，通过 `CredReadW` 读取匹配的密钥，把线路交给语言服务的 `AGY_LLM_GATEWAY_*` 环境变量。选中网关但凭据缺失或代次失配时，使用本机阻断地址 `http://127.0.0.1:0`，该线路的请求不会发往原网关或官方服务。用户可在主窗口重新配置或切回官方。
+
+单独移除门户和完整还原都会在修改 `app.asar` 前检查路由指针、凭据和原生配置。无法识别的外部网关改动会阻止提交。若从官方热切回网关后原生配置仍为 `enabled: false`，只有已验证的受管线路才能在退回原生模式时恢复 `enabled: true`，写回同代密钥并更新受管收据。提交阶段会复核指针，现场变化时停止覆盖。
+
+接管用户手写的外部网关前，引擎将含非空密钥且不属于已提交受管配置的网关备份到独立凭据槽，回读确认并去重保留最近五条。`preserved_external_gateways` 仅供原生恢复核查。切回官方不会自动打开旧外部网关。
+
+相关实现见[线路发布](../../crates/workbench/src/coordinator/antigravity_portal.rs)、[移除前核对](../../crates/workbench/src/coordinator/connections/gateway.rs)、[外部网关保全](../../crates/engines/connections/src/switch/provider_library/portal_key.rs)和[还原回归](../../src-tauri/tests/antigravity_restore_projection.rs)。
 
 ## 首个切片的事务与恢复
 
-预览返回槽位方向、目标主机、受影响的文件与字段、是否同步历史，以及绑定本次配置和历史的确认摘要。提交前在跨进程配置锁内重读。目标为第三方时，预览、确认和已提交事务的恢复均按调用方提供的端点策略核验 HTTPS 主机。返回官方时直接使用官方槽位。
+预览列出目标槽位、主机、文件、受管字段与历史同步范围。确认摘要绑定本次配置和历史。提交前在跨进程配置锁内重读。第三方线路的预览、确认与恢复都要通过当前端点策略。官方槽位始终保留，进程占用或受管字段冲突仍需处理。
 
 每个客户端、配置根分别保存槽位身份。第三方密钥与配置快照默认保存在 Windows Credential Manager、macOS Keychain 或 Linux Secret Service。Linux 还支持经用户明确启用的本机加密凭据库。公开 WAL 只登记槽位指针、摘要与恢复标识。提交决定前中断可以回滚，提交决定持久化后，恢复入口按锁内的同一份意图补齐客户端写入，再完成审计和暂存清理。现场文件出现第三种内容时暂停恢复，保留外部改动。
 
@@ -20,9 +46,15 @@ Linux 通过当前用户的 D-Bus 会话访问凭据库。新条目写入已解�
 
 启用本机库不会复制或删除原钥匙串记录。启用标记损坏、已有记录缺失标记、权限不符、链接或解密失败都会停止访问，保留文件供恢复。不要通过删除单个密钥或标记文件尝试换库。见[本机库](../../crates/engines/connections/src/vault/local.rs)与[私有存储](../../crates/foundation/tx-engine/src/private_store.rs)。
 
-Codex 切出时保存官方凭据。API 使用独立提供商的 Bearer 凭据。切回时保留客户端已刷新的官方 OAuth，官方文件缺失时从受保护快照恢复。历史处理同时识别配置根与 `sqlite/` 下的 `state_5.sqlite`，使用 SQLite Backup API 保存本次所需备份，按会话身份修改 `threads.model_provider` 和活动、归档 JSONL 首行的提供商字段。已存在的其他提供商历史保留原归属，API 期间新建的本槽位会话随回切转入官方。完成后删除事务临时数据库副本。若客户端在管理器中断后重新运行，恢复时也会核对晚到的会话、移到归档目录的原会话及刷新的官方凭据。
+Codex 首次切出时保存官方凭据。返回官方时优先保留客户端已刷新的 OAuth，原文件缺失时才从受保护快照恢复。跨会话切回官方、端内改密钥或改模型只处理受管字段，保留用户后增的 TOML 注释、MCP、插件和其他配置。中断恢复所用的整文件预像仅对应本次事务。
 
-API 激活期间，客户端从自身配置格式规定的字段读取第三方凭据。回官方时移除本工具写入的活跃明文密钥。Claude Desktop 使用独立的 `Claude-3p` 配置库，已由客户端原生加密的自有条目可保留为停用状态。工作台检查本机管理策略，以及 Windows 当前与历史数据目录；出现多个可能的配置根时提示核对。参见 [Claude Desktop 配置来源](https://claude.com/docs/third-party/claude-desktop/configuration-format) 和 [数据与凭据存储](https://claude.com/docs/third-party/claude-desktop/data-storage)。
+同步 Codex 历史时，[数据库选择器](../../crates/engines/connections/src/history/database.rs)同时扫描 `$CODEX_HOME` 与 `sqlite/` 子目录，按数字选取 `state_*.sqlite` 的最高代次。代次为无前导零的正十进制 `u64`。两处同代时都处理，最高代文件损坏时停止。旧收据仍按记录的相对位置核对。用 SQLite Backup API 保存本次所需备份，按会话身份同步 `threads.model_provider` 和活动、归档 JSONL 首行。保留第三方已有历史的原归属和新增对话正文。
+
+[批量同步](../../crates/engines/connections/src/switch/codex_live/batch.rs)在配置根锁内先登记 `history-sync.json`，再把计划和临时快照放入 `sync-work/<tx>/`。修改数据库或会话首行前持久化 `plan.json`。中断后按记录的阶段继续应用或回滚，完成后再清理暂存。只读检查脚本 [`--codex-sqlite`](../../scripts/check-uninstall-history.mjs)沿用最高代选择规则，未设置 `CODEX_HOME` 时使用用户主目录下的 `.codex`。
+
+Claude Desktop 在独立的 `Claude-3p/configLibrary` 管理网关条目。管理器按已选安装区分 Windows 商店包 `LocalCache` 和非打包目录。未选择副本且存在多个候选时要求核对。已验证的非打包桌面进程只访问自身的非打包配置。参见 [Claude Desktop 配置来源](https://claude.com/docs/third-party/claude-desktop/configuration-format) 和 [数据与凭据存储](https://claude.com/docs/third-party/claude-desktop/data-storage)。
+
+**删除档案**　四个目标在删除最后一条前都必须处于官方槽位。存在其他档案时，引擎可记录活动档案已脱离的代次 `detached_revision`，保留回切所需的受管字段依据，不借用同地址或同模型的其他密钥。受保护网关仍在使用该档案时，先切回官方或切到其他档案。官方状态下退订已删除的关联档案时，清除对应凭据、休眠记录和待处理草稿。Claude Desktop 同步移除受管 UUID 的配置文件与 `_meta.json` 索引项，保留其他条目。
 
 ## Codex 原侧栏运行中切换
 
@@ -51,7 +83,7 @@ Ubuntu WSLg 上以锁定版调试构建和真实 WebKit 窗口复验 Tab 3。取
 | 用户操作 | 桌面契约 |
 | --- | --- |
 | 保存配置 | 将配置保存到系统凭据库，保持客户端当前线路。保存成功后按返回的 `savedProfileId` 选中对应项，未生效的保存项在下拉列表中标为「待应用」。名称和地址相同的配置也按 ID 区分。 |
-| 应用配置 | Claude、Codex 和 Antigravity 共用此入口。新建或编辑线路时，填写接口地址、模型和密钥后可直接应用。同一地址可复用所选配置的密钥。管理器检查客户端进程并验证配置，在同一事务内保存并应用，成功后选中生效的记录。表单不完整或所选配置已生效且无修改时禁用按钮。 |
+| 应用配置 | Claude、Codex 和 Antigravity 共用此入口。新建或编辑线路时，填写接口地址、模型和密钥后可直接应用。同源改路径可复用所选档案的密钥，跨源须重新输入。管理器检查客户端进程并验证配置，在同一事务内保存并应用，成功后选中生效的记录。表单不完整或所选配置已生效且无修改时禁用按钮。 |
 | 无损还原 | 在「配置接口」右上角的「…」菜单中选择「无损还原」。确认后恢复客户端原有连接配置，保留已保存的网关配置。三端入口一致，未安装插件时仍可使用。 |
 | 查询余额 | 已配置实时余额的 Windows 发行版可以在官方订阅下查询已保存的同源网关账户。工作台优先使用所选保存项，插件默认使用保存列表中首个符合条件的账户。网关生效时查询实际生效版本，尚未应用的修改不会改变查询账户。 |
 | 预览变更 | `preview_connection_switch` 接受客户端和目标槽位。预览列出文件、动作、字段名称与是否同步历史。可显示的目标主机在隐私模式下隐藏。新密钥从密码框交给原生端后清空。 |
@@ -64,9 +96,13 @@ Linux 桌面路径无法核实时，确认和恢复命令支持附带一次性�
 
 如果管理器在默认配置下提交了服务商切换，随后在配置或历史同步中断，锁定版会拒绝继续写入已失去授权的服务商。用户仍能点「预览切回官方」，查看影响并单独确认。引擎保留原事务，在独立恢复日志中登记这次官方切换，只将官方目标写入客户端。确认后再次中断时，恢复入口按持久化的提交决定回退或收尾。完成后保留已刷新的官方登录和应随槽位迁回的会话，并将被取代的旧切换记入审计。若中断发生在第三方线路 A 换到 B 期间，引擎核对两侧已记录的受管字段，保留用户同时编辑的主题和其他独立设置。
 
-Claude Desktop 可用操作系统的安全存储对本地网关凭据重编码。回官方时，管理器保留停用条目的不透明凭据，并在系统凭据库中记录它的完整性证明。恢复第三方线路时会重验现场；凭据归属无法确认时，预览会列出 `inferenceGatewayApiKey` 字段，确认后写入所选线路的密钥。原值保存在受保护快照中，供下次回官方时还原。旧 V1 存档也能读取。新版本完成 Claude Desktop 回切后会写入带版本的槽位指针，旧引擎无法把依赖新完整性证明的休眠凭据当作已保存线路直接激活。[Claude Desktop 本地配置说明](https://claude.com/docs/third-party/claude-desktop/configuration-format)
+Claude Desktop 可用操作系统的安全存储对本地网关凭据重编码。回官方时，管理器保留停用条目的不透明凭据，并在系统凭据库中记录它的完整性证明。恢复第三方线路时会重验现场。凭据归属无法确认时，预览会列出 `inferenceGatewayApiKey` 字段，确认后写入所选线路的密钥。原值保存在受保护快照中，供下次回官方时还原。旧 V1 存档也能读取。新版本完成 Claude Desktop 回切后会写入带版本的槽位指针，旧引擎无法把依赖新完整性证明的休眠凭据当作已保存线路直接激活。[Claude Desktop 本地配置说明](https://claude.com/docs/third-party/claude-desktop/configuration-format)
 
-`CCA_FLAVOR_CONFIG` 接受 schema v2 配置。Tab 3 使用 `flavorId`、`allowCustomEndpoints`、`alwaysAllowOfficialSubscription`、`allowedEndpointHosts`、`defaultPresetId` 和 `presets`。预设包含 `id`、`name`、`baseUrl` 和 `model`，可指定线路分组 `group` 及 Sonnet、Opus、Haiku、Subagent 模型。锁定版允许的主机由显式主机与预设 HTTPS 主机合并后精确匹配；构建拒绝关闭官方入口。打包配置中的其他功能段保留给后续切片，这次 IPC 只返回接口配置的公开字段。
+Windows 上跨 Claude Desktop 官方与网关模式同步 Code 会话时，管理器按当前副本核对来源和目标的账号与组织。某一侧有非空会话桶时只列出该侧的非空候选。出现多个候选时，在「选择 Claude 会话同步范围」中分别指定来源和目标。唯一候选自动选定，选择不完整时不能确认。原生端用本次票据重查目录清单，目录变化后需重新预览。macOS 各模式保留各自的 Code 历史。详见[三端插件的日常操作](desktop-plugin-ux.md#日常操作)。
+
+`CCA_FLAVOR_CONFIG` 支持 `schemaVersion: 2`。Tab 3 使用 `flavorId`、`allowCustomEndpoints`、`alwaysAllowOfficialSubscription`、`allowedEndpointHosts`、`defaultPresetId` 和 `presets`。预设可指定分组、模型映射和协议。锁定配置按显式允许的主机与预设 HTTPS 主机精确匹配，构建时拒绝关闭官方入口。
+
+启用隐私模式后，连接核验窗口会遮蔽目标主机以及错误说明、同步提示中的敏感地址和本机路径。重定向被拒绝时保留状态码和处理原因。验证失败、临时断网与密钥被明确拒绝分别提示。
 
 正式回归入口包括 [Tab 3 组件测试](../../tests/frontend/connections.test.jsx)、[真实 Tauri 命令分派](../../src-tauri/tests/connections_ipc.rs)、[发行版构建测试](../../src-tauri/tests/build_flavor.rs)和[引擎恢复测试](../../crates/engines/connections/tests/switch.rs)。测试使用独立配置目录和合成凭据，核对预览、错误返回、审计记录与公开事务文件的可见内容。
 
@@ -82,7 +118,9 @@ Windows 定制构建工作台在 Claude Desktop、Codex 或 Antigravity 的网�
 
 ### 余额刷新与隐私
 
-工作台按当前配置 ID 请求余额。三端插件在客户端进程内通过原生模块查询，安装时固定模块路径与 SHA-256。面板不能传入网址、配置路径或密钥。旧版配置沿用保存列表的只读映射，无需重新保存。构建内的余额端点须与网关配置同源，查询前后均核验账户与隐私状态，从不使用官方登录凭据。
+工作台按当前配置 ID 请求余额。Windows 进程内插件通过已核验的原生模块查询已保存账户。面板不能指定任意网址、配置路径或其他档案的密钥。查询前后都要核对账户和隐私状态，服务商探针不使用官方登录凭据。
+
+受支持的余额接口按 `CNY` 或 `USD` 返回有限数值。零余额和透支均可显示，例如 `-¥5.20`、`-$5.20`。不会把美元按人民币阈值告警，也不做汇率换算。只有契约匹配且身份有效的结果才会更新金额。余额查询失败与密钥无效分别判定。详见[原侧栏的余额适配契约](client-portal.md#原侧栏的余额适配契约)。
 
 插件初始化时查询一次，前台展开的面板每 5 分钟刷新一次。重新打开面板或切回窗口会复用间隔内的结果，查询失败也计入间隔。手动刷新最短间隔 5 秒。插件只在当前进程保留成功金额，右侧显示「充值」，悬停可查看更新时间。只有查询结果仍匹配同一账户时才复用上次金额。无可用余额时显示「查余额 · 充值」。移动管理器不会影响已安装的插件。
 
@@ -139,15 +177,15 @@ Claude Desktop 处于官方模式时，官方或本地登录路径、官方首�
 
 ### 在插件中配置或更换密钥
 
-Windows x64 定制插件由安装程序写入与发行版策略匹配的原生模块，按 SHA-256 命名。旧版插件需要更新一次。运行时三端通过各自 Electron 进程里的工作线程加载模块，首次配置、更换密钥和查询余额都无需管理器驻留或启动。模块缺失、校验不符时停止操作，不调用其他程序。余额请求仍沿用原来的刷新时机、隐私偏好和三个来源请求头。
+启用 Windows 进程内插件的构建包含 x64 与 ARM64 两份原生载荷。按宿主 PE 架构和策略选择 `portal-<sha256>.node`，未知或混合架构拒绝部署。独立启动器按系统原生架构选择。首次配置、更换密钥和查询余额在宿主内执行，模块缺失或校验不符时停止。实机记录按各自平台和版本解读。
 
 - 右上角的状态标签只显示线路状态。点击标签左侧的齿轮进入「网关配置」，不弹出独立窗口。线路未知、切换中或缺少配置能力时不能提交。未配置时首次保存，使用中、密钥无效和未启用时可更换已保存配置的密钥。处于官方订阅时保存不会启动网关。
-- 三端在完整配置下均为 244 × 233 px。输入框默认留空，显示掩码。「获取密钥」打开已配置的密钥页面。点击取消、按 Esc 或关闭面板会清空未提交的输入。验证中锁定操作，失败后清空并在原位提示。成功后返回常规面板，核对线路并刷新余额。已验证的密钥与运行中的网关匹配时，当前线路显示「品牌名 网关」。
+- 密码框默认留空。取消、按 Esc 或关闭面板会清除未提交的输入。若编辑时隐私模式隐藏了模型，随后收到 `not-listed`，保留输入并将焦点移到可用的确认按钮。用户可以确认保留原模型，或关闭遮罩后重新编辑。
 - 首次配置使用当前客户端唯一适用的预设或明确指定的默认预设。Antigravity 同时有两种协议且未指定适用默认项时，优先用唯一的 OpenAI 兼容预设。保存后仍在官方订阅，可另行切换。预设有歧义或存在待处理的配置时停止操作。
 - 密码框在预加载脚本的封闭 Shadow DOM 中，不回填现有密钥。点击主按钮或按 Enter 时，新密钥经专用 IPC 发送到受信任的主进程，随后通过工作线程传给原生模块。不要将此输入写入日志、命令行、网页存储或诊断信息。主进程将编辑凭证绑定到发起窗口、操作和配置摘要，有效期五分钟。预加载脚本不能指定验证地址或写入路径。
 - 验证使用同源密钥核验接口，没有匹配接口时沿用客户端模型列表验证。余额查询被拒绝后，只有同源核验也明确拒绝密钥才标记失效。提交新密钥时区分密钥无效、无分组权限和暂时无法验证。仅凭 HTTP 状态码不判断密钥失效。三种情况均不写入，清空输入后可重试。
-- 验证通过后重新核对配置版本，在客户端配置锁内提交。更换保留服务地址、模型和历史记录。当前客户端已生效的配置与配置库一并更新。其他客户端仍使用原有凭据。
-- 在网关运行期间更换密钥，Claude Desktop 需要重启，Antigravity 需要重启语言服务。Codex 请新建会话检查，旧会话可能需要重启。验证失败或用户取消时保持原配置。若写入成功后宿主重载失败，保留已验证的新密钥，提示重启并核对。
+- 验证后重新核对配置版本。仅更换密钥时保留地址、模型、协议和历史。网关使用中可将修改暂存在凭据库，原线路继续使用原凭据。用户可核对后立即应用、稍后处理或撤销。首次配置或处于官方时保存到待用配置，保持当前线路。
+- 应用修改时在客户端配置锁内重新核验。Claude Desktop 可能需要重启，Antigravity 可重启语言服务，Codex 需要核对运行中 App Server 的重载结果。未能确认生效时，按界面提示重试或重启。
 - Codex 换钥保留宿主并发更新的插件、市场、MCP 服务和通知设置。只有已提交、只改密钥且无需迁移历史的事务，才允许插件在核对时自动补写。线路或密钥出现冲突时停止覆盖，保留「核对结果」按钮，说明放在该按钮上。其他未完成事务仍通过管理器恢复。
 
 若能识别官方线路但无法核对已保存配置，保留官方线路文案，显示「线路未知」并禁用切换。选择已保存的网关和切回官方均无需密钥验证通过。切换沿用各端的确认和配置检查，切换成功仅表示已选择线路。宿主不支持切换、配置冲突或操作进行中时，按钮不可用。详见[三端线路面板验收](../acceptance/portal-route-panel-2026-12-23.md)。
@@ -177,7 +215,7 @@ Antigravity 只有在宿主明确返回语言服务启动端口等待超时，�
 | 导入发行版内的预设 | `cca://import?app=claude-desktop&preset=team-route` |
 | 导入 HTTPS 接口和模型 | `cca://import?app=codex&baseUrl=https%3A%2F%2Fapi.example.com%2Fv1&model=example-model` |
 
-`app` 指要修改连接槽位的目标客户端，支持 Codex、Claude Code 和 Claude Desktop。`claude` 兼容映射到 Claude Desktop。`preset` 引用当前发行版的公开预设 ID。自定义线路须同时提供 `baseUrl` 和 `model`。锁定版使用当前二进制内的主机白名单。重复字段、未知字段、片段、URL 内嵌认证信息和携带密钥或确认参数的链接按无效请求处理。
+`app` 指要修改连接槽位的目标客户端，支持 `codex`、`claude-code`、`claude-desktop` 和 `antigravity`。`agy` 是 Antigravity 的别名。`claude` 兼容映射到 Claude Desktop。`preset` 引用当前发行版的公开预设 ID。自定义线路须同时提供 `baseUrl` 和 `model`。锁定版使用当前二进制内的主机白名单。重复字段、未知字段、片段、URL 内嵌认证信息和携带密钥或确认参数的链接按无效请求处理。
 
 Windows Shell 在派发这些链接时会把空路径写成 `/`。原生接收器对 `portal`、`switch-mode` 和 `import` 接受原始空路径和单个根斜杠。接收时仍含子路径或多余斜杠的请求会被拒绝。`portal` 的查询串继续逐字匹配发行版为当前客户端生成的只读状态或切换动作。系统实际派发的复验见 [Windows 真实宿主验收](client-portal.md#windows-真实宿主验收)。
 
@@ -185,7 +223,7 @@ Windows 与 Linux 通过单实例转交接收热启动请求，macOS 使用系�
 
 `preview_connection_import` 把该请求交给现有连接引擎，返回 Tab 3 使用的差分与一次性票据。`confirm_connection_switch` 在配置锁内重新验证现场和发行策略后才写入。外部链接不能携票据完成确认。导入请求从收件起有效五分钟。后到的链接、取消或过期会使旧请求及其确认票据失效。已保存线路按现行策略重新校验，官方槽位仍可单独预览和确认。
 
-Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷启动与双进程转交，以及原生 Tauri IPC 的白名单、票据撤销、切回官方和脱敏断言。生产前端使用隔离的 IPC 测试数据，在真实 Edge 中完成导入、预览、取消和确认。Ubuntu WSLg 已用默认和锁定两种配置的 DEB、RPM 包内入口验证协议冷启动及同窗口转发。锁定版 RPM 的入口也通过了 Tab 3 预览、确认和重启后的线路回切。重建后的两种 RPM 已在 Fedora 45 WSLg 通过 DNF 安装、普通用户协议启动和卸载。原生 Linux 实机和 macOS 的系统协议及宿主验收继续待验。[Linux 协议验收](../acceptance/linux-m3a-wslg.json)
+Windows 本地验收覆盖 MSI 中的 `cca` 注册和单 URL 启动命令、冷启动与双进程转交，以及原生 Tauri IPC 的白名单、票据撤销、切回官方和脱敏断言。生产前端使用隔离的 IPC 测试数据，在真实 Edge 中完成导入、预览、取消和确认。Ubuntu WSLg 已用默认和锁定两种配置的 DEB、RPM 包内入口验证协议冷启动及同窗口转发。锁定版 RPM 的入口也通过了 Tab 3 预览、确认和重启后的线路回切。重建后的两种 RPM 已在 Fedora 45 WSLg 通过 DNF 安装、普通用户协议启动和卸载。原生 Linux 桌面环境需单独复验，macOS 的后续结果见[实机记录](../acceptance/macos-acceptance-2026-12-20.md)。[Linux 协议验收](../acceptance/linux-m3a-wslg.json)
 
 2026-11-29 通过 Windows 本地切片验收。Rust 工作区通过 331 项，另通过独立的 Windows 双进程协议转交和系统凭据库专项。严格 Clippy、全目标编译检查和格式检查通过。前端通过 8 项 Node 测试、57 项 React 测试（含 7 项新增深链用例）和 7 组 Edge DOM 回归。默认配置和锁定配置分别编译，各通过 6 项发行策略测试。
 
@@ -233,30 +271,24 @@ cca://v1/import?resource=provider&app=claude-desktop&endpoint=https%3A%2F%2Fapi.
 
 ## 中立的多服务商接口配置与官方订阅无损互切规范
 
-- **完全可选、透明可控**的接口配置（Tab 3）与安装、汉化、模型核验完全解耦。API 密钥与官方 OAuth 快照统一交给当前平台的系统凭据库。修改本地配置文件前须展示差异并获得用户确认。用户可填写可直连的接口地址和 API Key，无需手动编辑环境变量或配置系统代理。
-- **官方订阅 ⇄ 第三方 API 双槽位无损互切（强制放行）**：
-  - 汉化界面与接入模式解耦：用户切回官方订阅登录时完整保留已应用的中文汉化。
-  - 引擎强制保留 `alwaysAllowOfficialSubscription: true`（不可由发行版配置关闭）：即便在 `allowCustomEndpoints: false` 的锁定发行版中，后端仅禁止写入未授权的第三方中转地址，永远允许用户一键无损切回官方订阅槽位（`OfficialProfile`），且不清理官方 OAuth 凭据或浏览器会话。
-- **针对各客户端的防错配置规则**：
-  - **Claude Code**（`~/.claude/settings.json`）：自动去掉 `ANTHROPIC_BASE_URL` 末尾多余的 `/v1`，自动清理切换服务商后残留的 `apiKeyHelper` 字段以避免 401 鉴权冲突，同时完整写入 Sonnet、Opus、Haiku 与 Subagent 模型映射防止后台子任务触发 403；支持可选的短暂空配置写入以触发热重载；切回官方订阅时精准移除自定义环境变量与模型覆写，保留 MCP、hooks 与权限设置。
-  - **Claude Desktop**：写入独立的第三方网关配置文件 `configLibrary/<uuid>.json`，并自动将带 `[1m]` 标记的模型转换为 `supports1m: true`；切回官方订阅时仅停用第三方网关条目，零触碰官方会话。
-  - **Codex（Desktop / CLI）**：使用 `toml_edit` 无损保留用户注释，自动规范末尾 `/v1` 与 `wire_api = "responses"`；首次切入第三方 API 前先快照官方配置字段与 `~/.codex/auth.json` OAuth 凭据；在确认客户端已退出后，使用 `rusqlite` SQLite Backup API 先备份，再通过独立实现的同步逻辑更新 `<CODEX_HOME>\sqlite\state_5.sqlite` 及会话 JSONL 首行（自动剥离 Windows `\\?\` 扩展路径前缀）。
+| 客户端 | 受管改动 | 返回官方时保留的内容 |
+| --- | --- | --- |
+| Claude Code | 在 `~/.claude/settings.json` 管理认证、地址和模型映射，处理与 `apiKeyHelper` 的冲突。 | 保留 MCP、hooks 和权限设置。 |
+| Claude Desktop | 管理 `Claude-3p` 下的模式与受管网关条目。 | 保留官方登录和未删除档案，已删除档案按上文退订。 |
+| Codex Desktop / CLI | 在 `config.toml` 管理 `cca_managed` 提供商与 Responses 协议。按确认范围同步历史。 | 保留刷新后的 OAuth、语言选择、项目设置和注释。 |
+| Antigravity App | 端点、协议和密钥按同代生效。具体存储位置见[网关线路](#antigravity-的官方与网关线路)。 | 回到 Google 官方登录，保留其他插件与无关设置。 |
+
+`alwaysAllowOfficialSubscription` 必须为 `true`。切换连接保留现有汉化，配置安全检查与模型核验分别执行。
 
 ## 构建期发行版定制机制（零侵入主仓库源码）
 
-为了既保持公开仓库 100% 开源中立，又支持下游团队按需打包带有**独立品牌、预置国内直连下载源、专属接口配置或可选客户端快捷入口**的定制发行版，系统设计了三层构建期注入机制：
+构建时通过仓库外的 `CCA_FLAVOR_CONFIG` 指定公开配置文件。未指定时，Tab 3 提供官方槽位、自定义 HTTPS 和手动本机 HTTP，没有服务商预设，`clientPortal` 为 `null`。
 
-1. **编译期注入发行版配置（`CCA_FLAVOR_CONFIG`）**：
-   - `src-tauri/build.rs` 在编译阶段读取环境变量 `CCA_FLAVOR_CONFIG=/path/to/flavor.json`（该文件保存在仓库外部的打包目录中，不提交到公开仓库）。
-   - 未设置该环境变量时，Tab 3 提供官方订阅与自定义 HTTPS 接口，不附带服务商预设，`clientPortal` 为 `null`。
-   - 设置该环境变量时，编译期先校验接口配置，将其公开字段嵌入产物。当前 `get_build_flavor()` 和原生端使用同一份 Tab 3 配置。管理器读取同一份配置显示品牌和可选静态客户端入口。Tab 2 下载镜像按后续切片交付。详见[品牌与入口实现](client-portal.md#已实现的品牌与可选入口)。
-2. **前后端双层接口锁定（仅作用于 Tab 3 接入配置，当 `allowCustomEndpoints` 为 `false` 时生效）**：
-   - **界面层**：Tab 3 隐藏自定义接口地址输入框，只展示预置服务商、线路分组、推荐模型映射与「切回官方订阅」开关，用户只需粘贴 API Key 即可一键配置。
-   - **后端强制校验**。预览、确认与中断恢复共用 `engines/connections` 的端点策略，第三方 `base_url` 的主机名必须精确命中 `allowedEndpointHosts` 或预设主机。切回官方使用独立的官方槽位。深链收件和预览使用同一后端策略。
-   - **模型核验始终保持独立开放**：Tab 4 对应的模型核验引擎（`crates/engines/verifier`）**不受发行版接口锁定限制**，在任何版本中都允许用户自由测试任意接口地址或对照基线，且核验过程严格只读，绝不向本地客户端配置文件写入任何地址或密钥。
-3. **品牌名称与图标替换（无需改动主仓库源码或图片）**：
-   - **系统与安装包层（借助 Tauri v2 原生 `--config` 叠加配置）**：通过 `npm run tauri:build -- --config /path/to/flavor-tauri.conf.json` 覆盖 `productName`（应用与安装包名称）、`identifier`（独立应用标识，使定制构建与默认构建拥有各自独立的私有数据与审计目录；两者修改同一目标安装目录时，仍按[文件事务与恢复协议](transactions.md)共用跨发行版独占锁防冲突）、窗口标题以及 `.ico` / `.icns` / 托盘图标。
-   - **界面品牌层（`branding` 配置 + `CCA_FLAVOR_LOGO_PATH`）**：前端标题、副标题、徽章文案、页脚说明、支持链接、内嵌 Logo（编译期读取 `CCA_FLAVOR_LOGO_PATH`）以及可选主题强调色（`themeAccent`）全部通过 `get_build_flavor()` 动态读取，源码中不散落硬编码品牌信息。
+- **接口策略**　`allowCustomEndpoints` 关闭后，界面只允许预置线路，原生端在预览、确认和恢复时重新检查主机。导入始终要求公网 HTTPS。Tab 4 的只读模型核验遵守自身的传输限制。
+- **品牌与图标**　`branding` 控制标题、徽章、说明和支持链接。`CCA_FLAVOR_LOGO_PATH` 使用相对路径时按配置文件所在目录解析。桌面程序与原生模块使用相同基准。安装包名称和系统图标可由 Tauri 配置指定。
+- **可选功能**　入口和更新源由构建配置选择。用户可在版本管理页面选择下载来源。详见[客户端快捷入口](client-portal.md)与[安装生命周期](lifecycle.md)。
+
+下面的配置没有预设或客户端入口。
 
 ```json
 {

@@ -25,24 +25,25 @@
 
 ## 四层模块架构与依赖方向
 
-为了避免通用文件系统能力与 Electron 专属逻辑耦合，Rust 后端按严格的四层单向依赖划分（上层依赖下层，同层引擎互不依赖）：
+工作台负责组合各项业务。下图按职责归类。Windows 启动器和原生模块单独编译，由宿主加载，适配器通过共享规则规划变更。
 
 ```text
-src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench)
+src/ (React 19)  ──▶  src-tauri/ (桌面命令、窗口权限与系统交接)
                             │
                             ▼
                   crates/workbench/          (第 4 层：应用编排、路径/进程守卫、审计存储)
-                   ├── crates/adapters/      (第 3 层：纯规则适配器，无写盘权，不依赖 tx-engine)
-                   │     ├── codex/
-                   │     ├── claude/
-                   │     └── antigravity/
+                   ├── crates/adapters/      (第 3 层，客户端规则与宿主组件)
+                   │     ├── codex/、claude/、antigravity/
+                   │     ├── shared/         (adapter-shared)
+                   │     └── codex-launcher/、codex-sidebar-native/ (Windows 双架构)
                    ├── crates/engines/       (第 2 层：按产品能力划分的垂直引擎，彼此独立)
                    │     ├── electron-state/ (依赖 tx-engine + asar-core)
                    │     ├── installer/      (依赖 tx-engine + http-transport)
                    │     ├── verifier/       (依赖 http-transport + privacy-redact，只读核验)
                    │     └── connections/    [双槽位、系统钥匙串、历史同步]
                    └── crates/foundation/    (第 1 层：无业务语义的通用底座)
-                         ├── fs-guard/       (符号链接与 Windows 重解析点识别，只读)
+                         ├── binary-inspect/ (二进制检查与应用版本比较)
+                         ├── fs-guard/       (路径、重解析点与文件身份)
                          ├── tx-engine/      (跨进程锁、重试、原子替换、通用 WAL、审计结构)
                          ├── asar-core/      (ASAR 格式、分块哈希、可执行文件/plist 摘要槽)
                          ├── endpoint-policy/ (API 版本路径、门户主机与公网 IP 规则，无网络请求)
@@ -54,19 +55,24 @@ src/ (React 19)  ──▶  src-tauri/ (薄壳命令入口，仅依赖 workbench
 | 目录 | 核心职责 | 架构边界 |
 |---|---|---|
 | [src/app](../src/app) | 顶部栏、标签导航与跨标签会话状态 | 组合各功能页面，切换标签时保留未完成的输入和扫描状态。 |
-| [src/features](../src/features) | `localization`、`lifecycle`、`connections`、`verification`、`audit` 五个功能模块 | 通过 [src/shared/ipc](../src/shared/ipc) 调用后端；所有路径权限、锁和写入决策均由 Rust 后端最终把关。 |
-| [src-tauri](../src-tauri) | Tauri v2 桌面入口、命令注册与桌面端 IPC 集成测试 | **仅依赖 `workbench` 与 `tauri`**，不直接调用底层引擎或适配器，保证命令名与字段向后兼容。 |
+| [src/features](../src/features) | `localization`、`lifecycle`、`connections`、`verification`、`audit`、`updates`、`advanced` 七个模块 | 两种布局经 [src/shared/ipc](../src/shared/ipc) 调用同一组命令。最终路径、锁和写入授权均由后端检查。 |
+| [src-tauri](../src-tauri) | Tauri v2 桌面入口、命令注册、窗口校验与 IPC 集成测试 | 业务入口为 `workbench`。桌面层负责系统集成和权限，IPC 契约测试检查字段兼容性。 |
 | [crates/workbench](../crates/workbench) | 本机安装扫描、路径白名单检查、进程检查、流程编排与审计账本 | 应用层唯一入口，不依赖桌面窗口环境即可运行全部核心测试。 |
+| [fs-guard](../crates/foundation/fs-guard) | 检查路径重定向、文件类型与句柄身份 | Windows 按标签区分联接点、符号链接和仅由过滤器管理的数据。摘要读取前后核对身份。 |
+| [binary-inspect](../crates/foundation/binary-inspect) | 二进制检查与客户端版本顺序 | 安装器与 Claude 复用同一版本比较模块。 |
+| [endpoint-policy](../crates/foundation/endpoint-policy) | 地址、有效端口、回环与公网目标策略 | 纯解析。解析 DNS、连接和逐跳检查由传输层处理。 |
 | [crates/foundation/tx-engine](../crates/foundation/tx-engine) | 跨进程路径锁、原子发布、流式预像与回滚、终态 WAL 归档 | 写入引擎通过 `TxRequest` 声明内存或文件载荷。锁内检查事务 ID，并在终态收尾时调用业务方提供的同步回调。 |
 | [crates/foundation/asar-core](../crates/foundation/asar-core) | ASAR 头部索引、按需读取、流式重包、整项与 4 MiB 分块校验，PE、Mach-O 与 plist 摘要同步 | 负责格式解析和输出完整性。重包时也会校验未改动条目。 |
 | [crates/foundation/privacy-redact](../crates/foundation/privacy-redact) | URL、路径、凭据与文本脱敏，持有并清零请求密钥 | 核验器与工作台共享文本策略。工作台负责选择审计记录中需要脱敏的字段。 |
 | [crates/foundation/http-transport](../crates/foundation/http-transport) | 逐跳解析地址、检查解析结果、固定连接 IP 与复用连接 | 下载器与核验器分别决定允许的目标、环回访问和重定向。 |
-| [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 词库格式定义、内置离线词库、外部词库 SHA-256 校验、质量检查、受保护 JS 词条清单及共享 JS 词法/结构保护引擎 | 独立数据包与词法底座模块，无磁盘写入，供各客户端适配器复用。 |
+| [crates/foundation/i18n-pack](../crates/foundation/i18n-pack) | 离线词库、质量校验、Oxc 脚本分析与保护范围 | 预探测仅读取已有分析缓存。显式写入操作才开启缓存持久化及淘汰。 |
 | [crates/engines/electron-state](../crates/engines/electron-state) | Electron 应用七种状态基线分类、版本绑定备份集、版本化补丁与还原事务 | 组合 `tx-engine` 与 `asar-core`，通过提交后回调同步备份集状态。 |
 | [crates/engines/installer](../crates/engines/installer) | 开放清单校验、多源断点续传下载、防越界 ZIP 解压、两代目录切换、命令行工具与 `PATH` 引用计数、系统安装意图核对与 L1–L4 分级卸载 | 依赖 `tx-engine` 和 `http-transport`。客户端特有的安装校验由 `workbench` 注入。 |
-| [crates/engines/connections](../crates/engines/connections) | 官方订阅与 API 槽位的配置预览、确认、历史同步与恢复 | 复用 `tx-engine` 与 `fs-guard`，通过原生系统钥匙串隔离配置快照与凭据。 |
+| [crates/engines/connections](../crates/engines/connections) | 官方与第三方配置预览、确认、历史同步与恢复 | 复用事务锁和文件守卫。系统凭据库按配置隔离，Linux 可显式选择本地加密库。 |
 | [crates/engines/verifier](../crates/engines/verifier) | 接口连通性与模型核验引擎（L0–L3） | 严格只读，仅使用本次输入的凭据；**不得依赖任何具备本地配置写入能力的模块**。 |
 | [codex](../crates/adapters/codex) · [claude](../crates/adapters/claude) · [antigravity](../crates/adapters/antigravity) | 各客户端的安装路径探测、目录校验、补丁变换规则与配置修改计划 | **纯规则层**。适配器向调用方注入的回调提交替换内容。工作台持锁并指定暂存位置，适配器没有输出路径或安装目录写入权限。 |
+| [adapter-shared](../crates/adapters/shared) | 共享客户端检测、门户宿主和脚本规则 | 每端保留自己的归档组合、入口、语言和启动语义。 |
+| [codex-launcher](../crates/adapters/codex-launcher) · [codex-sidebar-native](../crates/adapters/codex-sidebar-native) | Windows 便携启动器与原生门户模块 | 根据宿主架构选择 x64 或 ARM64 载荷。凭据读取与线路切换受当前配置约束。 |
 
 ## 桌面 IPC 契约与事务身份
 
@@ -86,7 +92,7 @@ Antigravity App 通过原生 Plugins 加载定制构建配置的 HTTPS MCP Apps 
 
 ## 一次写操作如何跨越各层
 
-1. **扫描与预览**：只读扫描返回各客户端的安装位置、版本与可用操作。启动扫描可发现未完成的事务日志，但不会自动修改磁盘；只有用户主动操作后才执行恢复或写入审计记录。卸载前必须生成包含目标路径、归属权和默认保留项的预览清单。
+1. **扫描与预览**只读返回安装、版本、未决事务及可用操作。卸载预览列出归属与保留项。已启用的兼容性自动恢复是独立操作，另行检查策略、进程、签名与事务状态，不在扫描中补写缓存或审计。
 2. **校验与加锁**：用户确认后，`workbench` 校验目标路径是否在白名单内，按统一顺序获取目标目录及共享资源（如共用配置文件或用户 `PATH`）的跨进程独占锁，并在持锁后重新读取当前版本、事务日志与运行中的客户端进程。
 3. **执行与恢复**：
    - 修改现有文件时，采用写前日志、单次操作前文件快照与逐文件原子替换，长期备份集仅用于用户主动发起的一键还原；
@@ -100,11 +106,21 @@ Antigravity App 通过原生 Plugins 加载定制构建配置的 HTTPS MCP Apps 
 |---|---|---|
 | [electron-state/src/platform_signature.rs](../crates/engines/electron-state/src/platform_signature.rs) | Codex、Claude 和 Antigravity 的 Windows 主程序共用 Authenticode 探针，按客户端分别校验发布者和产品。macOS 使用封印、应用标识、Team ID 和 Gatekeeper。验证器暂时不可用时推迟新写入，不据此建立本机基线。 | 见[并发验签复核](acceptance/signature-verification-2026-12-29.md)与[实机交接](acceptance/macos-handoff-2026-12-18.md)。Linux 没有等价的官方桌面签名验证器。 |
 | [engines/verifier](../crates/engines/verifier) | L0 执行模型列表与响应结构核验。L1–L3 复用地址校验和 DNS 固定，生成请求禁用重定向与自动重试。 | 套件 D 覆盖三协议传输、计量、长上下文、统计结论、预算与取消边界。 |
-| [engines/installer](../crates/engines/installer) | 核心安装、下载、两代目录切换、命令行工具与 L1–L4 卸载引擎及套件 E 已落地；系统级安装程序驱动与用户 `PATH` 存储采用可替换接口，当前测试使用隔离实现。 | 在后续阶段对接 Windows / macOS 真实系统安装程序、注册表/壳层 `PATH` 及快捷方式创建。 |
+| [engines/installer](../crates/engines/installer) | Windows 已接入离线 MSIX、系统安装程序、便携发布、用户 PATH 与快捷方式管理。macOS 通过系统打开 DMG/PKG，待再次核对安装结果。 | 隔离测试覆盖意图与恢复，安装器 UI、系统授权和不同架构设备仍需实机验收。 |
 | `engines/connections` | 已接入工作台、Tauri IPC、Tab 3、构建期端点策略及受限深链导入。 | 构建期品牌与可选静态入口已接入；余额与密钥核验已接入，宿主原生位置验收见 [M3A 路线图](roadmap.md)。 |
+
+Windows 直装程序按 Codex、Claude、Antigravity 分别核对 OpenAI、Anthropic、Google 的签名主体与颁发者，另读 `app.asar` 的产品身份。MSIX 单独检查包归属与来源。邻近目录中的清单不能代替产品验证。三个客户端共享并发预算，探针中断会返回待核验，不能据此新建本机来源的备份。
+
+macOS 在完整封印和 Gatekeeper 检查外，核对以下精确组合。
+
+| 客户端 | Team ID | Bundle ID |
+|---|---|---|
+| Codex | `2DC432GLL2` | `com.openai.codex` |
+| Claude | `Q6L2SF6YDW` | `com.anthropic.claudefordesktop` |
+| Antigravity | `EQHXZ8M8AV` | `com.google.antigravity` |
 
 Mac 的安装、写入及回退边界见 [M4 实机交接](acceptance/macos-handoff-2026-12-18.md)。DMG/PKG 交给系统后，完整扫描才在产品锁内核对唯一的已安装应用与目标版本。确认版本不会授予官方签名状态。升级和汉化分别执行本地检查。新写入要求发布者已核验，Claude 还要检查受限权限。arm64 和 x64 统一使用暂存签名与最终校验，精确还原仍使用原版备份。深度清理单独选择实际应用包，使用系统废纸篓并保留钥匙串。
 
 ## 开源与发行边界
 
-公开仓库仅分发本工具的源码与词库，不附带任何第三方商业软件安装包，也不硬编码私有商业镜像域名。所有联网下载、模型核验与用户数据清理均需用户显式触发。如果下游组织需要打包带有自定义品牌、预置国内下载镜像或锁定接入地址的定制发行版，可通过外部构建参数注入，无需改动主仓库源码。目标桌面安装包体积控制在 10–15 MB，实际体积、文件校验清单与构建来源证明将在 M4 阶段统一测量并发布。
+公开仓库分发管理器源码与词库，不附带第三方商业软件安装包。构建配置决定默认入口、允许的端点和更新渠道。用户确认后才发起模型核验或清理个人数据。已启用的兼容数据同步与客户端恢复按各自设置运行。

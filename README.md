@@ -14,7 +14,8 @@
 | Claude / Antigravity 汉化 | M2.2–M2.4 自动化验收已签收。Claude 支持主副 ASAR 联合汉化，Antigravity 支持纯 ASAR 汉化并保护用户消息。套件 A 已验证两端重复汉化与逐字节还原。 |
 | 软件安装、更新与分级卸载 | 已实现 `crates/engines/installer` 引擎、Tab 2 界面与桌面端 IPC，支持开放软件清单与摘要信任分离、多源断点续传下载、本地离线压缩包导入、两代便携目录安全切换与中断恢复、独立命令行工具安装与共享 `PATH` 引用计数、系统安装程序意图核对，以及 L1–L4 分级预览与安全卸载（默认保留用户个人配置与聊天记录）。 |
 | Claude Desktop 运行组件 | 安装或更新后按客户端内嵌清单自动准备 Claude Code。受限网络可在「更多安装操作」里导出或导入[签名离线包](docs/design/claude-code-runtime.md)。 |
-| 接口配置与模型核验 | 在桌面 Tab 3 可预览、确认和恢复 Codex、Claude Code、Claude Desktop 的官方订阅与第三方 API 切换。安装桌面版后，可用 `cca://` 深链将线路送到 Tab 3 预览，密钥在桌面输入，切换由用户确认。系统钥匙串保管槽位凭据，锁定发行版只允许指定服务商主机，保留切回官方的入口。Tab 4 提供模型列表、协议与缓存计量、长上下文以及独立基线核验。深度核验须先确认请求预算。[模型核验设计](docs/design/verification.md) |
+| 接口配置与模型核验 | Tab 3 分别管理 Codex、Claude Code、Claude Desktop 和 Antigravity 的官方与第三方线路。Antigravity 支持 OpenAI 兼容和 Gemini 协议。允许自定义地址的构建还可手动配置本机回环 HTTP。通过 `cca://` 导入时在桌面预览和输入密钥，确认后才应用。Tab 4 提供[模型核验](docs/design/verification.md)，深度核验前需确认预算。 |
+| 管理器自更新 | 按当前构建渠道、系统和架构检查更新。用户确认下载后校验安装包摘要，启动前再次核对。无法自动交接时可打开已核对的发行页。 |
 
 管理器默认关闭客户端快捷入口。定制构建可启用并导出这些入口。M3A 核心链路已完成收口签收（覆盖 Windows Codex 固定版原侧栏一次配置与线路切换、Claude 远程连接器与 `.mcpb`、Antigravity IDE 状态栏与 App Plugins 账户面板及 Linux WSLg 打包与凭据库），受限宿主未开放接口与跨平台真机边界见[M3A 边界收口说明](docs/roadmap.md#m3a-边界收口说明)。[客户端入口设计与验收](docs/design/client-portal.md#codex-原侧栏的一次配置)
 
@@ -28,7 +29,9 @@
 
 启动时管理器用本地缓存核对目标。若显示「待核对」，请打开「版本选择」刷新清单。指定版本下架、安装包摘要变化或安装方式失效时，管理器会提示重新选择，不会自动改装最新版。
 
-版本选择只与目标安装方式下的本机版本比较。该方式尚未安装时可首次安装，已安装的同版和旧版仅供下载。Windows 上的 Codex 默认使用官方离线 MSIX，不会跳转微软商店。Claude 官网版使用官方安装程序，商店版由 Microsoft Store 管理，便携副本可以从本机商店版创建或更新。Antigravity 仅开放当前来源支持的安装方式。切换安装方式不会修改当前启动和汉化的对象。
+按应用版本选择目标。包版本用于核对安装包和系统登记，商店来源与由它创建的便携副本分别管理。普通更新只推荐更高版本。在支持的安装轨道，用户可明确选择同版重装或回退至最近四个较早的稳定版本（`N-1..N-4`）。管理器先检查来源、版本、可用备份和配置快照。条件不满足时可仅下载，具体限制见[安装生命周期](docs/design/lifecycle.md)。
+
+Windows 上的 Codex 默认使用官方离线 MSIX。Claude 官网版使用官方安装程序，商店版由 Microsoft Store 管理，便携副本可以从本机商店版创建或更新。Antigravity 仅开放当前来源支持的安装方式。选择安装方式不会更改当前启动和汉化的对象。
 
 Windows 上安装了多个版本时，用左下角切换当前副本。打开应用、汉化、检查更新、一键更新和应用内插件都跟随选择。切换后需要重新预览尚未应用的配置。Claude 官网版与便携版共享用户配置，商店版使用独立目录。Codex 和 Antigravity 的用户配置由各自的多个版本共享。用户级插件也由同一客户端的各版本共享。若同时检测到多份 Antigravity，管理器仍可检查更新和下载，安装时请手动核对目标目录。
 
@@ -51,25 +54,27 @@ Windows 上安装了多个版本时，用左下角切换当前副本。打开应
 
 ## 仓库目录结构
 
-- **桌面前端**：[src/app](src/app) 负责整体布局、导航与会话状态；[src/features](src/features) 按汉化、安装管理、接口配置、模型核验与审计日志拆分功能页面，并通过 [src/shared/ipc](src/shared/ipc) 调用后端命令。
-- **桌面外壳**：[src-tauri](src-tauri) 是 Tauri v2 桌面入口，只依赖 `workbench`，负责注册并转发前端命令。
+- **桌面前端**的 [src/app](src/app) 负责导航与会话状态。[src/features](src/features) 包含汉化（`localization`）、安装（`lifecycle`）、连接（`connections`）、核验（`verification`）、审计（`audit`）、高级工具（`advanced`）和管理器更新（`updates`），通过 [src/shared/ipc](src/shared/ipc) 调用后端。
+- **桌面外壳**由 [src-tauri](src-tauri) 注册 Tauri 命令，校验调用窗口并衔接系统能力，业务编排交给工作台。
 - **应用编排层**：[crates/workbench](crates/workbench) 负责安装扫描、路径白名单检查、进程状态检查、流程编排与审计记录，不依赖桌面框架即可独立测试。
-- **通用基础设施（`crates/foundation`）**：
+- **八个基础库**位于 `crates/foundation`
+  - [fs-guard](crates/foundation/fs-guard) 检查路径、重解析点和文件身份。[binary-inspect](crates/foundation/binary-inspect) 检查二进制格式并统一比较客户端版本。
   - [tx-engine](crates/foundation/tx-engine)：跨进程路径锁、Windows 文件锁重试、原子替换、通用事务日志与审计数据结构；
   - [asar-core](crates/foundation/asar-core)：Electron ASAR 解析与重包、分块 SHA-256 完整性计算、可执行文件摘要同步与测试辅助工具；
   - [endpoint-policy](crates/foundation/endpoint-policy) 统一处理 API 版本路径、门户主机与公网地址判断，[http-transport](crates/foundation/http-transport) 负责请求时的地址校验和连接复用；
   - [privacy-redact](crates/foundation/privacy-redact)：文本和 URL 脱敏、凭据遮蔽与内存清零；
   - [i18n-pack](crates/foundation/i18n-pack) 管理[三地区词条主库](crates/foundation/i18n-pack/catalog)、离线词库和热更新校验。修改译文后运行 `npm run i18n:build`，详见[编译与验证说明](docs/design/localization.md#词条主库与编译)。
-- **核心能力引擎（`crates/engines`）**：
+- **四个引擎**位于 `crates/engines`
+  - [connections](crates/engines/connections) 管理线路、凭据、历史同步与恢复。
   - [electron-state](crates/engines/electron-state)：Electron 应用的七种状态基线识别、版本化备份集与受保护的补丁/还原事务；
   - [installer](crates/engines/installer)：开放软件清单与摘要校验、多源断点续传下载器、防越界 ZIP 解压、两代目录切换发布、命令行工具与共享 `PATH` 引用计数、系统安装程序意图核对与 L1–L4 分级安全卸载；
   - [verifier](crates/engines/verifier)：完全只读的模型与接口核验引擎，与本地配置写入模块物理隔离。
-- **客户端适配器（`crates/adapters`）**：[codex](crates/adapters/codex)、[claude](crates/adapters/claude)、[antigravity](crates/adapters/antigravity) 分别负责各自客户端的安装探测、目录结构校验与内容变换规则，不直接执行持锁写盘操作。
+- **六个适配与宿主模块**位于 `crates/adapters`。[adapter-shared](crates/adapters/shared) 提供共享检测与门户规则。[codex](crates/adapters/codex)、[claude](crates/adapters/claude) 和 [antigravity](crates/adapters/antigravity) 各自识别安装并生成内容变换计划。Windows 便携启动器与原生模块分别见 [codex-launcher](crates/adapters/codex-launcher) 和 [codex-sidebar-native](crates/adapters/codex-sidebar-native)。
 - **自建双轨镜像套件（`mirror-kit`）**：[mirror-kit/README.md](mirror-kit/README.md) 提供零外部依赖的官方上游定时同步脚本、`catalog.json` / `SHA256SUMS.txt` 生成器、兼容 R2 / OSS / COS 的 AWS SigV4 上传器以及 Cloudflare Worker 地域分流路由模板（\$0 起步、平滑扩容，不绑定任何第三方在线镜像域名）。
 
 ## 本地构建与测试
 
-构建环境需要 Node.js（CI 使用 24）与稳定版 Rust。Windows 平台需要安装 Visual Studio C++ Build Tools 和 WebView2，macOS 平台需要安装 Xcode Command Line Tools。
+构建环境需要 Node.js（CI 使用 24）与稳定版 Rust。Windows 需要 Visual Studio C++ Build Tools、x64 与 ARM64 链接工具及 WebView2。运行 `rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc` 准备双架构载荷。macOS 需要 Xcode Command Line Tools。
 
 ```bash
 npm ci

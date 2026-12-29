@@ -363,7 +363,7 @@ flowchart TD
 > **交叉复核保留项（先迁移消费者，再清理旧包装）**
 > - `--cca-{codex,claude,antigravity}-portal-balance`（[cli_helpers.rs:58-64, 93-123, 1192-1209](../../src-tauri/src/cli_helpers.rs#L58-L64)）目前仍有 CLI 参数解析与测试覆盖；
 > - [CodexArchiveImportSection.tsx](../../src/features/lifecycle/CodexArchiveImportSection.tsx) 已从旧版 `InstallationPage.tsx` 拆出，仍被 `AdvancedToolsPage.tsx:121` 与 `SidebarAppManagementPage.tsx:519` 实际挂载（原外壳已在 Phase 4 迁移调用方后退役）；
-> - `verify_endpoint_models`（[src/shared/ipc/connections.ts:140](../../src/shared/ipc/connections.ts#L140)）仍有前端 IPC 绑定，`scripts/generate-i18n-pack-manifest.mjs` 仍见于 [localization.md:152](localization.md#L152)；
+> - `verify_endpoint_models`（[src/shared/ipc/connections.ts:140](../../src/shared/ipc/connections.ts#L140)）仍有前端 IPC 绑定，`scripts/generate-i18n-pack-manifest.mjs` 仍见于 [词库清单生成说明](localization.md#差异词条与热更新)；
 > - Codex `account_portal.rs` 中的 `installed_sidebar_info` / `marker_build` 承担 `R5` 旧 v1–v3 标记兼容读取职责，必须保留读端。
 
 - **退役执行三步走**：
