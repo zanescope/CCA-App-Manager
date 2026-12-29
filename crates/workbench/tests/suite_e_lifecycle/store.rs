@@ -1136,6 +1136,28 @@ fn m2_2h_p2_legacy_registered_store_copy_without_managed_record_upgrades_in_plac
 #[test]
 fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_and_replays_cleanup_failure(
 ) {
+    for historical in [false, true] {
+        exercise_store_and_zip_recovery(historical);
+    }
+}
+
+fn exercise_store_and_zip_recovery(historical: bool) {
+    let for_restart = |path: &Path, journal: &serde_json::Value| {
+        let mut wire = journal.clone();
+        if historical {
+            wire["schemaVersion"] = 2.into();
+            wire["version"] = wire
+                .as_object_mut()
+                .unwrap()
+                .remove("clientVersion")
+                .unwrap();
+            fs::write(path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        }
+        let bytes = fs::read(path).unwrap();
+        let decoded = installer::DirPublishJournal::decode(&bytes).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        decoded
+    };
     struct VerifiedStoreSource(PathBuf);
     impl electron_state::SignatureVerifier for VerifiedStoreSource {
         fn verify_installation(
@@ -1272,8 +1294,17 @@ fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_
     assert!(!dest_state_dir.join("portable-staging.json").exists());
     let journal: serde_json::Value =
         serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
-    assert_eq!(journal["schemaVersion"], 2);
+    assert_eq!(journal["schemaVersion"], 1);
     assert_eq!(journal["publishKind"]["kind"], "store-clone");
+    assert!(journal.get("version").is_none());
+    let mut damaged = journal.clone();
+    damaged.as_object_mut().unwrap().remove("publishKind");
+    assert!(installer::DirPublishJournal::decode(&serde_json::to_vec(&damaged).unwrap()).is_err());
+    let recovered = for_restart(&marker_path, &journal);
+    assert!(matches!(
+        recovered.publish_kind,
+        Some(installer::portable_publish::PublishKind::StoreClone { .. })
+    ));
     let credential = &journal["publishKind"]["provenancePayload"]["verifiedCredential"];
     assert_eq!(
         credential["blockmapSha256"],
@@ -1372,8 +1403,13 @@ fn m2_2h_p1_store_clone_zip_upgrade_swap_crash_recovery_clears_stale_provenance_
 
     let journal: serde_json::Value =
         serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
-    assert_eq!(journal["schemaVersion"], 2);
+    assert_eq!(journal["schemaVersion"], 1);
     assert_eq!(journal["publishKind"]["kind"], "portable-zip-upgrade");
+    let resumed = for_restart(&marker_path, &journal);
+    assert!(matches!(
+        resumed.publish_kind,
+        Some(installer::portable_publish::PublishKind::PortableZipUpgrade)
+    ));
     drop(coord);
     let coord = open_workbench();
     workbench::scan::scan_all_apps(&coord, false).unwrap();

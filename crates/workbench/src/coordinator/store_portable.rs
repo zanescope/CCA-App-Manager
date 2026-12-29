@@ -218,7 +218,7 @@ impl<'a> StorePortablePublisher<'a> {
         let marker = self.lock.install_state_dir().join("dir-publish.json");
         let tree = self.layout.copy_root(release.package, release.payload);
         let mut journal = DirPublishJournal {
-            schema_version: 2,
+            schema_version: 1,
             publish_kind: Some(PublishKind::StoreClone {
                 provenance_payload: StoreClonePayload {
                     recorded_at: chrono::Utc::now(),

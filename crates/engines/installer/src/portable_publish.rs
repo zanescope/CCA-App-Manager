@@ -132,6 +132,9 @@ pub struct DirPublishJournal {
     pub tx_id: String,
     pub install_id: String,
     pub app_id: String,
+    // Earlier ZIP-only readers require "version". Do not let them treat
+    // a modern Store clone as an ordinary ZIP after a downgrade.
+    #[serde(rename = "clientVersion", alias = "version")]
     pub version: String,
     pub artifact_sha256: String,
     pub provenance: ManifestProvenance,
@@ -161,7 +164,6 @@ impl VerifiedStoreCredential {
 }
 
 impl DirPublishJournal {
-    /// Upgrade only the original ZIP format; a missing kind in v2 is corruption.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut jrn: Self = serde_json::from_slice(bytes)?;
         validate_id(&jrn.tx_id)?;
@@ -186,26 +188,38 @@ impl DirPublishJournal {
                 "目录发布日志缺少必需的目标、版本或摘要，已保留恢复记录。".into(),
             ));
         }
+        // Original v1 used hadPreviousInstall as its only discriminator.
+        // Normalize in memory only. Both later layouts must carry a kind.
+        if jrn.schema_version == 1
+            && jrn.publish_kind.is_none()
+            && jrn.verified_store_credential.is_none()
+        {
+            // Only the original wire shape can omit the kind. A stripped
+            // modern journal or an explicit null is not a historical ZIP.
+            let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+            if raw.get("version").is_none() || raw.get("publishKind").is_some() {
+                return Err(InstallerError::ManualReviewRequired(
+                    "目录发布日志缺少发布类型，已保留恢复记录。".into(),
+                ));
+            }
+            jrn.publish_kind = Some(if jrn.had_previous_install {
+                PublishKind::PortableZipUpgrade
+            } else {
+                PublishKind::PortableZipInstall
+            });
+        }
         match (
             jrn.schema_version,
             &jrn.publish_kind,
             jrn.had_previous_install,
         ) {
-            (1, None, had_previous) => {
-                jrn.schema_version = 2;
-                jrn.publish_kind = Some(if had_previous {
-                    PublishKind::PortableZipUpgrade
-                } else {
-                    PublishKind::PortableZipInstall
-                });
-            }
-            (2, Some(PublishKind::PortableZipInstall), false)
-            | (2, Some(PublishKind::PortableZipUpgrade), true)
+            (1 | 2, Some(PublishKind::PortableZipInstall), false)
+            | (1 | 2, Some(PublishKind::PortableZipUpgrade), true)
                 if jrn
                     .verified_store_credential
                     .as_ref()
                     .is_none_or(VerifiedStoreCredential::is_well_formed) => {}
-            (2, Some(PublishKind::StoreClone { provenance_payload }), previous)
+            (1 | 2, Some(PublishKind::StoreClone { provenance_payload }), previous)
                 if matches!(jrn.app_id.as_str(), "codex" | "claude")
                     && (previous || jrn.phase != DirPublishPhase::OldMovedAside)
                     && match (&jrn.previous_old_fingerprint, previous) {
@@ -228,6 +242,7 @@ impl DirPublishJournal {
                 ))
             }
         }
+        jrn.schema_version = 1;
         Ok(jrn)
     }
 }
@@ -1455,7 +1470,7 @@ pub fn publish_portable_zip_controlled_with_hooks(
 
     begin_publication()?;
     let mut jrn = DirPublishJournal {
-        schema_version: 2,
+        schema_version: 1,
         publish_kind: Some(if had_previous_install {
             PublishKind::PortableZipUpgrade
         } else {

@@ -314,9 +314,16 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
         preserved_user_files_dir: None,
         verified_store_credential: None,
     };
+    // Original v1 ZIP journals predate the tagged clientVersion field.
+    let mut legacy = serde_json::to_value(&synthetic_jrn).unwrap();
+    legacy["version"] = legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("clientVersion")
+        .unwrap();
     fs::write(
         b_state_dir.join("dir-publish.json"),
-        serde_json::to_vec_pretty(&synthetic_jrn).unwrap(),
+        serde_json::to_vec_pretty(&legacy).unwrap(),
     )
     .unwrap();
 

@@ -527,6 +527,14 @@ fn interrupted_publication_reserves_install_id_until_the_journal_is_settled() {
     };
     begin_directory_staging(&lock, &journal).unwrap();
     let marker = lock.install_state_dir().join("dir-publish.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    old["version"] = old
+        .as_object_mut()
+        .unwrap()
+        .remove("clientVersion")
+        .unwrap();
+    let bytes = serde_json::to_vec(&old).unwrap();
+    fs::write(&marker, &bytes).unwrap();
     drop(lock);
     let verify = |dest: &Path| {
         verify_managed_install_binding(
@@ -545,6 +553,7 @@ fn interrupted_publication_reserves_install_id_until_the_journal_is_settled() {
         Err(InstallerError::InstallIdConflict(_))
     ));
     verify(&root).unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), bytes);
     fs::remove_file(marker).unwrap();
     verify(&base.join("other")).unwrap();
     fs::remove_dir_all(base).unwrap();

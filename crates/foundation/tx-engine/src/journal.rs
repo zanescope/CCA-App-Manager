@@ -21,9 +21,9 @@ use crate::{
     file_sha256_hex, sha256_hex, AuditFileRecord, AuditRecord, AuditSink, Result, TxError,
 };
 
-/// Version 2 gives the application metadata a generic JSON representation. Version 1
-/// readers must refuse an unfinished v2 journal instead of dropping its callback.
-pub const TX_JOURNAL_VERSION: u32 = 2;
+/// Newly written WALs use v1. The existing generic v2 and original v1
+/// field names remain readable until their owners finish recovery.
+pub const TX_JOURNAL_VERSION: u32 = 1;
 
 /// Durable consumer of the application's opaque metadata. The hook must be idempotent.
 pub trait PostCommitSync {
@@ -101,14 +101,13 @@ pub struct TxJournal {
     pub updated_at: String,
     pub note: String,
     pub block_reason: Option<String>,
+    #[serde(alias = "commitFiles")]
     pub files: Vec<TxFileEntry>,
 }
 
 impl TxJournal {
     pub fn matches_identity(&self, root_id: &str, tx_id: &str) -> bool {
-        matches!(self.schema_version, 1 | TX_JOURNAL_VERSION)
-            && self.root_id == root_id
-            && self.tx_id == tx_id
+        matches!(self.schema_version, 1 | 2) && self.root_id == root_id && self.tx_id == tx_id
     }
 
     /// Unresolved journals and terminal journals with unfinished side effects block new writes.
@@ -271,7 +270,23 @@ fn save_journal(tx_root: &Path, journal: &mut TxJournal) -> Result<()> {
     journal.schema_version = TX_JOURNAL_VERSION;
     journal.updated_at = Utc::now().to_rfc3339();
     let path = journal_file_path(tx_root, &journal.tx_id);
-    write_atomic_json(&path, journal, &format!("jrn-{}", journal.tx_id))?;
+    let token = format!("jrn-{}", journal.tx_id);
+    if journal.post_commit_payload.is_some() {
+        // The first v1 reader silently ignores generic callbacks. Rename a
+        // required field on disk so it refuses this journal before replay.
+        // The public TxJournal serializer and IPC still expose "files".
+        let mut wire = serde_json::to_value(&*journal)?;
+        let fields = wire
+            .as_object_mut()
+            .ok_or_else(|| TxError::ValidationFailed("Invalid WAL record".into()))?;
+        let files = fields
+            .remove("files")
+            .ok_or_else(|| TxError::ValidationFailed("Missing WAL files".into()))?;
+        fields.insert("commitFiles".into(), files);
+        write_atomic_json(&path, &wire, &token)?;
+    } else {
+        write_atomic_json(&path, journal, &token)?;
+    }
     Ok(())
 }
 
@@ -1589,6 +1604,8 @@ mod boundary_tests {
         let path = journal_file_path(&lock.tx_dir(), "archive");
         let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let fields = old.as_object_mut().unwrap();
+        let files = fields.remove("commitFiles").unwrap();
+        fields.insert("files".into(), files);
         fields.insert("schemaVersion".into(), 1.into());
         fields.remove("postCommitPayload");
         fields.remove("postCommitSynced");
@@ -1622,9 +1639,23 @@ mod boundary_tests {
 
     #[test]
     fn pending_legacy_committed_payload_must_sync_before_archival() {
-        let fixture = Fixture::new("cold-metadata");
+        check_pending_commit(1, true);
+    }
+
+    #[test]
+    fn pending_committed_payload_must_sync_before_archival() {
+        check_pending_commit(1, false);
+        check_pending_commit(2, false);
+    }
+
+    fn check_pending_commit(version: u32, old_fields: bool) {
+        let fixture = Fixture::new(&format!("cold-metadata-{version}-{old_fields}"));
         let lock = fixture.lock();
-        let payload = serde_json::json!({}); // Restore in v1 records an empty map, not an absent hook.
+        let payload = if version == 2 {
+            serde_json::json!(["complete", "intent-hash"])
+        } else {
+            serde_json::json!({}) // An empty restore map still requires its hook.
+        };
         let result = crate::fault_injection::with(CrashPoint::AfterTerminalBeforeAudit, || {
             TxRequest::new("complete", "demo", "set", "m1", &[])
                 .post_commit(payload.clone(), &Metadata)
@@ -1634,17 +1665,68 @@ mod boundary_tests {
         let path = journal_file_path(&lock.tx_dir(), "complete");
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        value["schemaVersion"] = 1.into();
-        value.as_object_mut().unwrap().remove("postCommitPayload");
-        value["postCommitPatchedHashes"] = payload.clone();
-        value.as_object_mut().unwrap().remove("postCommitSynced");
-        value["backupStateSynced"] = false.into();
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(value["schemaVersion"], 1);
+        // Both original readers require "files" and would otherwise either
+        // forget the callback or misinterpret it as a hash map.
+        #[derive(Deserialize)]
+        struct OldReader {
+            files: Vec<TxFileEntry>,
+        }
+        assert!(serde_json::from_value::<OldReader>(value.clone()).is_err());
+        let ipc =
+            serde_json::to_value(load_journal_under_lock(&lock, "complete").unwrap()).unwrap();
+        assert!(ipc.get("commitFiles").is_none());
+        assert!(ipc["files"].is_array());
+        if version == 2 || old_fields {
+            let files = value
+                .as_object_mut()
+                .unwrap()
+                .remove("commitFiles")
+                .unwrap();
+            value["files"] = files;
+            assert!(serde_json::from_value::<OldReader>(value.clone())
+                .unwrap()
+                .files
+                .is_empty());
+        }
+        value["schemaVersion"] = version.into();
+        if old_fields {
+            value.as_object_mut().unwrap().remove("postCommitPayload");
+            value["postCommitPatchedHashes"] = payload.clone();
+            value.as_object_mut().unwrap().remove("postCommitSynced");
+            value["backupStateSynced"] = false.into();
+        }
+        let before = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &before).unwrap();
+        let pending = discover_pending_journals_readonly(lock.install_state_dir()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, TxState::Committed);
+        assert_eq!(pending[0].post_commit_payload.as_ref(), Some(&payload));
+        assert_eq!(fs::read(&path).unwrap(), before);
         assert!(reread_and_finalize_under_lock(&lock, &Sink).is_err());
         assert!(path.is_file());
         reread_and_finalize_under_lock_with_sync(&lock, &Sink, Some(&Metadata)).unwrap();
         let cold = load_journal_under_lock(&lock, "complete").unwrap();
         assert!(cold.post_commit_synced && !cold.is_blocking());
+        assert_eq!(cold.schema_version, 1);
+        let archived = lock
+            .install_state_dir()
+            .join("tx-archive/complete/tx-journal.json");
+        let mut sample = serde_json::to_value(&cold).unwrap();
+        sample["schemaVersion"] = 2.into();
+        let encoded = serde_json::to_vec(&sample).unwrap();
+        fs::write(&archived, &encoded).unwrap();
+        assert_eq!(
+            load_journal_under_lock(&lock, "complete")
+                .unwrap()
+                .post_commit_payload
+                .as_ref(),
+            Some(&payload)
+        );
+        assert_eq!(fs::read(&archived).unwrap(), encoded);
+        sample["schemaVersion"] = 3.into();
+        fs::write(&archived, serde_json::to_vec(&sample).unwrap()).unwrap();
+        assert!(load_journal_under_lock(&lock, "complete").is_err());
         assert_eq!(
             fs::read(lock.install_state_dir().join("metadata-applied")).unwrap(),
             serde_json::to_vec(&payload).unwrap()

@@ -733,7 +733,7 @@ mod hot {
     async fn older_managed_pack_does_not_mask_new_bundled_messages() {
         let t = tempfile::tempdir().unwrap();
         let c = make_coordinator(t.path(), vec![]);
-        sync(&c, "0.3.0-remote", false).await.unwrap();
+        sync(&c, "0.0.9-remote", false).await.unwrap();
         let active = c.get_active_pack_summaries().unwrap();
         let codex = active.iter().find(|p| p.app == TargetApp::Codex).unwrap();
         assert_eq!(codex.source_kind, "builtin");
@@ -743,8 +743,8 @@ mod hot {
             PackLocale::ZhCn,
         )
         .unwrap();
-        assert_eq!(old.0.pack_version, "0.3.0-remote");
-        let version = codex.pack_version.replace("-builtin", "-a");
+        assert_eq!(old.0.pack_version, "0.0.9-remote");
+        let version = format!("{}-a", codex.pack_version);
         sync(&c, &version, false).await.unwrap();
         let active = c.get_active_pack_summaries().unwrap();
         let codex = active.iter().find(|p| p.app == TargetApp::Codex).unwrap();
