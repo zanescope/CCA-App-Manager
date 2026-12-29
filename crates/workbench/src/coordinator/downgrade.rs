@@ -454,3 +454,29 @@ impl OperationCoordinator {
         Ok(snapshots)
     }
 }
+
+// Called with the ledger lock held. Do not acquire a resource lock or
+// access the vault here. A completed delete may leave only an empty marker
+// after the manifest and all ciphertext have already been retired.
+pub(super) fn pending_deletion(base: &Path) -> std::io::Result<bool> {
+    let checked = |path: &Path| tx_engine::checked_path(path).map_err(std::io::Error::other);
+    let dir = checked(&base.join("downgrade-snapshots"))?;
+    if !dir.try_exists()? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(valid_id) {
+            continue;
+        }
+        let path = checked(&entry.path())?;
+        if deletion::pending(&path).map_err(std::io::Error::other)? {
+            for item in fs::read_dir(path)? {
+                if item?.file_name() != deletion::MARKER {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}

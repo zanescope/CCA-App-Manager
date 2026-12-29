@@ -312,6 +312,33 @@ impl AuditStore {
         .map_err(|e| e.to_string())
     }
 
+    // A recovery receipt can predate both the UI tail and the last rotation.
+    // Use a locked, streaming view with the same legacy-upgrade projection.
+    pub(crate) fn contains_receipt(
+        &self,
+        matches: impl Fn(&AuditRecord) -> bool,
+    ) -> Result<bool, crate::WorkbenchError> {
+        self.snapshot(|| {
+            let upgrade = self.pending_upgrade()?;
+            if upgrade.as_ref().is_some_and(&matches) {
+                return Ok(true);
+            }
+            for path in self.paths()?.into_iter().rev() {
+                let mut file = segments::open_file(&path)?;
+                let mut found = false;
+                segments::recent(&mut file, path == self.log_path, |row| {
+                    found = !upgrade.as_ref().is_some_and(|r| same_event(r, &row)) && matches(&row);
+                    !found
+                })?;
+                if found {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .map_err(Into::into)
+    }
+
     pub(crate) fn validate_history(&self) -> Result<(), String> {
         self.snapshot(|| {
             self.pending_upgrade()?;
@@ -375,11 +402,18 @@ impl AuditStore {
     }
 
     pub fn clear(&self) -> Result<usize, crate::WorkbenchError> {
-        self.clear_inner()
+        self.clear_checked(|| Ok(()))
+    }
+
+    pub(crate) fn clear_checked(
+        &self,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> Result<usize, crate::WorkbenchError> {
+        self.clear_inner(check)
             .map_err(|e| crate::WorkbenchError::from(e).context("clear audit log failed"))
     }
 
-    fn clear_inner(&self) -> io::Result<usize> {
+    fn clear_inner(&self, check: impl FnOnce() -> io::Result<()>) -> io::Result<usize> {
         segments::check_path(&self.log_path)?;
         segments::check_path(&self.watermark_path())?;
         let parent = segments::parent(&self.log_path);
@@ -401,6 +435,7 @@ impl AuditStore {
             .truncate(false)
             .open(&lock_path)?;
         tx_engine::lock_file_for(&lock, WRITER_WAIT)?;
+        check()?;
 
         if let Some(pending) = self.pending_upgrade()? {
             self.finish_upgrade(&pending)?;

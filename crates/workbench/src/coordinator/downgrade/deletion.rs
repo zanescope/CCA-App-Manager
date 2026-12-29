@@ -3,7 +3,7 @@
 use super::*;
 use tx_engine::TargetLockGuard;
 
-const MARKER: &str = "delete-intent.json";
+pub(super) const MARKER: &str = "delete-intent.json";
 const DELETE: &str = "delete-downgrade-snapshot";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -166,8 +166,8 @@ impl OperationCoordinator {
             let existing = proof(&dir)?;
             let exact = files(&dir, &manifest, existing.as_ref())?;
             let seal = digest(&exact)?;
+            let primary = self.shared_state.install_dir_for(scope.primary()?)?.0;
             if let Some(key) = key.as_ref() {
-                let primary = self.shared_state.install_dir_for(scope.primary()?)?.0;
                 let locked = locks
                     .iter()
                     .find(|l| l.root_id() == primary)
@@ -177,37 +177,48 @@ impl OperationCoordinator {
                     return Err(changed());
                 }
                 op.transition(OperationPhase::Committing)?;
+                // Publish before the approval: a concurrent clear checks this
+                // marker under the same ledger lock as the audit append.
+                if existing.is_none() {
+                    tx_engine::write_atomic_json(&marker, &exact, &tx)?;
+                }
                 self.audit_store
                     .append_idempotent(AuditRecord {
                         timestamp: chrono::Utc::now().to_rfc3339(),
                         app: app.as_str().to_owned(),
                         action: "approve-downgrade-snapshot-deletion".into(),
                         tx_id: Some(tx.clone()),
-                        root_id: Some(primary),
+                        root_id: Some(primary.clone()),
                         target_path: id.to_owned(),
-                        before_sha256: Some(seal),
+                        before_sha256: Some(seal.clone()),
                         after_sha256: None,
                         backup_path: None,
                         files: Vec::new(),
                         note: "已确认删除指定的回退快照。".into(),
                     })
                     .map_err(WorkbenchError::unknown)?;
-                if existing.is_none() {
-                    tx_engine::write_atomic_json(&marker, &exact, &tx)?;
+            } else if existing.is_none() {
+                return Err(invalid());
+            }
+            // An idempotent append can succeed because a different receipt
+            // shares the same event identity, or a clear watermark covers it.
+            // Prove the actual seal before retiring the vault entry, and on
+            // every retry after a lost response.
+            if !self.audit_store.contains_receipt(|r| {
+                r.action == "approve-downgrade-snapshot-deletion"
+                    && r.app == app.as_str()
+                    && r.tx_id.as_deref() == Some(tx.as_str())
+                    && r.before_sha256.as_ref() == Some(&seal)
+                    && r.target_path == id
+                    && r.root_id.as_ref() == Some(&primary)
+            })? {
+                if existing.is_none() && proof(&dir)?.as_ref() == Some(&exact) {
+                    fs::remove_file(&marker)?;
+                    tx_engine::sync_parent(&marker)?;
                 }
-            } else {
-                // A lost response after key removal may be resumed only with
-                // the original confirmed plan and a matching durable receipt.
-                if existing.is_none()
-                    || !self.audit_store.list()?.iter().any(|r| {
-                        r.action == "approve-downgrade-snapshot-deletion"
-                            && r.app == app.as_str()
-                            && r.tx_id.as_deref() == Some(tx.as_str())
-                            && r.before_sha256.as_ref() == Some(&seal)
-                    })
-                {
-                    return Err(invalid());
-                }
+                return Err(invalid());
+            }
+            if key.is_none() {
                 op.transition(OperationPhase::Committing)?;
             }
             exact

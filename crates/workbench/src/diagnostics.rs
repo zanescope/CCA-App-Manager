@@ -623,6 +623,8 @@ mod tests {
 #[test]
 fn diagnostics_only_allow_known_ledger_tokens() {
     for id in [
+        "create-downgrade-snapshot",
+        "delete-downgrade-snapshot",
         "codex-store-upgrade",
         "deep_clean_execute",
         "backup_gc_planned",

@@ -993,6 +993,10 @@ fn clearing_audit_must_check_unscanned_installations_and_connection_homes() {
         "uninstall-tx.json",
         "connection-codex/pending.json",
         "connection-claude-desktop/pending.json",
+        "native-intent.json",
+        "backup-gc.json",
+        "backup-preparing/pending.json",
+        "signing-backup-plan.json",
     ] {
         let path = unscanned.join(marker);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

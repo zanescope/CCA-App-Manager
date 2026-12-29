@@ -58,8 +58,16 @@ impl OperationCoordinator {
             self.operation_tracker
                 .try_enter("audit-clear", &tx, OperationPhase::Finishing)?;
         let base = tx_engine::checked_path(self.shared_state.base_dir())?;
+        let clear = || {
+            self.audit_store.clear_checked(|| {
+                if super::downgrade::pending_deletion(&base)? {
+                    return Err(std::io::Error::other("请先完成回退快照删除，再清空审计。"));
+                }
+                Ok(())
+            })
+        };
         if !base.try_exists()? {
-            return self.audit_store.clear();
+            return clear();
         }
         let mut known = self
             .path_guard
@@ -119,7 +127,11 @@ impl OperationCoordinator {
                     return Err(pending());
                 }
             }
+            if tx_engine::has_pending_backup_work(&state)? {
+                return Err(pending());
+            }
             for marker in [
+                "native-intent.json",
                 "dir-publish.json",
                 "portable-staging.json",
                 "uninstall-tx.json",
@@ -139,7 +151,7 @@ impl OperationCoordinator {
                 ::connections::require_no_pending_switch(&state, client).map_err(|_| pending())?;
             }
         }
-        self.audit_store.clear()
+        clear()
     }
 
     /// Phase A: strictly read-only discovery of any unresolved or unfinalized journals

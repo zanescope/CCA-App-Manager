@@ -973,6 +973,31 @@ fn delete_resumes_only_an_authenticated_receipt_after_losing_the_vault_response(
     assert!(delete(&f.vault).is_err());
     assert_eq!(fs::read(&file).unwrap(), b"unexpected replacement");
     fs::write(&file, &saved).unwrap();
+    // The user-facing tail is bounded. The approval may be older than it.
+    let log = f.manager.audit_store.log_path();
+    let mut row = f
+        .manager
+        .audit_store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.action == "approve-downgrade-snapshot-deletion")
+        .unwrap();
+    fs::rename(log, log.with_file_name("audit-202612-001.jsonl")).unwrap();
+    row.action = "scan".into();
+    row.tx_id = None;
+    fs::write(
+        log,
+        format!("{}\n", serde_json::to_string(&row).unwrap()).repeat(501),
+    )
+    .unwrap();
+    assert!(f
+        .manager
+        .audit_store
+        .list()
+        .unwrap()
+        .iter()
+        .all(|r| r.action == "scan"));
     delete(&f.vault).unwrap();
     assert!(!dir.exists());
     assert_eq!(fs::read(f.home.join("auth.json")).unwrap(), b"kept");
@@ -1012,4 +1037,49 @@ fn installation_health_cannot_publish_a_deleted_retiring_or_stale_snapshot() {
         .unwrap();
     assert!(check().is_err());
     assert!(!health.exists());
+}
+
+#[test]
+fn unfinished_snapshot_deletion_keeps_its_audit_evidence() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "kept").unwrap();
+    let snap = f.capture(&f.preview()).unwrap();
+    let marker = f.path(&snap.id).join("delete-intent.json");
+    let log = f.manager.audit_store.log_path();
+    let before = fs::read(log).unwrap();
+    fs::write(&marker, b"interrupted").unwrap();
+    assert!(f.manager.clear_settled_audit().is_err());
+    assert_eq!(fs::read(log).unwrap(), before);
+    fs::remove_file(marker).unwrap();
+    assert!(f.manager.clear_settled_audit().unwrap() > 0);
+}
+
+#[test]
+fn mismatched_old_approval_never_authorizes_retiring_a_live_snapshot_key() {
+    let f = Fixture::new();
+    fs::write(f.home.join("auth.json"), "unchanged").unwrap();
+    let snapshot = f.capture(&f.preview()).unwrap();
+    let mut row = f
+        .manager
+        .audit_store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.action == CREATE)
+        .unwrap();
+    row.tx_id = Some(format!("delete-{}", snapshot.id));
+    row.action = "approve-downgrade-snapshot-deletion".into();
+    row.before_sha256 = Some("0".repeat(64));
+    row.target_path = snapshot.id.clone();
+    row.root_id = Some(f.manager.shared_state.install_dir_for(&f.home).unwrap().0);
+    f.manager.audit_store.try_push(row).unwrap();
+    let count = f.vault.0.lock().unwrap().len();
+    assert!(count > 0);
+    assert!(f
+        .manager
+        .delete_downgrade_snapshot_with_vault(APP, &snapshot.id, true, &f.vault)
+        .is_err());
+    assert_eq!(f.vault.0.lock().unwrap().len(), count);
+    assert!(!f.path(&snapshot.id).join("delete-intent.json").exists());
+    assert!(f.path(&snapshot.id).join("0.bin").is_file());
 }
