@@ -119,9 +119,8 @@ fn sanitize_action_token(action: &str) -> String {
         std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!("audit_actions.json")).expect("checked action labels")
         });
-    let action = action
-        .strip_prefix("claude-claude-portal-")
-        .map_or_else(|| action.to_owned(), |tail| format!("claude-portal-{tail}"));
+    let mut action = action.to_owned();
+    crate::operation_guard::display_kind(&mut action);
     if LABELS.contains_key(action.as_str()) {
         action
     } else {
@@ -339,7 +338,7 @@ pub fn collect_diagnostics(coordinator: &OperationCoordinator) -> DiagnosticRepo
         flavor_id: sanitize_safe_id_token(&coordinator.flavor_id),
         signature_policy,
         pinned_apps,
-        operation_snapshot: coordinator.operation_snapshot(),
+        operation_snapshot: coordinator.operation_snapshot().for_display(),
         health_status: health.status,
         health_issues: summarize_health_for_diagnostics(&health),
         scanned_roots,
@@ -676,4 +675,34 @@ fn diagnostics_preserve_known_app_and_history_tokens_only() {
         assert_eq!(sanitize_action_token(kind), kind);
     }
     assert_eq!(sanitize_app_token("unknown-client"), "other");
+}
+
+#[test]
+fn portal_labels_in_diagnostics_and_quit_keep_raw_identity_on_disk() {
+    use crate::operation_guard::{OperationPhase, QuitPolicy};
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = "antigravity-antigravity-portal-remove";
+    let display = "antigravity-portal-remove";
+    let c = crate::coordinator::OperationCoordinator::new(
+        tx_engine::SharedStateRoot::with_base_dir(tmp.path().join("state")),
+        crate::path_guard::PathGuard::empty(),
+        crate::audit_store::AuditStore::open(tmp.path().join("audit.jsonl")),
+        crate::default_flavor_id(),
+    );
+    let _guard = c
+        .operation_tracker
+        .enter(raw, "test", OperationPhase::Committing);
+    let QuitPolicy::Block { operation_kind, .. } = c.evaluate_quit_policy(false, false) else {
+        panic!("not protected");
+    };
+    assert_eq!(operation_kind.as_deref(), Some(display));
+    assert_eq!(
+        collect_diagnostics(&c)
+            .operation_snapshot
+            .operation_kind
+            .as_deref(),
+        Some(display)
+    );
+    assert_eq!(sanitize_action_token(raw), display);
+    assert_eq!(c.operation_snapshot().operation_kind.as_deref(), Some(raw));
 }

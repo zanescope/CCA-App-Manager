@@ -112,7 +112,7 @@ pub struct ActiveOperationSnapshot {
 
 // Legacy identities remain observable to internal listeners and recovery.
 // Normalize only the copies sent across the display boundary.
-fn display_kind(kind: &mut String) {
+pub(crate) fn display_kind(kind: &mut String) {
     for prefix in ["claude-", "antigravity-"] {
         if kind
             .strip_prefix(prefix)
@@ -480,7 +480,7 @@ impl OperationStateTracker {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
         if let Some(cb) = cb {
-            let snap = self.snapshot();
+            let snap = self.snapshot().for_display();
             let policy = QuitPolicy::evaluate(false, false, &snap);
             cb(&snap, &policy);
         }
@@ -654,7 +654,7 @@ impl OperationStateTracker {
     }
 
     pub fn evaluate_quit_policy(&self, force_quit: bool, confirm_close: bool) -> QuitPolicy {
-        let snap = self.snapshot();
+        let snap = self.snapshot().for_display();
         QuitPolicy::evaluate(force_quit, confirm_close, &snap)
     }
 
