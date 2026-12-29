@@ -463,6 +463,15 @@ test("explicit formats keep the reported balance scope and USD key limit distinc
     return true;
   };
   const reported = client({ balanceFormat: "reportedBalance" });
+  for (const currency of ["CNY","USD"]) {
+    wire.respond = (req,res) => {
+      if (!models(req,res)) json(res, {data: {balance: -5.2, currency, scope:"wallet"}});
+    };
+    assert.deepEqual(await reported.read(), {
+      ...status("valid"), balance: { amount:-5.2, currency, scope:"wallet" },
+    });
+    reported.advance(1000);
+  }
   for (const scope of ["accountAvailable", "wallet", "subscription", "rebate"]) {
     wire.respond = (req, res) => {
       if (!models(req, res)) json(res, { data: { balance: 8.85, currency: "CNY", scope } });
@@ -478,6 +487,13 @@ test("explicit formats keep the reported balance scope and USD key limit distinc
   assert.deepEqual(await reported.read(), status("valid"));
 
   const limited = client({ balanceFormat: "usdKeyLimit" });
+  wire.respond = (req, res) => {
+    if (!models(req,res)) json(res, {data: {limit: 100, limit_remaining: -5.2}});
+  };
+  assert.deepEqual(await limited.read(), {
+    ...status("valid"), balance: {amount: -5.2, scope: "keyBudget", currency:"USD"},
+  });
+  limited.advance(1000);
   wire.respond = (req, res) => {
     if (!models(req, res)) json(res, { data: { limit: 100, limit_remaining: 74.5, label: firstKey } });
   };
@@ -535,10 +551,20 @@ test("Sub2API usage scopes remain distinct from independent model key validation
   }
   assert.deepEqual(requests.map(({ url }) => url), ["/v1/models", "/balance", "/balance", "/balance", "/balance"]);
 
+  for (const [response, scope] of [
+    [{ ...subscription, remaining: -1 }, "subscription"],
+    [{ ...wallet, balance: -1, remaining: -1 }, "wallet"],
+    [{ ...exhausted, remaining: -1, quota: { ...quota.quota, remaining: -1 } }, "keyBudget"],
+  ]) {
+    payload = response;
+    assert.deepEqual(await sidebar.read(), { ...status("valid"), balance: { amount: -1, scope, currency: "USD" } });
+    sidebar.advance(1000);
+  }
+
   for (const response of [
     { ...wallet, unit: "CNY" }, { ...wallet, isValid: false }, { ...wallet, code: 500 },
     { ...wallet, balance: 9 }, { ...wallet, subscription: subscription.subscription },
-    { ...subscription, remaining: -1 }, { ...subscription, remaining: 11 },
+    { ...subscription, remaining: "-1" }, { ...subscription, remaining: 11 },
     { ...subscription, subscription: {} }, { ...quota, status: "expired" },
     { ...quota, quota: { ...quota.quota, remaining: 9 } },
     { ...quota, quota: undefined, rate_limits: [{ remaining: 3 }] },
@@ -666,10 +692,16 @@ test("New API converts explicitly scoped raw quotas after independent key valida
   });
   assert.deepEqual(requests.map(({ url }) => url), ["/v1/models", "/balance", "/v1/models", "/balance"]);
 
+  payload = { code: true, data: { ...raw, user_quota: { ...raw.user_quota, total_available: -1 } } };
+  wallet.advance(1000);
+  assert.deepEqual(await wallet.read(), {
+    ...status("valid"), balance: { amount: -0.00001, scope: "wallet", currency: "CNY" },
+  });
+
   for (const data of [
     { ...raw, user_quota: undefined },
     { ...raw, user_quota: { ...raw.user_quota, total_available: "885000" } },
-    { ...raw, user_quota: { ...raw.user_quota, total_available: -1 } },
+    { ...raw, user_quota: { ...raw.user_quota, total_available: -1.5 } },
     { ...raw, user_quota: { ...raw.user_quota, total_available: 2 ** 53 } },
     { ...raw, expires_at: 1 },
     { ...raw, object: "credit_summary" },
@@ -1145,18 +1177,18 @@ test("native New API homepage rechecks both same-origin endpoints before opening
   assert.deepEqual(await sidebar.read("display"), { active: false, hidden: true });
 });
 
-test("CNY usage accepts only valid nonnegative remaining balances and masks them in privacy mode", async t => {
+test("CNY usage accepts valid signed remaining balances and masks them in privacy mode", async t => {
   const {client,wire,setPrivacy} = await fixture(t);
   const sidebar = client({balanceFormat:"cnyUsage"});
   const valid = {unit:"CNY",isValid:true,remaining:12.34};
   let body = valid;
   wire.respond = (req,res) => json(res,req.url === "/v1/models" ? {data:[{id:"demo"}]} : body);
-  for (const amount of [0,12.34]) {
+  for (const amount of [0,12.34,-1]) {
     body = {...valid,remaining:amount};
     assert.deepEqual(await sidebar.read(),{...status("valid"),balance:{amount,scope:"accountAvailable",currency:"CNY"}});
     sidebar.advance(1000);
   }
-  for (const bad of [{unit:"USD"},{isValid:false},{remaining:-1},{remaining:"123"},{error:{message:firstKey}}]) {
+  for (const bad of [{unit:"USD"},{isValid:false},{remaining:null},{remaining:"123"},{error:{message:firstKey}}]) {
     body = {...valid,...bad};
     const reply = await sidebar.read();
     assert.equal(reply.balance,undefined);

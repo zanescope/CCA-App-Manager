@@ -355,6 +355,45 @@ for (const client of ["codex", "claude", "antigravity"]) {
   });
 }
 
+test("not-listed with private models keeps the key and a reachable confirmation", async t => {
+  const calls = [];
+  const { api, panel, win } = await mountWidget(t, {
+    keyClient: "codex",
+    onEditKey: async (_, data) => {
+      if (!data) return { ticket: "masked", picker: true };
+      calls.push({ ...data });
+      return calls.length === 1 ? "not-listed" : "replaced";
+    },
+    onRefresh: () => {},
+  });
+  const click = async selector => {
+    trustedClick(win, panel.querySelector(selector));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  api.openPopover();
+  api.render({ activeSlot: "provider", gatewayState: "active", canEditKey: true, actions: regularActions() });
+  await click(".gear");
+  const key = win.__testField.querySelector("input");
+  key.value = "proposed-key";
+  key.dispatchEvent(new win.Event("input", { bubbles: true }));
+  const submit = panel.querySelector(".key-page .primary");
+  let focused = false;
+  const focus = submit.focus.bind(submit);
+  submit.focus = options => { focused = true; focus(options); };
+  await click(".key-page .primary");
+  assert.equal(key.value, "proposed-key");
+  assert.equal(panel.querySelector(".edit-models").disabled, true);
+  assert.equal(submit.disabled, false);
+  assert.match(submit.textContent, /仍保留原模型/);
+  assert.equal(focused, true);
+  await click(".key-page .primary");
+  assert.deepEqual(calls, [
+    { ticket: "masked", key: "proposed-key" },
+    { ticket: "masked", key: "proposed-key", keep: true },
+  ]);
+  assert.equal(key.value, "");
+});
+
 test("not-listed prevents an empty-key retry when a new key and model were submitted", async t => {
   const calls = [];
   const {api,panel,win} = await mountWidget(t, {
@@ -695,6 +734,17 @@ test("native key submissions require the same window, mode and revision and do n
     assert.equal(await edit("replace",()=>false,apply,owner),"unavailable");
     assert.equal(await edit("replace --arg",yes,apply,owner),"unavailable");
     assert.equal(calls.length,count);
+    output = { revision, picker: true, models: null };
+    const masked = await edit("replace",yes,apply,owner);
+    assert.equal(masked.picker,true);
+    assert.equal("models" in masked,false);
+    const replacement = {ticket:masked.ticket,key:"proposed-key"};
+    output = "not-listed";
+    assert.equal(await edit("replace",yes,apply,owner,replacement),"not-listed");
+    assert.equal(await edit("replace",yes,apply,owner,{...replacement,key:"",keep:true}),"invalid");
+    output = "replaced";
+    assert.equal(await edit("replace",yes,apply,owner,{...replacement,keep:true}),"replaced");
+    assert.deepEqual(calls.at(-1).submission,{revision,key:"proposed-key",keep:true});
     for (const mode of ["setup","standby","replace"]) {
       output = { revision };
       const { ticket } = await edit(mode,yes,apply,owner);
@@ -1667,6 +1717,9 @@ test("Claude Chat relays visible turns in both directions without submitting the
 
 for (const [scenario, account, expected] of [
   ["balance only", 12.34, [["剩余额度：¥12.34", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
+  ["negative legacy CNY", -5.2, [["剩余额度：-¥5.20", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
+  ["negative CNY", {amountCny:-5.2}, [["剩余额度：-¥5.20", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
+  ["negative USD", {currency:"USD",amount:-5.2}, [["剩余额度：-$5.20", "充值", "↗"], ["使用记录对账", "↗"], ["API 密钥与分组", "↗"]]],
   ["all", {amountCny:0, usageDisplay:"今日 ¥0.00", groupName:"团队 A"},
     [["剩余额度：¥0.00", "充值", "↗"], ["今日消耗：¥0.00", "记录", "↗"], ["密钥分组：团队 A", "密钥", "↗"]]],
   ["group only", {groupName:"团队 A", usageDisplay:"  "},
@@ -1705,6 +1758,7 @@ for (const [scenario, account, expected] of [
     win.dispatchEvent(new win.Event("blur"));
     assert.equal(shadow.querySelector(".brand-label").textContent, "Fixture");
     assert.doesNotMatch(shadow.innerHTML, /12\.34|团队 A|今日|sk-private|¥0\.00/);
+    assert.doesNotMatch(shadow.innerHTML, /5\.20/);
     assert.match(shadow.querySelector(".link-btn").textContent, /查余额 · 充值/);
   });
 }

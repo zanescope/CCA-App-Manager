@@ -460,7 +460,9 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
   function amountText(value) {
     const valid=money(value);
     if (!valid) return null;
-    return valid.currency==="USD" ? "$"+valid.amount.toFixed(2) : "¥"+valid.amountCny.toFixed(2);
+    const usd = valid.currency === "USD";
+    const amount = usd ? valid.amount : valid.amountCny;
+    return (amount < 0 ? "-" : "") + (usd ? "$" : "¥") + Math.abs(amount).toFixed(2);
   }
 
   function sanitizeBadgeIcon(raw) {
@@ -637,7 +639,7 @@ const __CCA_PORTAL_MAIN_HELPERS__ = (() => {
             ? Object.fromEntries(fields.map(k => [k, typeof info.models[k] === "string" ? info.models[k] : ""])) : null;
           editors.set(owner, { mode, ticket, revision: info.revision, opened: Date.now(), models, fields, review, picker: info.picker === true });
           if (review) return {ticket, current:info.current, next:info.next, keyChanged:!!info.keyChanged, changed:!!info.changed};
-          return models ? {ticket, models, ...(info.picker ? {picker:true} : {})} : {ticket};
+          return {ticket, ...(models ? {models} : {}), ...(info.picker === true ? {picker:true} : {})};
         }
         const editor = editors.get(owner);
         if (!editor || editor.mode !== mode || editor.ticket !== input.ticket ||

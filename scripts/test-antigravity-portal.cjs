@@ -1007,7 +1007,7 @@ test('Antigravity portal preload integrates into Settings footer row (expanded/c
   await win.happyDOM.close();
 });
 
-test('Antigravity presents accountAvailable CNY only for an explicit reveal on the active origin', async t => {
+test('Antigravity presents accountAvailable CNY and USD only for an explicit reveal on the active origin', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cca-ag-cny-'));
   t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
   const routeStatePath = path.join(dir,'route.json');
@@ -1028,7 +1028,11 @@ test('Antigravity presents accountAvailable CNY only for an explicit reveal on t
   assert.equal((await read()).amountDisplay,'¥12.34');
   body={...valid,balance:0};
   assert.equal((await read()).amountDisplay,'¥0.00');
-  for(const bad of [{currency:'USD'},{balance:'10'},{scope:'other'},{error:true},{keyValid:false}]){
+  for (const [currency,balance,expected] of [['USD',12.34,'$12.34'],['CNY',-5.2,'-¥5.20'],['USD',-5.2,'-$5.20']]) {
+    body={...valid,currency,balance};
+    assert.equal((await read()).amountDisplay,expected);
+  }
+  for(const bad of [{currency:'EUR'},{balance:'10'},{scope:'other'},{error:true},{keyValid:false}]){
     body={...valid,...bad};
     assert.equal((await read()).amountDisplay,null);
   }
@@ -1975,7 +1979,9 @@ for (const slot of ['official', 'provider']) {
     assert.equal(retained.balanceUpdatedAt, first.balanceUpdatedAt);
     reply = { identity: 'c'.repeat(64), amountCny: null };
     assert.equal((await query()).amountDisplay, null);
-    for (const invalid of [null, { amountCny: 12 }, { identity, amountCny: '32' }, -4, Infinity]) {
+    reply = -4;
+    assert.equal((await query()).amountDisplay, '-¥4.00');
+    for (const invalid of [null, { amountCny: 12 }, { identity, amountCny: '32' }, -Infinity, Infinity]) {
       reply = invalid;
       const result = await query();
       assert.equal(result.amountDisplay, null);

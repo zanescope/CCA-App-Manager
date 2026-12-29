@@ -124,7 +124,9 @@ test("negative and dollar balances replace previously positive CNY receipts",asy
   const read=()=>{now+=300001;return runtime.querySnapshot({autoBalance:true});};
   assert.equal((await read()).amountDisplay,"¥20.00");
   amount={amountCny:-1.5};
-  assert.equal((await read()).amountDisplay,"¥-1.50");
+  assert.equal((await read()).amountDisplay,"-¥1.50");
+  amount={amount:-3.45,currency:"USD"};
+  assert.equal((await read()).amountDisplay,"-$3.45");
   amount={amount:3.45,currency:"USD"};
   assert.equal((await read()).amountDisplay,"$3.45");
 });

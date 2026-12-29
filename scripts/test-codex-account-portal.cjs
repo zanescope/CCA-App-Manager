@@ -1523,6 +1523,19 @@ test("provider action requires an active local row and exactly one current misma
   assert.equal(find("button"), null);
 });
 
+for (const [currency,expected] of [["CNY", "-¥5.20"], ["USD", "-$5.20"]]) {
+  test('Codex direct negative ' + currency + ' displays the sign before the symbol', async t => {
+    const { open, find } = await codexMenuFixture(t, { initial: {
+      account: { mode: "provider", keyStatus:"valid", hidden:false, balance:{ currency, amount:-5.2, scope:"wallet" } },
+      status: { status: "ready", from: "Provider" },
+      display: { active:true, hidden:false }, privacy: {hidden:false},
+    } });
+    open();
+    await wait(30);
+    assert.ok(find(".panel").textContent.includes(expected), find(".panel").textContent);
+  });
+}
+
 test('Codex brand opens only the public website and does not request account data', async t => {
   const { find, click, calls } = await codexMenuFixture(t, {
     initial: { meta: { brandName: 'Fixture' }, 'open-link': true },

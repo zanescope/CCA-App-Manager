@@ -1456,6 +1456,8 @@ test("Claude balance checks managed route and privacy on both sides of a read", 
   assert.equal(await read({...event, senderFrame: {url:frame.url}}), null);
   assert.equal(count, 0);
   assert.equal(await read(event), 0);
+  assert.equal(await setup(async () => -5.2)("balance")(event), -5.2);
+  assert.equal(await setup(async () => -Infinity)("balance")(event), null);
   assert.equal(await handlers("display")(event), true);
   const state = await handlers("get-state")(event);
   assert.equal(state.balanceEnabled, true);

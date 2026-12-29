@@ -127,7 +127,7 @@ function validatedKey(result, format, validationProtocol) {
 
 function sub2ApiBalance(data, numeric) {
   // /v1/usage may answer for expired keys and can omit totals for window-only limits.
-  if (data.unit !== "USD" || data.isValid !== true || !numeric(data.remaining) || data.remaining < 0) return;
+  if (data.unit !== "USD" || data.isValid !== true || !numeric(data.remaining)) return;
   const amount = data.remaining;
   const wallet = Object.hasOwn(data, "balance");
   const subscription = Object.hasOwn(data, "subscription");
@@ -135,7 +135,7 @@ function sub2ApiBalance(data, numeric) {
     const quota = data.quota;
     if (wallet || subscription || quota?.unit !== "USD" || quota.remaining !== amount ||
         !Number.isFinite(quota.limit) || quota.limit <= 0 || amount > quota.limit ||
-        (data.status !== "active" && !(data.status === "quota_exhausted" && amount === 0))) return;
+        (data.status !== "active" && !(data.status === "quota_exhausted" && amount <= 0))) return;
     return { amount, scope: "keyBudget", currency: "USD" };
   }
   if (data.mode !== "unrestricted" || wallet === subscription || Object.hasOwn(data, "quota")) return;
@@ -155,11 +155,11 @@ function newApiTokenBalance(data, quota, numeric) {
   const usage = keyBudget ? data : data.user_quota;
   if (errorEnvelope(usage)) return;
   const { total_available: remaining, total_used: used, total_granted: granted } = usage;
-  if (!Number.isSafeInteger(remaining) || remaining < 0 || !numeric(remaining) ||
+  if (!Number.isSafeInteger(remaining) || !numeric(remaining) ||
       !Number.isSafeInteger(used) || used < 0) return;
-  if (keyBudget && (data.unlimited_quota || !Number.isSafeInteger(granted) || granted - used !== remaining)) return;
+  if (keyBudget && (data.unlimited_quota || !Number.isSafeInteger(granted) || granted < 0 || granted - used !== remaining)) return;
   const amount = remaining / quota.quotaUnitsPerCurrencyUnit;
-  if (numeric(amount) && amount <= Number.MAX_SAFE_INTEGER) {
+  if (numeric(amount) && Math.abs(amount) <= Number.MAX_SAFE_INTEGER) {
     return { amount, scope: quota.scope, currency: quota.currency };
   }
 }
@@ -171,7 +171,7 @@ function inspectBalance(result, format, token, newApiQuota) {
     const data = result.data;
     if (errorEnvelope(data)) return {};
     const valid = data.isValid === true && data.unit === "CNY" &&
-      numeric(data.remaining) && data.remaining >= 0;
+      numeric(data.remaining);
     return {
       successfulJson: true,
       fields: valid ? { balance: { amount: data.remaining, scope: "accountAvailable", currency: "CNY" } } : undefined,
@@ -200,7 +200,7 @@ function inspectBalance(result, format, token, newApiQuota) {
     if (cny && numeric(data.balance)) fields = { balanceCny: data.balance };
   } else if (format === "reportedBalance") {
     if ((cny || data.currency === "USD") && balanceScopes.has(data.scope) &&
-        numeric(data.balance) && data.balance >= 0) {
+        numeric(data.balance)) {
       fields = { balance: { amount: data.balance, scope: data.scope, currency: data.currency } };
     }
   } else {
@@ -208,7 +208,7 @@ function inspectBalance(result, format, token, newApiQuota) {
     const amount = isBudget ? data.remaining : data.limit_remaining;
     const ceiling = isBudget ? data.budget : data.limit;
     if ((data.currency === undefined || data.currency === "USD") && data.is_management_key !== true &&
-        numeric(amount) && Number.isFinite(ceiling) && amount >= 0 && amount <= ceiling) {
+        numeric(amount) && Number.isFinite(ceiling) && ceiling >= 0 && amount <= ceiling) {
       fields = { balance: { amount, scope: "keyBudget", currency: "USD" } };
     }
   }

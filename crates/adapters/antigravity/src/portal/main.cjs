@@ -474,7 +474,7 @@ function createRuntime(deps) {
       const legacy = typeof value === 'number';
       const identity = legacy ? Symbol() : typeof value?.identity === 'string' && /^[a-f0-9]{64}$/i.test(value.identity)
         ? value.identity : null;
-      const amount = legacy && value<0 ? null : __ccaShared.amountText(value);
+      const amount = __ccaShared.amountText(value);
       if (identity && amount) {
         lastBalance = { identity, visible: { amountDisplay: amount, balanceUpdatedAt: Date.now() } };
       } else if (!identity || value?.amountCny !== null || identity !== lastBalance?.identity) {
@@ -962,15 +962,16 @@ function createRuntime(deps) {
       if (seq !== snapshotSeq) {
         return { stale: true, seq };
       }
-      const account = data && data.currency === 'CNY' && data.scope === 'accountAvailable' &&
-        Number.isFinite(data.balance) && data.balance >= 0 && data.balance !== Number(token) &&
+      const account = data && ['CNY', 'USD'].includes(data.currency) && data.scope === 'accountAvailable' &&
+        Number.isFinite(data.balance) && data.balance !== Number(token) &&
         !data.error && data.success !== false && data.keyValid !== false;
       const keyValid = account || (data && data.keyValid === true);
       const keyInvalid = data && data.keyValid === false;
       let amountText = null;
       base.privacyLocked = privacyLocked || Boolean(isPrivacyHidden());
       if (includeAmount && keyValid && !base.privacyLocked) {
-        if (account) amountText = '¥' + data.balance.toFixed(2);
+        if (account) amountText = __ccaShared.amountText(data.currency === 'USD'
+          ? { currency: 'USD', amount: data.balance } : data.balance);
         else if (!data.error && data.success !== false && typeof data.displayAmount === 'string' &&
           data.displayAmount.length <= 100 && data.displayAmount.trim() && !data.displayAmount.includes(token) &&
           !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|sk-|bearer\s|:\/\//i.test(data.displayAmount)) {

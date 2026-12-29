@@ -1034,7 +1034,7 @@ function installClaudePortalMain(electron, options = {}) {
       lastCredit = null;
       // Older helpers return only a number. Never forward arbitrary helper properties.
       const amount = typeof result === "number" ? result : result?.amountCny;
-      const amountCny = Number.isFinite(amount) && amount >= 0 ? amount : null;
+      const amountCny = Number.isFinite(amount) ? amount : null;
       const usageDisplay = typeof result?.usageDisplay === "string" ? result.usageDisplay.trim() : "";
       const groupName = typeof result?.groupName === "string" ? result.groupName.trim() : "";
       const value = usageDisplay || groupName ? { amountCny, usageDisplay, groupName } : amountCny;

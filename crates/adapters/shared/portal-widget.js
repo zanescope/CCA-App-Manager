@@ -60,14 +60,12 @@ function ccaPortalRoute({ brand, slot, configured, signedOut, keyStatus, allowSw
     allowSwitch: allowSwitch !== false && (provider || (activeSlot === "official" && configured === true)) };
 }
 
-function formatCcaCnyAmount(amount) {
-  return Number.isFinite(amount) && amount >= 0 ? "¥" + amount.toFixed(2) : "";
-}
-
 function formatCcaPluginAmount(receipt) {
-  if (receipt?.currency==="USD" && Number.isFinite(receipt.amount)) return "$"+receipt.amount.toFixed(2);
-  if (Number.isFinite(receipt?.amountCny)) return "¥"+receipt.amountCny.toFixed(2);
-  return formatCcaCnyAmount(receipt);
+  const usd = receipt?.currency === "USD" && Number.isFinite(receipt.amount);
+  const amount = usd ? receipt.amount : typeof receipt === "number" ? receipt : receipt?.amountCny;
+  return Number.isFinite(amount)
+    ? (amount < 0 ? "-" : "") + (usd ? "$" : "¥") + Math.abs(amount).toFixed(2)
+    : "";
 }
 
 // Fail-closed local privacy/visibility monitor shared by all desktop preloads.
@@ -1880,9 +1878,11 @@ function createCcaUnifiedPortalWidget(adapter) {
         if (replacingKey) edit.requireKey = true;
         if (fromModels) closeModels();
         edit.keep = !edit.modelChanged && Boolean(input.value);
-        edit.error = edit.keep ? "原模型不可用，请修改配置或确认保留。" : "模型列表已变化，请重新选择。";
+        edit.error = !edit.models ? "模型列表已被隐私模式隐藏。可确认保留原模型，或关闭隐私模式后重新编辑。"
+          : edit.keep ? "原模型不可用，请修改配置或确认保留。" : "模型列表已变化，请重新选择。";
         updateKeyPage();
         if (!popoverOpen) leaveKeyPage(false);
+        else if (editModels.disabled) (submit.disabled ? input : submit).focus({preventScroll:true});
         else editModels.focus({preventScroll:true});
         return;
       }

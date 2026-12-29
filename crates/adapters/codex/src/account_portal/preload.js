@@ -327,6 +327,7 @@
       const value = new Intl.NumberFormat("zh-CN", {
         style: "currency",
         currency: balance.currency,
+        currencyDisplay: "narrowSymbol",
         maximumFractionDigits: balance.currency === "USD" ? 4 : 2,
       }).format(balance.amount);
       return value;
