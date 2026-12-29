@@ -6,10 +6,13 @@ import { BusyButton, BusyProvider } from "../../src/shared/BusyButton";
 import { FlavorProvider } from "../../src/app/FlavorContext";
 import { WorkbenchHeader } from "../../src/app/WorkbenchHeader";
 import { OperationProgressBar } from "../../src/app/OperationProgressBar";
+import { ProcessCloseSource } from "../../src/app/ProcessCloseController";
+import { UnverifiedVersionDialog } from "../../src/features/localization/UnverifiedVersionDialog";
 import { LocalizationPage, PackUpdaterCard } from "../../src/features/localization/LocalizationPage";
 import { DEFAULT_REPO_I18N_PACKS_MANIFEST_URL } from "../../src/features/lifecycle/catalogSources";
 import {
   isBackupPending,
+  installedClientVersion,
   formatClientInstallKind,
   formatClientInstallKindTooltip,
 } from "../../src/features/localization/clientMetadata";
@@ -308,6 +311,20 @@ test("OperationProgressBar renders multiple concurrent operations and cancels th
   expect(updatedCards[1].querySelector("button").textContent).toBe("取消此操作");
   expect(updatedCards[1].querySelector("button").disabled).toBe(false);
 });
+
+// Mount the same prompts as App when a test runs just one layout.
+function StandaloneClientPage({ Page = LocalizationPage, ...props }) {
+  const { actions, scan } = props;
+  const prompt = actions.unverifiedVersionPrompt;
+  return <>
+    <Page {...props} renderDialogs={false} />
+    <ProcessCloseSource prompt={actions.runningProcessPrompt}
+      onConfirm={actions.confirmCloseAndContinue} onCancel={actions.dismissRunningProcessPrompt} />
+    <UnverifiedVersionDialog prompt={prompt}
+      detectedVersion={prompt ? installedClientVersion(prompt.client, scan) : null}
+      onConfirm={actions.confirmAcceptUnverifiedVersion} onCancel={actions.dismissUnverifiedVersionPrompt} />
+  </>;
+}
 
 test("queued operations can be cancelled individually and start in place when the previous operation ends", async () => {
   let changed;
@@ -1682,7 +1699,7 @@ test("one-click localization prompts to close running app and auto-continues aft
     };
     const actions = useLocalization({ onStatus, refreshAll, refreshAuditLogs });
     return (
-      <LocalizationPage
+      <StandaloneClientPage
         scan={scan}
         privacyMode={false}
         actions={actions}
@@ -1787,7 +1804,7 @@ test("running-app prompt also works in sidebar layout, handles close failures, a
     };
     const actions = useLocalization({ onStatus, refreshAll, clearCloseFailure });
     return (
-      <SidebarAppManagementPage
+      <StandaloneClientPage Page={SidebarAppManagementPage}
         scan={scan}
         privacyMode={false}
         actions={actions}
@@ -2055,7 +2072,7 @@ test("background-only process hint, restore prompt, Deep Clean close-and-rescan,
     };
     const actions = useLocalization({ onStatus, refreshAll });
     return (
-      <LocalizationPage
+      <StandaloneClientPage
         scan={scan}
         privacyMode={false}
         actions={actions}
@@ -2272,7 +2289,7 @@ test("unverified version change opens confirmation dialog, accepts baseline, and
     };
     const actions = useLocalization({ onStatus, refreshAll, refreshAuditLogs });
     return (
-      <LocalizationPage
+      <StandaloneClientPage
         scan={scan}
         privacyMode={false}
         actions={actions}
@@ -2937,7 +2954,7 @@ test("confirming RunningProcessDialog and UnverifiedVersionDialog closes modal i
     const actions = useLocalization({ onStatus, refreshAll, refreshAuditLogs });
     const [selected, setSelected] = React.useState("antigravity");
     return (
-      <LocalizationPage
+      <StandaloneClientPage
         scan={scan}
         privacyMode={false}
         actions={actions}

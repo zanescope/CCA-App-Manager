@@ -8,7 +8,7 @@ import { BusyProvider, useOptionalBusyStore } from "../../src/shared/BusyButton"
 import { useLocalizationRecovery } from "../../src/features/localization/useLocalizationRecovery";
 import { ClientLanguageAction, languageMenu } from "../../src/features/localization/ClientActions";
 import { ClientLocalizationCard } from "../../src/features/localization/ClientLocalizationCard";
-import { ClientDialogs } from "../../src/features/localization/ClientDialogs";
+import { MissingPackDialog } from "../../src/features/localization/MissingPackDialog";
 import { localizationAction } from "../../src/features/localization/clientMetadata";
 import { useLocalization } from "../../src/features/localization/useLocalization";
 import { CodexLocaleRecovery } from "../../src/features/localization/CodexLocaleRecovery";
@@ -142,8 +142,7 @@ test.each([false, true])("deferred automatic recovery opens the two pack choices
     const language = localizationAction("codex", next, actions, report);
     return <>
       <ClientLanguageAction client="codex" actions={actions} language={language} done={false} sidebar={sidebar} />
-      <ClientDialogs client="codex" scan={next} actions={actions} privacyMode={privacyMode}
-        packOpen={false} closePack={vi.fn()} showRecovery />
+      <MissingPackDialog actions={actions} privacyMode={privacyMode} />
     </>;
   }
   ipc.localizeCodex.mockResolvedValue({ menuStats: { replacedCount: 1 } });

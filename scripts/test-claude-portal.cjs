@@ -990,11 +990,11 @@ test("Claude portal exposes footer IPC and preserves native tray and application
     const trayLabels = augmentedTray.template.map((i) => i.id || i.label || i.type);
     assert.equal(trayLabels.at(-1), "退出");
     assert.equal(augmentedTray, stockTrayMenu);
-    assert.equal(trayLabels.includes(portal.CCA_CLAUDE_TRAY_ID), false);
+    assert.equal(trayLabels.includes("cca-claude-portal-tray"), false);
 
     tray.setContextMenu(augmentedTray);
     assert.equal(
-      inspect().lastTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
+      inspect().lastTrayMenu.template.filter((i) => i.id === "cca-claude-portal-tray").length,
       0,
     );
 
@@ -1017,8 +1017,10 @@ test("Claude portal exposes footer IPC and preserves native tray and application
     assert.equal(state.maskedBalance, "****");
     assert.equal(state.modelGroupsEnabled, false);
     assert.equal(inspect().handlers.has("cca-claude-portal:groups"),false);
-    assert.equal(state.hasAppMenuEntry, false);
-    assert.equal(state.hasTrayEntry, false);
+    assert.equal(appMenu.template.some(item => item.id === "cca-claude-portal-menu"), false);
+    assert.equal(augmentedTray.template.some(item => item.id === "cca-claude-portal-tray"), false);
+    assert.deepEqual(appMenu.template.map(item => item.label), ["文件", "视图"]);
+    assert.deepEqual(augmentedTray.template.map(item => item.label), ["显示窗口", "重置窗口位置", "退出"]);
     assert.equal(JSON.stringify(state).includes("sk-test-fixture"), false);
     await inspect().handlers.get("cca-claude-portal:open-website")(event);
     assert.deepEqual(inspect().openedUrls, ["https://portal.example.com/account"]);
@@ -1309,7 +1311,7 @@ test("Claude portal preserves Windows hamburger and tray popup identity across r
     electron.Menu.setApplicationMenu(stockAppMenu);
     assert.equal(electron.Menu.getApplicationMenu(), stockAppMenu);
     assert.equal(
-      stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
+      stockAppMenu.items.filter((i) => i.id === "cca-claude-portal-menu").length,
       0,
     );
 
@@ -1318,7 +1320,7 @@ test("Claude portal preserves Windows hamburger and tray popup identity across r
     stockAppMenu.popup({});
     assert.equal(appPopupCalls, 2);
     assert.equal(
-      stockAppMenu.items.filter((i) => i.id === portal.CCA_CLAUDE_MENU_ID).length,
+      stockAppMenu.items.filter((i) => i.id === "cca-claude-portal-menu").length,
       0,
     );
 
@@ -1334,11 +1336,11 @@ test("Claude portal preserves Windows hamburger and tray popup identity across r
     const poppedLabels = lastPoppedTrayMenu.template.map((i) => i.id || i.label || i.type);
     assert.equal(poppedLabels.at(-1), "退出");
     assert.equal(lastPoppedTrayMenu, trayMenu);
-    assert.equal(poppedLabels.includes(portal.CCA_CLAUDE_TRAY_ID), false);
+    assert.equal(poppedLabels.includes("cca-claude-portal-tray"), false);
 
     tray.popUpContextMenu(lastPoppedTrayMenu);
     assert.equal(
-      lastPoppedTrayMenu.template.filter((i) => i.id === portal.CCA_CLAUDE_TRAY_ID).length,
+      lastPoppedTrayMenu.template.filter((i) => i.id === "cca-claude-portal-tray").length,
       0,
     );
   } finally {
