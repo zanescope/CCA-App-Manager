@@ -1,7 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { getLocalizationTerms, type LocalizationTerm, type PackLocale } from "../../shared/ipc";
 import { CLIENT_DISPLAY_NAMES } from "./clientMetadata";
+import { useModalFocus } from "../../ui/ModalDialog";
 
 interface Props {
   client: "claude" | "antigravity";
@@ -16,8 +17,12 @@ function normalize(value: string) {
 
 // Use only the shipped dictionaries. Neither search text nor clipboard contents
 // are part of the IPC. Close the dialog to discard the search and results.
-function ReferenceDialog({ client, locale = "zh-CN", onClose }: Props & { onClose: () => void }) {
+function ReferenceDialog({ client, locale = "zh-CN", onClose, trigger }: Props & {
+  onClose: () => void;
+  trigger: RefObject<HTMLButtonElement | null>;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const search = useRef<HTMLInputElement>(null);
   const title = useId();
   const [terms, setTerms] = useState<LocalizationTerm[] | null>(null);
   const [query, setQuery] = useState("");
@@ -26,7 +31,6 @@ function ReferenceDialog({ client, locale = "zh-CN", onClose }: Props & { onClos
   useEffect(() => {
     const element = dialog.current!;
     element.showModal();
-    element.querySelector("input")?.focus();
     let cancelled = false;
     getLocalizationTerms(client, locale).then(
       result => { if (!cancelled) setTerms(result); },
@@ -37,6 +41,7 @@ function ReferenceDialog({ client, locale = "zh-CN", onClose }: Props & { onClos
       element.close();
     };
   }, [client, locale]);
+  useModalFocus(dialog, { trigger, initialFocusRef: search, onClose });
 
   const index = useMemo(() => terms?.map(term => ({
     term, en: normalize(term.source), zh: normalize(term.target),
@@ -60,7 +65,7 @@ function ReferenceDialog({ client, locale = "zh-CN", onClose }: Props & { onClos
       <p className="modal-lead">{client === "antigravity"
         ? "在 Antigravity 打开 Settings → Appearance → Language，选择简体中文或繁體中文。如果没有 Language 选项，可在下方查词。"
         : "当前版本无法安全应用汉化补丁。可在下方查找 Claude 的菜单、按钮和设置，原应用保持不变。"}</p>
-      <input className="input" type="search" autoComplete="off" spellCheck={false} maxLength={180}
+      <input ref={search} className="input" type="search" autoComplete="off" spellCheck={false} maxLength={180}
         aria-label="查找界面文字" placeholder="输入界面上的英文或中文" value={query}
         onKeyDown={event => {
           // A native search field can consume Escape before the dialog sees it.
@@ -80,16 +85,17 @@ function ReferenceDialog({ client, locale = "zh-CN", onClose }: Props & { onClos
           <div key={i}><dt lang="en">{term.source}</dt><dd lang={locale}>{term.target}</dd></div>
         ))}
       </dl>
-    </dialog>, document.body,
+    </dialog>, trigger.current?.closest(".app-shell") ?? document.body,
   );
 }
 
 export function ChineseReference({ client, locale, className }: Props & { className: string }) {
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   return <>
-    <button type="button" className={className} aria-haspopup="dialog" onClick={() => setOpen(true)}>
+    <button ref={trigger} type="button" className={className} aria-haspopup="dialog" onClick={() => setOpen(true)}>
       {client === "antigravity" ? "中文设置" : "中文对照"}
     </button>
-    {open && <ReferenceDialog key={client + locale} client={client} locale={locale} onClose={() => setOpen(false)} />}
+    {open && <ReferenceDialog key={client + locale} client={client} locale={locale} trigger={trigger} onClose={() => setOpen(false)} />}
   </>;
 }

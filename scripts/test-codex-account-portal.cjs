@@ -2601,6 +2601,20 @@ test('Codex delegation follows the launcher CLI, including legacy layouts and ex
   await write(custom,'replaced');
   assert.equal(await configured(),'paused');
   assert.equal(await open(cli(custom))(),'replaced');
+  const model = (slug,base_instructions,multi_agent_version='v2') => ({
+    slug,base_instructions,multi_agent_version,supported_reasoning_levels:[],
+  });
+  const template = async models => {
+    await fs.writeFile(cli(custom),JSON.stringify({models},null,2));
+    return open(cli(custom))();
+  };
+  const previousId = row.id;
+  row.id='gateway-model';
+  const candidates=[model('v1','ignored','v1'),model('blank','  '),model('wrong-type',{}),model('next','fallback')];
+  assert.equal(await template(candidates),'fallback');
+  assert.equal(await template([...candidates,model('gpt-6-sol','preferred')]),'preferred');
+  assert.equal(await template(candidates.slice(0,3)),'paused');
+  row.id = previousId;
   await fs.writeFile(cli(custom),'not a catalog');
   assert.equal(await open(cli(custom))(),'paused');
 });

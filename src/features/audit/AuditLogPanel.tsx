@@ -30,7 +30,7 @@ const APP_FILTER_LABELS: Record<AppFilter, string> = {
 const PAGE_SIZE = 100;
 
 export function formatActionLabel(action: string): string {
-  const key = action.replace(/^claude-claude-portal-/, "claude-portal-");
+  const key = action.replace(/^(claude|antigravity)-\1-portal-/, "$1-portal-");
   return Object.hasOwn(labels, key) ? labels[key as keyof typeof labels] : action;
 }
 

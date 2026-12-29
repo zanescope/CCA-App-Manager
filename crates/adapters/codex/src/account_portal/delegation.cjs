@@ -193,7 +193,10 @@ function createCodexDelegation(projectConfig) {
       source ??= {identity:cli.identity,models:bundledCodexModels(cli.file)};
       const native=await source.models;
       if ((await delegationCli()).identity!==cli.identity) throw Error("cli");
-      const template=native.find(m=>m.slug==="gpt-6-sol" && m.multi_agent_version==="v2");
+      const usable = text => typeof text === "string" && text.trim().length > 0;
+      const template=native.find(m=>m.slug==="gpt-6-sol" && m.multi_agent_version==="v2" &&
+        (usable(m.base_instructions) || usable(m.model_messages?.instructions_template))) ??
+        native.find(m=>m.multi_agent_version==="v2" && usable(m.base_instructions));
       if (!template) throw Error();
       if (rows.length>256) throw Error();
       const models=rows.map(row=>scopedCodexModel(row,native.find(m=>m.slug===row.id),template));

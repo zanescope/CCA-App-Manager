@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { prepareClaudeRuntime } from "../../src/shared/ipc";
 import { useClaudeRuntime, claudeRuntimeMenu } from "../../src/features/lifecycle/useClaudeRuntime";
 import { ClaudeRuntimeDialog } from "../../src/features/localization/ClaudeRuntimeDialog";
+import { ClientDialogs } from "../../src/features/localization/ClientDialogs";
 import { DEFAULT_GITHUB_CATALOG_URL, runtimeCatalogUrl } from "../../src/features/lifecycle/catalogSources";
 
 vi.mock("../../src/shared/ipc", () => ({ prepareClaudeRuntime: vi.fn() }));
@@ -51,6 +52,25 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   localStorage.clear();
+});
+
+test("the runtime dialog picks the newest stable Claude desktop release for this host", async () => {
+  const scan = { ...detected("19.3"), os:"windows", arch:"aarch64" };
+  const app = (version,platform="windows-arm64") => ({ id:"claude-desktop", kind:"desktop", platform, version, appVersion:version });
+  const apps = [app("19.1"), app("21.0", "windows-x64"), app("20.0.0"), app("22.0-beta")];
+  await act(async () => root.render(<ClientDialogs client="claude" scan={scan} privacyMode={false} actions={{}}
+    lifecycle={{ claudeRuntimeDialogOpen:true, fetchedCatalog:{apps} }} packOpen={false} closePack={vi.fn()} />));
+  expect(container.textContent).toContain("20.0.0");
+  expect(container.textContent).not.toMatch(/21\.0|22\.0-beta/);
+});
+
+test.each(["browser-preview", "windows"])("the runtime dialog does not guess an x64 build on %s with unknown architecture", async os => {
+  const scan = { ...detected("19.3"), os, arch:"unknown" };
+  const apps = [{ id:"claude-desktop", kind:"desktop", platform:"windows-x64", version:"20.0.0", appVersion:"20.0.0" }];
+  await act(async () => root.render(<ClientDialogs client="claude" scan={scan} privacyMode={false} actions={{}}
+    lifecycle={{ claudeRuntimeDialogOpen:true, fetchedCatalog:{apps} }} packOpen={false} closePack={vi.fn()} />));
+  expect(container.textContent).toContain("v19.3");
+  expect(container.textContent).not.toContain("20.0.0");
 });
 
 test("an interactive installer waits for the new scan and later upgrades run once", async () => {

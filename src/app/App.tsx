@@ -11,7 +11,7 @@ import { AdvancedToolsPage } from "../features/advanced/AdvancedToolsPage";
 import { DeepCleanSection } from "../features/lifecycle/DeepCleanSection";
 import { ConfigHealthBanner } from "../features/localization/ConfigHealthBanner";
 import { CompatibilityExpiryBanner } from "../features/lifecycle/CompatibilityExpiryBanner";
-import { isMacOs } from "../features/localization/clientMetadata";
+import { installedClientVersion, isMacOs } from "../features/localization/clientMetadata";
 import { LocalizationPage } from "../features/localization/LocalizationPage";
 import { MissingPackDialog } from "../features/localization/MissingPackDialog";
 import { ProcessCloseController, ProcessCloseSource } from "./ProcessCloseController";
@@ -459,7 +459,7 @@ function Workbench() {
         prompt={lifecycle.runningProcessPrompt ? null : localization.unverifiedVersionPrompt}
         detectedVersion={
           localization.unverifiedVersionPrompt
-            ? (lifecycle.scan?.[localization.unverifiedVersionPrompt.client]?.appVersion ?? null)
+            ? installedClientVersion(localization.unverifiedVersionPrompt.client, lifecycle.scan)
             : null
         }
         onConfirm={localization.confirmAcceptUnverifiedVersion}

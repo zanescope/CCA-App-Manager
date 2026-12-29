@@ -1,6 +1,7 @@
 import { ProcessCloseSource } from "../../app/ProcessCloseController";
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { catalogVersions, isCurrentHostPlatform } from "../lifecycle/clientUpdates";
+import { detectCurrentPlatform } from "../lifecycle/catalogSources";
+import { catalogVersions, isCurrentHostPlatform, selectClientCatalogEntry } from "../lifecycle/clientUpdates";
 import type { LifecycleController } from "../lifecycle/useLifecycle";
 import { ClaudeRuntimeDialog } from "./ClaudeRuntimeDialog";
 import { formatClientInstallKind, isClientLocalized, installedClientVersion, type ClientKey } from "./clientMetadata";
@@ -19,9 +20,10 @@ export function ClientDialogs({ client, scan, privacyMode, actions, lifecycle, s
   packOpen: boolean;
   closePack: () => void;
 }) {
-  const desktop = lifecycle?.fetchedCatalog?.apps.find(
-    item => item.id === "claude-desktop" && isCurrentHostPlatform(scan, item.platform),
-  );
+  const platform = detectCurrentPlatform(scan);
+  const desktop = isCurrentHostPlatform(scan, platform)
+    ? selectClientCatalogEntry("claude", lifecycle?.fetchedCatalog ?? null, platform)
+    : null;
   return <>
     {showRecovery && <ProcessCloseSource prompt={actions.runningProcessPrompt}
       onConfirm={actions.confirmCloseAndContinue} onCancel={actions.dismissRunningProcessPrompt} />}

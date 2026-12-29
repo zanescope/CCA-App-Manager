@@ -21,24 +21,12 @@ interface ModalDialogProps {
   actions?: ReactNode;
 }
 
-export function ModalDialog({
-  title,
-  emblem,
-  badge,
-  bodyId,
-  splitActions,
-  descriptionId,
-  className,
-  trigger,
-  initialFocusRef,
-  role = "dialog",
-  closable = true,
-  onClose,
-  children,
-  actions,
-}: ModalDialogProps) {
-  const titleId = useId();
-  const dialog = useRef<HTMLDivElement>(null);
+type FocusOptions = Pick<ModalDialogProps, "trigger" | "initialFocusRef" | "closable" | "onClose">;
+
+export function useModalFocus(
+  dialog: RefObject<HTMLElement | null>,
+  { trigger, initialFocusRef, closable = true, onClose }: FocusOptions,
+) {
   const closableRef = useRef(closable);
   closableRef.current = closable;
   const onCloseRef = useRef(onClose);
@@ -53,7 +41,7 @@ export function ModalDialog({
     (initialFocusRef?.current ?? panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? panel).focus();
     const handleKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || stack.at(-1) !== panel) return;
-      if (event.key === "Escape" && !event.isComposing && closableRef.current) {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229 && closableRef.current) {
         event.preventDefault();
         onCloseRef.current();
       }
@@ -91,7 +79,28 @@ export function ModalDialog({
       if (index !== -1) stack.splice(index, 1);
       if (wasTop && opener?.isConnected) opener.focus();
     };
-  }, [initialFocusRef, trigger]);
+  }, [dialog, initialFocusRef, trigger]);
+}
+
+export function ModalDialog({
+  title,
+  emblem,
+  badge,
+  bodyId,
+  splitActions,
+  descriptionId,
+  className,
+  trigger,
+  initialFocusRef,
+  role = "dialog",
+  closable = true,
+  onClose,
+  children,
+  actions,
+}: ModalDialogProps) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
+  useModalFocus(dialog, { trigger, initialFocusRef, closable, onClose });
 
   const content = (
     <div
@@ -135,4 +144,4 @@ export function ModalDialog({
   return shell ? createPortal(content, shell) : content;
 }
 
-const openDialogs: HTMLDivElement[] = [];
+const openDialogs: HTMLElement[] = [];

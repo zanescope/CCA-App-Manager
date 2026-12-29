@@ -1309,6 +1309,20 @@ const windowsCodexScan = {
   claude: { notes: [] }, antigravity: { notes: [] },
 };
 
+test("the global baseline dialog uses application evidence instead of an AppX label", async () => {
+  const base = useWorkbench.getMockImplementation()();
+  const scan = {
+    ...windowsCodexScan, codexMsixAppVersion:"26.1201.55", codexMsixPackageVersion:"26.1201.5500.0",
+    codex: { ...windowsCodexScan.codex, installKind:"msix-store", appVersion:"26.1201.5500.0" },
+  };
+  const unverifiedVersionPrompt = { client:"codex", clientName:"Codex", actionLabel:"汉化", accepting:false };
+  useWorkbench.mockReturnValue({ ...base, lifecycle:{ ...base.lifecycle, scan }, localization:{unverifiedVersionPrompt} });
+  await render();
+  const dialog = element.querySelector('[role="alertdialog"]');
+  expect(dialog.textContent).toContain("当前检测版本：v26.1201.55 ·");
+  expect(dialog.textContent).not.toContain("26.1201.5500.0");
+});
+
 test.each(["x86_64", "aarch64"])("the Windows %s Codex portal goes to the integrated config plugin without starting installation", async arch => {
   const base = useWorkbench.getMockImplementation()();
   const installPlugin = vi.fn().mockResolvedValue(true);

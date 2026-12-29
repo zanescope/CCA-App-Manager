@@ -326,6 +326,41 @@ function StandaloneClientPage({ Page = LocalizationPage, ...props }) {
   </>;
 }
 
+test.each([
+  ["audit-clear", "清空审计日志"],
+  ["claude-session-repair", "修复 Claude 会话"],
+  ["downgrade-prepare", "准备版本回退"],
+  ["create-downgrade-snapshot", "创建回退快照"],
+  ["restore-downgrade-snapshot", "还原回退快照"],
+  ["delete-downgrade-snapshot", "删除回退快照"],
+  ["macos-install-confirm", "确认 macOS 安装结果"],
+  ["codex-publish-recovery", "恢复 Codex 安装"],
+  ["claude-publish-recovery", "恢复 Claude 安装"],
+  ["antigravity-publish-recovery", "恢复 Antigravity 安装"],
+  ["codex-provenance-backfill", "补录 Codex 安装来源"],
+  ["codex-shared-wal-recovery", "恢复 Codex 共享配置"],
+  ["uninstall-marker-finalize", "完成卸载登记"],
+  ["install-wal-finalize", "完成安装事务"],
+  ["codex-install-wal-finalize", "完成 Codex 安装事务"],
+  ["claude-install-wal-finalize", "完成 Claude 安装事务"],
+  ["antigravity-install-wal-finalize", "完成 Antigravity 安装事务"],
+  ["portable-install-wal-finalize", "完成便携版安装事务"],
+  ["claude-portable-wal-finalize", "完成 Claude 便携版安装事务"],
+  ["uninstall-install-wal-finalize", "核对卸载前的安装事务"],
+  ["codex-shared-wal-finalize", "完成 Codex 共享配置事务"],
+  ["安装 Antigravity App 插件", "安装 Antigravity App 插件"],
+])("operation progress describes %s while queued", async (operationKind, label) => {
+  ipc.listenOperationProgress.mockResolvedValue(vi.fn());
+  ipc.getOperationSnapshot.mockResolvedValue({
+    busy:true, phase:"queued", activeCount:1, operations:[{
+      operationId:"pending", operationKind, phase:"queued", revision:1,
+      cancellable:false, completedBytes:null, totalBytes:null,
+    }],
+  });
+  await act(async () => root.render(<BusyProvider><OperationProgressBar /></BusyProvider>));
+  expect(container.textContent).toContain(label + " · 排队中");
+});
+
 test("queued operations can be cancelled individually and start in place when the previous operation ends", async () => {
   let changed;
   ipc.listenOperationProgress.mockImplementation(async (handler) => { changed = handler; return vi.fn(); });
@@ -3173,7 +3208,7 @@ test.each([
     return <Page scan={scan} privacyMode={false} actions={actions} selectedClient={client}
       lifecycle={{ compatibility: { report, check: vi.fn() } }} />;
   }
-  const view = client => <FlavorProvider><BusyProvider><Harness client={client} /></BusyProvider></FlavorProvider>;
+  const view = client => <div className="app-shell"><FlavorProvider><BusyProvider><Harness client={client} /></BusyProvider></FlavorProvider></div>;
   const button = text => [...container.querySelectorAll("button")].find(b => b.textContent.trim() === text);
   const modal = () => document.body.querySelector("dialog.language-reference");
   const lookup = text => act(async () => {
@@ -3188,8 +3223,15 @@ test.each([
   await act(async () => root.render(view("claude")));
   expect(ipc.getLocalizationTerms).not.toHaveBeenCalled();
   expect(button("一键汉化")).toBeUndefined();
+  button("中文对照").focus();
   await act(async () => button("中文对照").click());
   expect(modal().open).toBe(true);
+  expect(container.querySelector(".app-shell").contains(modal())).toBe(true);
+  expect(document.activeElement).toBe(modal().querySelector("input"));
+  await act(async () => modal().querySelector("input").dispatchEvent(new KeyboardEvent("keydown", {
+    key:"Tab", bubbles:true, cancelable:true,
+  })));
+  expect(document.activeElement).toBe(modal().querySelector("button"));
   await lookup("  SETtings ");
   expect(modal().querySelector("dd").textContent).toBe("设置");
   await lookup("预览");
@@ -3206,6 +3248,7 @@ test.each([
   expect(modal().open).toBe(true);
   await escape(false);
   expect(modal()).toBeNull();
+  expect(document.activeElement).toBe(button("中文对照"));
   await act(async () => button("中文对照").click());
   expect(modal().querySelector("input").value).toBe("");
   await act(async () => modal().querySelector("button").click());

@@ -437,6 +437,8 @@ test("Linux local vault activation requires opt-in and shows the resulting mode"
 });
 test("audit display covers historical portal prefixes and current downloads",()=>{
   expect(formatActionLabel("claude-claude-portal-install")).toBe("安装 Claude 门户");
+  expect(formatActionLabel("antigravity-antigravity-portal-install")).toBe("安装 Antigravity 门户");
+  expect(formatActionLabel("antigravity-antigravity-portal-remove")).toBe("移除 Antigravity 门户");
   expect(formatActionLabel("codex-store-upgrade")).toContain("升级");
   expect(formatActionLabel("unknown")).toBe("unknown");
 });
