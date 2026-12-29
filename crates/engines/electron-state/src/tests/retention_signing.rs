@@ -860,6 +860,47 @@ fn signed_same_version_repack_refreshes_only_a_settled_baseline_and_keeps_one_pr
 }
 
 #[test]
+fn pending_gateway_handoff_delays_retirement_and_allows_recovery() {
+    let b = Bundle::new();
+    let app = b.base.join("handoff-retention");
+    let lock = b
+        .shared
+        .try_acquire_lock(&app, "unlocked", "gc", "backup")
+        .unwrap();
+    let sig = MockSigVerifier(CodeSignatureStatus::VerifiedOfficial {
+        publisher: "fixture".into(),
+    });
+    for v in 1..=3 {
+        let target = setup_synthetic_app(&app, &format!("{v}.0"), "original", &[1]);
+        let classification = classify_install_baseline(&target, &lock.backups_dir(), &sig).unwrap();
+        create_versioned_backup_set(
+            &lock,
+            &target,
+            &classification,
+            BaselineProvenance::VerifiedOfficialBaseline,
+            &format!("backup-{v}"),
+            v > 1,
+        )
+        .unwrap();
+    }
+    let pending = lock
+        .install_state_dir()
+        .join("antigravity-gateway-handoff.json");
+    fs::write(&pending, b"pending").unwrap();
+    let before = snapshot_dir_sha256(&lock.backups_dir(), false).unwrap();
+    collect_archived_backups(&lock, &b.audit).unwrap();
+    assert_eq!(
+        snapshot_dir_sha256(&lock.backups_dir(), false).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(&pending).unwrap(), b"pending");
+    fs::remove_file(pending).unwrap();
+    collect_archived_backups(&lock, &b.audit).unwrap();
+    assert!(!lock.backups_dir().join("backup-1").exists());
+    assert!(lock.backups_dir().join("backup-2").is_dir());
+}
+
+#[test]
 fn retention_protects_unresolved_work_and_retries_interrupted_audit() {
     let b = Bundle::new();
     let app = b.base.join("retention-app");

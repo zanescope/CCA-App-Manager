@@ -133,6 +133,7 @@ impl OperationCoordinator {
             if tx_engine::has_pending_backup_work(&state)? {
                 return Err(pending());
             }
+            installer::cli_manager::require_no_pending_cli_install(&state)?;
             for marker in [
                 "native-intent.json",
                 "dir-publish.json",

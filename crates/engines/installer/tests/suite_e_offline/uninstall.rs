@@ -1,6 +1,157 @@
 use super::*;
 
 #[test]
+fn managed_l2_object_type_matrix_on_fresh_and_replay() {
+    for child in ["tx-archive", "backups", "store-provenance.json"] {
+        for selected in [true, false] {
+            for replay in [false, true] {
+                let dir = fresh_temp_dir("l2-types");
+                let (shared, record) = managed_uninstall_fixture(&dir);
+                let state = shared.install_dir_for(&record.install_root).unwrap().1;
+                let path = state.join(child);
+                let file_entry = child == "store-provenance.json";
+                let audit = MemoryAuditSink::new();
+                let sel = UninstallSelection {
+                    include_l2_tool_state: selected,
+                    ..Default::default()
+                };
+                let preview = || build_uninstall_plan(&shared, &record, &sel, &[], &[]);
+                if replay {
+                    if file_entry {
+                        fs::write(&path, b"receipt").unwrap();
+                    } else {
+                        fs::create_dir_all(&path).unwrap();
+                        fs::write(path.join("settled"), b"history").unwrap();
+                    }
+                    let crash = execute_uninstall_plan_with_fault(
+                        &shared,
+                        &preview().unwrap(),
+                        &sel,
+                        None,
+                        None,
+                        "remove",
+                        "test",
+                        &audit,
+                        UninstallFault::BeforeDeleteAfterJournal,
+                    )
+                    .unwrap_err();
+                    assert!(crash.to_string().contains("BeforeDeleteAfterJournal"));
+                    fs::rename(&path, state.join("prior")).unwrap();
+                }
+                let other = if file_entry {
+                    fs::create_dir_all(&path).unwrap();
+                    path.join("personal")
+                } else {
+                    path.clone()
+                };
+                fs::write(&other, b"foreign").unwrap();
+                let result = preview().and_then(|plan| {
+                    execute_uninstall_plan(
+                        &shared, &plan, &sel, None, None, "finish", "test", &audit,
+                    )
+                });
+                let keep = fs::read(&other).ok().as_deref() == Some(b"foreign");
+                let body = record.install_root.exists();
+                assert!(
+                    keep,
+                    "changed type: {child}, L2 {selected}, replay {replay}"
+                );
+                assert_eq!(body, selected, "{child}, L2 {selected}, replay {replay}");
+                assert_eq!(
+                    result.is_err(),
+                    selected,
+                    "{child}, L2 {selected}, replay {replay}"
+                );
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn managed_l2_unsettled_hot_work_preserves_all_on_fresh_and_replay() {
+    for marker in [
+        "tx/orphan/missing",
+        "tx/malformed/tx-journal.json",
+        "portable-staging.json",
+        "dir-publish.json",
+        "backup-gc.json",
+        "antigravity-gateway-handoff.json",
+    ] {
+        for replay in [false, true] {
+            let dir = fresh_temp_dir("l2-barriers");
+            let (shared, record) = managed_uninstall_fixture(&dir);
+            let state = shared.install_dir_for(&record.install_root).unwrap().1;
+            let audit = MemoryAuditSink::new();
+            let sel = UninstallSelection {
+                include_l2_tool_state: true,
+                ..Default::default()
+            };
+            let preview = || build_uninstall_plan(&shared, &record, &sel, &[], &[]);
+            let preserve = [
+                "backups/receipt",
+                "tx-archive/settled",
+                "store-provenance.json",
+            ];
+            for child in preserve {
+                let path = state.join(child);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"keep").unwrap();
+            }
+            if replay {
+                let crash = execute_uninstall_plan_with_fault(
+                    &shared,
+                    &preview().unwrap(),
+                    &sel,
+                    None,
+                    None,
+                    "remove",
+                    "test",
+                    &audit,
+                    UninstallFault::BeforeDeleteAfterJournal,
+                )
+                .unwrap_err();
+                assert!(crash.to_string().contains("BeforeDeleteAfterJournal"));
+            }
+            let barrier = state.join(marker);
+            fs::create_dir_all(barrier.parent().unwrap()).unwrap();
+            fs::write(&barrier, b"pending").unwrap();
+            let result = preview().and_then(|plan| {
+                execute_uninstall_plan(&shared, &plan, &sel, None, None, "finish", "test", &audit)
+            });
+            assert!(result.is_err(), "{marker}, replay {replay}");
+            assert!(record.install_root.is_dir());
+            assert_eq!(fs::read(&barrier).unwrap(), b"pending");
+            for child in preserve {
+                assert_eq!(fs::read(state.join(child)).unwrap(), b"keep");
+            }
+            assert_eq!(state.join("uninstall-tx.json").exists(), replay);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn pending_gateway_handoff_prevents_new_portable_publication() {
+    let dir = fresh_temp_dir("pending-gateway");
+    let (shared, record) = managed_uninstall_fixture(&dir);
+    let lock = shared
+        .try_acquire_lock(&record.install_root, "test", "upgrade", "publish")
+        .unwrap();
+    let marker = lock
+        .install_state_dir()
+        .join("antigravity-gateway-handoff.json");
+    fs::write(&marker, b"pending").unwrap();
+    let ready = || installer::portable_publish::ensure_directory_publish_ready(&lock, &|| Ok(()));
+    assert!(ready().is_err());
+    assert_eq!(fs::read(&marker).unwrap(), b"pending");
+    fs::remove_file(&marker).unwrap();
+    ready().unwrap();
+    drop(lock);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn suite_e6_tiered_uninstall_preserves_user_data_enforces_l4_and_blocks_traversal() {
     let dir = fresh_temp_dir("suite-e6");
     let shared = SharedStateRoot::with_base_dir(dir.join("shared"));

@@ -503,7 +503,18 @@ fn verify_app_body(plan: &UninstallPlan) -> Result<()> {
         crate::portable_publish::ensure_no_unowned_files(&plan.install_root, &plan.app_id)?;
     }
     for item in plan.items.iter().filter(|i| i.will_remove) {
-        if is_file_target(plan, &item.path) && item.path.try_exists()? && !item.path.is_file() {
+        let file_target = is_file_target(plan, &item.path);
+        if item.tier == UninstallTier::L2ToolState
+            && !file_target
+            && item.path.try_exists()?
+            && !item.path.is_dir()
+        {
+            return Err(InstallerError::PreconditionFailed(format!(
+                "备份或事务目录 {} 已被其他对象替换，已中止卸载。",
+                item.path.display()
+            )));
+        }
+        if file_target && item.path.try_exists()? && !item.path.is_file() {
             return Err(InstallerError::PreconditionFailed(format!(
                 "受管文件 {} 已被目录或其他类型的对象替换，已中止卸载。",
                 item.path.display()
@@ -623,6 +634,11 @@ pub fn build_uninstall_plan(
     if let Some((mut pending_plan, pending_sel)) =
         inspect_pending_uninstall_plan(shared, &record.install_root)?
     {
+        if pending_plan.install_id != record.install_id {
+            return Err(InstallerError::ManualReviewRequired(
+                "同一目录有其他安装的未完成卸载，请先恢复原计划。".into(),
+            ));
+        }
         pending_plan.resuming_interrupted_tx = true;
         pending_plan.effective_selection = UninstallSelection {
             include_l2_tool_state: pending_sel.include_l2_tool_state,
@@ -661,14 +677,23 @@ pub fn build_uninstall_plan(
     )
 }
 
-const PROVENANCE: &str = "store-provenance.json";
+pub const PROVENANCE: &str = "store-provenance.json";
 
-fn l2_targets(shared: &SharedStateRoot, state: &Path) -> [(PathBuf, &'static str); 3] {
+/// Inventory shared by managed uninstall and the desktop cleanup preview.
+/// The live tx directory is never a candidate for a new plan.
+pub fn l2_targets(shared: &SharedStateRoot, state: &Path) -> [(PathBuf, &'static str); 3] {
     [
         (shared.backups_dir_for(state), "本工具创建的版本绑定备份集"),
         (state.join("tx-archive"), "已完成的历史事务日志目录"),
         (state.join(PROVENANCE), "商店安装包来源记录"),
     ]
+}
+
+fn has_other_owner(records: &[ManagedInstallRecord], install_id: &str, root: &Path) -> bool {
+    let key = normalize_path_key(root);
+    records.iter().any(|other| {
+        other.install_id != install_id && normalize_path_key(&other.install_root) == key
+    })
 }
 
 fn current_uninstall_plan(
@@ -752,6 +777,12 @@ fn current_uninstall_plan(
     } else {
         targets.extend([archive, provenance]);
     }
+    let all_records = list_managed_installs(shared)?;
+    // CLI tools can share one physical bin directory and therefore one
+    // archive. No per-file proof authorizes retiring a sibling's journal.
+    if has_other_owner(&all_records, &record.install_id, &record.install_root) {
+        targets.clear();
+    }
     for (path, description) in targets {
         if path.try_exists()? {
             items.push(UninstallPlanItem {
@@ -794,7 +825,6 @@ fn current_uninstall_plan(
     assert_no_preserved_user_data_overlap(&items, &preserved_user_data)?;
 
     // Compute which owned PATH entries would be removed vs kept because another managed CLI uses them.
-    let all_records = list_managed_installs(shared)?;
     let mut path_entries_to_remove = Vec::new();
     let mut path_entries_kept_shared = Vec::new();
     for pe in &record.owned_path_entries {
@@ -870,15 +900,37 @@ fn finalize_uninstall_tx(
     }
 
     if !jrn.files_deleted {
+        // A sibling CLI may have arrived after this plan was journaled.
+        // Narrow the actual removals under the root lock, without changing
+        // the durable v1 preview or adding a path on replay.
+        let shared_root = has_other_owner(
+            &list_managed_installs(shared)?,
+            &jrn.install_id,
+            &jrn.install_root,
+        );
+        let plan = &jrn.original_plan.plan;
+        let mut removals = Vec::new();
         for path in &jrn.items_to_delete {
+            let state_entry = plan
+                .items
+                .iter()
+                .any(|item| item.tier == UninstallTier::L2ToolState && item.path == *path);
+            if shared_root && state_entry {
+                continue;
+            }
             verify_removal_target(path)?;
+            removals.push((path, state_entry));
         }
-        for path in &jrn.items_to_delete {
+        for (path, state_entry) in removals {
             if !path.try_exists()? {
                 continue;
             }
-            if is_file_target(&jrn.original_plan.plan, path) {
+            if is_file_target(plan, path) {
                 retry_transient_fs(|| fs::remove_file(path))?;
+            } else if state_entry {
+                // Never fall back to unlinking a file that replaced this directory.
+                verify_removal_target(path)?;
+                retry_transient_fs(|| fs::remove_dir_all(path))?;
             } else {
                 tx_engine::remove_tree_no_links(path).map_err(tree_error)?;
             }
@@ -1203,6 +1255,7 @@ fn joint_review_managed_removal_preserves_pending_backup_work() {
 
 fn ensure_no_pending_mutation(lock: &TargetLockGuard) -> Result<()> {
     let state = lock.install_state_dir();
+    crate::cli_manager::require_no_pending_cli_install(state)?;
     if tx_engine::has_pending_backup_work(state)? {
         return Err(InstallerError::PreconditionFailed(
             "目标目录有未结算的备份操作，请先完成恢复后再卸载。".into(),
@@ -1395,6 +1448,19 @@ pub fn execute_uninstall_plan_with_shared_hook(
                 ));
             }
             let (mut existing, inline_handoff) = UninstallTxJournal::decode(&raw)?;
+            if existing.is_fully_completed()
+                && existing.original_plan.plan.install_method == InstallerKind::CliBinary
+                && get_managed_install(shared, &existing.install_id)?.is_none()
+                && returned.is_none()
+                && !plan.resuming_interrupted_tx
+            {
+                // The previous CLI was unregistered before marker cleanup.
+                // Re-enter the normal fresh-plan checks for the surviving CLI.
+                existing.validate_replay(shared, lock.install_root())?;
+                retry_transient_fs(|| fs::remove_file(&marker))?;
+                tx_engine::sync_parent(&marker)?;
+                continue;
+            }
             if existing.install_id != plan.install_id {
                 return Err(InstallerError::ManualReviewRequired(
                     "目标目录存在其他应用的未完成卸载事务，已拒绝继续。".into(),
@@ -1510,6 +1576,8 @@ pub fn execute_uninstall_plan_with_shared_hook(
                 }
                 verify_app_body(&existing.original_plan.plan)?;
                 verify_cli_binary(&existing.original_plan.plan)?;
+            } else if !existing.path_cleaned {
+                crate::cli_manager::require_no_pending_cli_install(lock.install_state_dir())?;
             }
             if existing.native_handoff.take().is_some() {
                 // Only the wizard needs to re-enumerate the preview. Keep

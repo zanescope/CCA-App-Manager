@@ -112,6 +112,24 @@ fn cli_install_tx_marker(bin_state_dir: &Path, install_id: &str) -> PathBuf {
     bin_state_dir.join(format!("cli-install-{install_id}.json"))
 }
 
+/// A committed binary may already own this bin directory's PATH entry
+/// before its installation appears in the registry. The installing CLI
+/// can finish that handoff on retry. A removal cannot settle it.
+pub fn require_no_pending_cli_install(state: &Path) -> Result<()> {
+    for entry in fs::read_dir(checked_path(state)?)? {
+        let name = entry?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| s.starts_with("cli-install-") && s.ends_with(".json"))
+        {
+            return Err(InstallerError::PreconditionFailed(
+                "命令行安装登记尚未完成，请先重试上次安装再清理。".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OwnedPathLedger {
@@ -575,6 +593,7 @@ pub fn uninstall_managed_cli(
             "CLI 安装记录已变化，请重新预览。".into(),
         ));
     }
+    require_no_pending_cli_install(bin_lock.install_state_dir())?;
     reconcile_cli_wal_under_lock(&bin_lock, audit_sink)?;
 
     // P1-7: Verify on-disk binary still matches our installed SHA-256 before deleting!

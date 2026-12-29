@@ -1,5 +1,243 @@
 use super::*;
 
+fn install_shared_cli(
+    dir: &Path,
+    id: &str,
+    fault: installer::CliInstallFault,
+) -> installer::Result<installer::CliInstallOutcome> {
+    let source = dir.join(format!("{id}.bin"));
+    fs::write(&source, id.as_bytes()).unwrap();
+    let hash = sha256_hex(id.as_bytes());
+    installer::install_or_upgrade_cli_binary_with_fault(
+        &SharedStateRoot::with_base_dir(dir.join("shared")),
+        id,
+        id,
+        "1.0.0",
+        &format!("{id}.exe"),
+        &source,
+        &hash,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: source.clone(),
+            manifest_sha256: hash.clone(),
+        },
+        &dir.join("bin"),
+        &FilePathEnvStore::new(dir.join("user-path")),
+        &format!("install-{id}"),
+        "test",
+        &MemoryAuditSink::new(),
+        fault,
+    )
+}
+
+#[test]
+fn shared_cli_uninstall_preserves_the_survivor_even_when_added_during_recovery() {
+    use installer::CliInstallFault;
+    for replay in [false, true] {
+        let dir = fresh_temp_dir("l2-shared-bin");
+        let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+        let path_store = FilePathEnvStore::new(dir.join("user-path"));
+        let audit = MemoryAuditSink::new();
+        install_shared_cli(&dir, "codex-cli", CliInstallFault::None).unwrap();
+        let record = get_managed_install(&shared, "codex-cli").unwrap().unwrap();
+        let state = shared.install_dir_for(&record.install_root).unwrap().1;
+        let backup = state.join("backups/receipt");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, b"shared state").unwrap();
+        let selection = UninstallSelection::default();
+        let preview = || build_uninstall_plan(&shared, &record, &selection, &[], &[]).unwrap();
+        if replay {
+            let err = execute_uninstall_plan_with_fault(
+                &shared,
+                &preview(),
+                &selection,
+                Some(&path_store),
+                None,
+                "remove-codex",
+                "test",
+                &audit,
+                UninstallFault::BeforeDeleteAfterJournal,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("BeforeDeleteAfterJournal"));
+        }
+        let active = install_shared_cli(&dir, "claude-code", CliInstallFault::None).unwrap();
+        let archive = state.join("tx-archive/install-claude-code/tx-journal.json");
+        let prior = fs::read(&archive).unwrap();
+        let plan = preview();
+        assert_eq!(plan.resuming_interrupted_tx, replay);
+        if !replay {
+            assert!(
+                !plan
+                    .items
+                    .iter()
+                    .any(|item| item.tier == installer::UninstallTier::L2ToolState
+                        && item.will_remove)
+            );
+        }
+        let report = execute_uninstall_plan(
+            &shared,
+            &plan,
+            &selection,
+            Some(&path_store),
+            None,
+            "remove-codex",
+            "test",
+            &audit,
+        )
+        .unwrap();
+        assert_eq!(report.removed_paths, vec![record.binary_path.unwrap()]);
+        assert_eq!(fs::read(&active.binary_path).unwrap(), b"claude-code");
+        assert!(get_managed_install(&shared, "claude-code")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            path_store.read_entries().unwrap(),
+            vec![record.install_root]
+        );
+        assert_eq!(fs::read(&archive).unwrap(), prior);
+        assert_eq!(fs::read(&backup).unwrap(), b"shared state");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn shared_cli_unsettled_registration_or_hot_commit_keeps_its_transaction() {
+    use installer::CliInstallFault;
+    for fault in [
+        CliInstallFault::MidFileCommitBeforeCommitted,
+        CliInstallFault::AfterPathWriteBeforeRecord,
+    ] {
+        let dir = fresh_temp_dir("cli-partial-record");
+        let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+        let bin = dir.join("bin");
+        let path_store = FilePathEnvStore::new(dir.join("user-path"));
+        let audit = MemoryAuditSink::new();
+        install_shared_cli(&dir, "codex-cli", CliInstallFault::None).unwrap();
+        assert!(install_shared_cli(&dir, "claude-code", fault).is_err());
+        let state = shared.install_dir_for(&bin).unwrap().1;
+        let pending = state.join("cli-install-claude-code.json");
+        let before = fs::read(&pending).unwrap();
+        assert!(get_managed_install(&shared, "claude-code")
+            .unwrap()
+            .is_none());
+        let hot = fault == CliInstallFault::MidFileCommitBeforeCommitted;
+        let wal = state
+            .join(if hot { "tx" } else { "tx-archive" })
+            .join("install-claude-code/tx-journal.json");
+        let prior = fs::read(&wal).unwrap();
+        let record = get_managed_install(&shared, "codex-cli").unwrap().unwrap();
+        let sel = UninstallSelection::default();
+        let run = build_uninstall_plan(&shared, &record, &sel, &[], &[]).and_then(|plan| {
+            execute_uninstall_plan(
+                &shared,
+                &plan,
+                &sel,
+                Some(&path_store),
+                None,
+                "remove-codex",
+                "test",
+                &audit,
+            )
+        });
+        assert!(run.is_err());
+        assert_eq!(fs::read(&pending).unwrap(), before);
+        assert_eq!(fs::read(&wal).unwrap(), prior);
+        assert_eq!(
+            path_store.read_entries().unwrap(),
+            vec![record.install_root]
+        );
+        assert!(bin.join("claude-code.exe").is_file() && bin.join("codex-cli.exe").is_file());
+        if !hot {
+            assert!(uninstall_managed_cli(
+                &shared,
+                "codex-cli",
+                &path_store,
+                "direct",
+                "test",
+                &audit
+            )
+            .is_err());
+            assert!(bin.join("codex-cli.exe").is_file());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn shared_cli_marker_requires_its_registration_unless_finalization_finished() {
+    for complete in [false, true] {
+        let dir = fresh_temp_dir("l2-after-register");
+        let shared = SharedStateRoot::with_base_dir(dir.join("shared"));
+        let path_store = FilePathEnvStore::new(dir.join("user-path"));
+        let audit = MemoryAuditSink::new();
+        for id in ["codex-cli", "claude-code"] {
+            install_shared_cli(&dir, id, installer::CliInstallFault::None).unwrap();
+        }
+        let record = get_managed_install(&shared, "codex-cli").unwrap().unwrap();
+        let sel = UninstallSelection {
+            include_l2_tool_state: false,
+            ..Default::default()
+        };
+        let initial = build_uninstall_plan(&shared, &record, &sel, &[], &[]).unwrap();
+        let fault = if complete {
+            UninstallFault::AfterRecordRemovalBeforeMarkerCleanup
+        } else {
+            UninstallFault::BeforeDeleteAfterJournal
+        };
+        let crash = execute_uninstall_plan_with_fault(
+            &shared,
+            &initial,
+            &sel,
+            Some(&path_store),
+            None,
+            "remove-codex",
+            "test",
+            &audit,
+            fault,
+        )
+        .unwrap_err();
+        assert!(crash.to_string().contains(&format!("{fault:?}")));
+        if !complete {
+            installer::remove_managed_install(&shared, "codex-cli").unwrap();
+        }
+        assert!(get_managed_install(&shared, "codex-cli").unwrap().is_none());
+        let other = get_managed_install(&shared, "claude-code")
+            .unwrap()
+            .unwrap();
+        let marker = shared
+            .install_dir_for(&record.install_root)
+            .unwrap()
+            .1
+            .join("uninstall-tx.json");
+        let original = fs::read(&marker).unwrap();
+        let preview = build_uninstall_plan(&shared, &other, &sel, &[], &[]);
+        assert_eq!(fs::read(&marker).unwrap(), original);
+        if complete {
+            let fresh = preview.unwrap();
+            assert_eq!(fresh.install_id, other.install_id);
+            assert!(!fresh.resuming_interrupted_tx);
+            execute_uninstall_plan(
+                &shared,
+                &fresh,
+                &sel,
+                Some(&path_store),
+                None,
+                "remove-claude",
+                "test",
+                &audit,
+            )
+            .unwrap();
+            assert!(!marker.exists());
+            assert!(path_store.read_entries().unwrap().is_empty());
+        } else {
+            assert!(preview.is_err());
+            assert!(build_uninstall_plan(&shared, &record, &sel, &[], &[]).is_err());
+            assert!(record.binary_path.unwrap().exists() && other.binary_path.unwrap().exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn cli_reconciliation_reclaims_only_abandoned_install_inputs() {
     let dir = fresh_temp_dir("cli-scratch");

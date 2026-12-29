@@ -111,18 +111,28 @@ pub fn checked_path(path: &Path) -> Result<PathBuf> {
     Ok(physical)
 }
 
+/// A committed archive may still require its original receipt and backup
+/// while the application completes a local gateway change.
+pub const GATEWAY_HANDOFF_FILE: &str = "antigravity-gateway-handoff.json";
+
 /// Read-only barrier for operations which might erase backup files or the
 /// corresponding audit receipts. Only the backup owner can settle these
 /// records, even if the published receipt is incomplete or malformed.
 pub fn has_pending_backup_work(state: &Path) -> Result<bool> {
     for name in [
+        GATEWAY_HANDOFF_FILE,
         "backup-gc.json",
         "signing-backup-plan.json",
-        "backups/.gc-trash",
     ] {
         if checked_path(&state.join(name))?.try_exists()? {
             return Ok(true);
         }
+    }
+    // A regular file named "backups" cannot contain a GC transaction.
+    // Leave its type check to callers that actually selected this directory.
+    let backups = checked_path(&state.join("backups"))?;
+    if !backups.is_file() && checked_path(&backups.join(".gc-trash"))?.try_exists()? {
+        return Ok(true);
     }
     // Publishing a backup retires its individual receipt, not the directory.
     // A .tmp sibling has not yet authorized creation of any backup members.

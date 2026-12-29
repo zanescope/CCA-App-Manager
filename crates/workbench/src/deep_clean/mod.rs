@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use fs_guard::is_symlink_or_reparse;
 use i18n_pack::TargetApp;
-use installer::{list_managed_installs, path_contains_or_equals, remove_managed_install};
+use installer::{list_managed_installs, path_contains_or_equals};
 use serde::{Deserialize, Serialize};
 use tx_engine::{next_tx_id, retry_transient_fs, sha256_hex, AuditRecord};
 
@@ -645,10 +645,7 @@ fn build_plan_with_process_scope(
             && i.body_group.as_deref() != Some("cli")
             && i.will_remove
     });
-    if effective.include_l1_app_body
-        && (has_surviving_desktop_body || dirs.is_macos())
-        && effective.include_l2_tool_state
-    {
+    if effective.include_l2_tool_state {
         // An L2 entry belongs to a physical installation, not to every version of this app.
         let shared = tx_engine::SharedStateRoot::with_base_dir(dirs.shared_state_base.clone());
         let selected_states: Vec<_> = dirs
@@ -669,12 +666,21 @@ fn build_plan_with_process_scope(
             .iter_mut()
             .filter(|i| i.category == DeepCleanCategory::L2ToolState)
         {
-            if !selected_states
-                .iter()
-                .any(|state| Some(state.as_path()) == Path::new(&item.target).parent())
+            // A retained copy still needs its Store proof, even when
+            // the user selected backup cleanup without app removal.
+            let target = Path::new(&item.target);
+            let proof = target
+                .file_name()
+                .is_some_and(|n| n == installer::uninstall::PROVENANCE);
+            let scoped =
+                effective.include_l1_app_body && (has_surviving_desktop_body || dirs.is_macos());
+            if (proof || scoped)
+                && !selected_states
+                    .iter()
+                    .any(|state| Some(state.as_path()) == target.parent())
             {
                 item.will_remove = false;
-                item.detail = "保留未选中或无法确认归属的安装备份与事务日志。".into();
+                item.detail = "保留未选中或无法确认归属的安装记录。".into();
             }
         }
     }
@@ -1745,6 +1751,7 @@ impl OperationCoordinator {
             bodies.sort_by_key(|item| std::cmp::Reverse(item.target.len()));
             for item in bodies {
                 let path = Path::new(&item.target);
+                let mut registration = None;
                 let result = (|| -> Result<(), WorkbenchError> {
                     if item.kind == DeepCleanItemKind::Directory {
                         if backend.installation_is_read_only(app, path) {
@@ -1761,6 +1768,17 @@ impl OperationCoordinator {
                                 path,
                                 app_name(app),
                             )?;
+                            let (_, root_id) = tx_engine::canonical_install_root_id(path)?;
+                            let guard = held_locks
+                                .as_ref()
+                                .and_then(|(_, locks)| {
+                                    locks.iter().find(|lock| lock.root_id() == root_id)
+                                })
+                                .ok_or_else(|| {
+                                    WorkbenchError::precondition("无法复核便携副本的目录锁。")
+                                })?;
+                            registration =
+                                installer::records::prepare_portable_removal(guard, app_name(app))?;
                         }
                     }
                     remove_planned_path(
@@ -1793,17 +1811,22 @@ impl OperationCoordinator {
                         removed_portable_roots.push(path.to_path_buf());
                     }
                 }
-                let _ = self.remove_registered_portable_installation(app_name(app), path);
-                let _ = self.path_guard.unregister_installation(app_name(app), path);
-                if let Ok(records) = list_managed_installs(&self.shared_state) {
-                    for rec in records {
-                        if rec.app_id.eq_ignore_ascii_case(app_name(app))
-                            && normalized_key(&rec.install_root.to_string_lossy())
-                                == normalized_key(&item.target)
-                        {
-                            let _ = remove_managed_install(&self.shared_state, &rec.install_id);
-                        }
+                let retire = || -> Result<(), WorkbenchError> {
+                    self.remove_registered_portable_installation(app_name(app), path)?;
+                    self.path_guard
+                        .unregister_installation(app_name(app), path)?;
+                    if let Some(record) = &registration {
+                        installer::records::finish_portable_removal(&self.shared_state, record)?;
                     }
+                    Ok(())
+                };
+                if let Err(err) = retire() {
+                    failed_items.push(DeepCleanFailure {
+                        target: item.target.clone(),
+                        kind: item.kind,
+                        reason: format!("程序已移除，安装登记尚未清理完成。{}", err.message),
+                    });
+                    break;
                 }
             }
         }

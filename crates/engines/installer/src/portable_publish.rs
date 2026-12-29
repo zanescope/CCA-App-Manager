@@ -609,6 +609,7 @@ fn validate_journal_paths(
 /// Reserve only a fresh staging sibling. Never adopt an existing directory
 /// as transaction-owned, even if the caller reused a transaction ID.
 pub fn begin_directory_staging(lock: &TargetLockGuard, journal: &DirPublishJournal) -> Result<()> {
+    require_settled_handoff(lock)?;
     let (stage, old) = validate_journal_paths(lock, journal)?;
     let marker = dir_publish_marker(lock);
     if journal.phase != DirPublishPhase::Staging
@@ -1010,6 +1011,7 @@ pub fn recover_dir_publish_with_hooks(
     if !marker.try_exists()? {
         return Ok(None);
     }
+    require_settled_handoff(lock)?;
     let mut jrn: DirPublishJournal = DirPublishJournal::decode(&fs::read(&marker)?)?;
     let (staging_dir, old_backup_dir) = validate_journal_paths(lock, &jrn)?;
     let dest = checked_path(lock.install_root())?;
@@ -1241,11 +1243,24 @@ pub fn lock_publish_parents<'a>(
     Ok((locks.remove(index), locks))
 }
 
+fn require_settled_handoff(lock: &TargetLockGuard) -> Result<()> {
+    let path = lock
+        .install_state_dir()
+        .join(tx_engine::shared_state::GATEWAY_HANDOFF_FILE);
+    if checked_path(&path)?.try_exists()? {
+        return Err(InstallerError::ManualReviewRequired(
+            "网关配置尚未完成恢复，请先完成上次操作再更新应用。".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Both clone and archive publication must respect an interrupted uninstall or WAL.
 pub fn ensure_directory_publish_ready(
     lock: &TargetLockGuard,
     begin_publication: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    require_settled_handoff(lock)?;
     // Block on ANY unresolved OR unfinalized terminal WAL transaction (audit/temp/backup sync pending),
     // and on any genuinely unfinished uninstall transaction (cleaning up a fully finished marker)!
     let pending = discover_pending_journals_readonly(lock.install_state_dir())?;
@@ -1529,6 +1544,7 @@ pub fn publish_prepared_generation(
     hooks: PublishHooks<'_>,
     fault: DirPublishFault,
 ) -> Result<DirPublishOutcome> {
+    require_settled_handoff(lock)?;
     let dest = checked_path(lock.install_root())?;
     let (staging_dir, old_backup_dir) = validate_journal_paths(lock, &jrn)?;
     let marker = dir_publish_marker(lock);

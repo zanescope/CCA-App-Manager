@@ -161,7 +161,7 @@ fn check_reservation(
     shared: &SharedStateRoot,
     id: &str,
     requested: Option<(&str, &Path)>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, String)>> {
     let index = reservation_path(shared, id)?;
     if !index.try_exists()? {
         return Ok(None);
@@ -179,7 +179,7 @@ fn check_reservation(
             .join("dir-publish.json"),
     )?;
     if !marker.try_exists()? {
-        return Ok(Some(index));
+        return Ok(Some((index, held.root_id)));
     }
     let journal = crate::portable_publish::DirPublishJournal::decode(&fs::read(marker)?)?;
     if journal.install_id != id {
@@ -347,10 +347,72 @@ pub fn upsert_managed_install(
     Ok(())
 }
 
+fn retire_index(path: &Path) -> Result<()> {
+    tx_engine::retry_transient_fs(|| fs::remove_file(path))?;
+    tx_engine::sync_parent(path)?;
+    Ok(())
+}
+
+/// Deep cleanup has no uninstall journal. Retire only a settled reservation
+/// for this locked copy while its body and registration still permit a retry.
+pub fn prepare_portable_removal(
+    lock: &tx_engine::TargetLockGuard,
+    app: &str,
+) -> Result<Option<ManagedInstallRecord>> {
+    let base = lock
+        .install_state_dir()
+        .parent()
+        .ok_or_else(|| InstallerError::UnsafePath("无法核对安装状态目录。".into()))?;
+    let shared = SharedStateRoot::with_base_dir(base.to_owned());
+    let _registry = registry_lock(&shared)?;
+    let key = normalize_path_key(lock.install_root());
+    let mut matching = list_managed_installs(&shared)?
+        .into_iter()
+        .filter(|record| normalize_path_key(&record.install_root) == key);
+    let Some(record) = matching.next() else {
+        return Ok(None);
+    };
+    let changed = || {
+        InstallerError::ManualReviewRequired(
+            "便携副本的安装登记或预约与当前目录不符，请重新核对。".into(),
+        )
+    };
+    if matching.next().is_some()
+        || !record.app_id.eq_ignore_ascii_case(app)
+        || record.kind != CatalogAppKind::Desktop
+        || record.install_method != InstallerKind::PortableZip
+    {
+        return Err(changed());
+    }
+    if let Some((index, root)) = check_reservation(&shared, &record.install_id, None)? {
+        if root != lock.root_id() {
+            return Err(changed());
+        }
+        retire_index(&index)?;
+    }
+    Ok(Some(record))
+}
+
+/// Unregister only the generation observed before removing the portable body.
+pub fn finish_portable_removal(
+    shared: &SharedStateRoot,
+    record: &ManagedInstallRecord,
+) -> Result<()> {
+    remove_registration(shared, &record.install_id, Some(record)).map(|_| ())
+}
+
 /// Atomically remove a managed installation record and return the remaining records.
 pub fn remove_managed_install(
     shared: &SharedStateRoot,
     install_id: &str,
+) -> Result<Vec<ManagedInstallRecord>> {
+    remove_registration(shared, install_id, None)
+}
+
+fn remove_registration(
+    shared: &SharedStateRoot,
+    install_id: &str,
+    expected: Option<&ManagedInstallRecord>,
 ) -> Result<Vec<ManagedInstallRecord>> {
     let lock_file = registry_lock(shared)?;
     let settled = check_reservation(shared, install_id, None)?;
@@ -361,13 +423,21 @@ pub fn remove_managed_install(
     } else {
         ManagedRegistryFile::default()
     };
+    if let Some(expected) = expected {
+        if settled.is_some()
+            || reg.records.iter().find(|r| r.install_id == install_id) != Some(expected)
+        {
+            return Err(InstallerError::ManualReviewRequired(
+                "卸载过程中安装登记或预约已变化，已保留新记录。".into(),
+            ));
+        }
+    }
     reg.schema_version = 1;
     reg.records.retain(|r| r.install_id != install_id);
     // Retire the stale index before unregistering. An interrupted registry
     // replacement still leaves the managed record available for replay.
-    if let Some(index) = settled {
-        tx_engine::retry_transient_fs(|| fs::remove_file(&index))?;
-        tx_engine::sync_parent(&index)?;
+    if let Some((index, _)) = settled {
+        retire_index(&index)?;
     }
     write_atomic_json(&path, &reg, "managed-installs")?;
     let remaining = reg.records;

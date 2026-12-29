@@ -279,6 +279,16 @@ pub(super) fn conflicts(
         if !is_filesystem_kind(item.kind) && item.kind != DeepCleanItemKind::NativeUninstaller {
             continue;
         }
+        if item.category == DeepCleanCategory::L2ToolState {
+            let proof = path
+                .file_name()
+                .is_some_and(|n| n == installer::uninstall::PROVENANCE);
+            if (proof && item.kind != DeepCleanItemKind::File)
+                || (!proof && item.kind != DeepCleanItemKind::Directory)
+            {
+                reasons.push("工具状态的文件类型已变更，请先核对备份、事务目录及来源记录。".into());
+            }
+        }
         if let Some(other) = kept
             .iter()
             .find(|other| path_contains_or_equals(path, other))
@@ -330,6 +340,7 @@ pub(super) fn conflicts(
 }
 
 fn check_state(state: &Path) -> Result<(), WorkbenchError> {
+    installer::cli_manager::require_no_pending_cli_install(state)?;
     if tx_engine::has_pending_backup_work(state)? {
         return Err(WorkbenchError::precondition(
             "目标目录有未结算的备份操作，请先完成恢复再清理。",
@@ -359,7 +370,7 @@ fn check_state(state: &Path) -> Result<(), WorkbenchError> {
 }
 
 // Hold the same locks used by installation, localization and managed uninstall.
-// Only the reviewed backups/tx children can be removed, never the lock directory.
+// Only reviewed tool state can be removed, never the live WAL or lock directory.
 pub(super) fn lock_targets(
     coord: &OperationCoordinator,
     dirs: &HostDirs,
@@ -383,6 +394,21 @@ pub(super) fn lock_targets_in(
     configured: Option<&Path>,
 ) -> Result<Vec<TargetLockGuard>, WorkbenchError> {
     let mut targets = profile_targets_in(dirs, &plan.items, configured)?;
+    // Gateway recovery is journaled under the desktop copy, including
+    // when the user selected only shared traces or profile data.
+    if plan.app == TargetApp::Antigravity
+        && plan
+            .items
+            .iter()
+            .any(|item| item.will_remove && item.category > DeepCleanCategory::L2ToolState)
+    {
+        targets.extend(
+            dirs.managed_install_roots
+                .iter()
+                .chain(&dirs.detected_install_roots)
+                .cloned(),
+        );
+    }
     for item in plan.items.iter().filter(|i| i.will_remove) {
         let path = Path::new(&item.target);
         match item.category {

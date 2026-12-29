@@ -107,6 +107,13 @@ pub(crate) fn require_settled_backups(lock: &TargetLockGuard) -> Result<()> {
 /// directory can be retried after interruption, including a partially removed trash tree.
 pub fn collect_archived_backups(lock: &TargetLockGuard, audit: &dyn AuditSink) -> Result<()> {
     let state = lock.install_state_dir();
+    // A committed archive can still have a pending gateway handoff. Leave
+    // every generation intact while allowing the owning operation to retry.
+    if tx_engine::checked_path(&state.join(tx_engine::shared_state::GATEWAY_HANDOFF_FILE))?
+        .try_exists()?
+    {
+        return Ok(());
+    }
     let backups = lock.backups_dir();
     reject_linked_members(state, &backups)?;
     let Some(active) = load_active_backup(&backups)? else {

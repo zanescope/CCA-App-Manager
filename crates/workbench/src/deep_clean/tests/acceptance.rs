@@ -2,6 +2,296 @@
 //! SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
+fn register_portable(coord: &OperationCoordinator, root: &Path) -> installer::ManagedInstallRecord {
+    let record = installer::ManagedInstallRecord {
+        install_id: "codex-portable".into(),
+        app_id: "codex".into(),
+        kind: installer::CatalogAppKind::Desktop,
+        scope: "user".into(),
+        install_method: installer::InstallerKind::PortableZip,
+        version: "1.0.0".into(),
+        artifact_sha256: sha256_hex(b"fixture"),
+        install_root: root.to_owned(),
+        binary_path: None,
+        system_product_id: None,
+        owned_shortcuts: vec![],
+        owned_path_entries: vec![],
+        provenance: installer::ManifestProvenance::UserSuppliedLocal {
+            source_path: root.with_extension("fixture"),
+            manifest_sha256: sha256_hex(b"fixture"),
+        },
+        installed_at: "fixture".into(),
+        updated_at: "fixture".into(),
+    };
+    installer::upsert_managed_install(&coord.shared_state, record.clone()).unwrap();
+    record
+}
+
+#[test]
+fn managed_and_deep_clean_l2_match_on_one_portable_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let root = base.join("portable");
+    seed(&root.join("Codex.exe"), b"fixture");
+    dirs.managed_install_roots.push(root.clone());
+    let state = coord.shared_state.install_dir_for(&root).unwrap().1;
+    dirs.l2_state_dirs.push(state.clone());
+    for child in [
+        "backups/receipt",
+        "tx/keep",
+        "tx-archive/settled",
+        "store-provenance.json",
+    ] {
+        seed(&state.join(child), b"fixture");
+    }
+    let record = register_portable(&coord, &root);
+    let snapshot = || asar_core::fixture::snapshot_dir_sha256(&base, false).unwrap();
+    let before = snapshot();
+    let managed = installer::build_uninstall_plan(
+        &coord.shared_state,
+        &record,
+        &installer::UninstallSelection {
+            include_l2_tool_state: true,
+            ..Default::default()
+        },
+        &[],
+        &[],
+    )
+    .unwrap();
+    let sel = DeepCleanSelection {
+        mode: DeepCleanMode::UninstallAndClean,
+        include_l1_app_body: true,
+        include_l2_tool_state: true,
+        include_l3_caches_and_vm: false,
+        ..selection()
+    };
+    let deep = coord.preview_deep_clean_with_deps(
+        TargetApp::Codex,
+        &sel,
+        &dirs,
+        &FakeBackend::default(),
+        &StaticProbe(vec![]),
+    );
+    assert_eq!(snapshot(), before);
+    assert!(
+        deep.blocking_reasons.is_none(),
+        "{:?}",
+        deep.blocking_reasons
+    );
+    let mut managed_l2 = managed
+        .items
+        .iter()
+        .filter(|i| i.will_remove && i.tier == installer::UninstallTier::L2ToolState)
+        .map(|i| i.path.file_name().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut deep_l2 = deep
+        .items
+        .iter()
+        .filter(|i| i.will_remove && i.category == DeepCleanCategory::L2ToolState)
+        .map(|i| Path::new(&i.target).file_name().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    managed_l2.sort();
+    deep_l2.sort();
+    assert_eq!(deep_l2, managed_l2);
+    let traces = DeepCleanSelection {
+        include_l2_tool_state: true,
+        ..selection()
+    };
+    let retained = coord.preview_deep_clean_with_deps(
+        TargetApp::Codex,
+        &traces,
+        &dirs,
+        &FakeBackend::default(),
+        &StaticProbe(vec![]),
+    );
+    assert!(!retained
+        .items
+        .iter()
+        .any(|i| i.will_remove && Path::new(&i.target) == state.join("store-provenance.json")));
+    let report = coord
+        .execute_deep_clean_with_deps(
+            TargetApp::Codex,
+            &deep.plan_digest,
+            &sel,
+            &dirs,
+            &FakeBackend::default(),
+            &StaticProbe(vec![]),
+        )
+        .unwrap();
+    assert!(report.failed_items.is_empty(), "{:?}", report.failed_items);
+    assert!(state.join("tx/keep").is_file());
+    for child in ["backups", "tx-archive", "store-provenance.json"] {
+        assert!(!state.join(child).exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn deep_clean_reports_held_reservation_and_keeps_next_tiers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let root = base.join("portable");
+    seed(&root.join("Codex.exe"), b"fixture");
+    dirs.managed_install_roots.push(root.clone());
+    let state = coord.shared_state.install_dir_for(&root).unwrap().1;
+    dirs.l2_state_dirs.push(state.clone());
+    seed(&state.join("backups/receipt"), b"fixture");
+    let record = register_portable(&coord, &root);
+    let index = coord.shared_state.base_dir().join(format!(
+        "publish-{}.json",
+        sha256_hex(record.install_id.as_bytes())
+    ));
+    let root_id = coord.shared_state.install_dir_for(&root).unwrap().0;
+    let marker = serde_json::json!({"rootId": root_id, "installId": record.install_id, "txId": "create-portable"});
+    seed(&index, &serde_json::to_vec(&marker).unwrap());
+    assert!(state
+        .join("dir-publish.json")
+        .try_exists()
+        .is_ok_and(|exists| !exists));
+    let sel = DeepCleanSelection {
+        mode: DeepCleanMode::UninstallAndClean,
+        include_l1_app_body: true,
+        include_l2_tool_state: true,
+        include_l3_caches_and_vm: false,
+        ..selection()
+    };
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let deep = coord.preview_deep_clean_with_deps(TargetApp::Codex, &sel, &dirs, &backend, &probe);
+    assert!(
+        deep.blocking_reasons.is_none(),
+        "{:?}",
+        deep.blocking_reasons
+    );
+    assert!(deep
+        .items
+        .iter()
+        .any(|i| i.will_remove && i.category == DeepCleanCategory::L2ToolState));
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+        )
+        .open(&index)
+        .unwrap();
+    let outcome = coord.execute_deep_clean_with_deps(
+        TargetApp::Codex,
+        &deep.plan_digest,
+        &sel,
+        &dirs,
+        &backend,
+        &probe,
+    );
+    drop(held);
+    let still_managed = installer::get_managed_install(&coord.shared_state, &record.install_id)
+        .unwrap()
+        .is_some();
+    let still_backed_up = state.join("backups/receipt").exists();
+    let ok = outcome
+        .as_ref()
+        .is_ok_and(|report| report.failed_items.is_empty());
+    assert!(
+        !still_managed || (!ok && still_backed_up),
+        "root {:?}, report_ok {ok}, registered {still_managed}, backup {still_backed_up}, index {}",
+        root.exists(),
+        index.exists()
+    );
+    assert_eq!(outcome.unwrap().failed_items.len(), 1);
+    assert!(still_managed && still_backed_up && index.exists() && root.is_dir());
+    let retry = coord.preview_deep_clean_with_deps(TargetApp::Codex, &sel, &dirs, &backend, &probe);
+    assert_eq!(retry.plan_digest, deep.plan_digest);
+    let report = coord
+        .execute_deep_clean_with_deps(
+            TargetApp::Codex,
+            &retry.plan_digest,
+            &sel,
+            &dirs,
+            &backend,
+            &probe,
+        )
+        .unwrap();
+    assert!(report.failed_items.is_empty());
+    assert!(!root.exists() && !index.exists() && !state.join("backups").exists());
+    assert!(
+        installer::get_managed_install(&coord.shared_state, &record.install_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_gateway_handoff_protects_shared_traces_without_l1_or_l2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let root = base.join("portable");
+    dirs.managed_install_roots.push(root.clone());
+    let state = coord.shared_state.install_dir_for(&root).unwrap().1;
+    let marker = state.join("antigravity-gateway-handoff.json");
+    let cache = dirs
+        .roaming_app_data
+        .as_ref()
+        .unwrap()
+        .join("Antigravity/Cache/index");
+    seed(&cache, b"keep");
+    let sel = selection();
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let app = TargetApp::Antigravity;
+    let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+    assert!(plan.remove_item_count > 0);
+    let clean = || {
+        coord.execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+    };
+    seed(&marker, b"pending");
+    assert!(clean().is_err());
+    assert_eq!(fs::read(&cache).unwrap(), b"keep");
+    fs::remove_file(marker).unwrap();
+    assert!(clean().unwrap().failed_items.is_empty());
+    assert!(!cache.exists());
+}
+
+#[test]
+fn pending_gateway_handoff_keeps_its_audit_and_backup_until_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let root = base.join("portable");
+    dirs.managed_install_roots.push(root.clone());
+    let state = coord.shared_state.install_dir_for(&root).unwrap().1;
+    dirs.l2_state_dirs.push(state.clone());
+    let backup = state.join("backups/receipt");
+    let marker = state.join("antigravity-gateway-handoff.json");
+    seed(&backup, b"keep");
+    let sel = DeepCleanSelection {
+        include_l2_tool_state: true,
+        ..selection()
+    };
+    let app = TargetApp::Antigravity;
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+    let clean = || {
+        coord.execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+    };
+    seed(&marker, b"pending");
+    assert!(coord.clear_settled_audit().is_err());
+    assert!(clean().is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"keep");
+    assert_eq!(fs::read(&marker).unwrap(), b"pending");
+    fs::remove_file(marker).unwrap();
+    assert!(clean().unwrap().failed_items.is_empty());
+    assert!(!backup.exists());
+}
+
 fn selection() -> DeepCleanSelection {
     DeepCleanSelection {
         mode: DeepCleanMode::CleanTracesOnly,

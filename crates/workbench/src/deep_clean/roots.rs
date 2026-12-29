@@ -1448,23 +1448,18 @@ pub fn discover_filesystem_candidates(
         dirs
     };
 
-    // L2: CCA tool state dirs associated with this app's known roots
+    // Use the same inventory as managed removal. Never include live WALs.
+    let shared = tx_engine::SharedStateRoot::with_base_dir(dirs.shared_state_base.clone());
     for state_dir in &dirs.l2_state_dirs {
-        // Keep target.lock, registration, publish markers and recovery state.
-        for (child, label) in [("backups", "汉化备份集"), ("tx", "已完成的事务日志")] {
-            let path = state_dir.join(child);
-            if path.is_dir()
-                && fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_some())
-            {
-                out.push_existing(
-                    DeepCleanCategory::L2ToolState,
-                    None,
-                    path,
-                    label,
-                    "仅清理本安装对应的工具数据，未完成事务会阻止执行",
-                    Vec::new(),
-                );
-            }
+        for (path, label) in installer::uninstall::l2_targets(&shared, state_dir) {
+            out.push_existing(
+                DeepCleanCategory::L2ToolState,
+                None,
+                path,
+                label,
+                "仅清理本安装对应的工具数据，未完成事务会阻止执行",
+                Vec::new(),
+            );
         }
     }
 
