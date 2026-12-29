@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)、[调用链与中断恢复复验](#调用链与中断恢复复验)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本轮从 `4a52010` 继续，代码和契约截至 `b7143441e3605e608b462e45829c5adc38d1309c`。接收[联合复核记录](phase-0-4-cross-review-2026-12-29.md)及其验收文档。[前次 Phase 4 验收记录](phase-4-joint-acceptance-2026-12-29.md)保留为对照。未推送。使用本地导出的 `CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮从 `2794401` 继续，代码和契约截至 `7eac41022e6892bef675d0200fbf98a510600cf5`，源码包还包含本次验收文档提交。比对[本轮调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。未推送。使用本地导出的 `CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-phase-4-cross-review-macos-source.tar.gz
-cd CCA-App-Manager-phase-4-cross-review
+shasum -a 256 -c CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-phase-0-4-recovery-review-macos-source.tar.gz
+cd CCA-App-Manager-phase-0-4-recovery-review
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -262,6 +262,26 @@ npm run test:effects -- client-controls.test.jsx connections.test.jsx process-re
 3. 在隔离目录重放回退快照删除中断。审批轮转并滑出最近 500 行后仍能按原根、原事务和摘要恢复。待结算时应拒绝清空审计。审批摘要不符时保留密钥与快照。使用合成密钥库，不操作个人钥匙串。
 4. 模拟访达拒绝移动到废纸篓，确认 L2 备份、L3 缓存、L4 配置和凭据不被连带删除。准备收据、签名备份计划或 GC 正在结算时应阻止清理。空的备份准备目录不应永久阻止卸载。模拟配置备份后发生同长度改写，新内容必须保留。
 5. 在默认和受限配置下复跑上文 WKWebView 的数字回环、localhost 与主窗深链。普通关闭与重试仍使用原命令参数。Linux 人工复核票据不能在 Mac 上授权操作。核对真实 DMG、运行时、签名及挂载等未签收项目，区分只读预检与 GUI 验收。
+
+## 调用链与中断恢复复验
+
+本轮以 `2794401` 为对照。沿用 Q30 以及上文全部跨阶段检查。记录每台 Mac 的架构、系统、构建配置、源码提交和实际执行的测试。下列命令只使用隔离夹具。Windows 进程内门户、Linux 进程人工确认均保留原平台的验收归属。
+
+```sh
+cargo test --locked -p workbench --lib -- compatibility:: coordinator::downgrade:: coordinator::replacement:: manager_opener_timeout
+cargo test --locked -p connections --test switch -- handoff::
+cargo test --locked -p cca-app-manager --lib -- unix_installer_dispatch
+cargo test --locked -p cca-app-manager --test connections_ipc --test ipc_contract
+npm run test:effects -- connections.test.jsx client-controls.test.jsx process-review-ipc.test.jsx
+```
+
+1. 在两个 Applications 目录的可切换副本间切换。用合成值填写未保存密钥，再切换副本。密钥、余额、进程授权和原有确认都应消失。延迟返回的保存、删除、应用、恢复和导入回执不能清空新草稿、弹出旧错误、安装旧插件或让新副本一直处于忙碌状态。确认从 Desktop 联动 Code 时，切换后不会继续派发尚未开始的第二次写入。
+2. 在受控测试进程内模拟 `open` 成功、返回失败及未及时退出。先核对审计已同步，再检查系统是否明确受理。只有确认成功才进入受控退出。助手等待上限为 30 秒。等待期间尝试导入或删除档案，应保持原状。超时后应提示先检查系统窗口、解除退出预约、要求重新校验。用真实 DMG 和 AppKit 验收须在独立测试虚拟机内执行。记录 Cmd+Q、重复点击、系统提示和安装卷挂载结果。
+3. 在独立虚拟机用测试配置完成同版重装，记录健康确认前后的物理安装根。单独关闭自动恢复、改选另一副本、换入同版本不同内容三种情况下都应停止原任务。无改包权限的应用继续只读。Codex 原生语言路径复核包摘要、公证和签名不变。重启两次，核对恢复动作、审计次数与归档状态。
+4. 在可丢弃配置和合成凭据库验证同值双档案重命名、待用档案删除、端内修改模型和凭据后追加 MCP、Claude Code 跨线路签名清理。中断后重新打开两次，仍只允许已保存且归属一致的线路。另核对 Claude 两个配置目录在任一侧有未完成恢复时不得接受互相冲突的操作。
+5. 受控回退使用独立测试数据库，校验 SQLite 主文件、WAL 与会话索引。快照完成后改动配置或移走密文，部署应中止。恢复途中新增热回滚日志应停止重试。删除快照的尾部中断只能依据完整凭据收尾。对包含未识别文件的目录保持原状，只读列表不能代为清理。
+
+非独立测试虚拟机严禁用临时 `HOME` 或 `CFFIXED_USER_HOME` 启动原厂 `Claude.app`。真实钥匙串、系统凭据提示、窗口焦点、安装和注销操作继续按上文的现场限制执行。交回脱敏结果及未执行原因，不上交密钥、配置原文或用户会话内容。
 
 ## 一、拿到真实样本后才能定下来的改动
 
