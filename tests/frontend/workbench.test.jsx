@@ -25,6 +25,7 @@ import {
 } from "../../src/features/lifecycle/deepCleanState";
 import { ClientPathInspector } from "../../src/features/localization/ClientPathInspector";
 import { useLocalization } from "../../src/features/localization/useLocalization";
+import { useLocalizationRecovery } from "../../src/features/localization/useLocalizationRecovery";
 import { ClientPortalPage } from "../../src/features/connections/ClientPortalPage";
 import * as ipc from "../../src/shared/ipc";
 
@@ -1983,6 +1984,98 @@ test("a process restarting after baseline acceptance retries only localization",
   expect(refreshAll).toHaveBeenCalledTimes(1);
 });
 
+test("a new version arriving while processes close cannot reuse the prior baseline confirmation", async () => {
+  const onStatus = vi.fn();
+  const closing = Promise.withResolvers();
+  let actions;
+  function Harness({ version }) {
+    const scan = { os: "windows", codex: {
+      detected: true, installKind: "portable", installRoot: "D:/copy", asarPath: "D:/copy/app.asar", appVersion: version,
+    } };
+    actions = useLocalization({ scan, onStatus, refreshAll: vi.fn() });
+    return null;
+  }
+  ipc.createAsarBackup.mockRejectedValueOnce({
+    code: "precondition_failed", message: "baseline state 'UnverifiedVersionChange' refuses operation",
+  });
+  ipc.acceptUnverifiedVersion.mockRejectedValueOnce({ code: "process_running", message: "Codex.exe" });
+  ipc.closeAppProcesses.mockReturnValueOnce(closing.promise);
+  await act(async () => root.render(<Harness version="26.1201.55" />));
+  await act(async () => actions.handleBackup("codex", "D:/copy/app.asar", "D:/copy"));
+  await act(async () => actions.confirmAcceptUnverifiedVersion());
+  expect(actions.runningProcessPrompt?.client).toBe("codex");
+  let retry;
+  await act(async () => { retry = actions.confirmCloseAndContinue(); });
+  expect(ipc.closeAppProcesses).toHaveBeenCalledOnce();
+  await act(async () => root.render(<Harness version="26.1215.99" />));
+  await act(async () => { closing.resolve({}); await retry; });
+  expect(ipc.acceptUnverifiedVersion).toHaveBeenCalledOnce();
+  expect(ipc.createAsarBackup).toHaveBeenCalledOnce();
+  expect(onStatus.mock.lastCall[0]).toContain("请重新核对");
+});
+
+test.each([
+  ["acceptance", true], ["process", true], ["restore", true],
+  ["acceptance", false], ["process", false], ["restore", false],
+])("ASAR retry after %s rechecks the selected installation (changed %s)", async (step, changed) => {
+  const onStatus = vi.fn();
+  const waiting = Promise.withResolvers();
+  const refreshAll = vi.fn();
+  let actions;
+  function Harness({ version, hasBackup }) {
+    const scan = { os: "windows", codex: {
+      detected: true, installKind: "portable", installRoot: "D:/copy", asarPath: "D:/copy/app.asar",
+      appVersion: version, hasBackup,
+    } };
+    actions = useLocalization({ scan, onStatus, refreshAll });
+    return null;
+  }
+  const accepting = step === "acceptance";
+  const operation = step === "restore" ? ipc.restoreCodexLocalization : ipc.createAsarBackup;
+  operation.mockRejectedValueOnce(accepting
+    ? { code: "precondition_failed", message: "baseline state 'UnverifiedVersionChange' refuses operation" }
+    : { code: "process_running", message: "Codex.exe" }).mockResolvedValue({});
+  const reply = accepting ? ipc.acceptUnverifiedVersion : ipc.closeAppProcesses;
+  reply.mockReturnValueOnce(waiting.promise);
+  await act(async () => root.render(<Harness version="26.1201.55" hasBackup={false} />));
+  const run = step === "restore" ? actions.handleRestore : actions.handleBackup;
+  await act(async () => run("codex", "D:/copy/app.asar", "D:/copy"));
+  let retry;
+  await act(async () => {
+    retry = accepting ? actions.confirmAcceptUnverifiedVersion() : actions.confirmCloseAndContinue();
+  });
+  expect(reply).toHaveBeenCalledOnce();
+  await act(async () => root.render(<Harness version={changed ? "26.1215.99" : "26.1201.55"} hasBackup />));
+  await act(async () => { waiting.resolve({}); await retry; });
+  expect(operation).toHaveBeenCalledTimes(changed ? 1 : 2);
+  expect(refreshAll).toHaveBeenCalledTimes(changed ? 0 : 1);
+  if (changed) expect(onStatus.mock.lastCall[0]).toContain("请重新核对");
+});
+
+test("a process retry without an ASAR target keeps its own confirmation scope", async () => {
+  const execute = vi.fn().mockRejectedValueOnce({ code: "process_running", message: "Codex.exe" })
+    .mockResolvedValue(undefined);
+  ipc.closeAppProcesses.mockResolvedValue({});
+  let recovery;
+  function Harness({ version }) {
+    const scan = { os: "windows", codex: { detected: true, installRoot: "D:/copy", appVersion: version } };
+    recovery = useLocalizationRecovery({ scan, setStatusMessage: vi.fn() });
+    return null;
+  }
+  await act(async () => root.render(<Harness version="26.1201.55" />));
+  await act(async () => {
+    await recovery.runRecoverableAction({
+      client: "codex", installRoot: "D:/copy", busyKey: "codex:CodexPortableClone",
+      failurePrefix: "创建副本失败", allowUnverifiedPrompt: false,
+    }, execute);
+  });
+  await act(async () => root.render(<Harness version="26.1215.99" />));
+  expect(recovery.runningProcessPrompt?.installRoot).toBe("D:/copy");
+  await act(async () => recovery.confirmCloseAndContinue());
+  expect(ipc.closeAppProcesses).toHaveBeenCalledExactlyOnceWith("codex", "D:/copy");
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
 test("a failed MSIX recovery still refreshes the already created portable copy", async () => {
   let actions;
   const refreshAll = vi.fn();
@@ -2293,6 +2386,72 @@ test("background-only process hint, restore prompt, Deep Clean close-and-rescan,
 
   expect(container.querySelector('[role="alertdialog"]')).toBeNull();
   expect(container.textContent).toContain("已关闭 Antigravity，现在可以重试刚才的操作。");
+});
+
+test.each([
+  ["dock", true], ["sidebar", true], ["dock", false], ["sidebar", false],
+])("%s retires baseline consent after a rescan (changed copy %s) and allows a fresh preview", async (layout, changedCopy) => {
+  const { default: App } = await import("../../src/app/App");
+  window.localStorage.setItem("cca.ui.layout", layout);
+  ipc.isTauriRuntime.mockReturnValue(true);
+  ipc.getBuildFlavor.mockResolvedValue({ flavorId: defaultFlavorId, clientPortal: null, allowCustomEndpoints: true, presets: [] });
+  ipc.getPrivacyMode.mockResolvedValue(false);
+  const scan = (installRoot, appVersion, installKind) => ({
+    os: "windows", arch: "x86_64", claude: { detected: false, notes: [] }, codex: { detected: false, notes: [] },
+    antigravity: { detected: true, installRoot, appVersion, installKind, asarPath: installRoot + "/resources/app.asar",
+      cacheDirsFound: 0, hasBackup: false, notes: [] },
+  });
+  const first = scan("D:/user", "2.40.0", "windows-user");
+  const next = changedCopy ? scan("D:/system", "2.42.0", "windows-system") : scan("D:/user", "2.42.0", "windows-user");
+  const refresh = Promise.withResolvers();
+  ipc.scanAllApps.mockResolvedValueOnce(first).mockReturnValueOnce(refresh.promise).mockResolvedValue(next);
+  ipc.listManagedInstallations.mockResolvedValue([]);
+  ipc.getConfigHealth.mockResolvedValue({ status:"ok", issues:[], pendingTransactions:[] });
+  ipc.getAuditLogs.mockResolvedValue([]);
+  ipc.getConnectionStatus.mockResolvedValue({ slot: "Official", hasSavedProvider: false, recoveryPending: false });
+  ipc.listConnectionProfiles.mockResolvedValue([]);
+  ipc.listenOperationProgress.mockResolvedValue(vi.fn());
+  ipc.getOperationSnapshot.mockResolvedValue({ busy: false, phase: "idle", activeCount: 0 });
+  ipc.listenConnectionImport.mockResolvedValue(vi.fn());
+  ipc.getPendingConnectionImport.mockResolvedValue(null);
+  ipc.listenQuitBlocked.mockResolvedValue(vi.fn());
+  const blocked = Promise.withResolvers();
+  const error = { code: "precondition_failed", message: "baseline state 'UnverifiedVersionChange' refuses operation" };
+  ipc.localizeAntigravity.mockReturnValueOnce(blocked.promise).mockRejectedValueOnce(error)
+    .mockResolvedValue({ entryCount: 12, clearedCacheDirs: [] });
+  ipc.acceptUnverifiedVersion.mockResolvedValue({ app: "antigravity", appVersion: next.antigravity.appVersion });
+  const click = async label => {
+    const button = [...container.querySelectorAll("button")].find(
+      b => b.textContent.trim() === label || b.getAttribute("aria-label") === label,
+    );
+    expect(button?.disabled).toBe(false);
+    await act(async () => button.click());
+  };
+  const dialog = () => container.querySelector('[role="alertdialog"]');
+  try {
+    await act(async () => root.render(<BusyProvider><App /></BusyProvider>));
+    expect(container.querySelector(".app-shell").dataset.layout).toBe(layout);
+    if (layout === "dock") await click("Antigravity");
+    await click("一键汉化");
+    expect(ipc.localizeAntigravity.mock.calls[0][0]).toBe(first.antigravity.asarPath);
+    await click(layout === "dock" ? "重新扫描" : "重新扫描本机");
+    if (changedCopy) await act(async () => refresh.resolve(next));
+    await act(async () => blocked.reject(error));
+    if (!changedCopy) {
+      expect(dialog().textContent).toContain(first.antigravity.appVersion);
+      await act(async () => refresh.resolve(next));
+    }
+    expect(dialog()).toBeNull();
+    expect(ipc.acceptUnverifiedVersion).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("请重新");
+    await click("一键汉化");
+    expect(dialog().textContent).toContain(next.antigravity.appVersion);
+    await click("接纳新版本并继续汉化");
+    expect(ipc.acceptUnverifiedVersion).toHaveBeenCalledExactlyOnceWith("antigravity", next.antigravity.asarPath);
+    expect(ipc.localizeAntigravity.mock.lastCall[0]).toBe(next.antigravity.asarPath);
+  } finally {
+    window.localStorage.removeItem("cca.ui.layout");
+  }
 });
 
 test("unverified version change opens confirmation dialog, accepts baseline, and auto-continues localization", async () => {

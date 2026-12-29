@@ -3,6 +3,7 @@ import type { StatusNoticeOptions } from "../../app/useWorkbench";
 import { formatFailureBanner } from "../../shared/errorCopy";
 import {
   AsarSummary,
+  type AllAppsScanReport,
   applyAntigravityInProcessPortal,
   applyClaudeCodeStatusline,
   applyClaudeInProcessPortal,
@@ -38,6 +39,7 @@ import { useI18nPacks } from "./useI18nPacks";
 import { useLocalizationRecovery } from "./useLocalizationRecovery";
 
 interface LocalizationDependencies {
+  scan?: AllAppsScanReport | null;
   compatibilityRevision?: number;
   onStatus: (message: string, options?: StatusNoticeOptions) => void;
   clearCloseFailure?: (client: ClientKey, message: string) => void;
@@ -47,6 +49,7 @@ interface LocalizationDependencies {
 }
 
 export function useLocalization({
+  scan,
   compatibilityRevision,
   onStatus: setStatusMessage,
   clearCloseFailure,
@@ -56,6 +59,7 @@ export function useLocalization({
 }: LocalizationDependencies) {
   const [asarPreview, setAsarPreview] = useState<AsarSummary | null>(null);
   const recovery = useLocalizationRecovery({
+    scan,
     setStatusMessage,
     clearCloseFailure,
     refreshAuditLogs,
@@ -110,6 +114,7 @@ export function useLocalization({
     await runRecoverableAction(
       {
         client: app,
+        asarPath,
         installRoot: installRoot ?? null,
         busyKey: `${app}:Restore`,
         failurePrefix: "还原失败",

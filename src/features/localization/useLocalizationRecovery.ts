@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useOptionalBusyStore } from "../../shared/BusyButton";
 import {
   extractRunningProcessNames,
@@ -8,9 +8,10 @@ import {
   isUnverifiedVersionChangeError,
   resolveFailure,
 } from "../../shared/errorCopy";
-import { acceptUnverifiedVersion, type PackLocale } from "../../shared/ipc";
+import { acceptUnverifiedVersion, type AllAppsScanReport, type PackLocale } from "../../shared/ipc";
 import { closeConfirmedProcesses } from "../../app/closeConfirmedProcesses";
-import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
+import { installationKey } from "../lifecycle/activeInstallation";
+import { CLIENT_DISPLAY_NAMES, installedClientVersion, localizationTarget, type ClientKey } from "./clientMetadata";
 import type { RunningProcessPrompt } from "./RunningProcessDialog";
 import type { UnverifiedVersionPrompt } from "./UnverifiedVersionDialog";
 
@@ -27,7 +28,26 @@ interface RecoveryActionOptions {
   onAbort?: () => Promise<void> | void;
 }
 
-type Action = RecoveryActionOptions & { execute: (processReview?: string) => Promise<void> };
+type Action = RecoveryActionOptions & {
+  baseline: string | null;
+  execute: (processReview?: string) => Promise<void>;
+};
+
+// A scan can finish while an operation is running, queued or awaiting a process
+// close. Keep confirmation tied to the selection that produced the request.
+function baselineIdentity(scan: AllAppsScanReport | null, client: ClientKey) {
+  const target = localizationTarget(client, scan);
+  return JSON.stringify([
+    installationKey(scan, client), target.detected, target.installRoot, target.asarPath,
+    target.capability?.instanceId, scan?.[client]?.installKind, scan?.[client]?.appVersion,
+    installedClientVersion(client, scan),
+  ]);
+}
+
+function baselineChanged(action: Action, scan: AllAppsScanReport | null) {
+  return action.baseline !== null && action.baseline !== baselineIdentity(scan, action.client);
+}
+
 interface MissingPackPrompt {
   client: ClientKey;
   asarPath: string;
@@ -40,12 +60,14 @@ type PendingPrompt =
   | { kind: "pack"; action?: Action; prompt: MissingPackPrompt };
 
 interface RecoveryDependencies {
+  scan?: AllAppsScanReport | null;
   setStatusMessage: (message: string) => void;
   clearCloseFailure?: (client: ClientKey, message: string) => void;
   refreshAuditLogs?: (isCurrent?: () => boolean) => Promise<void>;
 }
 
 export function useLocalizationRecovery({
+  scan = null,
   setStatusMessage,
   clearCloseFailure,
   refreshAuditLogs,
@@ -55,6 +77,7 @@ export function useLocalizationRecovery({
   // Only the oldest unanswered request owns focus and Escape.
   const queue = useRef<PendingPrompt[]>([]);
   const [current, setCurrent] = useState<PendingPrompt | null>(null);
+  const latestScan = useRef(scan);
 
   function startRetry(client: ClientKey) {
     const message = closeFailures.current[client];
@@ -76,6 +99,17 @@ export function useLocalizationRecovery({
     setCurrent(queue.current[0] ?? null);
     return current;
   }, [current]);
+
+  const cancelStaleBaseline = useCallback((action: Action) => {
+    setStatusMessage(`${CLIENT_DISPLAY_NAMES[action.client]} 安装位置或版本已变化，请重新核对并执行操作。`);
+    void action.onAbort?.();
+  }, [setStatusMessage]);
+
+  const stale = current && current.kind !== "pack" && baselineChanged(current.action, scan) ? current : null;
+  useLayoutEffect(() => {
+    latestScan.current = scan;
+    if (stale && takeCurrent(stale.kind)) cancelStaleBaseline(stale.action);
+  }, [scan, stale, takeCurrent, cancelStaleBaseline]);
 
   function promptForProcess(err: unknown, action: Action, acceptPath?: string) {
     if (resolveFailure(err).code !== "process_running") return false;
@@ -135,7 +169,8 @@ export function useLocalizationRecovery({
 
   function runRecoverableAction(options: RecoveryActionOptions, execute: Action["execute"]) {
     startRetry(options.client);
-    return attempt({ ...options, execute });
+    const baseline = scan && options.asarPath ? baselineIdentity(scan, options.client) : null;
+    return attempt({ ...options, baseline, execute });
   }
 
   const dismissRunningProcessPrompt = useCallback(() => {
@@ -153,6 +188,8 @@ export function useLocalizationRecovery({
       if (!request || request.kind === "pack") return;
       const { action, acceptPath } = request;
       const { client } = action;
+      const changed = () => baselineChanged(action, latestScan.current);
+      if (changed()) return cancelStaleBaseline(action);
       let processReview: string | undefined;
       if (request.kind === "process") {
         try {
@@ -165,6 +202,7 @@ export function useLocalizationRecovery({
           await action.onAbort?.();
           return;
         }
+        if (changed()) return cancelStaleBaseline(action);
       }
       if (acceptPath) {
         try {
@@ -177,6 +215,7 @@ export function useLocalizationRecovery({
           await action.onAbort?.();
           return;
         }
+        if (changed()) return cancelStaleBaseline(action);
       }
       // A receipt used to accept a baseline cannot also authorize localization.
       await attempt(action, acceptPath ? undefined : processReview);
@@ -195,8 +234,8 @@ export function useLocalizationRecovery({
       return request?.kind === "pack" ? request.prompt : null;
     },
     dismissMissingPackPrompt: () => { void takeCurrent("pack")?.action?.onAbort?.(); },
-    runningProcessPrompt: current?.kind === "process" ? current.prompt : null,
-    unverifiedVersionPrompt: current?.kind === "version" ? current.prompt : null,
+    runningProcessPrompt: !stale && current?.kind === "process" ? current.prompt : null,
+    unverifiedVersionPrompt: !stale && current?.kind === "version" ? current.prompt : null,
     confirmCloseAndContinue: () => confirm("process"),
     dismissRunningProcessPrompt,
     confirmAcceptUnverifiedVersion: () => confirm("version"),
