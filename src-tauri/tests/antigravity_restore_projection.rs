@@ -52,12 +52,25 @@ impl CredentialVault for IsolatedVault {
 }
 
 #[derive(Default)]
-struct MemoryVault(Mutex<BTreeMap<String, Vec<u8>>>);
+struct MemoryVault(
+    Mutex<BTreeMap<String, Vec<u8>>>,
+    Mutex<Option<(std::path::PathBuf, Vec<u8>)>>,
+);
 impl CredentialVault for MemoryVault {
     fn is_system_vault(&self) -> bool {
         true
     }
     fn get(&self, id: &str) -> Result<Option<SecretBytes>, ConnectionError> {
+        let mut cutoff = self.1.lock().unwrap();
+        if cutoff
+            .as_ref()
+            .is_some_and(|(file, before)| fs::read(file).unwrap() != *before)
+        {
+            *cutoff = None;
+            return Err(ConnectionError::Vault(
+                "interrupted after archive commit".into(),
+            ));
+        }
         Ok(self
             .0
             .lock()
@@ -81,6 +94,20 @@ fn check_restore(command: &str, portal: bool) {
 }
 
 fn exercise_restore(command: &str, portal: bool, hot_switch: bool) {
+    run_restore(command, portal, hot_switch, Fault::None)
+}
+
+#[derive(PartialEq)]
+enum Fault {
+    None,
+    Projection,
+    Reinstall,
+    LostReceipt,
+    MissingRoute,
+}
+
+fn run_restore(command: &str, portal: bool, hot_switch: bool, fault: Fault) {
+    let interrupt = matches!(fault, Fault::Projection | Fault::Reinstall);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("Antigravity");
     let archive = root.join("resources/app.asar");
@@ -111,6 +138,12 @@ fn exercise_restore(command: &str, portal: bool, hot_switch: bool) {
     )
     .with_antigravity_route_mirror(true)
     .with_antigravity_host(home.clone(), Box::<MemoryVault>::default());
+    let receipt = coord
+        .shared_state
+        .install_dir_for(&root)
+        .unwrap()
+        .1
+        .join("antigravity-gateway-handoff.json");
     let verifier = coord.signature_verifier_for("antigravity");
     coord
         .execute_guarded_antigravity_localize(
@@ -126,15 +159,15 @@ fn exercise_restore(command: &str, portal: bool, hot_switch: bool) {
         )
         .unwrap();
     let localized = fs::read(&archive).unwrap();
+    let portal_config = serde_json::from_value::<workbench::AntigravityPortalConfig>(json!({
+        "brandName":"Fixture",
+        "routeStatePath":coord.antigravity_portal_route_state_path(),
+        "allowRouteSwitch":true,
+    }))
+    .unwrap();
     if portal {
-        let config = serde_json::from_value(json!({
-            "brandName":"Fixture",
-            "routeStatePath":coord.antigravity_portal_route_state_path(),
-            "allowRouteSwitch":true,
-        }))
-        .unwrap();
         coord
-            .apply_antigravity_portal_config(&archive, config, &Stopped)
+            .apply_antigravity_portal_config(&archive, portal_config.clone(), &Stopped)
             .unwrap();
     }
     let route = coord.antigravity_portal_route_state_path();
@@ -195,11 +228,24 @@ fn exercise_restore(command: &str, portal: bool, hot_switch: bool) {
         write(&route, &pointer);
         pointer["slot"] = "provider".into();
         write(&route, &pointer);
+        if interrupt {
+            *vault.1.lock().unwrap() = Some((archive.clone(), fs::read(&archive).unwrap()));
+        }
         vault
     } else {
         fs::write(&route, b"{broken pointer").unwrap();
         Box::new(IsolatedVault)
     };
+    if fault == Fault::LostReceipt {
+        let path = receipt.clone();
+        coord.operation_tracker.set_phase_observer(Some(
+            move |_: &workbench::ActiveOperationSnapshot, _: &workbench::QuitPolicy| {
+                if path.is_file() {
+                    fs::remove_file(&path).unwrap();
+                }
+            },
+        ));
+    }
     let before = fs::read(&archive).unwrap();
     let connections = ConnectionIpcState::new(flavor, vault);
     let app = configure_with_connections(
@@ -287,14 +333,68 @@ fn exercise_restore(command: &str, portal: bool, hot_switch: bool) {
         assert_eq!(fs::read(&archive).unwrap(), before);
         fs::remove_file(&route).unwrap();
     }
+    if fault == Fault::MissingRoute {
+        fs::remove_file(&route).unwrap();
+        assert!(
+            restore().is_err(),
+            "a provider still needs the protected gateway"
+        );
+        assert!(fs::read(&archive).unwrap() == before);
+        assert!(!receipt.exists());
+        return;
+    }
+    if fault == Fault::LostReceipt {
+        let err = restore().unwrap_err();
+        assert!(err.contains("移交"), "{err}");
+        assert!(fs::read(&archive).unwrap() != before && !receipt.exists());
+        assert!(read(&config)["gateway"].get("apiKey").is_none());
+        return;
+    }
+    if interrupt {
+        let error = restore().unwrap_err();
+        assert!(error.contains("移交"), "{error}");
+        let committed = fs::read(&archive).unwrap();
+        assert!(committed != before);
+        assert_eq!(read(&config)["gateway"]["enabled"], false);
+        let evidence = fs::read_to_string(&receipt).unwrap();
+        assert!(!evidence.contains("fixture-key") && !evidence.contains("gateway.example"));
+        let initial = read(&route);
+        let mut other = initial.clone();
+        other["generation"] = "another-generation".into();
+        write(&route, &other);
+        let live = fs::read(&config).unwrap();
+        assert!(restore().is_err());
+        assert_eq!(fs::read(&config).unwrap(), live);
+        assert!(fs::read(&archive).unwrap() == committed);
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), evidence);
+        write(&route, &initial);
+        if fault == Fault::Reinstall {
+            use tauri::Manager;
+            app.state::<AppState>()
+                .coordinator
+                .apply_antigravity_portal_config(&archive, portal_config, &Stopped)
+                .unwrap();
+            assert!(!receipt.exists());
+            assert!(fs::read(&archive).unwrap() == before);
+            assert_eq!(fs::read(&config).unwrap(), live);
+        }
+        let mut changed = read(&config);
+        changed["plugins"]["later"] = true.into();
+        write(&config, &changed);
+    }
     restore().unwrap();
+    assert!(!receipt.exists());
     if hot_switch {
         let restored = read(&config);
         assert_eq!(restored["gateway"]["enabled"], true);
         assert_eq!(restored["gateway"]["url"], read(&route)["gatewayUrl"]);
         assert_eq!(restored["gateway"]["wireProtocol"], "openai");
         assert_eq!(restored["gateway"]["apiKey"], "fixture-key");
-        assert_eq!(restored["plugins"], json!({"personal": true}));
+        if interrupt {
+            assert_eq!(restored["plugins"], json!({"personal": true, "later":true}));
+        } else {
+            assert_eq!(restored["plugins"], json!({"personal": true}));
+        }
         assert_eq!(restored["models"]["defaultModelId"], "host-choice");
         assert!(!fs::read_to_string(&route).unwrap().contains("fixture-key"));
     }
@@ -341,4 +441,54 @@ fn localization_restore_checks_the_gateway_before_removing_a_portal() {
 fn localization_without_a_portal_ignores_unrelated_gateway_state() {
     check_restore("restore_antigravity_localization", false);
     check_restore("coordinator", false);
+}
+
+#[test]
+fn joint_standalone_retries_gateway_after_archive_commit() {
+    run_restore(
+        "remove_antigravity_in_process_portal",
+        true,
+        true,
+        Fault::Projection,
+    );
+}
+
+#[test]
+fn joint_full_restore_retries_gateway_after_archive_commit() {
+    run_restore(
+        "restore_antigravity_localization",
+        true,
+        true,
+        Fault::Projection,
+    );
+}
+
+#[test]
+fn joint_lost_receipt_cannot_report_a_successful_gateway_projection() {
+    run_restore(
+        "remove_antigravity_in_process_portal",
+        true,
+        true,
+        Fault::LostReceipt,
+    );
+}
+
+#[test]
+fn joint_missing_route_while_provider_active_keeps_the_portal() {
+    run_restore(
+        "restore_antigravity_localization",
+        true,
+        true,
+        Fault::MissingRoute,
+    );
+}
+
+#[test]
+fn joint_reinstall_supersedes_interrupted_projection_without_exposing_the_key() {
+    run_restore(
+        "remove_antigravity_in_process_portal",
+        true,
+        true,
+        Fault::Reinstall,
+    );
 }

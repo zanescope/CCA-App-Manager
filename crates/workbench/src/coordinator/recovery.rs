@@ -197,8 +197,34 @@ impl OperationCoordinator {
             }
         }
 
+        // The handoff is a single file in the locked installation's
+        // state, outside the client path allowlist. Include only its exact
+        // WAL participant and this transaction's derived staging path.
+        let handoff = if app == "antigravity"
+            && journal.is_blocking()
+            && journal
+                .files
+                .iter()
+                .any(|item| item.role == super::antigravity_portal::HANDOFF_ROLE)
+        {
+            let path = lock.validate_target(
+                &lock
+                    .install_state_dir()
+                    .join(tx_engine::shared_state::GATEWAY_HANDOFF_FILE),
+            )?;
+            let tmp = tx_scoped_sibling_path(&path, tx_id, "tmp");
+            Some([path, tmp])
+        } else {
+            None
+        };
         session.enter_committing()?;
         let outcome = recover_journal_under_lock(lock, tx_id, &self.audit_store, &|p| {
+            if handoff
+                .as_ref()
+                .is_some_and(|pair| pair.iter().any(|path| path == p))
+            {
+                return Ok(());
+            }
             self.validate_recovery_path(app, tx_id, p)
                 .map_err(|err| err.to_string())
         })?;

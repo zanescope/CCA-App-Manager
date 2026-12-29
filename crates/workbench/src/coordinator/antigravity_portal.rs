@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::antigravity::ReadOnlyExeFallbackVerifier;
+
+pub(super) const HANDOFF_ROLE: &str = "antigravity_gateway_handoff";
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -515,8 +517,10 @@ impl OperationCoordinator {
         let mut plan =
             adapter_antigravity::portal_patch::plan_on_view(layers.view(), &config, &sink)?;
         let archives = driver.plugin(layers, plan.spec)?;
-        let unchanged =
-            archives.unchanged() && tx_engine::fault_injection::current() == CrashPoint::None;
+        let retire = self.cancel_handoff_on_portal_install(lock, pure_target)?;
+        let unchanged = retire.is_none()
+            && archives.unchanged()
+            && tx_engine::fault_injection::current() == CrashPoint::None;
         if unchanged {
             self.verified_noop(
                 &session,
@@ -538,7 +542,14 @@ impl OperationCoordinator {
                 config.brand_name,
                 plan.touched_entries.len()
             );
-            self.commit_archives(&session, &archives, &[], None, sig_verifier, &note)?;
+            self.commit_archives(
+                &session,
+                &archives,
+                retire.as_slice(),
+                None,
+                sig_verifier,
+                &note,
+            )?;
             session.enter_finishing()?;
             self.clear_client_code_cache(&session.target);
         }
@@ -598,6 +609,7 @@ impl OperationCoordinator {
 
         let (has_portal, has_i18n) = inspect_antigravity_portal_state(&pure_target.primary_asar)?;
         if !has_portal {
+            self.finish_native_gateway_restore(lock, pure_target, gateway, None)?;
             session.enter_finishing()?;
             self.remember_compatibility(
                 &session.target,
@@ -614,13 +626,17 @@ impl OperationCoordinator {
             .filter(|(_, vault)| self.antigravity_route_mirror && vault.is_system_vault())
             .map(|(policy, vault)| {
                 self.require_active_root("antigravity", &session.target.install_root)?;
-                self.prepare_native_gateway_restore(policy, vault)
+                self.prepare_native_gateway_restore(lock, policy, vault)
             })
             .transpose()?;
         let project = || {
-            handoff.map_or(Ok(()), |apply| {
-                apply().map_err(|error| error.context("插件已移除，Antigravity 网关配置移交未完成"))
-            })
+            self.finish_native_gateway_restore(
+                lock,
+                pure_target,
+                gateway,
+                handoff.as_ref().map(|_| lock.owner().tx_id.as_str()),
+            )
+            .map_err(|error| error.context("插件已移除，Antigravity 网关配置移交未完成"))
         };
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
@@ -634,7 +650,7 @@ impl OperationCoordinator {
             self.commit_archives(
                 &session,
                 &archives,
-                &[],
+                handoff.as_slice(),
                 None,
                 sig_verifier,
                 "移除 Antigravity 进程内固定底栏（保留既有汉化）",
@@ -656,7 +672,7 @@ impl OperationCoordinator {
         let _journal = execute_versioned_restore_with_precommit(
             lock,
             pure_target,
-            &[],
+            handoff.as_slice(),
             None,
             &tx_id,
             &self.flavor_id,

@@ -213,6 +213,24 @@ impl OperationCoordinator {
             "install-wal-finalize".to_owned()
         };
         self.reconcile_before_install_write(locks, &finalize_label, Some(probe))?;
+        if target.app == "antigravity"
+            && !matches!(
+                operation,
+                InstallMutation::Restore
+                    | InstallMutation::AntigravityPortalRemove
+                    | InstallMutation::AntigravityPortalInstall
+            )
+            && tx_engine::checked_path(
+                &lock
+                    .install_state_dir()
+                    .join(tx_engine::shared_state::GATEWAY_HANDOFF_FILE),
+            )?
+            .try_exists()?
+        {
+            return Err(WorkbenchError::precondition(
+                "Antigravity 网关配置移交未完成。请重试还原或重新安装插件。",
+            ));
+        }
         let uninstall = lock.install_state_dir().join("uninstall-tx.json");
         if uninstall.try_exists()? {
             if fs_guard::is_symlink_or_reparse(&uninstall)? {

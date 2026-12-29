@@ -380,9 +380,13 @@ impl OperationCoordinator {
             &sig_verifier_owned,
             probe,
         )?;
-        let handoff = if let Some((policy, vault)) =
-            gateway.filter(|(_, vault)| self.antigravity_route_mirror && vault.is_system_vault())
-        {
+        let lock = &session.locks.install;
+        let gateway =
+            gateway.filter(|(_, vault)| self.antigravity_route_mirror && vault.is_system_vault());
+        let _selection = gateway
+            .map(|_| self.hold_selection("antigravity"))
+            .transpose()?;
+        let handoff = if let Some((policy, vault)) = gateway {
             use adapter_antigravity::portal_patch::{
                 inspect_antigravity_portal_in_archive, PORTAL_MAIN_MODULE_ENTRY,
             };
@@ -390,22 +394,26 @@ impl OperationCoordinator {
             if live.entry(PORTAL_MAIN_MODULE_ENTRY).is_some()
                 && inspect_antigravity_portal_in_archive(&live)?.0
             {
-                let selection = self.hold_selection("antigravity")?;
                 self.require_active_root("antigravity", &session.target.install_root)?;
-                Some((
-                    selection,
-                    self.prepare_native_gateway_restore(policy, vault)?,
-                ))
+                Some(self.prepare_native_gateway_restore(lock, policy, vault)?)
             } else {
                 None
             }
         } else {
             None
         };
-        let journal = self.restore_in_session(&session, &[], &sig_verifier_owned)?;
-        if let Some((_selection, project)) = handoff {
-            project()
-                .map_err(|error| error.context("原版已还原，Antigravity 网关配置移交未完成"))?;
+        if handoff.is_none() {
+            self.finish_native_gateway_restore(lock, &session.target, gateway, None)?;
+        }
+        let journal = self.restore_in_session(&session, handoff.as_slice(), &sig_verifier_owned)?;
+        if handoff.is_some() {
+            self.finish_native_gateway_restore(
+                lock,
+                &session.target,
+                gateway,
+                Some(&journal.tx_id),
+            )
+            .map_err(|error| error.context("原版已还原，Antigravity 网关配置移交未完成"))?;
         }
         let roots = cache_data_roots.unwrap_or_else(default_antigravity_userdata_roots);
         let (cleared_cache_dirs, skipped_cache_dirs) =

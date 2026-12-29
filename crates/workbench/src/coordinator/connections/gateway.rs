@@ -1,4 +1,18 @@
 use super::*;
+use electron_state::{InstallTargetFiles, StagedFileWrite, TargetLockGuard, TxState};
+use tx_engine::shared_state::GATEWAY_HANDOFF_FILE;
+
+use crate::coordinator::antigravity_portal::HANDOFF_ROLE;
+
+/// This is a participant in the same WAL as app.asar. The route and
+/// credentials stay in their own stores; the receipt carries no URL or key.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayHandoff {
+    tx: String,
+    binding: String,
+}
+
 use crate::coordinator::antigravity_portal::AntigravityPortalRouteState;
 use ::connections::vault::GatewayCredential;
 use adapter_antigravity::{gateway::normalize_gateway_url, AntigravityGatewayWireProtocol};
@@ -292,31 +306,153 @@ impl OperationCoordinator {
         Ok(())
     }
 
-    /// Validate the route before retiring the only host hook able to read its
-    /// protected key. Keep only the non-secret pointer across the ASAR commit.
-    pub(in crate::coordinator) fn prepare_native_gateway_restore<'a>(
-        &'a self,
-        policy: &'a EndpointPolicy,
-        vault: &'a dyn CredentialVault,
-    ) -> Result<impl FnOnce() -> Result<(), WorkbenchError> + 'a, WorkbenchError> {
+    fn handoff_binding(
+        &self,
+        route: Option<&AntigravityPortalRouteState>,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<String, WorkbenchError> {
+        let client = Client::Antigravity;
+        let engine = self.connection_engine(policy, vault);
+        let root = self.connection_home(client)?;
+        // An interrupted first publication may have protected the native
+        // key already without ever writing a route. Keep the hook until
+        // the user synchronizes the provider or returns to Official.
+        if route.is_none() && engine.antigravity_needs_official_alignment(&root)? {
+            return Err(changed());
+        }
+        let home = engine.portal_home_id(&root, client)?;
+        Ok(tx_engine::sha256_hex(&serde_json::to_vec(&(home, route))?))
+    }
+
+    pub(in crate::coordinator) fn prepare_native_gateway_restore(
+        &self,
+        lock: &TargetLockGuard,
+        policy: &EndpointPolicy,
+        vault: &dyn CredentialVault,
+    ) -> Result<StagedFileWrite, WorkbenchError> {
         let expected = self
             .gateway_pointer()
             .map_err(|error| error.context("无法核对 Antigravity 网关线路"))?;
         if let Some(route) = &expected {
             self.restore_antigravity_native_gateway(policy, vault, route, false)?;
-            if self.gateway_pointer()? != expected {
+        }
+        let receipt = GatewayHandoff {
+            tx: lock.owner().tx_id.clone(),
+            binding: self.handoff_binding(expected.as_ref(), policy, vault)?,
+        };
+        if self.gateway_pointer()? != expected {
+            return Err(changed());
+        }
+        let path = lock.validate_target(&lock.install_state_dir().join(GATEWAY_HANDOFF_FILE))?;
+        if path.try_exists()? {
+            return Err(changed());
+        }
+        Ok(StagedFileWrite {
+            role: HANDOFF_ROLE.into(),
+            target_path: path,
+            payload: Some(serde_json::to_vec(&receipt)?.into()),
+        })
+    }
+
+    // Both a retry and an explicit reinstallation must refer to the exact
+    // committed removal in this root. An unrelated no-portal installation
+    // must never cause a credential lookup.
+    fn recorded_gateway_handoff(
+        &self,
+        lock: &TargetLockGuard,
+        target: &InstallTargetFiles,
+    ) -> Result<Option<(PathBuf, GatewayHandoff)>, WorkbenchError> {
+        let path = lock.validate_target(&lock.install_state_dir().join(GATEWAY_HANDOFF_FILE))?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err(changed());
+        }
+        let bytes = std::fs::read(&path)?;
+        let receipt: GatewayHandoff = serde_json::from_slice(&bytes)?;
+        let journal = tx_engine::load_journal_under_lock(lock, &receipt.tx)?;
+        if journal.app != "antigravity"
+            || journal.flavor_id != self.flavor_id
+            || journal.state != TxState::Committed
+            || journal.is_blocking()
+        {
+            return Err(changed());
+        }
+        for (role, file, digest) in [
+            (HANDOFF_ROLE, path.as_path(), tx_engine::sha256_hex(&bytes)),
+            (
+                "primary_asar",
+                target.primary_asar.as_path(),
+                tx_engine::file_sha256_hex(&target.primary_asar)?,
+            ),
+        ] {
+            let entry = journal
+                .files
+                .iter()
+                .find(|entry| entry.role == role)
+                .ok_or_else(changed)?;
+            if entry.expected_after_sha256.as_ref() != Some(&digest)
+                || lock.validate_target(Path::new(&entry.target_path))?
+                    != lock.validate_target(file)?
+            {
                 return Err(changed());
             }
         }
-        Ok(move || {
-            if self.gateway_pointer()? != expected {
-                return Err(changed());
-            }
-            if let Some(route) = &expected {
-                self.restore_antigravity_native_gateway(policy, vault, route, true)?;
-            }
-            Ok(())
-        })
+        Ok(Some((path, receipt)))
+    }
+
+    pub(in crate::coordinator) fn cancel_handoff_on_portal_install(
+        &self,
+        lock: &TargetLockGuard,
+        target: &InstallTargetFiles,
+    ) -> Result<Option<StagedFileWrite>, WorkbenchError> {
+        Ok(self
+            .recorded_gateway_handoff(lock, target)?
+            .map(|(path, _)| StagedFileWrite {
+                role: HANDOFF_ROLE.into(),
+                target_path: path,
+                payload: None,
+            }))
+    }
+
+    pub(in crate::coordinator) fn finish_native_gateway_restore(
+        &self,
+        lock: &TargetLockGuard,
+        target: &InstallTargetFiles,
+        gateway: Option<(&EndpointPolicy, &dyn CredentialVault)>,
+        committed_tx: Option<&str>,
+    ) -> Result<(), WorkbenchError> {
+        let Some((path, receipt)) = self.recorded_gateway_handoff(lock, target)? else {
+            return if committed_tx.is_some() {
+                Err(changed())
+            } else {
+                Ok(())
+            };
+        };
+        if committed_tx.is_some_and(|tx| receipt.tx != tx) {
+            return Err(changed());
+        }
+        let (policy, vault) = gateway
+            .filter(|(_, v)| self.antigravity_route_mirror && v.is_system_vault())
+            .ok_or_else(changed)?;
+        self.require_active_root("antigravity", &target.install_root)?;
+        let pointer = self.gateway_pointer()?;
+        if self.handoff_binding(pointer.as_ref(), policy, vault)? != receipt.binding {
+            return Err(changed());
+        }
+        let _phase = self.gateway_commit_guard()?;
+        if let Some(route) = &pointer {
+            self.restore_antigravity_native_gateway(policy, vault, route, true)?;
+        }
+        if self.gateway_pointer()? != pointer {
+            return Err(changed());
+        }
+        std::fs::remove_file(&path)?;
+        tx_engine::sync_parent(&path)?;
+        Ok(())
     }
 
     fn restore_antigravity_native_gateway(
@@ -342,7 +478,6 @@ impl OperationCoordinator {
             Ok(())
         };
         if commit {
-            let _phase = self.gateway_commit_guard()?;
             engine.project_verified_native_gateway(&home, slot, verify)?;
         } else {
             engine.preview_native_gateway(&home, slot, verify)?;

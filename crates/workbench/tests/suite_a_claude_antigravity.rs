@@ -2258,3 +2258,66 @@ fn claude_localization_reports_missing_ion_and_argument_skips_without_structural
         }
     }
 }
+
+#[test]
+fn interrupted_gateway_handoff_rollback_accepts_only_the_locked_receipt_and_its_stage() {
+    use tx_engine::{StagedFileWrite, TxRequest};
+    for fault in [
+        CrashPoint::AfterPreparing,
+        CrashPoint::MidCommittingAfter(1),
+        CrashPoint::MidCommittingAfter(2),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("app");
+        let (target, exe) = build_antigravity_fixture(&root);
+        let before = fs::read(&target.primary_asar).unwrap();
+        let host = fs::read(&exe).unwrap();
+        let coord = OperationCoordinator::new(
+            SharedStateRoot::with_base_dir(temp.path().join("state")),
+            PathGuard::empty(),
+            AuditStore::open(temp.path().join("audit.jsonl")),
+            "handoff-fixture",
+        );
+        coord.path_guard.allow_root(&root).unwrap();
+        coord
+            .path_guard
+            .register_writable_installation(target.clone())
+            .unwrap();
+        let id = "handoff-wal";
+        let mut lock = coord
+            .shared_state
+            .try_acquire_lock(&root, "handoff-fixture", id, "restore")
+            .unwrap();
+        let marker = lock
+            .install_state_dir()
+            .join(tx_engine::shared_state::GATEWAY_HANDOFF_FILE);
+        assert!(coord.path_guard.validate_allowed(&marker).is_err());
+        lock.allow_external_file(&marker).unwrap();
+        let writes = [
+            StagedFileWrite {
+                role: "primary_asar".into(),
+                target_path: target.primary_asar.clone(),
+                payload: Some(b"after".to_vec().into()),
+            },
+            StagedFileWrite {
+                role: "antigravity_gateway_handoff".into(),
+                target_path: marker.clone(),
+                payload: Some(b"receipt".to_vec().into()),
+            },
+        ];
+        let crash = tx_engine::fault_injection::with(fault, || {
+            TxRequest::new(id, "antigravity", "restore", "handoff-fixture", &writes)
+                .execute(&lock, &coord.audit_store)
+        })
+        .unwrap_err();
+        assert!(crash.to_string().contains(&format!("{fault:?}")), "{crash}");
+        drop(lock);
+        let recovered = coord
+            .recover_pending("antigravity", &root, id, &StaticProbe(vec![]))
+            .unwrap();
+        assert_eq!(recovered.final_state, TxState::RolledBack);
+        assert_eq!(fs::read(&target.primary_asar).unwrap(), before);
+        assert_eq!(fs::read(&exe).unwrap(), host);
+        assert!(!marker.exists());
+    }
+}

@@ -180,6 +180,12 @@ impl OperationCoordinator {
             .position(|lock| lock.root_id() == install_id)
             .ok_or_else(|| WorkbenchError::precondition("安装目录在加锁前发生变化。"))?;
         let mut install = locks.remove(pos);
+        if app == "antigravity" {
+            let receipt = install
+                .install_state_dir()
+                .join(tx_engine::shared_state::GATEWAY_HANDOFF_FILE);
+            install.allow_external_file(&receipt)?;
+        }
         let codex_external_files = self.authorize_codex_external_files(&mut install, app)?;
         let mut codex_config = locks.pop();
         if let Some((cfg, patch)) = &codex_external_files {
