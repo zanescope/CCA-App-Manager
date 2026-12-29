@@ -547,8 +547,10 @@ impl OperationCoordinator {
             options.locale,
         )?;
         session.phase.checkpoint()?;
-        let scratch = electron_state::PatchScratch::planning(lock)?;
+        // Opening a live sidebar verifies the launcher in a short-lived
+        // planning workspace. Let it finish before spooling translations.
         let driver = ClientDriver::open(self, &session, sig_verifier)?;
+        let scratch = electron_state::PatchScratch::planning(lock)?;
         let sink = asar_core::spooled_replacements(scratch.path());
         let input = &driver.primary;
         let mut plan = i18n_pack::js_patch::with_analysis_cache_writes(|| {
