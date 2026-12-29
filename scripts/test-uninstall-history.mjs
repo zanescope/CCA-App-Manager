@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { examine, examineCodexDatabases, historyRoots } from "./check-uninstall-history.mjs";
 
 test("Mac CLI overrides and both desktop profiles use separate history roots", () => {
@@ -96,6 +98,55 @@ function seedThreads(file) {
   `);
   return db;
 }
+
+test("Codex checks only the highest canonical generation across both locations", async t => {
+  const { home, root } = databaseFixture(t);
+  seedThreads(root).close();
+  const sixth = join(home, "sqlite", "state_6.sqlite");
+  seedThreads(sixth).close();
+  for (const name of ["state_09.sqlite", "state_0.sqlite", "state_7.sqlite.bak", "state_18446744073709551616.sqlite"]) {
+    writeFileSync(join(home, name), "not a managed generation");
+  }
+  const { indexes } = await examineCodexDatabases(home);
+  assert.deepEqual([...indexes.keys()], ["sqlite/state_6.sqlite"]);
+  const tenth = join(home, "state_10.sqlite");
+  writeFileSync(tenth, "invalid");
+  const broken = await examineCodexDatabases(home);
+  assert.equal(broken.stats.errors, 1);
+  assert.equal(broken.stats.databases, 0);
+  rmSync(tenth);
+  seedThreads(tenth).close();
+  seedThreads(join(home, "sqlite", "state_10.sqlite")).close();
+  const newest = await examineCodexDatabases(home);
+  assert.deepEqual([...newest.indexes.keys()], ["state_10.sqlite", "sqlite/state_10.sqlite"]);
+  rmSync(tenth);
+  assert.equal((await examineCodexDatabases(home, newest.indexes)).stats.missing, 2);
+  rmSync(sixth);
+  assert.equal((await examineCodexDatabases(home, indexes)).stats.missing, 2);
+});
+
+test("the SQLite CLI resolves the default .codex under an isolated user home", t => {
+  const { home } = databaseFixture(t);
+  const codex = join(home, ".codex");
+  mkdirSync(codex);
+  seedThreads(join(codex, "state_5.sqlite")).close();
+  for (const dir of [".codex/sessions", ".claude/projects", ".gemini/antigravity/brain"]) {
+    mkdirSync(join(home, dir), { recursive: true });
+    writeFileSync(join(home, dir, "fixture"), "fixture");
+  }
+  const cli = fileURLToPath(new URL("./check-uninstall-history.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [cli, "--codex-sqlite"], {
+    input: "\n", encoding: "utf8", timeout: 10000,
+    env: { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, SystemRoot: process.env.SystemRoot },
+  });
+  const report = { app: "codex-sqlite", databases: 1, threads: 2, archived: 1, errors: 0 };
+  assert.equal(result.stdout.split(/\r?\n/)[0], JSON.stringify(report));
+  // The full history inventory is only supported on Windows and macOS.
+  if (["win32", "darwin"].includes(process.platform)) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim().split(/\r?\n/).at(-1), JSON.stringify({ ...report, missing: 0, changed: 0, added: 0 }));
+  }
+});
 
 test("Codex checks both locations across a WAL checkpoint, commitment and independent reopen", async t => {
   const { home, root, nested } = databaseFixture(t);

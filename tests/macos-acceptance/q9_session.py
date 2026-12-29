@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import pwd
+import re
 import secrets
 import signal
 import stat
@@ -18,14 +19,21 @@ import tomllib
 import zipfile
 from pathlib import Path
 
-BASE = "cca-portal-bf6f6625dcfda999d25f8585"
+# This file also runs as a standalone zipapp without service_probe.
+# Keep the preview URL and the checked export identity in sync.
+PORTAL = os.getenv("CCA_MAC_PORTAL", "cca://portal?flavor=example&portal=example-portal")
+parts = re.fullmatch(r"([a-z][a-z0-9+.-]{0,63})://portal\?flavor=([A-Za-z0-9_-]{1,64})&portal=([A-Za-z0-9_-]{1,64})", PORTAL)
+if not parts:
+    raise ValueError("Invalid CCA_MAC_PORTAL")
+SCHEME, FLAVOR_ID, PORTAL_ID = parts.groups()
+BASE = "cca-portal-" + hashlib.sha256((FLAVOR_ID + "\0" + PORTAL_ID).encode()).hexdigest()[:24]
 SIDE = BASE + "-sidebar"
 VERSION = "0.1.8"
-QNAME = "lampapi-r58-q9"
+QNAME = "cca-r58-q9"
 PIN = {
-    "Codex-sidebar.zip": "3f83fb6beb3224bc38a49dc7bdcd8c10a7af7e34fa7a7386a77ac6c8e19cc791",
-    "Claude.mcpb": "02da3f275f4564b986e9e93da34bd9330a8b1969fa01dbb04aec8daa9f727d5d",
-    "Antigravity-App.zip": "b19b6513f7525b9dc4c567f6ac5b82f24403b3a2a28d32d29713179136a480ae",
+    "Codex-sidebar.zip": os.getenv("CCA_MAC_Q9_CODEX_SHA256", "3f83fb6beb3224bc38a49dc7bdcd8c10a7af7e34fa7a7386a77ac6c8e19cc791"),
+    "Claude.mcpb": os.getenv("CCA_MAC_Q9_CLAUDE_SHA256", "02da3f275f4564b986e9e93da34bd9330a8b1969fa01dbb04aec8daa9f727d5d"),
+    "Antigravity-App.zip": os.getenv("CCA_MAC_Q9_ANTIGRAVITY_SHA256", "b19b6513f7525b9dc4c567f6ac5b82f24403b3a2a28d32d29713179136a480ae"),
     "info.plist": "e5a4b597ca602262668a0c012dc6c085c2fb0ddeca8a9c0ae1f7908f76046d85",
     "document.wflow": "6cb15a419187ea58fa16aa1312bc835c9908527467fdb4f2d5b43b05bfeeebb2",
 }
@@ -113,11 +121,11 @@ def gateway(original):
     manifest = json.loads(original["manifest.json"])
     prompt = manifest["prompts"][0]
     plugin = dict(name=QNAME, version=manifest["version"],
-                  description="LampAPI Q9 · 网关模式公开服务目录，仅供本地验收。",
+                  description="CCA-App-Manager Q9 · 网关模式公开服务目录，仅供本地验收。",
                   author=manifest["author"],
-                  mcpServers={"lampapi-r58": {"command": "node", "args": [
+                  mcpServers={"cca-r58": {"command": "node", "args": [
                       "$" + "{CLAUDE_PLUGIN_ROOT}/r58/server/index.cjs"]}})
-    skill = ("---\nname: cca-portal\ndescription: LampAPI Q9 服务目录，由用户手动选择。\n"
+    skill = ("---\nname: cca-portal\ndescription: CCA-App-Manager Q9 服务目录，由用户手动选择。\n"
              "disable-model-invocation: true\n---\n\n" + prompt["text"])
     entries = {".claude-plugin/plugin.json": json.dumps(plugin, ensure_ascii=False).encode(),
                "skills/cca-portal/SKILL.md": skill.encode(),
@@ -147,10 +155,10 @@ def builds(folder):
     require(len(cached) == 13 and json.loads(ag["plugin.json"])["name"] == BASE)
     parts = {"market": market, "cache": cached, "claude": {"": gateway(cl)}, "ag": ag}
     for host in ("codex", "claude"):
-        url = "lampapi://portal?flavor=lampapi&portal=lampapi-portal&app=" + host + "&action=switch_official"
+        url = PORTAL + "&app=" + host + "&action=switch_official"
         require(url in (market[prefix+"server/catalog.json"].decode() if host == "codex"
                         else json.loads(cl["manifest.json"])["prompts"][0]["text"]))
-        args = dict(title="LampAPI", bundle_id=APPS[host][1], url=url.replace("&", "&amp;"))
+        args = dict(title="CCA-App-Manager", bundle_id=APPS[host][1], url=url.replace("&", "&amp;"))
         svc = {"Contents/" + k: b[k].decode().format(**args).encode()
                for k in ("info.plist", "document.wflow")}
         for data in svc.values():
@@ -164,7 +172,7 @@ def targets(home, kit):
         "market": kit / "market",
         "cache": home / ".codex/plugins/cache" / SIDE,
         "ag": home / ".gemini/config/plugins" / BASE,
-        "claude": home / "LampAPI-Q9.zip",
+        "claude": home / "CCA-App-Manager-Q9.zip",
         **{"menu_" + h: home / "Library/Services" / (BASE + "-" + h + "-official.workflow")
            for h in ("codex", "claude")},
     }
@@ -283,13 +291,13 @@ def codex_node(folder):
 def config_block(market, tag):
     # Same two local stanzas as 'codex plugin marketplace add' + 'codex plugin add'
     # in a pristine profile. Never give the installer the user's other settings.
-    return (f'\n# LampAPI-R58-Q9 {tag}\n[marketplaces.{SIDE}]\nsource_type = "local"\n'
+    return (f'\n# CCA-App-Manager-R58-Q9 {tag}\n[marketplaces.{SIDE}]\nsource_type = "local"\n'
             f'source = {json.dumps(str(market))}\n\n[plugins."{SIDE}@{SIDE}"]\nenabled = true\n').encode()
 
 
 def check_merge(original, addition):
     require(not any(w in original.lower() for w in
-                    (b"cca-portal", b"cca_portal", b"lampapi-r58-q9")), "EXISTING_CODEX")
+                    (b"cca-portal", b"cca_portal", b"cca-r58-q9")), "EXISTING_CODEX")
     before = tomllib.loads(original.decode())
     after = tomllib.loads((original + addition).decode())
     for section, mapping in tomllib.loads(addition.decode()).items():
@@ -371,7 +379,7 @@ class Session:
                 for rel in ("plugin.json", ".antigravity-plugin/plugin.json"):
                     if present(d/rel):
                         m = json.loads(read(d/rel))
-                        require(m.get("name") != BASE and m.get("displayName") != "LampAPI", "EXISTING_AG")
+                        require(m.get("name") != BASE and m.get("displayName") != "CCA-App-Manager", "EXISTING_AG")
         if key.startswith("menu_"):
             require(not any("cca-portal" in x.name.lower() and x not in self.paths.values()
                             for x in target.parent.iterdir()), "EXISTING_MENU")
@@ -480,11 +488,11 @@ class Session:
         if key == "codex":
             print("\n【Codex】在 ChatGPT 桌面版切到 Codex。只打开插件目录或设置，可关掉面板再打开刷新。")
             print("不要重启，不点安装、切线或余额。若要求重启，填 2。")
-            visible = observe("D2.installed", "插件 → 已安装，LampAPI 已启用（只有市场搜索结果填 2）")
+            visible = observe("D2.installed", "插件 → 已安装，CCA-App-Manager 已启用（只有市场搜索结果填 2）")
             if visible:
                 self.verify("cache")
                 observe("D2.discovery", "在设置的 MCP 列表、插件详情或输入框的插件选择器里看到了 cca_portal 服务或 cca-portal 技能")
-                if observe("D2.view", "从侧栏打开 LampAPI，看到了服务目录和「充值、使用记录、密钥」三项（不发消息）"):
+                if observe("D2.view", "从侧栏打开 CCA-App-Manager，看到了服务目录和「充值、使用记录、密钥」三项（不发消息）"):
                     observe("D2.focus", "切到终端再切回，面板可正常显示且敏感信息未意外露出")
                     observe("D5.preview_entries", "页面能看到线路切换或官方预览入口，只看文字，别点击")
             self.emit("codex.D2.runtime", "NODE_CWD_MATCH" if codex_node(self.paths["cache"]/SIDE/VERSION)
@@ -493,16 +501,16 @@ class Session:
             observe("C2.C3.identity", "仍是原登录账户，活动列表和归档列表都正常")
         elif key == "claude":
             print("\n【Claude Desktop】只使用原来的网关。没有官方账号也可以，不切模式。")
-            print("插件页 → 添加（＋）→ 上传插件。按 ⇧⌘H 到个人文件夹，选 LampAPI-Q9.zip。")
-            print("只选择本机的 lampapi-r58-q9。若已有同名项、提示同步分享、受管限制、要求改设置、联网授权或登录，取消并填 2。")
+            print("插件页 → 添加（＋）→ 上传插件。按 ⇧⌘H 到个人文件夹，选 CCA-App-Manager-Q9.zip。")
+            print("只选择本机的 cca-r58-q9。若已有同名项、提示同步分享、受管限制、要求改设置、联网授权或登录，取消并填 2。")
             print("只有确认是本轮本地包且信任时才同意添加。遇到权限请求不授权。")
             self.verify("claude")
             self.state["manual"] = True
             self.save()
-            visible = observe("D3.upload", "插件列表里出现本轮 lampapi-r58-q9 且启用")
+            visible = observe("D3.upload", "插件列表里出现本轮 cca-r58-q9 且启用")
             if visible:
                 observe("D3.skill", "在空白输入框输入 /，看到本插件的 cca-portal 候选后按 Esc，勿发送")
-                observe("D3.service", "插件详情或 MCP 列表明确显示 lampapi-r58 服务已连接（仅有插件名填 2）")
+                observe("D3.service", "插件详情或 MCP 列表明确显示 cca-r58 服务已连接（仅有插件名填 2）")
                 observe("D3.prompt", "提示词列表中看到该服务的 cca-portal（仅看到技能不算，不发送）")
             self.claude_cleanup()
             observe("B3.C4.provider", "仍能看到原网关模式和原有历史，不需登录")
@@ -512,22 +520,22 @@ class Session:
         else:
             print("\n【Antigravity App】手动打开原版 Antigravity.app，不选 IDE 或「Antigravity 中文」。")
             print("打开「自定义 → 已安装」，必要时关掉该面板再打开。不要登录、改权限、访问网站或发消息。")
-            print("此包使用通用图标。请按 LampAPI 名称识别。")
-            ag_seen = observe("D4.installed", "已安装列表显示 LampAPI，并处于启用状态")
+            print("此包使用通用图标。请按 CCA-App-Manager 名称识别。")
+            ag_seen = observe("D4.installed", "已安装列表显示 CCA-App-Manager，并处于启用状态")
             if ag_seen:
                 self.verify("ag")
-                observe("D4.D5.view", "打开 LampAPI 详情，在概览看到充值、使用记录、密钥三个链接")
+                observe("D4.D5.view", "打开 CCA-App-Manager 详情，在概览看到充值、使用记录、密钥三个链接")
                 observe("D4.skill", "插件内容或技能选择器里能看到 cca-portal（不运行）")
             observe("B4.C2.account", "原账号、动态页面和已有代码块显示正常，不改语言")
         seen = False
         if menu:
-            seen = observe("D1.menu", "点屏幕左上角当前客户端名称 → 服务，是否能看到「LampAPI · 预览切回官方」？只查看，不点这一项")
+            seen = observe("D1.menu", "点屏幕左上角当前客户端名称 → 服务，是否能看到「CCA-App-Manager · 预览切回官方」？只查看，不点这一项")
         return visible if key != "ag" else ag_seen, seen
 
     def claude_cleanup(self):
         if "manual" not in self.state:
             return
-        print("如果刚才加了插件，请在 Claude 插件页仅移除这次新加的 lampapi-r58-q9，确认已从列表消失。")
+        print("如果刚才加了插件，请在 Claude 插件页仅移除这次新加的 cca-r58-q9，确认已从列表消失。")
         print("若没有安装或此前就有同名项，保留原样。不要删除其他插件。")
         pick = choice("1 已移除并消失，2 从未安装，其他情况回车保留待核对", ("1", "2", ""))
         self.emit("claude.D3.removal", {"1":"REMOVED_BY_USER", "2":"NEVER_INSTALLED", "":"UNCONFIRMED"}[pick])
@@ -544,7 +552,7 @@ class Session:
             print("\n" + APPS[key][0] + " " + version + " 签名正常。")
             require(os.stat("/dev/console").st_uid == UID, "NOT_FOREGROUND")
             if key == "codex":
-                require(not any(Path(x).name in ("lampapi-workbench", "cca-app-manager") for _, x in
+                require(not any(Path(x).name in (os.getenv("CCA_MAC_EXECUTABLE"), "cca-app-manager") for _, x in
                                 processes().values()), "WORKBENCH_RUNNING")
                 self.codex()
             else:
@@ -569,7 +577,7 @@ class Session:
         if not (set(self.state) & (owns | {menu})):
             print("本轮临时文件已撤下。关掉插件面板再打开即可，不用退出客户端。")
             if key != "claude" and visible:
-                self.assess(key, "removed", "本轮 LampAPI 已从已安装列表消失（此前未见请回车）")
+                self.assess(key, "removed", "本轮 CCA-App-Manager 已从已安装列表消失（此前未见请回车）")
             if saw_menu and not present(self.paths[menu]):
                 self.assess(key, "D1.removed", "刚才看到的预览服务现在已消失（此前未见请回车）")
             self.assess(key, "E3.history", "原账号或原网关与已有历史仍正常，没有要求重新登录")
@@ -659,7 +667,7 @@ Q9 · R5 修复版 8 · 只在当前日用账户操作，不用切用户。
 def main():
     os.umask(0o077)
     home = Path(pwd.getpwuid(UID).pw_dir)
-    kit = home/".config/lampapi/cca-q9"
+    kit = home/".config/cca-app-manager/cca-q9"
     require(UID != 0 and home == Path.home() and UID == os.geteuid() == os.stat("/dev/console").st_uid
             and sys.stdin.isatty() and sys.stdout.isatty() and os.tcgetpgrp(0) == os.getpgrp(),
             "FOREGROUND_TERMINAL_ONLY")
@@ -691,7 +699,7 @@ def main():
                 signal.signal(sig, signal.SIG_IGN)
             s.cleanup()
             if "manual" in s.state:
-                print("如已安装，请在 Claude 内只移除本轮 lampapi-r58-q9。再次运行同一命令可确认清理。")
+                print("如已安装，请在 Claude 内只移除本轮 cca-r58-q9。再次运行同一命令可确认清理。")
             emit("run.completed", "FINISHED" if done else "NOT_FULL_RUN")
             emit("end", "CHECK_CLEANUP" if s.state else "SESSION_FILES_CLEAN")
             print("回执目录", kit)

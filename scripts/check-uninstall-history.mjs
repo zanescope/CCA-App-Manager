@@ -109,8 +109,28 @@ export function examine(app, paths, before) {
   return { stats, files };
 }
 
-// Codex uses either state_5.sqlite or sqlite/state_5.sqlite. Compare the committed
-// thread index, not the database bytes, which also change on a WAL checkpoint.
+// Match connections::history::database::active across both layouts. Do not
+// silently fall back to an older generation if the newest database is corrupt.
+function activeDatabases(home) {
+  let newest = 0n;
+  for (const dir of [home, join(home, "sqlite")]) {
+    if (linkedAncestor(dir)) throw new Error("Linked database root");
+    const meta = lstatSync(dir, { throwIfNoEntry: false });
+    if (!meta) continue;
+    if (!meta.isDirectory()) throw new Error("Expected a database directory");
+    for (const name of readdirSync(dir)) {
+      const digits = /^state_([1-9]\d{0,19})\.sqlite$/.exec(name)?.[1];
+      if (!digits) continue;
+      const generation = BigInt(digits);
+      if (generation <= 0xffff_ffff_ffff_ffffn && generation > newest) newest = generation;
+    }
+  }
+  // Also inspect the other location for orphaned or linked sidecars.
+  const name = `state_${newest}.sqlite`;
+  return newest ? [name, "sqlite/" + name] : [];
+}
+
+// Compare the committed thread index, since checkpoints change the database bytes.
 function readThreadIndex(DatabaseSync, file) {
   function exists(path) {
     const item = lstatSync(path, { throwIfNoEntry: false });
@@ -162,7 +182,17 @@ export async function examineCodexDatabases(home, before) {
   const indexes = new Map();
   const stats = { app: "codex-sqlite", databases: 0, threads: 0, archived: 0, errors: 0 };
   if (before) Object.assign(stats, { missing: 0, changed: 0, added: 0 });
-  for (const name of ["state_5.sqlite", "sqlite/state_5.sqlite"]) {
+  let names;
+  try {
+    names = activeDatabases(home);
+  } catch {
+    stats.errors++;
+    return { stats, indexes };
+  }
+  for (const [name, records] of before ?? []) {
+    if (!names.includes(name)) stats.missing += records.size;
+  }
+  for (const name of names) {
     const old = before?.get(name);
     try {
       const current = readThreadIndex(DatabaseSync, join(home, name));
@@ -197,7 +227,8 @@ async function main() {
   }
   const checkDatabases = flags.length === 1;
   async function reportDatabases(before) {
-    const { stats, indexes } = await examineCodexDatabases(process.env.CODEX_HOME, before);
+    const home = process.env.CODEX_HOME || join(homedir(), ".codex");
+    const { stats, indexes } = await examineCodexDatabases(home, before);
     console.log(JSON.stringify(stats));
     if (stats.errors || stats.missing || stats.changed) process.exitCode = 1;
     return indexes;

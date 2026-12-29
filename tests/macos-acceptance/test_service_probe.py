@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import hashlib
+import os
 from pathlib import Path
 import plistlib
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -140,8 +142,8 @@ class Workflows(unittest.TestCase):
     @staticmethod
     def render(host):
         src = Path(__file__).resolve().parents[2] / "src-tauri/src/portal_package/mac_services"
-        url = f"lampapi://portal?flavor=lampapi&portal=lampapi-portal&app={host}&action=switch_official"
-        params = dict(title="LampAPI", url=url.replace("&", "&amp;"), bundle_id=HOSTS[host])
+        url = f"cca://portal?flavor=example&portal=example-portal&app={host}&action=switch_official"
+        params = dict(title="CCA-App-Manager", url=url.replace("&", "&amp;"), bundle_id=HOSTS[host])
         info, flow = ((src / p).read_text().format(**params).encode()
                       for p in ("info.plist", "document.wflow"))
         return info, flow, url
@@ -174,25 +176,46 @@ class Workflows(unittest.TestCase):
 
 
 class HandlerPreflight(unittest.TestCase):
+    def test_custom_build_uses_its_own_preview_identity(self):
+        path = str(Path(__file__).with_name("service_probe.py"))
+        with patch.dict(os.environ, CCA_MAC_PORTAL="example://portal?flavor=Test&portal=Demo",
+                        CCA_MAC_BUNDLE_ID="com.example.test", CCA_MAC_EXECUTABLE="Fixture"):
+            config = runpy.run_path(path)
+        self.assertEqual(config["SCHEME"], "example")
+        self.assertEqual(config["BUNDLE_ID"], "com.example.test")
+        self.assertEqual(config["EXECUTABLE"], "Fixture")
+        expected = hashlib.sha256(b"Test\0Demo").hexdigest()[:24]
+        self.assertEqual(config["BASE"], "cca-portal-" + expected)
+        with patch.dict(os.environ, CCA_MAC_PORTAL='example://portal?flavor=Test&portal=Demo"'):
+            with self.assertRaises(ValueError):
+                runpy.run_path(path)
+
+    def test_service_probe_accepts_only_the_neutral_menu_for_the_bound_host(self):
+        sample = ('NSMessage = runWorkflowAsService;\nNSApplicationIdentifier = "com.openai.codex";\n'
+                  'default = "CCA-App-Manager · 预览切回官方";')
+        self.assertTrue(pbs_entry(sample, "codex"))
+        self.assertFalse(pbs_entry(sample, "claude"))
+        self.assertFalse(pbs_entry(sample.replace("CCA-App-Manager", "Other"), "codex"))
+
     def test_same_version_is_not_evidence_of_the_right_build_or_default(self):
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder) / "Manager.app"
             other = Path(folder) / "Other.app"
             other.mkdir()
-            exe = app / "Contents/MacOS/lampapi-workbench"
+            exe = app / "Contents/MacOS/cca-app-manager"
             exe.parent.mkdir(parents=True)
             exe.write_bytes(b"reviewed")
             digest = hashlib.sha256(b"reviewed").hexdigest()
-            info = {"CFBundleIdentifier": "com.lampapi.workbench", "CFBundleExecutable": exe.name,
+            info = {"CFBundleIdentifier": "com.example.workbench", "CFBundleExecutable": exe.name,
                     "CFBundleShortVersionString": "1.0.0"}
             plist = app / "Contents/Info.plist"
             with patch("service_probe._default_manager") as handler, patch("service_probe.subprocess.run") as verify:
                 handler.return_value = str(app)
-                for schemes in [[], ["cca"], ["lampapi", "cca"], ["lampapi", "lampapi"]]:
+                for schemes in [[], ["other"], ["cca", "other"], ["cca", "cca"]]:
                     info["CFBundleURLTypes"] = [{"CFBundleURLSchemes": schemes}]
                     plist.write_bytes(plistlib.dumps(info))
                     self.assertEqual(handler_preflight(app, digest), ["WRONG_SCHEME"])
-                info["CFBundleURLTypes"] = [{"CFBundleURLSchemes": ["lampapi"]}]
+                info["CFBundleURLTypes"] = [{"CFBundleURLSchemes": ["cca"]}]
                 plist.write_bytes(plistlib.dumps(info))
                 self.assertEqual(handler_preflight(app, "0" * 64), ["OTHER_BUILD"])
                 handler.return_value = None

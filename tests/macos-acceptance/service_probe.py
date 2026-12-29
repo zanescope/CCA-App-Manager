@@ -10,6 +10,18 @@ import re
 import stat
 import subprocess
 
+# Keep the preview URL and the checked export identity in sync.
+PORTAL = os.getenv("CCA_MAC_PORTAL", "cca://portal?flavor=example&portal=example-portal")
+parts = re.fullmatch(r"([a-z][a-z0-9+.-]{0,63})://portal\?flavor=([A-Za-z0-9_-]{1,64})&portal=([A-Za-z0-9_-]{1,64})", PORTAL)
+if not parts:
+    raise ValueError("Invalid CCA_MAC_PORTAL")
+SCHEME, FLAVOR_ID, PORTAL_ID = parts.groups()
+BASE = "cca-portal-" + hashlib.sha256((FLAVOR_ID + "\0" + PORTAL_ID).encode()).hexdigest()[:24]
+BUNDLE_ID = os.getenv("CCA_MAC_BUNDLE_ID", "com.example.workbench")
+EXECUTABLE = os.getenv("CCA_MAC_EXECUTABLE", "cca-app-manager")
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_. -]*", EXECUTABLE):
+    raise ValueError("Invalid CCA_MAC_EXECUTABLE")
+
 HOSTS = {"codex": "com.openai.codex", "claude": "com.anthropic.claudefordesktop"}
 # These are the Mac switch engine's targets. Claude/config.json is a separate
 # client preference file and can be replaced when the client opens.
@@ -26,7 +38,7 @@ WATCHED = {
     "claude3p.library": LIBRARY_3P,
     "claude3p.meta": LIBRARY_3P + "/_meta.json",
     "claude3p.gateway": LIBRARY_3P + "/7dcf4976-a81d-4e4d-9bdc-cd142f5b4f8b.json",
-    "workbench.dir": "Library/Application Support/LampAPI-Workbench",
+    "workbench.dir": "Library/Application Support/CCA-App-Manager",
     "ag.plugins": ".gemini/config/plugins",
 }
 
@@ -133,7 +145,7 @@ def pbs_entry(parsed, host):
     return (parsed.count("NSMessage = runWorkflowAsService;") == 1
             and parsed.count("NSApplicationIdentifier = ") == 1
             and 'NSApplicationIdentifier = "' + HOSTS[host] + '";' in parsed
-            and 'default = "LampAPI ' in parsed)
+            and 'default = "CCA-App-Manager ' in parsed)
 
 
 def cache_entry(dump, path):
@@ -159,10 +171,10 @@ def _default_manager():
     # Resolve only. Never open a URL, register a bundle or change a preference.
     query = """
     ObjC.import('AppKit');
-    const url = $.NSURL.URLWithString("lampapi://portal");
+    const url = $.NSURL.URLWithString(%s);
     const app = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL(url);
     JSON.stringify(app.isNil() ? null : ObjC.unwrap(app.path))
-    """
+    """ % json.dumps(SCHEME + "://portal")
     out = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", query],
                          check=True, capture_output=True, text=True, timeout=8)
     return json.loads(out.stdout)
@@ -178,13 +190,13 @@ def handler_preflight(app, executable_sha256):
         issues.append("OTHER_COPY")
     contents = app / "Contents"
     info = plistlib.loads((contents / "Info.plist").read_bytes())
-    if info.get("CFBundleIdentifier") != "com.lampapi.workbench":
+    if info.get("CFBundleIdentifier") != BUNDLE_ID:
         issues.append("OTHER_PRODUCT")
     registrations = info.get("CFBundleURLTypes", [])
-    if len(registrations) != 1 or registrations[0].get("CFBundleURLSchemes") != ["lampapi"]:
+    if len(registrations) != 1 or registrations[0].get("CFBundleURLSchemes") != [SCHEME]:
         issues.append("WRONG_SCHEME")
     # Different test builds can share the same display name, ID and version.
-    exe = contents / "MacOS" / "lampapi-workbench"
+    exe = contents / "MacOS" / EXECUTABLE
     if (info.get("CFBundleExecutable") != exe.name or exe.is_symlink() or not exe.is_file()
             or hashlib.sha256(exe.read_bytes()).hexdigest() != executable_sha256):
         issues.append("OTHER_BUILD")
@@ -195,7 +207,7 @@ def handler_preflight(app, executable_sha256):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="只读核对 LampAPI 工作台与系统默认处理器，不打开应用。")
+    parser = argparse.ArgumentParser(description="只读核对 CCA-App-Manager与系统默认处理器，不打开应用。")
     parser.add_argument("--manager", type=Path, required=True)
     parser.add_argument("--executable-sha256", required=True, help="来自已核对镜像的主程序 SHA-256")
     args = parser.parse_args()

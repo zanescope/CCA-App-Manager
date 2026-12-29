@@ -28,8 +28,8 @@ RENDERERS = {
     "1a8b5a0dfe263476c53e7bf7cef9bd3eb746aeaa9ead08ad1161218530e7c98f": "2.43.0",
     "14a5a24b87e11850cd083c9bc200487d0d13e391a625aa5ef3a486bacdfdfef0": "2.43.1",
 }
-CLAUDE_SHA = "d4b533b76f3958c7cd4a1447b4c836c56fbce9eff73e4f03e2ecfb56d2a1c652"
-CODEX_SHA = "6d6c1e34a88e6770c9cdea96725ee0a4185cd43c3ba283deb11abb5f7851d8de"
+CLAUDE_SHA = os.getenv("CCA_MAC_OFFLINE_CLAUDE_SHA256", "d4b533b76f3958c7cd4a1447b4c836c56fbce9eff73e4f03e2ecfb56d2a1c652")
+CODEX_SHA = os.getenv("CCA_MAC_OFFLINE_CODEX_SHA256", "6d6c1e34a88e6770c9cdea96725ee0a4185cd43c3ba283deb11abb5f7851d8de")
 
 
 def verify(data, digest):
@@ -86,6 +86,9 @@ def main(plugins, deps, shell):
         (work / "node_modules").symlink_to(deps / "node_modules", target_is_directory=True)
         env = {"HOME": temp, "TMPDIR": temp, "PATH": "/usr/bin:/bin",
                "CCA_BROWSER_BIN": str(shell), "CCA_RENDERER_VERSION": version, "XDG_CACHE_HOME": temp}
+        for key in ("CCA_MAC_PORTAL", "CCA_MAC_PORTAL_ORIGIN"):
+            if key in os.environ:
+                env[key] = os.environ[key]
         subprocess.run([node, driver.name], cwd=work, env=env, check=True)
 
 

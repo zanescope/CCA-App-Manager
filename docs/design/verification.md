@@ -34,7 +34,7 @@ Anthropic 返回 `stop_reason` 时，仅采用 `end_turn` 和 `stop_sequence` �
 
 最近一次[模型核验修复与复验](../acceptance/model-verification-retest-2026-12-18.md)单独记录了密钥跨源、配置轮换、截断样本和请求计数等边界用例。
 
-Windows 本机套件 D 已签收。默认配置与锁定配置均通过 WebView2 整链和严格 Clippy。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)与[LampAPI 常规线路实测](../acceptance/model-verification-lampapi-retest-2026-12-18.md)分别记录本地及真实接口证据。Claude 长文本输出调整后，[32K 字符三轮真实复验](../acceptance/model-verification-claude-32k-2026-12-19.md)共命中 9/9，用量可比 3/3。后续[协议差异排查](../acceptance/model-verification-lampapi-protocol-2026-12-19.md)使用 ChatGPT 常规和 Claude 企业。其他平台待实测。
+Windows 本机套件 D 已签收。默认配置与锁定配置均通过 WebView2 整链和严格 Clippy。[Windows 套件 D 验收记录](../acceptance/m3b-windows-suite-d.json)与[定制服务 常规线路实测](../acceptance/model-verification-custom-retest-2026-12-18.md)分别记录本地及真实接口证据。Claude 长文本输出调整后，[32K 字符三轮真实复验](../acceptance/model-verification-claude-32k-2026-12-19.md)共命中 9/9，用量可比 3/3。后续[协议差异排查](../acceptance/model-verification-custom-protocol-2026-12-19.md)使用 ChatGPT 常规和 Claude 企业。其他平台待实测。
 
 工作区回归覆盖 L0、L1–L3 和 Tauri 命令契约。Windows 桌面用例另用 WebView2 运行内嵌的生产前端，走预算、确认、切页回看、密钥清空及脱敏审计。
 

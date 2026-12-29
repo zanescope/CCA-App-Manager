@@ -1,6 +1,8 @@
-# CCA-App-Manager 模型核验 · LampAPI 协议差异排查
+# CCA-App-Manager 模型核验 · 定制服务 协议差异排查
 
-2026-12-19，Windows，香港时间 01:37:45–01:44:15。按最终确认使用 ChatGPT 常规（`gpt-6.1-sol`）和 Claude 企业（`claude-sonnet-4-6`）。本次 Claude 测试密钥经控制台核对属于企业分组。未调用 Claude 常规，未修改 LampAPI 生产配置、部署或账户设置。
+> 历史名称已脱敏。服务地址、应用标识、协议和文件名使用中立示例，复查时请使用原验收配置。原始日期、版本、摘要与测试结论保留。
+
+2026-12-19，Windows，香港时间 01:37:45–01:44:15。按最终确认使用 ChatGPT 常规（`gpt-6.1-sol`）和 Claude 企业（`claude-sonnet-4-6`）。本次 Claude 测试密钥经控制台核对属于企业分组。未调用 Claude 常规，未修改 定制服务 生产配置、部署或账户设置。
 
 ## 验收结果
 
@@ -8,13 +10,13 @@
 
 | 核验项 | 独立 HTTPS 客户端 | 修复后的管理器 | 责任判断 |
 | --- | --- | --- | --- |
-| ChatGPT 独立计数 | POST `/v1/responses/input_tokens` 返回 404，错误明确指向请求 URL | 404，计数接口不可用 | LampAPI 对外路由未提供该能力。管理器使用[官方路径](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) |
-| Claude 独立计数 | POST `/v1/messages/count_tokens` 采用 Bearer 和 x-api-key 各一次，均为 404，错误指向请求 URL | Bearer 返回 404，保留生成输入 31 | LampAPI 对外路由问题。两种鉴权下同一模型均能生成，已排除本次鉴权头差异。[官方路径](https://platform.claude.com/docs/en/api/messages/count_tokens) |
+| ChatGPT 独立计数 | POST `/v1/responses/input_tokens` 返回 404，错误明确指向请求 URL | 404，计数接口不可用 | 定制服务 对外路由未提供该能力。管理器使用[官方路径](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) |
+| Claude 独立计数 | POST `/v1/messages/count_tokens` 采用 Bearer 和 x-api-key 各一次，均为 404，错误指向请求 URL | Bearer 返回 404，保留生成输入 31 | 定制服务 对外路由问题。两种鉴权下同一模型均能生成，已排除本次鉴权头差异。[官方路径](https://platform.claude.com/docs/en/api/messages/count_tokens) |
 | ChatGPT 短生成 | 400 | 400 | 两个客户端均复现，需核查该线路对短 Responses 请求的处理。上轮曾返回 200，本轮未取得用量，不能判断具体拒绝字段 |
 | Claude 短生成 | 两种鉴权均 200，各输入 31、输出 7 | 200，输入 31、输出 7 | 生成正常，独立计数缺失时不判断计量是否一致 |
 | ChatGPT 工具 | 正常调用 200，名称和参数正确。错误工具定义 400 | 正常 200，工具定义错误和通用输入错误均 400，均为其他结构化错误 | 工具可用。管理器旧负例只测通用输入，服务商错误格式与预期不一致 |
 | Claude 工具 | 正常调用 200，名称和参数正确。错误工具定义 400 | 正常 200，错误工具定义 400，其他结构化错误。通用输入错误 400，网关错误格式 | 同上。两类拒绝的格式有区别 |
-| Claude 企业思考块签名 | 200 / 200 / 400，原样回传为 398，只改变一个字节后错误提及签名 | 200 / 200 / 400，原样回传为 398，修改后明确拒绝，`observed` | 企业线路本次符合[思考块规则](https://platform.claude.com/docs/en/api/messages)。[上轮 Claude 常规](model-verification-lampapi-retest-2026-12-18.md)修改后返回成功文本的现象仍须单独查证 |
+| Claude 企业思考块签名 | 200 / 200 / 400，原样回传为 398，只改变一个字节后错误提及签名 | 200 / 200 / 400，原样回传为 398，修改后明确拒绝，`observed` | 企业线路本次符合[思考块规则](https://platform.claude.com/docs/en/api/messages)。[上轮 Claude 常规](model-verification-custom-retest-2026-12-18.md)修改后返回成功文本的现象仍须单独查证 |
 
 独立客户端使用 Node.js HTTPS 单独构造请求，不调用管理器协议适配器。管理器使用临时入口执行应用层预算和核验引擎，使用隔离审计。本次未通过桌面界面发送真实请求。独立对照 13 次，管理器复验 13 次，均取得 HTTP 响应，无额外重试。工具测试只校验声明及返回参数，签名测试使用本地常量 7，未执行模型输出的工具或代码。独立客户端签名请求输出上限为 1,152，管理器为 1,280。每组内部两次回传只变更签名首字节。独立客户端额外测试了 Claude 原生鉴权，管理器额外测试了两种通用输入错误。
 
@@ -27,9 +29,9 @@
 
 本地回归共 79 项通过，包括核验引擎单元测试 30 项、接口回环 18 项、核验面板 28 项和 Tauri IPC 契约 3 项。核验引擎严格 Clippy、TypeScript 检查和前端生产构建通过。临时测试入口、可执行文件和防重发标记已清理。
 
-## LampAPI 建议修复，尚未实施
+## 定制服务 建议修复，尚未实施
 
-1. **P1 · 独立计数**。按两条测试线路核对实际路由表、入口代理和上游能力。生产公开版本为 `v1.0.0-rc.49-lampapi-refund.1`。对应[公开基础版本](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.49/router/relay-router.go#L84-L105)显式停用了 Claude 计数。定制部署仍应以实际转发记录为准。上游支持时，计数应复用生成的分组、模型映射和输入处理，核对注入提示、工具和缓存口径。上游不支持时返回明确的能力错误，不用本地估算替代。验收须覆盖可计数、不支持、鉴权失败和模型不存在四类情况。
+1. **P1 · 独立计数**。按两条测试线路核对实际路由表、入口代理和上游能力。生产公开版本为 `v1.0.0-rc.49-custom-refund.1`。对应[公开基础版本](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.49/router/relay-router.go#L84-L105)显式停用了 Claude 计数。定制部署仍应以实际转发记录为准。上游支持时，计数应复用生成的分组、模型映射和输入处理，核对注入提示、工具和缓存口径。上游不支持时返回明确的能力错误，不用本地估算替代。验收须覆盖可计数、不支持、鉴权失败和模型不存在四类情况。
 2. **P1 · 错误格式和短生成**。对照 01:37:51、01:39:43 附近的短生成失败和相邻工具成功记录，检查请求在哪一层被拒绝，核对模型映射、参数校验和转发前后的输入结构。对确认为参数错误的请求按目标协议返回 `invalid_request_error` 和可用字段位置，Claude 保留顶层 `type: error`。单独保留鉴权、配额和上游故障语义，避免直接回传敏感上游原文。参见[公开错误转换逻辑](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.49/relaykit/types/error.go#L169-L245)和[Claude 错误规范](https://platform.claude.com/docs/en/api/errors)。
 3. **P1 · Claude 常规签名**。企业线路作为对照。对常规线路比对同一工具回合在入口、转换和出站时的块类型、顺序、签名是否存在及临时摘要。禁用会丢弃或重建思考块的转换，确保同一回合路由一致。如果完整透传后上游仍接受修改，交由上游修复。原样应返回 398，修改后应明确拒绝。排查不记录原始签名或思考内容。
 
@@ -37,7 +39,7 @@
 
 ## 核账
 
-[用量与账单](https://lampapi.com/app/usage)按分组、模型、香港时间和输入输出核对。以下为逐笔显示值之和。4xx 未见单独扣款。
+用量与账单（定制服务）按分组、模型、香港时间和输入输出核对。以下为逐笔显示值之和。4xx 未见单独扣款。
 
 | 分组与阶段 | 账单时间 | 输入 / 输出 Token | 实扣（元） |
 | --- | --- | --- | ---: |

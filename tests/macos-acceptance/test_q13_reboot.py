@@ -187,7 +187,7 @@ class Reboot(unittest.TestCase):
         self.assertTrue(self.menu.journal.exists())
 
     def test_manual_collision_untouched(self):
-        old = self.services / "LampAPI-existing.workflow"
+        old = self.services / "CCA-App-Manager-existing.workflow"
         old.mkdir()
         with self.assertRaises(q.Halt):
             with self.menu.temporary("codex"):

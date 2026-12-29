@@ -169,12 +169,16 @@ async function checkLinks(browser) {
     modern = "2026-07-28",
     version = "2025-11-25";
   const actions = ["switch_saved_provider", "switch_official", "account_status"];
+  const portal = process.env.CCA_MAC_PORTAL || "cca://portal?flavor=example&portal=example-portal";
+  const origin = process.env.CCA_MAC_PORTAL_ORIGIN || "https://portal.example";
+  assert.equal(new URL(origin).origin, origin);
+  assert.equal(new URL(origin).protocol, "https:");
   const urls = (client) => [
-    "https://lampapi.com/app/topup",
-    "https://lampapi.com/app/usage",
-    "https://lampapi.com/app/keys",
+    origin + "/app/topup",
+    origin + "/app/usage",
+    origin + "/app/keys",
     ...actions.map(
-      (a) => "lampapi://portal?flavor=lampapi&portal=lampapi-portal&app=" + client + "&action=" + a,
+      (a) => portal + "&app=" + client + "&action=" + a,
     ),
   ];
   const prompt = manifest.prompts[0].name;
@@ -293,7 +297,7 @@ async function checkLinks(browser) {
     "查余额 · 充值",
     "使用记录对账",
     "API 密钥与分组",
-    "切至 LampAPI 线路",
+    "切至 CCA-App-Manager 线路",
     "切回官方订阅",
     "在本机查看余额与密钥状态",
   ]);

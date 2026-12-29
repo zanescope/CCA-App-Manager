@@ -294,7 +294,7 @@ flowchart LR
   - **位置**：[claude_history.rs:212-279](../../crates/engines/connections/src/claude_history.rs#L212-L279)、[coordinator/connections.rs:703-722](../../crates/workbench/src/coordinator/connections.rs#L703-L722)、[connections/src/history.rs:203-237, 430-468](../../crates/engines/connections/src/history.rs#L203-L237)、[codex_live.rs:359-419](../../crates/engines/connections/src/switch/codex_live.rs#L359-L419)。
   - **改法**：Claude 存在多非空账号/组织桶时禁止后台静默猜测，改为预览并在弹窗由用户显式勾选目标会话桶后执行（补齐 MSIX `LocalCache\Roaming\Claude`）；Codex 迁移前先校验路径无软链并记录单线程双侧步骤日志支持中断前滚/补偿。
 - **[P0 · `models.cjs` 与 `portal-main-helpers.cjs` Chunked 响应无界内存 OOM、模型凭据串用与 `portal-widget.js` 重试丢新 Key]**
-  - **现象与根因**：① [models.cjs:38-66](../../crates/adapters/claude/src/portal/models.cjs#L38-L66) 与在途新增的 [portal-main-helpers.cjs:494-505](../../crates/adapters/shared/portal-main-helpers.cjs#L494-L505) `createModelDiscovery` 均只检查 `Content-Length > 1048576` 后直接 `await response.json()`，面对默认 `Transfer-Encoding: chunked` 无界缓冲可致 Electron 主进程 OOM（且后者第 499 行硬编码了 `"https://lampapi.com/v1/models"`）；② `models.cjs` 冷启动断网或换主 Key 后 `active` 永不刷新、主查询失败时同名模型可滑落到备用分组 Key、`.replaceAll(active.primary, ...)` 破坏自定义 Header、`groups()` 遇损坏文件或换号可能自锁或覆盖他人分组；③ [portal-widget.js:1815-1850](../../crates/adapters/shared/portal-widget.js#L1815-L1850) 改 Key + 改模型遇网络失败清空输入却触发 `reuse = true`，点重试静默丢弃新 Key。
+  - **现象与根因**：① [models.cjs:38-66](../../crates/adapters/claude/src/portal/models.cjs#L38-L66) 与在途新增的 [portal-main-helpers.cjs:494-505](../../crates/adapters/shared/portal-main-helpers.cjs#L494-L505) `createModelDiscovery` 均只检查 `Content-Length > 1048576` 后直接 `await response.json()`，面对默认 `Transfer-Encoding: chunked` 无界缓冲可致 Electron 主进程 OOM（且后者第 499 行硬编码了 `"https://portal.example/v1/models"`）；② `models.cjs` 冷启动断网或换主 Key 后 `active` 永不刷新、主查询失败时同名模型可滑落到备用分组 Key、`.replaceAll(active.primary, ...)` 破坏自定义 Header、`groups()` 遇损坏文件或换号可能自锁或覆盖他人分组；③ [portal-widget.js:1815-1850](../../crates/adapters/shared/portal-widget.js#L1815-L1850) 改 Key + 改模型遇网络失败清空输入却触发 `reuse = true`，点重试静默丢弃新 Key。
   - **改法**：统一走带 `1 MiB` 实际解码字节流硬上限与 `pinnedLookup` 的共享请求器，剥离硬编码域名；`models.cjs` 按所有者与主凭据代次隔离快照、禁止自动滑落备用 Key、仅替换精确认证字段；`portal-widget.js` 核验未通过时强制保留或要求重输新 Key。
 - **[P1 · 进程内门户运行期可靠性、本机回环阻断与跨端细节缺口]**
   - **清单与位置**：
@@ -344,7 +344,7 @@ flowchart TD
 
 | 位置 | 当前硬编码 | 替换规则 |
 |---|---|---|
-| [model_hooks.rs:6](../../crates/adapters/claude/src/portal_patch/model_hooks.rs#L6)、[models.cjs:9-30](../../crates/adapters/claude/src/portal/models.cjs#L9-L30)、[claude/portal/main.cjs:813-823](../../crates/adapters/claude/src/portal/main.cjs#L813-L823)、[portal-main-helpers.cjs:499](../../crates/adapters/shared/portal-main-helpers.cjs#L499) | 硬编码特定下游品牌名、`https://lampapi.com/v1/models`、`cca-lampapi-groups.bin`、固定 `claude-sonnet-5-6` | 统一由 `CCA_FLAVOR_CONFIG` 编译期注入受管 `origin` 与开关；文件名中立化为 `cca-model-groups.bin`（兼容校验所有者后迁移旧文件）；`behavesAs` 从宿主 Schema 动态协商 |
+| [model_hooks.rs:6](../../crates/adapters/claude/src/portal_patch/model_hooks.rs#L6)、[models.cjs:9-30](../../crates/adapters/claude/src/portal/models.cjs#L9-L30)、[claude/portal/main.cjs:813-823](../../crates/adapters/claude/src/portal/main.cjs#L813-L823)、[portal-main-helpers.cjs:499](../../crates/adapters/shared/portal-main-helpers.cjs#L499) | 硬编码特定下游品牌名、`https://portal.example/v1/models`、`cca-<flavor>-groups.bin`、固定 `claude-sonnet-5-6` | 统一由 `CCA_FLAVOR_CONFIG` 编译期注入受管 `origin` 与开关；文件名中立化为 `cca-model-groups.bin`（兼容校验所有者后迁移旧文件）；`behavesAs` 从宿主 Schema 动态协商 |
 | [codex/src/lib.rs:342](../../crates/adapters/codex/src/lib.rs#L342) | `C:\CodexZhPlain` 默认扫描路径 | 移除盘符根目录测试路径，消除低权限目录抢注风险 |
 | [download/transfer.rs:48](../../crates/workbench/src/download/transfer.rs#L48) | 仅保留 `"https://gh-proxy.com/"` 参与续传回退 | 放行全部经策略校验的合法镜像前缀 |
 | [src-tauri/build.rs:24-28, 215](../../src-tauri/build.rs#L24-L28)、[prepare-codex-sidebar.mjs:7-20](../../scripts/prepare-codex-sidebar.mjs#L7-L20)、[codex-sidebar-native/src/portal.rs:320](../../crates/adapters/codex-sidebar-native/src/portal.rs#L320) | 写死 `x86_64`、`../target/release`、`allow_custom_endpoints: false` | 透传 `TARGET`、`CARGO_TARGET_DIR` 与请求中的 `allow_custom_endpoints` |
@@ -362,7 +362,7 @@ flowchart TD
 > [!IMPORTANT]
 > **交叉复核保留项（先迁移消费者，再清理旧包装）**
 > - `--cca-{codex,claude,antigravity}-portal-balance`（[cli_helpers.rs:58-64, 93-123, 1192-1209](../../src-tauri/src/cli_helpers.rs#L58-L64)）目前仍有 CLI 参数解析与测试覆盖；
-> - [InstallationPage.tsx:16-31](../../src/features/lifecycle/InstallationPage.tsx#L16-L31) 内部导出的 `CodexArchiveImportSection` 仍被 `AdvancedToolsPage.tsx:121` 与 `SidebarAppManagementPage.tsx:519` 实际挂载（仅第 182 行外层 `InstallationPage` 外壳未挂载，且仍被 `uninstall.test.jsx:225` 引用）；
+> - [CodexArchiveImportSection.tsx](../../src/features/lifecycle/CodexArchiveImportSection.tsx) 已从旧版 `InstallationPage.tsx` 拆出，仍被 `AdvancedToolsPage.tsx:121` 与 `SidebarAppManagementPage.tsx:519` 实际挂载（原外壳已在 Phase 4 迁移调用方后退役）；
 > - `verify_endpoint_models`（[src/shared/ipc/connections.ts:140](../../src/shared/ipc/connections.ts#L140)）仍有前端 IPC 绑定，`scripts/generate-i18n-pack-manifest.mjs` 仍见于 [localization.md:152](localization.md#L152)；
 > - Codex `account_portal.rs` 中的 `installed_sidebar_info` / `marker_build` 承担 `R5` 旧 v1–v3 标记兼容读取职责，必须保留读端。
 

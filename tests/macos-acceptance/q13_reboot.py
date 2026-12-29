@@ -26,13 +26,13 @@ from launch_binding import ready_launch, BindingError
 
 UID = os.getuid()
 HOME = Path(pwd.getpwuid(UID).pw_dir)
-KIT = HOME / ".config/lampapi/cca-q13"
+KIT = HOME / ".config/cca-app-manager/cca-q13"
 SERVICES = HOME / "Library/Services"
-APP = Path("/Applications/LampAPI 工作台.app")
-EXE = APP / "Contents/MacOS/lampapi-workbench"
-SHA = "18cb6dd0cc8ee4e6f52427af1fa1b9c77e5ce0f3d9127800672d74fb9cb4bbb2"
-ID = "com.lampapi.workbench"
-BASE = "cca-portal-bf6f6625dcfda999d25f8585"
+APP = Path(os.getenv("CCA_MAC_APP", "/Applications/CCA-App-Manager.app"))
+EXE = APP / "Contents/MacOS" / probe.EXECUTABLE
+SHA = os.getenv("CCA_MAC_MANAGER_SHA256", "18cb6dd0cc8ee4e6f52427af1fa1b9c77e5ce0f3d9127800672d74fb9cb4bbb2")
+ID = probe.BUNDLE_ID
+BASE = probe.BASE
 CLIENTS = dict(probe.HOSTS, ag="com.google.antigravity")
 NAMES = {"codex": "ChatGPT（Codex）", "claude": "Claude", "ag": "Antigravity"}
 FILES = {"codex": "ChatGPT", "claude": "Claude", "ag": "Antigravity"}
@@ -51,7 +51,7 @@ probe.WATCHED.update({
 })
 QUERY = """
 ObjC.import('AppKit')
-const ws=$.NSWorkspace.sharedWorkspace, u=$.NSURL.URLWithString('lampapi://portal')
+const ws=$.NSWorkspace.sharedWorkspace, u=$.NSURL.URLWithString(%s)
 const chosen=ws.URLForApplicationToOpenURL(u)
 function rows(id){
   let a=$.NSRunningApplication.runningApplicationsWithBundleIdentifier(id), out=[]
@@ -67,7 +67,7 @@ const result={defaultApp:chosen.isNil()?null:ObjC.unwrap(chosen.path),
  paths:ObjC.deepUnwrap(ws.URLsForApplicationsToOpenURL(u).valueForKey("path"))}
 for(const [k,v] of Object.entries(%s))result[k]=rows(v)
 JSON.stringify(result)
-""" % json.dumps(dict(CLIENTS, manager=ID))
+""" % (json.dumps(probe.SCHEME + "://portal"), json.dumps(dict(CLIENTS, manager=ID)))
 
 
 class Halt(Exception):
@@ -163,7 +163,7 @@ def clients(s):
 
 def url(host):
     require(host in probe.HOSTS, "不支持的宿主")
-    return "lampapi://portal?flavor=lampapi&portal=lampapi-portal&app=" + host + "&action=switch_official"
+    return probe.PORTAL + "&app=" + host + "&action=switch_official"
 
 
 def binding(s, when, old=None):
@@ -174,7 +174,7 @@ def binding(s, when, old=None):
 
 def service_files(host, templates):
     require({k: digest(v) for k, v in templates.items()} == PINS, "菜单模板校验失败")
-    args = dict(title="LampAPI", bundle_id=probe.HOSTS[host], url=url(host).replace("&", "&amp;"))
+    args = dict(title="CCA-App-Manager", bundle_id=probe.HOSTS[host], url=url(host).replace("&", "&amp;"))
     a, b = [templates[k].decode().format(**args).encode() for k in PINS]
     return probe.service_files(host, a, b, url(host))
 
@@ -252,7 +252,7 @@ class TemporaryMenu:
 
     def paths(self, tag):
         require(re.fullmatch("[a-f0-9]{20}", tag), "服务标记异常")
-        return self.kit / ("stage-" + tag), self.services / ("LampAPI-Q13-" + tag + ".workflow")
+        return self.kit / ("stage-" + tag), self.services / ("CCA-App-Manager-Q13-" + tag + ".workflow")
 
     def cleanup(self):
         if not exists(self.journal):
@@ -280,7 +280,7 @@ class TemporaryMenu:
         check_dir(self.services)
         check_dir(self.kit, True)
         require(not exists(self.journal), "请先复查上次的临时服务")
-        require(not any(any(k in p.name.lower() for k in ("lampapi", "cca-portal"))
+        require(not any(any(k in p.name.lower() for k in ("cca-app-manager", "cca-portal"))
                         for p in self.services.iterdir()), "已有同类服务，跳过临时登记")
         files = service_files(host, self.templates)
         tag = secrets.token_hex(10)
@@ -343,7 +343,7 @@ class RebootRun:
     def closed(self):
         if not state()["manager"]:
             return True
-        answer = ask("工作台正在运行。仅在没有待处理工作时，切到「LampAPI 工作台」按 ⌘Q 正常退出。"
+        answer = ask("工作台正在运行。仅在没有待处理工作时，切到「CCA-App-Manager」按 ⌘Q 正常退出。"
                      "\n不用退出三端客户端。确认工作台已退出后输入 1，不方便就回车。", "1")
         if not answer:
             return False
@@ -367,7 +367,7 @@ class RebootRun:
             self.log(label + ".start", "ZERO_PROCESS_MENU" if via_menu else "ZERO_PROCESS_DEFAULT")
             print("工作台当前已退出。只允许预览和取消，绝对不要点「确认切换」。", flush=True)
             if via_menu:
-                print("现在在 " + NAMES[host] + " 的「服务」中点一次「LampAPI · 预览切回官方」。")
+                print("现在在 " + NAMES[host] + " 的「服务」中点一次「CCA-App-Manager · 预览切回官方」。")
             else:
                 run("/usr/bin/open", url(host))
                 print("已请求一次 Codex 预览。不要再点链接。")
@@ -410,7 +410,7 @@ class RebootRun:
             print("未核实两端原厂应用，自动跳过临时服务。")
             return
         consent = ask("可选 · 两端服务菜单。仅当 ChatGPT（Codex）和 Claude 已打开、都方便查看菜单时继续。"
-                      "\n输入 1 同意逐个临时添加、测试并撤下 LampAPI 服务。不会修改快捷键。"
+                      "\n输入 1 同意逐个临时添加、测试并撤下 CCA-App-Manager 服务。不会修改快捷键。"
                       "\n请确保两端各有一个可见窗口。Claude 仅在后台时，选「文件 → 新建窗口」（File → New Window）。不登录、不发消息、不改设置。", "1")
         if not consent:
             self.log("D1", "SKIP")
@@ -433,7 +433,7 @@ class RebootRun:
             visible = False
             with self.menu.temporary(host):
                 visibility = ask("请看屏幕顶部应用名 → 服务。只看，不要点击服务。"
-                                 "\n「LampAPI · 预览切回官方」应只出现在 " + NAMES[host] +
+                                 "\n「CCA-App-Manager · 预览切回官方」应只出现在 " + NAMES[host] +
                                  "，不应出现在 " + NAMES[other] + "。"
                                  "\n1 只在指定端可见   2 没看到   3 另一端也有或显示错误。不要去设置里启用。", "123")
                 self.log(label + ".visibility", {"1": "ONLY_TARGET", "2": "MISSING",
@@ -486,10 +486,10 @@ class RebootRun:
                          "\n1 主要界面中文正常   2 仍有英文或受限   3 文字异常。没用中文就回车。", "123")
             self.log(label + ".language", {"1": "VISIBLE", "2": "PARTIAL",
                                              "3": "ABNORMAL", "": "SKIP"}[locale])
-            location = {"codex": "查看侧栏 LampAPI 和已有菜单的中文显示",
-                        "claude": "查看已有的 LampAPI 插件、技能或 MCP 连接状态",
-                        "ag": "查看「自定义 → 已安装」里的 LampAPI 详情"}[host]
-            present = ask(title + " · " + location + "。\n1 已看到 LampAPI   2 未看到或未加载")
+            location = {"codex": "查看侧栏 CCA-App-Manager 和已有菜单的中文显示",
+                        "claude": "查看已有的 CCA-App-Manager 插件、技能或 MCP 连接状态",
+                        "ag": "查看「自定义 → 已安装」里的 CCA-App-Manager 详情"}[host]
+            present = ask(title + " · " + location + "。\n1 已看到 CCA-App-Manager   2 未看到或未加载")
             self.log(label + ".plugin", {"1": "VISIBLE", "2": "UNSEEN", "": "SKIP"}[present])
             if present != "1":
                 continue
