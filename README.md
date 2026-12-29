@@ -2,8 +2,6 @@
 
 `CCA-App-Manager` 是一款面向非技术用户的开源桌面管理工具，用于统一管理 **Codex（Desktop / CLI）**、**Claude（Desktop / Code）** 和 **Antigravity（Desktop）**。
 
-当前验收版本为 `0.1.0`。管理器自有数据只支持格式 1，不提供旧数据迁移。请先阅读[构建与数据边界](docs/release-notes-v0.1.0.md)。
-
 项目目标是让不熟悉命令行和复杂网络配置的用户，也能通过直观的图形界面完成软件安装、版本更新、界面汉化、接口配置、模型核验与安全卸载。项目基于 Tauri v2、Rust、React 19 与 TypeScript 开发，采用 `AGPL-3.0-only` 协议开源，所有代码与本地文件改动均可审计。
 
 ## 核心功能

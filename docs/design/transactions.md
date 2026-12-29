@@ -31,8 +31,6 @@
 - **终态（必须完整闭环：先写入终态、再按 `tx_id` 幂等补齐审计日志、最后清理临时文件并归档日志）**：
   - `COMMITTED`（已提交）、`ROLLED_BACK`（已回滚）、`RESOLVED_MANUALLY`（已由人工确认解除受阻状态）。
   - **幂等后置收尾（`post_commit`）**：WAL（`schemaVersion: 1`）通过 `auditCommitted`、`tempCleaned`、`postCommitSynced` 三个布尔水位记录收尾进度。业务引擎可通过 `TxRequest::post_commit` 注册序列化为 `postCommitPayload` 的后置载荷与同步回调（仅 `COMMITTED` 且携带载荷的事务执行该回调）。即便进程刚写完终态就发生崩溃，下次持锁重读时也会在不触碰线上目标文件的前提下按 `tx_id` 幂等补齐剩余收尾步骤。
-
-  - 活动事务目录缺少日志时阻断新写入，仅在用户明确确认后清理该孤立目录。已有文件损坏、格式未知、目标或事务身份不符时保留原始记录，不能用界面提示替代真实日志。
   - **热日志与归档冷目录分离（`tx/` → `tx-archive/`）**：全部收尾步骤（`!needs_finalization()`）完成后，引擎在锁内将事务目录从热目录 `tx/<tx_id>/` 原子移入同级归档目录 `tx-archive/<tx_id>/`。启动期未决事务扫描仅遍历热目录 `tx/` 以保持极低开销，而按 `tx_id` 精确回读与创建前防碰撞检查均同时覆盖 `tx/` 与 `tx-archive/`。
 
 ### 单次操作前快照（`preimages`）与长期备份集（`BackupSet`）分离
