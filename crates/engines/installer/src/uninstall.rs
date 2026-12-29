@@ -967,8 +967,49 @@ fn acquire_uninstall_locks(
     Ok((guards.remove(index), guards))
 }
 
+#[test]
+fn joint_review_managed_removal_preserves_pending_backup_work() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(tx_engine::next_tx_id("pending-backup"));
+    fs::create_dir(&base).unwrap();
+    let state = SharedStateRoot::with_base_dir(base.join("state"));
+    let lock = state
+        .try_acquire_lock(&base.join("copy"), "test", "check", "uninstall")
+        .unwrap();
+    let root = lock.install_state_dir();
+    let receipts = root.join("backup-preparing");
+    fs::create_dir(&receipts).unwrap();
+    fs::write(receipts.join("unpublished.tmp"), b"temporary").unwrap();
+    ensure_no_pending_mutation(&lock).unwrap();
+    for marker in [
+        "backup-gc.json",
+        "signing-backup-plan.json",
+        "backup-preparing/old.json",
+    ] {
+        let path = root.join(marker);
+        fs::write(&path, b"{}").unwrap();
+        assert!(ensure_no_pending_mutation(&lock).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        fs::remove_file(path).unwrap();
+    }
+    let trash = root.join("backups/.gc-trash");
+    fs::create_dir_all(&trash).unwrap();
+    assert!(ensure_no_pending_mutation(&lock).is_err());
+    fs::remove_dir(trash).unwrap();
+    ensure_no_pending_mutation(&lock).unwrap();
+    drop(lock);
+    fs::remove_dir_all(base).unwrap();
+}
+
 fn ensure_no_pending_mutation(lock: &TargetLockGuard) -> Result<()> {
     let state = lock.install_state_dir();
+    if tx_engine::has_pending_backup_work(state)? {
+        return Err(InstallerError::PreconditionFailed(
+            "目标目录有未结算的备份操作，请先完成恢复后再卸载。".into(),
+        ));
+    }
     let pending = discover_pending_journals_readonly(state)?;
     if let Some(jrn) = pending.iter().find(|j| j.is_blocking()) {
         return Err(InstallerError::ManualReviewRequired(format!(

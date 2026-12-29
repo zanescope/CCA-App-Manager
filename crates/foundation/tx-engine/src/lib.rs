@@ -47,6 +47,6 @@ pub use process_capture::{
     ProcessCaptureOutput,
 };
 pub use shared_state::{
-    canonical_install_root_id, checked_path, validate_id, LockOwnerMetadata, SharedStateRoot,
-    TargetLockGuard,
+    canonical_install_root_id, checked_path, has_pending_backup_work, validate_id,
+    LockOwnerMetadata, SharedStateRoot, TargetLockGuard,
 };

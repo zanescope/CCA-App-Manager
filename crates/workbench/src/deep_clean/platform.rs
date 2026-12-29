@@ -25,6 +25,19 @@ pub struct SystemTraceEntry {
 }
 
 pub trait SystemTraceBackend: Send + Sync {
+    fn installation_is_read_only(&self, app: TargetApp, path: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            app == TargetApp::Antigravity
+                && adapter_antigravity::linux_install::kind(path) != "linux-portable"
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (app, path);
+            false
+        }
+    }
+
     fn list_hkcu_keys(&self, app: TargetApp) -> Vec<SystemTraceEntry>;
     fn delete_hkcu_key(&self, app: TargetApp, subkey: &str) -> Result<(), WorkbenchError>;
 

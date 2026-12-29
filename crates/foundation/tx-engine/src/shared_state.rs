@@ -111,6 +111,34 @@ pub fn checked_path(path: &Path) -> Result<PathBuf> {
     Ok(physical)
 }
 
+/// Read-only barrier for operations which might erase backup files or the
+/// corresponding audit receipts. Only the backup owner can settle these
+/// records, even if the published receipt is incomplete or malformed.
+pub fn has_pending_backup_work(state: &Path) -> Result<bool> {
+    for name in [
+        "backup-gc.json",
+        "signing-backup-plan.json",
+        "backups/.gc-trash",
+    ] {
+        if checked_path(&state.join(name))?.try_exists()? {
+            return Ok(true);
+        }
+    }
+    // Publishing a backup retires its individual receipt, not the directory.
+    // A .tmp sibling has not yet authorized creation of any backup members.
+    let receipts = checked_path(&state.join("backup-preparing"))?;
+    if receipts.try_exists()? {
+        for entry in fs::read_dir(receipts)? {
+            let entry = entry?;
+            if entry.path().extension().is_some_and(|ext| ext == "json") {
+                checked_path(&entry.path())?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Normalize an installation root path (including targets that do not yet exist)
 /// and derive its deterministic `root_id` SHA-256.
 pub fn canonical_install_root_id(install_root: &Path) -> Result<(PathBuf, String)> {

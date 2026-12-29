@@ -821,6 +821,14 @@ fn build_plan_with_process_scope(
             .filter(|item| item.will_remove && item.category == DeepCleanCategory::L1AppBody)
         {
             if item.kind == DeepCleanItemKind::Directory
+                && backend.installation_is_read_only(app, Path::new(&item.target))
+            {
+                blockers.push(
+                    "所选副本位于只读挂载或系统包目录。请先卸载挂载卷或通过系统包管理器卸载。"
+                        .into(),
+                );
+            }
+            if item.kind == DeepCleanItemKind::Directory
                 && item
                     .body_group
                     .as_deref()
@@ -951,10 +959,9 @@ fn backup_file_to_recovery_dir(
     seq: usize,
     action: &str,
     manifest: &mut Vec<RecoveryManifestEntry>,
-) -> Result<(), WorkbenchError> {
-    let Ok(meta) = fs::symlink_metadata(source) else {
-        return Ok(());
-    };
+) -> Result<String, WorkbenchError> {
+    // A vanished file cannot authorize deleting a later replacement.
+    let meta = fs::symlink_metadata(source)?;
     if !meta.is_file()
         || meta.file_type().is_symlink()
         || is_symlink_or_reparse(source)?
@@ -967,7 +974,6 @@ fn backup_file_to_recovery_dir(
     }
     let bytes = fs::read(source)?;
     let before_hash = sha256_hex(&bytes);
-    fs::create_dir_all(recovery_dir)?;
     let base_name = source
         .file_name()
         .and_then(|n| n.to_str())
@@ -982,8 +988,8 @@ fn backup_file_to_recovery_dir(
         })
         .collect::<String>();
     let backup_name = format!("{seq:03}-{base_name}");
-    let backup_path = recovery_dir.join(&backup_name);
-    fs::write(&backup_path, &bytes)?;
+    let backup_path = tx_engine::checked_path(&recovery_dir.join(&backup_name))?;
+    tx_engine::write_synced_bytes(&backup_path, &bytes)?;
     let verified = fs::read(&backup_path)?;
     if sha256_hex(&verified) != before_hash {
         return Err(WorkbenchError::new(
@@ -997,18 +1003,19 @@ fn backup_file_to_recovery_dir(
     manifest.push(RecoveryManifestEntry {
         original_path: source.display().to_string(),
         backup_file: backup_name,
-        sha256: before_hash,
+        sha256: before_hash.clone(),
         action: action.to_string(),
     });
-    Ok(())
+    Ok(before_hash)
 }
 
 /// Surgically strip ONLY the known top-level Claude OAuth/account keys from a JSON config file,
 /// preserving `mcpServers`, `projects`, and every other key untouched via atomic temp-file swap.
-fn scrub_claude_json_account_keys(target: &Path) -> Result<Vec<&'static str>, WorkbenchError> {
-    let Ok(meta) = fs::symlink_metadata(target) else {
-        return Ok(Vec::new());
-    };
+fn scrub_claude_json_account_keys(
+    target: &Path,
+    backed_up: &str,
+) -> Result<Vec<&'static str>, WorkbenchError> {
+    let meta = fs::symlink_metadata(target)?;
     if !meta.is_file()
         || meta.file_type().is_symlink()
         || is_symlink_or_reparse(target)?
@@ -1023,6 +1030,11 @@ fn scrub_claude_json_account_keys(target: &Path) -> Result<Vec<&'static str>, Wo
         ));
     }
     let raw = fs::read(target)?;
+    if sha256_hex(&raw) != backed_up {
+        return Err(WorkbenchError::precondition(
+            "备份后配置已变化，已保留当前文件，请重新扫描。",
+        ));
+    }
     let mut doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
         WorkbenchError::precondition(format!(
             "无法解析 JSON 文件 {}，已跳过字段清洗：{e}",
@@ -1045,28 +1057,47 @@ fn scrub_claude_json_account_keys(target: &Path) -> Result<Vec<&'static str>, Wo
         .map_err(|e| WorkbenchError::new(ErrorCode::Unknown, format!("序列化 JSON 失败：{e}")))?;
     serialized.push(b'\n');
 
-    let parent = target.parent().ok_or_else(|| {
-        WorkbenchError::new(ErrorCode::UnsafePath, "目标 JSON 缺少父目录".to_string())
-    })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.json");
-    let tmp_path = parent.join(format!(".{file_name}.cca-scrub-{}.tmp", std::process::id()));
-    fs::write(&tmp_path, &serialized)?;
-    #[cfg(windows)]
-    {
-        clear_readonly_if_needed(target);
-        if fs::rename(&tmp_path, target).is_err() {
-            retry_transient_fs(|| fs::copy(&tmp_path, target).map(|_| ()))?;
-            let _ = fs::remove_file(&tmp_path);
+    let tx = next_tx_id("scrub");
+    let tmp_path = tx_engine::checked_path(&tx_engine::tx_scoped_sibling_path(target, &tx, "tmp"))?;
+    tx_engine::write_synced_bytes(&tmp_path, &serialized)?;
+    let published = (|| -> Result<(), WorkbenchError> {
+        if fs::read(tx_engine::checked_path(target)?)? != raw {
+            return Err(WorkbenchError::precondition(
+                "配置在清理期间已变化，请重新扫描。",
+            ));
         }
-    }
-    #[cfg(not(windows))]
-    {
-        retry_transient_fs(|| fs::rename(&tmp_path, target))?;
+        #[cfg(windows)]
+        clear_readonly_if_needed(target);
+        tx_engine::atomic_replace_file_with_tx_id(&tmp_path, target, &tx)?;
+        Ok(())
+    })();
+    if let Err(err) = published {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     Ok(removed)
+}
+
+fn remove_planned_path(
+    item: &DeepCleanPlanItem,
+    recovery_dir: &Path,
+    backup_seq: &mut usize,
+    recovery_entries: &mut Vec<RecoveryManifestEntry>,
+) -> Result<(), WorkbenchError> {
+    let path = Path::new(&item.target);
+    let backed_up = if item.kind == DeepCleanItemKind::File && should_backup_before_removal(path) {
+        *backup_seq += 1;
+        Some(backup_file_to_recovery_dir(
+            recovery_dir,
+            path,
+            *backup_seq,
+            "delete-file",
+            recovery_entries,
+        )?)
+    } else {
+        None
+    };
+    remove_path_safely_no_follow(path, item.kind, backed_up.as_deref())
 }
 
 /// Remove a file or directory tree WITHOUT ever descending into any symlink or Windows reparse point.
@@ -1076,13 +1107,18 @@ fn scrub_claude_json_account_keys(target: &Path) -> Result<Vec<&'static str>, Wo
 fn remove_path_safely_no_follow(
     target: &Path,
     kind: DeepCleanItemKind,
+    backed_up: Option<&str>,
 ) -> Result<(), WorkbenchError> {
     let meta = match fs::symlink_metadata(target) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && backed_up.is_none() => {
+            return Ok(())
+        }
         Err(err) => return Err(err.into()),
     };
-    if meta.is_dir() != (kind == DeepCleanItemKind::Directory) {
+    if meta.is_dir() != (kind == DeepCleanItemKind::Directory)
+        || (backed_up.is_some() && !meta.is_file())
+    {
         return Err(WorkbenchError::precondition(
             "清理对象的文件类型已变更，请重新扫描。",
         ));
@@ -1100,8 +1136,22 @@ fn remove_path_safely_no_follow(
         ));
     }
     if meta.is_file() {
-        clear_readonly_if_needed(target);
-        retry_transient_fs(|| fs::remove_file(target))?;
+        retry_transient_fs(|| {
+            // Revalidate after every sharing-violation backoff. The same
+            // filename may now refer to an entirely different login.
+            if let Some(hash) = backed_up {
+                let path = tx_engine::checked_path(target).map_err(std::io::Error::other)?;
+                if !fs::symlink_metadata(&path)?.is_file()
+                    || tx_engine::hash::reader_sha256_hex(fs::File::open(path)?)? != hash
+                {
+                    return Err(std::io::Error::other(
+                        "备份后凭据已变化，已保留当前文件，请重新扫描。",
+                    ));
+                }
+            }
+            clear_readonly_if_needed(target);
+            fs::remove_file(target)
+        })?;
         return Ok(());
     }
     if meta.is_dir() {
@@ -1681,6 +1731,82 @@ impl OperationCoordinator {
                 });
             }
         }
+        // Finish every selected filesystem body before scrubbing a profile,
+        // retiring its backups or touching credentials. A failed uninstall
+        // must stop those operations even when their paths are longer.
+        if !dirs.is_macos() && failed_items.is_empty() {
+            let mut bodies: Vec<_> = live.plan.items.iter().filter(|item| {
+                item.will_remove && item.category == DeepCleanCategory::L1AppBody
+                    && is_filesystem_kind(item.kind)
+                    // A vendor-owned root was already confirmed absent. Never
+                    // remove a replacement that appears after that check.
+                    && !live.uninstallers.keys().any(|exe| Path::new(exe).parent() == Some(Path::new(&item.target)))
+            }).collect();
+            bodies.sort_by_key(|item| std::cmp::Reverse(item.target.len()));
+            for item in bodies {
+                let path = Path::new(&item.target);
+                let result = (|| -> Result<(), WorkbenchError> {
+                    if item.kind == DeepCleanItemKind::Directory {
+                        if backend.installation_is_read_only(app, path) {
+                            return Err(WorkbenchError::precondition(
+                                "所选副本已切换到只读挂载或系统包目录。",
+                            ));
+                        }
+                        if item
+                            .body_group
+                            .as_deref()
+                            .is_some_and(|g| g.starts_with("portable:"))
+                        {
+                            installer::portable_publish::ensure_no_unowned_files(
+                                path,
+                                app_name(app),
+                            )?;
+                        }
+                    }
+                    remove_planned_path(
+                        item,
+                        &recovery_dir,
+                        &mut backup_seq,
+                        &mut recovery_entries,
+                    )?;
+                    if path.try_exists()? {
+                        return Err(WorkbenchError::precondition(
+                            "程序目录仍存在，已保留后续清理项目。",
+                        ));
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    failed_items.push(DeepCleanFailure {
+                        target: item.target.clone(),
+                        kind: item.kind,
+                        reason: err.message,
+                    });
+                    break;
+                }
+                removed_items.push(item.target.clone());
+                if let Some(ref g) = item.body_group {
+                    if g != "cli" {
+                        removed_desktop_groups.insert(g.clone());
+                    }
+                    if g.starts_with("portable:") {
+                        removed_portable_roots.push(path.to_path_buf());
+                    }
+                }
+                let _ = self.remove_registered_portable_installation(app_name(app), path);
+                let _ = self.path_guard.unregister_installation(app_name(app), path);
+                if let Ok(records) = list_managed_installs(&self.shared_state) {
+                    for rec in records {
+                        if rec.app_id.eq_ignore_ascii_case(app_name(app))
+                            && normalized_key(&rec.install_root.to_string_lossy())
+                                == normalized_key(&item.target)
+                        {
+                            let _ = remove_managed_install(&self.shared_state, &rec.install_id);
+                        }
+                    }
+                }
+            }
+        }
         let cleanup = if let Some(failure) = failed_items.first_mut() {
             failure.reason.push_str(" 后续清理已停止，请重新扫描。");
             &[][..]
@@ -1702,21 +1828,15 @@ impl OperationCoordinator {
             }
             let path = Path::new(&item.target);
             backup_seq += 1;
-            if let Err(err) = backup_file_to_recovery_dir(
+            let result = backup_file_to_recovery_dir(
                 &recovery_dir,
                 path,
                 backup_seq,
                 "json-account-scrub",
                 &mut recovery_entries,
-            ) {
-                failed_items.push(DeepCleanFailure {
-                    target: item.target.clone(),
-                    kind: item.kind,
-                    reason: err.message,
-                });
-                continue;
-            }
-            match scrub_claude_json_account_keys(path) {
+            )
+            .and_then(|hash| scrub_claude_json_account_keys(path, &hash));
+            match result {
                 Ok(keys) if !keys.is_empty() => {
                     removed_items.push(format!("scrub:{} ({})", item.target, keys.join(", ")))
                 }
@@ -1733,16 +1853,7 @@ impl OperationCoordinator {
         let mut fs_items: Vec<&DeepCleanPlanItem> = cleanup
             .iter()
             .filter(|i| i.will_remove && is_filesystem_kind(i.kind))
-            .filter(|i| !(dirs.is_macos() && i.category == DeepCleanCategory::L1AppBody))
-            // A vendor-owned root was already confirmed absent. Never
-            // recursively remove a replacement that appears after that check.
-            .filter(|i| {
-                !(i.category == DeepCleanCategory::L1AppBody
-                    && live
-                        .uninstallers
-                        .keys()
-                        .any(|exe| Path::new(exe).parent() == Some(Path::new(&i.target))))
-            })
+            .filter(|i| i.category != DeepCleanCategory::L1AppBody)
             .collect();
         fs_items.sort_by_key(|a| std::cmp::Reverse(a.target.len()));
 
@@ -1760,50 +1871,8 @@ impl OperationCoordinator {
                 });
                 continue;
             }
-            if item.kind == DeepCleanItemKind::File && should_backup_before_removal(path) {
-                backup_seq += 1;
-                if let Err(err) = backup_file_to_recovery_dir(
-                    &recovery_dir,
-                    path,
-                    backup_seq,
-                    "delete-file",
-                    &mut recovery_entries,
-                ) {
-                    failed_items.push(DeepCleanFailure {
-                        target: item.target.clone(),
-                        kind: item.kind,
-                        reason: err.message,
-                    });
-                    continue;
-                }
-            }
-            match remove_path_safely_no_follow(path, item.kind) {
-                Ok(()) => {
-                    removed_items.push(item.target.clone());
-                    if item.category == DeepCleanCategory::L1AppBody {
-                        if let Some(ref g) = item.body_group {
-                            if g != "cli" {
-                                removed_desktop_groups.insert(g.clone());
-                            }
-                            if g.starts_with("portable:") {
-                                removed_portable_roots.push(path.to_path_buf());
-                            }
-                        }
-                        let _ = self.remove_registered_portable_installation(app_name(app), path);
-                        let _ = self.path_guard.unregister_installation(app_name(app), path);
-                        if let Ok(records) = list_managed_installs(&self.shared_state) {
-                            for rec in records {
-                                if rec.app_id.eq_ignore_ascii_case(app_name(app))
-                                    && normalized_key(&rec.install_root.to_string_lossy())
-                                        == normalized_key(&item.target)
-                                {
-                                    let _ =
-                                        remove_managed_install(&self.shared_state, &rec.install_id);
-                                }
-                            }
-                        }
-                    }
-                }
+            match remove_planned_path(item, &recovery_dir, &mut backup_seq, &mut recovery_entries) {
+                Ok(()) => removed_items.push(item.target.clone()),
                 Err(err) => failed_items.push(DeepCleanFailure {
                     target: item.target.clone(),
                     kind: item.kind,
@@ -1977,7 +2046,8 @@ impl OperationCoordinator {
             };
             let bytes = serde_json::to_vec_pretty(&manifest)
                 .map_err(|e| WorkbenchError::precondition(format!("生成恢复清单失败。{e}")))?;
-            fs::write(recovery_dir.join("manifest.json"), bytes)?;
+            let manifest_path = tx_engine::checked_path(&recovery_dir.join("manifest.json"))?;
+            tx_engine::write_synced_bytes(&manifest_path, &bytes)?;
             Some(recovery_dir.display().to_string())
         } else {
             None
@@ -2045,6 +2115,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBackend {
+        read_only_installation: Mutex<Option<PathBuf>>,
         trash: Option<PathBuf>,
         hkcu: Mutex<Vec<SystemTraceEntry>>,
         creds: Mutex<Vec<SystemTraceEntry>>,
@@ -2056,6 +2127,10 @@ mod tests {
     }
 
     impl SystemTraceBackend for FakeBackend {
+        fn installation_is_read_only(&self, _: TargetApp, path: &Path) -> bool {
+            self.read_only_installation.lock().unwrap().as_deref() == Some(path)
+        }
+
         fn trash_bundle(&self, _: TargetApp, path: &Path, _: &str) -> Result<(), WorkbenchError> {
             let trash = self
                 .trash

@@ -330,6 +330,11 @@ pub(super) fn conflicts(
 }
 
 fn check_state(state: &Path) -> Result<(), WorkbenchError> {
+    if tx_engine::has_pending_backup_work(state)? {
+        return Err(WorkbenchError::precondition(
+            "目标目录有未结算的备份操作，请先完成恢复再清理。",
+        ));
+    }
     for name in [
         "uninstall-tx.json",
         "dir-publish.json",

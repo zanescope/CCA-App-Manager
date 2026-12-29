@@ -42,6 +42,277 @@ fn seed(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+#[test]
+fn joint_review_read_only_copies_are_not_deletion_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let backend = FakeBackend::default();
+    let app = TargetApp::Antigravity;
+    let mounted = base.join(".mount_AGY");
+    let unpacked = base.join("writable");
+    for root in [&mounted, &unpacked] {
+        seed(&root.join("antigravity"), b"fixture");
+        // Include a pre-existing managed registration, which must not
+        // override the current filesystem and package ownership.
+        dirs.managed_install_roots.push(root.clone());
+    }
+    *backend.read_only_installation.lock().unwrap() = Some(mounted.clone());
+    let select = |path: &Path| DeepCleanSelection {
+        selected_l1_targets: Some(vec![roots::portable_body_group_id(path)]),
+        ..uninstall()
+    };
+    let probe = StaticProbe(vec![]);
+    let preview = |root: &Path| {
+        coord.preview_deep_clean_with_deps(app, &select(root), &dirs, &backend, &probe)
+    };
+    assert!(preview(&mounted).blocking_reasons.is_some());
+    let plan = preview(&unpacked);
+    assert!(
+        plan.blocking_reasons.is_none(),
+        "{:?}",
+        plan.blocking_reasons
+    );
+    let report = coord
+        .execute_deep_clean_with_deps(
+            app,
+            &plan.plan_digest,
+            &select(&unpacked),
+            &dirs,
+            &backend,
+            &probe,
+        )
+        .unwrap();
+    assert!(report.failed_items.is_empty());
+    assert!(mounted.join("antigravity").is_file());
+    assert!(!unpacked.exists());
+}
+
+#[test]
+fn joint_review_failed_l1_keeps_all_other_tiers() {
+    use std::cell::Cell;
+    struct LateChange<'a> {
+        calls: Cell<u8>,
+        root: &'a Path,
+        backend: &'a FakeBackend,
+        remount: bool,
+    }
+    impl ProcessProbe for LateChange<'_> {
+        fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 3 {
+                if self.remount {
+                    *self.backend.read_only_installation.lock().unwrap() =
+                        Some(self.root.to_owned());
+                } else {
+                    fs::remove_dir(self.root).unwrap();
+                    fs::write(self.root, b"changed into a file").unwrap();
+                }
+            }
+            Ok(vec![])
+        }
+    }
+    for remount in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let mut dirs = make_host_dirs(&base);
+        let coord = coordinator(&base);
+        let backend = FakeBackend::default();
+        let root = base.join("ag");
+        fs::create_dir(&root).unwrap();
+        dirs.managed_install_roots.push(root.clone());
+        let state = coord.shared_state.install_dir_for(&root).unwrap().1;
+        dirs.l2_state_dirs.push(state.clone());
+        let files = [
+            state.join("backups/test"),
+            dirs.roaming_app_data
+                .as_ref()
+                .unwrap()
+                .join("Antigravity/Cache/index"),
+            dirs.home_dir
+                .as_ref()
+                .unwrap()
+                .join(".gemini/antigravity/brain/conversation"),
+        ];
+        for file in &files {
+            seed(file, b"keep");
+        }
+        for (list, name) in [
+            (&backend.creds, "Antigravity Safe Storage"),
+            (&backend.hkcu, r"Software\Google\Antigravity"),
+        ] {
+            list.lock().unwrap().push(SystemTraceEntry {
+                target: name.into(),
+                label: "mock".into(),
+                detail: "mock".into(),
+            });
+        }
+        let app = TargetApp::Antigravity;
+        let sel = DeepCleanSelection {
+            include_l3_credentials: true,
+            include_l4_user_data: true,
+            confirm_l4_data_loss: true,
+            ..uninstall()
+        };
+        let plan =
+            coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &StaticProbe(vec![]));
+        assert!(
+            plan.blocking_reasons.is_none(),
+            "{:?}",
+            plan.blocking_reasons
+        );
+        for category in [
+            DeepCleanCategory::L1AppBody,
+            DeepCleanCategory::L2ToolState,
+            DeepCleanCategory::L3CachesAndVm,
+            DeepCleanCategory::L4UserData,
+        ] {
+            assert!(plan
+                .items
+                .iter()
+                .any(|i| i.category == category && i.will_remove));
+        }
+        let probe = LateChange {
+            calls: Cell::new(0),
+            root: &root,
+            backend: &backend,
+            remount,
+        };
+        let report = coord
+            .execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+            .unwrap();
+        assert_eq!(report.failed_items.len(), 1);
+        assert!(report.removed_items.is_empty());
+        assert_eq!(report.freed_bytes, 0);
+        assert!(root.exists());
+        for file in &files {
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+        }
+        assert_eq!(backend.creds.lock().unwrap().len(), 1);
+        assert_eq!(backend.hkcu.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn joint_review_active_backup_retention_blocks_l2_but_an_empty_receipt_directory_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut dirs = make_host_dirs(&base);
+    let coord = coordinator(&base);
+    let root = base.join("portable");
+    dirs.managed_install_roots.push(root.clone());
+    let state = coord.shared_state.install_dir_for(&root).unwrap().1;
+    dirs.l2_state_dirs.push(state.clone());
+    let backup = state.join("backups/receipt");
+    seed(&backup, b"keep");
+    let sel = DeepCleanSelection {
+        include_l2_tool_state: true,
+        ..selection()
+    };
+    let app = TargetApp::Codex;
+    let backend = FakeBackend::default();
+    let probe = StaticProbe(vec![]);
+    let run = || {
+        let plan = coord.preview_deep_clean_with_deps(app, &sel, &dirs, &backend, &probe);
+        coord.execute_deep_clean_with_deps(app, &plan.plan_digest, &sel, &dirs, &backend, &probe)
+    };
+    for marker in ["backup-gc.json", "backup-preparing/archive.json"] {
+        let pending = state.join(marker);
+        seed(&pending, b"{}");
+        assert!(run().is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"keep");
+        fs::remove_file(pending).unwrap();
+    }
+    assert!(run().unwrap().failed_items.is_empty());
+    assert!(!backup.exists());
+}
+
+#[test]
+fn joint_review_scrub_and_recovery_never_replace_unowned_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let config = base.join(".claude.json");
+    seed(
+        &config,
+        br#"{"oauthAccount":"fixture","mcpServers":{"keep":true}}"#,
+    );
+    let old_tmp = base.join(format!(
+        "..claude.json.cca-scrub-{}.tmp",
+        std::process::id()
+    ));
+    seed(&old_tmp, b"unrelated");
+    let original = tx_engine::file_sha256_hex(&config).unwrap();
+    scrub_claude_json_account_keys(&config, &original).unwrap();
+    assert_eq!(fs::read(&old_tmp).unwrap(), b"unrelated");
+    let scrubbed: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(scrubbed, serde_json::json!({"mcpServers":{"keep":true}}));
+    let backup = base.join("recovery/001-.claude.json");
+    seed(&backup, b"unrelated");
+    assert!(backup_file_to_recovery_dir(
+        backup.parent().unwrap(),
+        &config,
+        1,
+        "json-account-scrub",
+        &mut vec![]
+    )
+    .is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
+}
+
+#[test]
+fn joint_review_scrub_requires_the_backed_up_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let config = base.join(".claude.json");
+    let old = br#"{"oauthAccount":"old","mcpServers":{"keep":true}}"#;
+    let new = br#"{"oauthAccount":"new","mcpServers":{"keep":true}}"#;
+    seed(&config, old);
+    let mut entries = Vec::new();
+    let dir = base.join("recovery");
+    let hash =
+        backup_file_to_recovery_dir(&dir, &config, 1, "json-account-scrub", &mut entries).unwrap();
+    fs::write(&config, new).unwrap();
+    assert!(scrub_claude_json_account_keys(&config, &hash).is_err());
+    assert_eq!(fs::read(&config).unwrap(), new);
+    assert_eq!(fs::read(dir.join(&entries[0].backup_file)).unwrap(), old);
+}
+
+#[test]
+fn joint_review_sensitive_deletion_requires_the_backed_up_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let config = base.join("auth.json");
+    seed(&config, b"original");
+    let mut entries = Vec::new();
+    let dir = base.join("recovery");
+    let hash = backup_file_to_recovery_dir(&dir, &config, 1, "delete-file", &mut entries).unwrap();
+    fs::write(&config, b"modified").unwrap();
+    assert!(remove_path_safely_no_follow(&config, DeepCleanItemKind::File, Some(&hash)).is_err());
+    assert_eq!(fs::read(&config).unwrap(), b"modified");
+    assert_eq!(
+        fs::read(dir.join(&entries[0].backup_file)).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn joint_review_missing_sensitive_source_never_authorizes_mutation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let mut entries = Vec::new();
+    let dir = base.join("recovery");
+    assert!(backup_file_to_recovery_dir(
+        &dir,
+        &base.join("auth.json"),
+        1,
+        "delete-file",
+        &mut entries
+    )
+    .is_err());
+    assert!(entries.is_empty() && !dir.exists());
+}
+
 const CLIENTS: [TargetApp; 3] = [TargetApp::Codex, TargetApp::Claude, TargetApp::Antigravity];
 
 fn protected(dirs: &HostDirs, app: TargetApp) -> Vec<PathBuf> {
