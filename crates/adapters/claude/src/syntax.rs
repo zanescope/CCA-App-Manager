@@ -75,32 +75,37 @@ pub(crate) fn with_sink<T: Send>(
     })
 }
 
-/// Named ESM imports can be minified independently of Electron's public API.
-/// Only accept a binding from Electron itself, never a similarly named module.
-pub(crate) fn imported_bridge(source: &str, tree: &ParserReturn<'_>) -> bool {
-    use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
-    use oxc_span::GetSpan;
-    tree.program.body.iter().any(|statement| {
-        let Statement::ImportDeclaration(declaration) = statement else {
-            return false;
-        };
-        declaration.source.value.as_str() == Some("electron")
-            && declaration.specifiers.iter().flatten().any(|specifier| {
-                let ImportDeclarationSpecifier::ImportSpecifier(import) = specifier else {
-                    return false;
-                };
-                if import.imported.span().source_text(source) != "contextBridge" {
-                    return false;
-                }
-                let local = import.local.name.as_str();
-                tree.tokens.windows(4).any(|window| {
-                    window.iter().map(|t| t.span().source_text(source)).eq([
-                        local,
-                        ".",
-                        "exposeInMainWorld",
-                        "(",
-                    ])
-                })
-            })
-    })
+/// Use the same module and binding resolution as the portal preflight.
+/// Local variables and properties with the same spelling are not imports.
+pub(crate) fn imported_bridge(tree: &ParserReturn<'_>) -> bool {
+    i18n_pack::js_patch::calls_module_export(
+        &tree.program,
+        &["electron", "electron/renderer"],
+        "contextBridge",
+        "exposeInMainWorld",
+    )
+}
+
+#[test]
+fn electron_renderer_imports_match_the_bridge_binding_only() {
+    let supports = |src: &str| {
+        let arena = Allocator::default();
+        imported_bridge(&script(&arena, src).unwrap())
+    };
+    for module in ["electron", "electron/renderer"] {
+        assert!(supports(&format!(
+            "import {{contextBridge as x}} from '{module}'; x.exposeInMainWorld('a', {{}});"
+        )));
+        assert!(supports(&format!(
+            "import * as e from '{module}'; e.contextBridge.exposeInMainWorld('a', {{}});"
+        )));
+    }
+    for src in [
+        "import * as e from 'other';e.contextBridge.exposeInMainWorld('a',{});",
+        "import * as e from 'electron/renderer';other.contextBridge.exposeInMainWorld('a',{});",
+        "import {contextBridge as e} from 'electron';o.e.exposeInMainWorld('a',{});",
+        "import * as e from 'electron';console.log('e.contextBridge.exposeInMainWorld(');",
+    ] {
+        assert!(!supports(src), "{src}");
+    }
 }

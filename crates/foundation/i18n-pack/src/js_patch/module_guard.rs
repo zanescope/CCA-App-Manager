@@ -136,7 +136,7 @@ pub fn calls_module_export(
             Expression::StaticMemberExpression(member) if member.property.name == export => {
                 match &member.object {
                     Expression::Identifier(id) => {
-                        symbol(id).is_none_or(|s| namespaces.contains(&s))
+                        symbol(id).is_some_and(|s| namespaces.contains(&s))
                     }
                     expr => require(expr),
                 }

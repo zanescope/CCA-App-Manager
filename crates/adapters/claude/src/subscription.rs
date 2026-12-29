@@ -28,7 +28,7 @@ pub(super) fn supports(source: &str, catalog: &BTreeMap<String, String>) -> bool
     let Some(program) = crate::syntax::script(&arena, source) else {
         return false;
     };
-    if crate::syntax::imported_bridge(source, &program) {
+    if crate::syntax::imported_bridge(&program) {
         return true;
     }
     let tokens = &program.tokens;
@@ -37,12 +37,8 @@ pub(super) fn supports(source: &str, catalog: &BTreeMap<String, String>) -> bool
         if t.span().source_text(source) != "contextBridge" {
             return false;
         }
-        if token(i + 1) == Some(".")
-            && token(i + 2) == Some("exposeInMainWorld")
-            && token(i + 3) == Some("(")
-        {
-            return true;
-        }
+        // Preserve the original single global assignment fixture. Actual
+        // method receivers (including the bare global) were resolved above.
         if i < 3
             || token(i - 1) != Some("=")
             || !matches!(token(i - 3), Some("const" | "var" | "let"))
@@ -183,6 +179,27 @@ pub(super) fn align(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_must_belong_to_the_selected_import_or_the_legacy_global() {
+        let catalog = BTreeMap::from([("4Ra8/3GqME".into(), "test".into())]);
+        for src in [
+            "contextBridge.exposeInMainWorld('a',{});",
+            "require('electron').contextBridge.exposeInMainWorld('a',{});",
+            "import * as e from 'electron/renderer'; e.contextBridge.exposeInMainWorld('a',{});",
+        ] {
+            assert!(supports(src, &catalog), "{src}");
+        }
+        for src in [
+            "import * as e from 'electron/renderer';other.contextBridge.exposeInMainWorld('a',{});",
+            "import * as e from 'other';e.contextBridge.exposeInMainWorld('a',{});",
+            "import {contextBridge} from 'other';contextBridge.exposeInMainWorld('a',{});",
+            "import * as e from 'electron';function f(e){e.contextBridge.exposeInMainWorld('a',{});}",
+            "const contextBridge = other; contextBridge.exposeInMainWorld('a',{});",
+        ] {
+            assert!(!supports(src, &catalog), "{src}");
+        }
+    }
 
     #[test]
     fn bundled_regions_keep_the_same_link_ids_and_literal_paths() {

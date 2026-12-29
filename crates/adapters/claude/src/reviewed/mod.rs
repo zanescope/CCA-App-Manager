@@ -295,15 +295,15 @@ pub(super) fn apply(
             Err(_) if !target.spec.replacements.contains_key(name) => continue,
             Err(error) => return Err(error),
         };
-        if source.contains(DISPLAY) || source.contains(GATED) {
-            continue;
-        }
-        let secrets =
-            !secondary && source.contains("gatedMessagesFor") && source.contains("secret:");
+        let secrets = !secondary
+            && !source.contains(GATED)
+            && source.contains("gatedMessagesFor")
+            && source.contains("secret:");
+        let display = !source.contains(DISPLAY);
         let possible = groups
             .iter()
             .enumerate()
-            .filter(|(_, group)| group.iter().all(|(_, text, _)| source.contains(text)))
+            .filter(|(_, group)| display && group.iter().all(|(_, text, _)| source.contains(text)))
             .collect::<Vec<_>>();
         if !secrets && possible.is_empty() {
             continue;
@@ -485,6 +485,64 @@ fn agy_review_display_group_composes_at_shifted_offsets_and_requires_uniqueness(
             assert!(updated.contains("文件访问请求") && updated.contains("已改写且长度不同"));
             assert_eq!(updated.matches(DISPLAY).count(), 1);
             assert!(diagnostics.is_empty());
+        }
+    }
+}
+
+#[test]
+fn reviewed_groups_can_be_applied_in_either_order_without_duplicate_sentinels() {
+    let path = ".vite/build/shared-labels.js";
+    let stock = r#"show({title:"File Access Request",message:format(name)});const gates={}, messages={"secret:1kqsptd":"Reconnect"};function gatedMessagesFor(){return messages;}"#;
+    for first_display in [true, false] {
+        let mut fixture = asar_core::fixture::AsarFixtureBuilder::new();
+        fixture.add_text(path, stock);
+        let archive = asar_core::parse_asar_bytes(fixture.build_bytes().unwrap().0).unwrap();
+        let mut spec = asar_core::AsarPatchSpec::for_archive(&archive);
+        let words = BTreeMap::from([("File Access Request".to_owned(), "文件访问请求".to_owned())]);
+        let catalog = BTreeMap::from([("secret:1kqsptd".to_owned(), "重新连接".to_owned())]);
+        let empty = BTreeMap::new();
+        let mut final_source = String::new();
+        for pass in 0..3 {
+            let mut diagnostics = Vec::new();
+            apply(
+                &archive,
+                false,
+                if pass > 0 || first_display {
+                    &words
+                } else {
+                    &empty
+                },
+                if pass > 0 || !first_display {
+                    &catalog
+                } else {
+                    &empty
+                },
+                &mut JsonCatalogTarget {
+                    spec: &mut spec,
+                    stats: &mut Default::default(),
+                    patched_entries: &mut Vec::new(),
+                    diagnostics: &mut diagnostics,
+                    sink: &asar_core::memory_replacement,
+                },
+            )
+            .unwrap();
+            assert!(diagnostics.is_empty());
+            let source = current(&archive, &spec, path).unwrap();
+            assert_eq!(
+                source.matches(DISPLAY).count(),
+                usize::from(pass > 0 || first_display)
+            );
+            assert_eq!(
+                source.matches(GATED).count(),
+                usize::from(pass > 0 || !first_display)
+            );
+            if pass > 0 {
+                assert!(source.contains("文件访问请求") && source.contains("重新连接"));
+            }
+            if pass == 2 {
+                assert_eq!(source, final_source);
+            }
+            final_source = source;
         }
     }
 }
