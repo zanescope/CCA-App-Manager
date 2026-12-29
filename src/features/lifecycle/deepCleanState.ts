@@ -461,6 +461,7 @@ export function clearDeepCleanPreview(prev: DeepCleanPreviewState): DeepCleanPre
 export function canExecuteDeepClean(
   state: DeepCleanPreviewState,
   busyAction: boolean,
+  reviewUnresolved = false,
 ): boolean {
   if (busyAction || state.loading || !state.plan) {
     return false;
@@ -469,7 +470,7 @@ export function canExecuteDeepClean(
   if (plan.app !== state.selectedApp) {
     return false;
   }
-  if (plan.runningProcesses.length > 0 || plan.blockingReasons?.length) {
+  if ((plan.runningProcesses.length > 0 && (!reviewUnresolved || plan.runningInstallRoot)) || plan.blockingReasons?.length) {
     return false;
   }
   if (plan.removeItemCount === 0) {

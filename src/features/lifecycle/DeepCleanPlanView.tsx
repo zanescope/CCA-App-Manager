@@ -63,6 +63,7 @@ interface DeepCleanPlanViewProps {
   blocked: boolean;
   missingBody: boolean;
   hasRunningProcesses: boolean;
+  manualReview?: boolean;
   closeUnavailable: boolean;
   hasInterruptedManagedUninstall: boolean;
   uninstallPreviewLoading?: boolean;
@@ -93,6 +94,7 @@ export function DeepCleanPlanView({
   blocked,
   missingBody,
   hasRunningProcesses,
+  manualReview = false,
   closeUnavailable,
   hasInterruptedManagedUninstall,
   uninstallPreviewLoading,
@@ -288,7 +290,7 @@ export function DeepCleanPlanView({
               <input
                 type="checkbox"
                 checked={effectiveSelection.confirmL4DataLoss}
-                disabled={activeAppBusy || blocked || hasRunningProcesses}
+                disabled={activeAppBusy || blocked || (hasRunningProcesses && !manualReview)}
                 onChange={(e) => onConfirmL4Change(e.target.checked)}
               />
               <strong>我已知晓：删除个人配置、MCP 与聊天记录后无法恢复</strong>
@@ -308,6 +310,8 @@ export function DeepCleanPlanView({
             >
               {activeAppBusy
                 ? "正在清理…"
+                : manualReview
+                  ? "核对退出状态并继续清理"
                 : isUninstallMode
                   ? mac
                     ? "确认移到废纸篓并处理所选项目"

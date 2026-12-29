@@ -276,6 +276,7 @@ export function useLifecycle({
   }, []);
 
   const cleanup = useCleanupActions({
+    linux: scan?.os === "linux",
     managedInstalls,
     beginBusy,
     endBusy,

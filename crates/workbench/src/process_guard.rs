@@ -12,7 +12,7 @@ pub use codex_restart::wait_for_codex_release;
 mod linux;
 mod ticket;
 #[cfg(target_os = "linux")]
-pub use linux::review as review_linux_exit;
+pub use linux::{review as review_linux_exit, review_cleanup as review_linux_cleanup};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -112,6 +112,25 @@ impl<'a> OperationProbe<'a> {
             #[cfg(target_os = "linux")]
             reviewed,
         })
+    }
+    pub fn cleanup(
+        normal: &'a dyn ProcessProbe,
+        receipt: Option<&str>,
+        app: &str,
+        plan: &str,
+    ) -> Result<Self, crate::WorkbenchError> {
+        #[cfg(target_os = "linux")]
+        {
+            let reviewed = receipt
+                .map(|id| linux::claim_cleanup(id, app, plan))
+                .transpose()?;
+            Ok(Self { normal, reviewed })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (app, plan);
+            Self::new(normal, receipt, None)
+        }
     }
     pub fn probe(&self) -> &dyn ProcessProbe {
         #[cfg(target_os = "linux")]

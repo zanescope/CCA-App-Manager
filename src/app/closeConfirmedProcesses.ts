@@ -24,7 +24,7 @@ export function markReviewed(prompt: RunningProcessPrompt, ticket: string) {
 
 export function reviewRoot(prompt: RunningProcessPrompt) {
   if ((prompt.mode ?? "continue") !== "continue" || prompt.allowProcessReview === false) return null;
-  if (prompt.connectionReview && !prompt.installRoot) return "";
+  if ((prompt.connectionReview || prompt.cleanupPlan) && !prompt.installRoot) return "";
   return prompt.installRoot || null;
 }
 
@@ -36,9 +36,10 @@ export async function closeConfirmedProcesses(prompt: RunningProcessPrompt): Pro
   if (ticket) {
     const installRoot = reviewRoot(prompt);
     if (installRoot === null) throw new Error("进程确认范围已变化，请重新检查。");
-    const receipt = await invokeCommand("review_linux_process_exit", { app: prompt.client, installRoot, ticket });
+    const receipt = await invokeCommand("review_linux_process_exit", { app: prompt.client, installRoot, ticket, ...(prompt.cleanupPlan && { cleanupPlan: prompt.cleanupPlan }) });
     return receipt || undefined;
   }
+  if (prompt.cleanupPlan) throw new Error("请重新确认退出状态。");
   await closeAppProcesses(prompt.client, prompt.installRoot);
   return undefined;
 }

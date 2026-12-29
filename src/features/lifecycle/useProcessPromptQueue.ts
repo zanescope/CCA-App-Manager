@@ -34,6 +34,7 @@ export interface ProcessClosePromptParams {
   isCurrent?: () => boolean;
   retry: (processReview?: string) => Promise<void>;
   allowProcessReview?: boolean;
+  cleanupPlan?: string;
 }
 
 export function useProcessPromptQueue(deps: {
@@ -73,6 +74,7 @@ export function useProcessPromptQueue(deps: {
       failurePrefix: params.failurePrefix,
       allowProcessClose: params.allowProcessClose,
       allowProcessReview: params.allowProcessReview === true,
+      cleanupPlan: params.cleanupPlan,
       retry: params.retry,
     };
     const existing = processPromptQueueRef.current;

@@ -509,6 +509,7 @@ export function DeepCleanSection({
           blocked={blocked}
           missingBody={missingBody}
           hasRunningProcesses={hasRunningProcesses}
+          manualReview={scan?.os === "linux" && hasRunningProcesses && !closeRoot}
           closeUnavailable={closeUnavailable}
           hasInterruptedManagedUninstall={hasInterruptedManagedUninstall && recoveryId === recoveryPlan?.installId}
           uninstallPreviewLoading={lifecycle.uninstallPreviewLoading}

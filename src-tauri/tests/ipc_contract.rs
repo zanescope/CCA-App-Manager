@@ -90,7 +90,7 @@ const LEGACY: &[(&str, &str)] = &[
     ("preview_uninstall_plan", "installId selection"),
     ("execute_uninstall_plan", "installId expectedPlan selection processReview?"),
     ("preview_deep_clean", "app cleanSelection"),
-    ("execute_deep_clean", "app expectedPlanDigest cleanSelection"),
+    ("execute_deep_clean", "app expectedPlanDigest cleanSelection processReview?"),
     ("get_operation_snapshot", ""),
     ("cancel_operation", "operationId"),
     ("catalog_partial_bytes", "sha256 clearAt?"),

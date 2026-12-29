@@ -134,11 +134,13 @@ export async function executeDeepClean(
   app: TargetApp,
   expectedPlanDigest: string,
   cleanSelection: DeepCleanSelection,
+  processReview?: string,
 ): Promise<DeepCleanExecutionReport> {
   return invokeCommand("execute_deep_clean", {
     app,
     expectedPlanDigest,
     cleanSelection,
+    ...(processReview && { processReview }),
   });
 }
 

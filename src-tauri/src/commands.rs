@@ -984,11 +984,19 @@ pub fn review_linux_process_exit<R: tauri::Runtime>(
     app: String,
     install_root: String,
     ticket: Option<String>,
+    cleanup_plan: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<Option<String>> {
     require_import_window(&webview)?;
     #[cfg(target_os = "linux")]
     {
+        if let Some(plan) = cleanup_plan {
+            if !install_root.is_empty() {
+                return Err(WorkbenchError::precondition("清理范围已变化，请重新预览。").into());
+            }
+            return workbench::process_guard::review_linux_cleanup(&app, ticket.as_deref(), &plan)
+                .map_err(Into::into);
+        }
         if install_root.is_empty() {
             return workbench::process_guard::review_linux_exit(&app, None, ticket.as_deref())
                 .map_err(Into::into);
@@ -1002,7 +1010,7 @@ pub fn review_linux_process_exit<R: tauri::Runtime>(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (app, install_root, ticket, state);
+        let _ = (app, install_root, ticket, cleanup_plan, state);
         Err(WorkbenchError::precondition("此选项仅适用于 Linux 桌面。").into())
     }
 }
@@ -1210,11 +1218,20 @@ pub fn execute_uninstall_plan(
     process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<UninstallExecutionReport> {
-    let probe = workbench::process_guard::OperationProbe::new(
-        state.process_probe.as_ref(),
-        process_review.as_deref(),
-        None,
-    )?;
+    let probe = if selection.include_l3_caches || selection.include_l4_user_data {
+        workbench::process_guard::OperationProbe::cleanup(
+            state.process_probe.as_ref(),
+            process_review.as_deref(),
+            &expected_plan.app_id,
+            &format!("uninstall-{}", expected_plan.plan_digest),
+        )?
+    } else {
+        workbench::process_guard::OperationProbe::new(
+            state.process_probe.as_ref(),
+            process_review.as_deref(),
+            None,
+        )?
+    };
     state
         .coordinator
         .execute_managed_uninstall(
@@ -1245,16 +1262,18 @@ pub fn execute_deep_clean(
     app: TargetApp,
     expected_plan_digest: String,
     clean_selection: DeepCleanSelection,
+    process_review: Option<String>,
     state: State<'_, AppState>,
 ) -> IpcResult<DeepCleanExecutionReport> {
+    let probe = workbench::process_guard::OperationProbe::cleanup(
+        state.process_probe.as_ref(),
+        process_review.as_deref(),
+        app.as_str(),
+        &format!("clean-{expected_plan_digest}"),
+    )?;
     state
         .coordinator
-        .execute_deep_clean(
-            app,
-            &expected_plan_digest,
-            &clean_selection,
-            state.process_probe.as_ref(),
-        )
+        .execute_deep_clean(app, &expected_plan_digest, &clean_selection, probe.probe())
         .map_err(Into::into)
 }
 

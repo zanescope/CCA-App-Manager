@@ -19,6 +19,7 @@ export interface RunningProcessPrompt {
   actionLabel?: string;
   allowProcessReview?: boolean;
   connectionReview?: boolean;
+  cleanupPlan?: string;
 }
 
 export interface RunningProcessDialogProps {
@@ -95,7 +96,7 @@ export function RunningProcessDialog({
     const { client: app } = prompt;
     void (async () => {
       try {
-        const ticket = await invokeCommand("review_linux_process_exit", { app, installRoot });
+        const ticket = await invokeCommand("review_linux_process_exit", { app, installRoot, ...(prompt.cleanupPlan && { cleanupPlan: prompt.cleanupPlan }) });
         if (!live) return;
         if (ticket) setReview({ prompt, ticket, current });
         else window.clearTimeout(timer);
@@ -113,18 +114,29 @@ export function RunningProcessDialog({
 
   const { client, clientName, processes, closing } = prompt;
   const { title, lead, confirmLabel, tip } = buildDialogCopy(prompt);
+  const manualOnly = Boolean(prompt.cleanupPlan);
+  const canReview = review?.prompt === prompt;
+
 
   return (
-    <ClientConfirmation client={client} title={title} lead={lead} tip={tip}
-      busy={closing} confirmLabel={confirmLabel} pendingLabel={`正在关闭 ${clientName}…`}
-      confirmDisabled={Boolean(prompt.busyKey && pending)}
+    <ClientConfirmation client={client} title={manualOnly ? "核对客户端退出状态" : title}
+      lead={manualOnly ? `请先手动退出 ${clientName}，确认后将继续本次${prompt.actionLabel ?? "操作"}。` : lead}
+      tip={manualOnly ? "仅在系统无法读取进程路径时可以人工确认。若无法确认，请取消后重新扫描。" : tip}
+      busy={closing} confirmLabel={manualOnly ? "我已确认客户端已退出，继续执行" : confirmLabel}
+      pendingLabel={manualOnly ? "正在核对进程…" : `正在关闭 ${clientName}…`}
+      confirmDisabled={Boolean(prompt.busyKey && pending) || (manualOnly && !canReview)}
       onConfirm={async () => {
+        if (manualOnly) {
+          if (!canReview || (prompt.busyKey && store?.isPending(prompt.busyKey))) return;
+          if (!review.current()) return refreshReview();
+          markReviewed(prompt, review.ticket);
+        }
         // A previous copy can still be closing. Check before the global
         // controller consumes this confirmation, including between renders.
         if (!prompt.busyKey || !store?.isPending(prompt.busyKey)) await onConfirm();
       }} onCancel={onCancel}>
 
-      {review?.prompt === prompt && (
+      {!manualOnly && canReview && (
         <div className="stack-sm">
           <p className="text-warn">系统限制了桌面进程路径的读取。请先手动退出客户端。此选项不会结束进程。</p>
           <button type="button" className="btn" disabled={pending || closing}

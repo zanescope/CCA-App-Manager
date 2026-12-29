@@ -41,6 +41,7 @@ import type { BusyScope } from "./useScopedBusy";
 import type { ProcessClosePromptParams } from "./useProcessPromptQueue";
 
 interface CleanupDependencies {
+  linux?: boolean;
   managedInstalls: ManagedInstallRecord[];
   beginBusy: (scope: BusyScope) => void;
   endBusy: (scope: BusyScope) => void;
@@ -51,6 +52,7 @@ interface CleanupDependencies {
 }
 
 export function useCleanupActions({
+  linux = false,
   managedInstalls,
   beginBusy,
   endBusy,
@@ -166,6 +168,8 @@ export function useCleanupActions({
             !selectionSnapshot.includeL3Caches && !selectionSnapshot.includeL4UserData
               ? planSnapshot.installRoot
               : null,
+          cleanupPlan: linux && (selectionSnapshot.includeL3Caches || selectionSnapshot.includeL4UserData)
+            ? `uninstall-${planSnapshot.planDigest}` : undefined,
           actionLabel: "卸载",
           allowProcessReview: true,
           allowProcessClose: false,
@@ -226,14 +230,14 @@ export function useCleanupActions({
     if (!current.plan) return;
     const planSnapshot = current.plan;
     const cleanScope: BusyScope = planSnapshot.app;
-    if (!canExecuteDeepClean(current, isClientBusy(cleanScope))) return;
+    if (!canExecuteDeepClean(current, isClientBusy(cleanScope), linux)) return;
     const selectionSnapshot = current.selection;
-    beginBusy(cleanScope);
-    try {
+    const execute = async (processReview?: string) => {
       const report = await executeDeepClean(
         planSnapshot.app,
         planSnapshot.planDigest,
         selectionSnapshot,
+        ...(processReview ? [processReview] : []),
       );
       if (deepCleanStateRef.current === current) {
         setLastDeepCleanReport(report);
@@ -244,6 +248,24 @@ export function useCleanupActions({
         { scope: planSnapshot.app, level: report.failedItems.length > 0 ? "warning" : "info" },
       );
       await refreshAll(true);
+    };
+    if (planSnapshot.runningProcesses.length > 0) {
+      // Do not offer a general close or send an execution request until
+      // Linux has identified only pathless processes in this exact plan.
+      maybePromptProcessClose({
+        code: "process_running", message: `检测到正在运行（${planSnapshot.runningProcesses.join("、")}）`,
+      }, {
+        client: planSnapshot.app, installRoot: null, allowProcessReview: true, allowProcessClose: false,
+        cleanupPlan: `clean-${planSnapshot.planDigest}`, actionLabel: "清理", failurePrefix: "执行清理失败",
+        isCurrent: () => deepCleanStateRef.current === current,
+        cancelMessage: "清理范围发生变化，请重新预览。", busyScope: cleanScope,
+        busyKey: `ExecuteDeepClean:${planSnapshot.app}`, retry: execute,
+      });
+      return;
+    }
+    beginBusy(cleanScope);
+    try {
+      await execute();
     } catch (err) {
       // A restart after preview invalidates its process evidence. Only the
       // fresh preview can offer a close action, never the active scan row.
@@ -285,6 +307,7 @@ export function useCleanupActions({
     canConfirmDeepClean: canExecuteDeepClean(
       deepCleanState,
       isClientBusy(deepCleanState.selectedApp),
+      linux,
     ),
     lastDeepCleanReport,
     handlePreviewUninstall,

@@ -479,3 +479,27 @@ test("an expired Linux process challenge is replaced before the explicit confirm
     expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
   } finally { agent.mockRestore(); vi.useRealTimers(); }
 });
+
+
+test("Linux cleanup confirmation is bound to the preview and cannot trigger an automatic close", async () => {
+  const agent=vi.spyOn(navigator,"userAgent","get").mockReturnValue("Linux");
+  try {
+    ipc.isTauriRuntime.mockReturnValue(true);
+    ipc.invokeCommand.mockResolvedValueOnce("challenge").mockResolvedValueOnce("approval");
+    const cleanupPlan="clean-"+"b".repeat(64);
+    const prompt={client:"antigravity",clientName:"Antigravity", installRoot:null, processes:["Antigravity"],
+      actionLabel:"清理",mode:"continue",closing:false,allowProcessReview:true,cleanupPlan};
+    const done=vi.fn(async()=>closeConfirmedProcesses(prompt));
+    await act(async()=>root.render(<ProcessCloseSource prompt={prompt} onConfirm={done} onCancel={vi.fn()} />));
+    expect(ipc.invokeCommand).toHaveBeenCalledExactlyOnceWith("review_linux_process_exit",{app:"antigravity",installRoot:"",cleanupPlan});
+    expect(done).not.toHaveBeenCalled();
+    const review=Array.from(document.querySelectorAll("button")).find(b=>b.textContent.includes("我已确认客户端已退出"));
+    expect(review).toBeTruthy();
+    await act(async()=>review.click());
+    expect(await done.mock.results[0].value).toBe("approval");
+    expect(ipc.invokeCommand).toHaveBeenLastCalledWith("review_linux_process_exit",{app:"antigravity",installRoot:"",cleanupPlan,ticket:"challenge"});
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+    await expect(closeConfirmedProcesses(prompt)).rejects.toThrow();
+    expect(ipc.closeAppProcesses).not.toHaveBeenCalled();
+  } finally {agent.mockRestore();}
+});

@@ -562,3 +562,23 @@ test("a preview may not promote a cache-only scan to deleting L4 data", () => {
     assert.match(result.previewError, /范围不符/);
   }
 });
+
+test("Linux pathless cleanup permits only a review, preserving the approved scope and L4 consent", () => {
+  const pending = beginDeepCleanPreview(createInitialDeepCleanState("claude", "clean-traces-only"), "claude");
+  const review = applyDeepCleanPreviewResult(pending.state, pending.requestSeq,
+    makePlan("claude", {runningProcesses: ["Claude"], runningInstallRoot: null}));
+  assert.equal(canExecuteDeepClean(review, false), false);
+  assert.equal(canExecuteDeepClean(review, false, true), true);
+  assert.equal(canExecuteDeepClean(review, true, true), false);
+  for (const patch of [{runningInstallRoot: "/opt/Claude"}, {blockingReasons: ["unsettled"]}, {removeItemCount: 0}]) {
+    assert.equal(canExecuteDeepClean({...review, plan: {...review.plan, ...patch}}, false, true), false);
+  }
+  const changed = updateDeepCleanSelection(review, {includeL4UserData:true});
+  const next = beginDeepCleanPreview(changed, "claude", changed.selection);
+  const l4 = applyDeepCleanPreviewResult(next.state, next.requestSeq,
+    makePlan("claude",{runningProcesses:["Claude"], effectiveSelection: next.effectiveSelection}));
+  assert.equal(canExecuteDeepClean(l4, false, true), false);
+  const accepted = updateDeepCleanSelection(l4, {confirmL4DataLoss:true});
+  assert.equal(canExecuteDeepClean(accepted, false, true), true);
+  assert.equal(canExecuteDeepClean(accepted, false), false);
+});

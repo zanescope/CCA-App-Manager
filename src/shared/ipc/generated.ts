@@ -482,7 +482,7 @@ export interface IpcCommands {
   download_catalog_artifact: { args: { catalog: string; manifestSha256: string; appId: string; version: string; platform: string }; result: string };
   download_manager_update: { args: { downloadUrl: string; fileName: string; expectedSizeBytes: number; expectedSha256: string; mirrorPrefix?: string | null }; result: ManagerUpdateDownloadResult };
   estimate_model_verification: { args: { selection: VerificationSelection }; result: VerificationEstimate };
-  execute_deep_clean: { args: { app: TargetApp; expectedPlanDigest: string; cleanSelection: DeepCleanSelection }; result: DeepCleanExecutionReport };
+  execute_deep_clean: { args: { app: TargetApp; expectedPlanDigest: string; cleanSelection: DeepCleanSelection; processReview?: string | null }; result: DeepCleanExecutionReport };
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection; processReview?: string | null }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
@@ -549,7 +549,7 @@ export interface IpcCommands {
   restore_codex_localization: { args: { asarPath: string }; result: CodexRestoreResult };
   restore_downgrade_snapshot: { args: { app: TargetApp; snapshotId: string; confirmation: string; confirmed: boolean }; result: DowngradeSnapshot };
   reveal_downloaded_artifact: { args: { fileName: string; expectedSha256: string }; result: null };
-  review_linux_process_exit: { args: { app: string; installRoot: string; ticket?: string | null }; result: string | null };
+  review_linux_process_exit: { args: { app: string; installRoot: string; ticket?: string | null; cleanupPlan?: string | null }; result: string | null };
   run_model_verification: { args: { selection: VerificationSelection; apiKey: string; baselineApiKey?: string | null; planId: string; profileClient?: ConnectionClient | null; profileId?: string | null; profileRevision?: string | null }; result: VerificationEvidence };
   save_connection_provider: { args: { client: ConnectionClient; confirmation: string }; result: ConnectionStatus };
   save_pending_connection_profile: { args: { importId: string; keyName?: string | null }; result: string };

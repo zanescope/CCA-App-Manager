@@ -72,6 +72,7 @@ mod permits {
     pub(super) struct Scope {
         pub(super) app: String,
         root: Option<PathBuf>,
+        pub(super) cleanup: Option<String>,
         pub(super) processes: Vec<(u32, u64)>,
     }
     impl Scope {
@@ -79,8 +80,26 @@ mod permits {
             Self {
                 app: app.into(),
                 root: root.map(Path::to_owned),
+                cleanup: None,
                 processes,
             }
+        }
+        // A claimed retry can revisit a shared home without an installation
+        // root. A cleanup receipt has its own binding to the entire plan.
+        pub(super) fn covers_recheck(
+            &self,
+            app: &str,
+            root: Option<&Path>,
+            pid: u32,
+            start: u64,
+            verified: bool,
+        ) -> bool {
+            let scope = if self.cleanup.is_some() {
+                None
+            } else {
+                root.or(self.root.as_deref())
+            };
+            self.covers(app, scope, pid, start, verified)
         }
         pub(super) fn covers(
             &self,
@@ -144,6 +163,7 @@ mod permits {
                 || old.when.elapsed() >= Duration::from_secs(90)
                 || old.scope.app != current.app
                 || old.scope.root != current.root
+                || old.scope.cleanup != current.cleanup
                 || current
                     .processes
                     .iter()
@@ -154,6 +174,23 @@ mod permits {
             // Already exited: retry through the normal probe, without any exception.
             Ok((!current.processes.is_empty()).then(|| self.insert(current, true)))
         }
+        pub(super) fn take_cleanup(
+            &mut self,
+            id: &str,
+            app: &str,
+            plan: &str,
+        ) -> Result<Scope, WorkbenchError> {
+            let entry = self.0.get(id).ok_or_else(changed)?;
+            if !entry.approved
+                || entry.when.elapsed() >= Duration::from_secs(90)
+                || entry.scope.app != app
+                || entry.scope.root.is_some()
+                || entry.scope.cleanup.as_deref() != Some(plan)
+            {
+                return Err(changed());
+            }
+            Ok(self.0.remove(id).ok_or_else(changed)?.scope)
+        }
         pub(super) fn take(
             &mut self,
             id: &str,
@@ -162,6 +199,7 @@ mod permits {
             let entry = self.0.get(id).ok_or_else(changed)?;
             if !entry.approved
                 || entry.when.elapsed() >= Duration::from_secs(90)
+                || entry.scope.cleanup.is_some()
                 || match connection {
                     None => entry.scope.root.is_none(),
                     Some(app) => entry.scope.root.is_some() || entry.scope.app != app,
@@ -259,6 +297,27 @@ mod live {
         root: Option<&Path>,
         ticket: Option<&str>,
     ) -> Result<Option<String>, WorkbenchError> {
+        review_scope(app, root, ticket, None)
+    }
+    pub fn review_cleanup(
+        app: &str,
+        ticket: Option<&str>,
+        plan: &str,
+    ) -> Result<Option<String>, WorkbenchError> {
+        let valid = plan.split_once('-').is_some_and(|(kind, digest)| {
+            matches!(kind, "clean" | "uninstall") && tx_engine::is_sha256_hex(digest)
+        });
+        if !valid {
+            return Err(changed());
+        }
+        review_scope(app, None, ticket, Some(plan))
+    }
+    fn review_scope(
+        app: &str,
+        root: Option<&Path>,
+        ticket: Option<&str>,
+        cleanup: Option<&str>,
+    ) -> Result<Option<String>, WorkbenchError> {
         if !matches!(app, "codex" | "claude" | "antigravity") {
             return Err(changed());
         }
@@ -276,7 +335,8 @@ mod live {
                 pids.push((entry.pid, time));
             }
         }
-        let scope = Scope::new(app, root, pids);
+        let mut scope = Scope::new(app, root, pids);
+        scope.cleanup = cleanup.map(str::to_owned);
         let mut state = REVIEWS.lock().map_err(|_| changed())?;
         match ticket {
             Some(id) => state.approve(id, scope),
@@ -298,6 +358,17 @@ mod live {
             .take(id, connection)
             .map(Reviewed)
     }
+    pub(in crate::process_guard) fn claim_cleanup(
+        id: &str,
+        app: &str,
+        plan: &str,
+    ) -> Result<Reviewed, WorkbenchError> {
+        REVIEWS
+            .lock()
+            .map_err(|_| changed())?
+            .take_cleanup(id, app, plan)
+            .map(Reviewed)
+    }
     impl Reviewed {
         fn observed(
             &self,
@@ -308,10 +379,13 @@ mod live {
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .filter_map(|(entry, start)| {
-                    let covered =
-                        self.0
-                            .covers(app, root, entry.pid, start, entry.executable_path.is_some())
-                            && entry.name.eq_ignore_ascii_case(app);
+                    let covered = self.0.covers_recheck(
+                        app,
+                        root,
+                        entry.pid,
+                        start,
+                        entry.executable_path.is_some(),
+                    ) && entry.name.eq_ignore_ascii_case(app);
                     (!covered).then(|| entry.as_active())
                 })
                 .collect())
@@ -322,7 +396,7 @@ mod live {
             super::super::list_system_process_names()
         }
         fn list_active_processes(&self) -> Result<Vec<ActiveProcessInfo>, String> {
-            super::super::list_system_processes_with_paths()
+            self.observed(&self.0.app, None)
         }
         fn list_for_operation(
             &self,
@@ -359,9 +433,9 @@ mod live {
     }
 }
 #[cfg(target_os = "linux")]
-pub use live::review;
+pub(super) use live::{claim, claim_cleanup, entries, Reviewed};
 #[cfg(target_os = "linux")]
-pub(super) use live::{claim, entries, Reviewed};
+pub use live::{review, review_cleanup};
 #[test]
 fn only_same_user_desktop_evidence_can_be_reviewed() {
     assert_eq!(effective_uid("Uid:\t0\t1001\t0\t0\n"), Some(1001));
@@ -452,5 +526,44 @@ mod review_tests {
         assert!(table.take(&id, None).is_err());
         assert!(table.take(&id, Some("claude")).is_err());
         assert!(table.take(&id, Some("antigravity")).is_ok());
+    }
+
+    #[test]
+    fn a_bound_cleanup_review_covers_shared_rechecks_but_not_another_plan() {
+        let mut table = Permits::default();
+        let root = Path::new("/first");
+        let physical = Scope::new("antigravity", Some(root), vec![(32, 900)]);
+        assert!(physical.covers_recheck("antigravity", None, 32, 900, false));
+        assert!(!physical.covers_recheck(
+            "antigravity",
+            Some(Path::new("/second")),
+            32,
+            900,
+            false
+        ));
+        for purpose in ["clean", "uninstall"] {
+            let id = format!("{purpose}-{}", "b".repeat(64));
+            let other = format!("{purpose}-{}", "c".repeat(64));
+            let mut plan = Scope::new("antigravity", None, vec![(32, 900)]);
+            plan.cleanup = Some(id.clone());
+            let token = table.issue(plan.clone());
+            let receipt = table.approve(&token, plan.clone()).unwrap().unwrap();
+            assert!(table.take(&receipt, None).is_err());
+            assert!(table.take(&receipt, Some("antigravity")).is_err());
+            assert!(table.take_cleanup(&receipt, "codex", &id).is_err());
+            assert!(table.take_cleanup(&receipt, "antigravity", &other).is_err());
+            let approved = table.take_cleanup(&receipt, "antigravity", &id).unwrap();
+            assert!(table.take_cleanup(&receipt, "antigravity", &id).is_err());
+            for target in [None, Some(root)] {
+                assert!(approved.covers_recheck("antigravity", target, 32, 900, false));
+                assert!(!approved.covers_recheck("antigravity", target, 32, 900, true));
+                assert!(!approved.covers_recheck("codex", target, 32, 900, false));
+                assert!(!approved.covers_recheck("antigravity", target, 32, 901, false));
+                assert!(!approved.covers_recheck("antigravity", target, 33, 900, false));
+            }
+            let token = table.issue(plan.clone());
+            plan.cleanup = None;
+            assert!(table.approve(&token, plan).is_err());
+        }
     }
 }
