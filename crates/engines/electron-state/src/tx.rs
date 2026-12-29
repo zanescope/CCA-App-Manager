@@ -54,7 +54,7 @@ pub fn reread_and_finalize_under_lock(
     audit_sink: &dyn AuditSink,
 ) -> Result<LockInspectionSummary> {
     crate::bundle_signing::recover_backup_expansion(lock)?;
-    tx_engine::LockedScratch::reclaim_abandoned(lock, "asar-repack")?;
+    crate::PatchScratch::reclaim_abandoned(lock)?;
     Ok(tx_engine::reread_and_finalize_under_lock_with_sync(
         lock,
         audit_sink,
@@ -70,7 +70,7 @@ pub fn recover_journal_under_lock(
     path_validator: &dyn Fn(&Path) -> std::result::Result<(), String>,
 ) -> Result<RecoveryOutcome> {
     crate::bundle_signing::recover_backup_expansion(lock)?;
-    tx_engine::LockedScratch::reclaim_abandoned(lock, "asar-repack")?;
+    crate::PatchScratch::reclaim_abandoned(lock)?;
     Ok(tx_engine::recover_journal_under_lock_with_sync(
         lock,
         tx_id,
@@ -216,18 +216,21 @@ pub fn execute_versioned_asar_patch(
     sig_verifier: &dyn SignatureVerifier,
     audit_sink: &dyn AuditSink,
 ) -> Result<VersionedPatchResult> {
-    execute_versioned_asar_patch_with_expected_extras(
+    execute_versioned_asar_patch_with_precommit(
         lock,
         target,
         primary_spec,
         secondary_spec,
         extra_writes,
         None,
+        MacosBundleSyncMode::Disabled,
         tx_id,
         flavor_id,
         note,
         sig_verifier,
         audit_sink,
+        &crate::PlatformBundleSigner,
+        &mut || Ok(()),
     )
 }
 

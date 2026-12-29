@@ -50,6 +50,65 @@ impl SignatureVerifier for MockSigVerifier {
     }
 }
 
+#[test]
+fn recovery_reclaims_abandoned_archive_inputs_and_preserves_active_producers() {
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(tx_engine::next_tx_id("scratch-recovery"));
+    let shared = SharedStateRoot::with_base_dir(base.join("shared"));
+    let audit = TestAuditSink::default();
+    let target = setup_synthetic_app(&base.join("app"), "1.0.0", "const s = 'Hello';", &[1, 2, 3]);
+    let lock = shared
+        .try_acquire_lock(&target.install_root, "test", "prepare", "localize")
+        .unwrap();
+    let inputs = lock.install_state_dir().join("inputs");
+    let seed = || {
+        for name in ["asar-plan", "asar-repack", "unrelated"] {
+            fs::create_dir_all(inputs.join(name)).unwrap();
+            fs::write(inputs.join(name).join("payload"), b"interrupted").unwrap();
+        }
+    };
+    let removed = || ["asar-plan", "asar-repack"].map(|name| !inputs.join(name).exists());
+    seed();
+    reread_and_finalize_under_lock(&lock, &audit).unwrap();
+    let reread = removed();
+    let mut spec = AsarPatchSpec::new();
+    spec.replace("dist/main.js", b"const s = 'updated';".to_vec());
+    let interrupted = tx_engine::fault_injection::with(CrashPoint::AfterPreparing, || {
+        execute_versioned_asar_patch(
+            &lock,
+            &target,
+            &spec,
+            None,
+            &[],
+            "interrupted",
+            "test",
+            "planning",
+            &ConservativeDefaultSignatureVerifier,
+            &audit,
+        )
+    })
+    .unwrap_err();
+    assert!(interrupted.to_string().contains("AfterPreparing"));
+    seed();
+    let outcome = recover_journal_under_lock(&lock, "interrupted", &audit, &|_| Ok(())).unwrap();
+    let recovered = removed();
+    assert_eq!(outcome.final_state, TxState::RolledBack);
+    let active = PatchScratch::planning(&lock).unwrap();
+    fs::write(active.path().join("payload"), b"current").unwrap();
+    reread_and_finalize_under_lock(&lock, &audit).unwrap();
+    assert_eq!(fs::read(active.path().join("payload")).unwrap(), b"current");
+    assert_eq!(
+        fs::read(inputs.join("unrelated/payload")).unwrap(),
+        b"interrupted"
+    );
+    drop(active);
+    drop(lock);
+    fs::remove_dir_all(base).unwrap();
+    assert_eq!((reread, recovered), ([true, true], [true, true]));
+}
+
 fn setup_synthetic_app(
     root: &Path,
     version: &str,

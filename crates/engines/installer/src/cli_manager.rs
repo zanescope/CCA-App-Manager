@@ -214,6 +214,8 @@ pub fn install_or_upgrade_cli_binary(
     )
 }
 
+const CLI_INPUTS: &str = "cli-install";
+
 fn reconcile_cli_wal_under_lock(
     bin_lock: &tx_engine::TargetLockGuard,
     audit_sink: &dyn AuditSink,
@@ -237,6 +239,7 @@ fn reconcile_cli_wal_under_lock(
             )));
         }
     }
+    tx_engine::LockedScratch::reclaim_abandoned(bin_lock, CLI_INPUTS)?;
     Ok(())
 }
 
@@ -265,7 +268,7 @@ pub fn install_or_upgrade_cli_binary_with_fault(
         lock_cli_resources(shared, managed_bin_dir, flavor_id, tx_id, "cli-install")?;
     // Accept one-shot inputs such as a pipe. Pin the bytes while streaming into
     // a private regular file that stays owned by this lock through WAL staging.
-    let scratch = tx_engine::LockedScratch::new(&bin_lock, "cli-install")?;
+    let scratch = tx_engine::LockedScratch::new(&bin_lock, CLI_INPUTS)?;
     let snapshot = scratch.path().join("payload");
     let actual_sha = tx_engine::copy_synced_with_hash(staged_binary_path, &snapshot)?;
     if !actual_sha.eq_ignore_ascii_case(expected_sha256) {

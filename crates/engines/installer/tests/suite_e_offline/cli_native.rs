@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn cli_reconciliation_reclaims_only_abandoned_install_inputs() {
+    let dir = fresh_temp_dir("cli-scratch");
+    let shared = SharedStateRoot::with_base_dir(dir.join("state"));
+    let bin = dir.join("bin");
+    let path_store = FilePathEnvStore::new(dir.join("user-path"));
+    let audit = MemoryAuditSink::new();
+    let source = dir.join("fixture.bin");
+    fs::write(&source, b"CLI payload").unwrap();
+    let hash = sha256_hex(b"CLI payload");
+    let installed = install_or_upgrade_cli_binary(
+        &shared,
+        "demo-cli",
+        "demo",
+        "1.0.0",
+        "demo.exe",
+        &source,
+        &hash,
+        ManifestProvenance::UserSuppliedLocal {
+            source_path: source.clone(),
+            manifest_sha256: hash.clone(),
+        },
+        &bin,
+        &path_store,
+        "cli-prepare",
+        "test",
+        &audit,
+    )
+    .unwrap();
+    // Reconciliation inside installation must not remove its active payload.
+    assert_eq!(fs::read(installed.binary_path).unwrap(), b"CLI payload");
+    let inputs = shared.install_dir_for(&bin).unwrap().1.join("inputs");
+    let abandoned = inputs.join("cli-install");
+    fs::create_dir_all(&abandoned).unwrap();
+    fs::write(abandoned.join("payload"), b"interrupted").unwrap();
+    fs::create_dir_all(inputs.join("other")).unwrap();
+    fs::write(inputs.join("other/payload"), b"other").unwrap();
+    uninstall_managed_cli(
+        &shared,
+        "demo-cli",
+        &path_store,
+        "cli-remove",
+        "test",
+        &audit,
+    )
+    .unwrap();
+    assert_eq!(fs::read(inputs.join("other/payload")).unwrap(), b"other");
+    let reclaimed = !abandoned.exists();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(reclaimed);
+}
+
+#[test]
 fn suite_e3_and_e5_cli_lifecycle_and_shared_path_refcount() {
     let dir = fresh_temp_dir("suite-e3-e5");
     let shared = SharedStateRoot::with_base_dir(dir.join("shared"));

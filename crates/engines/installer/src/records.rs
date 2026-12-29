@@ -82,11 +82,14 @@ pub fn normalize_path_key(path: &Path) -> String {
 
 /// Read-only list of managed installation records (ZERO disk writes when file does not exist).
 pub fn list_managed_installs(shared: &SharedStateRoot) -> Result<Vec<ManagedInstallRecord>> {
-    let path = registry_path(shared);
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read(&path)?;
+    let path = tx_engine::checked_path(&registry_path(shared))?;
+    let mut file = match fs_guard::open_read(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut raw)?;
     let reg: ManagedRegistryFile = serde_json::from_slice(&raw)?;
     Ok(reg.records)
 }
@@ -370,6 +373,43 @@ pub fn remove_managed_install(
     let remaining = reg.records;
     drop(lock_file);
     Ok(remaining)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn managed_registration_reads_reject_a_redirected_state_root_without_writing() {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    let temp = temp.canonicalize().unwrap();
+    let base = temp.join(tx_engine::next_tx_id("registry-read"));
+    let root = base.join("state");
+    let shared = SharedStateRoot::with_base_dir(root.clone());
+    assert!(list_managed_installs(&shared).unwrap().is_empty());
+    assert!(!base.exists());
+    let outside = base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let content = br#"{"schemaVersion":1,"records":[]}"#;
+    let registry = outside.join("managed-installs.json");
+    fs::write(&registry, content).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&root)
+        .arg(&outside)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let listed = list_managed_installs(&shared);
+    assert_eq!(fs::read(&registry).unwrap(), content);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    fs::remove_dir_all(base).unwrap();
+    assert!(matches!(
+        listed,
+        Err(InstallerError::Tx(tx_engine::TxError::UnsafePath(_)))
+    ));
 }
 
 #[test]
