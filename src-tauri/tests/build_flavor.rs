@@ -462,3 +462,23 @@ fn build_flavor_validates_and_projects_optional_catalog_and_mirror_urls() {
     source["mirrorBaseUrls"] = json!(["https://user:pass@mirror.example/"]);
     assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
 }
+
+#[test]
+fn window_logo_and_compiled_flavor_share_the_config_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("channels/manager.json");
+    let logo = Path::new("assets/icon.png");
+    let expected = tmp.path().join("channels/assets/icon.png");
+    assert_eq!(
+        flavor_config::resolve_asset_path(Some(&config), logo),
+        expected
+    );
+    assert_eq!(
+        flavor_config::resolve_asset_path(Some(&config), &expected),
+        expected
+    );
+    assert_eq!(
+        flavor_config::resolve_asset_path(None, logo),
+        Path::new(".").join(logo)
+    );
+}

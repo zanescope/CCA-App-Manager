@@ -169,6 +169,8 @@ fn write_flavor_window_icon() -> Result<Option<std::path::PathBuf>, &'static str
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
         {
+            let config = env::var_os("CCA_FLAVOR_CONFIG").map(PathBuf::from);
+            let logo_path = flavor_config::resolve_asset_path(config.as_deref(), &logo_path);
             if let Ok(bytes) = fs::read(&logo_path) {
                 if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                     rgba_bin = Some(decode_png_to_rgba_bin(&bytes)?);

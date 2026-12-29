@@ -45,6 +45,14 @@ struct Source {
     other: BTreeMap<String, IgnoredAny>,
 }
 
+/// The shell, window icon and native portal must resolve the same asset.
+pub fn resolve_asset_path(config: Option<&Path>, asset: &Path) -> std::path::PathBuf {
+    config
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."))
+        .join(asset)
+}
+
 /// Paths in a flavor file are relative to that file. The watcher receives the files
 /// actually used by this compilation, including its logo and optional portal badge.
 pub fn compile_from_paths(
@@ -73,9 +81,8 @@ pub fn compile_from_paths(
         Ok(data)
     };
     let bytes = config.map(|path| read(path, 1024 * 1024)).transpose()?;
-    let directory = config.and_then(Path::parent).unwrap_or(Path::new("."));
     compile(bytes.as_deref(), logo, |path| {
-        read(&directory.join(path), 512 * 1024)
+        read(&resolve_asset_path(config, path), 512 * 1024)
     })
 }
 

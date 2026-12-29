@@ -76,6 +76,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check Windows native payloads on both architectures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo check --locked --target x86_64-pc-windows-msvc -p codex-launcher -p codex-sidebar-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo check --locked --target aarch64-pc-windows-msvc -p codex-launcher -p codex-sidebar-native
       - name: Install Linux Tauri build libraries
         if: runner.os == 'Linux'
         run: |

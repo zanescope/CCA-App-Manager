@@ -558,3 +558,18 @@ test("portable scanning never trusts a drive-root test directory", () => {
   const source = fs.readFileSync(new URL("../crates/adapters/codex/src/lib.rs", import.meta.url), "utf8");
   assert.doesNotMatch(source, /portable_candidates\.push\(PathBuf::from\(r?"[a-z]:[\\/]/i);
 });
+
+test("Windows builds cover both hosts and both policy compilers use the flavor's logo directory", () => {
+  const source = file => fs.readFileSync(new URL("../" + file, import.meta.url), "utf8");
+  const addon = source("crates/adapters/codex-sidebar-native/build.rs");
+  const desktop = source("src-tauri/build.rs");
+  const shared = source("src-tauri/build_support/flavor_config.rs");
+  assert.match(shared, /fn resolve_asset_path\(/);
+  assert.match(desktop, /flavor_config::resolve_asset_path\(/);
+  assert.doesNotMatch(addon, /path\("CCA_FLAVOR_LOGO_PATH"\)/);
+  const ci = source(".github/workflows/ci.yml");
+  assert.match(ci, /rustup target add [^\n]*aarch64-pc-windows-msvc/);
+  for (const arch of ["aarch64","x86_64"]) {
+    assert.match(ci, new RegExp("cargo check [^\\n]*--target "+arch+"-pc-windows-msvc[^\\n]*-p codex-launcher -p codex-sidebar-native"));
+  }
+});
