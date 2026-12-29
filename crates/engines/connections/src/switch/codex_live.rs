@@ -6,6 +6,9 @@ use crate::profiles::{codex_live_route, CodexRoute, CODEX_PROVIDER_ID};
 use serde_json::{to_value, Value};
 use tx_engine::AuditRecord;
 
+mod batch;
+pub(super) use batch::recover_batch;
+
 const ACTION: &str = "codex-live-switch";
 const SYNC_HISTORY_ACTION: &str = "codex-history-sync";
 
@@ -29,7 +32,7 @@ pub struct CodexHistorySyncResult {
 struct SyncWorkGuard(PathBuf);
 impl Drop for SyncWorkGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = tx_engine::remove_tree_no_links(&self.0);
     }
 }
 
@@ -226,7 +229,7 @@ impl ConnectionEngine<'_> {
         let _outer = self
             .shared
             .try_acquire_lock(&scope.home, self.flavor, &id, ACTION)?;
-        scope.settle_thread_if_idle()?;
+        scope.settle_thread_if_idle(None)?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             return Ok(scope.active()?.slot);
         };
@@ -390,9 +393,7 @@ impl ConnectionEngine<'_> {
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &tx, SYNC_HISTORY_ACTION)?;
         scope.require_other_idle()?;
-        if scope.has_pending()? {
-            return Err(Error::Pending);
-        }
+        self.require_readable_library(&scope)?;
         let active = scope.active()?;
         let observed = codex_live_route(&scope.read_profiles()?, true)?;
         if !route_matches_slot(&observed, active.slot)
@@ -400,50 +401,53 @@ impl ConnectionEngine<'_> {
         {
             return Err(Error::Conflict);
         }
-        let (from, to) = match active.slot {
-            Slot::Official => (CODEX_PROVIDER_ID, "openai"),
-            Slot::Provider => ("openai", CODEX_PROVIDER_ID),
+        let Some((id, _)) = thread else {
+            return batch::synchronize(&scope, tx, active.slot, self.audit);
         };
-        let work_dir = scope.dir.join("sync-work").join(&tx);
-        fs::create_dir_all(&work_dir)?;
+        let (from, to) = migration_direction(active.slot);
+        let work_dir = tx_engine::checked_path(&scope.dir.join("sync-work").join(&tx))?;
+        tx_engine::create_synced_directories(&work_dir)?;
         let _guard = SyncWorkGuard(work_dir.clone());
-        let (migrated_databases, migrated_rollouts) = if let Some((id, _)) = thread {
-            match history::sync_thread(&scope.home, &work_dir, id, from, to) {
-                Err(history::HistoryError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) || cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) =>
-                {
-                    return Err(Error::Busy);
-                }
-                result => result?,
+        match history::sync_thread(&scope.home, &work_dir, id, from, to) {
+            Err(history::HistoryError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) || cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) =>
+            {
+                return Err(Error::Busy);
             }
-            (1, 1)
-        } else {
-            let (plan, _) = history::prepare(&scope.home, &work_dir, from, to, None)?;
-            if plan.is_empty() {
-                return Ok(CodexHistorySyncResult {
-                    slot: active.slot,
-                    migrated_databases: 0,
-                    migrated_rollouts: 0,
-                });
-            }
-            if let Err(err) = history::apply(&scope.home, &work_dir, &plan) {
-                let _ = history::rollback(&scope.home, &work_dir, &plan);
-                let _ = history::discard_stages(&scope.home, &plan);
-                return Err(err.into());
-            }
-            (
-                plan.database_change_count() as u32,
-                plan.rollout_change_count() as u32,
-            )
+            result => result?,
+        }
+        let result = CodexHistorySyncResult {
+            slot: active.slot,
+            migrated_databases: 1,
+            migrated_rollouts: 1,
         };
-        let _ = self.audit.append_idempotent(AuditRecord {
+        let _ = record_sync(self.audit, &scope, &tx, &result);
+        Ok(result)
+    }
+}
+
+fn migration_direction(slot: Slot) -> (&'static str, &'static str) {
+    match slot {
+        Slot::Official => (CODEX_PROVIDER_ID, "openai"),
+        Slot::Provider => ("openai", CODEX_PROVIDER_ID),
+    }
+}
+
+fn record_sync(
+    audit: &dyn AuditSink,
+    scope: &Scope,
+    tx: &str,
+    result: &CodexHistorySyncResult,
+) -> Result<()> {
+    audit
+        .append_idempotent(AuditRecord {
             timestamp: chrono::Utc::now().to_rfc3339(),
             app: "connections".into(),
             action: SYNC_HISTORY_ACTION.into(),
-            tx_id: Some(tx),
+            tx_id: Some(tx.to_owned()),
             root_id: Some(scope.id.clone()),
             target_path: history::active_databases(&scope.home)
                 .ok()
@@ -457,13 +461,8 @@ impl ConnectionEngine<'_> {
             files: Vec::new(),
             note: format!(
                 "Codex history sync -> {:?} (db: {}, rollouts: {})",
-                active.slot, migrated_databases, migrated_rollouts
+                result.slot, result.migrated_databases, result.migrated_rollouts
             ),
-        });
-        Ok(CodexHistorySyncResult {
-            slot: active.slot,
-            migrated_databases,
-            migrated_rollouts,
         })
-    }
+        .map_err(|_| std::io::Error::other("cannot persist history sync audit").into())
 }

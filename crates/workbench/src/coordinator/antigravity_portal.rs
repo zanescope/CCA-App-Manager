@@ -188,6 +188,7 @@ impl OperationCoordinator {
         api_key: &str,
         persist_secret: bool,
     ) -> Result<PathBuf, WorkbenchError> {
+        let _phase = self.gateway_commit_guard()?;
         self.publish_antigravity_profile(
             slot,
             profile,

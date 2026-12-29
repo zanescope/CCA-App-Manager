@@ -431,6 +431,11 @@ impl OperationCoordinator {
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) -> Result<bool, WorkbenchError> {
+        let _phase = self.operation_tracker.try_enter(
+            "connection-save",
+            tx_engine::next_tx_id("connection-sync-dormant"),
+            OperationPhase::Committing,
+        )?;
         ::connections::require_local_desktop_configuration()?;
         let home = self.connection_home(Client::ClaudeDesktop)?;
         Ok(self
@@ -447,6 +452,7 @@ impl OperationCoordinator {
         if !self.antigravity_route_mirror {
             return Ok(false);
         }
+        let _phase = self.gateway_commit_guard()?;
         let home = self.connection_home(Client::Antigravity)?;
         self.publish_saved_gateway(
             &home,
@@ -518,14 +524,20 @@ impl OperationCoordinator {
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
     ) {
+        if !self.antigravity_route_mirror {
+            return;
+        }
         let sync = || -> Result<(), WorkbenchError> {
-            if self.sync_antigravity_portal_from_saved_with_services(
+            let _phase = self.gateway_commit_guard()?;
+            let home = self.connection_home(Client::Antigravity)?;
+            if self.publish_saved_gateway(
+                &home,
                 policy,
                 vault,
                 vault.is_system_vault(),
+                GatewayPublication::Refresh,
             )? && vault.is_system_vault()
             {
-                let home = self.connection_home(Client::Antigravity)?;
                 let engine = self.connection_engine(policy, vault);
                 if let Some(slot) =
                     engine.observe_antigravity_portal_profile(&home, |slot, _, _| slot)?
@@ -840,10 +852,13 @@ impl OperationCoordinator {
         let phase =
             self.operation_tracker
                 .try_enter("connection-switch", tx, OperationPhase::Preparing)?;
+        // The engine calls this gate before taking the home lock or staging
+        // pending.json and SQLite copies. Repeated checks keep the same guard.
         let closed = || {
             phase
                 .checkpoint()
                 .and_then(|_| self.connection_client_closed(client, probe))
+                .and_then(|_| phase.transition(OperationPhase::Committing))
                 .map_err(gate_error)
         };
         let commit = || {
@@ -851,9 +866,7 @@ impl OperationCoordinator {
             if let Some(plan) = &sessions {
                 plan.verify().map_err(gate_error)?;
             }
-            phase
-                .transition(OperationPhase::Committing)
-                .map_err(gate_error)
+            phase.checkpoint().map_err(gate_error)
         };
         let engine = self.connection_engine(policy, vault);
         let slot = if client == Client::Antigravity && self.uses_protected_gateway(vault)? {

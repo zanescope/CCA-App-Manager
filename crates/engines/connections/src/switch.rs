@@ -1546,7 +1546,7 @@ impl ConnectionEngine<'_> {
         let _outer =
             self.shared
                 .try_acquire_lock(&scope.home, self.flavor, &id, "connection-recover")?;
-        scope.settle_thread_if_idle()?;
+        scope.settle_thread_if_idle(Some(self.audit))?;
         let Some(bytes) = read(&scope.dir.join("pending.json"))? else {
             self.settle_library(&scope, None)?;
             return Ok((scope.active()?.slot, false));

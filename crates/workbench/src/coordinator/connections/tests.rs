@@ -313,6 +313,85 @@ fn connection_guard_blocks_native_claude_and_named_clis_and_scanned_codex_helper
 }
 
 #[test]
+fn switch_blocks_exit_before_creating_the_pending_marker_or_backups() {
+    let f = Fixture::new();
+    let c = &f.coordinator;
+    let policy = EndpointPolicy {
+        allowed_hosts: ["gateway.example".into()].into_iter().collect(),
+        ..Default::default()
+    };
+    let vault = MemoryVault::default();
+    let profile = serde_json::from_value(serde_json::json!({
+        "base_url":"https://gateway.example", "model":"fixture"
+    }))
+    .unwrap();
+    let selection = Selection::Provider(&profile, "test-provider-fixture");
+    let preview = c
+        .preview_connection_with_services(Client::Codex, selection, &policy, &vault)
+        .unwrap();
+    let (_, root) = c.shared_state.install_dir_for(&f.home).unwrap();
+    let pending = root.join("connection-codex/pending.json");
+    let observed = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let capture = observed.clone();
+    c.operation_tracker.set_phase_observer(Some(
+        move |snapshot: &crate::operation_guard::ActiveOperationSnapshot,
+              policy: &crate::QuitPolicy| {
+            if snapshot.phase == OperationPhase::Committing {
+                capture.lock().unwrap().push((
+                    pending.exists(),
+                    matches!(policy, crate::QuitPolicy::Block { .. }),
+                ));
+            }
+        },
+    ));
+    c.confirm_connection_with_services(
+        Client::Codex,
+        selection,
+        &policy,
+        &preview.confirmation,
+        &vault,
+        &Snapshot(Vec::new()),
+    )
+    .unwrap();
+    assert_eq!(*observed.lock().unwrap(), vec![(false, true)]);
+}
+
+#[cfg(windows)]
+#[test]
+fn handoff_refuses_gateway_sync_and_keeps_the_route_and_config_absent() {
+    let f = Fixture::new();
+    let home = f.dir.join("config");
+    let c = OperationCoordinator::new(
+        SharedStateRoot::with_base_dir(f.dir.join("state")),
+        PathGuard::empty(),
+        AuditStore::open(f.dir.join("gateway-audit.jsonl")),
+        "fixture",
+    )
+    .with_antigravity_route_mirror(true)
+    .with_antigravity_host(home.clone(), Box::<MemoryVault>::default());
+    let profile = serde_json::from_value(serde_json::json!({
+        "base_url":"https://gateway.example", "model":"fixture"
+    }))
+    .unwrap();
+    let _reservation = c.operation_tracker.reserve_update_exit().unwrap();
+    let vault = MemoryVault::default();
+    let policy = EndpointPolicy::default();
+    assert!(c
+        .sync_antigravity_portal_route_from_profile("official", &profile, "fixture-key", false)
+        .is_err());
+    c.sync_installed_antigravity_portal(&policy, &vault);
+    assert!(c
+        .sync_antigravity_portal_from_saved_with_services(&policy, &vault, false)
+        .is_err());
+    assert!(c
+        .sync_claude_desktop_dormant_provider_with_services(&policy, &vault)
+        .is_err());
+    assert!(!c.antigravity_portal_route_state_path().exists());
+    assert!(!home.exists());
+    assert!(!c.shared_state.base_dir().exists());
+}
+
+#[test]
 fn connection_commit_gate_preserves_the_ipc_cancel_and_process_error_codes() {
     for error in [
         WorkbenchError::cancelled(),

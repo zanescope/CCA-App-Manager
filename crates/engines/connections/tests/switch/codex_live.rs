@@ -4,6 +4,189 @@ use serde_json::Value;
 const THREAD: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab0";
 const OTHER: &str = "019a27b1-2f6f-7ae0-b99d-79e3ecb33ab1";
 
+#[test]
+fn batch_commit_keeps_its_plan_until_audit_and_recovery_complete() {
+    struct InterruptedAudit;
+    impl AuditSink for InterruptedAudit {
+        fn append_idempotent(&self, record: AuditRecord) -> Result<(), String> {
+            assert_eq!(record.action, "codex-history-sync");
+            Err("fixture audit interrupted".into())
+        }
+    }
+    let (_tmp, f, file) = thread_fixture();
+    let interrupted = ConnectionEngine {
+        audit: &InterruptedAudit,
+        ..f.engine()
+    };
+    assert!(interrupted.sync_codex_history(&f.home).is_err());
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let state = root.join("connection-codex");
+    let marker = state.join("history-sync.json");
+    let receipt = json_file(&marker);
+    let tx = receipt["tx"].as_str().unwrap();
+    let work = state.join("sync-work").join(tx);
+    let plan = fs::read(work.join("plan.json")).unwrap();
+    assert_eq!(receipt["phase"]["Applying"], tx_engine::sha256_hex(&plan));
+    assert!(work.join("history/root.sqlite").is_file());
+    assert_jsonl(&file, THREAD, CODEX_PROVIDER_ID);
+    assert!(matches!(
+        connections::require_no_pending_switch(&root, Client::Codex),
+        Err(ConnectionError::Pending)
+    ));
+    let pending = state.join("thread-sync.json");
+    fs::write(&pending, b"{blocked").unwrap();
+    assert!(matches!(
+        f.engine().recover(&f.home, Client::Codex, CLOSED),
+        Err(ConnectionError::Pending)
+    ));
+    fs::remove_file(pending).unwrap();
+    for _ in 0..2 {
+        f.engine().recover(&f.home, Client::Codex, CLOSED).unwrap();
+        assert!(!work.exists() && !marker.exists());
+        assert_eq!(
+            f.audit
+                .0
+                .borrow()
+                .iter()
+                .filter(|row| row.tx_id.as_deref() == Some(tx))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn interrupted_batch_compensation_reverses_metadata_only() {
+    let (_tmp, f, file) = thread_fixture();
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let state = root.join("connection-codex");
+    let tx = tx_engine::next_tx_id("history-sync");
+    let work = state.join("sync-work").join(&tx);
+    fs::create_dir_all(&work).unwrap();
+    let (plan, _) =
+        connections::history::prepare(&f.home, &work, "openai", CODEX_PROVIDER_ID, None).unwrap();
+    connections::history::apply(&f.home, &work, &plan).unwrap();
+    f.db()
+        .execute("UPDATE threads SET title='edited' WHERE id=?1", [THREAD])
+        .unwrap();
+    let bytes = serde_json::to_vec(&plan).unwrap();
+    let marker = state.join("history-sync.json");
+    fs::write(work.join("plan.json"), &bytes).unwrap();
+    fs::write(
+        &marker,
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "tx":tx, "slot":"Provider",
+            "phase":{"RollingBack":tx_engine::sha256_hex(&bytes)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    f.engine().recover(&f.home, Client::Codex, CLOSED).unwrap();
+    f.check_thread(THREAD, "openai", "edited");
+    assert_jsonl(&file, THREAD, "openai");
+    assert!(!work.exists() && !marker.exists());
+}
+
+#[test]
+fn interrupted_batch_sync_completes_remaining_headers_and_keeps_appended_turns() {
+    let (_tmp, f, file) = thread_fixture();
+    let engine = f.engine();
+    let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+    let state = root.join("connection-codex");
+    let tx = tx_engine::next_tx_id("history-sync");
+    let work = state.join("sync-work").join(&tx);
+    fs::create_dir_all(&work).unwrap();
+    let (plan, _) =
+        connections::history::prepare(&f.home, &work, "openai", CODEX_PROVIDER_ID, None).unwrap();
+    let bytes = serde_json::to_vec(&plan).unwrap();
+    let marker = state.join("history-sync.json");
+    fs::write(work.join("plan.json"), &bytes).unwrap();
+    fs::write(
+        &marker,
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "tx":tx, "slot":"Provider",
+            "phase":{"Applying":tx_engine::sha256_hex(&bytes)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    f.db()
+        .execute(
+            "UPDATE threads SET model_provider=?1 WHERE model_provider='openai'",
+            [CODEX_PROVIDER_ID],
+        )
+        .unwrap();
+    let late = b"{\"type\":\"message\",\"text\":\"late turn\"}\n";
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(late)
+        .unwrap();
+    let before = fs::read(&file).unwrap();
+    assert!(
+        engine
+            .status(&f.home, Client::Codex)
+            .unwrap()
+            .recovery_pending
+    );
+    assert!(matches!(
+        engine.recover_codex_live(&f.home, None),
+        Err(ConnectionError::Pending)
+    ));
+    fs::write(work.join("plan.json"), b"{}").unwrap();
+    assert!(engine.recover(&f.home, Client::Codex, CLOSED).is_err());
+    assert!(marker.is_file() && work.is_dir());
+    assert_eq!(fs::read(&file).unwrap(), before);
+    fs::write(work.join("plan.json"), &bytes).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            f.engine().recover(&f.home, Client::Codex, CLOSED).unwrap(),
+            Slot::Provider
+        );
+        f.check_thread(THREAD, CODEX_PROVIDER_ID, "one");
+        let contents = fs::read(&file).unwrap();
+        let first = contents.iter().position(|&b| b == b'\n').unwrap();
+        let meta: Value = serde_json::from_slice(&contents[..first]).unwrap();
+        assert_eq!(meta["payload"]["id"], THREAD);
+        assert_eq!(meta["payload"]["model_provider"], CODEX_PROVIDER_ID);
+        assert_eq!(&contents[first + 1..], [BODY, late.as_slice()].concat());
+        assert!(!work.exists() && !marker.exists());
+    }
+}
+
+#[test]
+fn interrupted_batch_preparation_and_cleanup_retire_only_their_own_workspace() {
+    for phase in ["Preparing", "Finished"] {
+        let (_tmp, f, file) = thread_fixture();
+        let before = fs::read(&file).unwrap();
+        let (_, root) = f.shared.install_dir_for(&f.home).unwrap();
+        let state = root.join("connection-codex");
+        let tx = tx_engine::next_tx_id("history-sync");
+        let work = state.join("sync-work").join(&tx);
+        let other = state.join("sync-work/other-owner");
+        fs::create_dir_all(work.join("history")).unwrap();
+        fs::write(work.join("history/state_5.sqlite"), b"partial snapshot").unwrap();
+        fs::write(&other, b"keep").unwrap();
+        let marker = state.join("history-sync.json");
+        fs::write(
+            &marker,
+            serde_json::to_vec(&serde_json::json!({
+                "version":1,"tx":tx,"phase":phase,"slot":"Provider"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            f.engine().recover(&f.home, Client::Codex, CLOSED).unwrap(),
+            Slot::Provider
+        );
+        assert!(!work.exists() && !marker.exists());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
 fn thread_fixture() -> (tempfile::TempDir, Fixture, PathBuf) {
     let (tmp, f) = configured();
     // Windows runners may expose TEMP via an 8.3 alias. Seed the database

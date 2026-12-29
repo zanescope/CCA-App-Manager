@@ -96,6 +96,26 @@ pub struct HistoryPlan {
 }
 
 impl HistoryPlan {
+    pub(crate) fn check_batch_direction(&self, from: &str, to: &str) -> Result<()> {
+        if self.active_databases.is_none()
+            || !self.transaction_tag.starts_with("history-")
+            || self.databases.values().flatten().any(|change| {
+                change.before.as_deref().unwrap_or("openai") != from
+                    || change.after.as_deref() != Some(to)
+            })
+        {
+            return Err(HistoryError::Conflict);
+        }
+        for change in self.rollouts.values() {
+            if change.before.value()?.as_deref().unwrap_or("openai") != from
+                || change.after.value()?.as_deref() != Some(to)
+            {
+                return Err(HistoryError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }

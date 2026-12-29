@@ -60,7 +60,9 @@ fn client_dir(client: Client) -> &'static str {
     }
 }
 fn has_thread_sync(dir: &Path, client: Client) -> Result<bool> {
-    Ok(client == Client::Codex && safe(&dir.join("thread-sync.json"))?.try_exists()?)
+    Ok(client == Client::Codex
+        && (safe(&dir.join("thread-sync.json"))?.try_exists()?
+            || safe(&dir.join("history-sync.json"))?.try_exists()?))
 }
 
 /// Called under the same profile lock by writers of shared client configuration.
@@ -257,7 +259,7 @@ impl Scope {
 
     // Both recovery entry points already hold the profile lock. A legacy
     // thread step cannot decide the rollout while another writer is pending.
-    pub fn settle_thread_if_idle(&self) -> Result<()> {
+    pub fn settle_thread_if_idle(&self, closed_host: Option<&dyn AuditSink>) -> Result<()> {
         if !self.has_thread_sync()? {
             return self.require_outer_idle();
         }
@@ -265,7 +267,16 @@ impl Scope {
             return Err(Error::Pending);
         }
         self.require_outer_idle()?;
-        history::settle_thread(&self.home, &self.dir)?;
+        if safe(&self.dir.join("history-sync.json"))?.try_exists()? {
+            // Only an offline recovery can finish a whole-library migration.
+            // Never arbitrate between independently owned steps.
+            if safe(&self.dir.join("thread-sync.json"))?.try_exists()? {
+                return Err(Error::Pending);
+            }
+            codex_live::recover_batch(self, closed_host.ok_or(Error::Pending)?)?;
+        } else {
+            history::settle_thread(&self.home, &self.dir)?;
+        }
         self.require_other_idle()
     }
 

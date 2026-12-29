@@ -30,6 +30,16 @@ fn gateway_binding(
 }
 
 impl OperationCoordinator {
+    pub(in crate::coordinator) fn gateway_commit_guard(
+        &self,
+    ) -> Result<crate::operation_guard::OperationPhaseGuard<'_>, WorkbenchError> {
+        self.operation_tracker.try_enter(
+            "antigravity-route-save",
+            tx_engine::next_tx_id("ag-route-sync"),
+            OperationPhase::Committing,
+        )
+    }
+
     pub(super) fn uses_protected_gateway(
         &self,
         vault: &dyn CredentialVault,
@@ -332,6 +342,7 @@ impl OperationCoordinator {
             Ok(())
         };
         if commit {
+            let _phase = self.gateway_commit_guard()?;
             engine.project_verified_native_gateway(&home, slot, verify)?;
         } else {
             engine.preview_native_gateway(&home, slot, verify)?;
