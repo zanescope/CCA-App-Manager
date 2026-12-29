@@ -56,3 +56,7 @@ cargo run --locked -p electron-state --example signature_load -- .git/phase3-mat
 新增验签与基线定向组 34 项通过。两处旧契约在工作区回归中检出后分别修复。第一处为 Windows 不支持的文件格式也可能报告 UnknownError，仅在报告明确无签名人且本机 WinVerifyTrust 返回 TRUST_E_SUBJECT_FORM_UNKNOWN 时确认非官方拒绝，其他不确定状态继续阻断。第二处为旧 Store 目录无清单时仍须调用来源验证器，避免跳过注册中断的恢复步骤。两项原始集成测试均已通过，保留其全部断言。
 
 macOS Gatekeeper 的文件句柄耗尽在公共判定与生产入口统一为暂时无法完成，继续阻断写入并保留两条原文案断言。验收按 Windows、Linux 和交叉目标分别记录，原生 macOS 行为仍须实机复核。
+
+## 加强验收后的首轮实包证据
+
+[45 个组合的逐次证据](signed-baselines-2026-12-29-fixtures.json)来自本轮验签逻辑接入后的首次回放，开始于后续 AGY 改动之前。15 份 Windows 原件的首检均通过生产验证器。每个语言组合还读取实际使用的备份，检查安装根、版本、标识、签名状态和来源。45 项均为官方来源的 v1 备份。补丁替换内容、归档头及还原摘要同样通过。Antigravity 仍只有 ASAR 写入角色。与前轮比对，Claude 和 Codex 的组合头未变，Antigravity 含临时目录的组合头按每轮投影核对。此处只记录初次真实验签和逐次备份来源，不推断修改过的程序仍有原厂签名。
