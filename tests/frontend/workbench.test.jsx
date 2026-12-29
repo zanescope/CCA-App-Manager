@@ -317,7 +317,7 @@ function StandaloneClientPage({ Page = LocalizationPage, ...props }) {
   const { actions, scan } = props;
   const prompt = actions.unverifiedVersionPrompt;
   return <>
-    <Page {...props} renderDialogs={false} />
+    <Page {...props} />
     <ProcessCloseSource prompt={actions.runningProcessPrompt}
       onConfirm={actions.confirmCloseAndContinue} onCancel={actions.dismissRunningProcessPrompt} />
     <UnverifiedVersionDialog prompt={prompt}

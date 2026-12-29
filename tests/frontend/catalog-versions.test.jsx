@@ -23,7 +23,7 @@ function Harness({ step = false, sidebar, progress }) {
     refreshAuditLogs: async () => {},
   });
   if (progress) return <>
-    {step && <LocalizationPage actions={{}} lifecycle={lifecycle} privacyMode={false} scan={lifecycle.scan} renderDialogs={false} />}
+    {step && <LocalizationPage actions={{}} lifecycle={lifecycle} privacyMode={false} scan={lifecycle.scan} />}
     <OperationProgressBar downloads={lifecycle.downloadTasks} />
   </>;
   if (sidebar) {
@@ -31,7 +31,7 @@ function Harness({ step = false, sidebar, progress }) {
       scan={lifecycle.scan} handleCodexPortableClone={vi.fn()} />;
   }
   return step
-    ? <LocalizationPage actions={{}} lifecycle={lifecycle} privacyMode={false} scan={lifecycle.scan} renderDialogs={false} />
+    ? <LocalizationPage actions={{}} lifecycle={lifecycle} privacyMode={false} scan={lifecycle.scan} />
     : <InstallerCatalogSection lifecycle={lifecycle} privacyMode={false} />;
 }
 

@@ -48,7 +48,7 @@ let root;
 function Harness({ client }) {
   workbench = useWorkbench();
   if (client) return <LocalizationPage selectedClient={client} actions={workbench.localization}
-    scan={workbench.lifecycle.scan} lifecycle={workbench.lifecycle} privacyMode={true} renderDialogs={false} />;
+    scan={workbench.lifecycle.scan} lifecycle={workbench.lifecycle} privacyMode={true} />;
   return <ClaudeTrackNotice scan={workbench.lifecycle.scan} actions={workbench.localization} />;
 }
 
