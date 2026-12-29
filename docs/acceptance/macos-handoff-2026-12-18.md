@@ -4,7 +4,7 @@
 
 **Claude 测试注意事项**　[Q21](macos-acceptance-2026-12-20.md#q21-本账户安装与连接器实测) 使用临时 HOME 和 CFFIXED_USER_HOME 启动原厂 Claude，仍触发了系统钥匙串弹窗。日用会话中不要用这种方式启动原厂客户端。若出现“找不到用于储存 Claude Key 的钥匙串”，取消并停止该项，不执行“还原为默认”。保留已有配置和登录状态。
 
-**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)、[调用链与中断恢复复验](#调用链与中断恢复复验)、[签名中断复验](#签名中断复验)的顺序复验。历史实测计数保持不变。
+**本轮待验**　先按[源码接收步骤](#取得本轮源码)准备环境，再按 [Phase 0 和 Phase 1 回归交接](#phase-0-和-phase-1-回归交接)、[Phase 2 和版本治理](#phase-21-版本治理交接)、[上轮审查修复](#phase-21-审查修复复验)、[Phase 3 语义适配与预探测](#phase-3-语义适配与预探测复验)、[Phase 3 审查追加验证](#phase-3-审查后追加验证)、[Phase 4 联合复验](#phase-4-联合复验)、[本次联合复核](#本次联合复核)、[调用链与中断恢复复验](#调用链与中断恢复复验)、[签名中断复验](#签名中断复验)、[并行审查后的场景](#并行审查后的场景)的顺序复验。历史实测计数保持不变。
 
 最新结果见 [Q30 三端清理与 SQLite 历史核验](macos-acceptance-2026-12-20.md#q30-三端清理与-sqlite-历史核验)。三端隔离清理、活动数据库和重新打开后的索引已复验。真实桌面重启与完整虚拟机恢复仍需补验。
 
@@ -106,12 +106,12 @@ node node_modules/vitest/vitest.mjs run --environment happy-dom --dir tests/fron
 
 ### 取得本轮源码
 
-本轮从 `46fd782` 继续。比对[签名中断复核](signature-verification-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。未推送。使用本地导出的 `CCA-App-Manager-signature-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-signature-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
+本轮从 `46fd782` 继续。比对[签名中断复核](signature-verification-2026-12-29.md)、[调用链复核](phase-0-4-recovery-review-2026-12-29.md)、[上轮联合复核](phase-0-4-cross-review-2026-12-29.md)与[Phase 4 验收](phase-4-joint-acceptance-2026-12-29.md)。未推送。使用本地导出的 `CCA-App-Manager-joint-signature-portal-review-macos-source.tar.gz` 和同目录的 `.sha256`。在独立目录校验摘要，执行 `gzip -dc CCA-App-Manager-joint-signature-portal-review-macos-source.tar.gz | git get-tar-commit-id` 记录归档内的完整提交号，再解包。保留 [Phase 3 验收记录](phase-3-acceptance-2026-12-28.md) 和 [AGY 复核记录](phase-3-agy-review-2026-12-28.md) 作对照。不要把旧候选的安装包、签名或校验值沿用到本轮。
 
 ```sh
-shasum -a 256 -c CCA-App-Manager-signature-review-macos-source.tar.gz.sha256
-tar -xzf CCA-App-Manager-signature-review-macos-source.tar.gz
-cd CCA-App-Manager-signature-review
+shasum -a 256 -c CCA-App-Manager-joint-signature-portal-review-macos-source.tar.gz.sha256
+tar -xzf CCA-App-Manager-joint-signature-portal-review-macos-source.tar.gz
+cd CCA-App-Manager-joint-signature-portal-review
 ```
 
 在独立源码目录准备现有构建工具和依赖。已有依赖时先执行以下只用样本的检查。使用原有构建配置，保留管理器版本号，不启用兼容数据发布。没有本轮可核实的源码或候选时，不把旧包截图记为新版本验证结果。
@@ -296,6 +296,30 @@ node --test scripts/test-error-copy.mjs
 1. 使用已知有效的三个应用副本，分别在空闲及常规构建同时运行时核对签名结果。完整性、应用标识、Team ID 和 Gatekeeper 都要通过。一次预检成功不能代替提交时的再次核对。
 2. 在隔离测试中分别模拟封印检查超时、签名详情读取中断、输出截断及资源不足。验证提示可重试，不误报未签名、不引导手动接纳、不创建或替换备份。核对真正缺件、错误 Team ID 和 Gatekeeper 明确拒绝仍按对应分支处理。
 3. 在独立测试虚拟机核对第二次验证中断时已有原件和备份不变，下次能重新探测。已有可信备份仍可执行原样还原，内容发生额外变化时不得覆盖。保留原有受限权限和零重签策略。非独立测试虚拟机严禁以临时 HOME 或 CFFIXED_USER_HOME 启动原厂 Claude.app。
+
+## 并行审查后的场景
+
+候选代码截止 `26be311`，归档另包含本轮验收记录。默认与定制配置各自通过两种 Mac 架构的全目标检查（含 WKWebView 测试代码）。[Windows 45 组回放](joint-signature-portal-review-2026-12-29-fixtures.json)与 Windows、WSL 的四轮门禁均通过。以上结果不计为 Mac 实机通过。
+
+分别用默认构建和本机已有的定制配置，核对[审查清单](joint-signature-portal-review-2026-12-29.md)中的跨平台行为。只用隔离夹具先运行以下测试。不要导入生产密钥或启动真实客户端。
+
+```sh
+npx tsc --noEmit --noUnusedLocals --noUnusedParameters
+cargo test --locked -p electron-state --lib -- entitlements_require profile_presence interrupted_store_registration
+cargo test --locked -p adapter-claude --lib -- reviewed_groups_can electron_renderer_imports bridge_must_belong
+cargo test --locked -p workbench --lib -- cold_scan_and_language_probe installer_probe_failures
+cargo test --locked -p connections --test switch -- last_profile_requires interrupted_desktop_retirement interrupted_library_delete
+```
+
+| 环境与操作 | 验收证据 |
+|---|---|
+| 普通账户只读检查两个 Applications 目录，分别选择同一产品的不同副本。重启管理器后做扫描、连接预览和后台预探测。 | 确认实际应用版本、安装位置、来源与当前副本。对比操作前后分析缓存、密钥、锁和审计。单纯读取不创建文件。区分用户已启用的独立自动恢复任务。 |
+| 对隔离应用副本检查签名、受限权限、存在或悬空的 `Contents/embedded.provisionprofile`。在受限客户端打开并关闭离线查词。 | 受限副本禁止重签。核对包的签名、归档、plist、备份都未变。查词弹窗限制焦点，关闭后回到原入口。支持原生词典的 Codex 只改变受管语言字段。 |
+| 定制构建的连接页检查 Antigravity 插件入口、隐私开关和四类连接的本机回环预览。 | 区分 macOS 用户级插件与 Windows 进程内门户。开关隐私后地址和清理路径保持遮蔽。大写 localhost 与默认端口能回读，跨源必须重新输入密钥。未经点击不得请求模型列表。 |
+| 仅在独立测试虚拟机用合成账户切回官方，分别测试删除非活动与最后一条档案、批量历史迁移中断和再次恢复。 | 保留后加的 OAuth、MCP 与 TOML。最后一条必须先切回官方。只清对应的休眠凭据，恢复不借用其他分组的密钥。核对批量迁移的数据库、日志和用户新写入的记录。 |
+| 通过实际主窗口核对管理器发布页。从另一个窗口发起相同请求，定制构建另用未配置或过期的候选页。 | 主窗口仅能打开当前渠道允许的地址。其他窗口及未核对来源拒绝。此步骤不安装、不发布、不写入兼容数据。 |
+
+交回的记录逐项注明实机架构、系统、构建配置、应用与包版本、入口、测试范围和结果。保留摘要与错误类别，去掉个人路径、会话内容、凭据和私有服务地址。
 
 ## 一、拿到真实样本后才能定下来的改动
 
