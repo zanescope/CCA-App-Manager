@@ -230,13 +230,7 @@ pub(super) fn portal_language(
                 adapter_antigravity::portal_patch::inspect_antigravity_portal_in_archive(live)?;
             return Ok(portal.then_some(localized));
         }
-        TargetApp::Codex => {
-            if adapter_codex::account_portal::needs_sidebar_stock_restore(live)? {
-                // v1 and v2 require the separate legacy stock verification path.
-                return Ok(None);
-            }
-            adapter_codex::account_portal::has_account_sidebar_in_parsed(live)?
-        }
+        TargetApp::Codex => adapter_codex::account_portal::has_account_sidebar_in_parsed(live)?,
         TargetApp::Claude => adapter_claude::portal_patch::inspect_claude_portal_in_archive(live)?,
     };
     if !installed {

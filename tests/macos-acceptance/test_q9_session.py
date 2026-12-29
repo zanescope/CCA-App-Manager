@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""macOS only. Every target is a disposable fixture, including config.toml."""
+"""In-memory package checks and isolated macOS session tests."""
 import contextlib
 import io
 import json
@@ -43,13 +43,13 @@ def marketplace(version, catalog_version):
 
 
 class PackageTests(unittest.TestCase):
-    def package(self, version, catalog_version, tamper=False):
-        manifest = {"version": "0.1.0", "author": {}, "prompts": [
+    def package(self, version, catalog_version, tamper=False, claude="0.1.0", ag="0.1.0"):
+        manifest = {"name": q.BASE, "version": claude, "author": {}, "prompts": [
             {"text": q.PORTAL + "&app=claude&action=switch_official"}]}
         files = {
             "Codex-sidebar.zip": archive(marketplace(version, catalog_version)),
             "Claude.mcpb": archive({"manifest.json": json.dumps(manifest), "server/index.cjs": ""}),
-            "Antigravity-App.zip": archive({"plugin.json": json.dumps({"name": q.BASE})}),
+            "Antigravity-App.zip": archive({"plugin.json": json.dumps({"name": q.BASE, "version": ag})}),
             "info.plist": "<plist><dict/></plist>",
             "document.wflow": "<plist><dict/></plist>",
         }
@@ -61,18 +61,24 @@ class PackageTests(unittest.TestCase):
             return q.builds(archive(files))
 
     def test_cache_matches_pinned_package_version(self):
-        for version in ("0.1.0", "0.1.8"):
-            with self.subTest(version=version):
-                parts = self.package(version, version)
-                self.assertEqual(len(parts["cache"]), 13)
-                self.assertTrue(all(path.startswith(q.SIDE + "/" + version + "/") for path in parts["cache"]))
+        version = json.loads((Path(__file__).resolve().parents[2] / "package.json").read_text("utf-8"))["version"]
+        parts = self.package(version, version)
+        self.assertEqual(len(parts["cache"]), 13)
+        self.assertTrue(all(path.startswith(q.SIDE + "/" + version + "/") for path in parts["cache"]))
 
     def test_inconsistent_packages_cannot_select_a_cache_directory(self):
+        with mock.patch.dict(q.PIN, {"Codex-sidebar.zip": ""}), self.assertRaisesRegex(q.Blocked, "MISSING_PACKAGE_PIN"):
+            q.builds(b"")
         with self.assertRaisesRegex(q.Blocked, "WRONG_PACKAGE"):
             self.package("0.1.0", "0.1.0", tamper=True)
-        for version, catalog in [("0.1.0", "0.1.8"), ("../other", "../other"), (None, None)]:
+        for version, catalog in [("0.1.0", "mismatch"), ("../other", "../other"), (None, None)]:
             with self.subTest(version=version), self.assertRaises(q.Blocked):
                 self.package(version, catalog)
+        for client in ("claude", "ag"):
+            with self.subTest(client=client), self.assertRaises(q.Blocked):
+                self.package("0.1.0", "0.1.0", **{client: "mismatch"})
+        with self.assertRaises(q.Blocked):
+            self.package("9.9.9", "9.9.9")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "uses renamex_np")

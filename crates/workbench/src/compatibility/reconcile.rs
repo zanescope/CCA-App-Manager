@@ -19,9 +19,6 @@ struct Client<'a> {
     version: Option<&'a str>,
     kind: &'a str,
     path: Option<&'a str>,
-    localized: bool,
-    backed: bool,
-    marked: bool,
 }
 
 fn clients(scan: &AllAppsScanReport) -> [Client<'_>; 3] {
@@ -34,9 +31,6 @@ fn clients(scan: &AllAppsScanReport) -> [Client<'_>; 3] {
             version: c.app_version.as_deref(),
             kind: &c.install_kind,
             path: c.asar_path.as_deref(),
-            localized: c.localized,
-            backed: c.has_backup,
-            marked: c.portal_installed,
         },
         Client {
             app: TargetApp::Claude,
@@ -46,18 +40,12 @@ fn clients(scan: &AllAppsScanReport) -> [Client<'_>; 3] {
                 .app_asar_path
                 .as_deref()
                 .or(l.frontend_asar_path.as_deref()),
-            localized: l.localized,
-            backed: l.has_backup,
-            marked: l.portal_installed,
         },
         Client {
             app: TargetApp::Antigravity,
             version: a.app_version.as_deref(),
             kind: &a.install_kind,
             path: a.asar_path.as_deref(),
-            localized: a.localized,
-            backed: a.has_backup,
-            marked: a.portal_installed,
         },
     ]
 }
@@ -466,8 +454,6 @@ impl RunState {
             Ok(None)
         };
         let expected = requested.as_ref().ok().and_then(Option::as_ref);
-        let legacy_codex = app == TargetApp::Codex
-            && adapter_codex::account_portal::needs_sidebar_stock_restore(&parsed)?;
         let (_, root_id) = tx_engine::canonical_install_root_id(&target.install_root)?;
         if status.instance_id.as_ref().is_some_and(|id| id != &root_id) {
             return Err(WorkbenchError::precondition("已切换安装副本，请重新扫描。"));
@@ -483,6 +469,25 @@ impl RunState {
         let plugin_enabled = enabled && policy.plugin && requested.is_ok();
         let verifier = coord.signature_verifier_for(&target.app);
         let baseline = coord.inspect_baseline(&target, verifier.as_ref())?;
+        // A marked copy needs a verified original even if its version and
+        // plugin policy are unchanged. Do this before deploying any helper.
+        if app == TargetApp::Codex && adapter_codex::account_portal::has_sidebar_layer(&parsed)? {
+            if baseline.state != InstallBaselineState::PatchedByCca {
+                status.defer(
+                    policy.localization && intent.has_language_on(version),
+                    policy.plugin && enabled,
+                    "侧栏缺少可核验的原版备份，已暂停自动恢复。",
+                );
+                if !policy.plugin {
+                    status.plugin = "blocked".into();
+                }
+                if !policy.localization {
+                    status.localization = "blocked".into();
+                }
+                return Ok(false);
+            }
+            adapter_codex::account_portal::probe_plugin(&target.primary_asar)?;
+        }
         let host = crate::coordinator::archive_guard::host_fingerprint(&target);
         let pack = policy
             .localization
@@ -588,11 +593,7 @@ impl RunState {
         // A 30 s discovery result can belong to an earlier build at the
         // same path. Use the headers and baseline examined in this pass.
         let live_portal = language::portal_language(coord, app, &target, &parsed, version)?;
-        let has_plugin = live_portal.is_some()
-            || (legacy_codex && client.marked)
-            || probe.is_some_and(|p| p.installed);
-        // Legacy marks describe what is installed, but cannot establish
-        // consent to replay a plugin or infer the user's original locale.
+        let has_plugin = live_portal.is_some() || probe.is_some_and(|p| p.installed);
         status.preferred_locale = intent
             .language
             .as_ref()
@@ -600,21 +601,17 @@ impl RunState {
             .or_else(|| intent.custom_snapshot.as_ref().map(|s| s.locale))
             .filter(|locale| locale.is_bundled());
 
-        let translated = if legacy_codex {
-            client.localized && client.backed
-        } else {
-            match baseline.state {
-                InstallBaselineState::PatchedByCca => live_portal.unwrap_or(true),
-                // A native Mac locale edit can leave the signed bundle unchanged.
-                InstallBaselineState::VerifiedOfficialBaseline
-                    if app == TargetApp::Codex && cfg!(target_os = "macos") =>
-                {
-                    coord
-                        .scan_backup_status(&target, verifier.as_ref())?
-                        .is_patched
-                }
-                _ => false,
+        let translated = match baseline.state {
+            InstallBaselineState::PatchedByCca => live_portal.unwrap_or(true),
+            // A native Mac locale edit can leave the signed bundle unchanged.
+            InstallBaselineState::VerifiedOfficialBaseline
+                if app == TargetApp::Codex && cfg!(target_os = "macos") =>
+            {
+                coord
+                    .scan_backup_status(&target, verifier.as_ref())?
+                    .is_patched
             }
+            _ => false,
         };
         status.match_kind = if policy.upgrade_manager || (!policy.localization && !policy.plugin) {
             "blocked"
@@ -654,7 +651,7 @@ impl RunState {
             status.message = Some("已安装的插件修订号较新，请先更新管理器及兼容规则。".into());
         } else if !policy.localization || (enabled && !policy.plugin) {
             status.message = Some(policy.blocked_message().into());
-        } else if enabled && probe.is_none() && !legacy_codex {
+        } else if enabled && probe.is_none() {
             status.message = Some("配置插件未通过预探测，已暂停插件安装。".into());
         } else if !projected.plugin_skipped.is_empty() {
             status.message = Some(format!(
@@ -667,8 +664,6 @@ impl RunState {
         status.probe_level = Some(
             if !policy.localization {
                 "blocked"
-            } else if legacy_codex && unsupported && host.is_ok() {
-                "legacy"
             } else if unsupported {
                 "unsupported"
             } else if pack.is_none() {
@@ -683,7 +678,7 @@ impl RunState {
             .to_owned(),
         );
         status.skipped_enhancements = (!skipped.is_empty()).then_some(skipped);
-        if unsupported && !legacy_codex {
+        if unsupported {
             status.localization =
                 if baseline.state == InstallBaselineState::UnverifiedVersionChange
                     && host.is_ok()
@@ -743,7 +738,7 @@ impl RunState {
         };
         let language = desired.filter(|l| {
             policy.localization
-                && (!unsupported || legacy_codex)
+                && !unsupported
                 && (newer(&l.version)
                     || needs_handoff(&l.version, translated)
                     || (intent.custom_language.is_none()
@@ -756,52 +751,14 @@ impl RunState {
                                 source == crate::pack_updates::SIGNED_CHANNEL
                             })))
         });
-        // A marker alone never authorizes migration. In particular, do not
-        // turn probe failures on arbitrary builds into automatic installations.
-        let legacy_rebuild = if legacy_codex {
-            let authorized = enabled
-                && client.marked
-                && policy.plugin
-                && intent.plugin.as_ref().is_some_and(|p| {
-                    compare_dotted_versions(version, &p.version).is_some_and(|o| !o.is_lt())
-                });
-            let Some(RecoveryPlugin::Codex(assets, sidebar)) = expected.filter(|_| authorized)
-            else {
-                if language.is_some() {
-                    status.defer(true, false, "旧版侧栏尚未获准升级，已保留原有汉化选择。");
-                } else if status.plugin == "damaged" {
-                    status.explain("检测到旧版侧栏，请先核对备份和插件授权。");
-                }
-                return Ok(false);
-            };
-            // A plugin-only copy need not opt into language recovery. If
-            // there is a language layer, rebuilding from stock must either
-            // reproduce the user's choice with permission or leave it intact.
-            let saved = intent.has_language_on(version);
-            if (!policy.localization && (client.localized || saved))
-                || (client.localized && !saved && language.is_none())
-                || (intent.custom_language.as_deref() == Some(version) && snapshot.is_none())
-            {
-                status.defer(
-                    false,
-                    true,
-                    "已保留原有汉化，旧版侧栏升级需先确认该版本的语言选择。",
-                );
-                return Ok(false);
-            }
-            Some((*assets, sidebar.as_ref()))
-        } else {
-            None
-        };
-        let plugin = legacy_rebuild.is_some()
-            || (enabled
-                && policy.plugin
-                && probe.is_some()
-                && intent.plugin.as_ref().is_some_and(|p| {
-                    newer(&p.version)
-                        || needs_handoff(&p.version, has_plugin)
-                        || (p.version == version && has_plugin && status.plugin == "outdated")
-                }));
+        let plugin = enabled
+            && policy.plugin
+            && probe.is_some()
+            && intent.plugin.as_ref().is_some_and(|p| {
+                newer(&p.version)
+                    || needs_handoff(&p.version, has_plugin)
+                    || (p.version == version && has_plugin && status.plugin == "outdated")
+            });
         if language.is_none() && !plugin {
             return Ok(false);
         }
@@ -850,24 +807,9 @@ impl RunState {
             return Ok(false);
         }
 
-        if let Some((assets, policy)) = legacy_rebuild {
-            if coord
-                .review_legacy_codex_recovery(&target, version, policy, assets)
-                .is_err()
-            {
-                status.defer(
-                    language.is_some(),
-                    true,
-                    "旧版侧栏缺少可核验的原版备份或适配入口，已暂停自动升级。",
-                );
-                return Ok(false);
-            }
-        }
         let verifier = coord.signature_verifier_for(&target.app);
         let baseline = coord.inspect_baseline(&target, verifier.as_ref())?;
-        if policy::unprefixed(&baseline.app_version) != version
-            || !trusted_for_recovery(&baseline)
-            || (legacy_codex && baseline.state != InstallBaselineState::PatchedByCca)
+        if policy::unprefixed(&baseline.app_version) != version || !trusted_for_recovery(&baseline)
         {
             status.defer(
                 language.is_some(),
@@ -913,10 +855,6 @@ impl RunState {
             } else {
                 None
             };
-            if legacy_codex && prepared.is_none() {
-                status.defer(true, true, "旧版侧栏的新插件尚未就绪，已保留原有功能选择。");
-                return Ok(false);
-            }
             let feature = if intent.custom_language.is_some() || plugin {
                 recovery::Feature::Composition {
                     intent: Box::new(intent.clone()),
@@ -982,10 +920,6 @@ impl RunState {
                     // pending WAL, recovery failure or cancellation must not
                     // trigger another mutation after an uncertain commit.
                     if !plugin
-                        // A standalone legacy rebuild uses saved_language.
-                        // Without an exact choice it would erase a live
-                        // translation if the combined language plan failed.
-                        || (legacy_codex && client.localized && !intent.has_language_on(version))
                         || error.code != ErrorCode::PreconditionFailed
                         || preferences::read::<Intent>(&history)? != intent
                         || !coord.discover_pending(&target.install_root)?.is_empty()
@@ -1008,11 +942,7 @@ impl RunState {
             }
         }
         if let Some(choice) = intent.plugin.as_ref().filter(|_| standalone) {
-            let feature = if legacy_codex {
-                recovery::Feature::LegacySidebar(Box::new(intent.clone()))
-            } else {
-                recovery::Feature::Plugin(choice.clone())
-            };
+            let feature = recovery::Feature::Plugin(choice.clone());
             match recovery::apply_reviewed(
                 &history,
                 version,
@@ -1075,15 +1005,14 @@ pub(super) fn combined_localization(
     let backups = coord.shared_state.backups_dir_for(&dir);
     Ok(match app {
         TargetApp::Codex => {
-            adapter_codex::account_portal::installed_sidebar_info(&target.primary_asar, None)
+            adapter_codex::account_portal::installed_sidebar_info(&target.primary_asar)
                 .ok()
                 .flatten()
-                .filter(|info| !info.requires_stock_restore)
                 .is_some_and(|info| {
                     coord.has_coexisting_codex_localization(
                         &backups,
                         target,
-                        info.main_chunk.as_deref(),
+                        Some(info.main_chunk.as_str()),
                     )
                 })
         }

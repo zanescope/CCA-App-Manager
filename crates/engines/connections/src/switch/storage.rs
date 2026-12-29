@@ -115,10 +115,10 @@ impl Scope {
             return Ok(Active::default());
         };
         let active: Active = decode(&bytes)?;
-        match active.format {
-            Format::V1 => (),
-            Format::CodexLiveV4 if self.client == Client::Codex => (),
-            Format::DesktopOfficialV3
+        match active.kind {
+            SwitchKind::Standard => (),
+            SwitchKind::CodexLive if self.client == Client::Codex => (),
+            SwitchKind::DesktopOfficial
                 if self.client == Client::ClaudeDesktop
                     && active.slot == Slot::Official
                     && active.provider.is_some() => {}
@@ -139,17 +139,15 @@ impl Scope {
         vault: &dyn CredentialVault,
         active: &Active,
     ) -> Result<Option<profiles::DormantGateway>> {
-        if active.format != Format::DesktopOfficialV3 {
-            // V1 made no claim about the dormant token; force the selected key
+        if active.kind != SwitchKind::DesktopOfficial {
+            // A standard cursor does not bind a dormant token. Use the selected key
             // when a confirmed activation overwrites a structurally owned gateway.
             return Ok(None);
         }
         let id = active.provider.as_deref().ok_or(Error::Invalid)?;
         Ok(Some(self.secret(vault, id, "dormant-gateway")?))
     }
-    /// Older saves could publish DesktopOfficialV3 even when the separate
-    /// seal was never stored. Only a fresh, explicit save may replace it.
-    /// The preview and ordinary switch paths still require the original seal.
+    /// Only an explicit save can replace a missing seal after exact host validation.
     pub fn dormant_proof_for_save(
         &self,
         vault: &dyn CredentialVault,
@@ -158,15 +156,14 @@ impl Scope {
         live: &ProfileFiles,
         entry: Option<&[u8]>,
     ) -> Result<Option<profiles::DormantGateway>> {
-        if active.format != Format::DesktopOfficialV3 {
+        if active.kind != SwitchKind::DesktopOfficial {
             return Ok(None);
         }
         let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
         if let Some(bytes) = vault.get(&self.key(revision, "dormant-gateway")?)? {
             return Ok(Some(decode(bytes.as_slice())?));
         }
-        // An unreadable or malformed seal is not evidence of an old failed
-        // put. For a missing seal require the entire prior host snapshot,
+        // A missing seal requires the entire prior host snapshot,
         // including native selectors, the exact saved key and model choices.
         let saved = saved.ok_or(Error::Conflict)?;
         if self.client != Client::ClaudeDesktop
@@ -590,7 +587,7 @@ impl Intent {
     pub(super) fn codex_key_only(&self, saved: &Saved) -> bool {
         if self.target.slot != Slot::Provider
             || self.migrate_history
-            || self.target.format != Format::V1
+            || self.target.kind != SwitchKind::Standard
             || self.target.staged_provider.is_some()
             || self.dormant_gateway.is_some()
             || self.displaced_gateway.is_some()
@@ -829,7 +826,7 @@ impl Materialize<'_> {
                 unlink(&path)?;
             }
         }
-        if intent.target.format == Format::DesktopOfficialV3 {
+        if intent.target.kind == SwitchKind::DesktopOfficial {
             let proof = intent.dormant_gateway.as_ref().ok_or(Error::Invalid)?;
             let id = intent.target.provider.as_deref().ok_or(Error::Invalid)?;
             if scope.client != Client::ClaudeDesktop

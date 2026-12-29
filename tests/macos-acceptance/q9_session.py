@@ -29,12 +29,13 @@ SCHEME, FLAVOR_ID, PORTAL_ID = parts.groups()
 BASE = "cca-portal-" + hashlib.sha256((FLAVOR_ID + "\0" + PORTAL_ID).encode()).hexdigest()[:24]
 SIDE = BASE + "-sidebar"
 QNAME = "cca-r58-q9"
-# Defaults identify the original acceptance samples. For a new export supply
-# the independently reviewed SHA-256 of each package via CCA_MAC_Q9_*_SHA256.
+PACKAGE_VERSION = "0.1.0"
+# Only accept independently verified export digests. Never derive a pin from
+# the same archive that is about to be used for the session.
 PIN = {
-    "Codex-sidebar.zip": os.getenv("CCA_MAC_Q9_CODEX_SHA256", "3f83fb6beb3224bc38a49dc7bdcd8c10a7af7e34fa7a7386a77ac6c8e19cc791"),
-    "Claude.mcpb": os.getenv("CCA_MAC_Q9_CLAUDE_SHA256", "02da3f275f4564b986e9e93da34bd9330a8b1969fa01dbb04aec8daa9f727d5d"),
-    "Antigravity-App.zip": os.getenv("CCA_MAC_Q9_ANTIGRAVITY_SHA256", "b19b6513f7525b9dc4c567f6ac5b82f24403b3a2a28d32d29713179136a480ae"),
+    "Codex-sidebar.zip": os.getenv("CCA_MAC_Q9_CODEX_SHA256", "").lower(),
+    "Claude.mcpb": os.getenv("CCA_MAC_Q9_CLAUDE_SHA256", "").lower(),
+    "Antigravity-App.zip": os.getenv("CCA_MAC_Q9_ANTIGRAVITY_SHA256", "").lower(),
     "info.plist": "e5a4b597ca602262668a0c012dc6c085c2fb0ddeca8a9c0ae1f7908f76046d85",
     "document.wflow": "6cb15a419187ea58fa16aa1312bc835c9908527467fdb4f2d5b43b05bfeeebb2",
 }
@@ -141,20 +142,19 @@ def gateway(original):
 
 
 def codex_cache_version(market):
-    # The enclosing archive has already passed the digest check. Its cache
-    # identity follows the shipped plugin, even when testing a historical ZIP.
+    # The enclosing archive has already passed the digest check.
     prefix = "plugins/" + SIDE + "/"
     manifest = json.loads(market[prefix + ".codex-plugin/plugin.json"])
     catalog = json.loads(market[prefix + "server/catalog.json"])
     version = manifest.get("version")
-    require(isinstance(version, str) and len(version) < 40 and
-            re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) and
+    require(version == PACKAGE_VERSION and
             manifest.get("name") == catalog.get("name") == SIDE and
             catalog.get("version") == version, "WRONG_PACKAGE")
     return version
 
 
 def builds(folder):
+    require(all(re.fullmatch(r"[0-9a-f]{64}", value) for value in PIN.values()), "MISSING_PACKAGE_PIN")
     if isinstance(folder, bytes):
         with zipfile.ZipFile(io.BytesIO(folder)) as z:
             b = {k: z.read(k) for k in PIN}
@@ -168,7 +168,10 @@ def builds(folder):
               for k, v in market.items() if k.startswith(prefix)}
     cl = unpack(b["Claude.mcpb"])
     ag = unpack(b["Antigravity-App.zip"])
-    require(len(cached) == 13 and json.loads(ag["plugin.json"])["name"] == BASE)
+    require(len(cached) == 13)
+    for data in (cl["manifest.json"], ag["plugin.json"]):
+        manifest = json.loads(data)
+        require(manifest.get("name") == BASE and manifest.get("version") == PACKAGE_VERSION, "WRONG_PACKAGE")
     parts = {"market": market, "cache": cached, "claude": {"": gateway(cl)}, "ag": ag}
     for host in ("codex", "claude"):
         url = PORTAL + "&app=" + host + "&action=switch_official"

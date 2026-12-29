@@ -53,7 +53,7 @@ impl DesktopReferences {
             .filter(|bytes| matches(bytes))
             .map(tx_engine::sha256_hex);
         let mut live = None;
-        if active.format == Format::DesktopOfficialV3 {
+        if active.kind == SwitchKind::DesktopOfficial {
             let current = scope.read_profiles()?;
             if current[DESKTOP_GATEWAY].as_deref().is_some_and(matches) {
                 let proof = scope
@@ -112,7 +112,7 @@ impl DesktopReferences {
             changed = true;
         }
         if let Some(removal) = &self.live {
-            if active.format != Format::DesktopOfficialV3 {
+            if active.kind != SwitchKind::DesktopOfficial {
                 return Err(Error::Conflict);
             }
             let files = scope.read_profiles()?;

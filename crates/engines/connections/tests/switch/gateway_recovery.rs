@@ -201,7 +201,7 @@ fn native_projection_restores_a_hot_switched_protected_route_without_changing_us
 }
 
 #[test]
-fn missing_v3_dormant_proof_is_replaced_only_by_an_explicit_exact_save() {
+fn missing_dormant_proof_is_replaced_only_by_an_explicit_exact_save() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
     let client = Client::ClaudeDesktop;
@@ -215,7 +215,7 @@ fn missing_v3_dormant_proof_is_replaced_only_by_an_explicit_exact_save() {
     engine.save_provider(&f.home, client, &p, KEY).unwrap();
     let cursor = claude_state(&f).join("current.json");
     let first = fs::read(&cursor).unwrap();
-    assert_eq!(json_file(&cursor)["format"], "DesktopOfficialV3");
+    assert_eq!(json_file(&cursor)["kind"], "desktop-official");
     let proof = f
         .vault
         .0
@@ -309,7 +309,7 @@ fn gateway_user_catalog_needs_no_receipt_and_survives_key_changes_projection_and
     fs::write(&path, &raw).unwrap();
 
     // No authority to delete user data can be inferred from an unrelated file.
-    fs::write(&journal, br#"{"version":2,"profile":"foreign"}"#).unwrap();
+    fs::write(&journal, br#"{"version":1,"profile":"foreign"}"#).unwrap();
     assert!(engine.portal_key_target(&f.home, client).is_err());
     assert!(engine
         .project_protected_gateway(&f.home, Slot::Provider)
@@ -352,12 +352,6 @@ fn gateway_user_catalog_needs_no_receipt_and_survives_key_changes_projection_and
 
 #[test]
 fn startup_models_recover_only_with_a_matching_receipt_without_preview_writes() {
-    for version in [1, 2] {
-        check_startup_receipt(version);
-    }
-}
-
-fn check_startup_receipt(version: u8) {
     for (key_change, host_selected) in [(false, false), (true, false), (false, true), (true, true)]
     {
         let tmp = tempfile::tempdir().unwrap();
@@ -382,11 +376,11 @@ fn check_startup_receipt(version: u8) {
         canonical.sort_all_objects();
         let hash = |value: &Value| tx_engine::sha256_hex(&serde_json::to_vec(value).unwrap());
         let mut proof = json!({
-            "version":version,"previous":previous,
+            "version":1,"previous":previous,
             "profile":hash(&json!(path.to_str().unwrap())),
             "installed":hash(&Value::String(serde_json::to_string(&canonical).unwrap()))
         });
-        if host_selected {
+        {
             proof["binding"] = hash(&json!([
                 proof["profile"],
                 previous["defaultModelId"],
@@ -402,7 +396,9 @@ fn check_startup_receipt(version: u8) {
             }
         };
         for (field, foreign) in [
-            ("version", json!(3)),
+            ("version", json!(99)),
+            ("binding", json!(null)),
+            ("binding", json!("wrong")),
             ("profile", json!("different")),
             ("installed", json!("different")),
             ("previous", json!({"defaultModelId":"other"})),
@@ -476,7 +472,7 @@ fn claude_state(f: &Fixture) -> PathBuf {
 }
 
 #[test]
-fn dormant_save_and_migration_verify_vault_before_touching_the_host() {
+fn dormant_save_and_sync_verify_vault_before_touching_the_host() {
     for role in ["-dormant-gateway", "-slot", "-intent", "lost-proof"] {
         let tmp = tempfile::tempdir().unwrap();
         let f = Fixture::at(tmp.path());
@@ -510,9 +506,9 @@ fn dormant_save_and_migration_verify_vault_before_touching_the_host() {
             .save_provider(&f.home, client, &profile(), KEY)
             .unwrap();
         let cursor = dir.join("current.json");
-        let mut legacy = json_file(&cursor);
-        legacy["format"] = "V1".into();
-        fs::write(&cursor, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut unsynced = json_file(&cursor);
+        unsynced["kind"] = "standard".into();
+        fs::write(&cursor, serde_json::to_vec(&unsynced).unwrap()).unwrap();
         fs::remove_file(f.home.join(DESKTOP_GATEWAY)).unwrap();
         fs::remove_file(f.home.join("configLibrary/_meta.json")).unwrap();
         assert!(
@@ -521,7 +517,7 @@ fn dormant_save_and_migration_verify_vault_before_touching_the_host() {
                 .is_err(),
             "{role}"
         );
-        assert_eq!(json_file(&cursor), legacy);
+        assert_eq!(json_file(&cursor), unsynced);
         assert!(!f.home.join(DESKTOP_GATEWAY).exists() && !failure.marker.exists());
         assert!(f
             .engine()

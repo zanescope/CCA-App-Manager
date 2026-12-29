@@ -4,7 +4,7 @@
 use super::{composition::ClientDriver, mutation::InstallMutation, *};
 use adapter_codex::account_portal::{
     inspect_sidebar_layout, installed_sidebar_info, plan_on_view, sidebar_webview_sha256,
-    stock_sidebar_build, strip_codex_portal_inline_sentinels, strip_codex_portal_preload_sentinels,
+    strip_codex_portal_inline_sentinels, strip_codex_portal_preload_sentinels,
     verified_plan_version, AccountSidebarAssets, AccountSidebarPolicy, SidebarError,
     CODEX_SIDEBAR_OWNED_ENTRIES, CODEX_SIDEBAR_PRELOAD_ENTRY,
 };
@@ -34,8 +34,6 @@ struct SidebarReview {
     preview: CodexAccountSidebarPreview,
     expected: BTreeMap<String, Option<String>>,
     webview: Option<String>,
-    // Authenticated backup paths for a legacy copy, never the live inputs.
-    legacy_stock: Option<(PathBuf, PathBuf)>,
 }
 
 impl From<SidebarError> for WorkbenchError {
@@ -63,7 +61,7 @@ fn require_policy(
 impl OperationCoordinator {
     /// Shared by explicit sidebar changes, localization and automatic
     /// composition. Authentication of the live PE has already succeeded.
-    pub(super) fn verify_legacy_codex_input(
+    pub(super) fn verify_codex_sidebar_input(
         &self,
         session: &mutation::GuardedMutationSession<'_>,
         verifier: &dyn SignatureVerifier,
@@ -78,8 +76,7 @@ impl OperationCoordinator {
             &primary.original_sha,
             &source.original_sha,
             webview.as_deref(),
-        )?
-        .ok_or(SidebarError::UnsupportedBuild)?;
+        )?;
         let scratch = electron_state::PatchScratch::planning(lock)?;
         let manifest =
             electron_state::verify_backup_compatible_for_restore(lock, &session.target, verifier)?;
@@ -88,14 +85,14 @@ impl OperationCoordinator {
             || source.path == launcher
             || manifest.root_id != lock.root_id()
             || read_embedded_asar_hash_file(&source.path, "app.asar")? != stock.header_sha256()
-            || adapter_codex::account_portal::has_account_sidebar_in_parsed(&stock)?
+            || adapter_codex::account_portal::has_sidebar_layer(&stock)?
         {
             return Err(SidebarError::UnsupportedBuild.into());
         }
         stock.verify_integrity()?;
         // The archive pipeline copies the live launcher to retain its
         // identity. Prove that restoring just its ASAR slot yields the
-        // exact original PE, so no legacy launcher edit can survive.
+        // exact original PE, so no other launcher edit can survive.
         let normalized = scratch.path().join("verified-stock-launcher");
         if tx_engine::copy_synced_with_hash(launcher, &normalized)? != source.live_sha {
             return Err(SidebarError::InvalidLayout.into());
@@ -273,18 +270,15 @@ impl OperationCoordinator {
             return Err(SidebarError::InvalidLayout.into());
         }
         let (root_id, state) = self.shared_state.install_dir_for(&target.install_root)?;
-        let installed = installed_sidebar_info(&target.primary_asar, webview.as_deref())?;
-        let legacy = installed
-            .as_ref()
-            .is_some_and(|info| info.requires_stock_restore);
-        // Old markers have no reversible injection boundaries. Authenticate
-        // both backed-up roles before even offering an upgrade or removal.
+        let installed = installed_sidebar_info(&target.primary_asar)?;
         let mut basis = None;
-        let mut legacy_stock = None;
-        let version = if legacy {
+        let version = if adapter_codex::account_portal::has_sidebar_layer(&parsed)? {
+            if installed.is_none() && action == CodexAccountSidebarAction::Remove {
+                return Err(SidebarError::InvalidLayout.into());
+            }
             let backups = self.shared_state.backups_dir_for(&state);
             let manifest = load_active_backup(&backups)?
-                .ok_or_else(|| WorkbenchError::precondition("旧版侧栏缺少可核验的原版备份。"))?;
+                .ok_or_else(|| WorkbenchError::precondition("侧栏缺少可核验的原版备份。"))?;
             if manifest.archived
                 || manifest.app != "codex"
                 || manifest.root_id != root_id
@@ -309,18 +303,7 @@ impl OperationCoordinator {
                 &original_exe.original_sha256,
                 webview.as_deref(),
             )?
-            .ok_or(SidebarError::UnsupportedBuild)?;
-            let stored = |file: &str| {
-                electron_state::baseline::backup_stored_file_path(
-                    &backups,
-                    &manifest.backup_id,
-                    file,
-                )
-            };
-            legacy_stock = Some((
-                stored(&stock.stored_filename),
-                stored(&original_exe.stored_filename),
-            ));
+            .unwrap_or(inspect_sidebar_layout(&target.primary_asar)?.version);
             basis = Some((
                 manifest.backup_id.clone(),
                 stock.original_sha256.clone(),
@@ -331,8 +314,7 @@ impl OperationCoordinator {
             match action {
                 CodexAccountSidebarAction::Install => {
                     let layout = inspect_sidebar_layout(&target.primary_asar)?;
-                    stock_sidebar_build(&archive, &exe, webview.as_deref())
-                        .map(|build| build.version.to_owned())
+                    verified_plan_version(&target.primary_asar, &archive, &exe, webview.as_deref())?
                         .unwrap_or(layout.version)
                 }
                 CodexAccountSidebarAction::Remove => {
@@ -369,42 +351,7 @@ impl OperationCoordinator {
             },
             expected,
             webview,
-            legacy_stock,
         })
-    }
-
-    /// The ordinary plugin probe deliberately rejects old hooks. Before an
-    /// authorized recovery can deploy a helper, use the same read-only review
-    /// as a manual upgrade and verify the new plan against the original roles.
-    /// ClientDriver repeats the identity and PE checks under the install lock.
-    pub(crate) fn review_legacy_codex_recovery(
-        &self,
-        target: &InstallTargetFiles,
-        version: &str,
-        policy: &AccountSidebarPolicy,
-        assets: AccountSidebarAssets<'_>,
-    ) -> Result<(), WorkbenchError> {
-        self.check_plugin_target("codex", &target.primary_asar)?;
-        let review =
-            self.review_account_sidebar(target, CodexAccountSidebarAction::Install, Some(policy))?;
-        let (archive, launcher) = review.legacy_stock.ok_or(SidebarError::UnsupportedBuild)?;
-        let stock = open_header(&archive)?;
-        if installer::compare_dotted_versions(version, &review.preview.version)
-            != Some(std::cmp::Ordering::Equal)
-            || read_embedded_asar_hash_file(&launcher, "app.asar")? != stock.header_sha256()
-            || adapter_codex::account_portal::has_account_sidebar_in_parsed(&stock)?
-        {
-            return Err(SidebarError::UnsupportedBuild.into());
-        }
-        stock.verify_integrity()?;
-        plan_on_view(
-            &stock,
-            policy,
-            assets,
-            Some(review.preview.version),
-            target.exe_path.as_deref(),
-        )?;
-        Ok(())
     }
 
     pub fn preview_codex_account_sidebar(
@@ -472,20 +419,13 @@ impl OperationCoordinator {
             &source.original_sha,
             review.webview.as_deref(),
         )?;
-        if review.legacy_stock.is_some() && original.as_ref() != Some(&review.preview.version) {
-            return Err(SidebarError::UnsupportedBuild.into());
-        }
         let language = driver.saved_language(self, &sink)?;
-        if language.is_none()
-            && review.legacy_stock.is_none()
-            && driver.primary.path != session.target.primary_asar
-        {
-            let marker =
-                installed_sidebar_info(&session.target.primary_asar, review.webview.as_deref())?;
+        if language.is_none() && driver.primary.path != session.target.primary_asar {
+            let marker = installed_sidebar_info(&session.target.primary_asar)?;
             if self.has_coexisting_codex_localization(
                 &lock.backups_dir(),
                 &session.target,
-                marker.as_ref().and_then(|info| info.main_chunk.as_deref()),
+                marker.as_ref().map(|info| info.main_chunk.as_str()),
             ) {
                 return Err(crate::compatibility::missing_pack());
             }
@@ -581,13 +521,6 @@ mod tests {
     use super::*;
     use asar_core::fixture::{build_synthetic_electron_exe, AsarFixtureBuilder};
 
-    fn setup(
-        executable: &str,
-        legacy: bool,
-    ) -> (tempfile::TempDir, OperationCoordinator, InstallTargetFiles) {
-        setup_with_marker(executable, legacy.then_some(r#"{"schemaVersion":1}"#))
-    }
-
     fn setup_with_marker(
         executable: &str,
         marker: Option<&str>,
@@ -602,9 +535,9 @@ mod tests {
         fs::create_dir_all(&state).unwrap();
         let mut fixture = AsarFixtureBuilder::new();
         fixture
-            .add_text("package.json", r#"{"version":"26.1209.41427"}"#)
+            .add_text("package.json", r#"{"version":"26.1218.42203"}"#)
             .add_text(
-                ".vite/build/main.js",
+                ".vite/build/main-3.js",
                 r#"this.appServerConnectionRegistry.addConnection("local",R);"#,
             )
             .add_text(".vite/build/preload.js", "module.exports={};");
@@ -653,7 +586,7 @@ mod tests {
 
     #[test]
     fn accepts_registered_codex_gui_but_never_a_wrapped_or_sibling_launcher() {
-        let (_root, coord, mut target) = setup("Codex.exe", false);
+        let (_root, coord, mut target) = setup_with_marker("Codex.exe", None);
         assert_eq!(
             coord.check_sidebar_target(&target).unwrap(),
             target.exe_path.as_deref().unwrap()
@@ -666,7 +599,70 @@ mod tests {
     }
 
     #[test]
-    fn legacy_marker_never_enters_a_stock_view_without_a_verified_backup() {
+    fn current_sidebar_updates_from_verified_stock_and_restores_both_roles() {
+        struct Stopped;
+        impl ProcessProbe for Stopped {
+            fn list_active_process_names(&self) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+        use CodexAccountSidebarAction::{Install, Remove};
+        let (_root, coord, target) = setup_with_marker("Codex.exe", None);
+        let archive = &target.primary_asar;
+        let launcher = target.exe_path.as_ref().unwrap();
+        let stock = (fs::read(archive).unwrap(), fs::read(launcher).unwrap());
+        let policy = AccountSidebarPolicy::fixture(45231).unwrap();
+        let first = AccountSidebarAssets {
+            main: b"module.exports={install(){}};",
+            preload: include_bytes!("../../../adapters/codex/src/account_portal/preload.js"),
+            route_switch: None,
+        };
+        let next = AccountSidebarAssets {
+            main: b"module.exports={install(){return true;}};",
+            ..first
+        };
+        let install = |assets| {
+            let preview = coord
+                .preview_codex_account_sidebar(archive, Install, Some(&policy))
+                .unwrap();
+            coord
+                .apply_codex_account_sidebar(
+                    archive,
+                    Install,
+                    &preview.confirmation,
+                    Some((&policy, assets)),
+                    &Stopped,
+                )
+                .unwrap();
+            assert!(
+                adapter_codex::account_portal::probe_plugin_for_policy(archive, assets, &policy)
+                    .unwrap()
+                    .installed
+            );
+            assert_eq!(
+                read_embedded_asar_hash_file(launcher, "app.asar").unwrap(),
+                open_header(archive).unwrap().header_sha256()
+            );
+        };
+        install(first);
+        let installed = fs::read(archive).unwrap();
+        install(next);
+        let updated = fs::read(archive).unwrap();
+        assert!(updated != installed);
+        install(next);
+        assert!(fs::read(archive).unwrap() == updated);
+        let review = coord
+            .preview_codex_account_sidebar(archive, Remove, None)
+            .unwrap();
+        coord
+            .apply_codex_account_sidebar(archive, Remove, &review.confirmation, None, &Stopped)
+            .unwrap();
+        assert!(fs::read(archive).unwrap() == stock.0);
+        assert!(fs::read(launcher).unwrap() == stock.1);
+    }
+
+    #[test]
+    fn marked_archive_never_enters_a_stock_view_without_a_verified_backup() {
         struct Offline;
         impl ProcessProbe for Offline {
             fn list_active_process_names(&self) -> Result<Vec<String>, String> {
@@ -682,24 +678,29 @@ mod tests {
                 electron_state::CodeSignatureStatus::UnsignedOrUnverified
             }
         }
-        for legacy in [false, true] {
-            let (_root, coord, target) = setup("ChatGPT.exe", legacy);
+        for marked in [false, true] {
+            let (_root, coord, target) = setup_with_marker(
+                "ChatGPT.exe",
+                marked.then_some(include_str!(
+                    "../../../../tests/fixtures/disk-v1/marker.json"
+                )),
+            );
             let original = fs::read(&target.primary_asar).unwrap();
             let session = coord
                 .begin_mutation(
                     &target,
                     InstallMutation::Localize(TargetApp::Codex),
-                    "verify-legacy-stock",
+                    "verify-sidebar-stock",
                     [],
                     &Offline,
                     &Offline,
                 )
                 .unwrap();
             let result = ClientDriver::open(&coord, &session, &Offline);
-            if legacy {
+            if marked {
                 assert!(
                     result.is_err(),
-                    "legacy input cannot become a new local baseline"
+                    "marked input cannot become a new local baseline"
                 );
             } else {
                 assert!(result.is_ok(), "unmarked portable archives remain eligible");
@@ -712,10 +713,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_marker_cannot_authorize_repatch_on_live_or_on_an_unbound_backup() {
-        let (_root, coord, target) = setup("ChatGPT.exe", true);
+    fn current_marker_cannot_authorize_repatch_on_live_or_on_an_unbound_backup() {
+        let (_root, coord, target) = setup_with_marker(
+            "ChatGPT.exe",
+            Some(include_str!(
+                "../../../../tests/fixtures/disk-v1/marker.json"
+            )),
+        );
         assert_eq!(
-            installed_sidebar_info(&target.primary_asar, None)
+            installed_sidebar_info(&target.primary_asar)
                 .unwrap()
                 .unwrap()
                 .schema_version,
@@ -782,7 +788,7 @@ mod tests {
                 .is_none());
         }
         let (_root, coord, target) = setup_with_marker("ChatGPT.exe", Some(INCOMPLETE));
-        assert!(installed_sidebar_info(&target.primary_asar, None).is_err());
+        assert!(installed_sidebar_info(&target.primary_asar).is_err());
         let before = asar_core::file_sha256_hex(&target.primary_asar).unwrap();
         let policy = AccountSidebarPolicy::fixture(45231).unwrap();
         for action in [

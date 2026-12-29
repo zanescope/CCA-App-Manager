@@ -116,20 +116,26 @@ fn locked_source() -> Value {
 }
 
 #[test]
-fn current_and_legacy_flavors_project_the_same_canonical_policy() {
+fn compiled_flavor_preserves_identity_and_requires_the_current_schema() {
     let mut source = locked_source();
     source["flavorId"] = json!("Fixture_Case");
-    let public = |s: &Value| compile(Some(&serde_json::to_vec(s).unwrap())).unwrap();
-    let v1 = public(&source);
-    assert_eq!(v1.schema_version, 1);
-    assert_eq!(v1.flavor_id, "Fixture_Case");
+    let render = |s: &Value| compile(Some(&serde_json::to_vec(s).unwrap()));
+    let projected = render(&source).unwrap();
+    assert_eq!(projected.schema_version, 1);
+    assert_eq!(projected.flavor_id, "Fixture_Case");
     assert_eq!(compile(None).unwrap().schema_version, 1);
-    source["schemaVersion"] = json!(2);
-    assert_eq!(public(&source), v1);
+    for invalid in [
+        json!(0),
+        json!(projected.schema_version + 1),
+        json!(null),
+        json!("1"),
+    ] {
+        let mut bad = source.clone();
+        bad["schemaVersion"] = invalid;
+        assert!(render(&bad).is_err());
+    }
     source["alwaysAllowOfficialSubscription"] = json!(false);
-    assert!(compile(Some(&serde_json::to_vec(&source).unwrap())).is_err());
-    let repeated = br#"{"schemaVersion":2,"flavorId":"f","allowCustomEndpoints":false,"allowCustomEndpoints":true,"alwaysAllowOfficialSubscription":true}"#;
-    assert!(compile(Some(repeated)).is_err());
+    assert!(render(&source).is_err());
 }
 
 #[test]

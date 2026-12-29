@@ -455,7 +455,7 @@ test('AGY can recover a broken startup journal without adopting a user catalog',
   const home=path.join(dir,'config');
   fs.mkdirSync(home);
   const journal=path.join(home,'cca-ag-startup-models.json');
-  const legacy=path.join(dir,path.basename(journal));
+  const unrelated=path.join(dir,path.basename(journal));
   const userConfigPath=path.join(home,'config.json'),routeStatePath=path.join(dir,'route.json');
   const gatewayUrl='https://models.example.test/v1',model=ids[0];
   const state={slot:'provider',gatewayUrl,wireProtocol:'openai',models:[model],generation:'1',secretRef:'fixture'};
@@ -468,15 +468,16 @@ test('AGY can recover a broken startup journal without adopting a user catalog',
     electron:{app:{getPath:()=>dir}},readCredential:()=>'fixture-primary',isPrivacyHidden:()=>hidden,
     fetchModels:async()=>Response.json({data:[{id:model,context_window:128000}]}),
   });
-  for(const broken of ['{','x'.repeat(4097),JSON.stringify({profile:'foreign'})]){
+  for(const broken of ['{','x'.repeat(4097),JSON.stringify({version:1,profile:'foreign'})]){
     fs.writeFileSync(userConfigPath,JSON.stringify(saved));
-    fs.writeFileSync(legacy,broken);
+    fs.writeFileSync(unrelated,broken);
+    fs.writeFileSync(journal,broken);
     const app=open(),env={};
     const done=await app.prepareModels();
     app.applyLsEnv(env);
     assert.ok(read().models.list);
     assert.ok(fs.existsSync(journal));
-    assert.equal(fs.existsSync(legacy),false);
+    assert.equal(fs.readFileSync(unrelated,"utf8"),broken);
     assert.ok(!fs.readFileSync(journal,'utf8').includes('fixture-primary'));
     await done();
     assert.deepEqual(read(),saved);
@@ -498,21 +499,15 @@ test('AGY can recover a broken startup journal without adopting a user catalog',
   fs.writeFileSync(journal,JSON.stringify(receipt));
   await open(true).prepareModels();
   assert.deepEqual(read(),{...saved,plugins:changed.plugins});
-  const digest=value=>require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
-  for (const old of [
-    {...receipt,version:2},
-    {installed:digest(changed.models),previous:receipt.previous,profile:receipt.profile},
-  ]) {
+  for (const bad of [{version:99},{version:undefined},{binding:undefined},{binding:"invalid"},{unexpected:true}]) {
     fs.writeFileSync(userConfigPath,JSON.stringify(changed));
-    fs.writeFileSync(journal,JSON.stringify(old));
+    const bytes=JSON.stringify({...receipt,...bad});
+    fs.writeFileSync(journal,bytes);
     await open(true).prepareModels();
-    assert.deepEqual(read(),{...saved,plugins:changed.plugins});
-    assert.equal(fs.existsSync(journal),false);
+    assert.deepEqual(read(),changed);
+    if ('version' in bad) assert.equal(fs.readFileSync(journal,'utf8'),bytes);
   }
-  fs.writeFileSync(userConfigPath,JSON.stringify(changed));
-  fs.writeFileSync(journal,JSON.stringify({...receipt,version:3}));
-  await open(true).prepareModels();
-  assert.deepEqual(read(),changed);
+  fs.rmSync(journal,{force:true});
   // A default selected inside the App may no longer be the original one
   // from the manager's slot. Match the actual startup preimage.
   const selected={...saved,models:{defaultModelId:ids[1]}};

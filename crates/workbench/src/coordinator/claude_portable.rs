@@ -762,7 +762,7 @@ impl OperationCoordinator {
         let journal = DirPublishJournal::decode(&fs::read(&marker)?)?;
         if journal.app_id != "claude"
             || journal.install_id != format!("claude-portable-{}", &lock.root_id()[..12])
-            || !matches!(journal.publish_kind, Some(PublishKind::StoreClone { .. }))
+            || !matches!(journal.publish_kind, PublishKind::StoreClone { .. })
         {
             return Err(WorkbenchError::new(
                 ErrorCode::ManualReviewRequired,

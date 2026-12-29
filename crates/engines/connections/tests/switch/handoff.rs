@@ -183,7 +183,7 @@ fn deleting_the_live_account_in_older_builds_never_authorizes_a_same_model_impor
 }
 
 #[test]
-fn legacy_dormant_migration_does_not_republish_a_deleted_claude_account() {
+fn dormant_sync_does_not_republish_a_deleted_claude_account() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
     let e = f.engine();
@@ -192,9 +192,9 @@ fn legacy_dormant_migration_does_not_republish_a_deleted_claude_account() {
     let a = save(&f, client, None, &p, KEY, "A");
     let (_, state) = f.shared.install_dir_for(&f.home).unwrap();
     let cursor = state.join("connection-claude-desktop/current.json");
-    let mut legacy = json_file(&cursor);
-    legacy["format"] = "V1".into();
-    fs::write(&cursor, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let mut unsynced = json_file(&cursor);
+    unsynced["kind"] = "standard".into();
+    fs::write(&cursor, serde_json::to_vec(&unsynced).unwrap()).unwrap();
     fs::remove_file(f.home.join(DESKTOP_GATEWAY)).unwrap();
     fs::remove_file(f.home.join("configLibrary/_meta.json")).unwrap();
     e.import_provider_profile(&f.home, client, &p, ROTATED_KEY, Some("B"))
@@ -211,16 +211,15 @@ fn legacy_dormant_migration_does_not_republish_a_deleted_claude_account() {
     e.delete_provider_profile(&f.home, client, &a).unwrap();
     assert!(json_file(&cursor)["provider"].is_null());
     assert!(f.vault.get(&old_slot.0).unwrap().is_none());
-    // Reproduce a previous release interrupted after publishing the library,
-    // while the original V1 cursor and credential were still on disk.
+    // Simulate interruption after deleting the entry but before cursor cleanup.
     f.vault.put(&old_slot.0, &old_slot.1).unwrap();
-    fs::write(&cursor, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::write(&cursor, serde_json::to_vec(&unsynced).unwrap()).unwrap();
     for _ in 0..2 {
         assert!(!f
             .engine()
             .sync_desktop_dormant_provider(&f.home, client)
             .unwrap());
-        assert_eq!(json_file(&cursor), legacy);
+        assert_eq!(json_file(&cursor), unsynced);
         assert!(!f.home.join(DESKTOP_GATEWAY).exists());
         assert!(f.engine().portal_key_target(&f.home, client).is_err());
     }

@@ -498,8 +498,8 @@ fn interrupted_publication_reserves_install_id_until_the_journal_is_settled() {
         .try_acquire_lock(&root, "first", "publish", "portable")
         .unwrap();
     let journal = DirPublishJournal {
-        schema_version: 2,
-        publish_kind: Some(PublishKind::PortableZipInstall),
+        schema_version: 1,
+        publish_kind: PublishKind::PortableZipInstall,
         tx_id: "publish".into(),
         install_id: "first-copy".into(),
         app_id: "codex".into(),
@@ -527,14 +527,7 @@ fn interrupted_publication_reserves_install_id_until_the_journal_is_settled() {
     };
     begin_directory_staging(&lock, &journal).unwrap();
     let marker = lock.install_state_dir().join("dir-publish.json");
-    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
-    old["version"] = old
-        .as_object_mut()
-        .unwrap()
-        .remove("clientVersion")
-        .unwrap();
-    let bytes = serde_json::to_vec(&old).unwrap();
-    fs::write(&marker, &bytes).unwrap();
+    let bytes = fs::read(&marker).unwrap();
     drop(lock);
     let verify = |dest: &Path| {
         verify_managed_install_binding(

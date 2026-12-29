@@ -497,15 +497,6 @@ impl OperationCoordinator {
         let version = policy::unprefixed(version.unwrap_or_default());
         match language::portal_language(self, app.kind, target, &live, version) {
             Ok(Some(present)) => present,
-            Ok(None)
-                if app.kind == TargetApp::Codex
-                    && adapter_codex::account_portal::needs_sidebar_stock_restore(&live)
-                        .unwrap_or(false) =>
-            {
-                preferences::key(self, target)
-                    .and_then(|path| preferences::read::<Intent>(&path))
-                    .is_ok_and(|intent| intent.has_language_on(version))
-            }
             _ => false,
         }
     }

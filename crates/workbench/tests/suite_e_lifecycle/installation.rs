@@ -292,7 +292,7 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
     fs::create_dir_all(&b_state_dir).unwrap();
     let synthetic_jrn = installer::DirPublishJournal {
         schema_version: 1,
-        publish_kind: None,
+        publish_kind: installer::portable_publish::PublishKind::PortableZipInstall,
         tx_id: "synth-b".into(),
         install_id: "shared-id".into(),
         app_id: "codex".into(),
@@ -314,16 +314,9 @@ fn p1_2_explicit_install_id_reuse_across_roots_rejected_and_inventory_checks_roo
         preserved_user_files_dir: None,
         verified_store_credential: None,
     };
-    // Original v1 ZIP journals predate the tagged clientVersion field.
-    let mut legacy = serde_json::to_value(&synthetic_jrn).unwrap();
-    legacy["version"] = legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("clientVersion")
-        .unwrap();
     fs::write(
         b_state_dir.join("dir-publish.json"),
-        serde_json::to_vec_pretty(&legacy).unwrap(),
+        serde_json::to_vec_pretty(&synthetic_jrn).unwrap(),
     )
     .unwrap();
 

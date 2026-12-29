@@ -4,14 +4,17 @@ use super::*;
 use provider_library::LibraryEdit;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Marker {
-    format: Format,
+    #[serde(rename = "schemaVersion")]
+    schema: RecordSchema,
+    kind: SwitchKind,
     tx: String,
     phase: Phase,
 }
 
-#[derive(Serialize, Deserialize)]
-enum Phase {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum Phase {
     Preparing,
     Applying(String),
     Published,
@@ -64,7 +67,8 @@ impl ConnectionEngine<'_> {
         let path = scope.dir.join("pending.json");
         tx_engine::create_synced_directories(&scope.dir)?;
         let mut marker = Marker {
-            format: Format::DesktopDormantV5,
+            schema: RecordSchema,
+            kind: SwitchKind::DesktopDormant,
             tx: tx.clone(),
             phase: Phase::Preparing,
         };
@@ -107,7 +111,7 @@ impl ConnectionEngine<'_> {
     }
 
     fn finish_dormant(&self, scope: &Scope, marker: &mut Marker) -> Result<Slot> {
-        if scope.client != Client::ClaudeDesktop || marker.format != Format::DesktopDormantV5 {
+        if scope.client != Client::ClaudeDesktop || marker.kind != SwitchKind::DesktopDormant {
             return Err(Error::Invalid);
         }
         let tx = &marker.tx;
@@ -137,7 +141,7 @@ impl ConnectionEngine<'_> {
                     Ok(data)
                 };
                 let plan: Plan = decode(read_verified("intent", hash)?.as_slice())?;
-                if plan.target.format != Format::DesktopOfficialV3
+                if plan.target.kind != SwitchKind::DesktopOfficial
                     || plan.target.slot != Slot::Official
                     || plan.target.provider.as_ref() != Some(tx)
                     || plan.before.provider.as_ref() == Some(tx)
@@ -188,7 +192,7 @@ impl ConnectionEngine<'_> {
             }
             Phase::Published => {
                 if active.provider.as_ref() != Some(tx)
-                    || active.format != Format::DesktopOfficialV3
+                    || active.kind != SwitchKind::DesktopOfficial
                 {
                     return Err(Error::Conflict);
                 }

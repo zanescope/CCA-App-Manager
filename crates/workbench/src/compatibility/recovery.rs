@@ -21,7 +21,6 @@ pub(super) struct Approval {
 pub(super) enum Feature {
     Language(Language),
     Plugin(Plugin),
-    LegacySidebar(Box<Intent>),
     Archive(Box<Intent>),
     Composition {
         intent: Box<Intent>,
@@ -145,7 +144,7 @@ pub(crate) fn before_archive_commit(
         let Some(plugin) = RECOVERY.with_borrow(|scope| {
             scope
                 .as_ref()
-                .map(|e| matches!(e.feature, Feature::Plugin(_) | Feature::LegacySidebar(_)))
+                .map(|e| matches!(e.feature, Feature::Plugin(_)))
         }) else {
             return Ok(());
         };
@@ -202,18 +201,6 @@ fn verify_with_gate(
             }
             Feature::Language(l) => !plugin && current.language.as_ref() == Some(l),
             Feature::Plugin(p) => plugin && current.plugin.as_ref() == Some(p),
-            Feature::LegacySidebar(intent) => {
-                let policy = Policy::resolve(coord, feed, target, Some(&expected.version))?;
-                plugin
-                    && target.app == "codex"
-                    && **intent == current
-                    && current.plugin.is_some()
-                    && policy.plugin
-                    && (policy.localization || !current.has_language_on(&expected.version))
-                    && adapter_codex::account_portal::needs_sidebar_stock_restore(
-                        &asar_core::open_header(&target.primary_asar)?,
-                    )?
-            }
             Feature::Composition {
                 intent,
                 plugin: requested,

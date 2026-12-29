@@ -98,7 +98,7 @@ fn moved_hashes_dynamic_locale_and_per_message_fallback() {
             assert!(preload.contains("gateNew.rebuilt.js") && preload.contains("flagNew"));
             assert!(preload.contains("localizeCodexUsage("));
             assert_eq!(
-                preload.matches("CCA_I18N_BEGIN:codex-renderer:v2").count(),
+                preload.matches("CCA_I18N_BEGIN:codex-renderer:v1").count(),
                 1
             );
             assert!(preload.contains(&format!("{}.rebuilt.js", locale.as_str())));
@@ -127,6 +127,55 @@ fn moved_hashes_dynamic_locale_and_per_message_fallback() {
         }
         assert_eq!(before, fs::read(&stock).unwrap());
     }
+}
+
+#[test]
+fn current_hook_replays_once_and_unrecognized_boundaries_are_read_only_failures() {
+    let input = sample("310.12.3", "js", false, false, false);
+    let stock = input.0.join("app.asar");
+    let before = fs::read(&stock).unwrap();
+    let pack = builtin_pack(TargetApp::Codex, PackLocale::ZhCn).unwrap();
+    // The file planner already projects the sibling webview. Start with
+    // just the stock bytes so every case exercises the actual hook gate.
+    let original = crate::asar_patch::build_codex_asar_patch_spec(&before, &pack).unwrap();
+    assert_eq!(original.i18n_gate.status, crate::I18nGateStatus::Missing);
+    let mut first = original.clone();
+    let apply = |plan: &mut crate::CodexAsarPatchPlan| {
+        crate::adapt_split_renderer(&stock, &stock, &pack, plan, &memory_replacement)
+    };
+    apply(&mut first).unwrap();
+    let source = String::from_utf8(
+        first.spec.replacements[super::PRELOAD]
+            .read_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut retry = original.clone();
+    retry
+        .spec
+        .replace(super::PRELOAD, source.as_bytes().to_vec());
+    apply(&mut retry).unwrap();
+    assert_eq!(
+        retry.spec.replacements[super::PRELOAD]
+            .read_bytes()
+            .unwrap(),
+        source.as_bytes()
+    );
+    for invalid in [
+        source.replace("codex-renderer:v1", "codex-renderer:unsupported"),
+        source.replace(super::GATE.end, ""),
+        source.replace(super::GATE.begin, ""),
+    ] {
+        let mut plan = original.clone();
+        plan.spec
+            .replace(super::PRELOAD, invalid.as_bytes().to_vec());
+        assert!(apply(&mut plan).is_err());
+        assert_eq!(
+            plan.spec.replacements[super::PRELOAD].read_bytes().unwrap(),
+            invalid.as_bytes()
+        );
+    }
+    assert_eq!(fs::read(&stock).unwrap(), before);
 }
 
 #[test]

@@ -747,8 +747,7 @@ fn recovery_retains_unsubmitted_portal_drafts_until_a_switch_really_commits() {
     for previous in [false, true, false] {
         if previous {
             fs::create_dir_all(pending.parent().unwrap()).unwrap();
-            let intent =
-                json!({"format":"V1","tx":workbench::next_tx_id("connection"),"previous":null});
+            let intent = json!({"schemaVersion":1,"kind":"standard","tx":workbench::next_tx_id("connection"),"previous":null});
             fs::write(&pending, serde_json::to_vec(&intent).unwrap()).unwrap();
         }
         assert_eq!(

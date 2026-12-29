@@ -44,7 +44,7 @@ impl RecoveryCursor<'_> {
         if let Some(id) = &target.provider {
             return Ok(id);
         }
-        if target.slot != Slot::Official || self.pending.format != Format::V1 {
+        if target.slot != Slot::Official || self.pending.kind != SwitchKind::Standard {
             return Err(Error::Invalid);
         }
         let name = self.file.preimage_filename.as_ref().ok_or(Error::Invalid)?;

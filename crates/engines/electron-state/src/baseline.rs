@@ -1380,8 +1380,7 @@ fn classify_baseline(
                 None => false,
             };
         }
-        let unpacked_matches =
-            matches_tree(target, &unpacked_tree_digest, &bak.unpacked_tree_digest)?;
+        let unpacked_matches = unpacked_tree_digest == bak.unpacked_tree_digest;
         let matches_all_originals = unpacked_matches
             && same_layout
             && bak.app_version == app_version
@@ -1920,33 +1919,6 @@ pub fn verify_backup_compatible_for_restore(
     verified_restore_basis(lock, target, sig_verifier).map(|(manifest, _)| manifest)
 }
 
-fn matches_tree(
-    target: &InstallTargetFiles,
-    current: &Option<String>,
-    saved: &Option<String>,
-) -> Result<bool> {
-    if current == saved {
-        return Ok(true);
-    }
-    if saved.is_none() {
-        return Ok(false);
-    }
-    // Older manifests covered desktop metadata as well. Require an exact match
-    // of that physical tree before accepting a legacy receipt.
-    use asar_core::parser::legacy_unpacked_tree_digest;
-    let mut old = legacy_unpacked_tree_digest(&target.primary_asar)?;
-    if let Some(path) = target.secondary_asar.as_deref() {
-        if let Some(secondary) = legacy_unpacked_tree_digest(path)? {
-            let pair = format!(
-                "primary={}\nsecondary={secondary}",
-                old.as_deref().unwrap_or("")
-            );
-            old = Some(sha256_hex(pair.as_bytes()));
-        }
-    }
-    Ok(&old == saved)
-}
-
 pub(crate) fn verified_restore_basis(
     lock: &TargetLockGuard,
     target: &InstallTargetFiles,
@@ -1976,11 +1948,7 @@ pub(crate) fn verified_restore_basis(
         )));
     }
 
-    if !matches_tree(
-        target,
-        &classification.unpacked_tree_digest,
-        &manifest.unpacked_tree_digest,
-    )? {
+    if classification.unpacked_tree_digest != manifest.unpacked_tree_digest {
         return Err(InstallStateError::IncompatibleBackup(
             "当前 app.asar.unpacked 树摘要与备份集不一致，已阻止还原。".into(),
         ));

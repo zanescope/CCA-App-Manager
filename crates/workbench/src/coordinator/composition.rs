@@ -91,14 +91,12 @@ impl<'a> ClientDriver<'a> {
                 }
             }
         }
-        let legacy = target.app == "codex"
-            && adapter_codex::account_portal::needs_sidebar_stock_restore(&open_header(
+        let sidebar = target.app == "codex"
+            && adapter_codex::account_portal::has_sidebar_layer(&open_header(
                 &target.primary_asar,
             )?)?;
-        if legacy && live.state != InstallBaselineState::PatchedByCca {
-            return Err(WorkbenchError::precondition(
-                "旧版侧栏缺少可核验的原版备份。",
-            ));
+        if sidebar && live.state != InstallBaselineState::PatchedByCca {
+            return Err(WorkbenchError::precondition("侧栏缺少可核验的原版备份。"));
         }
         let input = |role: &str, path: &Path| -> Result<TranslationInput, WorkbenchError> {
             let source = TranslationInput::new(lock, &target.app, role, path)?;
@@ -111,8 +109,8 @@ impl<'a> ClientDriver<'a> {
             Ok(source)
         };
         let primary = input("primary_asar", &target.primary_asar)?;
-        if legacy {
-            coord.verify_legacy_codex_input(session, verifier, &primary)?;
+        if sidebar {
+            coord.verify_codex_sidebar_input(session, verifier, &primary)?;
         }
         Ok(Self {
             target,

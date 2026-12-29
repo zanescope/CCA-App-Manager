@@ -11,8 +11,7 @@ struct Receipt {
     profile: String,
     previous: Value,
     installed: String,
-    #[serde(default)]
-    binding: Option<String>,
+    binding: String,
 }
 
 fn generated_menu(value: &Value) -> bool {
@@ -96,24 +95,20 @@ impl Scope {
             .as_str()
             .ok_or(Error::Conflict)?;
         let retained = receipt.previous == applied["models"];
-        let valid_binding = match &receipt.binding {
-            None => retained,
-            Some(binding) => {
-                binding == &digest(&(&receipt.profile, prior, &receipt.installed))?
-                    && (retained
-                        || menu["list"].as_array().is_some_and(|list| {
-                            list.iter().any(|row| {
-                                row["modelId"].as_str().is_some_and(|id| {
-                                    id == prior
-                                        || id.strip_prefix(prior).is_some_and(|tail| {
-                                            matches!(tail, "-low" | "-medium" | "-high" | "-xhigh")
-                                        })
+        let valid_binding = receipt.binding
+            == digest(&(&receipt.profile, prior, &receipt.installed))?
+            && (retained
+                || menu["list"].as_array().is_some_and(|list| {
+                    list.iter().any(|row| {
+                        row["modelId"].as_str().is_some_and(|id| {
+                            id == prior
+                                || id.strip_prefix(prior).is_some_and(|tail| {
+                                    matches!(tail, "-low" | "-medium" | "-high" | "-xhigh")
                                 })
-                            })
-                        }))
-            }
-        };
-        if !matches!(receipt.version, 1 | 2)
+                        })
+                    })
+                }));
+        if receipt.version != 1
             || receipt.profile != digest(&name)?
             || prior.is_empty()
             || !valid_binding

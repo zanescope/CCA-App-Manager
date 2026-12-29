@@ -14,7 +14,7 @@ import {
 } from "../../shared/ipc";
 import { formatFailureBanner, resolveFailure } from "../../shared/errorCopy";
 import type { ClientKey } from "../localization/clientMetadata";
-import { loadCatalogTargets, saveCatalogTarget, type SavedTargets, type SelectedTarget } from "./catalogTargets";
+import { catalogTargetKey, loadCatalogTargets, saveCatalogTarget, type SavedTargets, type SelectedTarget } from "./catalogTargets";
 import {
   buildDefaultDownloadSources,
   catalogItemKey,
@@ -159,7 +159,7 @@ export function useInstallerCatalog(deps: {
   const targets = useMemo(() => {
     const saved = loadCatalogTargets(scan);
     for (const client of ["claude", "codex", "antigravity"] as const) {
-      const key = client + ":" + targetSlot(scan, client);
+      const key = catalogTargetKey(scan, client);
       if (key in edits) {
         if (edits[key]) saved[client] = edits[key];
         else delete saved[client];
@@ -200,9 +200,8 @@ export function useInstallerCatalog(deps: {
     if (target) next[client] = target;
     else delete next[client];
     targetsRef.current = next;
-    const slot = targetSlot(scan, client);
-    setEdits(prev => ({ ...prev, [client + ":" + slot]: target }));
-    if (!saveCatalogTarget(client, target, slot)) {
+    setEdits(prev => ({ ...prev, [catalogTargetKey(scan, client)]: target }));
+    if (!saveCatalogTarget(client, target, scan)) {
       setStatusMessage(
         target ? "无法保存目标版本，本次选择仅在退出前有效。" : "未能清除本地记录，重启后可能恢复原目标版本。",
         { scope: client, level: "warning" },
@@ -231,8 +230,8 @@ export function useInstallerCatalog(deps: {
   function clearCatalogTarget(client: ClientKey) {
     updateTarget(client);
     setCatalogChoices(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => {
-      const [id, platform] = key.split(":");
-      return platform !== hostPlatform || clientKeyForAppId(id) !== client;
+      const [id, platform, , slot] = key.split(":");
+      return platform !== hostPlatform || clientKeyForAppId(id) !== client || slot !== targetSlot(scan, client);
     })));
   }
 

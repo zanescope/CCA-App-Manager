@@ -192,9 +192,9 @@ test("a Store pin keeps the wire label and cannot advance after the local app ca
   expect(ipc.confirmCatalogReplacement).not.toHaveBeenCalled();
 });
 
-test("a legacy package-only target never turns a retained cache receipt into downgrade approval", async () => {
+test("a package-only target never turns a retained cache receipt into downgrade approval", async () => {
   const prior = { ...item, appVersion: undefined, packageVersion: undefined, packageFormat: undefined };
-  localStorage.setItem("cca.ui.catalogTarget.v2.codex.system", JSON.stringify({
+  localStorage.setItem("cca.ui.catalogTarget.v1.windows-x64.codex.system", JSON.stringify({
     id: prior.id, platform: prior.platform, version: prior.version, sha256: prior.sha256, installMode: "system",
   }));
   vi.mocked(ipc.listCachedCatalogArtifacts).mockResolvedValue([{

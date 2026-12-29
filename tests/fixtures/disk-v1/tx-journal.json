@@ -9,7 +9,7 @@
   "state": "COMMITTING",
   "auditCommitted": false,
   "tempCleaned": false,
-  "backupStateSynced": false,
+  "postCommitSynced": true,
   "createdAt": "2026-10-09T10:04:12Z",
   "updatedAt": "2026-10-09T10:04:12Z",
   "files": []

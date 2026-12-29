@@ -1337,12 +1337,12 @@ fn m2_2h_p1_legacy_no_manifest_upgrade_interrupted_preservation_retry_and_preexi
 }
 
 #[test]
-fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
-    let dir = fresh_temp_dir("v1-dir-publish");
+fn typed_install_and_upgrade_resume_after_rename_without_the_zip() {
+    let dir = fresh_temp_dir("typed-dir-publish");
     let dest = dir.join("app");
     let store = dir.join("state");
     let audit = MemoryAuditSink::new();
-    let install_id = "legacy-id";
+    let install_id = "portable-id";
 
     for (version, tx_id, had_previous, expected_action) in [
         ("1.0", "old-install", false, "app-install"),
@@ -1369,7 +1369,7 @@ fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
             version,
             &zip,
             &digest,
-            provenance.clone(),
+            provenance,
             &dest,
             &[],
             tx_id,
@@ -1386,13 +1386,11 @@ fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
         let marker = state_dir.join("dir-publish.json");
         let new: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
         assert_eq!(new["schemaVersion"], 1);
-        // The earlier, ZIP-only reader requires version and ignores publishKind.
-        #[derive(serde::Deserialize)]
-        struct ZipOnly {
-            version: String,
-        }
-        assert!(serde_json::from_value::<ZipOnly>(new.clone()).is_err());
-        assert_eq!(new["clientVersion"], version);
+        assert_eq!(new["version"], version);
+        assert_eq!(
+            new["previousOldFingerprint"].as_str(),
+            prior_fingerprint.as_deref()
+        );
         assert_eq!(
             new["publishKind"]["kind"],
             if had_previous {
@@ -1402,24 +1400,9 @@ fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
             }
         );
 
-        // Historical wire fixture is defined independently of the current journal serializer.
-        let legacy = serde_json::json!({
-            "schemaVersion": 1, "txId": tx_id, "installId": install_id,
-            "appId": "codex", "version": version, "artifactSha256": digest, "provenance": provenance,
-            "phase": if had_previous { "old-moved-aside" } else { "staging" },
-            "destRoot": dest, "stagingDir": tx_engine::tx_scoped_sibling_path(&dest, tx_id, "new"),
-            "oldBackupDir": tx_engine::tx_scoped_sibling_path(&dest, tx_id, "old"),
-            "hadPreviousInstall": had_previous, "expectedNewFingerprint": compute_dir_tree_fingerprint(&dest).unwrap(),
-            "previousOldFingerprint": prior_fingerprint, "recordPersisted": false, "auditCommitted": false
-        });
-        let mut malformed = legacy.clone();
-        assert_eq!(
-            serde_json::from_value::<ZipOnly>(legacy.clone())
-                .unwrap()
-                .version,
-            version
-        );
-        malformed["schemaVersion"] = 2.into();
+        let valid = fs::read(&marker).unwrap();
+        let mut malformed = new.clone();
+        malformed.as_object_mut().unwrap().remove("publishKind");
         fs::write(&marker, serde_json::to_vec(&malformed).unwrap()).unwrap();
         fs::remove_file(&zip).unwrap();
         let stale = state_dir.join("store-provenance.json");
@@ -1432,33 +1415,20 @@ fn slice3_v1_install_and_upgrade_resume_after_rename_without_zip_or_kind() {
             .unwrap();
         assert!(recover_interrupted_dir_publish_under_lock(&restarted, &lock, &audit).is_err());
         assert!(marker.is_file() && stale.is_file());
-        let mut stripped = new.clone();
-        stripped.as_object_mut().unwrap().remove("publishKind");
-        assert!(
-            installer::DirPublishJournal::decode(&serde_json::to_vec(&stripped).unwrap()).is_err()
-        );
-        let mut tagged = malformed.clone();
-        tagged["publishKind"] = new["publishKind"].clone();
-        let current =
-            installer::DirPublishJournal::decode(&serde_json::to_vec(&tagged).unwrap()).unwrap();
-        assert_eq!(current.had_previous_install, had_previous);
-        let mut conflicting = tagged.clone();
-        conflicting["hadPreviousInstall"] = (!had_previous).into();
-        assert!(
-            installer::DirPublishJournal::decode(&serde_json::to_vec(&conflicting).unwrap())
-                .is_err()
-        );
-        let mut explicit_null = legacy.clone();
-        explicit_null["publishKind"] = serde_json::Value::Null;
-        assert!(
-            installer::DirPublishJournal::decode(&serde_json::to_vec(&explicit_null).unwrap())
-                .is_err()
-        );
-        tagged["schemaVersion"] = 3.into();
-        assert!(
-            installer::DirPublishJournal::decode(&serde_json::to_vec(&tagged).unwrap()).is_err()
-        );
-        fs::write(&marker, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for (field, replacement) in [
+            ("schemaVersion", serde_json::json!(99)),
+            ("publishKind", serde_json::Value::Null),
+            ("hadPreviousInstall", serde_json::json!(!had_previous)),
+        ] {
+            let mut invalid = new.clone();
+            invalid[field] = replacement;
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            fs::write(&marker, &bytes).unwrap();
+            assert!(recover_interrupted_dir_publish_under_lock(&restarted, &lock, &audit).is_err());
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert!(stale.is_file());
+        }
+        fs::write(&marker, valid).unwrap();
         let outcome = recover_interrupted_dir_publish_under_lock(&restarted, &lock, &audit)
             .unwrap()
             .unwrap();

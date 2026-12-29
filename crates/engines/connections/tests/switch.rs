@@ -2754,10 +2754,9 @@ fn superseded_provider_desktop_first_activation_preserves_unrelated_edits_before
 }
 
 #[test]
-fn desktop_official_seals_presence_and_absence_while_v1_can_only_replace_an_unverified_key_after_preview(
-) {
+fn desktop_official_seals_presence_and_absence_and_requires_preview_for_unverified_keys() {
     let client = Client::ClaudeDesktop;
-    for legacy in [false, true] {
+    for unsealed in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let f = Fixture::at(tmp.path());
         fixture_file(
@@ -2783,22 +2782,23 @@ fn desktop_official_seals_presence_and_absence_while_v1_can_only_replace_an_unve
         assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
         assert_file(&gateway, &before);
         let mut cursor = json_file(&current);
-        assert_eq!(cursor["format"], "DesktopOfficialV3");
+        assert_eq!(cursor["schemaVersion"], 1);
+        assert_eq!(cursor["kind"], "desktop-official");
         g["inferenceGatewayApiKey"] = "foreign-while-official".into();
         let altered = serde_json::to_vec(&g).unwrap();
         fs::write(&gateway, &altered).unwrap();
         assert!(e
             .preview(&f.home, client, Selection::SavedProvider)
             .is_err());
-        let preimage = if legacy {
-            // V1 from the accepted engine contained neither a proof nor a v3 marker.
+        let preimage = if unsealed {
+            // A standard cursor makes no claim about a dormant credential.
             let mut vault = f.vault.0.lock().unwrap();
             vault.retain(|k, _| !k.ends_with("-dormant-gateway"));
             drop(vault);
             assert!(e
                 .preview(&f.home, client, Selection::SavedProvider)
                 .is_err());
-            cursor["format"] = "V1".into();
+            cursor["kind"] = "standard".into();
             fs::write(&current, serde_json::to_vec(&cursor).unwrap()).unwrap();
             &altered
         } else {
@@ -2825,7 +2825,7 @@ fn desktop_official_seals_presence_and_absence_while_v1_can_only_replace_an_unve
             .unwrap(),
             Slot::Provider
         );
-        assert_eq!(json_file(&current)["format"], "V1");
+        assert_eq!(json_file(&current)["kind"], "standard");
         assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], KEY);
         assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
         assert_file(&gateway, preimage);
@@ -3105,7 +3105,7 @@ fn claude_desktop_save_provider_syncs_dormant_3p_profile_and_exposes_masked_key_
 }
 
 #[test]
-fn claude_desktop_sync_dormant_provider_migrates_legacy_v1_saved_slot_on_empty_default_3p() {
+fn claude_desktop_syncs_a_saved_slot_on_empty_default_3p() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
     let client = Client::ClaudeDesktop;
@@ -3127,9 +3127,8 @@ fn claude_desktop_sync_dormant_provider_migrates_legacy_v1_saved_slot_on_empty_d
     fixture_file(&f.home, &format!("configLibrary/{default_id}.json"), b"{}");
     let gateway = f.home.join(DESKTOP_GATEWAY);
 
-    // Save once via engine, then simulate a legacy V1 state where current.json had format "V1"
-    // and configLibrary had not been written yet.
-    let key = "sk-fixture-legacy-config-0000";
+    // The profile is saved but has no active dormant entry yet.
+    let key = "sk-fixture-saved-config-0000";
     let p = profile();
     let _ = f.engine().save_provider(&f.home, client, &p, key).unwrap();
     fs::remove_file(&gateway).unwrap();
@@ -3151,10 +3150,10 @@ fn claude_desktop_sync_dormant_provider_migrates_legacy_v1_saved_slot_on_empty_d
     let current_path = outer.join("connection-claude-desktop").join("current.json");
     let mut current_json: serde_json::Value =
         serde_json::from_slice(&fs::read(&current_path).unwrap()).unwrap();
-    current_json["format"] = "V1".into();
+    current_json["kind"] = "standard".into();
     fs::write(&current_path, serde_json::to_vec(&current_json).unwrap()).unwrap();
 
-    // Calling sync_desktop_dormant_provider migrates once, populates configLibrary, and sets 1p.
+    // Synchronization is idempotent and keeps the official session.
     assert!(f
         .engine()
         .sync_desktop_dormant_provider(&f.home, client)

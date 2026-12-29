@@ -37,46 +37,18 @@ impl Drop for CodexGateway {
     }
 }
 
-// Original V4 receipts omitted both limits. A new receipt must explicitly
-// bind a missing TOML value (null) so later edits cannot look like legacy data.
-#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum RecordedLimit {
-    Value(Option<u32>),
-    #[default]
-    #[serde(skip)]
-    Unrecorded,
-}
-
+// A missing TOML setting is an explicit null in a receipt. Missing fields
+// leave the switch unproven and cannot authorize publishing the new route.
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CodexRoute {
     pub model_provider: Option<String>,
     pub model: Option<String>,
-    #[serde(default)]
-    pub model_context_window: RecordedLimit,
-    #[serde(default)]
-    pub model_auto_compact_token_limit: RecordedLimit,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub model_context_window: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub model_auto_compact_token_limit: Option<u32>,
     pub gateway: Option<CodexGateway>,
-}
-
-impl CodexRoute {
-    pub(crate) fn records_limits(&self) -> bool {
-        self.model_context_window != RecordedLimit::Unrecorded
-            || self.model_auto_compact_token_limit != RecordedLimit::Unrecorded
-    }
-
-    // Transitional receipts wrote numbers but omitted nulls. If either side
-    // recorded a limit, the remaining omissions are known absent values.
-    pub(crate) fn bind_missing_limits(&mut self) {
-        for limit in [
-            &mut self.model_context_window,
-            &mut self.model_auto_compact_token_limit,
-        ] {
-            if *limit == RecordedLimit::Unrecorded {
-                *limit = RecordedLimit::Value(None);
-            }
-        }
-    }
 }
 
 fn gateway(item: &Item) -> Result<CodexGateway, ProfileError> {
@@ -123,7 +95,7 @@ fn read_gateway(item: &Item, recognize_metadata: bool) -> Result<CodexGateway, P
 
 pub(crate) fn codex_live_route(
     files: &ProfileFiles,
-    record_limits: bool,
+    include_limits: bool,
 ) -> Result<CodexRoute, ProfileError> {
     let doc = document(file(files, CONFIG)?)?;
     require_unshadowed_route(&doc)?;
@@ -138,8 +110,9 @@ pub(crate) fn codex_live_route(
             .transpose()
     };
     let positive_u32 = |key| {
-        if !record_limits {
-            return Ok(RecordedLimit::Unrecorded);
+        // Official return compares gateway identity separately from budgets.
+        if !include_limits {
+            return Ok(None);
         }
         doc.get(key)
             .map(|item| {
@@ -149,7 +122,6 @@ pub(crate) fn codex_live_route(
                     .ok_or(ProfileError::Invalid(CONFIG))
             })
             .transpose()
-            .map(RecordedLimit::Value)
     };
     let gateway = table(doc.get(PROVIDERS))?
         .and_then(|t| t.get(CODEX_PROVIDER_ID))

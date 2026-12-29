@@ -17,6 +17,7 @@ pub(super) trait NativeEntries {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Generation {
     bank: u8,
     // Always the physical length: even interrupted writes must reclaim exactly
@@ -28,6 +29,7 @@ struct Generation {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot {
     decoded_bytes: usize,
     decoded_hash: String,
@@ -53,46 +55,15 @@ impl Snapshot {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Directory {
     version: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner: Option<String>,
-    // Raw-only readers require owner. A directory with even one packed
-    // bank must fail closed for them, including during staged replacement.
-    #[serde(
-        default,
-        rename = "snapshotOwner",
-        skip_serializing_if = "Option::is_none"
-    )]
-    snapshot_owner: Option<String>,
+    owner: String,
     active: Option<Generation>,
     spare: Option<Generation>,
 }
 
 const DIRECTORY_VERSION: u8 = 1;
-
-impl Directory {
-    fn packed(&self) -> bool {
-        self.active
-            .iter()
-            .chain(&self.spare)
-            .any(|entry| entry.zstd.is_some())
-    }
-
-    fn checked_owner(&self) -> Option<&str> {
-        match (
-            self.version,
-            self.packed(),
-            self.owner.as_deref(),
-            self.snapshot_owner.as_deref(),
-        ) {
-            (1, false, Some(owner), None)
-            | (2, true, Some(owner), None)
-            | (1, true, None, Some(owner)) => Some(owner),
-            _ => None,
-        }
-    }
-}
 
 fn corrupted() -> ConnectionError {
     ConnectionError::Vault("credential snapshot is incomplete or belongs to another slot".into())
@@ -124,15 +95,14 @@ impl<'a> Slot<'a> {
         let Some(data) = self.native.read(&self.key)? else {
             return Ok(Directory {
                 version: DIRECTORY_VERSION,
-                owner: Some(self.owner.clone()),
-                snapshot_owner: None,
+                owner: self.owner.clone(),
                 active: None,
                 spare: None,
             });
         };
         let directory: Directory =
             serde_json::from_slice(data.as_slice()).map_err(|_| corrupted())?;
-        if directory.checked_owner() != Some(self.owner.as_str()) {
+        if directory.version != DIRECTORY_VERSION || directory.owner != self.owner {
             return Err(corrupted());
         }
         for entry in directory.active.iter().chain(&directory.spare) {
@@ -160,9 +130,6 @@ impl<'a> Slot<'a> {
 
     fn publish(&self, directory: &mut Directory) -> Result<(), ConnectionError> {
         directory.version = DIRECTORY_VERSION;
-        let packed = directory.packed();
-        directory.owner = (!packed).then(|| self.owner.clone());
-        directory.snapshot_owner = packed.then(|| self.owner.clone());
         let bytes = serde_json::to_vec(directory).map_err(|_| corrupted())?;
         self.native.write(&self.key, &bytes)
     }

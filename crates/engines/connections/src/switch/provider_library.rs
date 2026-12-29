@@ -1275,7 +1275,7 @@ impl<'a> ConnectionEngine<'a> {
         if library.entries.is_empty() || detached {
             clear(active.slot)?;
             if active.slot == Slot::Official {
-                if active.format == Format::DesktopOfficialV3 {
+                if active.kind == SwitchKind::DesktopOfficial {
                     let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
                     let saved: Saved = scope.secret(self.vault, revision, "slot")?;
                     let live = scope.read_profiles()?;
@@ -1290,10 +1290,10 @@ impl<'a> ConnectionEngine<'a> {
                         entry.as_deref().map(Vec::as_slice),
                     )?;
                 }
-                target.format = Format::V1;
+                target.kind = SwitchKind::Standard;
                 target.provider = None;
                 // Keep the opaque tombstone until a new explicit activation.
-                // A stale V1 cursor must never borrow another row's key.
+                // A stale standard cursor must never borrow another row's key.
                 if library.entries.is_empty() {
                     target.staged_provider = None;
                 }

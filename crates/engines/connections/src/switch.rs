@@ -489,7 +489,7 @@ impl ConnectionEngine<'_> {
                 .map(|old_id| scope.secret(self.vault, old_id, "slot"))
                 .transpose()?;
             let mut old_dormant = None;
-            let mut next_format = active.format;
+            let mut next_kind = active.kind;
             let (mut official, mut applied, origin_hash, last_provider_gateway) =
                 if let Some(old_saved) = &old_saved_opt {
                     (
@@ -539,7 +539,7 @@ impl ConnectionEngine<'_> {
                         official = live.clone();
                     }
                     applied = dormant_files;
-                    next_format = Format::DesktopOfficialV3;
+                    next_kind = SwitchKind::DesktopOfficial;
                     preimage = Some(live);
                 }
             }
@@ -564,7 +564,8 @@ impl ConnectionEngine<'_> {
                 scope.put(self.vault, &tx, "slot", &saved)?;
             }
             Active {
-                format: next_format,
+                schema: RecordSchema,
+                kind: next_kind,
                 slot: Slot::Official,
                 provider: Some(tx.clone()),
                 staged_provider: None,
@@ -665,10 +666,7 @@ impl ConnectionEngine<'_> {
         Ok(None)
     }
 
-    /// One-time migration helper for `ClaudeDesktop` when a provider was saved in the vault on
-    /// `Official` slot before dormant `configLibrary/` synchronization existed. Writes the
-    /// dormant 3P profile while keeping `deploymentMode = "1p"` so the in-process plugin can
-    /// switch without requiring the user to re-enter their API key or close 1P Claude Desktop.
+    /// Prepare the saved desktop route without leaving the official session.
     pub fn sync_desktop_dormant_provider(&self, home: &Path, client: Client) -> Result<bool> {
         if client != Client::ClaudeDesktop {
             return Ok(false);
@@ -680,7 +678,7 @@ impl ConnectionEngine<'_> {
         let initial = scope.active()?;
         if initial.slot != Slot::Official
             || initial.provider.is_none()
-            || initial.format == Format::DesktopOfficialV3
+            || initial.kind == SwitchKind::DesktopOfficial
         {
             return Ok(false);
         }
@@ -694,7 +692,7 @@ impl ConnectionEngine<'_> {
         scope.require_other_idle()?;
         self.require_settled_library(&scope)?;
         let active = scope.active()?;
-        if active.slot != Slot::Official || active.format == Format::DesktopOfficialV3 {
+        if active.slot != Slot::Official || active.kind == SwitchKind::DesktopOfficial {
             return Ok(false);
         }
         let Some(old_id) = active.provider.as_deref() else {
@@ -735,7 +733,8 @@ impl ConnectionEngine<'_> {
             last_provider_gateway: old_saved.last_provider_gateway.clone(),
         };
         let next_active = Active {
-            format: Format::DesktopOfficialV3,
+            schema: RecordSchema,
+            kind: SwitchKind::DesktopOfficial,
             slot: Slot::Official,
             provider: Some(tx.clone()),
             staged_provider: active.staged_provider.clone(),
@@ -746,17 +745,40 @@ impl ConnectionEngine<'_> {
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Format {
+#[serde(try_from = "u8", into = "u8")]
+struct RecordSchema;
+
+impl TryFrom<u8> for RecordSchema {
+    type Error = &'static str;
+    fn try_from(value: u8) -> std::result::Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self),
+            _ => Err("invalid switch record schema"),
+        }
+    }
+}
+impl From<RecordSchema> for u8 {
+    fn from(_: RecordSchema) -> Self {
+        1
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SwitchKind {
     #[default]
-    V1,
-    OfficialReturnV2,
-    DesktopOfficialV3,
-    CodexLiveV4,
-    DesktopDormantV5,
+    Standard,
+    OfficialReturn,
+    DesktopOfficial,
+    CodexLive,
+    DesktopDormant,
 }
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Active {
-    format: Format,
+    #[serde(rename = "schemaVersion")]
+    schema: RecordSchema,
+    kind: SwitchKind,
     slot: Slot,
     provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,8 +850,11 @@ struct PriorSwitch {
     previous: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Pending {
-    format: Format,
+    #[serde(rename = "schemaVersion")]
+    schema: RecordSchema,
+    kind: SwitchKind,
     tx: String,
     previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -838,6 +863,8 @@ struct Pending {
     supersedes: Option<PriorSwitch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live: Option<codex_live::Phase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<dormant::Phase>,
 }
 
 struct Planned {
@@ -977,7 +1004,7 @@ impl ConnectionEngine<'_> {
         let prior_key = prior_slot.as_ref().map(|slot| slot.key.as_str());
         let reselected = if scope.client == Client::ClaudeDesktop
             && active.slot == Slot::Official
-            && active.format == Format::DesktopOfficialV3
+            && active.kind == SwitchKind::DesktopOfficial
             && desktop_official == Some(false)
         {
             let prior = saved.as_ref().ok_or(Error::Invalid)?;
@@ -1387,15 +1414,17 @@ impl ConnectionEngine<'_> {
             previous: p.previous,
         });
         let pending = Pending {
-            format: if supersedes.is_some() {
-                Format::OfficialReturnV2
+            schema: RecordSchema,
+            kind: if supersedes.is_some() {
+                SwitchKind::OfficialReturn
             } else {
-                Format::V1
+                SwitchKind::Standard
             },
             supersedes,
             tx: tx.clone(),
             previous: planned.active.provider.clone(),
             previous_staged: planned.active.staged_provider.clone(),
+            phase: None,
             live: None,
         };
         let lock = scope.wal_lock(self.flavor, &pending)?;
@@ -1421,10 +1450,11 @@ impl ConnectionEngine<'_> {
             let plan_bytes = encode(&plan)?;
             tx_engine::write_synced_bytes(&work.join("plan.json"), &plan_bytes)?;
             let mut result = Active {
-                format: if planned.dormant_gateway.is_some() {
-                    Format::DesktopOfficialV3
+                schema: RecordSchema,
+                kind: if planned.dormant_gateway.is_some() {
+                    SwitchKind::DesktopOfficial
                 } else {
-                    Format::V1
+                    SwitchKind::Standard
                 },
                 slot: planned.preview.to,
                 provider: planned
@@ -1569,13 +1599,13 @@ impl ConnectionEngine<'_> {
             return Ok((scope.active()?.slot, false));
         };
         let pending = Pending::parse(&bytes)?;
-        if pending.format == Format::DesktopDormantV5 {
+        if pending.kind == SwitchKind::DesktopDormant {
             closed()?;
             return self
                 .recover_dormant(&scope, &bytes)
                 .map(|slot| (slot, false));
         }
-        if pending.format == Format::CodexLiveV4 {
+        if pending.kind == SwitchKind::CodexLive {
             closed()?;
             return self
                 .finish_codex_live(&scope, pending, true)
@@ -1600,7 +1630,7 @@ impl ConnectionEngine<'_> {
             scope.require_other_idle()?;
             if let Some(bytes) = read(&scope.dir.join("pending.json"))? {
                 let pending = Pending::parse(&bytes)?;
-                if pending.format == Format::V1 {
+                if pending.kind == SwitchKind::Standard {
                     // If the route was independently edited, leave the marker
                     // intact and let status report that recovery is required.
                     let _ = self.recover_switch_locked(&scope, &pending, &|| Ok(()), true);
@@ -1631,7 +1661,7 @@ impl ConnectionEngine<'_> {
         let lock = scope.wal_lock(self.flavor, pending)?;
         if portal_only {
             if scope.client != Client::Codex
-                || pending.format != Format::V1
+                || pending.kind != SwitchKind::Standard
                 || pending.previous.is_none()
                 || pending.supersedes.is_some()
             {

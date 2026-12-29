@@ -746,12 +746,12 @@ test("losing the catalog cache leaves the saved target pending until a manual re
 test("bad saved data cannot retarget a client or discard another client's selection", async () => {
   await openPicker("claude");
   await confirmVersion("2.9.0");
-  const saved = localStorage.getItem("cca.ui.catalogTarget.v1.claude");
+  const saved = localStorage.getItem("cca.ui.catalogTarget.v1.windows-x64.claude");
   expect(JSON.parse(saved)).toEqual({
     id: "claude-desktop", version: "2.9.0", platform: "windows-x64", sha256: "a".repeat(64), installMode: "system",
   });
-  localStorage.setItem("cca.ui.catalogTarget.v1.codex", saved);
-  localStorage.setItem("cca.ui.catalogTarget.v1.antigravity", "{");
+  localStorage.setItem("cca.ui.catalogTarget.v1.windows-x64.codex", saved);
+  localStorage.setItem("cca.ui.catalogTarget.v1.windows-x64.antigravity", "{");
   await restart();
   expect(lifecycle.catalogTargets.claude.version).toBe("2.9.0");
   for (const client of ["codex", "antigravity"]) {

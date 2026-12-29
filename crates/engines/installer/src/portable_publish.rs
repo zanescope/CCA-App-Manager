@@ -105,7 +105,7 @@ pub struct StagingValidation {
     pub verified_store_credential: Option<VerifiedStoreCredential>,
 }
 
-pub type LegacyStagingFinalizer<'a> = dyn Fn(&TargetLockGuard) -> Result<()> + 'a;
+pub type StagingFinalizer<'a> = dyn Fn(&TargetLockGuard) -> Result<()> + 'a;
 pub type ZipCleanup<'a> = dyn Fn(&TargetLockGuard) -> std::result::Result<(), String> + 'a;
 pub type StoreFinalizer<'a> =
     dyn Fn(&TargetLockGuard, &DirPublishJournal, &StoreClonePayload) -> Result<()> + 'a;
@@ -117,24 +117,20 @@ pub type RichStagingValidator<'a> = dyn Fn(&Path) -> Result<StagingValidation> +
 #[derive(Default, Clone, Copy)]
 pub struct PublishHooks<'a> {
     pub zip_cleanup: Option<&'a ZipCleanup<'a>>,
-    pub legacy_staging: Option<&'a LegacyStagingFinalizer<'a>>,
+    pub staging_finalizer: Option<&'a StagingFinalizer<'a>>,
     pub store_finalize: Option<&'a StoreFinalizer<'a>>,
     pub msix_provenance_finalize: Option<&'a MsixProvenanceFinalizer<'a>>,
     pub rich_staging_validator: Option<&'a RichStagingValidator<'a>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DirPublishJournal {
     pub schema_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publish_kind: Option<PublishKind>,
+    pub publish_kind: PublishKind,
     pub tx_id: String,
     pub install_id: String,
     pub app_id: String,
-    // Earlier ZIP-only readers require "version". Do not let them treat
-    // a modern Store clone as an ordinary ZIP after a downgrade.
-    #[serde(rename = "clientVersion", alias = "version")]
     pub version: String,
     pub artifact_sha256: String,
     pub provenance: ManifestProvenance,
@@ -165,7 +161,7 @@ impl VerifiedStoreCredential {
 
 impl DirPublishJournal {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut jrn: Self = serde_json::from_slice(bytes)?;
+        let jrn: Self = serde_json::from_slice(bytes)?;
         validate_id(&jrn.tx_id)?;
         validate_id(&jrn.install_id)?;
         if [
@@ -188,38 +184,19 @@ impl DirPublishJournal {
                 "目录发布日志缺少必需的目标、版本或摘要，已保留恢复记录。".into(),
             ));
         }
-        // Original v1 used hadPreviousInstall as its only discriminator.
-        // Normalize in memory only. Both later layouts must carry a kind.
-        if jrn.schema_version == 1
-            && jrn.publish_kind.is_none()
-            && jrn.verified_store_credential.is_none()
-        {
-            // Only the original wire shape can omit the kind. A stripped
-            // modern journal or an explicit null is not a historical ZIP.
-            let raw: serde_json::Value = serde_json::from_slice(bytes)?;
-            if raw.get("version").is_none() || raw.get("publishKind").is_some() {
-                return Err(InstallerError::ManualReviewRequired(
-                    "目录发布日志缺少发布类型，已保留恢复记录。".into(),
-                ));
-            }
-            jrn.publish_kind = Some(if jrn.had_previous_install {
-                PublishKind::PortableZipUpgrade
-            } else {
-                PublishKind::PortableZipInstall
-            });
-        }
         match (
             jrn.schema_version,
             &jrn.publish_kind,
             jrn.had_previous_install,
         ) {
-            (1 | 2, Some(PublishKind::PortableZipInstall), false)
-            | (1 | 2, Some(PublishKind::PortableZipUpgrade), true)
-                if jrn
-                    .verified_store_credential
-                    .as_ref()
-                    .is_none_or(VerifiedStoreCredential::is_well_formed) => {}
-            (1 | 2, Some(PublishKind::StoreClone { provenance_payload }), previous)
+            (1, PublishKind::PortableZipInstall, false)
+            | (1, PublishKind::PortableZipUpgrade, true)
+                if (jrn.had_previous_install || jrn.phase != DirPublishPhase::OldMovedAside)
+                    && jrn
+                        .verified_store_credential
+                        .as_ref()
+                        .is_none_or(VerifiedStoreCredential::is_well_formed) => {}
+            (1, PublishKind::StoreClone { provenance_payload }, previous)
                 if matches!(jrn.app_id.as_str(), "codex" | "claude")
                     && (previous || jrn.phase != DirPublishPhase::OldMovedAside)
                     && match (&jrn.previous_old_fingerprint, previous) {
@@ -242,7 +219,6 @@ impl DirPublishJournal {
                 ))
             }
         }
-        jrn.schema_version = 1;
         Ok(jrn)
     }
 }
@@ -495,7 +471,7 @@ fn owned_with_launcher(dir: &Path, app_id: &str) -> Result<Option<BTreeSet<Strin
 
 /// Uninstall has no replacement tree or user-file migration step. For packages
 /// carrying an ownership manifest, fail before removing any newly added files.
-/// Legacy copies predate the manifest and still rely on the install-root guards.
+/// A missing manifest leaves the install-root guards in effect.
 pub fn ensure_no_unowned_files(dir: &Path, app_id: &str) -> Result<()> {
     checked_path(dir)?;
     let Some(owned) = owned_with_launcher(dir, app_id)? else {
@@ -521,7 +497,7 @@ pub fn ensure_no_unowned_files(dir: &Path, app_id: &str) -> Result<()> {
 /// `<dest>-Preserved-Files-<tx_id>/` so user data placed inside a portable folder is never lost
 /// and the newly published `dest` directory fingerprint remains untouched across crash recovery.
 ///
-/// - When upgrading a legacy installation that lacks `cca-owned-files.txt`, ownership cannot be
+/// - When upgrading an installation that lacks `cca-owned-files.txt`, ownership cannot be
 ///   proven, so ALL non-link regular files in `old_backup_dir` are conservatively preserved instead
 ///   of being silently deleted.
 /// - Every file copy is atomic and hash-idempotent, so interruption mid-copy (e.g. file lock or
@@ -700,7 +676,7 @@ fn finalize_published_generation(
         )));
     }
 
-    if let Some(PublishKind::StoreClone { provenance_payload }) = &jrn.publish_kind {
+    if let PublishKind::StoreClone { provenance_payload } = &jrn.publish_kind {
         let finalize = hooks.store_finalize.ok_or_else(|| {
             InstallerError::ManualReviewRequired(
                 "Store 克隆需要工作台校验并写入来源凭据；已保留恢复日志。".into(),
@@ -1383,7 +1359,7 @@ pub fn publish_portable_zip_controlled_with_hooks(
         .try_exists()?
     {
         begin_publication()?;
-        hooks.legacy_staging.ok_or_else(|| {
+        hooks.staging_finalizer.ok_or_else(|| {
             InstallerError::ManualReviewRequired(
                 "请使用工作台收尾历史便携克隆记录，再继续发布。".into(),
             )
@@ -1471,11 +1447,11 @@ pub fn publish_portable_zip_controlled_with_hooks(
     begin_publication()?;
     let mut jrn = DirPublishJournal {
         schema_version: 1,
-        publish_kind: Some(if had_previous_install {
+        publish_kind: if had_previous_install {
             PublishKind::PortableZipUpgrade
         } else {
             PublishKind::PortableZipInstall
-        }),
+        },
         tx_id: tx_id.to_string(),
         install_id: install_id.to_string(),
         app_id: app_id.to_string(),

@@ -540,8 +540,7 @@ function createRuntime(deps) {
   function withNativeModels(catalog) {
     if (!modelOrigin || !electron?.app?.getPath || (!config.userConfigPath && !hasBalanceHelper)) return;
     const name='cca-ag-startup-models.json';
-    const sibling=path.join(path.dirname(configPath),name);
-    const journal=catalog || fs.existsSync(sibling) ? sibling : path.join(electron.app.getPath('userData'),name);
+    const journal=path.join(path.dirname(configPath),name);
     if (!catalog && !fs.existsSync(journal)) return;
     let st;
     try { st = fs.lstatSync(configPath); }
@@ -568,17 +567,17 @@ function createRuntime(deps) {
         return current.isFile() && current.dev===entry.dev && current.ino===entry.ino &&
           current.size===entry.size && current.ctimeMs===entry.ctimeMs;
       };
-      if ((version!==undefined && version!==1 && version!==2) || profile!==hash(configPath) ||
+      if (receipt && version!==1) return;
+      if (!receipt || Object.keys(receipt).length!==5 || profile!==hash(configPath) ||
           typeof installed!=='string' || !/^[0-9a-f]{64}$/.test(installed) ||
           !previous || typeof previous.defaultModelId!=='string' ||
-          (binding!==undefined && binding!==hash([profile,previous.defaultModelId,installed])) ||
+          binding!==hash([profile,previous.defaultModelId,installed]) ||
           previous.defaultModelId!==activeRoute.models[0] ||
           Object.keys(previous).some(k=>k!=='defaultModelId')) {
         if (unchanged()) fs.renameSync(journal,journal+'.invalid-'+require('node:crypto').randomUUID());
         return;
       }
-      if (Array.isArray(data.models?.list) &&
-          (modelsHash(data.models)===installed || (version===undefined && hash(data.models)===installed))) {
+      if (Array.isArray(data.models?.list) && modelsHash(data.models)===installed) {
         data.models = previous;
         if (fs.readFileSync(configPath,'utf8')!==raw || !unchanged()) return;
         const restored = originalProfile && originalProfile.applied===hash(raw)

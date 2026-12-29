@@ -181,15 +181,18 @@ impl ConnectionEngine<'_> {
         let marker = scope.dir.join("pending.json");
         let mut pending = Pending {
             tx: tx.clone(),
-            format: Format::CodexLiveV4,
+            schema: RecordSchema,
+            kind: SwitchKind::CodexLive,
             previous: plan.active.provider.clone(),
             previous_staged: plan.active.staged_provider.clone(),
             supersedes: None,
+            phase: None,
             live: Some(Phase::Preparing),
         };
         tx_engine::write_atomic_json(&marker, &pending, &tx)?;
         let mut target = Active {
-            format: Format::CodexLiveV4,
+            schema: RecordSchema,
+            kind: SwitchKind::CodexLive,
             slot: to,
             provider: pending.previous.clone().filter(|_| !plan.retire_provider),
             staged_provider: if to == Slot::Provider {
@@ -234,10 +237,10 @@ impl ConnectionEngine<'_> {
             return Ok(scope.active()?.slot);
         };
         let pending = Pending::parse(&bytes)?;
-        if pending.format == Format::V1 && transaction.is_none() {
+        if pending.kind == SwitchKind::Standard && transaction.is_none() {
             return self.recover_switch_locked(&scope, &pending, &|| Ok(()), true);
         }
-        if pending.format != Format::CodexLiveV4 || transaction.is_some_and(|id| id != pending.tx) {
+        if pending.kind != SwitchKind::CodexLive || transaction.is_some_and(|id| id != pending.tx) {
             return Err(Error::Pending);
         }
         self.finish_codex_live(&scope, pending, false)
@@ -267,9 +270,9 @@ impl ConnectionEngine<'_> {
                 if &tx_engine::sha256_hex(payload.as_slice()) != intent_hash {
                     return Err(Error::Invalid);
                 }
-                let mut intent: LiveIntent = decode(payload.as_slice())?;
+                let intent: LiveIntent = decode(payload.as_slice())?;
                 if intent.previous.provider != pending.previous
-                    || intent.target.format != Format::CodexLiveV4
+                    || intent.target.kind != SwitchKind::CodexLive
                     || intent.target.slot == intent.previous.slot
                     || intent.target.provider.as_deref()
                         != match intent.target.slot {
@@ -293,12 +296,7 @@ impl ConnectionEngine<'_> {
                     // Publication was durable before the receipt or cleanup was interrupted.
                     intent.target
                 } else {
-                    let limits = intent.before.records_limits() || intent.after.records_limits();
-                    if limits {
-                        intent.before.bind_missing_limits();
-                        intent.after.bind_missing_limits();
-                    }
-                    let observed = codex_live_route(&scope.read_profiles()?, limits)?;
+                    let observed = codex_live_route(&scope.read_profiles()?, true)?;
                     if observed == intent.after {
                         tx_engine::write_atomic_json(
                             &scope.dir.join("current.json"),

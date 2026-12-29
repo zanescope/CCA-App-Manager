@@ -1317,11 +1317,10 @@ fn unregister_releases_only_the_matching_settled_publication() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-// Freeze the actual v1 reader from 0a744e7. In particular this reader accepts
-// unknown keys. Merely adding a field to its top-level shape is unsafe.
+// Verify the flat cleanup contract independently of the wizard envelope.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LegacyJournal {
+struct CleanupJournal {
     schema_version: u32,
     tx_id: String,
     install_id: String,
@@ -1428,8 +1427,8 @@ fn interrupted_native_handoff_requires_departure_and_never_relaunches_the_wizard
         .join("uninstall-tx.json");
     let raw = fs::read(&marker).unwrap();
     assert!(
-        serde_json::from_slice::<LegacyJournal>(&raw).is_err(),
-        "a pending wizard must never be replayable as v1"
+        serde_json::from_slice::<CleanupJournal>(&raw).is_err(),
+        "the cleanup phase must not accept a pending wizard"
     );
     let wrapped: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert!(wrapped.get("txId").is_none() && wrapped.get("originalPlan").is_none());
@@ -1437,19 +1436,28 @@ fn interrupted_native_handoff_requires_departure_and_never_relaunches_the_wizard
     assert!(prior["nativeHandoff"]
         .as_str()
         .is_some_and(tx_engine::is_sha256_hex));
-    // Reproduce the transitional inline form: the frozen reader discarded
-    // nativeHandoff and saw a transaction authorized to delete the profile.
-    let unsafe_v1: LegacyJournal = serde_json::from_value(prior.clone()).unwrap();
-    assert!(unsafe_v1.items_to_delete.contains(&profile));
-    assert!(!unsafe_v1.files_deleted);
+    // The inner plan can name user data. Without its enclosing phase
+    // marker it must never be treated as an authorized removal.
+    assert!(prior["itemsToDelete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == &serde_json::json!(profile)));
+    assert_eq!(prior["filesDeleted"], false);
     fs::write(&marker, serde_json::to_vec(prior).unwrap()).unwrap();
-    assert!(preview().resuming_interrupted_tx);
+    assert!(installer::inspect_pending_uninstall_plan(&shared, &record.install_root).is_err());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(&marker).unwrap()).unwrap(),
         *prior
     );
     assert!(run(&pending, Some(&wizard)).is_err());
-    assert!(serde_json::from_slice::<LegacyJournal>(&fs::read(&marker).unwrap()).is_err());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&marker).unwrap()).unwrap(),
+        *prior
+    );
+    fs::write(&marker, &raw).unwrap();
+    assert!(preview().resuming_interrupted_tx);
+    assert!(serde_json::from_slice::<CleanupJournal>(&fs::read(&marker).unwrap()).is_err());
     {
         let lock = shared
             .try_acquire_lock(&record.install_root, "test", "inspect", "fixture")
@@ -1732,7 +1740,7 @@ fn native_completion_retries_only_the_bound_registration_after_post_hook() {
 }
 
 #[test]
-fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_second_launch() {
+fn native_cleanup_revalidates_the_product_before_finishing_without_a_second_launch() {
     struct Wizard {
         present: std::cell::Cell<bool>,
         calls: std::cell::Cell<u32>,
@@ -1759,7 +1767,7 @@ fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_se
         UninstallFault::BeforeDeleteAfterJournal,
         UninstallFault::AfterDeleteBeforePathCleanup,
     ] {
-        let dir = fresh_temp_dir("native-legacy");
+        let dir = fresh_temp_dir("native-cleanup");
         let (shared, mut record) = managed_uninstall_fixture(&dir);
         installer::remove_managed_install(&shared, &record.install_id).unwrap();
         record.install_root = shared.base_dir().join("native-products/demo");
@@ -1794,9 +1802,9 @@ fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_se
             .1
             .join("uninstall-tx.json");
         let stored = fs::read(&marker).unwrap();
-        let converted: LegacyJournal = serde_json::from_slice(&stored).unwrap();
+        let converted: CleanupJournal = serde_json::from_slice(&stored).unwrap();
         assert_eq!(converted.tx_id, "operation");
-        let old = LegacyJournal {
+        let expected = CleanupJournal {
             schema_version: 1,
             tx_id: "operation".into(),
             install_id: record.install_id.clone(),
@@ -1817,10 +1825,10 @@ fn legacy_native_uninstall_revalidates_the_product_before_finishing_without_a_se
             post_hook_completed: false,
             original_plan,
         };
-        let bytes = serde_json::to_vec(&old).unwrap();
+        let bytes = serde_json::to_vec(&expected).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&stored).unwrap(),
-            serde_json::to_value(&old).unwrap()
+            serde_json::to_value(&expected).unwrap()
         );
         fs::write(&marker, bytes).unwrap();
         assert!(preview().resuming_interrupted_tx);

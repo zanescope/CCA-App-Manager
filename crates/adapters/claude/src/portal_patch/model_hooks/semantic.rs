@@ -6,7 +6,7 @@ use crate::{ClaudeError, Result};
 use oxc_allocator::Allocator;
 use oxc_parser::ParserReturn;
 
-const TAG: &str = "CCA_MODEL_HOOK_V2_";
+const TAG: &str = "CCA_MODEL_HOOK_V1_SITE_";
 pub(super) const SLOTS: usize = 15;
 pub(super) const TITLE: usize = 5;
 pub(super) const SELF_TEST: usize = SLOTS;
@@ -673,7 +673,8 @@ pub(super) fn clean(source: &str) -> Result<String> {
     let invalid = || ClaudeError::InvalidPack("模型选择器哨兵与宿主不匹配。".into());
     let mut rest = source;
     let mut original = String::new();
-    while let Some((prefix, tail)) = rest.split_once("/*CCA_MODEL_HOOK_V2_") {
+    let start = format!("/*{TAG}");
+    while let Some((prefix, tail)) = rest.split_once(start.as_str()) {
         let (id, tail) = tail.split_once("_BEGIN*/").ok_or_else(invalid)?;
         if id.len() > 4 {
             return Err(invalid());

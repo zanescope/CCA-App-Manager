@@ -106,12 +106,47 @@ test("two portable copies of the same release have independent stable selectors 
   expect(targetSlot(selected, "codex")).toBe(first.track);
   expect(targetSlot(other, "codex")).toBe(second.track);
   const pin = { ...mockEntry("codex", "4.0"), installMode: "portable" };
-  saveCatalogTarget("codex", pin);
-  expect(loadCatalogTargets(scan("codex", "portable")).codex.version).toBe("4.0");
+  const single = scan("codex", "portable");
+  saveCatalogTarget("codex", pin, single);
+  expect(loadCatalogTargets(single).codex.version).toBe("4.0");
   expect(loadCatalogTargets(selected).codex).toBeUndefined();
-  saveCatalogTarget("codex", pin, first.track);
+  saveCatalogTarget("codex", pin, selected);
   expect(loadCatalogTargets(selected).codex.version).toBe("4.0");
   expect(loadCatalogTargets(other).codex).toBeUndefined();
+});
+
+test("a confirmed target belongs to one platform, installation and delivery method", () => {
+  const first = scan("codex", "portable");
+  const other = { ...first, arch: "aarch64" };
+  const store = scan("codex", "msix-store");
+  const base = { ...mockEntry("codex", "4.0"), installMode: "portable" };
+  const arm = { ...base, platform: "windows-arm64", version: "4.1" };
+  const system = { ...base, installMode: "system", version: "4.2" };
+  saveCatalogTarget("codex", base, first);
+  expect(loadCatalogTargets(other).codex).toBeUndefined();
+  expect(loadCatalogTargets(store).codex).toBeUndefined();
+  saveCatalogTarget("codex", arm, other);
+  saveCatalogTarget("codex", system, store);
+  expect(loadCatalogTargets(first).codex.version).toBe(base.version);
+  expect(loadCatalogTargets(other).codex.version).toBe(arm.version);
+  expect(loadCatalogTargets(store).codex.version).toBe(system.version);
+  saveCatalogTarget("codex", undefined, other);
+  expect(loadCatalogTargets(other).codex).toBeUndefined();
+  expect(loadCatalogTargets(first).codex.version).toBe(base.version);
+  expect(loadCatalogTargets(store).codex.version).toBe(system.version);
+  expect(localStorage.length).toBe(2);
+  expect(localStorage.getItem("cca.ui.catalogTarget.v1.windows-x64.codex.portable")).toBeTruthy();
+  expect(localStorage.getItem("cca.ui.catalogTarget.v1.windows-x64.codex.system")).toBeTruthy();
+});
+
+test("a choice made before installation never overrides the selected copy", () => {
+  const before = { os: "windows", arch: "x86_64", codex: {}, claude: {}, antigravity: {} };
+  const active = scan("codex", "portable");
+  const pin = { ...mockEntry("codex", "4.0"), installMode: "portable" };
+  saveCatalogTarget("codex", pin, before);
+  expect(loadCatalogTargets(before).codex.version).toBe(pin.version);
+  expect(loadCatalogTargets(active).codex).toBeUndefined();
+  expect(loadCatalogTargets(before).codex.version).toBe(pin.version);
 });
 
 test("Linux package-manager roots cannot bypass the version gate by being named linux-portable", async () => {

@@ -14,10 +14,16 @@ impl Pending {
         if let Some(id) = &pending.previous_staged {
             valid_revision(id)?;
         }
-        match (&pending.format, &pending.supersedes, &pending.live) {
-            (Format::V1 | Format::DesktopDormantV5, None, None)
-            | (Format::CodexLiveV4, None, Some(_)) => (),
-            (Format::OfficialReturnV2, Some(old), None)
+        match (
+            &pending.kind,
+            &pending.supersedes,
+            &pending.live,
+            &pending.phase,
+        ) {
+            (SwitchKind::Standard, None, None, None)
+            | (SwitchKind::DesktopDormant, None, None, Some(_))
+            | (SwitchKind::CodexLive, None, Some(_), None) => (),
+            (SwitchKind::OfficialReturn, Some(old), None, None)
                 if old.tx != pending.tx && pending.previous.as_ref() == Some(&old.tx) =>
             {
                 valid_revision(&old.tx)?;
@@ -30,14 +36,41 @@ impl Pending {
         Ok(pending)
     }
 }
+
+#[test]
+fn switch_records_require_the_schema_and_the_correct_operation_fields() {
+    let tx = "connection-fixture";
+    let wire = serde_json::json!({"schemaVersion":1,"kind":"standard","tx":tx});
+    let parse = |record: &serde_json::Value| Pending::parse(&serde_json::to_vec(record).unwrap());
+    assert!(parse(&wire).is_ok());
+    for (field, value) in [
+        ("schemaVersion", serde_json::json!(99)),
+        ("kind", serde_json::json!("unknown")),
+        ("kind", serde_json::json!("codex-live")),
+        ("kind", serde_json::json!("desktop-dormant")),
+        ("kind", serde_json::json!("official-return")),
+        ("unrecognized", serde_json::json!(true)),
+    ] {
+        let mut changed = wire.clone();
+        changed[field] = value;
+        assert!(parse(&changed).is_err());
+    }
+    let mut current = serde_json::to_value(Active::default()).unwrap();
+    assert_eq!(current["schemaVersion"], 1);
+    assert_eq!(current["kind"], "standard");
+    current.as_object_mut().unwrap().remove("schemaVersion");
+    assert!(serde_json::from_value::<Active>(current).is_err());
+}
 impl PriorSwitch {
     fn original(&self) -> Pending {
         Pending {
-            format: Format::V1,
+            schema: RecordSchema,
+            kind: SwitchKind::Standard,
             tx: self.tx.clone(),
             previous: self.previous.clone(),
             previous_staged: None,
             supersedes: None,
+            phase: None,
             live: None,
         }
     }
@@ -218,7 +251,7 @@ impl ConnectionEngine<'_> {
         let pending =
             Pending::parse(&read(&scope.dir.join("pending.json"))?.ok_or(Error::Pending)?)?;
         let active = scope.active()?;
-        if pending.format != Format::V1
+        if pending.kind != SwitchKind::Standard
             || active.slot != Slot::Provider
             || active.provider.as_ref() != Some(&pending.tx)
         {

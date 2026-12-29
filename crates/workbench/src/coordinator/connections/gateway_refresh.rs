@@ -507,7 +507,7 @@ fn check_unchanged_route(abandoned_prepare: bool) {
     if abandoned_prepare {
         let active: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("current.json")).unwrap()).unwrap();
-        let request = serde_json::json!({"format":"V1", "tx":tx_engine::next_tx_id("connection"), "previous":active["provider"]});
+        let request = serde_json::json!({"schemaVersion":1,"kind":"standard", "tx":tx_engine::next_tx_id("connection"), "previous":active["provider"]});
         fs::write(&pending, serde_json::to_vec(&request).unwrap()).unwrap();
     }
     assert_eq!(c.gateway_pointer().unwrap().unwrap().slot, "provider");

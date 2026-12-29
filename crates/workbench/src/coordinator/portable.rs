@@ -314,7 +314,7 @@ impl OperationCoordinator {
             .unwrap_or_default()
     }
 
-    /// Strictly read-only discovery of all pending M2.1 `portable-staging.json` records under
+    /// Strictly read-only discovery of all pending `portable-staging.json` records under
     /// `shared_state`, returning `(dest_root, staging_dir)` pairs so L4 uninstall coexisting-install
     /// checks never delete an already-published or mid-publish portable copy before registration!
     pub(super) fn list_pending_portable_staging_paths(
@@ -499,7 +499,7 @@ impl OperationCoordinator {
     fn finalize_published_portable(
         &self,
         lock: &TargetLockGuard,
-        legacy_marker: Option<&Path>,
+        staging_marker: Option<&Path>,
         recorded_at: &str,
         mut record: PortableStagingRecord,
     ) -> Result<CodexPortableCloneReport, WorkbenchError> {
@@ -636,7 +636,7 @@ impl OperationCoordinator {
                 "portable",
             );
             record.registered = true;
-            if let Some(marker) = legacy_marker {
+            if let Some(marker) = staging_marker {
                 write_atomic_json(marker, &record, &record.tx_id)?;
             }
         } else {
@@ -675,12 +675,12 @@ impl OperationCoordinator {
             };
             self.audit_store.try_push(audit_rec)?;
             record.audit_committed = true;
-            if let Some(marker) = legacy_marker {
+            if let Some(marker) = staging_marker {
                 write_atomic_json(marker, &record, &record.tx_id)?;
             }
         }
 
-        if let Some(marker) = legacy_marker {
+        if let Some(marker) = staging_marker {
             retry_transient_fs(|| fs::remove_file(marker))?;
             sync_parent(marker)?;
         }
@@ -703,8 +703,7 @@ impl OperationCoordinator {
                 "Store 克隆的安装标识或文件计数与已验证的发布记录不一致。",
             ));
         }
-        // Reuse exactly the verification and registration rules required by older clones.
-        // Only the directory publisher owns the v2 marker and removes it after this succeeds.
+        // The directory publisher retains its marker until verification and registration succeed.
         self.finalize_published_portable(
             lock,
             None,

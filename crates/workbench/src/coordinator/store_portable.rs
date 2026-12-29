@@ -219,7 +219,7 @@ impl<'a> StorePortablePublisher<'a> {
         let tree = self.layout.copy_root(release.package, release.payload);
         let mut journal = DirPublishJournal {
             schema_version: 1,
-            publish_kind: Some(PublishKind::StoreClone {
+            publish_kind: PublishKind::StoreClone {
                 provenance_payload: StoreClonePayload {
                     recorded_at: chrono::Utc::now(),
                     source_root: release.package.display().to_string(),
@@ -230,7 +230,7 @@ impl<'a> StorePortablePublisher<'a> {
                     copied_file_count: 0,
                     verified_credential: release.credential,
                 },
-            }),
+            },
             tx_id: tx.clone(),
             install_id: self.install_id(),
             app_id: self.layout.app().into(),
@@ -281,7 +281,7 @@ impl<'a> StorePortablePublisher<'a> {
                 return Err(error);
             }
         };
-        if let Some(PublishKind::StoreClone { provenance_payload }) = &mut journal.publish_kind {
+        if let PublishKind::StoreClone { provenance_payload } = &mut journal.publish_kind {
             provenance_payload.copied_file_count = file_count;
         }
         journal.expected_new_fingerprint = Some(fingerprint);
@@ -463,7 +463,7 @@ mod tests {
                 record.expected_new_fingerprint,
                 Some(installer::compute_dir_tree_fingerprint(stage).unwrap())
             );
-            let Some(PublishKind::StoreClone { provenance_payload }) = record.publish_kind else {
+            let PublishKind::StoreClone { provenance_payload } = record.publish_kind else {
                 panic!("expected store clone")
             };
             assert_eq!(provenance_payload.copied_file_count, file_count);

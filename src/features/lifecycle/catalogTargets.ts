@@ -1,7 +1,7 @@
 import type { AllAppsScanReport } from "../../shared/ipc";
-import { activeInstallation, isPortableTrack, targetSlot } from "./activeInstallation";
+import { activeInstallation, targetSlot } from "./activeInstallation";
 import { CLIENT_ORDER, type ClientKey } from "../localization/clientMetadata";
-import { SHA256_RE, SUPPORTED_CATALOG_PLATFORMS } from "./catalogSources";
+import { detectCurrentPlatform, SHA256_RE, SUPPORTED_CATALOG_PLATFORMS } from "./catalogSources";
 import { clientKeyForAppId, type CatalogInstallMode, type CatalogSelection } from "./clientUpdates";
 
 export type SelectedTarget = CatalogSelection & { installMode: CatalogInstallMode };
@@ -9,8 +9,11 @@ export type SelectedTarget = CatalogSelection & { installMode: CatalogInstallMod
 // or clears it. Absence alone means "follow latest".
 export type SavedTargets = Partial<Record<ClientKey, SelectedTarget | null>>;
 
-function storageKey(client: ClientKey, slot = "") {
-  return slot ? "cca.ui.catalogTarget.v2." + client + "." + slot : "cca.ui.catalogTarget.v1." + client;
+// The uninstalled client and each selected delivery track / instance own
+// separate choices. The same scope also applies when storage is disabled.
+export function catalogTargetKey(scan: AllAppsScanReport | null, client: ClientKey) {
+  const slot = targetSlot(scan, client);
+  return "cca.ui.catalogTarget.v1." + detectCurrentPlatform(scan) + "." + client + (slot ? "." + slot : "");
 }
 
 function decodeTarget(client: ClientKey, raw: string): SelectedTarget | null {
@@ -27,27 +30,18 @@ function decodeTarget(client: ClientKey, raw: string): SelectedTarget | null {
   }
 }
 
-export function loadCatalogTargets(scan: AllAppsScanReport | null = null): SavedTargets {
+export function loadCatalogTargets(scan: AllAppsScanReport | null): SavedTargets {
   const targets: SavedTargets = {};
+  if (!scan) return targets;
   for (const client of CLIENT_ORDER) {
     try {
       const active = activeInstallation(scan, client);
       if (client === "claude" && active && active.channel !== "system") continue;
-      const slot = targetSlot(scan, client);
-      const scoped = window.localStorage.getItem(storageKey(client, slot));
-      if (scoped !== null) {
-        if (scoped !== "latest") {
-          const target = decodeTarget(client, scoped);
-          targets[client] = active && target && active.channel !== target.installMode ? null : target;
-        }
-        continue;
-      }
-      // A legacy pin is eligible only for its own delivery method.
-      if (slot.includes(".") || (active && isPortableTrack(active.track))) continue;
-      const raw = window.localStorage.getItem(storageKey(client));
+      const raw = window.localStorage.getItem(catalogTargetKey(scan, client));
       if (raw === null) continue;
       const target = decodeTarget(client, raw);
-      if (!active || !target || (target.installMode === active.channel && !active.ambiguousInstaller)) targets[client] = target;
+      targets[client] = target && target.platform === detectCurrentPlatform(scan) &&
+        (!active || active.channel === target.installMode) ? target : null;
     } catch {
       // Storage can be disabled in the webview. In-memory choices still work.
     }
@@ -55,14 +49,13 @@ export function loadCatalogTargets(scan: AllAppsScanReport | null = null): Saved
   return targets;
 }
 
-export function saveCatalogTarget(client: ClientKey, target?: SelectedTarget, slot = ""): boolean {
+export function saveCatalogTarget(client: ClientKey, target: SelectedTarget | undefined, scan: AllAppsScanReport | null): boolean {
   try {
-    const key = storageKey(client, slot);
+    if (!scan) return false;
+    const key = catalogTargetKey(scan, client);
     if (target) {
       const { id, platform, version, sha256, installMode } = target;
       window.localStorage.setItem(key, JSON.stringify({ id, platform, version, sha256, installMode }));
-    } else if (slot) {
-      window.localStorage.setItem(key, "latest");
     } else {
       window.localStorage.removeItem(key);
     }

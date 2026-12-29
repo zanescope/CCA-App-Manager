@@ -11,8 +11,8 @@ mod factories;
 pub(super) mod inventory;
 
 const GATE: adapter_shared::Sentinel<'static> = adapter_shared::Sentinel {
-    begin: "/* CCA_I18N_BEGIN:codex-renderer:v2 */",
-    end: "/* CCA_I18N_END:codex-renderer:v2 */",
+    begin: "/* CCA_I18N_BEGIN:codex-renderer:v1 */",
+    end: "/* CCA_I18N_END:codex-renderer:v1 */",
 };
 
 fn requires_external_webview(app: &asar_core::ParsedAsar) -> Result<bool> {

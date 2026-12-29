@@ -138,13 +138,11 @@ pub fn compile(
         preset_host(&raw)?;
         mirror_base_urls.push(raw);
     }
-    // Configurations from the previous release remain valid inputs.
-    // Both producers serialize the same current wire format after validation.
-    if !matches!(source.schema_version, 1 | 2) || !valid_id(&source.flavor_id) {
+    if source.schema_version != 1 || !valid_id(&source.flavor_id) {
         return Err("invalid flavor identity or schemaVersion");
     }
     let mut flavor = BuildFlavor {
-        schema_version: 1,
+        schema_version: source.schema_version,
         flavor_id: source.flavor_id,
         allow_custom_endpoints: source.allow_custom_endpoints,
         always_allow_official_subscription: source.always_allow_official_subscription,

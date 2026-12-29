@@ -925,53 +925,6 @@ fn disk_contracts_preserve_flavor_bytes_raw_actions_and_generation_one_recovery(
 }
 
 #[test]
-fn historical_sidebar_marker_readers_preserve_all_three_generations() {
-    use adapter_codex::account_portal::installed_sidebar_info;
-    use asar_core::fixture::AsarFixtureBuilder;
-    let dir = tempfile::tempdir().unwrap();
-    let webview = "5609ffc31be92c3fea3193bec625386595bdb74b84c48916c096d6ebe191c578";
-    for (schema, marker, version, renderer) in [
-        (
-            1,
-            include_str!("../../../../tests/fixtures/disk-v1/marker1.json"),
-            "26.1120.6357.0",
-            None,
-        ),
-        (
-            2,
-            include_str!("../../../../tests/fixtures/disk-v1/marker2.json"),
-            "26.1123.13983.0",
-            Some(webview),
-        ),
-        (
-            3,
-            include_str!("../../../../tests/fixtures/disk-v1/marker3.json"),
-            "26.1218.42203",
-            None,
-        ),
-    ] {
-        let path = dir.path().join(format!("stock-{schema}.asar"));
-        AsarFixtureBuilder::new()
-            .add_text(".vite/build/cca-account-portal.cjs", "module.exports = {};")
-            .add_text(".vite/build/cca-account-portal-install-v1.json", marker)
-            .add_text(
-                ".vite/build/main-3.js",
-                "require('./cca-account-portal.cjs');",
-            )
-            .write_to_disk(&path)
-            .unwrap();
-        let info = installed_sidebar_info(&path, renderer).unwrap().unwrap();
-        assert_eq!(info.schema_version, schema);
-        assert_eq!(info.requires_stock_restore, matches!(schema, 1 | 2));
-        assert_eq!(info.version, version);
-        assert!(info.main_chunk.is_some());
-        if schema == 2 {
-            assert!(installed_sidebar_info(&path, None).is_err());
-        }
-    }
-}
-
-#[test]
 fn sidebar_marker_reader_validates_v1_contract() {
     use adapter_codex::account_portal::installed_sidebar_info;
     use asar_core::fixture::AsarFixtureBuilder;
@@ -987,11 +940,10 @@ fn sidebar_marker_reader_validates_v1_contract() {
         )
         .write_to_disk(&path)
         .unwrap();
-    let info = installed_sidebar_info(&path, None).unwrap().unwrap();
+    let info = installed_sidebar_info(&path).unwrap().unwrap();
     assert_eq!(info.schema_version, 1);
-    assert!(!info.requires_stock_restore);
     assert_eq!(info.version, "26.1218.42203");
-    assert_eq!(info.main_chunk.as_deref(), Some(".vite/build/main-3.js"));
+    assert_eq!(info.main_chunk, ".vite/build/main-3.js");
 }
 
 #[test]

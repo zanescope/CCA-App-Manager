@@ -500,7 +500,7 @@ fn rewrite_live_receipt(f: &Fixture, tx: &str, change: impl FnOnce(&mut Value)) 
 }
 
 #[test]
-fn codex_context_window_legacy_live_v4_recovers_only_a_matching_route() {
+fn codex_context_window_recovers_only_a_matching_route() {
     for applied in [false, true] {
         let (_tmp, f) = configured();
         let file = f.home.join("config.toml");
@@ -510,15 +510,12 @@ fn codex_context_window_legacy_live_v4_recovers_only_a_matching_route() {
         );
         fs::write(&file, &config).unwrap();
         let commit = prepare(&f.engine(), &f.home, Slot::Provider);
-        // Recreate the durable V4 payload predating managed token budgets.
-        let pending = rewrite_live_receipt(&f, &commit.transaction, |payload| {
-            for side in ["before", "after"] {
-                let route = payload[side].as_object_mut().unwrap();
-                route.remove("model_context_window");
-                route.remove("model_auto_compact_token_limit");
-                assert_eq!(route.len(), 3);
-            }
-        });
+        let pending = f
+            .shared
+            .install_dir_for(&f.home)
+            .unwrap()
+            .1
+            .join("connection-codex/pending.json");
         let engine = f.engine();
         if applied {
             app_server_write(&f.home, &commit);
@@ -553,7 +550,7 @@ fn codex_context_window_legacy_live_v4_recovers_only_a_matching_route() {
 }
 
 #[test]
-fn codex_context_window_transitional_v4_compares_recorded_and_omitted_values() {
+fn codex_context_window_recovery_requires_both_recorded_limits() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());
     f.initialize();
@@ -565,15 +562,25 @@ fn codex_context_window_transitional_v4_compares_recorded_and_omitted_values() {
     let file = f.home.join("config.toml");
     for slot in [Slot::Provider, Slot::Official] {
         let commit = prepare(&engine, &f.home, slot);
-        rewrite_live_receipt(&f, &commit.transaction, |payload| {
-            for side in ["before", "after"] {
-                for key in ["model_context_window", "model_auto_compact_token_limit"] {
-                    if payload[side][key].is_null() {
-                        payload[side].as_object_mut().unwrap().remove(key);
-                    }
-                }
+        for side in ["before", "after"] {
+            for key in ["model_context_window", "model_auto_compact_token_limit"] {
+                let mut recorded = Value::Null;
+                let pending = rewrite_live_receipt(&f, &commit.transaction, |payload| {
+                    recorded = payload[side].as_object_mut().unwrap().remove(key).unwrap();
+                });
+                let disk = fs::read(&file).unwrap();
+                let marker = fs::read(&pending).unwrap();
+                assert!(matches!(
+                    engine.recover_codex_live(&f.home, None),
+                    Err(ConnectionError::Invalid)
+                ));
+                assert_eq!(fs::read(&file).unwrap(), disk);
+                assert_eq!(fs::read(&pending).unwrap(), marker);
+                rewrite_live_receipt(&f, &commit.transaction, |payload| {
+                    payload[side][key] = recorded;
+                });
             }
-        });
+        }
         assert!(matches!(
             engine.recover_codex_live(&f.home, None),
             Err(ConnectionError::Pending)
@@ -596,7 +603,7 @@ fn codex_context_window_transitional_v4_compares_recorded_and_omitted_values() {
 }
 
 #[test]
-fn codex_context_window_new_live_v4_records_explicit_absence_and_refuses_drift() {
+fn codex_context_window_records_explicit_absence_and_refuses_drift() {
     let (_tmp, f) = configured();
     let commit = prepare(&f.engine(), &f.home, Slot::Provider);
     {
@@ -791,7 +798,7 @@ fn workbench_offline_switch_migrates_bidirectionally_even_after_live_hot_switch(
     let home = &fixture.home;
     let engine = fixture.engine();
 
-    // 1. Hot-switch Official -> Provider inside Codex (stamps CodexLiveV4, leaves history alone)
+    // 1. Hot-switch Official -> Provider inside Codex (stamps the live Codex route, leaves history alone)
     let commit = prepare(&engine, home, Slot::Provider);
     app_server_write(home, &commit);
     assert_eq!(

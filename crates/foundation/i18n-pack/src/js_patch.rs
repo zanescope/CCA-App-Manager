@@ -15569,7 +15569,7 @@ fn graph_key(
 ) -> Option<cache::Key> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    digest.update(b"archive-key-flow-v3");
+    digest.update(b"cca:js-analysis:archive-key-flow:v1");
     digest.update((modules.len() as u64).to_le_bytes());
     for (module, scan) in modules.iter().zip(scans) {
         digest.update(scan.key.unwrap_or_else(|| cache::module_key(module)));

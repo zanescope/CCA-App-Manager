@@ -144,8 +144,8 @@ pub(super) struct PublishRecoveryOutcome {
 }
 
 impl OperationCoordinator {
-    /// Unified lock-inner recovery for BOTH M2.1 (`portable-staging.json`) and M2.2-L
-    /// (`dir-publish.json`) interrupted directory publishes.
+    /// Recover interrupted staging and directory publication under the installation lock
+    /// using the persisted operation records.
     ///
     /// Called by EVERY lock-holding Codex entry point (localize, restore, backup, conflict
     /// cleanup, etc.) so a user restarting into normal desktop operations after a publish crash
@@ -677,7 +677,7 @@ impl OperationCoordinator {
             }
         }
 
-        // Source #4b: Pending M2.1 `portable-staging.json` markers under `shared_state`
+        // Source #4b: Pending `portable-staging.json` markers under `shared_state`
         if app_filter.is_none() || app_filter == Some("codex") {
             for (dest_root, staging_dir) in self.list_pending_portable_staging_paths()? {
                 push_if_new(dest_root);
@@ -691,7 +691,7 @@ impl OperationCoordinator {
     }
 
     /// Determine whether ANY other Codex installation still exists on disk (another ZIP install,
-    /// an M2.1 Store-cloned portable copy in `registered-installations.json`, or the default
+    /// a Store-cloned portable copy in `registered-installations.json`, or the default
     /// `<codex_home>/zh-cn-patched` directory) before touching shared `config.toml`.
     fn has_other_codex_installation(
         &self,
@@ -1582,7 +1582,7 @@ impl OperationCoordinator {
                 self.finalize_msix_provenance_publish(lk, jrn, cred)
                     .map_err(|e| InstallerError::Hook(Box::new(e)))
             };
-        let finalize_legacy = |lk: &TargetLockGuard| {
+        let finalize_staging = |lk: &TargetLockGuard| {
             self.reconcile_existing_portable_staging(lk)
                 .map(|_| ())
                 .map_err(|e| InstallerError::Hook(Box::new(e)))
@@ -1615,7 +1615,7 @@ impl OperationCoordinator {
             installer::portable_publish::PublishHooks {
                 store_finalize: Some(&finalize_store),
                 msix_provenance_finalize: Some(&finalize_msix),
-                legacy_staging: Some(&finalize_legacy),
+                staging_finalizer: Some(&finalize_staging),
                 rich_staging_validator: Some(&rich_validator),
                 ..Default::default()
             },

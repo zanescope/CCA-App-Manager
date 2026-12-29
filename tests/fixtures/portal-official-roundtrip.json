@@ -1,6 +1,7 @@
 {
   "current": {
-    "format": "V1",
+    "schemaVersion": 1,
+    "kind": "standard",
     "slot": "Provider",
     "provider": "connection-fixture"
   },

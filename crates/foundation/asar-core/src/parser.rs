@@ -586,15 +586,6 @@ pub fn unpacked_sidecar_dir(asar_path: &Path) -> PathBuf {
 /// Compute a deterministic SHA-256 tree digest of `<asar>.unpacked` (sorted relative paths,
 /// byte lengths, and file SHA-256s). Returns `Ok(None)` when no `.unpacked` directory exists.
 pub fn compute_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> {
-    unpacked_tree_digest(asar_path, true)
-}
-
-/// Compatibility check for existing v1 receipts. Never use this digest for new snapshots.
-pub fn legacy_unpacked_tree_digest(asar_path: &Path) -> Result<Option<String>> {
-    unpacked_tree_digest(asar_path, false)
-}
-
-fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<String>> {
     let sidecar = unpacked_sidecar_dir(asar_path);
     match fs::symlink_metadata(&sidecar) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -648,7 +639,7 @@ fn unpacked_tree_digest(asar_path: &Path, normalize: bool) -> Result<Option<Stri
     let mut files = BTreeMap::new();
     let physical = fs::canonicalize(&sidecar)?;
     walk(&physical, &physical, &mut files)?;
-    if normalize {
+    {
         let metadata = |rel: &str| {
             let leaf = rel.rsplit('/').next().unwrap_or(rel);
             [".DS_Store", "Thumbs.db"].iter().any(|expected| {

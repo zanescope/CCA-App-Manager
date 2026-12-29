@@ -66,15 +66,15 @@ pub(super) fn plan(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
 }
 
 fn plan_inner(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
-    let profiles = [("V1", HOOKS), ("V19", CLASSIC_HOOKS)].map(|(tag, hooks)| {
+    let profiles = [("PICKER", HOOKS), ("CLI", CLASSIC_HOOKS)].map(|(tag, hooks)| {
         hooks
             .iter()
             .enumerate()
             .map(|(index, (a, b))| {
-                let legacy = b.replace('@', BRIDGE);
-                let marker = format!("CCA_MODEL_HOOK_{tag}_{index}");
-                let current = format!("/*{marker}_BEGIN*/{legacy}/*{marker}_END*/");
-                (*a, legacy, current)
+                let body = b.replace('@', BRIDGE);
+                let marker = format!("CCA_MODEL_HOOK_V1_{tag}_{index}");
+                let current = format!("/*{marker}_BEGIN*/{body}/*{marker}_END*/");
+                (*a, body, current)
             })
             .collect::<Vec<_>>()
     });
@@ -95,14 +95,14 @@ fn plan_inner(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
         {
             continue;
         }
-        let legacy = name.starts_with(".vite/build/index.chunk-")
+        let profile_module = name.starts_with(".vite/build/index.chunk-")
             || name == ".vite/build/managedConfigSchemas.js";
         if entry.is_symlink || entry.unpacked {
-            complete &= !legacy;
+            complete &= !profile_module;
             continue;
         }
         let Ok(src) = parsed.read_entry_utf8(name) else {
-            complete &= !legacy;
+            complete &= !profile_module;
             continue;
         };
         let managed =
@@ -119,18 +119,21 @@ fn plan_inner(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
             for (a, _, current) in profiles.iter().flatten() {
                 clean = clean.replace(current, a);
             }
-            // Only the original profile was ever shipped without markers.
-            for (a, legacy, _) in &profiles[0] {
-                clean = clean.replace(legacy, a);
-            }
-            if clean.contains("CCA_MODEL_HOOK_") {
+            // Restore only tagged, byte-exact edits. A naked hook body
+            // cannot authorize rewriting the host's own code.
+            if clean.contains("CCA_MODEL_HOOK_")
+                || profiles
+                    .iter()
+                    .flatten()
+                    .any(|(_, body, _)| clean.contains(body))
+            {
                 return Err(crate::ClaudeError::InvalidPack(
                     "模型选择器哨兵版本不受支持或已损坏。".into(),
                 ));
             }
         }
         let mut positions = Vec::new();
-        if install && legacy {
+        if install && profile_module {
             for (hooks, totals) in profiles.iter().zip(&mut counts) {
                 for (k, (a, _, _)) in hooks.iter().enumerate() {
                     if schema_anchor(a) == name.ends_with("managedConfigSchemas.js") {
@@ -161,7 +164,7 @@ fn plan_inner(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
             }
         }
         if !edits.is_empty() || !positions.is_empty() || clean != src {
-            files.push((name.clone(), src, clean, edits, legacy));
+            files.push((name.clone(), src, clean, edits, profile_module));
         }
     }
     let mut matched = profiles
@@ -186,10 +189,10 @@ fn plan_inner(parsed: &ParsedAsar, install: bool) -> Result<ModelPlan> {
     let mut active = selected.is_some() || dynamic;
     let mut next_files = Vec::new();
     if active {
-        for (name, _, clean, edits, legacy) in &files {
+        for (name, _, clean, edits, profile_module) in &files {
             let next = if let Some(hooks) = selected {
                 let mut text = clean.clone();
-                if *legacy {
+                if *profile_module {
                     for (a, _, b) in hooks {
                         if schema_anchor(a) == name.ends_with("managedConfigSchemas.js")
                             && text.contains(a)
@@ -426,9 +429,9 @@ mod tests {
     }
 
     #[test]
-    fn each_hook_has_a_versioned_inverse_and_legacy_bytes_are_preserved() {
+    fn each_hook_has_one_exact_inverse_and_untagged_input_is_rejected() {
         let mut raw = BTreeMap::<String, Vec<u8>>::new();
-        let mut old = raw.clone();
+        let mut untagged = raw.clone();
         let mut tagged = raw.clone();
         for (index, &(anchor, template)) in HOOKS.iter().enumerate() {
             let path = if schema_anchor(anchor) {
@@ -436,18 +439,19 @@ mod tests {
             } else {
                 ".vite/build/index.chunk-golden.js"
             };
-            let legacy = template.replace('@', BRIDGE);
+            let body = template.replace('@', BRIDGE);
             raw.entry(path.into())
                 .or_default()
                 .extend_from_slice(fixture(index, anchor).as_bytes());
-            old.entry(path.into())
+            untagged
+                .entry(path.into())
                 .or_default()
-                .extend_from_slice(fixture(index, &legacy).as_bytes());
+                .extend_from_slice(fixture(index, &body).as_bytes());
             tagged.entry(path.into()).or_default().extend_from_slice(
                 fixture(
                     index,
                     &format!(
-                    "/*CCA_MODEL_HOOK_V1_{index}_BEGIN*/{legacy}/*CCA_MODEL_HOOK_V1_{index}_END*/"
+                    "/*CCA_MODEL_HOOK_V1_PICKER_{index}_BEGIN*/{body}/*CCA_MODEL_HOOK_V1_PICKER_{index}_END*/"
                 ),
                 )
                 .as_bytes(),
@@ -467,8 +471,8 @@ mod tests {
                 .collect::<BTreeMap<_, _>>()
         };
         assert_eq!(edits(&raw, true), tagged);
-        assert_eq!(edits(&old, false), raw);
-        assert_eq!(edits(&old, true), tagged);
+        assert!(changes(&parse(&untagged), false).is_err());
+        assert!(changes(&parse(&untagged), true).is_err());
         assert_eq!(edits(&tagged, false), raw);
         assert!(edits(&tagged, true).is_empty());
         let file = tagged.values_mut().next().unwrap();
