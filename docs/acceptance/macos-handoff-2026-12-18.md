@@ -2,14 +2,14 @@
 
 ## 当前验收入口
 
-2026-12-30，候选分支为 `origin/codex/review-0.1.0-7139`。本轮生产代码基线为 `437af94`。先记录实际检出的完整提交号。原有 Mac 验收工作区继续保留，建议在仓库根目录用以下命令建立独立目录。
+2026-12-30，候选分支为 `origin/codex/review-0.1.0-7139`。本轮生产代码基线为 `0b055f4`。先记录实际检出的完整提交号。原有 Mac 验收工作区继续保留，建议在仓库根目录用以下命令建立独立目录。
 
 ```sh
 git fetch --no-tags origin refs/heads/codex/review-0.1.0-7139
 git worktree add --detach ../CCA-App-Manager-macos-0.1.0 FETCH_HEAD
 cd ../CCA-App-Manager-macos-0.1.0
 git rev-parse HEAD
-git merge-base --is-ancestor 437af94 HEAD
+git merge-base --is-ancestor 0b055f4 HEAD
 ```
 
 **这是提供给实机验证的源码候选。** 已通过 Windows 前端 942 项、严格类型检查和 12 组 Edge 回归。终态工作区和三端五版本三语言回放仍在核对中。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。历史验收记录不作为 0.1.0 的实机结果。
@@ -90,7 +90,7 @@ git merge-base --is-ancestor 437af94 HEAD
 | --- | --- | --- |
 | A1、A4、A6、E4 | 用独立候选检查管理器自更新、DMG 挂载后取消、文件被替换、退出和审计刷新。两套布局都检查下载、取消、重试、未完成退出。 | 安装凭证和选中构建一致，替换后旧凭证无效。仅挂载或取消不能算安装成功。提交中不能被强制退出，审计报错不改写业务结果。 |
 | A2、A3、B5、E1、E2 | 用隔离样本覆盖两个 Applications 路径、祖先符号链接、只读卷、并发操作、Helper 残留和 PID 重用。先预览清理，切换副本再核对旧确认。 | 扫描无写入，异常路径拒绝修改。只关闭已确认的进程，只处理目标安装。未选副本、独立 CLI、IDE、共享配置和数据保留，L4 另行确认。实际移入废纸篓和放回应在可丢弃环境执行。 |
-| B1、B5–B7、E3 | 用旧版暂存、旧备份和未结算事务夹具模拟中断，重启恢复两次。比对原始文件、签名、完整性槽、活动备份和审计。 | 旧事务可读，恢复幂等，未结算不得清备份。配置标识原始字节、落盘动作和 v1 清单不变。失败时保留恢复材料。 |
+| B1、B5–B7、E3 | 用格式 1 的暂存、备份和未结算事务夹具模拟中断，重启恢复两次。比对原始文件、签名、完整性槽、活动备份和审计。 | 本次产生的事务可重复恢复，未结算不得清备份。未知记录必须拒绝并保留现场。配置标识原始字节、落盘动作和 v1 清单不变。失败时保留恢复材料。 |
 | A5、C1、C2、C6、C7 | 在合成账户检查导入、只保存、取消、回环 HTTP、默认端口、同源改路径、307、跨源换钥和迟到响应。使用 `localhost`、`127.0.0.1`、`[::1]`，单独检查 `fe80::1%lo0`。 | 预览不写盘、不自动请求模型。用户主动检查才请求。拒绝非回环 HTTP、跨源复用密钥及不安全跳转。切换目标后旧响应不得覆盖当前选择。真实钥匙串授权、拒绝及重启另验。 |
 | B3、C4、D3 | 核实 Claude Desktop 与 Code 的不同配置根、多个非空会话桶、运行组件包和架构切片。用测试资源检查 `claude.app.tar.zst`、冷下载、离线复用和再次扫描。 | 需要时显式选桶，不能覆盖其他桶或用户新增项。桌面和 CLI 不串写。只清理已结算的暂存文件。不得借临时主目录启动原厂 Claude。 |
 
@@ -349,9 +349,18 @@ cargo test --locked -p connections --test switch -- last_profile_requires interr
 
 ## 独立交叉复核追加验证
 
+已完成较早候选测试的实机，请在同一设备记录本次完整提交号，补跑以下三项。保留原记录中的版本、温度状态、退出码和计数。
+
+- 对 Codex 的两个可空上下文限额分别检查未设置与明确设置的导入、预览和切线，确认未设置时仍有字段且值为空。配置缺字段时不得推断用户设置。
+- 使用合成事务测试手工解除。实际日志缺失的活动事务目录必须先阻断新操作，仅在人工确认后收尾。非空损坏文件和无法识别的记录始终保留，不能把诊断结果写回原文件。
+- 验证可写副本的归档规划目录在每次核验结束后释放。Windows 的 Codex 侧栏组合操作由 Windows 用例验收，Mac 继续按实际可用的菜单入口和原生词表路径核对。
+
+
 独立复核的前置对照使用 `7bc38c7`。本轮交付以 `0.1.0` 终态验收为准。接收时以压缩包实际提交号和配套校验文件为准。先确认和旧的 `7139a02` 交接包分开存放。下列夹具验证不用真实服务商账户，也不要求启动原厂应用。
 
 ```sh
+cargo test --locked -p electron-state --lib -- preparing_journal_precedes_preimages
+cargo test --locked -p tx-engine --lib -- journal::boundary_tests
 cargo test --locked -p connections --test switch -- retirement:: batch_recovery
 cargo test --locked -p adapter-claude --lib -- joint_legacy_bridge joint_electron_bindings
 cargo test --locked -p workbench --test suite_a_claude_antigravity -- interrupted_gateway_handoff
