@@ -748,15 +748,18 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
         assert!(fs::read_to_string(f.home.join("config.toml"))
             .unwrap()
             .contains(rotated));
-        for selected in [&a, &b] {
+        let delete = |selected: &Value| {
             invoke(
                 &view,
                 "delete_connection_profile",
                 json!({"client":"codex","profileId":selected}),
             )
-            .unwrap();
-        }
-        assert_eq!(list(), json!([]));
+        };
+        delete(&a).unwrap();
+        let denied = delete(&b).unwrap_err();
+        assert_eq!(denied["code"], "precondition_failed");
+        assert_eq!(denied["message"], "请先切回官方，再删除最后一个档案。");
+        assert_eq!(list().as_array().unwrap().len(), 1);
         assert!(fs::read_to_string(f.home.join("config.toml"))
             .unwrap()
             .contains(rotated));
@@ -764,6 +767,8 @@ fn saved_profiles_select_exact_key_on_the_same_endpoint_in_both_flavors() {
             confirm(&view, &preview(&view, json!({"kind":"official"}))).unwrap(),
             "Official"
         );
+        delete(&b).unwrap();
+        assert_eq!(list(), json!([]));
         assert_eq!(
             fs::read(f.home.join("config.toml")).unwrap(),
             CONFIG.as_bytes()

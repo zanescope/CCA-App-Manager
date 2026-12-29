@@ -140,7 +140,9 @@ fn tx_code(error: &tx_engine::TxError) -> ErrorCode {
 fn connection_code(error: &connections::ConnectionError) -> ErrorCode {
     use connections::ConnectionError::*;
     match error {
-        Invalid | Conflict | Endpoint | ManagedDesktop => ErrorCode::PreconditionFailed,
+        Invalid | Conflict | LastProfileInUse | Endpoint | ManagedDesktop => {
+            ErrorCode::PreconditionFailed
+        }
         Pending => ErrorCode::ManualReviewRequired,
         Busy => ErrorCode::ProcessRunning,
         VaultFull => ErrorCode::CredentialStoreFull,

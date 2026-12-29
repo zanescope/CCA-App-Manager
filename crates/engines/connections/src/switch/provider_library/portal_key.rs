@@ -52,6 +52,41 @@ impl Saved {
 // Bind edits to the selected credential and routing fields, while using the
 // newest file bytes as the actual transaction preimage.
 impl ConnectionEngine<'_> {
+    fn external_gateway_slot(&self, scope: &Scope) -> String {
+        format!(
+            "external-gateway-{}-{}",
+            scope.id,
+            tx_engine::sha256_hex(self.flavor.as_bytes())
+        )
+    }
+
+    fn external_gateway_records(&self, scope: &Scope) -> Result<Vec<serde_json::Value>> {
+        let Some(raw) = self.vault.get(&self.external_gateway_slot(scope))? else {
+            return Ok(Vec::new());
+        };
+        let records: Vec<serde_json::Value> = decode(raw.as_slice())?;
+        if records.len() > 5
+            || records.iter().any(|row| {
+                row.get("apiKey")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|key| key.trim().is_empty())
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(records)
+    }
+
+    /// Native recovery inspection only. No IPC exposure or implicit activation.
+    pub fn preserved_external_gateways(&self, home: &Path) -> Result<Vec<crate::SecretBytes>> {
+        let scope = Scope::new(self.shared, home, Client::Antigravity)?;
+        let _guard = self.acquire_read_lock(&scope)?;
+        self.external_gateway_records(&scope)?
+            .iter()
+            .map(|record| encode(record).map(crate::SecretBytes::new))
+            .collect()
+    }
+
     pub(in crate::switch) fn preserve_external_gateway(
         &self,
         scope: &Scope,
@@ -71,16 +106,24 @@ impl ConnectionEngine<'_> {
         {
             return Ok(());
         }
-        let raw = zeroize::Zeroizing::new(encode(gateway)?);
-        let name = format!(
-            "external-gateway-{}",
-            digest(&(&scope.id, self.flavor, gateway))?
-        );
-        match self.vault.get(&name)? {
-            Some(stored) if stored.as_slice() == raw.as_slice() => return Ok(()),
-            Some(_) => return Err(Error::Conflict),
-            None => self.vault.put(&name, &raw)?,
+        let active = scope.active()?;
+        if let Some(revision) = active.provider.as_deref() {
+            let saved: Saved = scope.secret(self.vault, revision, "slot")?;
+            if !saved.applied.is_empty() && saved.gateway_edit(current).is_ok() {
+                return Ok(());
+            }
         }
+        let name = self.external_gateway_slot(scope);
+        let mut records = self.external_gateway_records(scope)?;
+        let route = serde_json::Value::Object(gateway.clone());
+        if records.first() == Some(&route) {
+            return Ok(());
+        }
+        records.retain(|old| old != &route);
+        records.insert(0, route);
+        records.truncate(5);
+        let raw = zeroize::Zeroizing::new(encode(&records)?);
+        self.vault.put(&name, &raw)?;
         if self
             .vault
             .get(&name)?
@@ -352,6 +395,7 @@ impl ConnectionEngine<'_> {
         saved.key = key.to_owned();
         saved.portal_write_hash = Some(saved.portal_write_digest(&desired)?);
         Ok(Planned {
+            retire_provider: false,
             preview: SwitchPreview {
                 from: Slot::Provider,
                 to: Slot::Provider,

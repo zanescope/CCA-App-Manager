@@ -138,6 +138,8 @@ pub(super) struct LibraryEdit {
 struct Retired {
     provider: Option<String>,
     staged: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desktop: Option<profiles::DesktopRetirement>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -932,6 +934,9 @@ impl<'a> ConnectionEngine<'a> {
             return Err(Error::Conflict);
         }
         self.vault.put(&scope.library_key(), &bytes)?;
+        if self.library_digest(scope)? != Some(tx_engine::sha256_hex(&bytes)) {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
 
@@ -956,7 +961,7 @@ impl<'a> ConnectionEngine<'a> {
             published: false,
         };
         tx_engine::write_atomic_json(&scope.publication_path(), &marker, tx)?;
-        scope.put(self.vault, tx, "library", &edit)?;
+        self.put_verified(scope, tx, "library", &edit)?;
         Ok(())
     }
 
@@ -977,6 +982,18 @@ impl<'a> ConnectionEngine<'a> {
         {
             if !marker.published {
                 let edit: LibraryEdit = scope.secret(self.vault, &marker.tx, "library")?;
+                if let Some(removal) = edit.retire.as_ref().and_then(|old| old.desktop.as_ref()) {
+                    if scope.client != Client::ClaudeDesktop
+                        || active.slot != Slot::Official
+                        || active.provider.is_some()
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let live = scope.read_profiles()?;
+                    let entry = scope.read_desktop_applied_entry(&live)?;
+                    let desired = removal.apply(&live, entry.as_deref().map(Vec::as_slice))?;
+                    scope.write_profiles_atomic(&live, &desired, &marker.tx)?;
+                }
                 self.publish_library(scope, &edit)?;
                 if let Some(retired) = edit.retire {
                     for (old, current, role) in [
@@ -988,6 +1005,10 @@ impl<'a> ConnectionEngine<'a> {
                                 return Err(Error::Conflict);
                             }
                             self.vault.remove(&scope.key(&old, role)?)?;
+                            if role == "slot" {
+                                self.vault.remove(&scope.key(&old, "dormant-gateway")?)?;
+                                self.vault.remove(&scope.key(&old, "extended-origin")?)?;
+                            }
                         }
                     }
                 }
@@ -1017,17 +1038,30 @@ impl<'a> ConnectionEngine<'a> {
 
     pub fn delete_provider_profile(&self, home: &Path, client: Client, id: &str) -> Result<()> {
         self.delete_provider_with_cleanup(home, client, id, |_| Ok(()))
+            .map(|_| ())
+    }
+
+    pub(super) fn detached_provider(&self, scope: &Scope, active: &Active) -> Result<bool> {
+        let Some(revision) = active.provider.as_deref() else {
+            return Ok(false);
+        };
+        let Some(bytes) = self.vault.get(&scope.library_key())? else {
+            return Ok(false);
+        };
+        let library: ProviderLibrary = decode(bytes.as_slice())?;
+        Ok(library.detached_revision.as_deref() == Some(revision) || library.entries.is_empty())
     }
 
     /// The native portal may only lose its selected route after an explicit
     /// return to Official. Hold the physical home lock through mirror removal.
+    /// True means a credential was detached, retired or the last row deleted.
     pub fn delete_provider_with_cleanup(
         &self,
         home: &Path,
         client: Client,
         id: &str,
         clear: impl FnOnce(Slot) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         tx_engine::validate_id(id)?;
         let scope = Scope::new(self.shared, home, client)?;
         let tx = tx_engine::next_tx_id("connection-library");
@@ -1043,26 +1077,26 @@ impl<'a> ConnectionEngine<'a> {
             .iter()
             .position(|entry| entry.id == id && self.endpoints.check(&entry.profile).is_ok())
         else {
-            return Ok(());
+            return Ok(false);
         };
         let removed = library.entries.remove(index);
         let active = scope.active()?;
+        if library.entries.is_empty() && active.slot == Slot::Provider {
+            return Err(Error::LastProfileInUse);
+        }
         let mut target = active.clone();
         let mut detached = false;
-        if let Some(revision) = active
-            .provider
-            .as_deref()
-            .filter(|_| client != Client::ClaudeCode)
-        {
+        if let Some(revision) = active.provider.as_deref() {
             // A pending edit can already have changed the row's URL and model.
             // Otherwise the original credential may still have an exact copy.
             detached = if library.entries.is_empty() {
                 true
             } else {
                 let saved: Saved = scope.secret(self.vault, revision, "slot")?;
-                let owner = library
-                    .pending_id(Some(revision))
-                    .map_or(removed.profile == saved.profile, |pending| pending == id);
+                let owner = library.pending_id(Some(revision)).map_or(
+                    removed.profile == saved.profile && removed.key == saved.key,
+                    |pending| pending == id,
+                );
                 owner
                     && !library
                         .entries
@@ -1075,7 +1109,7 @@ impl<'a> ConnectionEngine<'a> {
         }
         if let Some(revision) = &active.staged_provider {
             let draft: StagedProvider = scope.secret(self.vault, revision, "staged")?;
-            if draft.belongs_to(&removed) {
+            if draft.profile_id.as_deref() == Some(id) || draft.belongs_to(&removed) {
                 target.staged_provider = None;
             }
         }
@@ -1089,20 +1123,43 @@ impl<'a> ConnectionEngine<'a> {
         if library.last_applied_id.as_deref() == Some(id) {
             library.last_applied_id = None;
         }
-        if client == Client::Antigravity && (library.entries.is_empty() || detached) {
+        let mut desktop = None;
+        if library.entries.is_empty() || detached {
             clear(active.slot)?;
             if active.slot == Slot::Official {
+                if active.format == Format::DesktopOfficialV3 {
+                    let revision = active.provider.as_deref().ok_or(Error::Invalid)?;
+                    let saved: Saved = scope.secret(self.vault, revision, "slot")?;
+                    let live = scope.read_profiles()?;
+                    let entry = scope.read_desktop_applied_entry(&live)?;
+                    let proof = scope
+                        .dormant_gateway(self.vault, &active)?
+                        .ok_or(Error::Invalid)?;
+                    desktop = profiles::DesktopRetirement::plan(
+                        &live,
+                        &saved.applied,
+                        proof,
+                        entry.as_deref().map(Vec::as_slice),
+                    )?;
+                }
+                target.format = Format::V1;
                 target.provider = None;
+                // Keep the opaque tombstone until a new explicit activation.
+                // A stale V1 cursor must never borrow another row's key.
                 if library.entries.is_empty() {
                     target.staged_provider = None;
                 }
             }
         }
+        let retire_draft = library.entries.is_empty()
+            || detached
+            || active.staged_provider != target.staged_provider;
         let edit = LibraryEdit {
             id: id.to_owned(),
             previous,
             library,
             retire: (active != target).then(|| Retired {
+                desktop,
                 provider: active
                     .provider
                     .clone()
@@ -1120,7 +1177,7 @@ impl<'a> ConnectionEngine<'a> {
             tx_engine::write_atomic_json(&scope.dir.join("current.json"), &target, &tx)?;
             self.settle_library(&scope, None)?;
         }
-        Ok(())
+        Ok(retire_draft)
     }
 
     pub fn project_native_gateway(&self, home: &Path, slot: Slot) -> Result<()> {

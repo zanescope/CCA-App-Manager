@@ -272,6 +272,14 @@ fn profile_balance_on_gateway_uses_the_applied_revision_even_after_an_edit() {
         engine
             .delete_provider_profile(&f.home, client, &duplicate)
             .unwrap();
+        assert!(engine
+            .delete_provider_profile(&f.home, client, &id)
+            .is_err());
+        assert!(query(Some(&id), BALANCE).unwrap().key() == KEY);
+        assert_eq!(
+            select_on(&engine, &f.home, client, official()),
+            Slot::Official
+        );
         engine
             .delete_provider_profile(&f.home, client, &id)
             .unwrap();

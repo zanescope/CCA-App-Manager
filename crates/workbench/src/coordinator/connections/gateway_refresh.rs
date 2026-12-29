@@ -215,9 +215,29 @@ fn gateway_profile_list_uses_the_committed_route_while_another_profile_is_staged
         .unwrap()
         .iter()
         .all(|row| !row.is_active && !row.has_pending_changes));
+    assert!(matches!(
+        engine.delete_provider_profile(&home, client, &b),
+        Err(ConnectionError::LastProfileInUse)
+    ));
+    assert_eq!(fs::read(&config).unwrap(), bytes);
+    let official = Selection::Official(connections::OfficialProfile);
+    let preview = engine.preview(&home, client, official).unwrap();
+    assert_eq!(
+        engine
+            .confirm(&home, client, official, &preview.confirmation, &|| Ok(()))
+            .unwrap(),
+        Slot::Official
+    );
+    let contents = || {
+        config
+            .try_exists()
+            .unwrap()
+            .then(|| fs::read(&config).unwrap())
+    };
+    let official_config = contents();
     engine.delete_provider_profile(&home, client, &b).unwrap();
     assert!(list().unwrap().is_empty());
-    assert_eq!(fs::read(&config).unwrap(), bytes);
+    assert_eq!(contents(), official_config);
 }
 
 #[test]

@@ -29,6 +29,8 @@ pub enum ConnectionError {
     Invalid,
     #[error("配置在预览后发生变化，请重新预览或核对未决切换。")]
     Conflict,
+    #[error("请先切回官方，再删除最后一个档案。")]
+    LastProfileInUse,
     #[error("此发行版未授权这个服务商地址。")]
     Endpoint,
     #[error("客户端正在使用配置，或当前操作不允许写入。")]

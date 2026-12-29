@@ -679,4 +679,20 @@ fn recovery_retains_unsubmitted_portal_drafts_until_a_switch_really_commits() {
     }
     select_provider(&view, KEY);
     assert!(vault.get(&slot).unwrap().is_none());
+    let rows = invoke(&view, "list_connection_profiles", json!({"client":"codex"})).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let delete = || {
+        invoke(
+            &view,
+            "delete_connection_profile",
+            json!({"client":"codex", "profileId":rows[0]["id"]}),
+        )
+    };
+    vault.put(&slot, &record).unwrap();
+    assert!(delete().is_err());
+    assert_eq!(vault.get(&slot).unwrap().unwrap().as_slice(), record);
+    return_official(&view);
+    vault.put(&slot, &record).unwrap();
+    delete().unwrap();
+    assert!(vault.get(&slot).unwrap().is_none());
 }

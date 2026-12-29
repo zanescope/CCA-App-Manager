@@ -188,7 +188,7 @@ impl ConnectionEngine<'_> {
         let mut target = Active {
             format: Format::CodexLiveV4,
             slot: to,
-            provider: pending.previous.clone(),
+            provider: pending.previous.clone().filter(|_| !plan.retire_provider),
             staged_provider: if to == Slot::Provider {
                 None
             } else {
@@ -270,6 +270,12 @@ impl ConnectionEngine<'_> {
                     || intent.target.slot == intent.previous.slot
                     || intent.target.provider.as_deref()
                         != match intent.target.slot {
+                            Slot::Official
+                                if intent.target.provider.is_none()
+                                    && self.detached_provider(scope, &intent.previous)? =>
+                            {
+                                None
+                            }
                             Slot::Official => pending.previous.as_deref(),
                             Slot::Provider => Some(pending.tx.as_str()),
                         }

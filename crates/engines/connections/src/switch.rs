@@ -841,6 +841,7 @@ struct Pending {
 }
 
 struct Planned {
+    retire_provider: bool,
     preview: SwitchPreview,
     active: Active,
     current: ProfileFiles,
@@ -1034,7 +1035,26 @@ impl ConnectionEngine<'_> {
         } else {
             current.clone()
         };
-        let mut dormant_gateway = if scope.client == Client::ClaudeDesktop
+        let retire_provider = to == Slot::Official
+            && interrupted.is_none()
+            && self.detached_provider(scope, &active)?;
+        let official = if retire_provider && scope.client == Client::ClaudeDesktop {
+            let prior = saved.as_ref().ok_or(Error::Conflict)?;
+            let entry = scope.read_desktop_applied_entry(&official)?;
+            let entry = entry.as_deref().map(Vec::as_slice);
+            let proof = profiles::DormantGateway::freeze(&official)?;
+            if let Some(removal) =
+                profiles::DesktopRetirement::plan(&official, &prior.applied, proof, entry)?
+            {
+                removal.apply(&official, entry)?
+            } else {
+                official
+            }
+        } else {
+            official
+        };
+        let mut dormant_gateway = if !retire_provider
+            && scope.client == Client::ClaudeDesktop
             && (active.slot == Slot::Provider || (native_active && to == Slot::Official))
         {
             Some(profiles::DormantGateway::freeze(&official)?)
@@ -1205,10 +1225,12 @@ impl ConnectionEngine<'_> {
             to,
             &desired,
             portal_gateway.then(|| next.as_ref().map(|s| (&s.profile, &s.key))),
+            retire_provider,
             &history_fingerprint,
             interrupted.as_ref().map(|(prior, _)| &prior.tx),
         ))?;
         Ok(Planned {
+            retire_provider,
             preview: SwitchPreview {
                 from: if native_active {
                     Slot::Provider
@@ -1338,7 +1360,8 @@ impl ConnectionEngine<'_> {
             (Some(_), _) => return Err(Error::Invalid),
             _ => None,
         };
-        if planned.active.slot == planned.preview.to
+        if !planned.retire_provider
+            && planned.active.slot == planned.preview.to
             && planned.current == planned.desired
             && planned.active.staged_provider.is_none()
             && !portal_gateway
@@ -1392,7 +1415,11 @@ impl ConnectionEngine<'_> {
                     Format::V1
                 },
                 slot: planned.preview.to,
-                provider: planned.active.provider.clone(),
+                provider: planned
+                    .active
+                    .provider
+                    .clone()
+                    .filter(|_| !planned.retire_provider),
                 staged_provider: if planned.preview.to == Slot::Provider {
                     None
                 } else {

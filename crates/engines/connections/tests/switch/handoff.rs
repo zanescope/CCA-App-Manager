@@ -199,7 +199,22 @@ fn legacy_dormant_migration_does_not_republish_a_deleted_claude_account() {
     fs::remove_file(f.home.join("configLibrary/_meta.json")).unwrap();
     e.import_provider_profile(&f.home, client, &p, ROTATED_KEY, Some("B"))
         .unwrap();
+    let old_slot = f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id.ends_with("-slot"))
+        .map(|(id, bytes)| (id.clone(), bytes.clone()))
+        .unwrap();
     e.delete_provider_profile(&f.home, client, &a).unwrap();
+    assert!(json_file(&cursor)["provider"].is_null());
+    assert!(f.vault.get(&old_slot.0).unwrap().is_none());
+    // Reproduce a previous release interrupted after publishing the library,
+    // while the original V1 cursor and credential were still on disk.
+    f.vault.put(&old_slot.0, &old_slot.1).unwrap();
+    fs::write(&cursor, serde_json::to_vec(&legacy).unwrap()).unwrap();
     for _ in 0..2 {
         assert!(!f
             .engine()
@@ -209,6 +224,174 @@ fn legacy_dormant_migration_does_not_republish_a_deleted_claude_account() {
         assert!(!f.home.join(DESKTOP_GATEWAY).exists());
         assert!(f.engine().portal_key_target(&f.home, client).is_err());
     }
+}
+
+#[test]
+fn last_profile_requires_official_and_retires_its_saved_credentials_for_all_clients() {
+    for client in CLIENTS.into_iter().chain([Client::ClaudeCode]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let engine = f.engine();
+        let id = switch_with_entry(&engine, &f.home, client, &profile());
+        let before = f.vault.0.lock().unwrap().clone();
+        assert!(
+            engine
+                .delete_provider_profile(&f.home, client, &id)
+                .is_err(),
+            "{client:?}"
+        );
+        assert!(*f.vault.0.lock().unwrap() == before);
+        assert_eq!(
+            engine
+                .list_provider_profiles(&f.home, client)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            select_on(&engine, &f.home, client, official()),
+            Slot::Official
+        );
+        engine
+            .delete_provider_profile(&f.home, client, &id)
+            .unwrap();
+        assert!(engine
+            .list_provider_profiles(&f.home, client)
+            .unwrap()
+            .is_empty());
+        assert!(!engine.status(&f.home, client).unwrap().has_saved_provider);
+        assert!(
+            !f.vault
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| ["-slot", "-staged", "-dormant-gateway"]
+                    .iter()
+                    .any(|suffix| k.ends_with(suffix))),
+            "{client:?}"
+        );
+    }
+}
+
+#[test]
+fn detached_provider_loses_its_vault_receipt_only_after_a_successful_official_return() {
+    for client in CLIENTS.into_iter().chain([Client::ClaudeCode]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = Fixture::at(tmp.path());
+        f.initialize();
+        let e = f.engine();
+        let a = switch_with_entry(&e, &f.home, client, &profile());
+        let b = e
+            .import_provider_profile(&f.home, client, &profile(), ROTATED_KEY, Some("B"))
+            .unwrap();
+        e.delete_provider_profile(&f.home, client, &a).unwrap();
+        let has_receipt = || {
+            f.vault
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| k.ends_with("-slot"))
+        };
+        assert!(has_receipt());
+        assert_eq!(select_on(&e, &f.home, client, official()), Slot::Official);
+        assert!(!has_receipt(), "{client:?}");
+        assert!(e
+            .saved_provider_credentials(&f.home, client)
+            .unwrap()
+            .is_none());
+        let entries = e.list_provider_profiles(&f.home, client).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].id == b && !entries[0].is_active);
+    }
+}
+
+#[test]
+fn interrupted_desktop_retirement_replays_without_restoring_a_deleted_gateway() {
+    let temp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(temp.path());
+    let client = Client::ClaudeDesktop;
+    let id = save(&f, client, None, &profile(), KEY, "A");
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let meta = f.home.join("configLibrary/_meta.json");
+    f.vault.1.lock().unwrap().fail_publish = true;
+    assert!(f
+        .engine()
+        .delete_provider_profile(&f.home, client, &id)
+        .is_err());
+    assert!(f.engine().status(&f.home, client).unwrap().recovery_pending);
+    assert!(!gateway.exists());
+    let mut post = json_file(&meta);
+    post["personal"] = true.into();
+    fs::write(&meta, serde_json::to_vec(&post).unwrap()).unwrap();
+    for _ in 0..2 {
+        let restarted = f.engine();
+        assert_eq!(
+            restarted.recover(&f.home, client, CLOSED).unwrap(),
+            Slot::Official
+        );
+        assert!(restarted
+            .list_provider_profiles(&f.home, client)
+            .unwrap()
+            .is_empty());
+        assert!(!gateway.exists());
+        assert_eq!(json_file(&meta), post);
+        assert!(!f
+            .vault
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.ends_with("-slot") || k.ends_with("-dormant-gateway")));
+    }
+}
+
+#[test]
+fn deleting_a_dormant_desktop_profile_removes_only_its_verified_uuid_and_meta_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    let client = Client::ClaudeDesktop;
+    let a = save(&f, client, None, &profile(), KEY, "A");
+    let e = f.engine();
+    let b = e
+        .import_provider_profile(&f.home, client, &profile(), ROTATED_KEY, Some("B"))
+        .unwrap();
+    let gateway = f.home.join(DESKTOP_GATEWAY);
+    let meta = f.home.join("configLibrary/_meta.json");
+    let cfg = f.home.join("claude_desktop_config.json");
+    let mut live = json_file(&meta);
+    let other = serde_json::json!({"id":"foreign","name":"personal"});
+    live["entries"].as_array_mut().unwrap().push(other.clone());
+    live["preferences"] = serde_json::json!({"other": true});
+    fs::write(&meta, serde_json::to_vec(&live).unwrap()).unwrap();
+    let mut settings = json_file(&cfg);
+    settings["mcpServers"] = serde_json::json!({"mine":{}});
+    fs::write(&cfg, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let prior = fs::read(&gateway).unwrap();
+    fs::write(&gateway, br#"{"inferenceGatewayApiKey":"external"}"#).unwrap();
+    assert!(e.delete_provider_profile(&f.home, client, &a).is_err());
+    assert_eq!(json_file(&meta), live);
+    assert_eq!(json_file(&gateway)["inferenceGatewayApiKey"], "external");
+    fs::write(&gateway, &prior).unwrap();
+    e.delete_provider_profile(&f.home, client, &a).unwrap();
+    assert!(!gateway.exists());
+    live["entries"] = serde_json::json!([other]);
+    assert_eq!(json_file(&meta), live);
+    assert_eq!(json_file(&cfg), settings);
+    assert!(!f
+        .vault
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.ends_with("-slot") || k.ends_with("-dormant-gateway")));
+    assert_eq!(e.list_provider_profiles(&f.home, client).unwrap()[0].id, b);
+    assert!(!f
+        .engine()
+        .sync_desktop_dormant_provider(&f.home, client)
+        .unwrap());
 }
 
 #[test]

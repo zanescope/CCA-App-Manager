@@ -2201,15 +2201,14 @@ pub fn delete_connection_profile(
     connections: State<'_, ConnectionIpcState>,
 ) -> IpcResult<()> {
     let _selection = state.coordinator.hold_selection(selection_client(client))?;
-    state
-        .coordinator
-        .delete_connection_profile(
+    switch_and_retire_draft(client, &state, &connections, || {
+        state.coordinator.delete_connection_profile(
             client,
             &profile_id,
             &connections.flavor.endpoint_policy(),
             connections.vault.as_ref(),
-        )
-        .map_err(public_error)
+        ).map(|retire| ((), retire))
+    })
 }
 
 fn profile_choice(request: &ConnectionRequest) -> workbench::ProfileChoice<'_> {
@@ -2586,12 +2585,12 @@ pub async fn verify_connection_preview(
     .map_err(Into::into)
 }
 
-fn switch_and_retire_draft(
+fn switch_and_retire_draft<T>(
     client: ConnectionClient,
     state: &AppState,
     services: &ConnectionIpcState,
-    apply: impl FnOnce() -> Result<(ConnectionSlot, bool), WorkbenchError>,
-) -> IpcResult<ConnectionSlot> {
+    apply: impl FnOnce() -> Result<(T, bool), WorkbenchError>,
+) -> IpcResult<T> {
     let desktop = match client {
         ConnectionClient::Codex => Some(PortalClient::Codex),
         ConnectionClient::ClaudeDesktop => Some(PortalClient::Claude),

@@ -3,6 +3,85 @@ use connections::PortalProbeContext;
 use serde_json::json;
 
 #[test]
+fn external_gateway_archive_uses_one_nonsecret_slot_and_retains_only_distinct_external_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = Fixture::at(tmp.path());
+    f.initialize();
+    let engine = f.engine();
+    let client = Client::Antigravity;
+    let config = f.home.join("config.json");
+    let scope = engine.portal_home_id(&f.home, client).unwrap();
+    let slot = format!(
+        "external-gateway-{scope}-{}",
+        tx_engine::sha256_hex(engine.flavor.as_bytes())
+    );
+    for id in [0, 1, 2, 3, 4, 5, 2] {
+        let outside = json!({"enabled":true, "url":"https://external.example", "wireProtocol":"genai", "apiKey":format!("external-{id}")});
+        fs::write(
+            &config,
+            serde_json::to_vec(&json!({"gateway":outside,"plugins":{"user":true}})).unwrap(),
+        )
+        .unwrap();
+        let user = fs::read(&config).unwrap();
+        let p = profile();
+        let selection = Selection::Provider(&p, KEY);
+        let preview = engine.preview(&f.home, client, selection).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), user);
+        engine
+            .confirm(&f.home, client, selection, &preview.confirmation, CLOSED)
+            .unwrap();
+        let archive = f
+            .vault
+            .get(&slot)
+            .unwrap()
+            .expect("the slot must be derivable before a credential is known");
+        let mut changed = p.clone();
+        changed.model = "other-model".into();
+        select_on(
+            &engine,
+            &f.home,
+            client,
+            Selection::Provider(&changed, ROTATED_KEY),
+        );
+        assert!(f.vault.get(&slot).unwrap().unwrap().as_slice() == archive.as_slice());
+        assert_eq!(
+            select_on(&engine, &f.home, client, official()),
+            Slot::Official
+        );
+        assert_eq!(json_file(&config)["plugins"]["user"], true);
+        assert!(json_file(&config).get("gateway").is_none());
+    }
+    let before = f.vault.0.lock().unwrap().clone();
+    let inspected = f.engine().preserved_external_gateways(&f.home).unwrap();
+    let store = f.vault.0.lock().unwrap();
+    assert!(*store == before);
+    assert_eq!(
+        store
+            .keys()
+            .filter(|name| name.starts_with("external-gateway-"))
+            .count(),
+        1
+    );
+    let records: Vec<Value> = serde_json::from_slice(&store[&slot]).unwrap();
+    assert_eq!(
+        inspected
+            .iter()
+            .map(|bytes| serde_json::from_slice::<Value>(bytes.as_slice()).unwrap())
+            .collect::<Vec<_>>(),
+        records
+    );
+    assert_eq!(records.len(), 5);
+    let expected = [2, 5, 4, 3, 1].map(|i| format!("external-{i}"));
+    assert_eq!(
+        records
+            .iter()
+            .map(|row| row["apiKey"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn native_projection_never_reactivates_a_foreign_or_incomplete_gateway() {
     let tmp = tempfile::tempdir().unwrap();
     let f = Fixture::at(tmp.path());

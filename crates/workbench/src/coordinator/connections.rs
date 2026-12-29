@@ -699,7 +699,7 @@ impl OperationCoordinator {
         id: &str,
         policy: &EndpointPolicy,
         vault: &dyn CredentialVault,
-    ) -> Result<(), WorkbenchError> {
+    ) -> Result<bool, WorkbenchError> {
         let home = self.connection_home(client)?;
         let _phase = self.operation_tracker.try_enter(
             "connection-delete",
@@ -707,16 +707,19 @@ impl OperationCoordinator {
             OperationPhase::Committing,
         )?;
         let engine = self.connection_engine(policy, vault);
-        if client != Client::Antigravity || !self.antigravity_route_mirror {
-            return Ok(engine.delete_provider_profile(&home, client, id)?);
-        }
-        engine.delete_provider_with_cleanup(&home, client, id, |slot| {
-            if slot != Slot::Official {
-                return Err(ConnectionError::Conflict);
-            }
-            self.clear_gateway_mirror(vault).map_err(gate_error)
-        })?;
-        Ok(())
+        Ok(
+            engine.delete_provider_with_cleanup(&home, client, id, |slot| {
+                if client != Client::Antigravity || !self.antigravity_route_mirror {
+                    return Ok(());
+                }
+                if slot != Slot::Official {
+                    return Err(gate_error(WorkbenchError::precondition(
+                        "该档案当前正在使用中，请先切回官方或切换到其他档案后再删除。",
+                    )));
+                }
+                self.clear_gateway_mirror(vault).map_err(gate_error)
+            })?,
+        )
     }
 
     pub fn stage_connection_provider(

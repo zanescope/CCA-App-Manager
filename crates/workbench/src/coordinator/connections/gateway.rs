@@ -269,7 +269,7 @@ impl OperationCoordinator {
             .is_some_and(|r| r.slot != "official")
         {
             return Err(WorkbenchError::precondition(
-                "请先将 Antigravity 切回官方，再删除最后一个档案。",
+                "该档案当前正在使用中，请先切回官方或切换到其他档案后再删除。",
             ));
         }
         if vault.is_system_vault() {

@@ -623,6 +623,73 @@ impl DormantGateway {
     }
 }
 
+/// The publication marker covers both files. Retain only the authenticated
+/// gateway digest and exact managed metadata record in the protected intent.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DesktopRetirement {
+    gateway: DormantGateway,
+    entry: Value,
+}
+
+impl DesktopRetirement {
+    pub(crate) fn plan(
+        live: &ProfileFiles,
+        applied: &ProfileFiles,
+        proof: DormantGateway,
+        applied_entry: Option<&[u8]>,
+    ) -> Result<Option<Self>, ProfileError> {
+        if !desktop_is_official(live, applied_entry)? || !proof.matches_files(live)? {
+            return Err(ProfileError::Conflict(GATEWAY));
+        }
+        let list = entries(&object(file(live, META)?, META)?)?;
+        let mut ours = list.iter().filter(|v| managed(v));
+        let Some(entry) = ours.next() else {
+            if file(live, GATEWAY)?.is_some() {
+                return Err(ProfileError::Conflict(META));
+            }
+            return Ok(None);
+        };
+        let recorded = entries(&object(file(applied, META)?, META)?)?;
+        if ours.next().is_some() || recorded.iter().find(|row| managed(row)) != Some(entry) {
+            return Err(ProfileError::Conflict(META));
+        }
+        Ok(Some(Self {
+            gateway: proof,
+            entry: entry.clone(),
+        }))
+    }
+
+    /// A retry may find only the UUID entry left after an interrupted unlink.
+    /// Merge the latest unrelated entries and settings on every replay.
+    pub(crate) fn apply(
+        &self,
+        live: &ProfileFiles,
+        applied_entry: Option<&[u8]>,
+    ) -> Result<ProfileFiles, ProfileError> {
+        let present = file(live, GATEWAY)?.is_some();
+        if !desktop_is_official(live, applied_entry)?
+            || (present && !self.gateway.matches_files(live)?)
+        {
+            return Err(ProfileError::Conflict(GATEWAY));
+        }
+        let mut meta = object(file(live, META)?, META)?;
+        let mut list = entries(&meta)?;
+        let mut ours = list.iter().filter(|v| managed(v));
+        let mut result = live.clone();
+        match ours.next() {
+            Some(row) if row == &self.entry && ours.next().is_none() => {
+                list.retain(|row| !managed(row));
+                meta.insert("entries".into(), list.into());
+                set(&mut result, META, &meta);
+                result.insert(GATEWAY.into(), None);
+            }
+            None if !present => {}
+            _ => return Err(ProfileError::Conflict(META)),
+        }
+        Ok(result)
+    }
+}
+
 /// Native restart can re-encode the gateway key independently of both selector files.
 /// Compare each owned selector and entry with the recorded alternatives, retaining
 /// unrelated Desktop settings, preference order and the exact bytes of an opaque key.

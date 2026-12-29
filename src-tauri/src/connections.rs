@@ -542,6 +542,12 @@ impl Tickets {
 /// and a stable error code cross the desktop boundary for these commands.
 pub(crate) fn public_error(error: WorkbenchError) -> IpcError {
     let message = match error.message.as_str() {
+        "请先切回官方，再删除最后一个档案。" => {
+            "请先切回官方，再删除最后一个档案。"
+        }
+        "该档案当前正在使用中，请先切回官方或切换到其他档案后再删除。" => {
+            "该档案当前正在使用中，请先切回官方或切换到其他档案后再删除。"
+        }
         "Claude 会话目录或选择已变化，请重新预览。" => {
             "Claude 会话目录或选择已变化，请重新预览。"
         }
