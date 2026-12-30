@@ -20,10 +20,19 @@ fn main() -> matrix::Result<()> {
         .next()
         .map(|s| s.into_string().map_err(|_| "invalid client"))
         .transpose()?;
-    if args.next().is_some() || std::env::var_os("CCA_REPLAY_TRACK").is_some() {
+    if args.next().is_some()
+        || [
+            "CCA_REPLAY_TRACK",
+            "CCA_REPLAY_CLIENT",
+            "CCA_REPLAY_INPUT",
+            "CCA_REPLAY_RUN_ID",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
         return Err("use test:replay for desktop tracks".into());
     }
-    matrix::run(&base, client.as_deref(), "fixture", "fixture", None)
+    matrix::run(&base, client.as_deref(), "fixture", "fixture", None, None)
 }
 
 #[cfg(test)]

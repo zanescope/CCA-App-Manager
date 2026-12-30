@@ -82,6 +82,8 @@ fn project(
     plugin: Option<&RecoveryPlugin>,
 ) -> Result<Projection> {
     let pack = builtin_pack(app, locale)?;
+    assert_eq!((pack.app, pack.locale), (app, locale));
+    let pack_digest = workbench::sha256_hex(&serde_json::to_vec(&pack)?);
     let path = &target.primary_asar;
     let stock = AsarOverlay::new(open_header(path)?);
     let mut secondary = None;
@@ -111,6 +113,7 @@ fn project(
             stock.apply(plan.spec)?
         }
     };
+    check_secondary(target.secondary_asar.is_some(), secondary.is_some())?;
     let language_header = language.view().header_sha256();
     let example = fixture_portal(&language, target, app)?;
     let control = AsarOverlay::new(language.view().clone()).apply(example)?;
@@ -146,6 +149,7 @@ fn project(
     let mut changed = Vec::new();
     let mut added = Vec::new();
     let mut control_only = Vec::new();
+    let mut unchanged = 0usize;
     for (name, data) in control.replacements.iter().chain(&control.insertions) {
         match primary
             .replacements
@@ -155,6 +159,8 @@ fn project(
             Some(actual) => {
                 if data.read_bytes()? != actual.read_bytes()? {
                     changed.push(name);
+                } else {
+                    unchanged += 1;
                 }
             }
             None if track == Track::Default => control_only.push(name),
@@ -173,7 +179,7 @@ fn project(
     changed.sort();
     control_only.sort();
     let comparison = json!({
-        "languageHeader":language_header, "controlHeader":control_header,
+        "unchangedEntries":unchanged, "packDigest":pack_digest, "languageHeader":language_header, "controlHeader":control_header,
         "controlEntries":control.replacements.len() + control.insertions.len(),
         "changed":changed, "added":added, "controlOnly":control_only,
         "secondaryEntries":secondary.as_ref().map_or(0, |s|s.replacements.len()+s.insertions.len())
@@ -293,16 +299,85 @@ fn check_installed(
     Ok(())
 }
 
+fn check_secondary(has_archive: bool, has_plan: bool) -> Result<()> {
+    if has_archive != has_plan {
+        return Err("secondary archive and projection must be paired".into());
+    }
+    Ok(())
+}
+
+fn check_sidecar(path: &Path, pinned: &Option<String>) -> Result<()> {
+    if &asar_core::compute_unpacked_tree_digest(path)? != pinned {
+        return Err("unpacked contents changed".into());
+    }
+    Ok(())
+}
+
+fn check_journal(
+    journal: &tx_engine::TxJournal,
+    root: &str,
+    tx: &str,
+    app: &str,
+    flavor: &str,
+    action: &str,
+) {
+    assert!(journal.matches_identity(root, tx));
+    assert!(journal.app == app && journal.flavor_id == flavor && journal.action == action);
+    assert_eq!(journal.state, tx_engine::TxState::Committed);
+    assert!(journal.audit_committed && journal.temp_cleaned && journal.post_commit_synced);
+    assert!(!journal.is_blocking());
+}
+
+fn check_backup(
+    directory: &Path,
+    manifest: &electron_state::BackupSetManifest,
+    target: &InstallTargetFiles,
+    originals: &[(PathBuf, String)],
+) -> Result<()> {
+    electron_state::baseline::verify_backup_contents(directory, manifest)?;
+    let managed = [
+        ("primary_asar", Some(&target.primary_asar)),
+        ("secondary_asar", target.secondary_asar.as_ref()),
+        ("exe", target.exe_path.as_ref()),
+    ];
+    let count = managed.iter().filter(|(_, file)| file.is_some()).count();
+    assert_eq!(manifest.files.len(), count);
+    assert_eq!(manifest.last_patched_files.len(), count);
+    for (role, file) in managed {
+        let Some(path) = file else { continue };
+        let entry = manifest
+            .files
+            .iter()
+            .find(|e| e.role == role)
+            .ok_or("missing backup role")?;
+        let (_, stock) = originals
+            .iter()
+            .find(|(p, _)| p == path)
+            .ok_or("missing original")?;
+        assert_eq!(&entry.original_sha256, stock);
+        assert_eq!(target.install_root.join(&entry.relative_path), *path);
+        assert_eq!(
+            manifest.last_patched_files.get(role),
+            Some(&file_sha256_hex(path)?)
+        );
+    }
+    Ok(())
+}
+
 struct Matrix<'a> {
     track: Track,
     flavor: &'a str,
+    identity: Option<&'a Identity>,
     configure: Option<&'a Configure<'a>>,
 }
 
 impl Matrix<'_> {
     fn verify(&self, base: &Path, record: &Value, app: TargetApp) -> Result<()> {
-        let stock =
-            PathBuf::from(record["path"].as_str().ok_or("missing stock")?).canonicalize()?;
+        let source = Path::new(record["path"].as_str().ok_or("missing stock")?);
+        if !source.is_absolute() || fs_guard::is_redirect(source, &fs::symlink_metadata(source)?)? {
+            return Err("expected regular absolute fixture path".into());
+        }
+        let stock = source.canonicalize()?;
         if !stock.starts_with(base) || stock.file_name().is_none_or(|name| name != "app.asar") {
             return Err("fixture outside supplied directory".into());
         }
@@ -335,6 +410,8 @@ impl Matrix<'_> {
         let host = root.join(exe.file_name().ok_or("host")?);
         copy(&exe, &host)?;
         let mut hashes = vec![(host.clone(), file_sha256_hex(&exe)?)];
+        assert_eq!(file_sha256_hex(&host)?, hashes[0].1);
+        let mut sidecars = Vec::new();
         for name in ["app.asar", "ion-dist.asar", "webview.asar"] {
             let src = stock.with_file_name(name);
             if !src.try_exists()? {
@@ -351,10 +428,14 @@ impl Matrix<'_> {
             );
             let path = resources.join(name);
             copy(&src, &path)?;
+            assert_eq!(file_sha256_hex(&path)?, digest);
+            let original_tree = asar_core::compute_unpacked_tree_digest(&src)?;
             let unpacked = src.with_file_name(format!("{name}.unpacked"));
             if unpacked.try_exists()? {
                 copy(&unpacked, &resources.join(format!("{name}.unpacked")))?;
             }
+            check_sidecar(&path, &original_tree)?;
+            sidecars.push((path.clone(), original_tree));
             hashes.push((path, digest));
         }
         let secondary = resources.join("ion-dist.asar");
@@ -435,12 +516,13 @@ impl Matrix<'_> {
                 let view = AsarOverlay::new(open_header(path)?).apply(layer.clone())?;
                 projections.push((path, layer, view.view().header_sha256()));
             }
+            let patch_id = tx_engine::next_tx_id("matrix");
             let patch = coord.execute_guarded_archives(
                 &target,
                 &spec,
                 secondary.as_ref(),
                 &[],
-                &tx_engine::next_tx_id("matrix"),
+                &patch_id,
                 "offline fixture",
                 verifier.as_ref(),
                 &Isolated,
@@ -452,6 +534,23 @@ impl Matrix<'_> {
             assert_eq!(
                 patch.baseline_provenance,
                 BaselineProvenance::VerifiedOfficialBaseline
+            );
+            check_journal(
+                &patch.journal,
+                &root_id,
+                &patch_id,
+                app.as_str(),
+                self.flavor,
+                "localize",
+            );
+            assert_eq!(patch.tx_id, patch_id);
+            assert_eq!(
+                patch.replaced_count,
+                spec.replacements.len() + secondary.as_ref().map_or(0, |s| s.replacements.len())
+            );
+            assert_eq!(
+                patch.inserted_count,
+                spec.insertions.len() + secondary.as_ref().map_or(0, |s| s.insertions.len())
             );
             let stored =
                 electron_state::load_active_backup(&backups)?.ok_or("missing committed backup")?;
@@ -466,10 +565,21 @@ impl Matrix<'_> {
             if app == TargetApp::Antigravity {
                 assert!(stored.files.iter().all(|f| f.role != "exe"));
             }
+            check_backup(&backups, &stored, &target, &hashes)?;
+            for (path, tree) in &sidecars {
+                check_sidecar(path, tree)?;
+            }
+            if let Some((webview, expected)) =
+                hashes.iter().find(|(p, _)| p.ends_with("webview.asar"))
+            {
+                assert_eq!(&file_sha256_hex(webview)?, expected);
+            }
+            let mut secondary_header = None;
             for (path, layer, header) in projections {
                 let archive = open_header(path)?;
                 if path != &target.primary_asar {
                     archive.verify_integrity()?;
+                    secondary_header = Some(archive.header_sha256());
                 }
                 assert_eq!(archive.header_sha256(), header);
                 for (entry, bytes) in layer.replacements.iter().chain(&layer.insertions) {
@@ -482,6 +592,7 @@ impl Matrix<'_> {
             patched.verify_integrity()?;
             check_installed(&target.primary_asar, app, self.track, plugin.as_ref())?;
             let projected = patched.header_sha256();
+            assert_eq!(patch.new_primary_header_sha256, projected);
             match self.track {
                 Track::Default => assert_eq!(projected, comparison["languageHeader"]),
                 Track::Fixture => assert_eq!(projected, comparison["controlHeader"]),
@@ -508,13 +619,25 @@ impl Matrix<'_> {
                     );
                 }
             }
-            coord.execute_guarded_restore(
+            let restore_id = tx_engine::next_tx_id("restore");
+            let restored = coord.execute_guarded_restore(
                 &target,
                 &[],
-                &tx_engine::next_tx_id("restore"),
+                &restore_id,
                 verifier.as_ref(),
                 &Isolated,
             )?;
+            check_journal(
+                &restored,
+                &root_id,
+                &restore_id,
+                app.as_str(),
+                self.flavor,
+                "restore",
+            );
+            for (path, tree) in &sidecars {
+                check_sidecar(path, tree)?;
+            }
             for (path, hash) in &hashes {
                 assert_eq!(&file_sha256_hex(path)?, hash);
             }
@@ -530,6 +653,13 @@ impl Matrix<'_> {
                 "exe":hashes[0].1, "policyChecked":self.track != Track::Fixture,
                 "portalInstalled":self.track != Track::Default,
             });
+            row["secondaryHeader"] = json!(secondary_header);
+            row["backupChecked"] = true.into();
+            row["restoreChecked"] = true.into();
+            if let Some(id) = self.identity {
+                row["runId"] = json!(id.run_id);
+                row["policyDigest"] = json!(id.policy_digest);
+            }
             for part in ["ion-dist.asar", "webview.asar"] {
                 if !record[part].is_null() {
                     row[part] = record[part].clone();
@@ -569,10 +699,14 @@ impl Matrix<'_> {
             if filter.is_some_and(|name| name != app.as_str()) {
                 continue;
             }
-            assert!(versions.insert((
-                app.as_str(),
-                record["version"].as_str().ok_or("version")?.to_string()
-            )));
+            let version = record["version"].as_str().ok_or("version")?;
+            if version.is_empty()
+                || version.trim() != version
+                || version.chars().any(char::is_control)
+            {
+                return Err("invalid version".into());
+            }
+            assert!(versions.insert((app.as_str(), version.to_string())));
             inputs.push((app, record));
         }
         for app in ["codex", "claude", "antigravity"] {
@@ -588,11 +722,17 @@ impl Matrix<'_> {
     }
 }
 
+pub struct Identity {
+    pub run_id: String,
+    pub policy_digest: String,
+}
+
 pub fn run(
     input: &Path,
     filter: Option<&str>,
     mode: &str,
     flavor: &str,
+    identity: Option<&Identity>,
     configure: Option<&Configure<'_>>,
 ) -> Result<()> {
     let track = match (mode, configure.is_some()) {
@@ -604,8 +744,12 @@ pub fn run(
     if filter.is_some_and(|v| !matches!(v, "codex" | "claude" | "antigravity")) {
         return Err("invalid client".into());
     }
+    if (track == Track::Fixture) == identity.is_some() {
+        return Err("desktop replay requires a run identity".into());
+    }
     let matrix = Matrix {
         track,
+        identity,
         flavor,
         configure,
     };
@@ -620,4 +764,35 @@ pub fn run(
             .map_err(|_| "matrix failed")??;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod replay_boundary {
+    use super::*;
+
+    #[test]
+    fn companion_sidecar_mutation_is_not_a_clean_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["ion-dist.asar", "webview.asar"] {
+            let path = dir.path().join(name);
+            let sidecar = path.with_file_name(format!("{name}.unpacked"));
+            fs::create_dir(&sidecar).unwrap();
+            let leaf = sidecar.join("binding.node");
+            fs::write(&leaf, b"before").unwrap();
+            let pinned = asar_core::compute_unpacked_tree_digest(&path).unwrap();
+            assert!(pinned.is_some());
+            check_sidecar(&path, &pinned).unwrap();
+            fs::write(&leaf, b"mutated").unwrap();
+            assert!(check_sidecar(&path, &pinned).is_err());
+            assert_eq!(fs::read(&leaf).unwrap(), b"mutated");
+        }
+    }
+
+    #[test]
+    fn missing_or_unexpected_secondary_plan_fails_before_publication() {
+        assert!(check_secondary(true, false).is_err());
+        assert!(check_secondary(false, true).is_err());
+        check_secondary(false, false).unwrap();
+        check_secondary(true, true).unwrap();
+    }
 }

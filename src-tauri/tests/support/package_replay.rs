@@ -93,14 +93,32 @@ fn embedded_policy_and_package_matrix() -> matrix::Result<()> {
             let plugin = compiled_plugin(&state, &connections, target, app)?;
             Ok((state.coordinator, plugin))
         };
+        let run_id = match optional_text("CCA_REPLAY_RUN_ID")? {
+            Some(id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => id,
+            Some(_) => return Err("invalid replay run identifier".into()),
+            None => hex::encode(
+                ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+                    .map_err(|_| "cannot create replay run identifier")?
+                    .expose(),
+            ),
+        };
+        let identity = matrix::Identity {
+            run_id,
+            policy_digest: workbench::sha256_hex(&serde_json::to_vec(&(
+                &connections.flavor,
+                &connections.account.policy,
+            ))?),
+        };
         matrix::run(
             &root,
             client.as_deref(),
             mode,
             &connections.flavor.flavor_id,
+            Some(&identity),
             if external { Some(&configure) } else { None },
         )?;
         verify_inputs(&connections)?;
+        println!("\nCCA_REPLAY_COMPLETE {}", identity.run_id);
     }
     Ok(())
 }
@@ -141,8 +159,15 @@ fn compiled_plugin(
         .branding
         .logo_data_url
         .as_deref());
-    let action_count =
-        |client| crate::portal::plugin_web_actions(&connections.flavor, client).count();
+    let actions = |client| crate::portal::plugin_web_actions(&connections.flavor, client);
+    let policy = &connections.account.policy;
+    let validation = if policy.managed_model_discovery {
+        policy.validation.as_ref()
+    } else {
+        None
+    };
+    let model_url = validation.map(|v| v.url.as_str());
+    let protocol = validation.and(policy.validation_protocol.as_deref());
     use crate::portal::PortalClient;
     let expected = match app {
         TargetApp::Codex => {
@@ -161,12 +186,50 @@ fn compiled_plugin(
             assert!(value["badgeIconDataUrl"] == serde_json::to_value(badge)?);
             assert_eq!(
                 value["webActions"].as_array().map_or(0, Vec::len),
-                action_count(PortalClient::Codex)
+                actions(PortalClient::Codex).count()
                     + usize::from(connections.account.policy.homepage.is_some())
             );
             assert!(!value["windowsMenu"].as_bool().unwrap_or_default());
             assert!(value["routeSwitch"].is_object() && assets.route_switch.is_some());
-            assert!(value["validation"].is_string());
+            let account = &connections.account.policy;
+            let validation = account
+                .validation
+                .as_ref()
+                .ok_or("missing validation policy")?;
+            assert!(value["validation"] == url::Url::parse(&validation.url)?.as_str());
+            assert!(
+                value["validationProtocol"] == serde_json::to_value(&account.validation_protocol)?
+            );
+            let balance = account
+                .codex_in_process_balance
+                .as_ref()
+                .map(|b| &b.endpoint)
+                .or_else(|| account.balance.as_ref().map(|b| &b.endpoint));
+            let balance_url = balance.map(|b| url::Url::parse(&b.url)).transpose()?;
+            assert!(
+                value["balance"]
+                    == serde_json::to_value(balance_url.as_ref().map(url::Url::as_str))?
+            );
+            let actions = actions(PortalClient::Codex)
+                .chain(
+                    account
+                        .homepage
+                        .iter()
+                        .map(|h| ("homepage", h.label.as_str(), h.url.as_str())),
+                )
+                .map(|(id, label, link)| {
+                    url::Url::parse(link)
+                        .map(|url| serde_json::json!({"id":id,"label":label,"url":url.as_str()}))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !actions.is_empty() {
+                assert!(value["webActions"].as_array() == Some(&actions));
+            }
+            let route = &value["routeSwitch"];
+            let endpoints = connections.flavor.endpoint_policy();
+            assert!(route["flavor"] == connections.flavor.flavor_id);
+            assert!(route["allowCustomEndpoints"] == endpoints.allow_custom_endpoints);
+            assert!(route["allowedHosts"] == serde_json::to_value(&endpoints.allowed_hosts)?);
             assert_eq!(
                 value["balance"].is_string(),
                 connections
@@ -190,9 +253,16 @@ fn compiled_plugin(
             );
             assert!(config.allow_custom_endpoints == connections.flavor.allow_custom_endpoints);
             assert!(config.allow_mode_relaunch);
-            assert!(config.model_endpoint == super::managed_model_endpoint(connections).0);
+            assert!(config.model_endpoint.as_deref() == model_url);
+            assert!(config.validation_protocol.as_deref() == protocol);
+            assert!(config.theme_accent == connections.flavor.branding.theme_accent);
             assert!(config.badge_icon_data_url.as_deref() == badge);
-            assert_eq!(config.actions.len(), action_count(PortalClient::Claude));
+            assert_eq!(config.actions.len(), actions(PortalClient::Claude).count());
+            assert!(config
+                .actions
+                .iter()
+                .map(|a| (a.id.as_str(), a.label.as_str(), a.url.as_str()))
+                .eq(actions(PortalClient::Claude)));
             RecoveryPlugin::Claude(Box::new(config))
         }
         TargetApp::Antigravity => {
@@ -205,18 +275,33 @@ fn compiled_plugin(
             );
             assert!(config.allow_custom_endpoints == connections.flavor.allow_custom_endpoints);
             assert!(config.allow_route_switch);
-            assert!(config.model_endpoint == super::managed_model_endpoint(connections).0);
+            assert!(config.model_endpoint.as_deref() == model_url);
+            assert!(config.validation_protocol.as_deref() == protocol);
+            assert!(config.theme_accent == connections.flavor.branding.theme_accent);
             assert_eq!(
                 config.balance_endpoint_url.is_some(),
                 connections.account.policy.balance.is_some()
+            );
+            assert!(
+                config.balance_endpoint_url.as_deref()
+                    == policy.balance.as_ref().map(|b| b.endpoint.url.as_str())
+            );
+            assert!(
+                Path::new(&config.route_state_path)
+                    == state.coordinator.antigravity_portal_route_state_path()
             );
             assert!(Path::new(&config.route_state_path)
                 .starts_with(state.coordinator.shared_state.base_dir()));
             assert!(config.badge_icon_data_url.as_deref() == badge);
             assert_eq!(
                 config.actions.len(),
-                action_count(PortalClient::Antigravity)
+                actions(PortalClient::Antigravity).count()
             );
+            assert!(config
+                .actions
+                .iter()
+                .map(|a| (a.id.as_str(), a.label.as_str(), a.url.as_str()))
+                .eq(actions(PortalClient::Antigravity)));
             RecoveryPlugin::Antigravity(Box::new(config))
         }
     };
