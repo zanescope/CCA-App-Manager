@@ -32,32 +32,45 @@
 
 ### 准备和执行
 
+完成记录见[双轨独立复核](acceptance/dual-replay-review-43784c4.md)。普通测试会核对嵌入的策略，完整实包回放另需指定轨道和样本。回放使用独立测试目录，原件留在输入目录。
+
 1. 准备 Windows 双架构工具链、前端依赖和 15 份独立解包的官方 Windows 原件。每端 5 个不同应用版本。每份原件在样本目录顶层对应一个 `*.result.json`，含 `app`、`version`、`path`、`asar` 与实际存在的 `webview.asar` 或 `ion-dist.asar` 的 SHA-256。`path` 是样本目录内主包的绝对路径，`version` 取包内应用版本。保留同目录副包、解包文件和对应宿主。
 2. 在仓库根目录执行 `npm run build`。使用两个独立的 PowerShell 会话，分别设置 `CCA_REPLAY_INPUT` 为样本目录绝对路径。为两轨分别指定独立的 `CARGO_TARGET_DIR` 可以复用各自的构建缓存。缺少原生组件时，先按对应会话的配置构建 x64 和 ARM64 启动器，定制轨同时构建侧栏模块。
-3. 默认会话不设外部配置。定制会话先将 `CCA_FLAVOR_CONFIG` 指向实际文件的绝对路径，保留其引用的图标和构建参数。以下每段在对应会话执行，任一命令失败即停止。
+3. 默认会话不设外部配置。定制会话先将 `CCA_FLAVOR_CONFIG` 指向实际文件的绝对路径，保留其引用的图标和构建参数。避免遗留与命令参数冲突的 `CCA_REPLAY_TRACK`、`CCA_REPLAY_CLIENT` 或 `CCA_REPLAY_INPUT`。以下每段在对应的 PowerShell 7 会话执行，任一命令失败即停止。先确认输出目录存在，按批次另存旧回执。标准输出只保存 JSONL，构建日志和进度保留在标准错误中。
 
 ```powershell
 # 默认会话
+$ErrorActionPreference = "Stop"
 if (Test-Path Env:CCA_FLAVOR_CONFIG) { throw "默认轨要求未设置外部配置" }
 node scripts/prepare-codex-sidebar.mjs
 if ($LASTEXITCODE) { throw "原生组件构建失败" }
-npm run test:replay -- --track default --input $env:CCA_REPLAY_INPUT
+node scripts/replay-packages.mjs --track default --input $env:CCA_REPLAY_INPUT | Set-Content -Encoding utf8NoBOM -LiteralPath "target/replay-default.jsonl"
 if ($LASTEXITCODE) { throw "默认轨回放失败" }
 ```
 
 ```powershell
 # 定制会话
+$ErrorActionPreference = "Stop"
 if (!$env:CCA_FLAVOR_CONFIG) { throw "定制轨缺少外部配置" }
 node scripts/prepare-codex-sidebar.mjs
 if ($LASTEXITCODE) { throw "原生组件构建失败" }
-npm run test:replay -- --track configured --input $env:CCA_REPLAY_INPUT
+node scripts/replay-packages.mjs --track configured --input $env:CCA_REPLAY_INPUT | Set-Content -Encoding utf8NoBOM -LiteralPath "target/replay-configured.jsonl"
 if ($LASTEXITCODE) { throw "定制轨回放失败" }
 ```
 
 ### 核对结果
 
+两次命令均成功后再执行配对。两个文件都应是本次完整运行的结果。npm 的等价单轨入口是 `npm run --silent test:replay -- --track default --input $env:CCA_REPLAY_INPUT`，定制会话使用 `--track configured`。不要把两条轨道、不同客户端的单独运行或不同批次拼成一份回执。
+
+```powershell
+npm run test:replay:compare -- target/replay-default.jsonl target/replay-configured.jsonl
+if ($LASTEXITCODE) { throw "两轨凭据不一致" }
+```
+
+[回执校验器](../scripts/replay-receipts.mjs)检查本轮标识、测试名、唯一成功摘要和收尾标记，再对齐样本索引及编译策略。双轨比对还要求同版同语言的词库摘要、配套包摘要、语言层和 Claude 副包头一致。Antigravity 示例策略包含临时路径，只比较其本轮内存规划与落盘内容。回执用于复核测试一致性，官方身份由实包签名校验确认。原始 JSONL 留在本机。
+
 - 每轨输出 45 条逐行 JSON 记录。可追加 `--client codex`、`--client claude` 或 `--client antigravity` 单端定位，每次只认 15 条，不能记为全量通过。接口按轨道、客户端、应用版本、语言核对唯一性，并拒绝空跑、缺项和不一致的宿主或原件摘要。
-- 两轨对齐同一客户端、应用版本和语言，核对 `languageHeader`、`restored`、`exe`、`secondaryEntries`、官方来源和备份格式。`header` 为本次写入的主包头，`controlHeader` 为示例对照。`added`、`changed` 和 `controlOnly` 分别列出相对示例的新增、变更和仅对照包含的条目。默认轨允许示例专有门户条目，定制轨不允许丢失对照条目。
+- 两轨对齐同一客户端、应用版本和语言，核对 `languageHeader`、`restored`、`exe`、`secondaryEntries`、`secondaryHeader`、官方来源和备份格式。检查 `backupChecked` 与 `restoreChecked` 均为真。`header` 为本次写入的主包头，`controlHeader` 为示例对照。`added`、`changed` 和 `controlOnly` 分别列出相对示例的新增、变更和仅对照包含的条目。默认轨允许示例专有门户条目，定制轨不允许丢失对照条目。
 - 定制配置的原始文件、本机路径和构建产物留在本机。公开验收记录只包含脱敏的核对结果。实际运行、系统授权和网络行为须另行取证。
 
 ## 核心自动化回归套件（套件 A–E）
