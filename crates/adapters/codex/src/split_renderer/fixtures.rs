@@ -13,6 +13,35 @@ impl Drop for Sample {
     }
 }
 
+impl Sample {
+    fn reserve(tick: u128) -> Self {
+        // Concurrent tests can observe the same clock tick. Only own a directory
+        // after creating it exclusively, never reuse or remove another sample.
+        let base = std::env::temp_dir().join(format!("cca-codex-{}-{tick}", std::process::id()));
+        for slot in 0..256 {
+            let root = base.with_extension(slot.to_string());
+            match fs::create_dir(&root) {
+                Ok(()) => return Self(root),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create Codex sample directory: {e}"),
+            }
+        }
+        panic!("no available Codex sample directory for this clock tick");
+    }
+}
+
+#[test]
+fn samples_created_at_the_same_tick_are_isolated() {
+    let first = Sample::reserve(0);
+    let marker = first.0.join("app.asar");
+    fs::write(&marker, b"first").unwrap();
+    let second = Sample::reserve(0);
+    assert_ne!(first.0, second.0);
+    fs::write(second.0.join("app.asar"), b"second").unwrap();
+    drop(second);
+    assert_eq!(fs::read(marker).unwrap(), b"first");
+}
+
 fn sample(
     version: &str,
     extension: &str,
@@ -20,16 +49,13 @@ fn sample(
     duplicate: bool,
     shadowed: bool,
 ) -> Sample {
-    let root = std::env::temp_dir().join(format!(
-        "cca-codex-{}-{}",
-        std::process::id(),
+    let sample = Sample::reserve(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&root).unwrap();
-    let sample = Sample(root.clone());
+            .as_nanos(),
+    );
+    let root = &sample.0;
     let mut app = AsarFixtureBuilder::new();
     let bridge = if extension == "mjs" {
         r#"import {contextBridge as host} from "electron";host.exposeInMainWorld("electronBridge",{});host.exposeInMainWorld("codexWindowType",{});"#
