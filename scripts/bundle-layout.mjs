@@ -38,6 +38,9 @@ export function prepareBundle(argv, env, platform) {
     || env.CARGO_BUILD_TARGET || "";
   if (target && !/^[a-zA-Z0-9_-]+$/.test(target)) return skip;
   const release = resolve(workspace, env.CARGO_TARGET_DIR || "target", target, "release");
+  if (platform === "win32" && (!target || target.includes("-windows-"))) {
+    env.CCA_WINDOWS_PACKAGE_DIR = release;
+  }
   if (platform === "win32" && requested(args, "msi") && (!target || target.includes("-windows-"))) {
     // WiX automatically includes adjacent DLLs. Do not ship an earlier build's
     // private policy or remove a user's artifact to make the check pass.

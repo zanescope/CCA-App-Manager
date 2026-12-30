@@ -17,6 +17,7 @@ if (process.platform === "linux" && (args.includes("build") || args.includes("bu
 }
 
 try {
+  delete process.env.CCA_WINDOWS_PACKAGE_DIR;
   const builtImage = prepareBundle(args, process.env, process.platform);
   await cli.run(args, `npm run ${process.env.npm_lifecycle_event ?? "tauri"}`);
   const image = builtImage();

@@ -42,3 +42,10 @@ if (mode !== (needsProtocol ? 'portal' : 'default')) {
     : '当前平台或发行版使用默认打包配置。请移除 tauri.portal.conf.json。');
   process.exitCode = 1;
 }
+
+// The CLI wrapper passes the exact target output directory to beforeBundleCommand.
+if (process.platform === "win32" && process.env.CCA_WINDOWS_PACKAGE_DIR && !process.exitCode) {
+  const {verifyWindowsAssets} = await import("./windows-assets.mjs");
+  const count = verifyWindowsAssets(process.env.CCA_WINDOWS_PACKAGE_DIR);
+  console.log("Verified %d embedded Windows assets", count);
+}

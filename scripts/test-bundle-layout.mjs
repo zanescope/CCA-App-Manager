@@ -86,3 +86,38 @@ if (process.platform === "linux") {
     execFileSync("python3", ["-B", file], {stdio:"pipe"});
   });
 }
+
+test("Windows bundle preflight detects stale, empty or mismatched compressed assets", async t => {
+  const {verifyWindowsAssets} = await import("./windows-assets.mjs");
+  const {brotliCompressSync} = await import("node:zlib");
+  const dir = lab(t);
+  const exe = join(dir, "cca-app-manager.exe");
+  mkdirSync(join(dir, "assets"));
+  const sources = new Map([
+    ["index.html", '<!doctype html>\n<html><script crossorigin src="/assets/main.js"></script></html>'],
+    ["portal-runtime.html", "<html><body>Portal</body></html>"],
+    ["assets/main.js", 'console.log("fixture")'],
+    ["assets/index.css", "body{color:red}"],
+  ]);
+  for (const [name, content] of sources) writeFileSync(join(dir,name),content);
+  function build(invalid) {
+    const bytes = [];
+    for (const [name, content] of sources) {
+      const mapped = content.replace("<!doctype html>\n","<!DOCTYPE html>").replace("crossorigin ", 'crossorigin="" ');
+      const payload = brotliCompressSync(mapped);
+      bytes.push(Buffer.from("/"+name), invalid === name ? Buffer.alloc(payload.length) : payload);
+    }
+    writeFileSync(exe, Buffer.concat(bytes));
+  }
+  build();
+  assert.equal(verifyWindowsAssets(dir,dir),4);
+  for (const name of sources.keys()) {
+    build(name);
+    const before = readFileSync(exe);
+    assert.throws(() => verifyWindowsAssets(dir,dir), /asset/);
+    assert.deepEqual(readFileSync(exe),before);
+  }
+  build();
+  writeFileSync(join(dir,"assets/main.js"), "different");
+  assert.throws(() => verifyWindowsAssets(dir,dir), /asset/);
+});
