@@ -1,0 +1,401 @@
+{
+  "baseline": "e7614afcd69ce6a42212d6901317ed36176cec79",
+  "packagingSource": "0203fa780ba76ef772adabe945d52980925382c7",
+  "windowsAssetGuard": "481a1617b1374f1fcf79ef5ccb66b64cd3793e9d",
+  "managerVersion": "0.1.0",
+  "budgetBytes": 15728640,
+  "measurements": {
+    "windows-x64-default": {
+      "before": {
+        "shell": {
+          "bytes": 36583424,
+          "sha256": "1cfb788c5bc219a4592c916d4957565a41959c883e3347d0e1d81d6eae17c3cb"
+        },
+        "nsis": {
+          "bytes": 9519746,
+          "sha256": "ce739a404cec9af5971063c5b1591c06cb32ac4bd1aa61ce944b625c144572c7"
+        },
+        "msi": {
+          "bytes": 13701120,
+          "sha256": "49f84ca2f1b58679b04a02b35367163c8919812ec3e5c736373f100a396a1c1c"
+        },
+        "cabinetBytes": 13392599,
+        "cabinetCompression": "MSZIP",
+        "files": 1,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          }
+        }
+      },
+      "after": {
+        "shell": {
+          "bytes": 36583424,
+          "sha256": "1cfb788c5bc219a4592c916d4957565a41959c883e3347d0e1d81d6eae17c3cb"
+        },
+        "nsis": {
+          "bytes": 9524481,
+          "sha256": "b5b0526b54b8cb6192be9dd1659bf5294eeadfc366e6814ee3a61b3e3ca9cbdc"
+        },
+        "msi": {
+          "bytes": 10514432,
+          "sha256": "d671c3c1fe21e966a0bf3aca09b34150f1c0e419572b2568433322f97409812f"
+        },
+        "cabinetBytes": 10210523,
+        "cabinetCompression": "LZX-21",
+        "files": 1,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          }
+        }
+      },
+      "extractedManagerIdentical": true,
+      "verifiedFrontendAssets": 9,
+      "historicalMsiBytes": 13701120,
+      "historicalMsiHadInvalidHtml": false
+    },
+    "windows-x64-configured": {
+      "before": {
+        "shell": {
+          "bytes": 55002112,
+          "sha256": "78c8b73fe8bc0a7e6ca889a64c5c95b69a53f46349441e6b09dca7b0708f589a"
+        },
+        "nsis": {
+          "bytes": 15184517,
+          "sha256": "7ba8f7a25350a33701e6761263961f84c91f4578e3abb8ebedd4962f5b7069f9"
+        },
+        "msi": {
+          "bytes": 21626880,
+          "sha256": "819fd57c88d1629ae0c9fe2f475cd6a91aa3311f37b5374808cadd496d49dad0"
+        },
+        "cabinetBytes": 21309479,
+        "cabinetCompression": "MSZIP",
+        "files": 1,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "x86_64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 9141760,
+            "sha256": "e9aade1bf29f618f54d14c5426fd877edfbb1c7fabe4b16a8e4b025ef4a7bf77"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          },
+          "aarch64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 8392704,
+            "sha256": "3b73ddcaebd0a5207e5ab4cdb4534dbbb2276d4b372b5e337d3e01cd9885491a"
+          }
+        }
+      },
+      "after": {
+        "shell": {
+          "bytes": 55002112,
+          "sha256": "78c8b73fe8bc0a7e6ca889a64c5c95b69a53f46349441e6b09dca7b0708f589a"
+        },
+        "nsis": {
+          "bytes": 15189052,
+          "sha256": "a2f1a3333d248c5e91dffe5b3421f021a505fbc636f00ddbe3062e9cf62cb876"
+        },
+        "msi": {
+          "bytes": 16904192,
+          "sha256": "4b03096a091224a8353ceff68579b2500693435f109f02e03b94dc4fe6afe659"
+        },
+        "cabinetBytes": 16592081,
+        "cabinetCompression": "LZX-21",
+        "files": 1,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "x86_64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 9141760,
+            "sha256": "e9aade1bf29f618f54d14c5426fd877edfbb1c7fabe4b16a8e4b025ef4a7bf77"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          },
+          "aarch64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 8392704,
+            "sha256": "3b73ddcaebd0a5207e5ab4cdb4534dbbb2276d4b372b5e337d3e01cd9885491a"
+          }
+        }
+      },
+      "extractedManagerIdentical": true,
+      "verifiedFrontendAssets": 9,
+      "historicalMsiBytes": 21626880,
+      "historicalMsiHadInvalidHtml": false
+    },
+    "windows-arm64-default": {
+      "before": {
+        "shell": {
+          "bytes": 33805312,
+          "sha256": "c7c4c17859db223702ee885b1c462d2aadcb188c0147b3bf20cae56c3af7d625"
+        },
+        "nsis": {
+          "bytes": 8590453,
+          "sha256": "b8d8f4f336587b9c3bf5a667d13a97db4c6c615baa7002c223d0170b49ee9b64"
+        },
+        "msi": {
+          "bytes": 16760832,
+          "sha256": "c66d180ef226d4fa491c47482c8221a671919116502f6eee380b625f13721453"
+        },
+        "cabinetBytes": 16447800,
+        "cabinetCompression": "MSZIP",
+        "files": 2,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          }
+        }
+      },
+      "after": {
+        "shell": {
+          "bytes": 33805312,
+          "sha256": "c7c4c17859db223702ee885b1c462d2aadcb188c0147b3bf20cae56c3af7d625"
+        },
+        "nsis": {
+          "bytes": 8584693,
+          "sha256": "a5f85b55798202b26443168955106ac001fe132d1a537fa97000704ea650d395"
+        },
+        "msi": {
+          "bytes": 10006528,
+          "sha256": "5204253fd0758c6bfb83a0cdc62a1501ed94282c6dfa7c0b2e3a05e6503f88f9"
+        },
+        "cabinetBytes": 9700491,
+        "cabinetCompression": "LZX-21",
+        "files": 1,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          }
+        }
+      },
+      "extractedManagerIdentical": true,
+      "verifiedFrontendAssets": 9,
+      "historicalMsiBytes": 16760832,
+      "historicalMsiHadInvalidHtml": true
+    },
+    "windows-arm64-configured": {
+      "before": {
+        "shell": {
+          "bytes": 52145152,
+          "sha256": "6140126b53ee161482e6b667a15f7ba534e7490c6c455d2da1bc42de151b39a9"
+        },
+        "nsis": {
+          "bytes": 14338439,
+          "sha256": "fdb91e6d8c866e50123504f656aa60956daef7c51d82b2ecfa18d2d80444a5b8"
+        },
+        "msi": {
+          "bytes": 24670208,
+          "sha256": "cd91bee3226d9b4ff392281e4678bdeddebe6583adf763d2cce483370f35d924"
+        },
+        "cabinetBytes": 24348270,
+        "cabinetCompression": "MSZIP",
+        "files": 2,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "x86_64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 9141760,
+            "sha256": "e9aade1bf29f618f54d14c5426fd877edfbb1c7fabe4b16a8e4b025ef4a7bf77"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          },
+          "aarch64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 8392704,
+            "sha256": "3b73ddcaebd0a5207e5ab4cdb4534dbbb2276d4b372b5e337d3e01cd9885491a"
+          }
+        }
+      },
+      "after": {
+        "shell": {
+          "bytes": 52145152,
+          "sha256": "6140126b53ee161482e6b667a15f7ba534e7490c6c455d2da1bc42de151b39a9"
+        },
+        "nsis": {
+          "bytes": 14341689,
+          "sha256": "4be4332328905a88f29720d11b7911ef9c77039d640736ff30b44cd4abc92981"
+        },
+        "msi": {
+          "bytes": 16441344,
+          "sha256": "6b03ce4f4097894900ea64312aead4a149d4ec92379dd970b6ac868474220d05"
+        },
+        "cabinetBytes": 16130719,
+        "cabinetCompression": "LZX-21",
+        "files": 1,
+        "embedded": {
+          "x86_64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 265216,
+            "sha256": "86d20dc3f15dcc1097025b33dd5265ea165e0a135930c05a8e47ca4dbafa42a1"
+          },
+          "x86_64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 9141760,
+            "sha256": "e9aade1bf29f618f54d14c5426fd877edfbb1c7fabe4b16a8e4b025ef4a7bf77"
+          },
+          "aarch64-pc-windows-msvc/LaunchCodex.exe": {
+            "bytes": 247296,
+            "sha256": "e5cd44d9e8d92ed162832dfc256ee7318777eb3ff0e04c5a7052ce3f51025bc2"
+          },
+          "aarch64-pc-windows-msvc/codex_sidebar_native.dll": {
+            "bytes": 8392704,
+            "sha256": "3b73ddcaebd0a5207e5ab4cdb4534dbbb2276d4b372b5e337d3e01cd9885491a"
+          }
+        }
+      },
+      "extractedManagerIdentical": true,
+      "verifiedFrontendAssets": 9,
+      "historicalMsiBytes": 24670208,
+      "historicalMsiHadInvalidHtml": true
+    },
+    "linux-x64-default": {
+      "before": {
+        "deb": {
+          "bytes": 14157620,
+          "sha256": "b0997314f02ef4e1ee660565238da7532c336df58f4a09ee3e68014560486715"
+        },
+        "rpm": {
+          "bytes": 14164053,
+          "sha256": "aa1b17ae1a6bd536cb99da189e45409c8bbeb8b1fb9626e9713c8333267b1d68"
+        },
+        "appimage": {
+          "bytes": 91855352,
+          "sha256": "6c7678b451d7b6f0125681150e494b7e55403c223984d0791e643a9f6e4f433f",
+          "members": 398,
+          "blockKiB": 128,
+          "compression": "zstd",
+          "storedBytes": {
+            "usr/bin/cca-app-manager": 12493377,
+            "usr/lib/libwebkit2gtk-4.1.so.0": 31064057,
+            "usr/lib/libjavascriptcoregtk-4.1.so.0": 9847770,
+            "usr/lib/libicudata.so.78": 11745444,
+            "usr/lib/libgtk-3.so.0": 2878659,
+            "usr/lib/librsvg-2.so.2": 2008665,
+            "usr/lib/libicui18n.so.78": 1413142,
+            "other": 19459606,
+            "runtime": 944632
+          }
+        }
+      },
+      "after": {
+        "deb": {
+          "bytes": 14157606,
+          "sha256": "448898762d0b7fc0d816f27cadc04eaffe68e202d25e8895b915446de8239ac5"
+        },
+        "rpm": {
+          "bytes": 14164053,
+          "sha256": "280433da9415660ead892ccdec82c19fe425ecfb42eb61ec34690d2cc3c1490e"
+        },
+        "appimage": {
+          "bytes": 86030840,
+          "sha256": "4eace54907f911374af665a750d2f4b5fd4110bdbe795da3c9adea8035d0d3a5",
+          "members": 398,
+          "blockKiB": 512,
+          "compression": "zstd",
+          "storedBytes": {
+            "usr/bin/cca-app-manager": 11600630,
+            "usr/lib/libwebkit2gtk-4.1.so.0": 28828970,
+            "usr/lib/libjavascriptcoregtk-4.1.so.0": 9090717,
+            "usr/lib/libicudata.so.78": 10879832,
+            "usr/lib/libgtk-3.so.0": 2737684,
+            "usr/lib/librsvg-2.so.2": 1909303,
+            "usr/lib/libicui18n.so.78": 1351487,
+            "other": 18687585,
+            "runtime": 944632
+          }
+        }
+      },
+      "inventoryEqual": true,
+      "runtimeEqualExceptPayloadDigest": true
+    },
+    "linux-x64-configured": {
+      "before": {
+        "deb": {
+          "bytes": 14336204,
+          "sha256": "0247f7f287d6f2a4bf2d97a6bd6fdede123503a983ead7bc2a8a6f0c60e5201d"
+        },
+        "rpm": {
+          "bytes": 14341912,
+          "sha256": "29dba65c6566bf81fdaca95aacab1107b3235065413c9b5fb2cf6f5bb9374fc0"
+        },
+        "appimage": {
+          "bytes": 92019192,
+          "sha256": "439f4d4a1874c32cbd14f91ec595812b4dbdb82c37810abd4f59093ba83e8475",
+          "members": 398,
+          "blockKiB": 128,
+          "compression": "zstd",
+          "storedBytes": {
+            "usr/bin/cca-app-manager": 12655924,
+            "usr/lib/libwebkit2gtk-4.1.so.0": 31064057,
+            "usr/lib/libjavascriptcoregtk-4.1.so.0": 9847770,
+            "usr/lib/libicudata.so.78": 11745444,
+            "usr/lib/libgtk-3.so.0": 2878659,
+            "usr/lib/librsvg-2.so.2": 2008665,
+            "usr/lib/libicui18n.so.78": 1413142,
+            "other": 19460899,
+            "runtime": 944632
+          }
+        }
+      },
+      "after": {
+        "deb": {
+          "bytes": 14336210,
+          "sha256": "2f527b7c87db46b00fc90703df70d3a548f05be8f911bca963851fc40dfaedee"
+        },
+        "rpm": {
+          "bytes": 14341914,
+          "sha256": "1635aa496ce0f1cfb19ffeea7fb746383b0619bf4619bad33469c4f1e6e8e0c1"
+        },
+        "appimage": {
+          "bytes": 86186488,
+          "sha256": "3869946f4c59cb0445e644b215d77235c70ea7534a4d55d93e88463e0d25c311",
+          "members": 398,
+          "blockKiB": 512,
+          "compression": "zstd",
+          "storedBytes": {
+            "usr/bin/cca-app-manager": 11755548,
+            "usr/lib/libwebkit2gtk-4.1.so.0": 28828970,
+            "usr/lib/libjavascriptcoregtk-4.1.so.0": 9090717,
+            "usr/lib/libicudata.so.78": 10879832,
+            "usr/lib/libgtk-3.so.0": 2737684,
+            "usr/lib/librsvg-2.so.2": 1909303,
+            "usr/lib/libicui18n.so.78": 1351487,
+            "other": 18688315,
+            "runtime": 944632
+          }
+        }
+      },
+      "inventoryEqual": true,
+      "runtimeEqualExceptPayloadDigest": true
+    }
+  }
+}

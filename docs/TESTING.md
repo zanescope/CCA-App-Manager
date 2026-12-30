@@ -99,6 +99,23 @@ if ($LASTEXITCODE) { throw "两轨凭据不一致" }
 - **桌面 IPC 契约、发行配置与门户交互测试**：[src-tauri/tests/](../src-tauri/tests) · [audit_store.rs](../crates/workbench/src/audit_store.rs)
 - **Node 专项与跨平台打包校验脚本**：[scripts/test-privacy.mjs](../scripts/test-privacy.mjs) · [scripts/test-regional-packs.mjs](../scripts/test-regional-packs.mjs) · [scripts/test-compatibility.mjs](../scripts/test-compatibility.mjs) · [scripts/test-mirror-kit.mjs](../scripts/test-mirror-kit.mjs) · [scripts/test-macos-bundle.mjs](../scripts/test-macos-bundle.mjs) · [tests/macos-acceptance/](../tests/macos-acceptance)
 
+## 安装包体积与完整性
+
+在仓库根目录用项目脚本打包。先安装锁定依赖。默认配置不设置 `CCA_FLAVOR_CONFIG`。定制配置指向本机格式 1 文件的绝对路径，保留它引用的资源。各配置用独立的 `CARGO_TARGET_DIR`，同一目录内不要并发打包。以下为默认配置的复验命令，实际定制配置如需注册门户协议，在 `--ci` 之前加 `--config src-tauri/tauri.portal.conf.json`。入口会检查协议选择，macOS 保持平台自身的配置。
+
+```sh
+# Windows，需两种架构的 MSVC 工具链
+npm run tauri:build -- --target x86_64-pc-windows-msvc --bundles nsis,msi --ci -- --locked
+npm run tauri:build -- --target aarch64-pc-windows-msvc --bundles nsis,msi --ci -- --locked
+
+# Linux x64，在原生文件系统中检出，保留源文件权限
+(umask 077 && npm run tauri:build -- --bundles deb,rpm,appimage --ci -- --locked)
+```
+
+1. Windows 的构建钩子自动准备双架构启动器和配置启用的模块，输出到 `<target-dir>/<triple>/cca-native`。分步构建时，准备原生载荷、编译和封装须使用同一配置。若旧 `release` 目录残留 `codex_sidebar_native.dll`，换用全新目标目录后重建。不要把手工构建的 DLL 放到 MSI 主程序旁。封装前核对日志中的前端资源数量。若提示资源损坏，请在新目标目录重建前端与主程序。
+2. Linux 的未签名 x64 AppImage 可使用 Python 3.9 及以上、`unsquashfs` 和指定摘要的 Tauri 缓存插件复验并压缩。检查 `AppImage verified` 日志和文件长度，记录原包保留原因。签名或更新构建保留原打包路径。用 [权限检查](../scripts/verify-linux-package-modes.py) 核对三种包的模式、图标、桌面入口及协议，再做[挂载和桌面检查](../scripts/check-linux-desktop.py)。
+3. 记录配置类型、目标架构、格式、签名状态、文件长度、SHA-256 及同条件的差值。分别核对安装内容与分发包体积。预期行为和适用边界见[双配置体积报告](acceptance/package-size-e7614af.md)。`npm run test:privacy` 包含目录隔离、模板一致性、Windows 资源核验和 AppImage 保护测试，其中 Python 用例仅在 Linux 执行。
+
 ## 跨平台打包与可信发布流水线
 
 正式发布由 [.github/workflows/release.yml](../.github/workflows/release.yml) 承载，严格执行以下交付约束：

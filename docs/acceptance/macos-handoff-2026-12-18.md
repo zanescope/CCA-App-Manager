@@ -2,26 +2,28 @@
 
 ## 当前验收入口
 
-2026-12-31，候选分支为 `origin/codex/review-0.1.0-7139`。以 `43784c4` 为起点，回放复核提交为 `797cbdb`，Codex 独立测试提交为 `f6f3f61`。生产代码、版本和签名策略均未变。先记录实际检出的完整提交号。原有 Mac 验收工作区继续保留，建议在仓库根目录用以下命令建立独立目录。
+2026-12-31，候选分支为 `origin/codex/review-0.1.0-7139`。最新[安装包专项](package-size-e7614af.md)以 `e7614af` 为起点，打包调整为 `0203fa7`，Windows 入口页校验为 `481a161`。版本与签名策略不变。请记录实际检出的完整提交号。保留已有验收目录，建议在仓库根目录新建独立工作树。
 
 ```sh
 git fetch --no-tags origin refs/heads/codex/review-0.1.0-7139
 git worktree add --detach ../CCA-App-Manager-macos-0.1.0 FETCH_HEAD
 cd ../CCA-App-Manager-macos-0.1.0
 git rev-parse HEAD
-git merge-base --is-ancestor f6f3f61 HEAD
+git merge-base --is-ancestor 481a161 HEAD
 ```
 
-**这是提供给实机验证的源码候选。** Windows 和 WSL 的默认与定制配置均通过九道门禁，四个交叉目标共 8 次检查通过。本轮 [Windows 实包双轨回放](dual-replay-review-43784c4.md#双轨实包结果)使用 15 份 Windows 原件，默认和实际定制两轨分别通过 45/45 组。每轨首次官方验签均通过 15/15，见[逐组对照](dual-replay-797cbdb.json)。macOS 实机结果需单独记录。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。历史验收记录不作为 0.1.0 的实机结果。
+**本轮要新增两组 Mac 安装包实测。** Apple Silicon 和 Intel 分别按默认与实际定制配置生成本机 DMG。先核对 `481a161` 已合入，再记录芯片、签名与公证状态、DMG 文件字节数和 SHA-256、挂载后应用大小、入口页与门户页加载、首次启动和卸载。只与同配置、同架构和同签名状态的历史结果比较。若缺少基线，先记录本次绝对值。新 WiX 模板仅用于 Windows，AppImage 压缩仅用于 Linux，Mac 不使用这两条路径。Windows ARM64 的历史安装包存在入口页损坏，请勿再用上轮包作为参考件。
+
+[本轮复验](package-size-e7614af.md#门禁结果)覆盖 Windows、WSL 两种配置，以及含 Mac 双架构的交叉检查。当前没有 Mac 实机结果。上轮 [Windows 实包双轨回放](dual-replay-review-43784c4.md#双轨实包结果)在 `797cbdb` 完成，`f6f3f61` 补充 Codex 独立测试。两轨各通过 45/45 组，见[逐组对照](dual-replay-797cbdb.json)。本轮未重跑该矩阵。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。
 
 [正式双轨命令](../TESTING.md#windows-实包双轨回放)已接入仓库，仅用于 Windows 样本。Mac 不需要旧补丁。常规测试会核对嵌入的桌面配置，执行 Mac 门禁时请勿设置 `CCA_REPLAY_INPUT`、`CCA_REPLAY_TRACK`、`CCA_REPLAY_CLIENT` 或 `CCA_REPLAY_RUN_ID`。默认与定制构建分别使用独立会话，记录完整提交号、芯片架构、应用版本、语言和配置类型。
 
 - 默认构建不设置 `CCA_FLAVOR_CONFIG`，核对汉化入口和还原，并确认没有出现定制门户。
 - 定制构建将 `CCA_FLAVOR_CONFIG` 指向实际格式 1 文件。先复核构建与运行环境是否一致，再按本机支持的门户入口逐项取证。配置缺失或与编译结果不匹配时停止定制验收，不能改用示例结果。
 
-[本轮门禁](dual-replay-review-43784c4.md#门禁结果)已在 Windows 和 WSL 直接使用实际配置通过。外部配置单独管理，未随此分支分发。macOS 定制验收前请核对本机实际配置和相对路径引用的图标。Windows 回放使用的外部工作区含在途门户设置，单独检出外部仓库的格式号提交不足以确认输入相同。没有对应配置时只记录已验证的范围。
+[本轮门禁](package-size-e7614af.md#门禁结果)已在 Windows 和 WSL 直接使用实际配置通过。外部配置单独管理，未随此分支分发。macOS 定制验收前请核对本机实际配置和相对路径引用的图标。Windows 回放使用的外部工作区含在途门户设置，单独检出外部仓库的格式号提交不足以确认输入相同。没有对应配置时只记录已验证的范围。
 
-本轮 Windows 回放在临时副本中验证写入、按实际策略回读和还原。实包使用 Windows x64 原件。另有 WebView2 和隔离 MSIX 测试，尚未验证真实客户端中的账号与网络操作。Mac 无需应用 Windows 验收补丁，也不要套用 Windows 包头或原生模块摘要。实机按可用入口核对以下项目。
+上轮 Windows 回放在临时副本中验证写入、按实际策略回读和还原。实包使用 Windows x64 原件。另有 WebView2 和隔离 MSIX 测试，尚未验证真实客户端中的账号与网络操作。Mac 无需应用 Windows 验收补丁，也不要套用 Windows 包头或原生模块摘要。实机按可用入口核对以下项目。
 
 - 记录芯片、构建配置、包内应用版本及语言。分别核对三端的门户入口、图标、动作、官方切回选项和受保护内容。Codex 以实际支持的 Services 与菜单为准，不把示例策略的 Windows 菜单列为 Mac 必选项。
 - Claude 分别记录主包和实际存在的副包。Antigravity 记录主程序与归档。核对写入前和还原后原件摘要、应用签名和备份归属。门户绑定验证与实际启动、钥匙串、联网操作分开记证，后者按下述账户限制执行。
