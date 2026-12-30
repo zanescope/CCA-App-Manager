@@ -3236,3 +3236,7 @@ fn macos_statusline_requires_a_persistent_executable() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/package_replay.rs"]
+mod package_replay;

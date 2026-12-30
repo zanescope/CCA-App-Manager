@@ -8,6 +8,10 @@ description = "Runtime-independent application orchestration, safety guards, ins
 [features]
 traditional = ["i18n-pack/traditional"]
 
+[[example]]
+name = "phase3_matrix"
+test = true
+
 [dependencies]
 adapter-shared.workspace = true
 binary-inspect.workspace = true

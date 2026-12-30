@@ -54,6 +54,13 @@ zeroize = { version = "1", features = ["serde"] }
 tauri-plugin-single-instance = { version = "2.5.5", default-features = false }
 
 [dev-dependencies]
+adapter-antigravity = { path = "../crates/adapters/antigravity" }
+adapter-claude = { path = "../crates/adapters/claude" }
+adapter-codex = { path = "../crates/adapters/codex" }
+electron-state = { path = "../crates/engines/electron-state" }
+fs-guard.workspace = true
+i18n-pack = { path = "../crates/foundation/i18n-pack" }
+tx-engine = { path = "../crates/foundation/tx-engine" }
 base64 = "0.22"
 png = "0.18"
 roxmltree = "0.20"

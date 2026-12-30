@@ -608,14 +608,20 @@ dependencies = [
 name = "cca-app-manager"
 version = "0.1.0"
 dependencies = [
+ "adapter-antigravity",
+ "adapter-claude",
+ "adapter-codex",
  "asar-core",
  "base64 0.22.1",
  "binary-inspect",
  "chrono",
  "dispatch2",
+ "electron-state",
+ "fs-guard",
  "gtk",
  "heck 0.5.0",
  "hex",
+ "i18n-pack",
  "installer",
  "objc2",
  "objc2-app-kit",
@@ -633,6 +639,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ts-rs",
+ "tx-engine",
  "url",
  "webview2-com",
  "windows-core",
