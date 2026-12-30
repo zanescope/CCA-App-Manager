@@ -58,3 +58,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Windows 安装模板
+
+[WiX 模板](src-tauri/windows/main.wxs)来自 [Tauri CLI 2.12.6](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.12.6/crates/tauri-bundler/src/bundle/windows/msi/main.wxs)，按 [MIT 许可证](src-tauri/windows/LICENSE-MIT)使用。Copyright (c) 2017 - Present Tauri Apps Contributors。仅将 Media 的 CompressionLevel 设为 high。升级打包工具时须复核上游模板、安装身份及升级行为。

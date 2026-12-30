@@ -1,4 +1,7 @@
 import cli from "@tauri-apps/cli";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { prepareBundle } from "./bundle-layout.mjs";
 
 const args = process.argv.slice(2);
 const option = args.indexOf("--target");
@@ -14,7 +17,18 @@ if (process.platform === "linux" && (args.includes("build") || args.includes("bu
 }
 
 try {
+  const builtImage = prepareBundle(args, process.env, process.platform);
   await cli.run(args, `npm run ${process.env.npm_lifecycle_event ?? "tauri"}`);
+  const image = builtImage();
+  if (image) {
+    const tool = fileURLToPath(new URL("./compact-appimage.py", import.meta.url));
+    const result = spawnSync("python3", [tool, image], {stdio: "inherit"});
+    if (result.error?.code === "ENOENT") {
+      console.warn("Python 3 不可用，保留原始 AppImage。");
+    } else if (result.error || result.status !== 0) {
+      throw result.error ?? new Error("AppImage 压缩验证失败，保留原始文件。");
+    }
+  }
 } catch (error) {
   cli.logError(error.message);
   process.exitCode = 1;

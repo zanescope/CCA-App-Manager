@@ -69,3 +69,7 @@ opt-level = 3
 
 [profile.release.package.oxc_parser]
 opt-level = 3
+
+# Keep Cargo's plugin DLLs outside the directory WiX scans for extra resources.
+[profile.cca-native]
+inherits = "release"

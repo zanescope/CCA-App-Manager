@@ -13,8 +13,8 @@ export function nativeBuilds(env, portal) {
   if (requested && !hosts.includes(requested)) throw new Error("Unsupported Windows build target");
   const root = resolve(workspace, env.CARGO_TARGET_DIR || "target");
   return hosts.map(target => ({
-    target, out: resolve(root, target, "release"),
-    args: ["build", "--locked", "--release", "--target", target, "--target-dir", root,
+    target, out: resolve(root, target, "cca-native"),
+    args: ["build", "--locked", "--profile", "cca-native", "--target", target, "--target-dir", root,
       "-p", "codex-launcher", ...(portal ? ["-p", "codex-sidebar-native"] : [])],
   }));
 }
