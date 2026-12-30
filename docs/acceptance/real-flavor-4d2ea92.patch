@@ -1,0 +1,332 @@
+diff --git a/crates/workbench/examples/phase3_matrix.rs b/crates/workbench/examples/phase3_matrix.rs
+--- a/crates/workbench/examples/phase3_matrix.rs
++++ b/crates/workbench/examples/phase3_matrix.rs
+@@ -2,6 +2,148 @@
+ //! cargo run -p workbench --locked --release --features traditional --example phase3_matrix -- <directory>
+ //! One <name>.result.json per release (app, version, path, asar, and
+ //! webview.asar / ion-dist.asar digests). All writes go to a fresh copy.
++use crate::{connections::ConnectionIpcState, AppState};
++use workbench::compatibility::RecoveryPlugin;
++use workbench::matrix_deps::{
++    adapter_antigravity, adapter_claude, adapter_codex, electron_state, fs_guard, i18n_pack,
++    tx_engine,
++};
++
++fn compiled_plugin(
++    state: &AppState,
++    connections: &ConnectionIpcState,
++    target: &InstallTargetFiles,
++    app: TargetApp,
++) -> Result<RecoveryPlugin> {
++    let addon = super::portal_binary(state, app.as_str(), &target.primary_asar)?
++        .ok_or("missing native payload")?;
++    state
++        .coordinator
++        .validate_portal_native(app.as_str(), &target.primary_asar, addon)?;
++    let (path, digest) =
++        super::pinned_balance_helper(connections, Some(addon))?.ok_or("missing native pin")?;
++    assert_eq!(workbench::sha256_hex(addon), digest);
++    let leaf = format!("portal-{digest}.node");
++    assert!(Path::new(&path).ends_with(&leaf));
++    // Publish and read back only a sandbox copy. Never touch the live helper.
++    let isolated = state
++        .coordinator
++        .shared_state
++        .base_dir()
++        .join("portal-native")
++        .join(leaf);
++    super::publish_portal_native(&isolated, addon)?;
++    assert_eq!(file_sha256_hex(&isolated)?, digest);
++    let pin = Some((path, digest));
++    let portal = connections
++        .flavor
++        .client_portal
++        .as_ref()
++        .ok_or("no portal")?;
++    assert!(portal.clients.codex && portal.clients.claude && portal.clients.antigravity);
++    let expected = match app {
++        TargetApp::Codex => {
++            let assets =
++                crate::codex_sidebar::installation_assets(Some(addon)).ok_or("missing assets")?;
++            let policy = crate::codex_sidebar::installation_policy(
++                connections,
++                workbench::CodexAccountSidebarAction::Install,
++                Some(addon),
++            )?
++            .ok_or("missing policy")?;
++            let policy_json = serde_json::to_value(&policy)?;
++            assert!(policy_json["fixture"] == false);
++            assert!(policy_json["managedModelDiscovery"] == true);
++            assert!(policy_json["webActions"]
++                .as_array()
++                .is_some_and(|a| !a.is_empty()));
++            assert!(policy_json["badgeIconDataUrl"].is_string());
++            assert!(!policy_json["windowsMenu"].as_bool().unwrap_or(false));
++            assert!(policy_json["balanceHelper"] == serde_json::to_value(&pin)?);
++            assert!(policy_json["brandName"] == portal.display_name);
++            assert!(policy_json["routeSwitch"].is_object() && assets.route_switch.is_some());
++            assert!(policy_json["validation"].is_string() && policy_json["balance"].is_string());
++            RecoveryPlugin::Codex(assets, Box::new(policy))
++        }
++        TargetApp::Claude => {
++            let config = super::claude_portal_config(connections, Some(addon))
++                .map_err(|_| "Claude policy unavailable")?;
++            assert!(config.balance_helper == pin && config.brand_name == portal.display_name);
++            assert!(config.badge_icon_data_url == portal.badge_icon_data_url);
++            assert!(config.allow_custom_endpoints == connections.flavor.allow_custom_endpoints);
++            assert!(!config.actions.is_empty());
++            assert!(config.allow_mode_relaunch && config.model_endpoint.is_some());
++            RecoveryPlugin::Claude(Box::new(config))
++        }
++        TargetApp::Antigravity => {
++            let config = super::antigravity_portal_config(state, connections, Some(addon))
++                .map_err(|_| "Antigravity policy unavailable")?;
++            assert!(config.balance_helper == pin && config.brand_name == portal.display_name);
++            assert!(config.badge_icon_data_url == portal.badge_icon_data_url);
++            assert!(config.allow_custom_endpoints == connections.flavor.allow_custom_endpoints);
++            assert!(!config.actions.is_empty());
++            assert!(config.allow_route_switch && config.model_endpoint.is_some());
++            assert!(config.balance_endpoint_url.is_some());
++            assert!(Path::new(&config.route_state_path)
++                .starts_with(state.coordinator.shared_state.base_dir()));
++            RecoveryPlugin::Antigravity(Box::new(config))
++        }
++    };
++    Ok(expected)
++}
++
++fn check_installed(path: &Path, expected: &RecoveryPlugin) -> Result<()> {
++    let (installed, outdated) = match expected {
++        RecoveryPlugin::Codex(assets, policy) => {
++            let p = adapter_codex::account_portal::probe_plugin_for_policy(path, *assets, policy)?;
++            let (_, addon) = assets.route_switch.ok_or("missing route switch")?;
++            assert!(
++                open_header(path)?.read_entry_bytes(".vite/build/cca-route-switch.node")? == addon
++            );
++            (p.installed, p.outdated)
++        }
++        RecoveryPlugin::Claude(config) => {
++            let p = adapter_claude::portal_patch::probe_plugin_for_config(path, config)?;
++            (p.installed, p.outdated)
++        }
++        RecoveryPlugin::Antigravity(config) => {
++            let p = adapter_antigravity::portal_patch::probe_plugin_for_config(path, config)?;
++            (p.installed, p.outdated)
++        }
++    };
++    assert!(
++        installed && !outdated,
++        "installed policy differs from compiled policy"
++    );
++    Ok(())
++}
++
++fn paired(
++    language: AsarOverlay,
++    control: AsarPatchSpec,
++    plugin: &RecoveryPlugin,
++    target: &InstallTargetFiles,
++) -> Result<(AsarOverlay, AsarOverlay)> {
++    let view = language.view();
++    let actual = match plugin {
++        RecoveryPlugin::Codex(assets, policy) => adapter_codex::account_portal::plan_on_view(
++            view,
++            policy,
++            *assets,
++            None,
++            target.exe_path.as_deref(),
++        )?,
++        RecoveryPlugin::Claude(c) => {
++            adapter_claude::portal_patch::plan_on_view(view, c, &memory_replacement)?.spec
++        }
++        RecoveryPlugin::Antigravity(c) => {
++            adapter_antigravity::portal_patch::plan_on_view(view, c, &memory_replacement)?.spec
++        }
++    };
++    let reference = AsarOverlay::new(view.clone()).apply(control)?;
++    Ok((language.apply(actual)?, reference))
++}
++
+ use asar_core::{file_sha256_hex, memory_replacement, open_header, AsarOverlay, AsarPatchSpec};
+ use electron_state::{BaselineProvenance, CodeSignatureStatus, InstallBaselineState};
+ use i18n_pack::{builtin_pack, PackLocale, TargetApp};
+@@ -46,12 +188,13 @@
+     target: &InstallTargetFiles,
+     app: TargetApp,
+     locale: PackLocale,
+-) -> Result<(AsarPatchSpec, Option<AsarPatchSpec>)> {
++    plugin: &RecoveryPlugin,
++) -> Result<(AsarPatchSpec, Option<AsarPatchSpec>, AsarOverlay)> {
+     let pack = builtin_pack(app, locale)?;
+     let path = &target.primary_asar;
+     let stock = AsarOverlay::new(open_header(path)?);
+     let mut secondary = None;
+-    let combined = match app {
++    let (combined, control) = match app {
+         TargetApp::Codex => {
+             use adapter_codex::account_portal::*;
+             let plan =
+@@ -70,7 +213,7 @@
+                 None,
+                 target.exe_path.as_deref(),
+             )?;
+-            language.apply(portal)?
++            paired(language, portal, plugin, target)?
+         }
+         TargetApp::Claude => {
+             let plan = adapter_claude::plan_claude_asar_files(
+@@ -89,7 +232,7 @@
+                 &config,
+                 &memory_replacement,
+             )?;
+-            language.apply(portal.spec)?
++            paired(language, portal.spec, plugin, target)?
+         }
+         TargetApp::Antigravity => {
+             let plan = adapter_antigravity::plan_antigravity_asar_file(
+@@ -122,10 +265,10 @@
+                 &config,
+                 &memory_replacement,
+             )?;
+-            language.apply(portal.spec)?
+-        }
+-    };
+-    Ok((combined.into_spec(), secondary))
++            paired(language, portal.spec, plugin, target)?
++        }
++    };
++    Ok((combined.into_spec(), secondary, control))
+ }
+
+ fn verify(base: &Path, record: &Value, app: TargetApp) -> Result<()> {
+@@ -184,13 +327,19 @@
+     let guard = PathGuard::empty();
+     guard.allow_root(dir.path())?;
+     guard.register_writable_installation(target.clone())?;
++    let connections = ConnectionIpcState::production();
+     let coord = OperationCoordinator::new(
+         SharedStateRoot::with_base_dir(dir.path().join("state")),
+         guard,
+         AuditStore::open(dir.path().join("audit.jsonl")),
+-        "fixture",
++        connections.flavor.flavor_id.clone(),
+     )
+     .with_signature_verifiers(workbench::SignatureVerifierRegistry::production());
++    let shell = AppState {
++        coordinator: coord,
++        process_probe: Box::new(Isolated),
++    };
++    let coord = &shell.coordinator;
+     let verifier = coord.signature_verifier_for(app.as_str());
+     let started = std::time::Instant::now();
+     let baseline = coord
+@@ -223,10 +372,38 @@
+         )
+         .into());
+     }
++    let plugin = compiled_plugin(&shell, &connections, &target, app)?;
+     let (root_id, state) = coord.shared_state.install_dir_for(&target.install_root)?;
+     let backups = coord.shared_state.backups_dir_for(&state);
+     for locale in [PackLocale::ZhCn, PackLocale::ZhTw, PackLocale::ZhHk] {
+-        let (spec, secondary) = project(&target, app, locale)?;
++        let (spec, secondary, reference) = project(&target, app, locale, &plugin)?;
++        let reference_header = reference.view().header_sha256();
++        let control = reference.into_spec();
++        let reference_count = control.replacements.len() + control.insertions.len();
++        let mut changed = Vec::new();
++        let mut added = Vec::new();
++        for (name, data) in control.replacements.iter().chain(&control.insertions) {
++            let actual = spec
++                .replacements
++                .get(name)
++                .or_else(|| spec.insertions.get(name))
++                .ok_or_else(|| format!("missing control entry {name}"))?;
++            if data.read_bytes()? != actual.read_bytes()? {
++                changed.push(name);
++            }
++        }
++        for name in spec.replacements.keys().chain(spec.insertions.keys()) {
++            if !control.replacements.contains_key(name) && !control.insertions.contains_key(name) {
++                added.push(name);
++            }
++        }
++        assert!(!changed.is_empty());
++        changed.sort();
++        added.sort();
++        let secondary_count = secondary
++            .as_ref()
++            .map(|s| s.replacements.len() + s.insertions.len())
++            .unwrap_or(0);
+         let content = spec.replacements.len() + spec.insertions.len();
+         assert!(content > 0);
+         // Capture each final virtual archive before the coordinator rebinds
+@@ -272,6 +449,9 @@
+         }
+         for (path, layer, header) in projections {
+             let archive = open_header(path)?;
++            if path != &target.primary_asar {
++                archive.verify_integrity()?;
++            }
+             assert_eq!(archive.header_sha256(), header);
+             for (entry, bytes) in layer.replacements.iter().chain(&layer.insertions) {
+                 let planned = bytes.read_bytes()?;
+@@ -281,6 +461,7 @@
+         }
+         let patched = open_header(&target.primary_asar)?;
+         patched.verify_integrity()?;
++        check_installed(&target.primary_asar, &plugin)?;
+         let projected = patched.header_sha256();
+         assert_ne!(file_sha256_hex(&target.primary_asar)?, record["asar"]);
+         if app == TargetApp::Antigravity {
+@@ -317,14 +498,16 @@
+         );
+         println!(
+             "{}",
+-            json!({"app":app.as_str(),"version":version,"locale":locale.as_str(),"entries":content,"backup":stored.baseline_provenance,"schema":stored.schema_version,"header":projected,"restored":record["asar"],"exe":hashes[0].1})
++            json!({"app":app.as_str(),"version":version,"locale":locale.as_str(),"entries":content,"backup":stored.baseline_provenance,"schema":stored.schema_version,"header":projected,"restored":record["asar"],"exe":hashes[0].1,"controlHeader":reference_header,"controlEntries":reference_count,"secondaryEntries":secondary_count,"changed":changed,"added":added,"policyChecked":true})
+         );
+     }
+     Ok(())
+ }
+
+ fn run() -> Result<()> {
+-    let mut args = std::env::args_os().skip(1);
++    let mut args = ["CCA_REPLAY_INPUT", "CCA_REPLAY_CLIENT"]
++        .into_iter()
++        .map(|key| std::env::var_os(key).expect("missing replay input"));
+     let base = PathBuf::from(args.next().ok_or("fixture directory required")?).canonicalize()?;
+     let filter = args.next();
+     let mut versions = BTreeSet::new();
+@@ -361,7 +544,8 @@
+     assert!(!versions.is_empty());
+     Ok(())
+ }
+-fn main() -> Result<()> {
++#[test]
++fn configured_replay() -> Result<()> {
+     std::thread::Builder::new()
+         .stack_size(64 * 1024 * 1024)
+         .spawn(|| run().map_err(|error| error.to_string()))?
+diff --git a/crates/workbench/src/lib.rs b/crates/workbench/src/lib.rs
+--- a/crates/workbench/src/lib.rs
++++ b/crates/workbench/src/lib.rs
+@@ -165,3 +165,8 @@
+
+ #[cfg(target_os = "linux")]
+ pub use connections::vault::configure_linux_store;
++
++// Re-export existing dependencies to the acceptance harness in this disposable tree.
++pub mod matrix_deps {
++    pub use {adapter_antigravity, adapter_claude, adapter_codex, electron_state, fs_guard, i18n_pack, tx_engine};
++}
+diff --git a/src-tauri/src/commands.rs b/src-tauri/src/commands.rs
+--- a/src-tauri/src/commands.rs
++++ b/src-tauri/src/commands.rs
+@@ -3236,3 +3236,7 @@
+         }
+     }
+ }
++
++#[cfg(all(test, windows, cca_client_portal, cca_codex_account_sidebar, cca_codex_route_switch))]
++#[path = "../../crates/workbench/examples/phase3_matrix.rs"]
++mod acceptance_matrix;
