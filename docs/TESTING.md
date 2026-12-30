@@ -19,6 +19,47 @@
 | macOS 原生双架构与包结构核验 | 在 `arm64` 与 `x86_64` Runner 上分别运行原生 WKWebView 核验界面测试、并发 SQLite 写入下的缓存清理保护测试，以及锁定配置 `.app` 构建与 `scripts/check-macos-bundle.mjs` URL 协议/架构核验（真机交接步骤见 [macOS 实机交接说明](acceptance/macos-handoff-2026-12-18.md)）。 |
 | Linux 严格掩码打包与桌面协议校验 | 在 `umask 077` 严格环境下构建 `deb`、`rpm`、`appimage`，由 `scripts/verify-linux-package-modes.py` 校验包内 `022` 标准可执行权限与 `.desktop` 深链协议入口，并运行 Linux Antigravity App 插件安装集成测试。 |
 
+## Windows 实包双轨回放
+
+[正式入口](../scripts/replay-packages.mjs)在 Windows 上运行 Tauri 单元测试中的[桌面策略检查](../src-tauri/tests/support/package_replay.rs)和[归档回放](../tests/package-replay/mod.rs)。使用独立副本，不启动客户端，不查询真实余额、凭据或服务商接口。日常 `cargo test --workspace --locked` 核对嵌入策略并运行防误用用例。完整回放须另行指定实包目录和轨道。
+
+| 轨道 | 构建环境 | 写入和复验 |
+|---|---|---|
+| `default` | 不设置 `CCA_FLAVOR_CONFIG` | 默认桌面配置仅写入汉化层。核对汉化包头和定制门户缺席。 |
+| `configured` | `CCA_FLAVOR_CONFIG` 指向实际格式 1 原文件 | 由桌面生产代码生成门户策略，按宿主架构选取原生模块，验证写入和回读。目标客户端未启用或缺少对应模块时停止。 |
+
+原 `phase3_matrix` 示例仍可单独验证历史示例策略。它与正式入口区分统计，编译或运行时存在 `CCA_FLAVOR_CONFIG` 就拒绝运行。两条正式轨道仅在内存中保留示例规划作对照，不把示例策略写入客户端副本。
+
+### 准备和执行
+
+1. 准备 Windows 双架构工具链、前端依赖和 15 份独立解包的官方 Windows 原件。每端 5 个不同应用版本。每份原件在样本目录顶层对应一个 `*.result.json`，含 `app`、`version`、`path`、`asar` 与实际存在的 `webview.asar` 或 `ion-dist.asar` 的 SHA-256。`path` 是样本目录内主包的绝对路径，`version` 取包内应用版本。保留同目录副包、解包文件和对应宿主。
+2. 在仓库根目录执行 `npm run build`。使用两个独立的 PowerShell 会话，分别设置 `CCA_REPLAY_INPUT` 为样本目录绝对路径。为两轨分别指定独立的 `CARGO_TARGET_DIR` 可以复用各自的构建缓存。缺少原生组件时，先按对应会话的配置构建 x64 和 ARM64 启动器，定制轨同时构建侧栏模块。
+3. 默认会话不设外部配置。定制会话先将 `CCA_FLAVOR_CONFIG` 指向实际文件的绝对路径，保留其引用的图标和构建参数。以下每段在对应会话执行，任一命令失败即停止。
+
+```powershell
+# 默认会话
+if (Test-Path Env:CCA_FLAVOR_CONFIG) { throw "默认轨要求未设置外部配置" }
+node scripts/prepare-codex-sidebar.mjs
+if ($LASTEXITCODE) { throw "原生组件构建失败" }
+npm run test:replay -- --track default --input $env:CCA_REPLAY_INPUT
+if ($LASTEXITCODE) { throw "默认轨回放失败" }
+```
+
+```powershell
+# 定制会话
+if (!$env:CCA_FLAVOR_CONFIG) { throw "定制轨缺少外部配置" }
+node scripts/prepare-codex-sidebar.mjs
+if ($LASTEXITCODE) { throw "原生组件构建失败" }
+npm run test:replay -- --track configured --input $env:CCA_REPLAY_INPUT
+if ($LASTEXITCODE) { throw "定制轨回放失败" }
+```
+
+### 核对结果
+
+- 每轨输出 45 条逐行 JSON 记录。可追加 `--client codex`、`--client claude` 或 `--client antigravity` 单端定位，每次只认 15 条，不能记为全量通过。接口按轨道、客户端、应用版本、语言核对唯一性，并拒绝空跑、缺项和不一致的宿主或原件摘要。
+- 两轨对齐同一客户端、应用版本和语言，核对 `languageHeader`、`restored`、`exe`、`secondaryEntries`、官方来源和备份格式。`header` 为本次写入的主包头，`controlHeader` 为示例对照。`added`、`changed` 和 `controlOnly` 分别列出相对示例的新增、变更和仅对照包含的条目。默认轨允许示例专有门户条目，定制轨不允许丢失对照条目。
+- 定制配置的原始文件、本机路径和构建产物留在本机。公开验收记录只包含脱敏的核对结果。实际运行、系统授权和网络行为须另行取证。
+
 ## 核心自动化回归套件（套件 A–E）
 
 1. **套件 A — 标准汉化、门户叠层与逐字节还原回环（Codex / Claude / Antigravity）**
