@@ -129,6 +129,26 @@ fn check_codex() {
     const MAC_ARM_47485: &str = "570cb30a72896ff474fc12611ad51dbea549ceeed23e26ccd1a69ce8877bd067";
     const MAC_ARM_48034: &str = "1239f6424b6b10fccfea89d68932b626e4f9b8039e7bdb0f8f111d3e13a83c30";
     let digest = asar_core::file_sha256_hex(&file).unwrap();
+    // Pin the reviewed inputs independently of the renderer planner. Other
+    // releases still use the structural assertions below.
+    let reviewed: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/codex-release-localization.json"
+    ))
+    .unwrap();
+    let expected_release = reviewed.get(&digest);
+    if let Some(reference) = expected_release {
+        assert_eq!(
+            reference["version"],
+            asar_core::open_header(&file)
+                .unwrap()
+                .extract_package_version()
+                .unwrap()
+        );
+        assert_eq!(
+            reference["webviewSha256"],
+            asar_core::file_sha256_hex(&file.with_file_name("webview.asar")).unwrap()
+        );
+    }
     let native_entries = match digest.as_str() {
         MAC_ARM_41890 | MAC_ARM_46709 => Some(275),
         MAC_ARM_47485 | MAC_ARM_48034 => Some(278),
@@ -185,37 +205,120 @@ fn check_codex() {
         let name = format!("native-menu-locales/{}.json", locale.as_str());
         let catalog: BTreeMap<String, String> =
             serde_json::from_slice(&plan.spec.replacements[&name].read_bytes().unwrap()).unwrap();
-        assert_eq!(catalog.len(), 328);
+        let stock = asar_core::open_header(&file).unwrap();
+        let mut expected: BTreeMap<String, String> =
+            serde_json::from_slice(&stock.read_entry_bytes(&name).unwrap()).unwrap();
+        expected.extend(pack.json_catalog.clone());
+        assert_eq!(catalog.len(), expected.len());
+        assert_eq!(catalog, expected);
         // The context tooltip and goal thumbnail belong to the webview, not native menus.
         let preload = plan.spec.replacements[".vite/build/preload.js"]
             .read_bytes()
             .unwrap();
         let preload = std::str::from_utf8(&preload).unwrap();
         assert_eq!(preload.matches("function localizeCodexUsage(").count(), 1);
-        let current = plan
-            .spec
-            .replacements
-            .contains_key(".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js");
+        // Use the sibling archive as the independent source for the renderer
+        // and locale loaders. Upstream can change chunk IDs on every build.
+        let webview = file.with_file_name("webview.asar");
+        let current = webview.try_exists().unwrap();
         assert_eq!(preload.contains("function localizeCodexRenderer("), current);
         if current {
-            let chunk = match plan.spec.source_archive_sha256.as_deref() {
-                Some("3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e") => {
-                    "785732.d12e4064ba.js"
-                }
-                _ => "785732.dc176e03e0.js",
-            };
+            assert_eq!(
+                preload.matches("function localizeCodexRenderer(").count(),
+                1
+            );
+            let hook = preload
+                .rsplit_once(")(...")
+                .unwrap()
+                .1
+                .split_once(");\n/* CCA_I18N_END")
+                .unwrap()
+                .0;
+            let args: serde_json::Value = serde_json::from_str(hook).unwrap();
+            assert_eq!(args[0], locale.as_str());
+            let web = asar_core::open_header(&webview).unwrap();
+            let chunk = args[2].as_str().unwrap();
+            let provider = web
+                .read_entry_utf8(&format!("webview/assets/async/{chunk}"))
+                .unwrap();
             assert!(preload.contains(chunk));
+            assert!(provider.contains("enable_i18n") && provider.contains("locale_source"));
+            assert!(provider.contains(args[3].as_str().unwrap()));
+            let loaders = args[5]["loaders"].as_object().unwrap();
+            assert_eq!(loaders.len(), 3);
+            for key in ["zh-CN", "zh-TW", "zh-HK"] {
+                let name = loaders[key][0].as_str().unwrap();
+                let loader = web
+                    .read_entry_utf8(&format!("webview/assets/async/{name}"))
+                    .unwrap();
+                assert!(loader.contains(key) && loader.contains(".json.codex-gzip"));
+            }
             assert_eq!(
                 plan.i18n_gate.status,
                 adapter_codex::I18nGateStatus::Patched
             );
+            assert_eq!(plan.i18n_gate.ambiguous_count, 0);
+            let english = args[5]["english"].as_object().unwrap();
+            let translated = args[1].as_object().unwrap();
+            assert!(!english.is_empty());
+            assert_eq!(translated.len(), english.len());
+            let mut absent = Vec::new();
+            let mut fallbacks = Vec::new();
             for entry in pack
                 .entries
                 .iter()
                 .filter(|e| e.key.starts_with("ui.renderer."))
             {
-                assert!(preload.contains(&entry.target), "{}", entry.key);
+                let key = entry.key.strip_prefix("ui.renderer.").unwrap();
+                if let Some(original) = english.get(key) {
+                    let source = original.as_str().unwrap();
+                    if i18n_pack::message_compatible(source, &entry.target) {
+                        assert!(preload.contains(&entry.target), "{}", entry.key);
+                        assert_eq!(args[1][key], entry.target, "{}", entry.key);
+                    } else {
+                        assert_ne!(entry.target, source);
+                        assert_eq!(args[1][key], source, "unsafe ICU replacement: {key}");
+                        fallbacks.push(key);
+                    }
+                } else {
+                    assert!(!translated.contains_key(key), "orphan translation: {key}");
+                    absent.push(format!(r#""{key}""#));
+                }
             }
+            if !fallbacks.is_empty() {
+                assert!(plan.analysis_degradations.iter().any(|d| d.contains("ICU")));
+            }
+            if let Some(reference) = expected_release {
+                assert_eq!(reference["nativeEntries"], catalog.len());
+                assert_eq!(reference["provider"], chunk);
+                assert_eq!(reference["rendererEntries"], translated.len());
+                assert_eq!(reference["englishFallbacks"], serde_json::json!(fallbacks));
+            }
+            println!("ICU fallbacks {fallbacks:?}");
+            // A missing translation is allowed only when an independent scan
+            // confirms that the application no longer contains its message ID.
+            if !absent.is_empty() {
+                for file in web.entries() {
+                    let path = &file.relative_path;
+                    if path.starts_with("webview/assets/")
+                        && (path.ends_with(".js") || path.ends_with(".mjs"))
+                    {
+                        let text = web.read_entry_utf8(path).unwrap();
+                        for id in &absent {
+                            assert!(
+                                !text.contains(id),
+                                "untranslated renderer ID {id} in {path}"
+                            );
+                        }
+                    }
+                }
+            }
+            println!(
+                "renderer locale={} verified={} absent={}",
+                locale.as_str(),
+                translated.len(),
+                absent.len()
+            );
         }
         for entry in pack
             .entries
@@ -224,17 +327,15 @@ fn check_codex() {
         {
             assert!(preload.contains(&entry.target), "{}", entry.key);
         }
-        let module = |prefix: &str| {
-            let mut files = plan
-                .spec
-                .replacements
-                .keys()
-                .filter(|path| path.starts_with(prefix));
-            let path = files.next().unwrap();
+        let module = |prefix: &str, needle: &str| {
+            let mut files = plan.spec.replacements.keys().filter(|path| {
+                path.starts_with(prefix) && stock.read_entry_utf8(path).unwrap().contains(needle)
+            });
+            let path = files.next().expect("expected translated script");
             assert!(files.next().is_none());
             &plan.spec.replacements[path]
         };
-        let menu = module(".vite/build/early-bootstrap-916-")
+        let menu = module(".vite/build/early-bootstrap-", "title:\"Dictation\"")
             .read_bytes()
             .unwrap();
         let menu = std::str::from_utf8(&menu).unwrap();
@@ -251,7 +352,12 @@ fn check_codex() {
         };
         assert!(menu.contains(&format!("title:\"{dictation}\"")));
         assert!(menu.contains("appearance:\"globalDictation\""));
-        let worker = module(".vite/build/worker-862-").read_bytes().unwrap();
+        let worker = module(
+            ".vite/build/worker-",
+            "label:\"Terminal\",icon:\"apps/microsoft-",
+        )
+        .read_bytes()
+        .unwrap();
         let worker = std::str::from_utf8(&worker).unwrap();
         let terminal = if locale.is_traditional() {
             "終端機"

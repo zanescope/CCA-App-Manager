@@ -1,0 +1,54 @@
+{
+  "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae": {
+    "version": "26.1209.32027",
+    "webviewSha256": "a0b78111fb6ffdc3f998a984f60bf9cbd2556241514114af857d818872d86c60",
+    "provider": "448563.33b4b6548c.js",
+    "nativeEntries": 328,
+    "rendererEntries": 96,
+    "englishFallbacks": [
+      "localConversation.subagentsPanel.modelAndReasoningEffort",
+      "security.scanSetup.modelAndReasoning.value",
+      "settings.usage.billing.credits.history.reasoningSeries",
+      "usageCenter.thread.breakdown.segment.localizedAriaLabel",
+      "usageCenter.thread.breakdown.tooltip.reasoningPercentage"
+    ]
+  },
+  "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608": {
+    "version": "26.1212.21740",
+    "webviewSha256": "825a89cdfadfcff02b55afcb20c02e34811df5fae83bcd4024f3335b729c9b13",
+    "provider": "785732.4ce485c45f.js",
+    "nativeEntries": 329,
+    "rendererEntries": 100,
+    "englishFallbacks": [
+      "localConversation.subagentsPanel.modelAndReasoningEffort",
+      "security.scanSetup.modelAndReasoning.value",
+      "settings.usage.billing.credits.history.reasoningSeries",
+      "usageCenter.thread.breakdown.segment.localizedAriaLabel",
+      "usageCenter.thread.breakdown.tooltip.reasoningPercentage"
+    ]
+  },
+  "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023": {
+    "version": "26.1212.32238",
+    "webviewSha256": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da",
+    "provider": "785732.dc176e03e0.js",
+    "nativeEntries": 328,
+    "rendererEntries": 101,
+    "englishFallbacks": []
+  },
+  "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e": {
+    "version": "26.1212.42035",
+    "webviewSha256": "56c3386c2bbb5d8015575e4c6ace10b08e363d3872567bee1f64871c615332fb",
+    "provider": "785732.d12e4064ba.js",
+    "nativeEntries": 328,
+    "rendererEntries": 101,
+    "englishFallbacks": []
+  },
+  "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0": {
+    "version": "26.1215.22330",
+    "webviewSha256": "dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce",
+    "provider": "749749.8be22a1a20.js",
+    "nativeEntries": 328,
+    "rendererEntries": 95,
+    "englishFallbacks": []
+  }
+}
