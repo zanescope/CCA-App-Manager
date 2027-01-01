@@ -2,6 +2,10 @@
 
 ## 最新复核
 
+2027-01-01。基线 `3503ae3`，修复提交 `9ecf317`。[Windows 实装与 Linux 密钥环复验](windows-keyring-3503ae3.md)覆盖双配置 x64 NSIS 和 MSI、Fedora 安装与卸载、原地解锁及并发时序。Windows 和 Ubuntu WSL 双配置各 9/9。见[本轮证据](windows-keyring-3503ae3.json)。Windows ARM64 和 Mac 仍需另行实测。
+
+## 上轮 Fedora 实装复核
+
 2027-01-01。基线 `2eaad10`，隔离测试提交 `43ca648`。[Fedora 45 RPM 实装与 Windows 隔离方案](fedora-rpm-2eaad10.md)覆盖两个配置的 DNF 安装、桌面启动、密钥环恢复与卸载。24 个 RPM 场景、4 个 Fedora AppImage 场景和两项反例通过。Windows 与 Ubuntu 双配置各 9/9，8 次交叉检查通过。[证据清单](fedora-rpm-2eaad10.json)关联上轮同一批安装包。尚无 Windows 整机安装和 macOS 双架构实机结论。
 
 ## 上轮 Linux 启动复验

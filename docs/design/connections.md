@@ -125,6 +125,8 @@ Antigravity 的 `Official ⇄ Provider` 切换遵循单一事实源（SSOT）：
 ```
 
 - **可选 `ccswitch://` 协议接管**：「… → CC Switch 配置导入」默认关闭，按本机用户与发行版独立持久化（适用于 Codex、Claude Desktop 与 Claude Code，其中 `app=claude` 按 CC Switch 规范映射为 Claude Code）。用户在弹窗点击「开启接管」并在 Windows 默认应用中将 `CCSWITCH` 关联到本管理器后（每次启动自动复核系统默认关联状态，失效时在通知区温和提醒；点击「撤销接管」即停止接收并清除提醒）：
+  - 在 Windows 上，“开启接管”只打开本发行版的接收偏好。“打开 Windows 设置”才登记候选。Windows 可能直接选定唯一候选，也可能要求用户手动选择。界面根据实际处理程序显示状态。
+  - 撤销会清除待确认的兼容导入，并撤下可验证为本发行版、本路径所有的候选。完整卸载也请求清理当前用户下的同一登记。保留 Windows 用户选择、其他应用的打开命令与其他副本，应用不主动把默认值写成任何程序。原处理程序有效时由 Windows 重新解析，原先没有处理程序时允许回到未关联。若系统仍有显式指定的无效项，请由用户在默认应用设置中确认。
   - 点击受信任网站的「一键导入 CC Switch」链接（如 `ccswitch://v1/import?resource=provider&app=codex&name=Example&endpoint=https%3A%2F%2Fapi.example.com%2Fv1&model=example-model`）时，若携带有效 `apiKey`，密钥由原生端隔离暂存（前端仅获知布尔标记，有效期 5 分钟），用户可在确认框自定义密钥显示名称（留空优先采用扩展字段 `keyName`，否则按「域名 · 模型名」命名）并一键保存至系统凭据库，当前活动线路保持不变；
   - 管理器严格忽略任何外部脚本、内嵌配置文件、编号覆盖及自动启用参数。
 

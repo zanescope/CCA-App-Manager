@@ -1,5 +1,7 @@
 # CCA-App-Manager 0.1.0 Fedora 安装验收与 Windows 隔离方案
 
+> [后续复验](windows-keyring-3503ae3.md)已完成 Windows Sandbox x64 双配置安装以及 GNOME 系统弹窗原地解锁。本文保留上轮环境状态和当时的待验事项。
+
 2027-01-01。基线 `2eaad10`，测试脚本提交 `43ca648`。使用[上轮清单](linux-packaging-636d2c8.json)的安装包。14 份文件的 SHA-256 已复核，没有重新编译或重新签发安装包。正式分发仍需单独验收。
 
 **Fedora 45 x86_64 的两份 RPM 已完成 DNF 安装、实际启动与卸载。** 24 个 RPM 场景、4 个额外 AppImage 场景和两项反例分别核对，详见[机器可读证据](fedora-rpm-2eaad10.json)。本轮改动限于验收脚本和文档。

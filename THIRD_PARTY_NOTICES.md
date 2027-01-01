@@ -61,4 +61,4 @@ SOFTWARE.
 
 ## Windows 安装模板
 
-[WiX 模板](src-tauri/windows/main.wxs)来自 [Tauri CLI 2.12.6](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.12.6/crates/tauri-bundler/src/bundle/windows/msi/main.wxs)，按 [MIT 许可证](src-tauri/windows/LICENSE-MIT)使用。Copyright (c) 2017 - Present Tauri Apps Contributors。仅将 Media 的 CompressionLevel 设为 high。升级打包工具时须复核上游模板、安装身份及升级行为。
+[WiX 模板](src-tauri/windows/main.wxs)来自 [Tauri CLI 2.12.6](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.12.6/crates/tauri-bundler/src/bundle/windows/msi/main.wxs)，按 [MIT 许可证](src-tauri/windows/LICENSE-MIT)使用。Copyright (c) 2017 - Present Tauri Apps Contributors。将 Media 的 CompressionLevel 设为 high，另在完整卸载前调用当前安装的工作台撤回本用户的 CC Switch 候选。升级打包工具时须复核上游模板、安装身份及升级行为。

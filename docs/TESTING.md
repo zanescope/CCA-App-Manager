@@ -156,7 +156,7 @@ rpm -ql cca-app-manager >"$track.paths"
 desktop-file-validate /usr/share/applications/CCA-App-Manager.desktop
 probe=/opt/cca-qa/check-fedora-rpm.sh
 for backend in x11 wayland; do
-  for scenario in cold forward vault-lock vault-reconnect vault-local; do
+  for scenario in cold forward vault-lock vault-reconnect vault-in-place vault-local; do
     timeout 215 bash "$probe" "$track" "$backend" "$scenario"
   done
   if [[ "$track" == configured ]]; then
@@ -177,6 +177,11 @@ done <"$track.paths"
 最后用干净的普通用户会话查询 `gio mime x-scheme-handler/cca` 和 `gio mime x-scheme-handler/cca-portal`，核对卸载后关联回到安装前状态。保留 DNF 事务号、文件权限、每个场景的结果和错误输出。启动脚本只验证已安装程序，没有自动安装、卸载或修改宿主的步骤。每个场景必须正常退出并输出对应配置、后端、用例和 `passed=true`。
 
 [桌面探针](../tests/linux-acceptance/rpm-desktop.py)验证桌面入口与窗口内容。[凭据库测试](../tests/linux-acceptance/rpm_vault.py)仅操作私有临时目录中的合成测试资料。普通重启与 D-Bus 重新激活各自验证服务进程归属。若会话出现非预期的进程更换，必须先检查服务日志。桌面运行于专用用户、单独的显示服务、会话总线和离线网络命名空间，并启用 `hidepid=2`。测试不会确认切线或访问真实账户。
+
+`vault-in-place` 保持原管理器和 GNOME 密钥环进程不变，先取消提示，再向同一测试集合的系统提示输入当次合成值。探针只允许隔离环境中 GCR 提示程序的唯一可见且启用的输入控件。隐藏确认控件也可能响应输入，不能用输入长度判定解锁。须检查原服务中的集合已解锁、提示已关闭且没有本地回退。
+
+在 Linux 检出目录执行 `python3 tests/linux-acceptance/check-bus-fallback.py`，区分没有提供者与服务激活出错。执行 `python3 scripts/check-linux-desktop.py <AppImage 路径>`，使用测试会话验证四槽并发读写及回收。此次 Windows 实装和 GNOME 时序分析见[联合验收](acceptance/windows-keyring-3503ae3.md)。
+
 
 ## 跨平台打包与可信发布流水线
 

@@ -1,0 +1,840 @@
+{
+  "baseline": "3503ae33f4e7bbb3cbab6a044c18a1caee61b470",
+  "managerVersion": "0.1.0",
+  "linuxFix": "111d50647be7e8397be1060cc8a5ee4cb603accd",
+  "finalCode": "9ecf3170fa4f4971187417bc56df2f3dd41b2594",
+  "artifacts": {
+    "windows-x64-configured/CCA-App-Manager_0.1.0_x64_en-US.msi": {
+      "bytes": 16969728,
+      "sha256": "7e5271288e9cedd9eea3c9e0ad69a9a85463ec990ac2f0659dffc988c97431d0",
+      "installedSha256": "927d73c392a035afc5ea9237f0c951ac0a5cf29101b844763c55623f2f4052a6",
+      "withinBudget": false
+    },
+    "windows-x64-configured/CCA-App-Manager_0.1.0_x64-setup.exe": {
+      "bytes": 15258762,
+      "sha256": "5947586b3c42db324f9d3f5def056ec18eeb48631dfed10246a2c5db7baef765",
+      "installedSha256": "362ea0a2ea820a3866d94496d08fe6b48910cc74337578bf6715b18355baff6d",
+      "withinBudget": true
+    },
+    "windows-x64-default/CCA-App-Manager_0.1.0_x64_en-US.msi": {
+      "bytes": 10543104,
+      "sha256": "2108472f5f459057cf158dedc5f75256e216fe3148f125ebf3c564053d2f11c3",
+      "installedSha256": "2a90cf428f207c9a8ccf01e017b725c7d5bded5a43d4a0dc8d8605745a6f5ed5",
+      "withinBudget": true
+    },
+    "windows-x64-default/CCA-App-Manager_0.1.0_x64-setup.exe": {
+      "bytes": 9547675,
+      "sha256": "8a7573dae55d7ee4295557826306db502862eff92acbb88018d8c113c878a6ff",
+      "installedSha256": "612979124a5fb91a613bd92e6d4033e241a1ca690f176009bff16b73fe0d8e34",
+      "withinBudget": true
+    },
+    "windows-arm64-configured/CCA-App-Manager_0.1.0_arm64_en-US.msi": {
+      "bytes": 16453632,
+      "sha256": "6a15a762fb4ecbb3902dd645cfda0e59938c7db45383f934ff73fe83497d5872",
+      "installedSha256": "290fad9141eb8ccff15a66c09de70786dd05c4c8c0420e3e83ed716e04c0f994",
+      "withinBudget": false
+    },
+    "windows-arm64-configured/CCA-App-Manager_0.1.0_arm64-setup.exe": {
+      "bytes": 14393889,
+      "sha256": "b4175917d92f8a47029f873f25cce1de3bbc169fcce218850f834643bcfbd0b7",
+      "installedSha256": "d83f6f2cb47c1433e7679392fb53984b407eec84719c95e7816a3242c8f76052",
+      "withinBudget": true
+    },
+    "windows-arm64-default/CCA-App-Manager_0.1.0_arm64_en-US.msi": {
+      "bytes": 10031104,
+      "sha256": "713bd84246f412711fc6ceef26938ebe1c5b5494157758a340f2b4fd047a95e8",
+      "installedSha256": "1bb752843298a67861f240f8c9cf416d874a34174260894fae3e68d48dbf1a50",
+      "withinBudget": true
+    },
+    "windows-arm64-default/CCA-App-Manager_0.1.0_arm64-setup.exe": {
+      "bytes": 8604745,
+      "sha256": "30e249ea4f3ef5b486f797382fe145c491769df63f7972c831d4078cc340043b",
+      "installedSha256": "3d64241584881a7f22a2b3fb9b1b384ac8db6b6085f410afdf1d26965b480bfc",
+      "withinBudget": true
+    },
+    "linux-x64-default/CCA-App-Manager_0.1.0_amd64.deb": {
+      "sha256": "196f4697fc91c3d7723b23a6af5d8b9af58df2ce65035cf826a351cdad517bfb",
+      "bytes": 14165474,
+      "withinBudget": true
+    },
+    "linux-x64-default/CCA-App-Manager-0.1.0-1.x86_64.rpm": {
+      "sha256": "66e63d47e6c6802e39a764897892d8e6f8322a25d43ea263c8f8483319ad2707",
+      "bytes": 14172086,
+      "installedSha256": "a86eb4400c33ac8a5633f34b8f7a4bdfc8bd09f4cffbfa2693e085faa5a4bbe1",
+      "withinBudget": true
+    },
+    "linux-x64-default/CCA-App-Manager_0.1.0_amd64.AppImage": {
+      "sha256": "492ad545ef8803a3506d805e451801037c557ea4bcc66c46b9082824703c8cad",
+      "bytes": 86043128,
+      "withinBudget": false
+    },
+    "linux-x64-configured/CCA-App-Manager_0.1.0_amd64.deb": {
+      "sha256": "728e741977821036c12af54387498068c323c655b4edbf5fa60cb5de49f323bc",
+      "bytes": 14344496,
+      "withinBudget": true
+    },
+    "linux-x64-configured/CCA-App-Manager-0.1.0-1.x86_64.rpm": {
+      "sha256": "7ed76ca05dd10b68e24e632846c8ba0820ca169ffa501a583668f9306e2cb72f",
+      "bytes": 14350489,
+      "installedSha256": "2ae67f193248239c47c14f4699804a48e53001237a21cedd68959a591b577d82",
+      "withinBudget": true
+    },
+    "linux-x64-configured/CCA-App-Manager_0.1.0_amd64.AppImage": {
+      "sha256": "f0a1d0cdf97573710b0630ba9d1cda1c0c99e1f8374fa941c3af5b521b7310eb",
+      "bytes": 86215160,
+      "withinBudget": false
+    }
+  },
+  "windowsSandbox": {
+    "x64-configured-nsis": {
+      "postUninstallColdLaunch": null,
+      "ccSwitchPreinstalled": true,
+      "beforeAndAfter": "cc-switch.exe",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca",
+        "cca-portal"
+      ],
+      "portals": [
+        "codex",
+        "claude"
+      ],
+      "scope": "user",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    },
+    "x64-configured-msi": {
+      "postUninstallColdLaunch": null,
+      "ccSwitchPreinstalled": false,
+      "beforeAndAfter": "no handler",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca",
+        "cca-portal"
+      ],
+      "portals": [
+        "codex",
+        "claude"
+      ],
+      "scope": "machine",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    },
+    "x64-default-nsis": {
+      "postUninstallColdLaunch": null,
+      "ccSwitchPreinstalled": false,
+      "beforeAndAfter": "no handler",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca"
+      ],
+      "portals": [],
+      "scope": "user",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    },
+    "x64-default-msi": {
+      "postUninstallColdLaunch": true,
+      "ccSwitchPreinstalled": true,
+      "beforeAndAfter": "cc-switch.exe",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca"
+      ],
+      "portals": [],
+      "scope": "machine",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    },
+    "x64-configured-msi-with-cc": {
+      "postUninstallColdLaunch": true,
+      "ccSwitchPreinstalled": true,
+      "beforeAndAfter": "cc-switch.exe",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca",
+        "cca-portal"
+      ],
+      "portals": [
+        "codex",
+        "claude"
+      ],
+      "scope": "machine",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    },
+    "x64-default-nsis-with-cc": {
+      "postUninstallColdLaunch": true,
+      "ccSwitchPreinstalled": true,
+      "beforeAndAfter": "cc-switch.exe",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca"
+      ],
+      "portals": [],
+      "scope": "user",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    },
+    "x64-configured-nsis-with-cc": {
+      "postUninstallColdLaunch": true,
+      "ccSwitchPreinstalled": true,
+      "beforeAndAfter": "cc-switch.exe",
+      "activated": "cca-app-manager.exe",
+      "websiteImportCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "websiteImportWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "syntheticProfileImportedTwice": true,
+      "registryAfterWithdrawal": "baseline",
+      "registryAfterUninstall": "baseline",
+      "ccRegisteredAtUninstall": true,
+      "sharesUserDataPreserved": true,
+      "uninstallEntriesRemaining": 0,
+      "installExit": 0,
+      "maintenanceExit": 0,
+      "uninstallExit": 0,
+      "shortcuts": 2,
+      "schemes": [
+        "cca",
+        "cca-portal"
+      ],
+      "portals": [
+        "codex",
+        "claude"
+      ],
+      "scope": "user",
+      "webview2": "159.0.4402.78",
+      "os": "Microsoft Windows NT 10.0.26100.0"
+    }
+  },
+  "shortcutStress": {
+    "suites": 6,
+    "testsPerSuite": 4,
+    "threadsPerRoundtrip": 4,
+    "roundsPerThread": 6
+  },
+  "ccSwitch": {
+    "release": "4.0.67",
+    "msiDigest": "41d22ee21cb89a9ace6f6b393b387c3022f24c83bfd7de5b97746d241bbcc544",
+    "runtime": "Microsoft VC++ x64 14.44 (app-local)",
+    "scope": "No explicit UserChoice before activation. Only synthetic imports and isolated user data. Effective protocol association and application windows were checked."
+  },
+  "linux": {
+    "startup": {
+      "baseline": [
+        [
+          8,
+          0,
+          3,
+          0
+        ],
+        [
+          8,
+          0,
+          3,
+          0
+        ],
+        [
+          8,
+          0,
+          1,
+          0
+        ],
+        [
+          8,
+          0,
+          2,
+          0
+        ],
+        [
+          8,
+          0,
+          3,
+          0
+        ],
+        [
+          8,
+          0,
+          2,
+          0
+        ]
+      ],
+      "updated": [
+        [
+          8,
+          7,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          7,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ]
+      ]
+    },
+    "fedora": {
+      "default": {
+        "dnfTransactions": [
+          28,
+          29
+        ],
+        "rpmSha256": "66e63d47e6c6802e39a764897892d8e6f8322a25d43ea263c8f8483319ad2707",
+        "appimageSha256": "492ad545ef8803a3506d805e451801037c557ea4bcc66c46b9082824703c8cad",
+        "cases": [
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          }
+        ],
+        "additionalRuns": [
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          }
+        ],
+        "fuseChecks": [
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          }
+        ]
+      },
+      "configured": {
+        "dnfTransactions": [
+          26,
+          27
+        ],
+        "rpmSha256": "7ed76ca05dd10b68e24e632846c8ba0820ca169ffa501a583668f9306e2cb72f",
+        "appimageSha256": "f0a1d0cdf97573710b0630ba9d1cda1c0c99e1f8374fa941c3af5b521b7310eb",
+        "cases": [
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "portal-codex",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "portal-claude",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "portal-codex",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "portal-claude",
+            "passed": true
+          }
+        ],
+        "additionalRuns": [
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          }
+        ],
+        "fuseChecks": [
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          }
+        ]
+      }
+    },
+    "scriptDigests": {
+      "rpm_vault.py": "621e92818a13d3cc8b6018c05a57a02398cc808f7d4361c2fd9a026bfacdc342",
+      "check-fedora-rpm.sh": "c0604cd9474b80164fbac95039a9846b74ea382d60fc33816aab5834a1d3d8a2",
+      "rpm-desktop.py": "1ee5c6598466c2ae15b83ec39f69b7147a655285faf5f289544798b0196d76a6",
+      "display.sh": "9ab13820bf2fa6d0bf786c8e4a80c3546573efe59a9338a9e30bcbf17c118dfc"
+    },
+    "initialLogSha256": "cf1fb029fb893d248201d05102bf7458c6f937760741e435900a55b515415bbc"
+  },
+  "gnome": {
+    "keyringVersion": "51.1-1.fc45",
+    "sourceRpmSha256": "789b1eb529a757161efb26be00de014766dace169f675235b0217646c4e03b51",
+    "upstreamTarSha256": "dfe7adc5876ef0670e7eba2907799bdbb8875ce58bb4208e1a52169bd16a47ca",
+    "timestamp": "2027-01-01T16:37:27+08:00",
+    "kernelSignal": 6,
+    "usableInitialCore": false,
+    "traceColumns": [
+      "openSessionRequests",
+      "registeredBeforeReceipt",
+      "maxPendingDispatch",
+      "dispatchWithoutRegistration"
+    ],
+    "lateRegistrationsMicrosecondsAfterReceipt": [
+      25,
+      25999
+    ],
+    "note": "Six instrumented runs per build. Not a reconstruction of the failed call. No provider crash in either diagnostic sample."
+  },
+  "gates": {
+    "counts": "passed and pre-existing skipped/ignored. IPC is a subset. Nested helper processes in the bus test counted once.",
+    "runs": {
+      "Windows 默认": {
+        "node": [
+          541,
+          4
+        ],
+        "Rust": [
+          1543,
+          47
+        ],
+        "IPC": [
+          85,
+          1
+        ]
+      },
+      "Windows 实际定制": {
+        "node": [
+          541,
+          4
+        ],
+        "Rust": [
+          1548,
+          48
+        ],
+        "IPC": [
+          90,
+          1
+        ]
+      },
+      "Ubuntu WSL 默认": {
+        "node": [
+          543,
+          3
+        ],
+        "Rust": [
+          1438,
+          32
+        ],
+        "IPC": [
+          83,
+          0
+        ]
+      },
+      "Ubuntu WSL 实际定制": {
+        "node": [
+          543,
+          3
+        ],
+        "Rust": [
+          1443,
+          32
+        ],
+        "IPC": [
+          88,
+          0
+        ]
+      }
+    },
+    "commandsPerGroup": 9,
+    "strictTsc": true,
+    "frontendPassed": 943,
+    "domPassed": 12,
+    "fourScriptPassed": 4,
+    "firstWindowsFailure": "Two ShellLink waiters reported OperationBusy. Full suite repeated after the FIFO change."
+  }
+}
