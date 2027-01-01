@@ -113,8 +113,10 @@ npm run tauri:build -- --target aarch64-pc-windows-msvc --bundles nsis,msi --ci 
 ```
 
 1. Windows 的构建钩子自动准备双架构启动器和配置启用的模块，输出到 `<target-dir>/<triple>/cca-native`。分步构建时，准备原生载荷、编译和封装须使用同一配置。若旧 `release` 目录残留 `codex_sidebar_native.dll`，换用全新目标目录后重建。不要把手工构建的 DLL 放到 MSI 主程序旁。封装前核对日志中的前端资源数量。若提示资源损坏，请在新目标目录重建前端与主程序。
-2. Linux 的未签名 x64 AppImage 可使用 Python 3.9 及以上、`unsquashfs` 和指定摘要的 Tauri 缓存插件复验并压缩。检查 `AppImage verified` 日志和文件长度，记录原包保留原因。签名或更新构建保留原打包路径。用 [权限检查](../scripts/verify-linux-package-modes.py) 核对三种包的模式、图标、桌面入口及协议，再做[挂载和桌面检查](../scripts/check-linux-desktop.py)。
-3. 记录配置类型、目标架构、格式、签名状态、文件长度、SHA-256 及同条件的差值。分别核对安装内容与分发包体积。预期行为和适用边界见[双配置体积报告](acceptance/package-size-e7614af.md)。`npm run test:privacy` 包含目录隔离、模板一致性、Windows 资源核验和 AppImage 保护测试，其中 Python 用例仅在 Linux 执行。
+2. Linux 的未签名 x64 AppImage 可使用 Python 3.9 及以上、`unsquashfs` 和指定摘要的 Tauri 缓存插件复验并压缩。检查 `AppImage verified` 日志和文件长度，记录原包保留原因。签名或更新构建保留原打包路径。用 [Linux 成品检查](../scripts/verify-linux-package-modes.py) 核对三种包的内部类型、模式、图标、桌面入口及协议，并核对 AppImage 的 WebKit 辅助文件，再做[挂载和桌面检查](../scripts/check-linux-desktop.py)。
+3. Linux 分步构建时，确认主程序和 AppImage 所需的 WebKitGTK 4.1 组件来自同一架构与依赖目录。若使用系统以外的构建根目录，按实际环境设置 `PKG_CONFIG_SYSROOT_DIR` 或在封装时通过 `LD_LIBRARY_PATH` 解析系统缺少的库。优先使用系统已安装的库，逐项核对组件及版权文件。不要混用不同根目录的同名库和子进程。复制构建输入时保留权限。
+4. 封装中断后若提示 Linux 包类型错误，请在新的 `CARGO_TARGET_DIR` 编译，再封装。不要直接改写二进制标记。真实启动复验应覆盖只读挂载点的 `AppRun`、DEB 安装后的桌面入口和 RPM 对应平台的安装入口。检查窗口中是否确实出现三个客户端，不能以文件列表或进程存活代替。
+5. 记录配置类型、目标架构、格式、签名状态、文件长度、SHA-256 及同条件的差值。分别核对安装内容与分发包体积。复现记录见[Linux 启动复验](acceptance/linux-packaging-636d2c8.md)和[双配置体积报告](acceptance/package-size-e7614af.md)。`npm run test:privacy` 包含目录隔离、模板一致性、Windows 资源核验和 AppImage 保护测试，其中 Python 用例仅在 Linux 执行。
 
 ## 跨平台打包与可信发布流水线
 

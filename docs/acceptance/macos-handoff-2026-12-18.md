@@ -2,19 +2,19 @@
 
 ## 当前验收入口
 
-2026-12-31，候选分支为 `origin/codex/review-0.1.0-7139`。最新[安装包专项](package-size-e7614af.md)以 `e7614af` 为起点，打包调整为 `0203fa7`，Windows 入口页校验为 `481a161`。版本与签名策略不变。请记录实际检出的完整提交号。保留已有验收目录，建议在仓库根目录新建独立工作树。
+2027-01-01，候选分支为 `origin/codex/review-0.1.0-7139`。基线为 `636d2c8`，[Linux 启动复验](linux-packaging-636d2c8.md)修复提交为 `c77f1fc`。本次变更限于打包与检查脚本，未改动 macOS 的应用逻辑、DMG 参数、版本或签名。请记录检出的完整提交号，使用新的独立验收目录，保留原有工作区和实机记录。
 
 ```sh
 git fetch --no-tags origin refs/heads/codex/review-0.1.0-7139
 git worktree add --detach ../CCA-App-Manager-macos-0.1.0 FETCH_HEAD
 cd ../CCA-App-Manager-macos-0.1.0
 git rev-parse HEAD
-git merge-base --is-ancestor 481a161 HEAD
+git merge-base --is-ancestor c77f1fc HEAD
 ```
 
-**本轮要新增两组 Mac 安装包实测。** Apple Silicon 和 Intel 分别按默认与实际定制配置生成本机 DMG。先核对 `481a161` 已合入，再记录芯片、签名与公证状态、DMG 文件字节数和 SHA-256、挂载后应用大小、入口页与门户页加载、首次启动和卸载。只与同配置、同架构和同签名状态的历史结果比较。若缺少基线，先记录本次绝对值。新 WiX 模板仅用于 Windows，AppImage 压缩仅用于 Linux，Mac 不使用这两条路径。Windows ARM64 的历史安装包存在入口页损坏，请勿再用上轮包作为参考件。
+**本轮要新增两组 Mac 安装包实测。** Apple Silicon 和 Intel 分别按默认与实际定制配置生成本机 DMG。先核对 `c77f1fc` 已合入，再记录芯片、签名与公证状态、DMG 文件字节数和 SHA-256、挂载后应用大小、入口页与门户页加载、首次启动和卸载。只与同配置、同架构和同签名状态的历史结果比较。若缺少基线，先记录本次绝对值。新 WiX 模板仅用于 Windows，AppImage 压缩仅用于 Linux，Mac 不使用这两条路径。Windows ARM64 的历史安装包存在入口页损坏，请勿再用上轮包作为参考件。
 
-[本轮复验](package-size-e7614af.md#门禁结果)覆盖 Windows、WSL 两种配置，以及含 Mac 双架构的交叉检查。当前没有 Mac 实机结果。上轮 [Windows 实包双轨回放](dual-replay-review-43784c4.md#双轨实包结果)在 `797cbdb` 完成，`f6f3f61` 补充 Codex 独立测试。两轨各通过 45/45 组，见[逐组对照](dual-replay-797cbdb.json)。本轮未重跑该矩阵。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。
+[本轮门禁](linux-packaging-636d2c8.md#门禁结果)在 Windows、WSL 双配置通过。[上轮交叉检查](package-size-e7614af.md#门禁结果)覆盖 Mac 两种架构。本轮没有在 Mac 上执行命令。请用项目入口验证默认和实际定制配置，额外核对打包时没有执行 Linux 的 WebKit 子进程检查或修改 DMG。检查 WKWebView 实际显示的三端入口，不能只记录挂载成功。上轮 [Windows 实包双轨回放](dual-replay-review-43784c4.md#双轨实包结果)在 `797cbdb` 完成，`f6f3f61` 补充 Codex 独立测试。两轨各通过 45/45 组，见[逐组对照](dual-replay-797cbdb.json)。本轮未重跑该矩阵。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。
 
 [正式双轨命令](../TESTING.md#windows-实包双轨回放)已接入仓库，仅用于 Windows 样本。Mac 不需要旧补丁。常规测试会核对嵌入的桌面配置，执行 Mac 门禁时请勿设置 `CCA_REPLAY_INPUT`、`CCA_REPLAY_TRACK`、`CCA_REPLAY_CLIENT` 或 `CCA_REPLAY_RUN_ID`。默认与定制构建分别使用独立会话，记录完整提交号、芯片架构、应用版本、语言和配置类型。
 

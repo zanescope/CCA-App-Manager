@@ -1,0 +1,346 @@
+{
+  "baseline": "636d2c8a7981bdf98970eaaa957dcae60bbaa1cf",
+  "code": "c77f1fc047eabe12487692a32894a6fead0d7cfc",
+  "managerVersion": "0.1.0",
+  "host": "Ubuntu 26.04 x86_64, WSL2, Xvfb, private D-Bus, no external network",
+  "windowsScope": "Eight retained Windows installers from baseline, four executables rechecked against dist. No installation or upgrade.",
+  "budgetBytes": 15728640,
+  "packages": {
+    "linux-x64-configured/CCA-App-Manager-0.1.0-1.x86_64.rpm": {
+      "bytes": 14341914,
+      "sha256": "bd02c6e671f0fe807e1befa64718ad195dc49166d7a725cb133669475c9986c8",
+      "withinBudget": true,
+      "rebuilt": true
+    },
+    "linux-x64-configured/CCA-App-Manager_0.1.0_amd64.AppImage": {
+      "bytes": 86190584,
+      "sha256": "8c6c6ae37c760d1d53b8b3d3b38ae5fe9843aec7ff943db5ea9276c4efece8ea",
+      "rawBytes": 92023288,
+      "rawSha256": "ae85b665888f8ed6f99b4275fc32d7026ef8494e51809164c8c640909afb95d5",
+      "members": 405,
+      "withinBudget": false,
+      "rebuilt": true
+    },
+    "linux-x64-configured/CCA-App-Manager_0.1.0_amd64.deb": {
+      "bytes": 14336216,
+      "sha256": "4799a91be74fb593acc460b42f24dba5abb0d71e5ebca1229874f124d82cb96d",
+      "withinBudget": true,
+      "rebuilt": true
+    },
+    "linux-x64-default/CCA-App-Manager-0.1.0-1.x86_64.rpm": {
+      "bytes": 14164052,
+      "sha256": "dadcd452c5a3fceda95982bf8196cb848bab56bd34408e92e227b18919ff2bab",
+      "withinBudget": true,
+      "rebuilt": true
+    },
+    "linux-x64-default/CCA-App-Manager_0.1.0_amd64.AppImage": {
+      "bytes": 86034936,
+      "sha256": "2c22a0af24244e4919776806de4ce831a75efb19c109a6d8280c536442719096",
+      "rawBytes": 91859448,
+      "rawSha256": "d3abef531ec4352e8df65186b1f6558b9d5531a6aa798c28ed2fc70674b7de96",
+      "members": 405,
+      "withinBudget": false,
+      "rebuilt": true
+    },
+    "linux-x64-default/CCA-App-Manager_0.1.0_amd64.deb": {
+      "bytes": 14157608,
+      "sha256": "695c1988a74864c6a236184a3db15f3222a57cc70a1495e4f46bfa8e408892c0",
+      "withinBudget": true,
+      "rebuilt": true
+    },
+    "windows-arm64-configured/CCA-App-Manager_0.1.0_arm64-setup.exe": {
+      "bytes": 14341689,
+      "sha256": "4be4332328905a88f29720d11b7911ef9c77039d640736ff30b44cd4abc92981",
+      "withinBudget": true,
+      "rebuilt": false
+    },
+    "windows-arm64-configured/CCA-App-Manager_0.1.0_arm64_en-US.msi": {
+      "bytes": 16441344,
+      "sha256": "6b03ce4f4097894900ea64312aead4a149d4ec92379dd970b6ac868474220d05",
+      "withinBudget": false,
+      "rebuilt": false
+    },
+    "windows-arm64-default/CCA-App-Manager_0.1.0_arm64-setup.exe": {
+      "bytes": 8584693,
+      "sha256": "a5f85b55798202b26443168955106ac001fe132d1a537fa97000704ea650d395",
+      "withinBudget": true,
+      "rebuilt": false
+    },
+    "windows-arm64-default/CCA-App-Manager_0.1.0_arm64_en-US.msi": {
+      "bytes": 10006528,
+      "sha256": "5204253fd0758c6bfb83a0cdc62a1501ed94282c6dfa7c0b2e3a05e6503f88f9",
+      "withinBudget": true,
+      "rebuilt": false
+    },
+    "windows-x64-configured/CCA-App-Manager_0.1.0_x64-setup.exe": {
+      "bytes": 15189052,
+      "sha256": "a2f1a3333d248c5e91dffe5b3421f021a505fbc636f00ddbe3062e9cf62cb876",
+      "withinBudget": true,
+      "rebuilt": false
+    },
+    "windows-x64-configured/CCA-App-Manager_0.1.0_x64_en-US.msi": {
+      "bytes": 16904192,
+      "sha256": "4b03096a091224a8353ceff68579b2500693435f109f02e03b94dc4fe6afe659",
+      "withinBudget": false,
+      "rebuilt": false
+    },
+    "windows-x64-default/CCA-App-Manager_0.1.0_x64-setup.exe": {
+      "bytes": 9524481,
+      "sha256": "b5b0526b54b8cb6192be9dd1659bf5294eeadfc366e6814ee3a61b3e3ca9cbdc",
+      "withinBudget": true,
+      "rebuilt": false
+    },
+    "windows-x64-default/CCA-App-Manager_0.1.0_x64_en-US.msi": {
+      "bytes": 10514432,
+      "sha256": "d671c3c1fe21e966a0bf3aca09b34150f1c0e419572b2568433322f97409812f",
+      "withinBudget": true,
+      "rebuilt": false
+    }
+  },
+  "appimageComparison": {
+    "default": {
+      "beforeMembers": 398,
+      "afterMembers": 405,
+      "previousCopyrightNotices": 76,
+      "retained": 397,
+      "changed": [
+        "usr/lib/libsqlite3.so.0"
+      ],
+      "added": [
+        "usr/lib/x86_64-linux-gnu",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle/libwebkit2gtkinjectedbundle.so"
+      ],
+      "rawBytes": 91859448,
+      "rawSha256": "d3abef531ec4352e8df65186b1f6558b9d5531a6aa798c28ed2fc70674b7de96",
+      "appimageSha256": "2c22a0af24244e4919776806de4ce831a75efb19c109a6d8280c536442719096",
+      "managerSha256": "c6eef07522671ad8b36bc74dec0fed7356a33b11dfa102e6f36f01bdd124ee66"
+    },
+    "configured": {
+      "beforeMembers": 398,
+      "afterMembers": 405,
+      "previousCopyrightNotices": 76,
+      "retained": 397,
+      "changed": [
+        "usr/lib/libsqlite3.so.0"
+      ],
+      "added": [
+        "usr/lib/x86_64-linux-gnu",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle",
+        "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle/libwebkit2gtkinjectedbundle.so"
+      ],
+      "rawBytes": 92023288,
+      "rawSha256": "ae85b665888f8ed6f99b4275fc32d7026ef8494e51809164c8c640909afb95d5",
+      "appimageSha256": "8c6c6ae37c760d1d53b8b3d3b38ae5fe9843aec7ff943db5ea9276c4efece8ea",
+      "managerSha256": "084cb1d25eace768a93d3bdd80bd7017eb126b8332373ba2e2057dd0b8fc3309"
+    }
+  },
+  "linuxChecks": {
+    "deb": "dpkg installation, metadata, gio launch, dpkg removal and audit inside an isolated root",
+    "rpm": "static payload checks and launch from unpacked rpm on Ubuntu only",
+    "appimage": "read-only mount, AppRun, separate Secret Service and D-Bus checks",
+    "desktop": "All six x64 samples showed the Codex, Claude and Antigravity AT-SPI labels and active WebKit web and network processes."
+  },
+  "performance": {
+    "unit": "ms",
+    "description": "Fresh FUSE mount and private Xvfb session. First nonblank window frame after AppRun. No eviction of OS caches. Round 0 excluded from medians.",
+    "median": {
+      "default": {
+        "raw": 7989,
+        "compact": 8346
+      },
+      "configured": {
+        "raw": 7248,
+        "compact": 7177
+      }
+    },
+    "runs": [
+      {
+        "mode": "default",
+        "compression": "raw",
+        "round": 0,
+        "mountMs": 18,
+        "firstFrameMs": 9492
+      },
+      {
+        "mode": "default",
+        "compression": "compact",
+        "round": 0,
+        "mountMs": 18,
+        "firstFrameMs": 8370
+      },
+      {
+        "mode": "configured",
+        "compression": "compact",
+        "round": 0,
+        "mountMs": 68,
+        "firstFrameMs": 10792
+      },
+      {
+        "mode": "configured",
+        "compression": "raw",
+        "round": 0,
+        "mountMs": 16,
+        "firstFrameMs": 9177
+      },
+      {
+        "mode": "configured",
+        "compression": "raw",
+        "round": 1,
+        "mountMs": 6,
+        "firstFrameMs": 6990
+      },
+      {
+        "mode": "configured",
+        "compression": "compact",
+        "round": 1,
+        "mountMs": 8,
+        "firstFrameMs": 8104
+      },
+      {
+        "mode": "default",
+        "compression": "compact",
+        "round": 1,
+        "mountMs": 8,
+        "firstFrameMs": 8346
+      },
+      {
+        "mode": "default",
+        "compression": "raw",
+        "round": 1,
+        "mountMs": 9,
+        "firstFrameMs": 7989
+      },
+      {
+        "mode": "default",
+        "compression": "raw",
+        "round": 2,
+        "mountMs": 9,
+        "firstFrameMs": 7247
+      },
+      {
+        "mode": "default",
+        "compression": "compact",
+        "round": 2,
+        "mountMs": 8,
+        "firstFrameMs": 8978
+      },
+      {
+        "mode": "configured",
+        "compression": "compact",
+        "round": 2,
+        "mountMs": 9,
+        "firstFrameMs": 7099
+      },
+      {
+        "mode": "configured",
+        "compression": "raw",
+        "round": 2,
+        "mountMs": 13,
+        "firstFrameMs": 7248
+      },
+      {
+        "mode": "configured",
+        "compression": "raw",
+        "round": 3,
+        "mountMs": 7,
+        "firstFrameMs": 8106
+      },
+      {
+        "mode": "configured",
+        "compression": "compact",
+        "round": 3,
+        "mountMs": 8,
+        "firstFrameMs": 7177
+      },
+      {
+        "mode": "default",
+        "compression": "compact",
+        "round": 3,
+        "mountMs": 7,
+        "firstFrameMs": 7361
+      },
+      {
+        "mode": "default",
+        "compression": "raw",
+        "round": 3,
+        "mountMs": 9,
+        "firstFrameMs": 9419
+      }
+    ]
+  },
+  "gates": {
+    "counts": "[passed, previously skipped or ignored]",
+    "commandsPassedPerGroup": 9,
+    "extraTypeScriptCheck": true,
+    "frontendPassedPerGroup": 942,
+    "domPassedPerGroup": 12,
+    "extraScriptsPassedPerGroup": 4,
+    "runs": {
+      "win-plain": {
+        "node": [
+          541,
+          4
+        ],
+        "Rust": [
+          1541,
+          47
+        ],
+        "IPC": [
+          85,
+          1
+        ]
+      },
+      "lx-plain": {
+        "node": [
+          543,
+          3
+        ],
+        "Rust": [
+          1437,
+          32
+        ],
+        "IPC": [
+          83,
+          0
+        ]
+      },
+      "win-live": {
+        "node": [
+          541,
+          4
+        ],
+        "Rust": [
+          1546,
+          48
+        ],
+        "IPC": [
+          90,
+          1
+        ]
+      },
+      "lx-live": {
+        "node": [
+          543,
+          3
+        ],
+        "Rust": [
+          1442,
+          32
+        ],
+        "IPC": [
+          88,
+          0
+        ]
+      }
+    }
+  }
+}

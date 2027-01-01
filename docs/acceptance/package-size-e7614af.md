@@ -1,5 +1,7 @@
 # CCA-App-Manager 0.1.0 安装包体积复核
 
+> **历史测量。** 2027-01-01 的[Linux 启动复验](linux-packaging-636d2c8.md)发现本页两份 AppImage 缺少子进程，默认 DEB 和 RPM 的内部包类型错误。勿再使用这四份旧包。新的 [14 份文件摘要](linux-packaging-636d2c8.json)对应保留的 Windows 安装包和重建的 Linux 安装包。
+
 2026-12-31。以 `e7614af` 为基线，`0203fa7` 调整 Windows 和 Linux 打包，`481a161` 增加 Windows 打包前检查。使用默认和实际外部格式 1 配置。未调整版本、依赖锁、发布工作流、签名策略或原有预算。
 
 **按原定 15 MiB 单包目标，14 份中有 10 份达标。** [上轮超预算的 5 份](dual-replay-review-43784c4.md)合计减少 29.910 MiB。ARM64 默认 MSI 已达标。两份定制 MSI 及两份 AppImage 仍超标。旧 ARM64 主程序还存在入口页损坏，原包停止用于验收，改用本轮重建件。

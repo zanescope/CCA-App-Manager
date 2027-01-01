@@ -2,6 +2,10 @@
 
 ## 最新复核
 
+2027-01-01，以 `636d2c8` 为基线。[Linux 启动复验](linux-packaging-636d2c8.md)记录 `c77f1fc` 的修复、双配置九道门禁和 6 份重建成品。两份旧 AppImage 启动失败，旧默认 DEB 和 RPM 内部类型错误，停止使用这四份安装包。新 DEB 均在隔离环境安装、启动并卸载，AppImage 从只读挂载点运行，RPM 验证展开后的主程序。完整清单见[逐包证据](linux-packaging-636d2c8.json)。
+
+## 上轮安装包体积复核
+
 2026-12-31，以 `e7614af` 为起点。[安装包体积复核](package-size-e7614af.md)涵盖 `0203fa7` 的双架构目录隔离、MSI 和 AppImage 压缩，以及 `481a161` 的 Windows 前端资源校验。上轮两个 ARM64 主程序包含损坏的入口页，停止使用上轮 ARM64 安装包。本轮重建 14 份，按原 15 MiB 目标有 10 份达标，定制 MSI 和 AppImage 各两份超标。[逐包计量与摘要](package-sizes-e7614af.json)和[门禁结果](package-size-e7614af.md#门禁结果)分开记录。实机安装及正式分发尚未验收。
 
 ## 上轮双轨复核
