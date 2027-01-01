@@ -4,8 +4,8 @@
 set -euo pipefail
 
 if [[ $# != 3 || ! $1 =~ ^(default|configured)$ || ! $2 =~ ^(x11|wayland)$ ||
-      ! $3 =~ ^(forward|cold|portal-codex|portal-claude|vault-local|vault-lock|vault-reconnect)$ ]]; then
-  echo "usage: $0 default|configured x11|wayland forward|cold|portal-codex|portal-claude|vault-local|vault-lock|vault-reconnect" >&2
+      ! $3 =~ ^(forward|cold|portal-codex|portal-claude|vault-local|vault-lock|vault-reconnect|vault-in-place)$ ]]; then
+  echo "usage: $0 default|configured x11|wayland forward|cold|portal-codex|portal-claude|vault-local|vault-lock|vault-reconnect|vault-in-place" >&2
   exit 2
 fi
 [[ $EUID == 0 && -f /etc/fedora-release && -x /usr/bin/cca-app-manager ]]

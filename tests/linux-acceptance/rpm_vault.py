@@ -29,7 +29,7 @@ def wait(condition, message):
     raise RuntimeError(message)
 
 
-def run(control, locked_fixture):
+def run(control, locked_fixture, *, in_place):
     root = Path(os.environ["XDG_DATA_HOME"]) / "CCA-Shared-State"
     vault = root / "linux-vault"
     if vault.exists() or root.is_symlink() or root.resolve() != root:
@@ -68,6 +68,23 @@ def run(control, locked_fixture):
         wait(lambda: enabled(ENABLE), "Local action did not finish")
         if vault.exists() or not locked_fixture.locked():
             raise RuntimeError("Locked system store silently changed")
+        if in_place:
+            # Only this test's disposable collection and its synthetic value.
+            # Do not log field contents or use the host keyboard or clipboard.
+            click(UNLOCK)
+            entry = wait(lambda: control("fixture-login-field"), "No visible GCR entry")
+            if not locked_fixture.locked():
+                raise RuntimeError("Collection changed before dialog submission")
+            text = locked_fixture.value.decode("ascii")
+            if not entry.InsertText(0, text, len(text),
+                                    dbus_interface="org.a11y.atspi.EditableText", timeout=3):
+                raise RuntimeError("Could not enter the private fixture")
+            click("Unlock")
+            wait(lambda: not locked_fixture.locked(), "Collection stayed locked")
+            wait(lambda: enabled(UNLOCK) and not control("Cancel"), "Dialog did not finish")
+            if locked_fixture.child.poll() is not None or vault.exists() or locked_fixture.locked():
+                raise RuntimeError("In-place unlock changed provider or storage")
+            return
         locked_fixture.restart()
         click(UNLOCK)
         time.sleep(1)

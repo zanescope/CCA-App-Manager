@@ -2,7 +2,8 @@ use secret_service::{
     blocking::{Item, SecretService},
     EncryptionType, Error,
 };
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Mutex};
+use zbus::blocking::Connection;
 
 use super::{
     bank::{NativeEntries, BLOCK_SIZE},
@@ -11,6 +12,87 @@ use super::{
 
 const APPLICATION: &str = "org.cca-app-manager.connections";
 const CONTENT_TYPE: &str = "application/octet-stream";
+
+const SERVICE: &str = "org.freedesktop.secrets";
+const OBJECT: &str = "/org/freedesktop/secrets";
+
+fn disconnected() -> ConnectionError {
+    ConnectionError::Vault("系统凭据库连接中断，请检查密钥环后重试。".into())
+}
+
+// Bound individual RPCs during initialization. Waiting for a user prompt
+// happens outside HANDSHAKE and is not a synchronous method call.
+fn session_bus() -> zbus::Result<Connection> {
+    zbus::blocking::connection::Builder::session()?
+        .method_timeout(std::time::Duration::from_secs(10))
+        .build()
+}
+
+fn confirm_owner(bus: &Connection, expected: &str) -> Result<(), ConnectionError> {
+    let owner: String = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(SERVICE,),
+        )
+        .map_err(|_| disconnected())?
+        .body()
+        .deserialize()
+        .map_err(|_| disconnected())?;
+    if owner != expected {
+        return Err(disconnected());
+    }
+    Ok(())
+}
+
+// Keep independent connections and per-slot leases. Only the initial round
+// trip and OpenSession are serialized, never the user prompt or bank I/O.
+static HANDSHAKE: Mutex<()> = Mutex::new(());
+
+fn open_service<'a>(
+    bus: &Connection,
+) -> Result<Option<(String, SecretService<'a>)>, ConnectionError> {
+    let _guard = HANDSHAKE.lock().map_err(|_| disconnected())?;
+    // Let the provider observe this caller before opening an encrypted session.
+    // A provider that lacks Peer.Ping can still identify itself in its reply.
+    let reply = match bus.call_method(
+        Some(SERVICE),
+        OBJECT,
+        Some("org.freedesktop.DBus.Peer"),
+        "Ping",
+        &(),
+    ) {
+        Ok(reply) => reply,
+        Err(zbus::Error::MethodError(name, _, reply)) => {
+            let broker = reply
+                .header()
+                .sender()
+                .is_some_and(|s| s.as_str() == "org.freedesktop.DBus");
+            match name.as_str() {
+                "org.freedesktop.DBus.Error.ServiceUnknown" if broker => return Ok(None),
+                "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                    if !broker =>
+                {
+                    reply
+                }
+                _ => return Err(disconnected()),
+            }
+        }
+        Err(_) => return Err(disconnected()),
+    };
+    let owner = reply
+        .header()
+        .sender()
+        .ok_or_else(disconnected)?
+        .to_string();
+    let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
+        .map_err(service_error)?;
+    confirm_owner(bus, &owner)?;
+    Ok(Some((owner, service)))
+}
 
 struct NativeStore<'a> {
     service: &'a SecretService<'a>,
@@ -28,11 +110,7 @@ pub(super) fn with_store<T>(
     // Losing the connection releases the name and also makes subsequent
     // writes fail. There is no create-on-read lock file and no queued owner.
     let unavailable = || ConnectionError::Vault("无法访问 Linux 会话总线。".into());
-    let bus = zbus::blocking::connection::Builder::session()
-        .map_err(|_| unavailable())?
-        .method_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| unavailable())?;
+    let bus = session_bus().map_err(|_| unavailable())?;
     let name = format!(
         "org.cca_app_manager.connections.slot_{}",
         tx_engine::sha256_hex(id.as_bytes())
@@ -45,13 +123,13 @@ pub(super) fn with_store<T>(
         }
     })?
     .ok_or(ConnectionError::Busy)?;
-    let service =
-        SecretService::connect_with_existing(EncryptionType::Dh, owner).map_err(service_error)?;
+    let (provider, service) = open_service(&owner)?.ok_or_else(disconnected)?;
     let session_collection = match service.get_collection_by_alias("session") {
         Ok(collection) => Some(collection.collection_path.as_str().to_owned()),
         Err(Error::NoResult) => None,
         Err(error) => return Err(service_error(error)),
     };
+    confirm_owner(&owner, &provider)?;
     action(&NativeStore {
         service: &service,
         session_collection,
@@ -162,21 +240,38 @@ impl NativeEntries for NativeStore<'_> {
 // Only explicit desktop actions may prompt. Neither this call nor the
 // persistence check takes a profile lock or the per-slot D-Bus lease.
 pub(super) fn unlock() -> Result<(), ConnectionError> {
-    let service = SecretService::connect(EncryptionType::Dh).map_err(service_error)?;
+    let bus = session_bus().map_err(|_| disconnected())?;
+    let (owner, service) = open_service(&bus)?.ok_or_else(disconnected)?;
     let collection = service.get_default_collection().map_err(service_error)?;
     if collection.is_locked().map_err(service_error)? {
         collection.unlock().map_err(service_error)?;
     }
-    collection.ensure_unlocked().map_err(service_error)
+    collection.ensure_unlocked().map_err(service_error)?;
+    confirm_owner(&bus, &owner)
 }
 
 pub(super) fn persistent_available() -> Result<bool, ConnectionError> {
-    let Ok(service) = SecretService::connect(EncryptionType::Dh) else {
+    let bus = match session_bus() {
+        Ok(bus) => bus,
+        // No session bus at all is valid on minimal desktops. Failure of a
+        // configured or already connected bus is not evidence of absence.
+        Err(zbus::Error::Connection(e, _))
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() =>
+        {
+            return Ok(false)
+        }
+        Err(_) => return Err(disconnected()),
+    };
+    let Some((owner, service)) = open_service(&bus)? else {
         return Ok(false);
     };
     let default = match service.get_default_collection() {
         Ok(c) => c,
-        Err(Error::NoResult) => return Ok(false),
+        Err(Error::NoResult) => {
+            confirm_owner(&bus, &owner)?;
+            return Ok(false);
+        }
         Err(e) => return Err(service_error(e)),
     };
     let persistent = match service.get_collection_by_alias("session") {
@@ -184,5 +279,6 @@ pub(super) fn persistent_available() -> Result<bool, ConnectionError> {
         Err(Error::NoResult) => true,
         Err(e) => return Err(service_error(e)),
     };
+    confirm_owner(&bus, &owner)?;
     Ok(persistent)
 }

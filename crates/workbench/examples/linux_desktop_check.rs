@@ -28,6 +28,27 @@ fn main() {
     );
     SystemVault.remove(&id).unwrap();
     assert!(SystemVault.get(&id).unwrap().is_none());
+    // Simultaneous reads on different slots mirror the connections page.
+    // Keep the service live through publication, read-back and deletion.
+    let ready = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for index in 0..4 {
+            let ready = &ready;
+            let slot = format!("{id}-{index}");
+            scope.spawn(move || {
+                ready.wait();
+                assert!(SystemVault.get(&slot).unwrap().is_none());
+                let value = format!("fixture payload {index}");
+                SystemVault.put(&slot, value.as_bytes()).unwrap();
+                assert_eq!(
+                    SystemVault.get(&slot).unwrap().unwrap().as_slice(),
+                    value.as_bytes()
+                );
+                SystemVault.remove(&slot).unwrap();
+                assert!(SystemVault.get(&slot).unwrap().is_none());
+            });
+        }
+    });
     assert!(!dir.join("CCA-Shared-State/linux-vault").exists());
     println!("AppImage mount classification and isolated Secret Service passed");
 }

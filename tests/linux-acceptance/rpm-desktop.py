@@ -63,6 +63,7 @@ def manager_pids():
 def surface(bus, label=None, match_text=False):
     pending = deque([("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")])
     seen, frames, names = set(), set(), set()
+    fields = []
     while pending and len(seen) < 512:
         name, path = pending.popleft()
         if not name or (name, path) in seen:
@@ -84,14 +85,37 @@ def surface(bus, label=None, match_text=False):
                     for expected in ("Codex Desktop", "Claude Desktop", "官方订阅"):
                         if expected in text:
                             names.add(expected)
-            if title == label:
+            if label == "fixture-login-field":
+                if visible_fixture_entry(bus, obj, name):
+                    fields.append(obj)
+            elif title == label:
                 return obj
             pending.extend(obj.GetChildren(dbus_interface=ACCESSIBLE, timeout=2))
         except dbus.DBusException:
             # A disappearing node is inconclusive. Require another complete sample.
             return None if label else (set(), set())
     require(not pending, "Accessibility traversal exceeded the expected tree size")
+    if label == "fixture-login-field":
+        require(len(fields) <= 1, "Ambiguous test prompt")
+        return fields[0] if fields else None
     return None if label else (frames, names)
+
+
+def visible_fixture_entry(bus, obj, name):
+    # GCR also exposes a hidden confirmation field. Its text length can
+    # change even though it is not the field used by the unlock prompt.
+    if obj.GetRoleName(dbus_interface=ACCESSIBLE, timeout=2) != "password text":
+        return False
+    from gi.repository import Atspi
+    states = obj.GetState(dbus_interface=ACCESSIBLE, timeout=2)
+    for state in (Atspi.StateType.SHOWING, Atspi.StateType.VISIBLE, Atspi.StateType.ENABLED):
+        if not states[int(state) // 32] & (1 << (int(state) % 32)):
+            return False
+    daemon = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False)
+    pid = daemon.GetConnectionUnixProcessID(name, dbus_interface="org.freedesktop.DBus", timeout=2)
+    require(Path(f"/proc/{pid}/exe").readlink() == Path("/usr/libexec/gcr-prompter"),
+            "Unexpected dialog owner in private test session")
+    return True
 
 
 def wait_window(bus, stage, original=None):
@@ -143,7 +167,7 @@ def run(track, backend, case):
     expected = DESKTOP.name if track == "configured" else None
     require(handler("cca-portal") == expected, "Wrong portal registration")
     vault = keyring = None
-    if case in ("vault-local", "vault-lock", "vault-reconnect"):
+    if case in ("vault-local", "vault-lock", "vault-reconnect", "vault-in-place"):
         spec = importlib.util.spec_from_file_location("rpm_vault", Path(__file__).with_name("rpm_vault.py"))
         vault = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(vault)
@@ -160,7 +184,7 @@ def run(track, backend, case):
         if vault:
             if case == "vault-reconnect":
                 keyring.simulate_restart()
-            vault.run(lambda label: surface(bus, label), keyring)
+            vault.run(lambda label: surface(bus, label), keyring, in_place=case == "vault-in-place")
             require(manager_pids() == {first[0]}, "Manager did not survive the vault test")
         elif case in ("forward", "cold"):
             require(Gio.AppInfo.launch_default_for_uri(LINK, None), "GIO rejected the request")
