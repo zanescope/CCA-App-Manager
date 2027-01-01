@@ -173,11 +173,10 @@ export async function launchDesktopApp(
 
 export async function fetchCatalogManifest(
   manifestUrl: string,
-  options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null; runtimeOnly?: boolean },
+  options?: { expectedManifestSha256?: string | null; mirrorPrefix?: string | null },
 ): Promise<FetchedCatalogManifest> {
   return invokeCommand("fetch_catalog_manifest", {
     manifestUrl,
-    ...(options?.runtimeOnly ? { runtimeOnly: true } : {}),
     expectedManifestSha256: options?.expectedManifestSha256 ?? null,
     mirrorPrefix: options?.mirrorPrefix ?? null,
   });

@@ -47,7 +47,7 @@ async fn signed_mirror_cache_to_offline_install_and_idempotent_rescan() {
     // fixture roundtrip remains entirely local.
     let (raw, sha) = if let Ok(url) = std::env::var("CCA_CLAUDE_RUNTIME_MIRROR") {
         let catalog = coord
-            .fetch_catalog_for_request(&url, None, None, false)
+            .fetch_catalog_manifest(&url, None, None)
             .await
             .unwrap();
         assert!(!cache.exists());

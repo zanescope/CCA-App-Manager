@@ -486,7 +486,7 @@ export interface IpcCommands {
   execute_uninstall_plan: { args: { installId: string; expectedPlan: UninstallPlanInput; selection: UninstallSelection; processReview?: string | null }; result: UninstallExecutionReport };
   export_audit_logs: { args: { privacyMode: boolean }; result: string };
   export_client_portal_package: { args: { client: PortalClient; presentation?: PortalPresentation | null }; result: string };
-  fetch_catalog_manifest: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null; runtimeOnly?: boolean | null }; result: FetchedCatalogManifest };
+  fetch_catalog_manifest: { args: { manifestUrl: string; expectedManifestSha256?: string | null; mirrorPrefix?: string | null }; result: FetchedCatalogManifest };
   get_active_pack_summaries: { args: Record<string, never>; result: Array<PackSummary> };
   get_audit_logs: { args: { privacyMode?: boolean | null }; result: Array<AuditRecord> };
   get_build_flavor: { args: Record<string, never>; result: BuildFlavor };

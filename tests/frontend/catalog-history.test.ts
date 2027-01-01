@@ -21,3 +21,20 @@ test.each([true, false])("ordered Codex MSIX and application labels keep the sel
   expect(projected.rawCatalog).toBe(raw.rawCatalog);
   expect(projected.manifestSha256).toBe(raw.manifestSha256);
 });
+
+test("all three desktop clients use the published rows and preserve short platform histories", () => {
+  const source = catalog(["2.10.0", "2.9.0", "2.8.0", "2.7.0", "2.6.0"], false);
+  const clients = ["claude", "codex", "antigravity"] as const;
+  const apps = clients.flatMap(client => source.apps.map(row => ({
+    ...row, id: client + "-desktop", packageFormat: client === "codex" ? "msix" : "exe",
+    actions: { store: client === "codex", portable: client === "codex", native: client !== "codex" },
+  })));
+  apps.push({ ...apps[0], platform: "windows-arm64" });
+  const input = { ...source, apps, rawCatalog: JSON.stringify({ apps }) };
+  const result = projectCatalog(input);
+  expect(result).toBe(input);
+  for (const client of clients) {
+    expect(selectClientCatalogEntry(client, result, "windows-x64")?.version).toBe("2.10.0");
+  }
+  expect(result.apps.filter(row => row.platform === "windows-arm64")).toHaveLength(1);
+});
