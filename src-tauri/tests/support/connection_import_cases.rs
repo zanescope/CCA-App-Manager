@@ -21,7 +21,15 @@ fn pending(view: &tauri::WebviewWindow<MockRuntime>) -> Value {
 #[test]
 fn local_route_is_manual_only_even_if_a_link_references_a_saved_slot() {
     let f = Fixture::new();
-    let (app, view) = f.open_with_policy(&[], true);
+    // Keep the custom endpoint policy, but isolate the candidate even on a host
+    // where the actual configured edition is already registered.
+    let mut flavor = BuildFlavor::embedded().clone();
+    flavor.flavor_id = workbench::next_tx_id("cc-switch-test");
+    flavor.allow_custom_endpoints = true;
+    flavor.allowed_endpoint_hosts.clear();
+    flavor.presets.clear();
+    flavor.default_preset_id = None;
+    let (app, view) = f.with_flavor(flavor);
     let state = app.state::<ConnectionIpcState>();
     // Exercise the compatibility parser itself. An opted-out handler would
     // reject even the positive control before looking at the endpoint.

@@ -88,6 +88,35 @@ fn open_service<'a>(
         .sender()
         .ok_or_else(disconnected)?
         .to_string();
+    // Peer.Ping may be answered on the transport thread. Make one read
+    // through the exported service object on the same connection, before
+    // opening a session. Never inspect or log the collection names.
+    let fence = match bus.call_method(
+        Some(owner.as_str()),
+        OBJECT,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.freedesktop.Secret.Service", "Collections"),
+    ) {
+        Ok(reply) => reply,
+        // A minimal provider may not export this property. A reply from
+        // that provider still proves the call reached its dispatcher.
+        Err(zbus::Error::MethodError(name, _, reply))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownProperty"
+                    | "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.UnknownInterface"
+            ) =>
+        {
+            reply
+        }
+        Err(_) => return Err(disconnected()),
+    };
+    if !fence.header().sender().is_some_and(|s| s.as_str() == owner) {
+        return Err(disconnected());
+    }
+    confirm_owner(bus, &owner)?;
     let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
         .map_err(service_error)?;
     confirm_owner(bus, &owner)?;

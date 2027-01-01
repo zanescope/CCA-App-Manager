@@ -115,10 +115,104 @@ fn state_file_for_app(shared: &SharedStateRoot, app: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn load_state(shared: &SharedStateRoot, app: &str) -> Option<ShortcutManagedState> {
+fn load_state(
+    shared: &SharedStateRoot,
+    app: &str,
+) -> Result<Option<ShortcutManagedState>, WorkbenchError> {
     let path = state_file_for_app(shared, app);
-    let raw = fs::read(path).ok()?;
-    serde_json::from_slice(&raw).ok()
+    let previous = read_state_file(&path, app)?;
+    let pending = path.with_file_name("pending.json");
+    if let Some(staged) = read_state_file(&pending, app)? {
+        // The last slot is the one being published. A crash can leave the
+        // journal on either side of the .lnk rename. Never replay a write
+        // over the user's file or infer publication from just its target.
+        let slot = staged
+            .slots
+            .last()
+            .ok_or_else(|| WorkbenchError::precondition("快捷方式待恢复记录为空。"))?;
+        ensure_safe_shortcut_path(&slot.lnk_path)?;
+        if !slot.lnk_path.parent().is_some_and(Path::is_dir) {
+            return Err(WorkbenchError::precondition(
+                "快捷方式目录暂不可用，请恢复后重试。",
+            ));
+        }
+        if slot.lnk_path.try_exists()?
+            && file_sha256_hex(&slot.lnk_path)? == slot.managed_lnk_sha256
+        {
+            fs::rename(&pending, &path)?;
+            return Ok(Some(staged));
+        }
+        fs::remove_file(&pending)?;
+    }
+    Ok(previous)
+}
+
+#[cfg(windows)]
+fn read_state_file(path: &Path, app: &str) -> Result<Option<ShortcutManagedState>, WorkbenchError> {
+    ensure_safe_shortcut_path(path)?;
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let invalid = || WorkbenchError::precondition("快捷方式记录异常，已保留现有文件和备份。");
+    let state: ShortcutManagedState = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    if state.schema_version != 1
+        || state.app != app
+        || state.slots.iter().any(|slot| {
+            slot.managed_target_path.is_empty()
+                || !slot.lnk_path.is_absolute()
+                || slot.created_by_cca == slot.backup_filename.is_some()
+                || slot
+                    .lnk_path
+                    .extension()
+                    .is_none_or(|ext| !ext.eq_ignore_ascii_case("lnk"))
+                || slot.backup_filename.as_ref().is_some_and(|name| {
+                    !name.ends_with(".lnk.bak") || name.contains(['/', '\\', ':'])
+                })
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(Some(state))
+}
+
+// The COM queue protects individual shell calls. Serialize the full
+// read/backup/replace/record sequence across copies as well.
+#[cfg(windows)]
+fn lock_slots(dir: &Path) -> Result<fs::File, WorkbenchError> {
+    let path = dir.join("slots.lock");
+    ensure_safe_shortcut_path(&path)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => WorkbenchError::new(
+            ErrorCode::OperationBusy,
+            "另一副本正在更新快捷方式，请稍后重试。",
+        ),
+        fs::TryLockError::Error(e) => e.into(),
+    })?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn still_managed(slot: &ManagedShortcutSlot) -> Result<bool, WorkbenchError> {
+    if !slot.lnk_path.try_exists()? {
+        return Ok(true);
+    }
+    if file_sha256_hex(&slot.lnk_path)?.eq_ignore_ascii_case(&slot.managed_lnk_sha256) {
+        return Ok(true);
+    }
+    Ok(
+        win_lnk::read_lnk_target(&slot.lnk_path).is_some_and(|target| {
+            normalize_exe_compare_key(&target)
+                == normalize_exe_compare_key(&slot.managed_target_path)
+        }),
+    )
 }
 
 fn ensure_safe_shortcut_path(path: &Path) -> Result<(), WorkbenchError> {
@@ -262,11 +356,8 @@ pub fn sync_shortcuts_in_dirs(
         let state_dir = state_dir_for_app(shared, app);
         create_synced_directories(&state_dir)?;
 
-        let prev_state = load_state(shared, app);
-        let prev_slots = prev_state
-            .as_ref()
-            .map(|s| s.slots.clone())
-            .unwrap_or_default();
+        let _lock = lock_slots(&state_dir)?;
+        let prev_state = load_state(shared, app)?;
 
         let working_dir = dirs
             .user_home
@@ -278,7 +369,7 @@ pub fn sync_shortcuts_in_dirs(
         let work_clean = strip_extended_prefix(working_dir);
         let target_str = target_clean.display().to_string();
 
-        let mut next_slots: Vec<ManagedShortcutSlot> = Vec::new();
+        let mut next_slots = prev_state.map(|s| s.slots).unwrap_or_default();
         let mut upsert_slot = |slot_id: &str, lnk_path: PathBuf| -> Result<(), WorkbenchError> {
             ensure_safe_shortcut_path(&lnk_path)?;
             if let Some(parent) = lnk_path.parent() {
@@ -286,41 +377,90 @@ pub fn sync_shortcuts_in_dirs(
                     create_synced_directories(parent)?;
                 }
             }
-            let existing_slot = prev_slots.iter().find(|s| {
-                s.slot_id == slot_id
-                    || normalize_exe_compare_key(&s.lnk_path.to_string_lossy())
-                        == normalize_exe_compare_key(&lnk_path.to_string_lossy())
+            let existing_slot = next_slots.iter().find(|s| {
+                normalize_exe_compare_key(&s.lnk_path.to_string_lossy())
+                    == normalize_exe_compare_key(&lnk_path.to_string_lossy())
             });
+            let existing_slot = existing_slot.cloned();
+            let existing_slot = existing_slot.as_ref();
+            if let Some(slot) = existing_slot {
+                if !still_managed(slot)? {
+                    return Ok(());
+                }
+            }
+            let slot_id = if let Some(slot) = existing_slot {
+                slot.slot_id.clone()
+            } else if next_slots.iter().any(|slot| slot.slot_id == slot_id) {
+                format!("{slot_id}-{}", uuid::Uuid::new_v4().simple())
+            } else {
+                slot_id.to_string()
+            };
             let (created_by_cca, backup_filename) = if let Some(prev) = existing_slot {
                 (prev.created_by_cca, prev.backup_filename.clone())
             } else if lnk_path.is_file() {
-                let bak_name = format!("{slot_id}.lnk.bak");
-                let bak_path = state_dir.join(&bak_name);
-                if !bak_path.is_file() {
-                    fs::copy(&lnk_path, &bak_path)?;
+                let mut bak_name = format!("{slot_id}.lnk.bak");
+                if state_dir.join(&bak_name).try_exists()? {
+                    bak_name = format!("{slot_id}-{}.lnk.bak", uuid::Uuid::new_v4().simple());
                 }
+                fs::copy(&lnk_path, state_dir.join(&bak_name))?;
                 (false, Some(bak_name))
             } else {
                 (true, None)
             };
 
-            win_lnk::write_lnk(
-                &lnk_path,
-                &target_clean,
-                "",
-                &work_clean,
-                &icon_clean,
-                &spec.description,
-            )?;
-            let managed_lnk_sha256 = file_sha256_hex(&lnk_path)?;
-            next_slots.push(ManagedShortcutSlot {
-                slot_id: slot_id.to_string(),
-                lnk_path,
-                created_by_cca,
-                backup_filename,
-                managed_lnk_sha256,
-                managed_target_path: target_str.clone(),
-            });
+            let tmp = lnk_path.with_file_name(format!(".cca-{}.lnk", uuid::Uuid::new_v4()));
+            let save = || -> Result<(), WorkbenchError> {
+                win_lnk::write_lnk(
+                    &tmp,
+                    &target_clean,
+                    "",
+                    &work_clean,
+                    &icon_clean,
+                    &spec.description,
+                )?;
+                let managed_lnk_sha256 = file_sha256_hex(&tmp)?;
+                next_slots.retain(|s| s.slot_id != slot_id);
+                next_slots.push(ManagedShortcutSlot {
+                    slot_id,
+                    lnk_path: lnk_path.clone(),
+                    created_by_cca,
+                    backup_filename: backup_filename.clone(),
+                    managed_lnk_sha256,
+                    managed_target_path: target_str.clone(),
+                });
+                let state = ShortcutManagedState {
+                    schema_version: 1,
+                    app: app.to_owned(),
+                    managed_install_root: strip_extended_prefix(&spec.install_root)
+                        .display()
+                        .to_string(),
+                    slots: next_slots.clone(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                };
+                let pending = state_dir.join("pending.json");
+                write_atomic_json(&pending, &state, "shortcut-state")?;
+                ensure_safe_shortcut_path(&lnk_path)?;
+                if let Some(prev) = existing_slot {
+                    if !still_managed(prev)? {
+                        return Err(WorkbenchError::precondition("快捷方式已更改，请重新检查。"));
+                    }
+                } else if created_by_cca {
+                    if lnk_path.try_exists()? {
+                        return Err(WorkbenchError::precondition("快捷方式已出现，请重新检查。"));
+                    }
+                } else if let Some(name) = &backup_filename {
+                    if file_sha256_hex(&lnk_path)? != file_sha256_hex(&state_dir.join(name))? {
+                        return Err(WorkbenchError::precondition("快捷方式备份后发生变化。"));
+                    }
+                }
+                fs::rename(&tmp, &lnk_path)?;
+                fs::rename(&pending, state_file_for_app(shared, app))?;
+                Ok(())
+            };
+            if let Err(e) = save() {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
             Ok(())
         };
 
@@ -347,25 +487,6 @@ pub fn sync_shortcuts_in_dirs(
             }
         }
 
-        // Preserve any previously tracked slot not rewritten in this call (e.g. if Desktop was
-        // unavailable temporarily) so restore can still clean it up later.
-        for old in prev_slots {
-            let already = next_slots.iter().any(|s| s.slot_id == old.slot_id);
-            if !already {
-                next_slots.push(old);
-            }
-        }
-
-        let state = ShortcutManagedState {
-            schema_version: 1,
-            app: app.to_string(),
-            managed_install_root: strip_extended_prefix(&spec.install_root)
-                .display()
-                .to_string(),
-            slots: next_slots,
-            updated_at: chrono::Utc::now().to_rfc3339(),
-        };
-        write_atomic_json(&state_file_for_app(shared, app), &state, "shortcut-state")?;
         Ok(())
     }
 }
@@ -385,67 +506,68 @@ pub fn restore_shortcuts_in_dirs(
     }
     #[cfg(windows)]
     {
-        let Some(state) = load_state(shared, app) else {
+        if desktop_shortcut_name(app).is_none() || !state_dir_for_app(shared, app).try_exists()? {
+            return Ok(());
+        }
+        let state_dir = state_dir_for_app(shared, app);
+        let _lock = lock_slots(&state_dir)?;
+        let Some(state) = load_state(shared, app)? else {
             return Ok(());
         };
-        let state_dir = state_dir_for_app(shared, app);
-        let state_owned =
-            owned_root.is_none_or(|root| path_is_inside_root(&state.managed_install_root, root));
-
         let mut remaining_slots = Vec::new();
+        let mut completed = Vec::new();
         for slot in state.slots {
-            let slot_belongs = state_owned
-                || owned_root
-                    .is_some_and(|root| path_is_inside_root(&slot.managed_target_path, root));
-            if !slot_belongs {
+            if owned_root.is_some_and(|root| !path_is_inside_root(&slot.managed_target_path, root))
+            {
                 remaining_slots.push(slot);
                 continue;
             }
-            if ensure_safe_shortcut_path(&slot.lnk_path).is_err() {
+            ensure_safe_shortcut_path(&slot.lnk_path)?;
+            if !still_managed(&slot)? {
+                // A previous restore may have stopped at a later slot before
+                // committing the reduced state. Finish only exact restorations.
+                if let Some(ref name) = slot.backup_filename {
+                    let bak = state_dir.join(name);
+                    ensure_safe_shortcut_path(&bak)?;
+                    if bak.try_exists()?
+                        && file_sha256_hex(&bak)? == file_sha256_hex(&slot.lnk_path)?
+                    {
+                        completed.push(bak);
+                        continue;
+                    }
+                }
+                // Keep the user's replacement, the original backup and its provenance.
+                remaining_slots.push(slot);
                 continue;
             }
-            if let Some(ref bak_name) = slot.backup_filename {
-                let bak_path = state_dir.join(bak_name);
-                if bak_path.is_file() {
-                    if let Some(parent) = slot.lnk_path.parent() {
-                        if parent.is_dir() {
-                            let tmp = parent.join(format!(
-                                ".cca-restore-{}.lnk.tmp",
-                                uuid::Uuid::new_v4().simple()
-                            ));
-                            if fs::copy(&bak_path, &tmp).is_ok() {
-                                if fs::rename(&tmp, &slot.lnk_path).is_ok() {
-                                    let _ = fs::remove_file(&bak_path);
-                                } else {
-                                    let _ = fs::remove_file(&tmp);
-                                }
-                            }
-                        }
+            if let Some(ref name) = slot.backup_filename {
+                let bak = state_dir.join(name);
+                ensure_safe_shortcut_path(&bak)?;
+                let tmp = slot
+                    .lnk_path
+                    .with_file_name(format!(".cca-restore-{}.lnk.tmp", uuid::Uuid::new_v4()));
+                let result = (|| -> Result<(), WorkbenchError> {
+                    fs::copy(&bak, &tmp)?;
+                    if !still_managed(&slot)? {
+                        return Err(WorkbenchError::precondition("还原前快捷方式已更改。"));
                     }
-                    continue;
+                    fs::rename(&tmp, &slot.lnk_path)?;
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
                 }
-            }
-            if slot.created_by_cca && slot.lnk_path.is_file() {
-                let sha_matches = file_sha256_hex(&slot.lnk_path)
-                    .map(|h| h.eq_ignore_ascii_case(&slot.managed_lnk_sha256))
-                    .unwrap_or(false);
-                let target_matches = win_lnk::read_lnk_target(&slot.lnk_path)
-                    .map(|t| {
-                        normalize_exe_compare_key(&t)
-                            == normalize_exe_compare_key(&slot.managed_target_path)
-                            || owned_root.is_some_and(|r| path_is_inside_root(&t, r))
-                    })
-                    .unwrap_or(false);
-                if sha_matches || target_matches {
-                    let _ = fs::remove_file(&slot.lnk_path);
-                }
+                completed.push(bak);
+            } else if slot.created_by_cca && slot.lnk_path.try_exists()? {
+                fs::remove_file(&slot.lnk_path)?;
             }
         }
 
         let state_file = state_file_for_app(shared, app);
         if remaining_slots.is_empty() {
             if state_file.is_file() {
-                let _ = fs::remove_file(&state_file);
+                fs::remove_file(&state_file)?;
             }
         } else {
             let updated = ShortcutManagedState {
@@ -453,7 +575,10 @@ pub fn restore_shortcuts_in_dirs(
                 updated_at: chrono::Utc::now().to_rfc3339(),
                 ..state
             };
-            let _ = write_atomic_json(&state_file, &updated, "shortcut-state");
+            write_atomic_json(&state_file, &updated, "shortcut-state")?;
+        }
+        for path in completed {
+            fs::remove_file(path)?;
         }
         Ok(())
     }
@@ -834,5 +959,141 @@ mod tests {
             "must NOT delete a desktop shortcut the user manually replaced"
         );
         assert!(!programs.join("Codex（便携副本）.lnk").exists());
+    }
+
+    fn fixture_spec(root: &Path) -> ShortcutSyncSpec {
+        fs::create_dir_all(root).unwrap();
+        let exe = root.join("Claude.exe");
+        fs::write(&exe, b"fixture").unwrap();
+        ShortcutSyncSpec {
+            app: "claude".into(),
+            install_root: root.to_path_buf(),
+            launch_exe: exe.clone(),
+            icon_exe: exe,
+            description: "test".into(),
+            is_portable_copy: true,
+        }
+    }
+
+    #[test]
+    fn inactive_copy_retains_unavailable_desktop_and_restore_is_retryable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = SharedStateRoot::with_base_dir(tmp.path().join("state"));
+        let first = fixture_spec(&tmp.path().join("first"));
+        let second = fixture_spec(&tmp.path().join("second"));
+        let desktop = tmp.path().join("desktop");
+        fs::create_dir(&desktop).unwrap();
+        let link = desktop.join("Claude.lnk");
+        fs::write(&link, b"original").unwrap();
+        let mut dirs = ShortcutDirs {
+            desktop_dir: Some(desktop.clone()),
+            start_menu_programs: None,
+            user_home: None,
+        };
+        sync_shortcuts_in_dirs(&shared, &dirs, &first).unwrap();
+        let managed = fs::read(&link).unwrap();
+        dirs.desktop_dir = None;
+        sync_shortcuts_in_dirs(&shared, &dirs, &second).unwrap();
+        restore_shortcuts_in_dirs(&shared, "claude", Some(&second.install_root)).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), managed);
+        let moved = tmp.path().join("offline");
+        fs::rename(&desktop, &moved).unwrap();
+        assert!(restore_shortcuts_in_dirs(&shared, "claude", Some(&first.install_root)).is_err());
+        assert!(load_state(&shared, "claude").unwrap().is_some());
+        fs::rename(moved, desktop).unwrap();
+        restore_shortcuts_in_dirs(&shared, "claude", Some(&first.install_root)).unwrap();
+        assert_eq!(fs::read(link).unwrap(), b"original");
+    }
+
+    #[test]
+    fn user_replacement_survives_sync_and_restore_even_with_a_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = SharedStateRoot::with_base_dir(tmp.path().join("state"));
+        let spec = fixture_spec(&tmp.path().join("app"));
+        let dirs = ShortcutDirs {
+            desktop_dir: Some(tmp.path().to_path_buf()),
+            start_menu_programs: None,
+            user_home: None,
+        };
+        let link = tmp.path().join("Claude.lnk");
+        fs::write(&link, b"original").unwrap();
+        sync_shortcuts_in_dirs(&shared, &dirs, &spec).unwrap();
+        fs::write(&link, b"user replacement").unwrap();
+        sync_shortcuts_in_dirs(&shared, &dirs, &spec).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"user replacement");
+        restore_shortcuts_in_dirs(&shared, "claude", None).unwrap();
+        assert_eq!(fs::read(link).unwrap(), b"user replacement");
+        assert_eq!(
+            fs::read(state_dir_for_app(&shared, "claude").join("desktop.lnk.bak")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn competing_slot_operations_and_bad_records_preserve_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = SharedStateRoot::with_base_dir(tmp.path().join("state"));
+        let spec = fixture_spec(&tmp.path().join("app"));
+        let dirs = ShortcutDirs {
+            desktop_dir: Some(tmp.path().to_path_buf()),
+            start_menu_programs: None,
+            user_home: None,
+        };
+        let link = tmp.path().join("Claude.lnk");
+        fs::write(&link, b"original").unwrap();
+        let dir = state_dir_for_app(&shared, "claude");
+        fs::create_dir_all(&dir).unwrap();
+        let lock = lock_slots(&dir).unwrap();
+        assert!(sync_shortcuts_in_dirs(&shared, &dirs, &spec).is_err());
+        assert!(restore_shortcuts_in_dirs(&shared, "claude", None).is_err());
+        assert_eq!(fs::read(&link).unwrap(), b"original");
+        drop(lock);
+        sync_shortcuts_in_dirs(&shared, &dirs, &spec).unwrap();
+        let state = dir.join("state.json");
+        let record = fs::read(&state).unwrap();
+        let managed = fs::read(&link).unwrap();
+        fs::write(&state, b"{").unwrap();
+        assert!(sync_shortcuts_in_dirs(&shared, &dirs, &spec).is_err());
+        assert!(restore_shortcuts_in_dirs(&shared, "claude", None).is_err());
+        assert_eq!(fs::read(&link).unwrap(), managed);
+        fs::write(&state, record).unwrap();
+        fs::write(&link, b"original").unwrap();
+        restore_shortcuts_in_dirs(&shared, "claude", None).unwrap();
+        assert!(!state.exists());
+        assert!(!dir.join("desktop.lnk.bak").exists());
+        assert_eq!(fs::read(link).unwrap(), b"original");
+    }
+
+    #[test]
+    fn interrupted_publication_recovers_only_the_installed_bytes() {
+        for published in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let shared = SharedStateRoot::with_base_dir(tmp.path().join("state"));
+            let spec = fixture_spec(&tmp.path().join("app"));
+            let dirs = ShortcutDirs {
+                desktop_dir: Some(tmp.path().to_path_buf()),
+                start_menu_programs: None,
+                user_home: None,
+            };
+            let link = tmp.path().join("Claude.lnk");
+            fs::write(&link, b"original").unwrap();
+            sync_shortcuts_in_dirs(&shared, &dirs, &spec).unwrap();
+            let state = state_file_for_app(&shared, "claude");
+            let pending = state.with_file_name("pending.json");
+            fs::rename(&state, &pending).unwrap();
+            if !published {
+                fs::write(&link, b"unrelated").unwrap();
+            }
+            restore_shortcuts_in_dirs(&shared, "claude", Some(&spec.install_root)).unwrap();
+            assert_eq!(
+                fs::read(&link).unwrap(),
+                if published {
+                    &b"original"[..]
+                } else {
+                    &b"unrelated"[..]
+                }
+            );
+            assert!(!state.exists() && !pending.exists());
+        }
     }
 }

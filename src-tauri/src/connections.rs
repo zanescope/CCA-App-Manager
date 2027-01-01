@@ -645,7 +645,10 @@ mod tests {
     #[test]
     fn confirmed_cc_switch_import_is_single_use_and_revocable() {
         let root = tempfile::tempdir().unwrap();
-        let mut state = ConnectionIpcState::production().with_import_preferences(root.path());
+        // A temporary preference directory alone does not isolate the Windows ProgID.
+        let mut state = ConnectionIpcState::production();
+        state.flavor.flavor_id = workbench::next_tx_id("cc-switch-test");
+        let mut state = state.with_import_preferences(root.path());
         state.flavor.allow_custom_endpoints = true;
         state.flavor.allowed_endpoint_hosts = vec!["gateway.test".into()];
         state.set_cc_switch_enabled(true).unwrap();

@@ -2063,3 +2063,24 @@ test("revoking rechecks the effective handler even when Settings never takes foc
   expect(button("打开 Windows 设置")).toBeUndefined();
   expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
 });
+
+test("another copy cannot repoint the candidate or revoke the owner's opt-in", async () => {
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(true);
+  ipc.getCcSwitchDefaultStatus.mockResolvedValue(false);
+  const conflict = { code: "operation_busy", message: "private diagnostic" };
+  ipc.openCcSwitchDefaultApps.mockRejectedValueOnce(conflict);
+  ipc.setCcSwitchImportEnabled.mockRejectedValueOnce(conflict);
+  await render();
+  await click("Codex");
+  await openImportTool("CC Switch 配置导入");
+  const dialog = element.querySelector('[role="dialog"]');
+  expect(dialog.textContent).toContain("待设置默认应用");
+  for (const action of ["打开 Windows 设置", "撤销接管"]) {
+    await click(action);
+    expect(dialog.textContent).toContain("原副本撤销接管");
+    expect(dialog.textContent).not.toContain("private diagnostic");
+    expect(dialog.textContent).toContain("待设置默认应用");
+  }
+  expect(ipc.setCcSwitchImportEnabled.mock.calls).toEqual([[false]]);
+});

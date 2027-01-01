@@ -5,6 +5,10 @@ import {
   getCcSwitchDefaultStatus, getCcSwitchImportEnabled, isTauriRuntime, openCcSwitchDefaultApps,
 } from "../../shared/ipc";
 
+import { errorCodeOf } from "./operationError";
+
+export const candidateConflict = "已有其他程序或副本使用此候选。请先在原副本撤销接管，再在这里设置默认应用。";
+
 export const ccSwitchImportDisabled = "cca:cc-switch-import-disabled";
 
 export function useCcSwitchAppName() {
@@ -14,7 +18,7 @@ export function useCcSwitchAppName() {
 export function CcSwitchImportWarning() {
   const appName = useCcSwitchAppName();
   const [status, setStatus] = useState<"checking" | "missing" | "done">("checking");
-  const [openFailed, setOpenFailed] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
 
   useEffect(() => {
     if (status === "done" || !isTauriRuntime()) return;
@@ -61,11 +65,11 @@ export function CcSwitchImportWarning() {
   if (status !== "missing") return null;
 
   async function resetDefault() {
-    setOpenFailed(false);
+    setOpenError(null);
     try {
       await openCcSwitchDefaultApps();
-    } catch {
-      setOpenFailed(true);
+    } catch (cause) {
+      setOpenError(errorCodeOf(cause) === "operation_busy" ? candidateConflict : "无法打开设置。请手动前往 Windows「默认应用」。");
     }
   }
 
@@ -75,8 +79,8 @@ export function CcSwitchImportWarning() {
         <div className="toast-body">
           <strong>CC Switch 导入 · 接管已失效</strong>
           <div className="mt-xxs">
-            {openFailed && "无法打开设置。请手动前往 Windows「默认应用」。"}
-            在「链接类型」中搜 <code>CCSWITCH</code>（无空格），选择「{appName}」。链接可能含密钥。
+            {openError}
+            {openError !== candidateConflict && <>在「链接类型」中搜 <code>CCSWITCH</code>（无空格），选择「{appName}」。链接可能含密钥。</>}
           </div>
           <div className="toast-actions mt-xs">
             <BusyButton type="button" className="btn btn-sm" busyKey="connections:ccSwitchImport" onAction={resetDefault}>

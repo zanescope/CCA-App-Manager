@@ -4,8 +4,9 @@ import {
   getCcSwitchDefaultStatus, getCcSwitchImportEnabled, importProvidedProfile,
   openCcSwitchDefaultApps, queueCcSwitchImport, setCcSwitchImportEnabled,
 } from "../../shared/ipc";
+import { errorCodeOf } from "./operationError";
 import { parseCcSwitchProvider } from "./ccSwitchProvider";
-import { ccSwitchImportDisabled, useCcSwitchAppName } from "./CcSwitchImportWarning";
+import { candidateConflict, ccSwitchImportDisabled, useCcSwitchAppName } from "./CcSwitchImportWarning";
 import { CC_SWITCH_IMPORT_PREFIX } from "./clientIdentity";
 import { ModalDialog } from "../../ui/ModalDialog";
 import { parseProvidedProfiles, providedClient, providedClientName } from "./providedProfiles";
@@ -72,7 +73,11 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
     setError(null);
     try {
       await openCcSwitchDefaultApps();
-    } catch {
+    } catch (cause) {
+      if (errorCodeOf(cause) === "operation_busy") {
+        setError(candidateConflict);
+        return;
+      }
       setError("无法打开默认应用设置。请手动前往 Windows「设置」→「应用」→「默认应用」。");
     }
   }
@@ -85,7 +90,11 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
       await setCcSwitchImportEnabled(!enabled);
       setPreference(enabled ? "revoked" : "on");
       if (enabled) window.dispatchEvent(new Event(ccSwitchImportDisabled));
-    } catch {
+    } catch (cause) {
+      if (errorCodeOf(cause) === "operation_busy") {
+        setError(candidateConflict);
+        return;
+      }
       if (enabled && await getCcSwitchImportEnabled().catch(() => null) === false) {
         setPreference("revoked");
         window.dispatchEvent(new Event(ccSwitchImportDisabled));
