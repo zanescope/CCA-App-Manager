@@ -400,11 +400,27 @@ function compareRevision(a: CatalogArtifactSummary, b: CatalogArtifactSummary) {
     compareVersions(b.packageVersion, a.packageVersion) || 0;
 }
 
+// Download IPC selects by this exact triple. Ambiguous entries cannot be
+// made selectable by sorting, collapsing digests or filtering by mode.
+function uniqueDownloadKeys(entries: CatalogArtifactSummary[]) {
+  const key = (row: CatalogArtifactSummary) => JSON.stringify([row.id, row.platform, row.version]);
+  const counts = new Map<string, number>();
+  for (const row of entries) {
+    const id = key(row);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return entries.filter(row => row.kind !== "desktop" || counts.get(key(row)) === 1);
+}
+
 // Use the same ordering as release_history::project and desktop-history.
 // Proven applications occupy the first slots. Package-only entries and
 // legacy labels can fill remaining slots without moving a known release.
 export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
   if (entries[0]?.kind !== "desktop") return entries;
+  return orderReleases(uniqueDownloadKeys(entries));
+}
+
+function orderReleases(entries: CatalogArtifactSummary[]) {
   const stable = entries.filter(stableCatalogEntry);
   const known = stable.filter(item => item.appVersion)
     .sort((a, b) => compareVersions(b.appVersion, a.appVersion) || compareRevision(a, b));
@@ -441,14 +457,14 @@ export function visibleCatalogReleases(entries: CatalogArtifactSummary[]) {
 export function projectCatalog(manifest: FetchedCatalogManifest): FetchedCatalogManifest {
   const groups = new Map<string, CatalogArtifactSummary[]>();
   const slot = (entry: CatalogArtifactSummary) => entry.id + ":" + entry.platform;
-  for (const entry of manifest.apps) {
+  for (const entry of uniqueDownloadKeys(manifest.apps)) {
     if (entry.kind !== "desktop") continue;
     const key = slot(entry);
     const group = groups.get(key);
     if (group) group.push(entry);
     else groups.set(key, [entry]);
   }
-  for (const [key, entries] of groups) groups.set(key, visibleCatalogReleases(entries));
+  for (const [key, entries] of groups) groups.set(key, orderReleases(entries));
   const apps: CatalogArtifactSummary[] = [];
   for (const entry of manifest.apps) {
     const next = entry.kind === "desktop" ? groups.get(slot(entry))?.shift() : entry;
@@ -464,13 +480,13 @@ export function selectClientCatalogEntry(
   platform: CatalogPlatform,
   mode?: CatalogInstallMode,
 ): CatalogArtifactSummary | null {
-  let candidates = (catalog?.apps ?? []).filter(entry =>
+  let candidates = uniqueDownloadKeys(catalog?.apps ?? []).filter(entry =>
     entry.platform === platform && matchesDesktopClientEntry(client, entry) && stableCatalogEntry(entry) &&
     (!mode || supportsInstallMode(entry, mode)));
   if (!mode && client === "codex" && platform.startsWith("windows-") && candidates.some(entry => entry.actions?.store)) {
     candidates = candidates.filter(entry => entry.actions?.store);
   }
-  const releases = visibleCatalogReleases(candidates);
+  const releases = orderReleases(candidates);
   return releases[0] ?? null;
 }
 
@@ -509,8 +525,11 @@ function managedArchiveDigest(record?: ManagedInstallRecord | null) {
   if (!record) return;
   const source = record.provenance;
   if (record.installMethod === "portable-zip" && clientKeyForAppId(record.appId) === "codex" &&
-      source && "userSuppliedLocal" in source &&
-      !/\.(?:msix|zip|verified)$/i.test(source.userSuppliedLocal.source_path)) return;
+      source && "userSuppliedLocal" in source) {
+    const path = source.userSuppliedLocal.source_path;
+    if (normalizePathForCompare(path) === normalizePathForCompare(record.installRoot) ||
+        !/\.(?:msix|zip|verified)$/i.test(path)) return;
+  }
   return record.artifactSha256;
 }
 
@@ -586,7 +605,7 @@ export function evaluateClientUpdate(
   if (status === "update-available" && remoteEntry) {
     const remoteSha = remoteEntry.sha256.toLowerCase();
     const confirmedSha = mode === "system" ? options?.confirmedUpToDateShas?.[client]?.toLowerCase() : undefined;
-    const activeRoot = normalizePathForCompare(local?.root);
+    const activeRoot = local?.root;
     const isStoreBacked = Boolean(remoteEntry.systemProductId) || isCodexStoreEntry;
     const portableMsix = isCodexStoreEntry && mode === "portable";
     const sameManagedSha =
@@ -600,7 +619,7 @@ export function evaluateClientUpdate(
           rec.installMethod !== "portable-zip" || !appVersion || rec.version !== appVersion
         )) return false;
         if (managedArchiveDigest(rec)?.toLowerCase() !== remoteSha) return false;
-        return normalizePathForCompare(rec.installRoot) === activeRoot;
+        return Boolean(scan && sameInstallationRoot(scan, rec.installRoot, activeRoot));
       });
     if (packageOrder === null && (confirmedSha === remoteSha || sameManagedSha)) {
       status = "up-to-date";

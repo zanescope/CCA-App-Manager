@@ -38,3 +38,10 @@ test("all three desktop clients use the published rows and preserve short platfo
   }
   expect(result.apps.filter(row => row.platform === "windows-arm64")).toHaveLength(1);
 });
+
+test("ambiguous download keys cannot hide an actionable stable release", () => {
+  const input = catalog(["3.0", "3.0", "2.9", "2.8", "2.7", "2.6", "2.5"], true);
+  const expected = input.apps.slice(2);
+  expect(projectCatalog(input).apps).toEqual(expected);
+  expect(selectClientCatalogEntry("codex", input, "windows-x64")).toBe(expected[0]);
+});

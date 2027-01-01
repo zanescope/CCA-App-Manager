@@ -1710,6 +1710,13 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
   expect(after.byClient.codex.versionNote).toContain("26.1209.21055");
   expect(after.availableCount).toBe(0);
 
+  const linux = { ...scan, os: "linux", codex: { ...scan.codex, installRoot: "/opt/Codex" } };
+  const linuxCatalog = { ...manifest, apps: [{ ...manifest.apps[0], platform: "linux-x64" }] };
+  const otherRoot = evaluateAllClientUpdates(linux, linuxCatalog, "linux-x64", {
+    managedInstalls: [{ appId: "codex", installMethod: "portable-zip", artifactSha256: sha, installRoot: "/opt/codex" }],
+  });
+  expect(otherRoot.byClient.codex.status).toBe("update-available");
+
   // Even when an older localStorage cache omits systemProductId, Windows Codex native-installer
   // remains a fresh official deployment, independent of the existing portable copy.
   const storeManifestWithoutId = {
@@ -1750,6 +1757,9 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
   // prove that the MSIX in the catalog is already installed.
   const localSource = source_path => ({ provenance: { userSuppliedLocal: { source_path, manifest_sha256: sha } } });
   expect(evaluate(localSource(record.installRoot)).status).toBe("update-available");
+  const directory = "D:/portable/Codex.zip";
+  expect(evaluate({ ...localSource(directory), installRoot: directory },
+    { ...portable, codex: { ...portable.codex, installRoot: directory } }).status).toBe("update-available");
   expect(evaluate(localSource("D:/downloads/Codex.msix")).status).toBe("up-to-date");
   expect(evaluate({}, { ...portable, codexMsixPackageVersion: "26.1209.4107.0" }).status).toBe("up-to-date");
 });

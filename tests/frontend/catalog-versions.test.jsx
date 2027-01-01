@@ -7,7 +7,7 @@ import { TASKS_KEY } from "../../src/features/lifecycle/useDownloadTasks";
 import { useLifecycle } from "../../src/features/lifecycle/useLifecycle";
 import { evaluateCatalogEntry, evaluateClientUpdate } from "../../src/features/lifecycle/clientUpdates";
 import {
-  buildDefaultDownloadSources, LAST_FETCHED_CATALOG_STORAGE_KEY, loadCachedCatalogManifest, saveCachedCatalogManifest,
+  runtimeCatalogUrl, buildDefaultDownloadSources, LAST_FETCHED_CATALOG_STORAGE_KEY, loadCachedCatalogManifest, saveCachedCatalogManifest,
 } from "../../src/features/lifecycle/catalogSources";
 import { InstallerCatalogSection } from "../../src/features/lifecycle/InstallerCatalogSection";
 import { LocalizationPage } from "../../src/features/localization/LocalizationPage";
@@ -1326,3 +1326,25 @@ test("same-app Claude portable sync requires explicit confirmation of the physic
   await click(button(dialog(), "确认同步修订"));
   expect(ipc.syncClaudePortableFromStore).toHaveBeenCalledExactlyOnceWith("19.9903.1", "C:/portable", "19.9903.3.0", true);
 });
+
+test("runtime refresh preserves custom and flavor URLs even when identical to the public endpoint", () => {
+  const source = buildDefaultDownloadSources(null)[0];
+  for (const kind of ["custom", "flavor"]) {
+    expect(runtimeCatalogUrl({ ...source, kind })).toBe(source.manifestUrl);
+  }
+});
+
+test.each(["version", "sha256", "packageVersion", "source"])(
+  "disk summaries cannot rebind %s independently of the catalog bytes",
+  field => {
+    const source = buildDefaultDownloadSources(null)[0];
+    const saved = manifest();
+    const row = saved.apps[0];
+    if (field === "version") row.version = "99.0.0";
+    if (field === "sha256") row.sha256 = "f".repeat(64);
+    if (field === "packageVersion") row.packageVersion = "99.0.0.0";
+    if (field === "source") row.sources[0].url += "?changed=1";
+    saveCachedCatalogManifest(source.id, saved, source, Date.now());
+    expect(loadCachedCatalogManifest(source.id, source)).toBeNull();
+  },
+);

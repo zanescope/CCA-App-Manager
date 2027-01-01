@@ -10,7 +10,8 @@ export const DEFAULT_GITHUB_CATALOG_URL =
 // Raw GitHub may serve the previous catalog for several minutes after Desktop
 // updates. Keep the stored source identity and any pinned/custom URLs intact.
 export function runtimeCatalogUrl(source: DownloadSourceProfile): string {
-  return source.manifestUrl === DEFAULT_GITHUB_CATALOG_URL && !source.expectedManifestSha256
+  return (source.kind === undefined || source.kind === "builtin") &&
+    source.manifestUrl === DEFAULT_GITHUB_CATALOG_URL && !source.expectedManifestSha256
     ? `${source.manifestUrl}?refresh=${Date.now()}`
     : source.manifestUrl;
 }
@@ -404,11 +405,46 @@ function validCachedEntry(entry: unknown): boolean {
   return typeof item.actions?.native === "boolean" && typeof item.actions.portable === "boolean" &&
     typeof item.actions.store === "boolean" &&
     typeof item.id === "string" && typeof item.platform === "string" &&
+    [item.appVersion, item.packageVersion, item.packageFormat].every(value =>
+      value === undefined || (typeof value === "string" && value.length > 0)) &&
     typeof item.version === "string" && typeof item.sha256 === "string" && SHA256_RE.test(item.sha256) &&
     typeof item.sizeBytes === "number" && Number.isSafeInteger(item.sizeBytes) && item.sizeBytes > 0 &&
     Array.isArray(item.sources) && item.sources.length > 0 && item.sources.every(source =>
       source && typeof source.url === "string" && typeof source.host === "string" &&
       (source.regionHint == null || typeof source.regionHint === "string") && Number.isFinite(source.priority));
+}
+
+type Summary = FetchedCatalogManifest["apps"][number];
+
+// The cache stores a projection and the original serialized manifest. Check
+// the projection against its own source before using it for version decisions.
+// Native code still rechecks the full digest and the independent trust pin.
+function matchesCachedRows(raw: string, apps: Summary[], legacy: boolean) {
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (!Array.isArray(parsed.apps)) {
+    // Old display-only snapshots have no raw rows. Never use this path
+    // for a source-bound catalog with actual package entries.
+    return (legacy || !apps.length) && !Object.keys(parsed).length;
+  }
+  const key = (row: Summary) => JSON.stringify([row.id, row.platform, row.version]);
+  const rows = new Map<string, Summary | null>();
+  for (const row of parsed.apps) {
+    const id = key(row);
+    rows.set(id, rows.has(id) ? null : row);
+  }
+  return apps.every(item => {
+    const row = rows.get(key(item));
+    return row && item.kind === row.kind && item.installerKind === row.installerKind &&
+      item.sha256.toLowerCase() === row.sha256.toLowerCase() && item.sizeBytes === row.sizeBytes &&
+      item.appVersion === row.appVersion && item.packageVersion === row.packageVersion &&
+      item.packageFormat === row.packageFormat && (item.systemProductId ?? null) === (row.systemProductId ?? null) &&
+      item.sources.length === row.sources.length && item.sources.every((source, i) => {
+        const declared = row.sources[i];
+        return source.url === declared.url && source.kind === declared.kind &&
+          source.priority === (declared.priority ?? 0) && (source.regionHint ?? null) === (declared.regionHint ?? null);
+      });
+  });
 }
 
 type CatalogCache = { sourceId?: unknown; manifest?: unknown; sourceKey?: unknown; checkedAt?: unknown; others?: CatalogCache[] };
@@ -444,7 +480,8 @@ export function loadCachedCatalogManifest(expectedSourceId?: string | null, sour
       typeof manifest.manifestSource !== "string" ||
       typeof manifest.manifestSha256 !== "string" || !SHA256_RE.test(manifest.manifestSha256) ||
       typeof manifest.rawCatalog !== "string" ||
-      !Array.isArray(manifest.apps) || !manifest.apps.every(validCachedEntry)
+      !Array.isArray(manifest.apps) || !manifest.apps.every(validCachedEntry) ||
+      !matchesCachedRows(manifest.rawCatalog, manifest.apps, !parsed.sourceKey)
     ) {
       return null;
     }

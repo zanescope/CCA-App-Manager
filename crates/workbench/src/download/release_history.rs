@@ -97,12 +97,20 @@ fn project<'a>(
     entries: &'a [CatalogAppEntry],
     catalog: Option<&'a installer::VerifiedCatalog>,
 ) -> Vec<&'a CatalogAppEntry> {
+    // A download must resolve exactly one catalog row before source or
+    // digest selection. Exclude collisions before they consume a history
+    // slot, without rejecting unrelated platforms or the pinned runtime.
+    let key = |row: &'a CatalogAppEntry| (&row.id, &row.platform, &row.version);
+    let mut keys = std::collections::BTreeMap::new();
+    for entry in entries {
+        *keys.entry(key(entry)).or_insert(0_usize) += 1;
+    }
     let mut projected = Vec::new();
     let mut by_track = std::collections::BTreeMap::<_, Vec<&CatalogAppEntry>>::new();
     for entry in entries {
         if !desktop(entry) {
             projected.push(entry);
-        } else if installer::is_stable_version(&entry.version) {
+        } else if keys[&key(entry)] == 1 && installer::is_stable_version(&entry.version) {
             by_track
                 .entry((&entry.id, &entry.platform))
                 .or_default()
@@ -353,6 +361,40 @@ mod tests {
             published_at: "2026-12-23".into(),
             apps: apps.to_vec(),
             allowed_redirect_hosts: vec![],
+        }
+    }
+
+    #[test]
+    fn ambiguous_download_keys_do_not_take_a_slot_or_affect_other_platforms() {
+        let original = catalog().apps[0].clone();
+        let entries = ["3.0", "3.0", "2.9", "2.8", "2.7", "2.6", "2.5"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, version)| CatalogAppEntry {
+                version: version.into(),
+                sha256: format!("{idx:064x}"),
+                ..original.clone()
+            })
+            .chain([CatalogAppEntry {
+                version: "3.0".into(),
+                platform: "windows-arm64".into(),
+                ..original.clone()
+            }])
+            .collect::<Vec<_>>();
+        assert!(super::super::select_catalog_entry(
+            &entries,
+            &original.id,
+            "3.0",
+            &original.platform
+        )
+        .is_err());
+        let visible = window(&entries);
+        assert_eq!(visible.len(), 6);
+        for row in visible {
+            let resolved =
+                super::super::select_catalog_entry(&entries, &row.id, &row.version, &row.platform)
+                    .unwrap();
+            assert_eq!(row, &resolved);
         }
     }
 
