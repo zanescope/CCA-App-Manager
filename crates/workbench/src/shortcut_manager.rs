@@ -473,34 +473,103 @@ mod win_lnk {
     // ShellLink's in-process handlers must not race apartment teardown on
     // another worker. Serialize from before CoInitializeEx until *after*
     // the interfaces are released and CoUninitialize has returned.
-    static SHELL_LINK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // One FIFO, including the current owner. A busy caller must not jump
+    // ahead of an existing waiter by immediately taking the next COM turn.
+    struct ShellLinkQueue {
+        order: std::sync::Mutex<std::collections::VecDeque<std::thread::ThreadId>>,
+        changed: std::sync::Condvar,
+    }
+
+    impl ShellLinkQueue {
+        const fn new() -> Self {
+            Self {
+                order: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        fn enter(&self, limit: std::time::Duration) -> Option<ShellLinkTurn<'_>> {
+            let id = std::thread::current().id();
+            let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+            if order.contains(&id) {
+                return None;
+            }
+            order.push_back(id);
+            let (mut order, _) = self
+                .changed
+                .wait_timeout_while(order, limit, |queue| queue.front() != Some(&id))
+                .unwrap_or_else(|e| e.into_inner());
+            if order.front() != Some(&id) {
+                order.retain(|w| *w != id);
+                return None;
+            }
+            Some(ShellLinkTurn(self, std::marker::PhantomData))
+        }
+    }
+
+    // Like MutexGuard, this token cannot move to another apartment.
+    struct ShellLinkTurn<'a>(
+        &'a ShellLinkQueue,
+        std::marker::PhantomData<std::rc::Rc<()>>,
+    );
+
+    impl Drop for ShellLinkTurn<'_> {
+        fn drop(&mut self) {
+            let mut order = self.0.order.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert_eq!(order.front(), Some(&std::thread::current().id()));
+            order.pop_front();
+            self.0.changed.notify_all();
+        }
+    }
+
+    static SHELL_LINK: ShellLinkQueue = ShellLinkQueue::new();
+
+    #[test]
+    fn shell_link_queue_preserves_order_and_removes_timed_out_waiters() {
+        use std::time::{Duration, Instant};
+        let queue = ShellLinkQueue::new();
+        let hold = queue.enter(Duration::ZERO).unwrap();
+        assert!(queue.enter(Duration::ZERO).is_none());
+        let completed = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let completed = &completed;
+            for n in 0..3 {
+                scope.spawn(move || {
+                    let _turn = queue.enter(Duration::from_secs(10)).unwrap();
+                    completed.lock().unwrap().push(n);
+                });
+                let start = Instant::now();
+                while queue.order.lock().unwrap().len() != n + 2 {
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::yield_now();
+                }
+            }
+            scope
+                .spawn(move || assert!(queue.enter(Duration::ZERO).is_none()))
+                .join()
+                .unwrap();
+            assert_eq!(queue.order.lock().unwrap().len(), 4);
+            drop(hold);
+        });
+        assert_eq!(*completed.lock().unwrap(), [0, 1, 2]);
+        assert!(queue.enter(Duration::ZERO).is_some());
+    }
 
     struct ComGuard {
         initialized: bool,
-        _serial: std::sync::MutexGuard<'static, ()>,
+        _serial: ShellLinkTurn<'static>,
     }
     impl ComGuard {
         fn init() -> Result<Self, WorkbenchError> {
-            use std::sync::TryLockError;
-            use std::time::{Duration, Instant};
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut delay = Duration::from_millis(1);
-            let serial = loop {
-                match SHELL_LINK.try_lock() {
-                    Ok(lock) => break lock,
-                    Err(TryLockError::Poisoned(err)) => break err.into_inner(),
-                    Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                        std::thread::sleep(delay);
-                        delay = (delay * 2).min(Duration::from_millis(25));
-                    }
-                    Err(TryLockError::WouldBlock) => {
-                        return Err(WorkbenchError::new(
-                            crate::ErrorCode::OperationBusy,
-                            "Windows 正在处理快捷方式，请稍后重试。",
-                        ));
-                    }
-                }
-            };
+            let serial = SHELL_LINK
+                .enter(std::time::Duration::from_secs(10))
+                .ok_or_else(|| {
+                    WorkbenchError::new(
+                        crate::ErrorCode::OperationBusy,
+                        "Windows 正在处理快捷方式，请稍后重试。",
+                    )
+                })?;
             // SAFETY: Standard per-thread STA COM initialization for IShellLinkW.
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_ok() {
