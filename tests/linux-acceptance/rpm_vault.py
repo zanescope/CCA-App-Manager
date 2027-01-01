@@ -44,8 +44,18 @@ def run(control, locked_fixture, *, in_place):
 
     def click(label):
         wait(lambda: enabled(label), f"Missing enabled control: {label}")
+        if label in ("Cancel", "Unlock") and not locked_fixture.session.name_has_owner(
+                "org.gnome.keyring.SystemPrompter"):
+            raise RuntimeError("Expected the private GNOME prompt")
         if not control(label).DoAction(0, dbus_interface="org.a11y.atspi.Action", timeout=3):
             raise RuntimeError(f"Could not activate {label}")
+
+        if label in ("Cancel", "Unlock"):
+            # GCR tears down its GTK tree asynchronously. Wait for the
+            # private prompt service to release its name before scanning
+            # accessibility nodes again. The keyring itself stays alive.
+            wait(lambda: not locked_fixture.session.name_has_owner(
+                "org.gnome.keyring.SystemPrompter"), "Test prompt did not exit")
 
     click("高级工具")
     click("日志与隐私")
