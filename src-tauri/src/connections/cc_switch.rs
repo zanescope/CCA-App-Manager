@@ -9,6 +9,11 @@ use workbench::{IpcError, WorkbenchError};
 #[path = "cc_switch_windows.rs"]
 mod windows;
 
+#[cfg(windows)]
+pub(super) fn release_registration(flavor: &crate::flavor::BuildFlavor) -> io::Result<()> {
+    windows::release(flavor)
+}
+
 impl ConnectionIpcState {
     pub(crate) fn cc_switch_is_default(&self) -> Option<bool> {
         #[cfg(windows)]
@@ -18,6 +23,8 @@ impl ConnectionIpcState {
     }
 
     pub(crate) fn open_cc_switch_defaults(&self) -> Result<(), IpcError> {
+        // A late Settings request must not re-register a revoked candidate.
+        let _queue = self.tickets.lock();
         if !self.cc_switch_enabled() {
             return open_defaults_after_opt_out(
                 self.cc_switch_is_default(),
@@ -60,6 +67,14 @@ impl ConnectionIpcState {
                 .is_some_and(|p| p.draft.from_cc_switch)
         {
             queue.clear_pending();
+        }
+        #[cfg(windows)]
+        if !enabled {
+            release_registration(&self.flavor).map_err(|_| {
+                WorkbenchError::precondition(
+                    "导入已关闭，但未能清理当前工作台的 Windows 候选注册。",
+                )
+            })?;
         }
         Ok(())
     }

@@ -329,6 +329,17 @@ pub fn configure_with_connections<R: tauri::Runtime>(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from(
+        "--cca-withdraw-import-registration",
+    )]) {
+        // Uninstall runs before the executable is removed. Do not start the
+        // workbench, load the user's settings or enter the protocol inbox.
+        if connections::release_import_registration().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(exit_code) = cli_helpers::maybe_run_cli_helper(std::env::args_os().skip(1)) {
         if exit_code != 0 {
             std::process::exit(exit_code);

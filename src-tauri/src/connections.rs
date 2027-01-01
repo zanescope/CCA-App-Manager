@@ -16,6 +16,11 @@ use zeroize::Zeroizing;
 
 use crate::flavor::BuildFlavor;
 mod cc_switch;
+
+#[cfg(windows)]
+pub(crate) fn release_import_registration() -> std::io::Result<()> {
+    cc_switch::release_registration(BuildFlavor::embedded())
+}
 pub mod connection_import;
 use connection_import::{ImportApiKey, ImportDraft, PendingConnectionImport};
 

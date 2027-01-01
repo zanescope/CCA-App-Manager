@@ -25,6 +25,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
   const { pending, run } = useBusyAction("connections:ccSwitchImport");
   const [preference, setPreference] = useState<ImportPreference>("loading");
   const enabled = preference === "on";
+  const revoked = preference === "revoked";
   const ready = preference !== "loading" && preference !== "unavailable";
   const [isDefault, setIsDefault] = useState<boolean | null | "checking" | "unknown">("checking");
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +65,7 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
       request++;
       window.removeEventListener("focus", refreshDefault);
     };
-  }, []);
+  }, [revoked]);
 
   async function chooseDefault() {
     clearLink();
@@ -85,6 +86,12 @@ export function CcSwitchImportDialog({ client, onImported, trigger, onClose }: {
       setPreference(enabled ? "revoked" : "on");
       if (enabled) window.dispatchEvent(new Event(ccSwitchImportDisabled));
     } catch {
+      if (enabled && await getCcSwitchImportEnabled().catch(() => null) === false) {
+        setPreference("revoked");
+        window.dispatchEvent(new Event(ccSwitchImportDisabled));
+        setError("已关闭导入，但未能清理工作台的候选注册。请核对 Windows 默认应用。");
+        return;
+      }
       setError("未能保存 CC Switch 导入设置，请重试。");
     }
   }

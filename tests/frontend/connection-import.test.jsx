@@ -2047,3 +2047,19 @@ test("retrying Claude official preview clears only that request's failure and st
   expect(ipc.confirmConnectionSwitch).not.toHaveBeenCalled();
   expect(external()).toBeNull();
 });
+
+test("revoking rechecks the effective handler even when Settings never takes focus", async () => {
+  let active = true;
+  ipc.getCcSwitchImportEnabled.mockResolvedValue(true);
+  ipc.setCcSwitchImportEnabled.mockImplementation(async value => { active = value; });
+  ipc.getCcSwitchDefaultStatus.mockImplementation(async () => active);
+  ipc.getBuildFlavor.mockResolvedValue({ allowCustomEndpoints: true, allowedEndpointHosts: [], presets: [] });
+  await render();
+  await click("Codex");
+  await openImportTool("CC Switch 配置导入");
+  expect(element.querySelector('[role="dialog"]').textContent).toContain("已接管");
+  await click("撤销接管");
+  expect(element.querySelector('[role="dialog"]').textContent).toContain("未接管");
+  expect(button("打开 Windows 设置")).toBeUndefined();
+  expect(ipc.openCcSwitchDefaultApps).not.toHaveBeenCalled();
+});

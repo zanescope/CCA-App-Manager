@@ -380,6 +380,14 @@
         </InstallExecuteSequence>
         {{/if}}
 
+        <!-- Only withdraw this installed copy's per-user CC Switch candidate. -->
+        <CustomAction Id="WithdrawImportRegistration" FileKey="Path"
+                      ExeCommand="--cca-withdraw-import-registration"
+                      Execute="immediate" Return="ignore" />
+        <InstallExecuteSequence>
+          <Custom Action="WithdrawImportRegistration" Before="RemoveFiles">Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+        </InstallExecuteSequence>
+
         <InstallExecuteSequence>
           <Custom Action="LaunchApplication" After="InstallFinalize">AUTOLAUNCHAPP AND NOT Installed</Custom>
         </InstallExecuteSequence>

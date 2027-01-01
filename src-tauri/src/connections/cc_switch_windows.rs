@@ -16,6 +16,7 @@ use winreg::{
 
 const REGISTERED_APPS: &str = r"Software\RegisteredApplications";
 const SCHEME: &str = "ccswitch";
+const DECLARED_BY: &str = "CCA-App-Manager.DeclaredBy";
 
 fn program_id(flavor: &BuildFlavor) -> String {
     let digest = workbench::flavor_state_id(&flavor.flavor_id);
@@ -28,7 +29,7 @@ fn capabilities_path(id: &str) -> String {
 
 // Windows lists known link types in Settings. On a machine without CC Switch,
 // declare the missing type only, with no shell verb or default application.
-fn ensure_link_type(user: &RegKey) -> io::Result<()> {
+fn ensure_link_type(user: &RegKey, id: &str) -> io::Result<()> {
     match RegKey::predef(HKEY_CLASSES_ROOT).open_subkey(SCHEME) {
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -38,6 +39,7 @@ fn ensure_link_type(user: &RegKey) -> io::Result<()> {
     if let REG_CREATED_NEW_KEY = disposition {
         key.set_value("", &"URL:CC Switch")?;
         key.set_value("URL Protocol", &"")?;
+        key.set_value(DECLARED_BY, &id)?;
     }
     Ok(())
 }
@@ -116,6 +118,132 @@ fn register_candidate(
     ))
 }
 
+// Match the registration actually emitted for this executable. A second
+// copy of the same edition can have taken ownership since we installed.
+fn owned_registration(
+    flavor: &BuildFlavor,
+    exe: &Path,
+    mut read: impl FnMut(&str, &str) -> io::Result<Option<String>>,
+) -> io::Result<Vec<(String, String, String)>> {
+    let id = program_id(flavor);
+    let cmd = format!(r"Software\Classes\{id}\shell\open\command");
+    let mut matched = Vec::new();
+    let mut owns_command = false;
+    register_candidate(flavor, exe, |key, field, expected| {
+        if read(key, field)?.as_deref() == Some(expected) {
+            if key == cmd {
+                owns_command = true;
+            }
+            matched.push((key.to_string(), field.to_string(), expected.to_string()));
+        }
+        Ok(())
+    })?;
+    if !owns_command {
+        matched.clear();
+    }
+    Ok(matched)
+}
+
+fn existing(user: &RegKey, path: &str, field: &str) -> io::Result<Option<String>> {
+    match user
+        .open_subkey(path)
+        .and_then(|key| key.get_raw_value(field))
+    {
+        Ok(raw) if raw.vtype == winreg::enums::REG_SZ => {
+            use winreg::types::FromRegValue;
+            String::from_reg_value(&raw).map(Some)
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Never delete a tree. Keys and values we don't recognize must survive.
+fn prune_empty(user: &RegKey, path: &str) -> io::Result<()> {
+    match user.open_subkey(path) {
+        Ok(key) => {
+            let info = key.query_info()?;
+            if info.sub_keys == 0 && info.values == 0 {
+                user.delete_subkey(path)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn withdraw(user: &RegKey, flavor: &BuildFlavor, exe: &Path) -> io::Result<()> {
+    use winreg::enums::{KEY_READ, KEY_SET_VALUE};
+    let id = program_id(flavor);
+    let class = format!(r"Software\Classes\{id}");
+    let caps = capabilities_path(&id);
+    let mut plan = owned_registration(flavor, exe, |key, name| existing(user, key, name))?;
+    if plan.is_empty() {
+        return Ok(());
+    }
+    // Remove the command last so an interrupted cleanup can still be retried.
+    let cmd = format!(r"{class}\shell\open\command");
+    plan.sort_by_key(|(path, _, _)| path == &cmd);
+    let shell = format!(r"{class}\shell");
+    let open = format!(r"{shell}\open");
+    let mut keys = vec![
+        class,
+        caps,
+        shell,
+        open,
+        format!(r"Software\CCA-App-Manager\{id}"),
+    ];
+    for (path, name, expected) in plan {
+        let key = user.open_subkey_with_flags(&path, KEY_READ | KEY_SET_VALUE)?;
+        if existing(user, &path, &name)?.as_deref() == Some(expected.as_str()) {
+            key.delete_value(&name)?;
+        }
+        if path != REGISTERED_APPS {
+            keys.push(path);
+        }
+    }
+    keys.sort_by_cached_key(|key| std::cmp::Reverse(key.len()));
+    keys.dedup();
+    for key in keys {
+        prune_empty(user, &key)?;
+    }
+    // Only an empty protocol declaration created by this edition is ours.
+    // A foreign shell verb, extra data, or any unmarked declaration wins.
+    let link = r"Software\Classes\ccswitch";
+    if existing(user, link, DECLARED_BY)?.as_deref() == Some(id.as_str()) {
+        let key = user.open_subkey_with_flags(link, KEY_READ | KEY_SET_VALUE)?;
+        let info = key.query_info()?;
+        if info.sub_keys == 0
+            && info.values == 3
+            && existing(user, link, "")?.as_deref() == Some("URL:CC Switch")
+            && existing(user, link, "URL Protocol")?.as_deref() == Some("")
+        {
+            key.delete_value("URL Protocol")?;
+            key.delete_value("")?;
+        }
+        key.delete_value(DECLARED_BY)?;
+        prune_empty(user, link)?;
+    }
+    Ok(())
+}
+
+pub(super) fn release(flavor: &BuildFlavor) -> io::Result<()> {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let result = withdraw(&user, flavor, &std::env::current_exe()?);
+    // SAFETY: this notification has no item payload.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    result
+}
+
 pub(super) fn choose_default(flavor: &BuildFlavor) -> io::Result<()> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let apps = user.create_subkey(REGISTERED_APPS)?.0;
@@ -128,7 +256,7 @@ pub(super) fn choose_default(flavor: &BuildFlavor) -> io::Result<()> {
     let settings = register_candidate(flavor, &std::env::current_exe()?, |key, name, value| {
         user.create_subkey(key)?.0.set_value(name, &value)
     })?;
-    ensure_link_type(&user)?;
+    ensure_link_type(&user, &id)?;
     // Retire only the obsolete alias belonging to this exact edition.
     if !name.eq_ignore_ascii_case(&id)
         && registered_path(&apps, &id)?.is_some_and(|path| path.eq_ignore_ascii_case(&caps))
@@ -213,5 +341,49 @@ mod tests {
         let mut other = flavor.clone();
         other.flavor_id.push_str("-other");
         assert_ne!(id, program_id(&other));
+    }
+
+    #[test]
+    fn withdrawal_uses_only_exact_edition_values_and_executable() {
+        use std::collections::BTreeMap;
+        let flavor = BuildFlavor::embedded();
+        let exe = Path::new(r"C:\Program Files\QA\cca-app-manager.exe");
+        let mut values = BTreeMap::new();
+        register_candidate(flavor, exe, |path, key, value| {
+            values.insert((path.to_owned(), key.to_owned()), value.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        let id = program_id(flavor);
+        let command = (
+            format!(r"Software\Classes\{id}\shell\open\command"),
+            String::new(),
+        );
+        let scan = |exe: &Path, values: &BTreeMap<(String, String), String>| {
+            owned_registration(flavor, exe, |path, key| {
+                Ok(values.get(&(path.to_owned(), key.to_owned())).cloned())
+            })
+            .unwrap()
+        };
+        assert_eq!(scan(exe, &values).len(), values.len());
+        assert!(scan(Path::new(r"D:\Other\cca-app-manager.exe"), &values).is_empty());
+        let foreign = (
+            r"Software\Classes\ccswitch\shell\open\command".to_owned(),
+            String::new(),
+        );
+        values.insert(foreign.clone(), "cc-switch.exe".into());
+        let name = (
+            REGISTERED_APPS.to_owned(),
+            flavor.branding.app_name.trim().to_owned(),
+        );
+        values.insert(name.clone(), "another registration".into());
+        let plan = scan(exe, &values);
+        for (key, field, _) in &plan {
+            assert_ne!((key, field), (&foreign.0, &foreign.1));
+            assert_ne!((key, field), (&name.0, &name.1));
+        }
+        assert!(plan.iter().any(|(p, _, _)| p == &command.0));
+        values.insert(command, "another owner".into());
+        assert!(scan(exe, &values).is_empty());
     }
 }

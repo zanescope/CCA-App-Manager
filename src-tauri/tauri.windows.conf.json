@@ -1,6 +1,9 @@
 {
   "bundle": {
     "windows": {
+      "nsis": {
+        "installerHooks": "windows/import-cleanup.nsh"
+      },
       "wix": {
         "template": "windows/main.wxs"
       }
