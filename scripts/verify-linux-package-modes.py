@@ -5,10 +5,49 @@ from configparser import ConfigParser
 import gzip
 import lzma
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
 import tarfile
+
+
+def check_bundle_type(package, payload):
+    expected = {".deb": b"DEB", ".rpm": b"RPM", ".AppImage": b"APP"}[package.suffix]
+    prefix = b"__TAURI_BUNDLE_TYPE_VAR_"
+    if payload.count(prefix) != 1 or prefix + expected not in payload:
+        raise SystemExit(f"{package}: wrong or missing Linux bundle type, expected {expected.decode()}")
+
+
+def check_webkit(package, modes, content):
+    """Check the directory actually used by linuxdeploy's relocated library."""
+    library = "usr/lib/libwebkit2gtk-4.1.so.0"
+    if not modes.get(library, "").startswith("-"):
+        raise SystemExit(f"{package}: missing {library}")
+    data = content(library)
+
+    def abi(blob):
+        if len(blob) < 52 or not blob.startswith(b"\x7fELF") or blob[4] not in (1, 2) or blob[5] != 1:
+            raise SystemExit(f"{package}: invalid WebKit ELF")
+        return blob[4], blob[18:20]
+
+    expected = abi(data)
+    # Tauri uses lib/<multiarch>, lib64, lib or libexec. The deploy plugin
+    # changes the /usr prefix to ././ without changing the string length.
+    paths = set(re.findall(rb"\./\.//(lib(?:64|exec|/[a-zA-Z0-9_-]+)?/webkit2gtk-4\.1)\x00", data))
+    if len(paths) != 1:
+        raise SystemExit(f"{package}: cannot identify relocated WebKit helper directory")
+    root = "usr/" + paths.pop().decode() + "/"
+    for file in ("WebKitNetworkProcess", "WebKitWebProcess",
+                 "injected-bundle/libwebkit2gtkinjectedbundle.so", "WebKitGPUProcess"):
+        path = root + file
+        if file == "WebKitGPUProcess" and path not in modes:
+            continue
+        allowed = ("-rwxr-xr-x",) if file.endswith("Process") else ("-rw-r--r--", "-rwxr-xr-x")
+        if modes.get(path) not in allowed:
+            raise SystemExit(f"{package}: missing or unsafe WebKit helper {path}")
+        if abi(content(path)) != expected:
+            raise SystemExit(f"{package}: WebKit ELF mismatch at {path}")
 
 
 def deb_modes(package, archive):
@@ -23,6 +62,8 @@ def deb_modes(package, archive):
                     continue
                 rel = entry.name.removeprefix("./").rstrip("/")
                 modes[rel] = (entry.isdir(), entry.mode)
+                if archive == "--fsys-tarfile" and entry.isfile() and rel == "usr/bin/cca-app-manager":
+                    check_bundle_type(package, stream.extractfile(entry).read())
                 if (
                     archive == "--fsys-tarfile"
                     and entry.isfile()
@@ -67,6 +108,8 @@ def rpm_desktop_contents(package, desktop_path):
     raw = rpm_cpio_payload(package)
     offset = 0
     target = desktop_path.lstrip("/")
+    desktop = None
+    checked_binary = False
     while offset + 110 <= len(raw):
         magic = raw[offset : offset + 6]
         if magic not in (b"070701", b"070702"):
@@ -82,9 +125,16 @@ def rpm_desktop_contents(package, desktop_path):
         data_end = data_start + filesize
         normalized = name.removeprefix("./").lstrip("/")
         if normalized == target:
-            return raw[data_start:data_end].decode("utf-8")
+            desktop = raw[data_start:data_end].decode("utf-8")
+        if normalized == "usr/bin/cca-app-manager":
+            check_bundle_type(package, raw[data_start:data_end])
+            checked_binary = True
         offset = (data_end + 3) & ~3
-    raise SystemExit(f"{package}: unable to extract desktop entry {desktop_path} from RPM payload")
+    if not checked_binary:
+        raise SystemExit(f"{package}: missing executable in RPM payload")
+    if desktop is None:
+        raise SystemExit(f"{package}: unable to extract desktop entry {desktop_path} from RPM payload")
+    return desktop
 
 
 def verify_desktop_entry(package, desktop_contents, with_portal):
@@ -158,9 +208,12 @@ def verify_appimage(package, with_portal):
         if mode != expected:
             raise SystemExit(f"{package}: {path} has mode {mode}, expected {expected}")
 
-    desktop_contents = subprocess.check_output(
-        [*squashfs, "-cat", str(package), desktops[0]], text=True
-    )
+    def content(path):
+        return subprocess.check_output([*squashfs, "-cat", str(package), path])
+
+    check_bundle_type(package, content("usr/bin/cca-app-manager"))
+    check_webkit(package, modes, content)
+    desktop_contents = content(desktops[0]).decode("utf-8")
     verify_desktop_entry(package, desktop_contents, with_portal)
     print(f"{package}: executable, desktop entry, icons, directory modes and protocol schemes verified")
 

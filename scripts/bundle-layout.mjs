@@ -18,7 +18,7 @@ function images(dir) {
   return found;
 }
 
-function requested(args, type) {
+export function requested(args, type) {
   const selection = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i].startsWith("--bundles=")) selection.push(args[i].slice(10));
@@ -29,14 +29,21 @@ function requested(args, type) {
   return selection.length === 0 || selection.flatMap(x => x.split(",")).includes(type);
 }
 
-export function prepareBundle(argv, env, platform) {
+export function bundleOptions(argv, env) {
   const args = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
   if (!["build","bundle"].includes(args[0]) ||
-      args.some(arg => ["--no-bundle","-d","--debug","-h","--help"].includes(arg))) return skip;
-  const pos = args.indexOf("--target");
+      args.some(arg => ["--no-bundle","-d","--debug","-h","--help"].includes(arg))) return undefined;
+  const pos = args.findIndex(arg => arg === "--target" || arg === "-t");
   const target = (pos >= 0 ? args[pos+1] : args.find(s => s.startsWith("--target="))?.slice(9))
     || env.CARGO_BUILD_TARGET || "";
-  if (target && !/^[a-zA-Z0-9_-]+$/.test(target)) return skip;
+  if (target && !/^[a-zA-Z0-9_-]+$/.test(target)) return undefined;
+  return {args, target};
+}
+
+export function prepareBundle(argv, env, platform) {
+  const options = bundleOptions(argv, env);
+  if (!options) return skip;
+  const {args, target} = options;
   const release = resolve(workspace, env.CARGO_TARGET_DIR || "target", target, "release");
   if (platform === "win32" && (!target || target.includes("-windows-"))) {
     env.CCA_WINDOWS_PACKAGE_DIR = release;
@@ -48,6 +55,9 @@ export function prepareBundle(argv, env, platform) {
     if (lstatSync(stale, {throwIfNoEntry:false})) {
       throw new Error("MSI 目录仍有 codex_sidebar_native.dll。请另存该旧构建产物，或改用新的 CARGO_TARGET_DIR 并重新构建。");
     }
+  }
+  if (platform === "linux" && (!target || target.includes("-linux-"))) {
+    env.CCA_LINUX_PACKAGE_DIR = release;
   }
   if (platform !== "linux" || !requested(args, "appimage") ||
       (target && !target.startsWith("x86_64-unknown-linux-")) ||

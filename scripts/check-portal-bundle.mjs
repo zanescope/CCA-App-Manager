@@ -49,3 +49,8 @@ if (process.platform === "win32" && process.env.CCA_WINDOWS_PACKAGE_DIR && !proc
   const count = verifyWindowsAssets(process.env.CCA_WINDOWS_PACKAGE_DIR);
   console.log("Verified %d embedded Windows assets", count);
 }
+
+if (process.platform === "linux" && process.env.CCA_LINUX_PACKAGE_DIR && !process.exitCode) {
+  const {verifyLinuxBundleInput} = await import("./appimage-webkit.mjs");
+  verifyLinuxBundleInput(process.env.CCA_LINUX_PACKAGE_DIR);
+}

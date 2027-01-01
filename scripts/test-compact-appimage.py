@@ -12,6 +12,51 @@ compact = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compact)
 
 
+spec = importlib.util.spec_from_file_location("verify", Path(__file__).with_name("verify-linux-package-modes.py"))
+verify = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verify)
+
+
+class LinuxPayloadTest(unittest.TestCase):
+    def test_wrong_missing_and_duplicate_bundle_types_are_rejected(self):
+        for suffix, marker in [(".deb", b"DEB"), (".rpm", b"RPM"), (".AppImage", b"APP")]:
+            package = Path("manager" + suffix)
+            prefix = b"__TAURI_BUNDLE_TYPE_VAR_"
+            verify.check_bundle_type(package, prefix + marker)
+            for bad in (b"", prefix + b"UNK", prefix + marker + prefix + marker,
+                        prefix + (b"DEB" if marker != b"DEB" else b"APP")):
+                with self.assertRaisesRegex(SystemExit, "bundle type"):
+                    verify.check_bundle_type(package, bad)
+
+    def test_missing_misplaced_non_executable_and_foreign_webkit_helpers_are_rejected(self):
+        package = Path("test.AppImage")
+        root = "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1"
+        path = root + "/WebKitNetworkProcess"
+        elf = bytearray(64)
+        elf[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<H", elf, 18, 62)
+        members = {root+"/"+f: "-rwxr-xr-x" for f in ("WebKitWebProcess", "WebKitNetworkProcess")}
+        members[root+"/injected-bundle/libwebkit2gtkinjectedbundle.so"] = "-rw-r--r--"
+        library = "usr/lib/libwebkit2gtk-4.1.so.0"
+        members[library] = "-rw-r--r--"
+        contents = {k:bytes(elf) for k in members}
+        contents[library] += b"././/lib/x86_64-linux-gnu/webkit2gtk-4.1\0"
+        verify.check_webkit(package, members, contents.__getitem__)
+        for key in members:
+            with self.assertRaises(SystemExit):
+                verify.check_webkit(package, {k:v for k,v in members.items() if k != key}, contents.__getitem__)
+        for mode in ("-rw-r--r--", "-rwxrwxrwx", "lrwxrwxrwx"):
+            with self.assertRaises(SystemExit):
+                verify.check_webkit(package, {**members, path:mode}, contents.__getitem__)
+        with self.assertRaises(SystemExit):
+            verify.check_webkit(package, {k.replace("lib/x86_64-linux-gnu", "lib64"):v for k,v in members.items()},
+                                contents.__getitem__)
+        struct.pack_into("<H", elf, 18, 183)
+        contents[path] = bytes(elf)
+        with self.assertRaises(SystemExit):
+            verify.check_webkit(package, members, contents.__getitem__)
+
+
 def image():
     # Minimal synthetic type 2 runtime with four metadata sections and a string table.
     data = bytearray(1080)

@@ -121,3 +121,54 @@ test("Windows bundle preflight detects stale, empty or mismatched compressed ass
   writeFileSync(join(dir,"assets/main.js"), "different");
   assert.throws(() => verifyWindowsAssets(dir,dir), /asset/);
 });
+
+test("Linux bundle preflight refuses an executable stamped by an interrupted bundle", async t => {
+  const { verifyLinuxBundleInput } = await import("./appimage-webkit.mjs");
+  const dir = lab(t);
+  const path = join(dir, "cca-app-manager");
+  for (const marker of ["APP", "RPM", "DEB", "UNK", "UNK__TAURI_BUNDLE_TYPE_VAR_APP", ""]) {
+    const buffer = Buffer.from(marker ? "__TAURI_BUNDLE_TYPE_VAR_" + marker : "missing");
+    writeFileSync(path, buffer);
+    if (marker === "UNK") verifyLinuxBundleInput(dir);
+    else assert.throws(() => verifyLinuxBundleInput(dir), /bundle type/);
+    assert.deepEqual(readFileSync(path), buffer);
+  }
+  const env = {CARGO_TARGET_DIR: dir};
+  prepareBundle(["bundle", "-t", "x86_64-unknown-linux-gnu", "-b", "deb,rpm"], env, "linux");
+  assert.equal(env.CCA_LINUX_PACKAGE_DIR, join(dir, "x86_64-unknown-linux-gnu", "release"));
+});
+
+test("Tauri Linux packaging adds a complete sysroot WebKit family before signing and preserves portal flags", async t => {
+  const { withWebKitHelpers } = await import("./appimage-webkit.mjs");
+  const dir = lab(t);
+  const env = {PKG_CONFIG_SYSROOT_DIR: dir, TAURI_SIGNING_PRIVATE_KEY: "test"};
+  const args = ["build", "--config", "src-tauri/tauri.portal.conf.json", "--bundles=deb,appimage", "--", "--locked"];
+  const parent = "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1";
+  const folder = join(dir, parent);
+  const web = "WebKitWebProcess", net = "WebKitNetworkProcess", gpu = "WebKitGPUProcess";
+  const injected = "injected-bundle/libwebkit2gtkinjectedbundle.so";
+  mkdirSync(join(folder, "injected-bundle"), {recursive:true});
+  const elf = Buffer.alloc(64);
+  elf.set([127,69,76,70,2,1,1]);
+  elf.writeUInt16LE(62,18);
+  const link = join(folder,"..","libwebkit2gtk-4.1.so.0");
+  writeFileSync(link, elf);
+  for (const file of [web, injected]) writeFileSync(join(folder, file), elf, {mode:0o755});
+  assert.throws(() => withWebKitHelpers(args,env,"linux","x64",join(dir,"host")), /WebKitNetworkProcess/);
+  for (const file of [net,gpu]) writeFileSync(join(folder,file), elf, {mode:0o755});
+  const result = withWebKitHelpers(args,env,"linux","x64",join(dir,"host"));
+  assert.deepEqual(result.slice(0,4), args.slice(0,4));
+  assert.equal(result[4],"--config");
+  assert.deepEqual(result.slice(6),["--","--locked"]);
+  const files = JSON.parse(result[5]).bundle.linux.appimage.files;
+  assert.deepEqual(Object.keys(files).sort(), [web,net,injected,gpu].map(f => parent+"/"+f).sort());
+  for (const [key, path] of Object.entries(files)) assert.equal(path,join(dir,key));
+  for (const other of [["dev"], ["build","--no-bundle"], ["bundle","-b","deb,rpm"], ["build","-t","aarch64-apple-darwin"]]) {
+    assert.deepEqual(withWebKitHelpers(other,env,"linux","x64",join(dir,"host")),other);
+  }
+  assert.deepEqual(withWebKitHelpers(args,env,"darwin","x64",join(dir,"host")),args);
+  const wrong = Buffer.from(elf);
+  wrong.writeUInt16LE(183,18);
+  writeFileSync(join(folder,net),wrong);
+  assert.throws(() => withWebKitHelpers(args,env,"linux","x64",join(dir,"host")),/ELF/);
+});
