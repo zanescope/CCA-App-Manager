@@ -2,6 +2,10 @@
 
 ## 最新复核
 
+2027-01-02。基线 `ffa0667`，修复提交 `ce17ba1`。[Windows 接管、卸载和 GNOME 时序复验](windows-keyring-ffa0667.md)在 `149793d` 完成合流，覆盖显式选择、同配置副本隔离、不同配置共存、带接管覆盖和卸载、快捷方式中断恢复及密钥环服务换主。Windows 和 Ubuntu WSL 双配置各 9/9。[验收证据](windows-keyring-ffa0667.json)含四组 Windows 实装和两组 Fedora 安装记录。
+
+## 上轮 Windows 安装与密钥环复核
+
 2027-01-01。基线 `3503ae3`，修复提交 `9ecf317`。[Windows 实装与 Linux 密钥环复验](windows-keyring-3503ae3.md)覆盖双配置 x64 NSIS 和 MSI、Fedora 安装与卸载、原地解锁及并发时序。Windows 和 Ubuntu WSL 双配置各 9/9。见[本轮证据](windows-keyring-3503ae3.json)。Windows ARM64 和 Mac 仍需另行实测。
 
 ## 上轮 Fedora 实装复核

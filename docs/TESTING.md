@@ -190,7 +190,7 @@ done <"$track.paths"
 
 `vault-in-place` 保持原管理器和 GNOME 密钥环进程不变，先取消提示，再向同一测试集合的系统提示输入当次合成值。探针只允许隔离环境中 GCR 提示程序的唯一可见且启用的输入控件。隐藏确认控件也可能响应输入，不能用输入长度判定解锁。须检查原服务中的集合已解锁、提示已关闭且没有本地回退。
 
-在 Linux 检出目录执行 `python3 tests/linux-acceptance/check-bus-fallback.py`，区分没有提供者与服务激活出错。执行 `python3 scripts/check-linux-desktop.py <AppImage 路径>`，使用测试会话验证四槽并发读写及回收。此次 Windows 实装和 GNOME 时序分析见[联合验收](acceptance/windows-keyring-3503ae3.md)。
+在 Linux 检出目录执行 `python3 tests/linux-acceptance/check-bus-fallback.py`，区分没有提供者与服务激活出错。执行 `python3 scripts/check-linux-desktop.py <AppImage 路径>`，使用测试会话验证四槽并发读写及回收。另用安装了 python3-dbus 和 python3-gi 的解释器执行 `python3 -B tests/linux-acceptance/check-service-order.py`，验证属性调用的接口、调用方一致性、拒绝和服务换主。见[接管与时序复验](acceptance/windows-keyring-ffa0667.md)及[首次故障分析](acceptance/windows-keyring-3503ae3.md)。
 
 
 ## 跨平台打包与可信发布流水线

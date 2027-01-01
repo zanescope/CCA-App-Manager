@@ -2,19 +2,21 @@
 
 ## 当前验收入口
 
-2027-01-01，候选分支为 `origin/codex/review-0.1.0-7139`。基线 `3503ae3`，本轮 [Windows 安装、CC Switch 接管与 Linux 密钥环复验](windows-keyring-3503ae3.md)的代码提交为 `9ecf317`。本轮修改 Windows 候选注册、卸载和快捷方式、Linux 系统凭据库以及共用的导入提示，未改变 Mac 钥匙串实现、打包参数、版本或签名。请记录实际检出的完整提交号并保留原有工作区和实机记录。
+2027-01-02，候选分支为 `origin/codex/review-0.1.0-7139`。从 `ffa0667` 更新至 `ce17ba1`，并在 `149793d` 合入目录改动，见[显式接管、共存和密钥环复验](windows-keyring-ffa0667.md)。已包含[前轮安装验收](windows-keyring-3503ae3.md)的 `9ecf317`。请记录完整提交号并保留原有工作区和实机记录。
+
+本轮新增共用界面回归。请在隔离测试用户下，用两套配置分别打开 CC Switch 配置导入，核对开启、手动粘贴合成链接、取消和撤销。Mac 不应显示 Windows 的副本冲突或跳转默认应用操作。确认撤销后待确认导入失效，重启后偏好保持。复核原有钥匙串授权及取消路径。Windows 清理和 Linux 服务握手均有平台限定，未改动 Mac 钥匙串和打包参数。未在本机启动原厂 Claude.app。
 
 ```sh
 git fetch --no-tags origin refs/heads/codex/review-0.1.0-7139
 git worktree add --detach ../CCA-App-Manager-macos-0.1.0 FETCH_HEAD
 cd ../CCA-App-Manager-macos-0.1.0
 git rev-parse HEAD
-git merge-base --is-ancestor 9ecf317 HEAD
+git merge-base --is-ancestor 149793d HEAD
 ```
 
-**本轮要新增两组 Mac 安装包实测。** Apple Silicon 和 Intel 分别按默认与实际定制配置生成本机 DMG。先核对 `9ecf317` 已合入，再记录芯片、签名与公证状态、DMG 文件字节数和 SHA-256、挂载后应用大小、入口页与门户页加载、首次启动和卸载。只与同配置、同架构和同签名状态的历史结果比较。若缺少基线，先记录本次绝对值。新 WiX 模板仅用于 Windows，AppImage 压缩仅用于 Linux，Mac 不使用这两条路径。Windows ARM64 的历史安装包存在入口页损坏，请勿再用上轮包作为参考件。
+**本轮要新增两组 Mac 安装包实测。** Apple Silicon 和 Intel 分别按默认与实际定制配置生成本机 DMG。先核对 `149793d` 已合入，再记录芯片、签名与公证状态、DMG 文件字节数和 SHA-256、挂载后应用大小、入口页与门户页加载、首次启动和卸载。只与同配置、同架构和同签名状态的历史结果比较。若缺少基线，先记录本次绝对值。新 WiX 模板仅用于 Windows，AppImage 压缩仅用于 Linux，Mac 不使用这两条路径。Windows ARM64 的历史安装包存在入口页损坏，请勿再用上轮包作为参考件。
 
-[本轮门禁](windows-keyring-3503ae3.md#门禁结果)在 Windows 和 Ubuntu WSL 双配置通过。macOS ARM64 和 Intel 的交叉结果见[上轮记录](fedora-rpm-2eaad10.md#门禁结果)。Fedora 的 DNF、GIO、Wayland、X11、Secret Service 实测单列，不折算为 Mac 实机通过。本轮没有在 Mac 上执行命令。请用项目入口验证默认和实际定制配置，额外核对打包时没有执行 Linux 的 WebKit 子进程检查或修改 DMG。检查 WKWebView 实际显示的三端入口，不能只记录挂载成功。上轮 [Windows 实包双轨回放](dual-replay-review-43784c4.md#双轨实包结果)在 `797cbdb` 完成，`f6f3f61` 补充 Codex 独立测试。两轨各通过 45/45 组，见[逐组对照](dual-replay-797cbdb.json)。本轮未重跑该矩阵。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。
+[本轮门禁](windows-keyring-ffa0667.md#门禁结果)在 Windows 和 Ubuntu WSL 双配置通过。macOS ARM64 和 Intel 的交叉结果见[上轮记录](fedora-rpm-2eaad10.md#门禁结果)。Fedora 的 DNF、GIO、Wayland、X11、Secret Service 实测单列，不折算为 Mac 实机通过。本轮没有在 Mac 上执行命令。请用项目入口验证默认和实际定制配置，额外核对打包时没有执行 Linux 的 WebKit 子进程检查或修改 DMG。检查 WKWebView 实际显示的三端入口，不能只记录挂载成功。上轮 [Windows 实包双轨回放](dual-replay-review-43784c4.md#双轨实包结果)在 `797cbdb` 完成，`f6f3f61` 补充 Codex 独立测试。两轨各通过 45/45 组，见[逐组对照](dual-replay-797cbdb.json)。本轮未重跑该矩阵。请先按[本轮版本核对](#本轮-010-核对)处理独立测试环境和样本。
 
 [正式双轨命令](../TESTING.md#windows-实包双轨回放)已接入仓库，仅用于 Windows 样本。Mac 不需要旧补丁。常规测试会核对嵌入的桌面配置，执行 Mac 门禁时请勿设置 `CCA_REPLAY_INPUT`、`CCA_REPLAY_TRACK`、`CCA_REPLAY_CLIENT` 或 `CCA_REPLAY_RUN_ID`。默认与定制构建分别使用独立会话，记录完整提交号、芯片架构、应用版本、语言和配置类型。
 

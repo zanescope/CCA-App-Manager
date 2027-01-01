@@ -1,0 +1,889 @@
+{
+  "baseline": "ffa0667c917be73eb3bffdbd5b71df34fb03b8fb",
+  "code": "ce17ba1718449a83f95296fc354610bce6649603",
+  "artifacts": {
+    "x64-default-nsis": {
+      "file": "CCA-App-Manager_0.1.0_x64-setup.exe",
+      "bytes": 9542518,
+      "installerSha256": "ad032458dd542862a98ba4e27d65c29c88dcc7163b5f78924d1dcb5ce8c2db9d",
+      "payloadSha256": "45547070484adde47743b5075c5a050120f107f992c5f2b32374d21c2c2ec8c8",
+      "format": "nsis",
+      "mode": "default",
+      "machine": "x64"
+    },
+    "x64-default-msi": {
+      "file": "CCA-App-Manager_0.1.0_x64_en-US.msi",
+      "bytes": 10539008,
+      "installerSha256": "c8d7a5c85c1b5905231dc0f20c56bb132c069a89041b2b9608a23895d7370aa7",
+      "payloadSha256": "75146c8d97e767ac9e10f9f876be93e36c58ad4b0c88621366a9dea5c3a74141",
+      "format": "msi",
+      "mode": "default",
+      "machine": "x64"
+    },
+    "x64-configured-nsis": {
+      "file": "CCA-App-Manager_0.1.0_x64-setup.exe",
+      "bytes": 15258619,
+      "installerSha256": "fce0f5ed7d5d7515f5164be763252a9a637683bd772cd94e50a364ff3c136651",
+      "payloadSha256": "6bc4e5f2710d48ec39b540d8456534dd7f5ed7d6b90bc0326773bdafa227df7b",
+      "format": "nsis",
+      "mode": "configured",
+      "machine": "x64"
+    },
+    "x64-configured-msi": {
+      "file": "CCA-App-Manager_0.1.0_x64_en-US.msi",
+      "bytes": 16982016,
+      "installerSha256": "f27eb342ca789f05bd40772c96213378af41e497e6251bf20da8f2454c0e70a2",
+      "payloadSha256": "ac0c3d5b215d1d3287ab66c2f16e631a70def81039c673eb53ed803fc7b7498a",
+      "format": "msi",
+      "mode": "configured",
+      "machine": "x64"
+    },
+    "arm64-default-nsis": {
+      "file": "CCA-App-Manager_0.1.0_arm64-setup.exe",
+      "bytes": 8610419,
+      "installerSha256": "23d031f33d7c78c95e3a72bf78df7967d6c74fb067dd7f38370f89d624431ce9",
+      "payloadSha256": "743b13f1bc994c841adf95043ff6958b91d490921a27c7b2fe9325fa91d91ed6",
+      "format": "nsis",
+      "mode": "default",
+      "machine": "arm64"
+    },
+    "arm64-default-msi": {
+      "file": "CCA-App-Manager_0.1.0_arm64_en-US.msi",
+      "bytes": 10039296,
+      "installerSha256": "e4dd2a8f622268e823c65c95c5d2e809d441342a5ff0599b064b3fd6c7b83197",
+      "payloadSha256": "80ecd6e42b587cd888909ef051abe571324f6c2a34b963b2098db7245e46eec2",
+      "format": "msi",
+      "mode": "default",
+      "machine": "arm64"
+    },
+    "arm64-configured-nsis": {
+      "file": "CCA-App-Manager_0.1.0_arm64-setup.exe",
+      "bytes": 14361229,
+      "installerSha256": "054f1b2a37dda8e83125a029e2897e85426a0d31bc74ffc3d76b2ca1ad0b0c70",
+      "payloadSha256": "3cb3995cd6be5718925801e079abd215f5fbb1534ac1b83d49b47551e550d211",
+      "format": "nsis",
+      "mode": "configured",
+      "machine": "arm64"
+    },
+    "arm64-configured-msi": {
+      "file": "CCA-App-Manager_0.1.0_arm64_en-US.msi",
+      "bytes": 16453632,
+      "installerSha256": "e627b02966a48034f05313da9c954215c1c5db8d66d540a558d7647b2b88ed52",
+      "payloadSha256": "da7dab338d46cf6b6ccd5653dd77e0f5d8a7e49b17f6c5d023188e7045358b0c",
+      "format": "msi",
+      "mode": "configured",
+      "machine": "arm64"
+    },
+    "linux-x64-default/CCA-App-Manager_0.1.0_amd64.deb": {
+      "sha256": "3e70465a25d02fd1a506dddf8f896e4e63d4005c9a94304dd861c4f3aaa73e08",
+      "bytes": 14167160
+    },
+    "linux-x64-default/CCA-App-Manager-0.1.0-1.x86_64.rpm": {
+      "sha256": "ddb01671af142eb76677c7d203b5921db27e765f022fa1605466ff3a9ead06b5",
+      "bytes": 14173705,
+      "installedSha256": "35be08cefd7ff10e43a01f40a85496561f9d954093ac6964bf9fd7c147ef7500"
+    },
+    "linux-x64-default/CCA-App-Manager_0.1.0_amd64.AppImage": {
+      "sha256": "eab31d5281a592c200e3b3141208826828c3343479f592902d1e3215ed52c9c5",
+      "bytes": 86047224
+    },
+    "linux-x64-configured/CCA-App-Manager_0.1.0_amd64.deb": {
+      "sha256": "7b6809036538976b3ca2cb44d5f121e60aa43efc4ae2804befd9522eec618e12",
+      "bytes": 14344644
+    },
+    "linux-x64-configured/CCA-App-Manager-0.1.0-1.x86_64.rpm": {
+      "sha256": "e42994926a11b955eafb99d7c98eac9e8544fab30b14626a61d024130c5f66b5",
+      "bytes": 14351278,
+      "installedSha256": "1baf759adb950601c3aad3210deb7bb9e8a20de4dd9a0ba15f5bcf34a5d7f72e"
+    },
+    "linux-x64-configured/CCA-App-Manager_0.1.0_amd64.AppImage": {
+      "sha256": "fd95b71043e049462c2cd90a9cdb35ee77dbd1c3d7f4f0f82d5a28eaf58bb5ba",
+      "bytes": 86211064
+    }
+  },
+  "windowsSandbox": [
+    {
+      "case": "x64-default-nsis",
+      "os": "Microsoft Windows NT 10.0.26100.0",
+      "runtime": [
+        "159.0.4402.78"
+      ],
+      "expectCC": true,
+      "handlers": [
+        "cca"
+      ],
+      "clients": [
+        "Codex",
+        "Claude",
+        "Antigravity"
+      ],
+      "forward": true,
+      "cold": true,
+      "install": 0,
+      "maintenance": 0,
+      "afterMaintenance": true,
+      "explicitChoice": true,
+      "protectedCopy": true,
+      "activeRepair": 0,
+      "activePreserved": true,
+      "ccWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "ccCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "importAndRepeat": true,
+      "revoked": true,
+      "enabledBeforeUninstall": true,
+      "preserved": true,
+      "remove": 0,
+      "remaining": 0,
+      "cleaned": true,
+      "returnedToCC": true,
+      "postUninstallColdCC": true
+    },
+    {
+      "case": "x64-default-msi",
+      "os": "Microsoft Windows NT 10.0.26100.0",
+      "runtime": [
+        "159.0.4402.78"
+      ],
+      "expectCC": false,
+      "handlers": [
+        "cca"
+      ],
+      "clients": [
+        "Codex",
+        "Claude",
+        "Antigravity"
+      ],
+      "forward": true,
+      "cold": true,
+      "install": 0,
+      "maintenance": 0,
+      "afterMaintenance": true,
+      "explicitChoice": true,
+      "protectedCopy": true,
+      "activeRepair": 0,
+      "activePreserved": true,
+      "ccWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "ccCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "importAndRepeat": true,
+      "revoked": true,
+      "enabledBeforeUninstall": true,
+      "preserved": true,
+      "remove": 0,
+      "remaining": 0,
+      "cleaned": true,
+      "multiEdition": true,
+      "removedThenRecreated": true,
+      "handleChecks": [
+        1018,
+        0,
+        0
+      ]
+    },
+    {
+      "case": "x64-configured-nsis",
+      "os": "Microsoft Windows NT 10.0.26100.0",
+      "runtime": [
+        "159.0.4402.78"
+      ],
+      "expectCC": false,
+      "handlers": [
+        "cca",
+        "cca-portal"
+      ],
+      "clients": [
+        "Codex",
+        "Claude",
+        "Antigravity"
+      ],
+      "forward": true,
+      "cold": true,
+      "install": 0,
+      "maintenance": 0,
+      "afterMaintenance": true,
+      "explicitChoice": true,
+      "protectedCopy": true,
+      "activeRepair": 0,
+      "activePreserved": true,
+      "ccWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "ccCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "importAndRepeat": true,
+      "revoked": true,
+      "enabledBeforeUninstall": true,
+      "preserved": true,
+      "remove": 0,
+      "remaining": 0,
+      "cleaned": true,
+      "portals": [
+        "codex",
+        "claude"
+      ],
+      "removedThenRecreated": true,
+      "handleChecks": [
+        1018,
+        0
+      ]
+    },
+    {
+      "case": "x64-configured-msi",
+      "os": "Microsoft Windows NT 10.0.26100.0",
+      "runtime": [
+        "159.0.4402.78"
+      ],
+      "expectCC": true,
+      "handlers": [
+        "cca",
+        "cca-portal"
+      ],
+      "clients": [
+        "Codex",
+        "Claude",
+        "Antigravity"
+      ],
+      "forward": true,
+      "cold": true,
+      "install": 0,
+      "maintenance": 0,
+      "afterMaintenance": true,
+      "explicitChoice": true,
+      "protectedCopy": true,
+      "activeRepair": 0,
+      "activePreserved": true,
+      "ccWarm": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "ccCold": [
+        "codex",
+        "claude",
+        "claude-desktop"
+      ],
+      "importAndRepeat": true,
+      "revoked": true,
+      "enabledBeforeUninstall": true,
+      "preserved": true,
+      "remove": 0,
+      "remaining": 0,
+      "cleaned": true,
+      "returnedToCC": true,
+      "postUninstallColdCC": true,
+      "portals": [
+        "codex",
+        "claude"
+      ]
+    }
+  ],
+  "withoutExplicitSelection": {
+    "case": "x64-default-nsis",
+    "os": "Microsoft Windows NT 10.0.26100.0",
+    "runtime": [
+      "159.0.4402.78"
+    ],
+    "expectCC": false,
+    "handlers": [
+      "cca"
+    ],
+    "clients": [
+      "Codex",
+      "Claude",
+      "Antigravity"
+    ],
+    "forward": true,
+    "cold": true,
+    "install": 0,
+    "maintenance": 0,
+    "afterMaintenance": true,
+    "protectedCopy": true,
+    "activeRepair": 0,
+    "activePreserved": true,
+    "ccWarm": [
+      "codex",
+      "claude",
+      "claude-desktop"
+    ],
+    "ccCold": [
+      "codex",
+      "claude",
+      "claude-desktop"
+    ],
+    "importAndRepeat": true,
+    "revoked": true,
+    "enabledBeforeUninstall": true,
+    "preserved": true,
+    "remove": 0,
+    "remaining": 0,
+    "cleaned": true,
+    "noExplicitChoice": true,
+    "schemeAbsentAfterRemoval": true
+  },
+  "shortcutStress": {
+    "suites": 6,
+    "testsPerSuite": 8,
+    "threadsPerRoundtrip": 4,
+    "roundsPerThread": 6
+  },
+  "linux": {
+    "startup": {
+      "baseline": [
+        [
+          8,
+          0,
+          3,
+          0
+        ],
+        [
+          8,
+          0,
+          3,
+          0
+        ],
+        [
+          8,
+          0,
+          1,
+          0
+        ],
+        [
+          8,
+          0,
+          2,
+          0
+        ],
+        [
+          8,
+          0,
+          3,
+          0
+        ],
+        [
+          8,
+          0,
+          2,
+          0
+        ]
+      ],
+      "updated": [
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ]
+      ],
+      "ffa0667": [
+        [
+          8,
+          7,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          7,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ],
+        [
+          8,
+          8,
+          1,
+          0
+        ]
+      ]
+    },
+    "fedora": {
+      "default": {
+        "dnfTransactions": [
+          30,
+          31
+        ],
+        "rpmSha256": "ddb01671af142eb76677c7d203b5921db27e765f022fa1605466ff3a9ead06b5",
+        "appimageSha256": "eab31d5281a592c200e3b3141208826828c3343479f592902d1e3215ed52c9c5",
+        "cases": [
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          }
+        ],
+        "additionalRuns": [
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          }
+        ],
+        "fuseChecks": [
+          {
+            "track": "default",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "default",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          }
+        ]
+      },
+      "configured": {
+        "dnfTransactions": [
+          32,
+          33
+        ],
+        "rpmSha256": "e42994926a11b955eafb99d7c98eac9e8544fab30b14626a61d024130c5f66b5",
+        "appimageSha256": "fd95b71043e049462c2cd90a9cdb35ee77dbd1c3d7f4f0f82d5a28eaf58bb5ba",
+        "cases": [
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "portal-codex",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "portal-claude",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "cold",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-lock",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-local",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "portal-codex",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "portal-claude",
+            "passed": true
+          }
+        ],
+        "additionalRuns": [
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "vault-reconnect",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-in-place",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "vault-reconnect",
+            "passed": true
+          }
+        ],
+        "fuseChecks": [
+          {
+            "track": "configured",
+            "backend": "x11",
+            "case": "forward",
+            "passed": true
+          },
+          {
+            "track": "configured",
+            "backend": "wayland",
+            "case": "forward",
+            "passed": true
+          }
+        ]
+      }
+    },
+    "scriptDigests": {
+      "rpm_vault.py": "621e92818a13d3cc8b6018c05a57a02398cc808f7d4361c2fd9a026bfacdc342",
+      "check-fedora-rpm.sh": "c0604cd9474b80164fbac95039a9846b74ea382d60fc33816aab5834a1d3d8a2",
+      "rpm-desktop.py": "1ee5c6598466c2ae15b83ec39f69b7147a655285faf5f289544798b0196d76a6",
+      "display.sh": "9ab13820bf2fa6d0bf786c8e4a80c3546573efe59a9338a9e30bcbf17c118dfc"
+    },
+    "initialLogSha256": "cf1fb029fb893d248201d05102bf7458c6f937760741e435900a55b515415bbc"
+  },
+  "privateBusChecks": [
+    "missing",
+    "activationFailure",
+    "ready",
+    "unsupported",
+    "denied",
+    "replace"
+  ],
+  "gates": {
+    "windows-plain": {
+      "node": [
+        541,
+        4
+      ],
+      "Rust": [
+        1548,
+        47
+      ],
+      "IPC": [
+        85,
+        1
+      ]
+    },
+    "ubuntu-plain": {
+      "node": [
+        543,
+        3
+      ],
+      "Rust": [
+        1438,
+        32
+      ],
+      "IPC": [
+        83,
+        0
+      ]
+    },
+    "windows-live": {
+      "node": [
+        541,
+        4
+      ],
+      "Rust": [
+        1553,
+        48
+      ],
+      "IPC": [
+        90,
+        1
+      ]
+    },
+    "ubuntu-live": {
+      "node": [
+        543,
+        3
+      ],
+      "Rust": [
+        1443,
+        32
+      ],
+      "IPC": [
+        88,
+        0
+      ]
+    }
+  },
+  "mergedCode": "149793d7ea22e67cb2b3d9c8aee0cd4012a0a5d0",
+  "mergeChecks": {
+    "windows-live": {
+      "node": [
+        541,
+        4
+      ],
+      "Rust": [
+        1548,
+        48
+      ],
+      "IPC": [
+        90,
+        1
+      ]
+    },
+    "ubuntu-plain": {
+      "node": [
+        543,
+        3
+      ],
+      "Rust": [
+        1433,
+        32
+      ],
+      "IPC": [
+        83,
+        0
+      ]
+    }
+  }
+}
