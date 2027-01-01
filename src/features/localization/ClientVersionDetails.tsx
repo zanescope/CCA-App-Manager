@@ -1,5 +1,6 @@
 import type { AllAppsScanReport, ClientVersionInfo } from "../../shared/ipc";
 import type { ClientUpdateInfo } from "../lifecycle/clientUpdates";
+import { catalogIsMsix } from "../lifecycle/versionDecision";
 import { clientVersionEvidence } from "../lifecycle/activeInstallation";
 import { CLIENT_DISPLAY_NAMES, type ClientKey } from "./clientMetadata";
 
@@ -49,12 +50,18 @@ export function ClientVersionDetails({ client, scan, update }: {
   const active = clientVersionEvidence(scan, client);
   const rows = scan.clientVersions?.filter(row => row.app === client) ?? [];
   const note = versionNotice(update);
+  const entry = update?.remoteEntry;
+  const remote = client === "codex" && entry && catalogIsMsix(entry) &&
+    entry.appVersion && entry.packageVersion && update?.status !== "version-mismatch"
+    ? `镜像应用 v${entry.appVersion} · MSIX 包 v${entry.packageVersion}` : null;
   if (!rows.length) {
     const pkg = scan[client].installKind === "msix-store"
       ? client === "codex" ? scan.codexMsixPackageVersion : scan.claudeMsixPackageVersion : null;
-    if (!pkg && !note) return null;
+    if (!pkg && !note && !remote) return null;
     return <div className="inline-tip">{pkg && <>MSIX 包已安装 v{pkg}
-      {update?.status === "no-newer-mirror-package" && !note && " · 暂无更新"}</>}{note && <span> {note}</span>}</div>;
+      {update?.status === "no-newer-mirror-package" && !note && " · 暂无更新"}</>}
+      {remote && <span className="mono">{pkg && " · "}{remote}</span>}
+      {note && <span> {note}</span>}</div>;
   }
   if (!active) return <div className="inline-tip text-warn">所选安装已变化，请重新扫描。</div>;
   const selectedPackage = packageLabel(active);
@@ -64,6 +71,7 @@ export function ClientVersionDetails({ client, scan, update }: {
       <summary>
         {selectedPackage && <span className="mono">{selectedPackage} · </span>}
         {rows.length > 1 ? "对照 " + rows.length + " 个安装实例" : "查看版本来源"}
+        {remote && <span className="mono"> · {remote}</span>}
         {note && <span className="text-warn"> · {note}</span>}
       </summary>
       <div className="client-version-scroll">

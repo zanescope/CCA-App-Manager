@@ -101,7 +101,7 @@ const LEGACY: &[(&str, &str)] = &[
     ),
     (
         "fetch_catalog_manifest",
-        "manifestUrl expectedManifestSha256? mirrorPrefix? runtimeOnly?",
+        "manifestUrl expectedManifestSha256? mirrorPrefix?",
     ),
     (
         "download_and_stage_catalog_artifact",

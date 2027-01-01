@@ -1746,6 +1746,11 @@ test("evaluateAllClientUpdates breaks infinite update loops when managed SHA-256
   expect(evaluate({ version: "26.1209.22210" }).status).toBe("update-available");
   expect(evaluate({ installRoot: "D:/Other" }).status).toBe("update-available");
   expect(evaluate({ artifactSha256: "a".repeat(64) }).status).toBe("update-available");
+  // Legacy Store clones use an ASAR receipt. Even a matching value cannot
+  // prove that the MSIX in the catalog is already installed.
+  const localSource = source_path => ({ provenance: { userSuppliedLocal: { source_path, manifest_sha256: sha } } });
+  expect(evaluate(localSource(record.installRoot)).status).toBe("update-available");
+  expect(evaluate(localSource("D:/downloads/Codex.msix")).status).toBe("up-to-date");
   expect(evaluate({}, { ...portable, codexMsixPackageVersion: "26.1209.4107.0" }).status).toBe("up-to-date");
 });
 

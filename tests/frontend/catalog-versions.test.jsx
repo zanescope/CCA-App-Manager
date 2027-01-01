@@ -151,6 +151,63 @@ function codexCopies(portableActive = true) {
   return report;
 }
 
+test.each([true, false])("mirror versions before download respect the active Codex copy (portable=%s)", async portableActive => {
+  const local = codexCopies(portableActive);
+  const [system, portable] = local.codexInstallOptions;
+  system.appVersion = local.codexMsixAppVersion = "26.1218.102019";
+  local.codexMsixPackageVersion = "26.1218.14179.0";
+  portable.appVersion = "26.1212.32238";
+  Object.assign(local.codex, portableActive ? portable : system);
+  const known = { app: "codex", appSource: "asar", evidence: "known", packageFormat: "msix" };
+  local.clientVersions = [
+    { ...system, ...known, channel: "store", packageVersion: local.codexMsixPackageVersion },
+    { ...portable, ...known, channel: "portable", sourcePackageVersion: "26.1212.4238.0" },
+  ];
+  const release = { ...entry("codex", "26.1218.51550", "a"), appVersion: "26.1218.51550",
+    packageVersion: "26.1218.6710.0", packageFormat: "msix" };
+  release.sources[0].url = "https://github.com/test/mirror/releases/download/26.1218.102019/Codex.msix";
+  ipc.scanAllApps.mockResolvedValue(local);
+  ipc.fetchCatalogManifest.mockResolvedValue({ ...manifest(), apps: [release], rawCatalog: JSON.stringify({ apps: [release] }) });
+  await open();
+  await act(async () => root.render(<Harness sidebar="codex" />));
+  expect(lifecycle.clientUpdates.availableCount).toBe(portableActive ? 1 : 0);
+  expect(container.querySelector(".client-version-details summary").textContent)
+    .toContain("镜像应用 v26.1218.51550 · MSIX 包 v26.1218.6710.0");
+  expect(container.querySelector(".client-hero-row").textContent)
+    .toContain(portableActive ? "可更新 v26.1218.51550" : "暂无更新");
+  expect(container.textContent).not.toContain("待校验");
+  expect(Boolean(button(container, "一键更新"))).toBe(portableActive);
+  expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["Store clone", "C:/Program Files/WindowsApps/OpenAI.Codex_26.1212.4238.0_x64__test", "当前版本", "同版重装"],
+  ["imported archive", "D:/packages/Codex.MSIX", "同版安装包已变化", "重装新包"],
+])("Codex portable history uses only installer digests for a %s", async (_, source, label, action) => {
+  const local = codexCopies();
+  const copy = local.codexInstallOptions[1];
+  copy.appVersion = local.codex.appVersion = "26.1212.32238";
+  local.clientVersions = [{ ...copy, app: "codex", channel: "portable", appSource: "asar",
+    evidence: "known", artifactSha256: null, sourcePackageVersion: null }];
+  ipc.scanAllApps.mockResolvedValue(local);
+  ipc.listManagedInstallations.mockResolvedValue([{
+    appId: "codex", installMethod: "portable-zip", installRoot: copy.installRoot, version: copy.appVersion,
+    artifactSha256: "b".repeat(64), provenance: { userSuppliedLocal: { source_path: source, manifest_sha256: "b".repeat(64) } },
+  }]);
+  const apps = [
+    { ...entry("codex", "26.1218.102019", "c"), appVersion: "26.1218.102019", packageVersion: "26.1218.14179.0", packageFormat: "msix" },
+    { ...entry("codex", copy.appVersion, "a"), appVersion: copy.appVersion, packageVersion: "26.1212.4238.0", packageFormat: "msix" },
+  ];
+  ipc.fetchCatalogManifest.mockResolvedValue({ ...manifest(), apps, rawCatalog: JSON.stringify({ apps }) });
+  await open();
+  expect(lifecycle.clientUpdates.availableCount).toBe(1);
+  await click(card("codex").querySelector(".catalog-version-trigger"));
+  const row = dialog().querySelector('input[value="26.1212.32238"]').closest(".catalog-version");
+  expect(row.textContent).toContain(label);
+  expect(button(row, action)).toBeDefined();
+  expect(ipc.downloadAndStageCatalogArtifact).not.toHaveBeenCalled();
+});
+
 test("Codex updates only the selected older portable root and recalls that copy's pin after switching back", async () => {
   ipc.scanAllApps.mockResolvedValue(codexCopies());
   ipc.importLocalCodexArchive.mockResolvedValue({ relocalizeDetail: "OK" });

@@ -503,6 +503,17 @@ export function claudePortableDecision(scan: AllAppsScanReport | null) {
   } || null);
 }
 
+// Store clones and recovered portable directories record the original app.asar
+// digest in the same field that archive imports use for the whole installer.
+function managedArchiveDigest(record?: ManagedInstallRecord | null) {
+  if (!record) return;
+  const source = record.provenance;
+  if (record.installMethod === "portable-zip" && clientKeyForAppId(record.appId) === "codex" &&
+      source && "userSuppliedLocal" in source &&
+      !/\.(?:msix|zip|verified)$/i.test(source.userSuppliedLocal.source_path)) return;
+  return record.artifactSha256;
+}
+
 export function evaluateClientUpdate(
   client: ClientKey,
   scan: AllAppsScanReport | null,
@@ -588,7 +599,7 @@ export function evaluateClientUpdate(
         if (portableMsix && (
           rec.installMethod !== "portable-zip" || !appVersion || rec.version !== appVersion
         )) return false;
-        if ((rec.artifactSha256 ?? "").toLowerCase() !== remoteSha) return false;
+        if (managedArchiveDigest(rec)?.toLowerCase() !== remoteSha) return false;
         return normalizePathForCompare(rec.installRoot) === activeRoot;
       });
     if (packageOrder === null && (confirmedSha === remoteSha || sameManagedSha)) {
@@ -621,7 +632,7 @@ export function evaluateClientUpdate(
   const decision = decideVersion(local, versions && remoteEntry ? {
     ...versions,
     sha256: remoteEntry.sha256,
-    installedDigest: bound?.artifactSha256,
+    installedDigest: managedArchiveDigest(bound),
     needsPackage: isCodexStoreEntry && mode === "system" && (modern || Boolean(inspected?.msixAppVersion)) &&
       Boolean(versions.packageVersion || inspected || !local?.packageVersion),
     incomplete: Boolean(modern && isCodexStoreEntry && inspected &&

@@ -19,6 +19,16 @@
 | macOS 原生双架构与包结构核验 | 在 `arm64` 与 `x86_64` Runner 上分别运行原生 WKWebView 核验界面测试、并发 SQLite 写入下的缓存清理保护测试，以及锁定配置 `.app` 构建与 `scripts/check-macos-bundle.mjs` URL 协议/架构核验（真机交接步骤见 [macOS 实机交接说明](acceptance/macos-handoff-2026-12-18.md)）。 |
 | Linux 严格掩码打包与桌面协议校验 | 在 `umask 077` 严格环境下构建 `deb`、`rpm`、`appimage`，由 `scripts/verify-linux-package-modes.py` 校验包内 `022` 标准可执行权限与 `.desktop` 深链协议入口，并运行 Linux Antigravity App 插件安装集成测试。 |
 
+## 桌面版本跨仓核对
+
+三个桌面客户端的版本列表统一从所选线路的 `catalog.json` 读取。每个客户端和平台最多展示五个稳定版本。清单不足五个时按实显示，管理器不额外调用 GitHub Releases API 补齐，也不重写清单或下载源。历史包由镜像在发布前核对归档记录和附件，安装时仍按所选条目的版本、大小、摘要和签名执行检查。
+
+在 CCA-App-Manager 根目录执行 `node scripts/check-mirror-parity.mjs ../cca-app-mirror`，最后一个参数指向已检出的 GitHub 镜像仓库。该[只读检查](../scripts/check-mirror-parity.mjs)只读取本地文件，不拉取分支、不执行镜像仓库脚本，也不发布清单。
+
+检查先对照共享模块和版本比较样本，再用管理器的生成器读取镜像状态和历史，重建 GitHub 线路的桌面清单。版本字段、记录顺序、下载地址、历史数量、附件摘要或清单摘要不一致时，命令以非零状态退出。检查按当前公开镜像的 GitHub 线路配置运行，未覆盖自定义对象存储。
+
+镜像负责给出每个安装包的应用版本、包版本和整包摘要。更新判断还依赖本机安装实例，另用 `npm run test:effects -- tests/frontend/client-version-governance.test.ts tests/frontend/catalog-versions.test.jsx tests/frontend/catalog-download.test.jsx` 验证。商店克隆的原始 ASAR 摘要不能与 MSIX 整包摘要比较。
+
 ## Windows 实包双轨回放
 
 [正式入口](../scripts/replay-packages.mjs)在 Windows 上运行 Tauri 单元测试中的[桌面策略检查](../src-tauri/tests/support/package_replay.rs)和[归档回放](../tests/package-replay/mod.rs)。使用独立副本，不启动客户端，不查询真实余额、凭据或服务商接口。日常 `cargo test --workspace --locked` 核对嵌入策略并运行防误用用例。完整回放须另行指定实包目录和轨道。
