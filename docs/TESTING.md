@@ -29,6 +29,8 @@
 
 镜像负责给出每个安装包的应用版本、包版本和整包摘要。更新判断还依赖本机安装实例，另用 `npm run test:effects -- tests/frontend/client-version-governance.test.ts tests/frontend/catalog-versions.test.jsx tests/frontend/catalog-download.test.jsx` 验证。商店克隆的原始 ASAR 摘要不能与 MSIX 整包摘要比较。
 
+本轮[合流复核与安装包验收](acceptance/merged-catalog-b3645ad.md)区分三个范围。清单一致性检查对照发布端和管理器使用的完整目录。实物检查按整包摘要核对该目录的 Windows x64 安装包，再读包内应用版本和 MSIX 身份。双轨回放复用固定官方样本，按其内嵌应用版本配对。文件名和夹具目录名都不能代替版本依据。
+
 ## Windows 实包双轨回放
 
 [正式入口](../scripts/replay-packages.mjs)在 Windows 上运行 Tauri 单元测试中的[桌面策略检查](../src-tauri/tests/support/package_replay.rs)和[归档回放](../tests/package-replay/mod.rs)。使用独立副本，不启动客户端，不查询真实余额、凭据或服务商接口。日常 `cargo test --workspace --locked` 核对嵌入策略并运行防误用用例。完整回放须另行指定实包目录和轨道。

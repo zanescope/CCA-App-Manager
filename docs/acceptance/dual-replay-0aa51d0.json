@@ -1,0 +1,2398 @@
+{
+  "source": "0aa51d0dfaf27489c057bbd6df385c137a935f3a",
+  "reviewBase": "b3645adb947b27a813c91bfdc458a065525c216e",
+  "platform": "windows-x64",
+  "managerVersion": "0.1.0",
+  "configurationSchema": 1,
+  "tracks": {
+    "default": {
+      "rows": 45,
+      "verifiedOfficialBaselines": 15,
+      "primaryEdits": 489,
+      "secondaryEdits": 516,
+      "runId": "9860c1b6e909eec81a33a9ffbffafe8e",
+      "receiptSha256": "2db0f6f3e24118a78e2ca97716d9ba0dfeff5664f8c5a0602a24a72a1f1008e5"
+    },
+    "configured": {
+      "rows": 45,
+      "verifiedOfficialBaselines": 15,
+      "primaryEdits": 714,
+      "secondaryEdits": 516,
+      "runId": "a29093c52fd6b18bf981dc69ab51e994",
+      "receiptSha256": "9d1550eae33ef3ada10c72e77b590d7ccb24be02604522e0ead9334be31a31e1"
+    },
+    "policyMatchesPreviousTracks": true
+  },
+  "pairedReplays": [
+    {
+      "app": "antigravity",
+      "version": "2.41.1",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4",
+      "restored": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "languageHeader": "f1c98d1d97db9208074b7e873df07555de31a79d612e3f436d38780119d2a31c",
+      "packDigest": "7361c031b7b7c5c44b06682b8f92f08207bfeb5b9a7a67b09bb3976677be498f",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "a9acc6dd2c3e701a824a73ba4c1a2660f0ddf1fd0ee913acff65b5c4e192cfb3",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "f1c98d1d97db9208074b7e873df07555de31a79d612e3f436d38780119d2a31c",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "d02e1fa1c0ef198599efd4198dfaec0c174de1e89f539b732a8c62f3542e549c",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "16dd4f68f7bdb0a56ed320ecc4af4df4864bdae2d5e23f9c0a2f7a4d08c61bb9",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.41.1",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4",
+      "restored": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "languageHeader": "0cec462e9e9c29ffb3edd93875d090e08adb46e31ede232c629c8f0e49f9833a",
+      "packDigest": "47de71d34acce1a71bcbc696613be81a6cdd82beb08c5781456f967d622008d3",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "1e3cad7b751b5bcd8f47365142be03e0270301588e8f58fcb48a1bdea688df65",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "0cec462e9e9c29ffb3edd93875d090e08adb46e31ede232c629c8f0e49f9833a",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "2c81602e75b43948af628971519eb038e218aac824dce75cd4551b4ce4732cc8",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "5f7dd2314a70fcc3444f49e4c33776dda7fde6ab4f868f9bb5b4e474abb29785",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.41.1",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "5a0abfa550c7d39c2bab3bee5442dc98cddcff74051d1a4482dc2bd644296cb4",
+      "restored": "e9b27e4583b0809d7a9b209b09553bb65b31beb0e8b9ebc1857ca0a85fe1f123",
+      "languageHeader": "69e84cc9d6f6789421c67feeea51a54697be4686f9756a856cb9be0fbefc6eb9",
+      "packDigest": "0950aa8a3a40bde6be5dcdefeb61fda4c71bb0c18927bdcb0563aaba3bb177f0",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "2199708aa94aafb20487ae31820a8b83896706bbc78b817f9011411f1a46c032",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "69e84cc9d6f6789421c67feeea51a54697be4686f9756a856cb9be0fbefc6eb9",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "48b4b0128129ff9074570184f9e502579bbff381d4948cbe9df4c7acf87fce48",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "c003042be5d5209862c400654379e6fd89128a53898add2e7de1c847e1cb3a5a",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.41.3",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d",
+      "restored": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "languageHeader": "2f6d2525d98f65eb104a7595bf0181fab6fe8a0ca57088ef519f3fb07cfa8542",
+      "packDigest": "7361c031b7b7c5c44b06682b8f92f08207bfeb5b9a7a67b09bb3976677be498f",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "93806cf08e833f36c2c4d221809f144983d0f42e32e41ae730cf927736a0ebf2",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "2f6d2525d98f65eb104a7595bf0181fab6fe8a0ca57088ef519f3fb07cfa8542",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "e8a162f2945ca077d2409c22283a06d788abaa4b92eba439b7de486ff245804a",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "78d57dda0f79f3b1f78567f07ec165ed352ba5fa9c3d869acde04f0578327383",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.41.3",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d",
+      "restored": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "languageHeader": "38772d23f74934d7e23c169d113c1554ca778cb1fe19f49e49040d04732379db",
+      "packDigest": "47de71d34acce1a71bcbc696613be81a6cdd82beb08c5781456f967d622008d3",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "e91260b0ff7204268a48427b4f359199b9fdde01ebf0b1e2ed7cfb4ff4785a75",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "38772d23f74934d7e23c169d113c1554ca778cb1fe19f49e49040d04732379db",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "a01b1409e92d600cdfbfeae04ce9e654ea37a608133d17ca6ef5f46ea2c76e52",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "b015ff8114be2158cc2a23cce620af68034a3524221a93eff689f38bdce87c11",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.41.3",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "81222914f2770fa3eaeaffb1b9916d263b6944b8174bdb93d9d6f1cbd6fa741d",
+      "restored": "0f68c477cc8f4e2bdfb4b34c1466d6ff00e100c19fcf381496cf756de1233048",
+      "languageHeader": "58b4bfe5496f81097905ca9b99a0317a12b042032c5a319f2b81c145781b0d56",
+      "packDigest": "0950aa8a3a40bde6be5dcdefeb61fda4c71bb0c18927bdcb0563aaba3bb177f0",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "b7e39a37b5d1ac772b9457b82d7900d5a0b5c61ce9ce424167f401d1012c4eb1",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "58b4bfe5496f81097905ca9b99a0317a12b042032c5a319f2b81c145781b0d56",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "c39f479f0a9e5949c89dc698c0f0ce29e63297199e83f8b9c7136d8f1b55fabf",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "d5a9c7e0d28f1c95331e07d7b949d39306663be1680e1b0728742230292dc7e9",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.42.0",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db",
+      "restored": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+      "languageHeader": "d49558c3474167f13da9c75c2bc4ad30f584ff549ef61103cd31a6326247fe70",
+      "packDigest": "7361c031b7b7c5c44b06682b8f92f08207bfeb5b9a7a67b09bb3976677be498f",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "73bead50ba7faa6c7b26764c27b37c8a5d1f1256ff72b2e6ea335d3b3a5abfc4",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "d49558c3474167f13da9c75c2bc4ad30f584ff549ef61103cd31a6326247fe70",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "4970c8b7bb900d0fa6969b76e9cc5a4133653c04ef5b24dde1e672855c0bf30c",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "41ddc2674ac0083d8d76d61805eea55ffce846276642b073e2ea359c03f7549a",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.42.0",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db",
+      "restored": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+      "languageHeader": "ff1b0cc4dc734371405030e73c7630f1ba18d32d9b615cb293ff71267ad90e8d",
+      "packDigest": "47de71d34acce1a71bcbc696613be81a6cdd82beb08c5781456f967d622008d3",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "0815ed72472d039a5031db7e0768eb21c1100a597a917f5b12ca5bd7eb80e7e2",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "ff1b0cc4dc734371405030e73c7630f1ba18d32d9b615cb293ff71267ad90e8d",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "ad8970e59c83bd5f8cfa394c81ba638c96fdb7f2146dcf28a5b69ff3e97dd9fa",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "f0fc8eb6daaa6f7f82e15a92fbaba6bacf2dd7a0878e56b5aae4f46811ef742e",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.42.0",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "f9287a7e2f7e3b2f9466feaa93882bbd371579762472a4dce72ba90e037035db",
+      "restored": "bbf8e02cfd449ce29ea0f3276dfc536150321ea5c385bf1d95a436a464961d05",
+      "languageHeader": "e5ccabb5ac205e1491e214e9183c89fe962a784f4b334505ec8a1f16d7ea52f4",
+      "packDigest": "0950aa8a3a40bde6be5dcdefeb61fda4c71bb0c18927bdcb0563aaba3bb177f0",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "c15662cc7b1298f2bab54b899121ff9f8faa6731f8078aec9a5e32ee648b6654",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "e5ccabb5ac205e1491e214e9183c89fe962a784f4b334505ec8a1f16d7ea52f4",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "85c8ebe2c82c9cc6e0afeb14916f24ab7b3b748be0d0fb6cbcb9489bfc04b373",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "c2af46e3a177b229fa621cc262c031681df55ef267fcc02ba04674eb8465b2e5",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.43.0",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd",
+      "restored": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+      "languageHeader": "2377e7569e1fab4acc85b3dfafae7f1eeeeab17c9fbb03e6efa8e2739da1ceef",
+      "packDigest": "7361c031b7b7c5c44b06682b8f92f08207bfeb5b9a7a67b09bb3976677be498f",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "3b9f24adc109f300265f53eb80902df140f5cbe2d6b0e4444d447c07ad135310",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "2377e7569e1fab4acc85b3dfafae7f1eeeeab17c9fbb03e6efa8e2739da1ceef",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "4ad188b863a367cf7f4ec06294ec47fcd27a3755b82878ce07c5dfe8d70c3e54",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "ceac41b804b96fa1ed396552542577ee722f64c9e131c46a9a126f542c878058",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.43.0",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd",
+      "restored": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+      "languageHeader": "a29af9e2eaf2e74ec23209e7a32e1bebfb33be66127ba724cbd28e71689a2581",
+      "packDigest": "47de71d34acce1a71bcbc696613be81a6cdd82beb08c5781456f967d622008d3",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "7ad041104e5d3e0bb1ef4e88f760ff45f8b3f61dfa4aa42265ce480766b51430",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "a29af9e2eaf2e74ec23209e7a32e1bebfb33be66127ba724cbd28e71689a2581",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "2bda668472f2cc8b079a0622eb9647d0fc9fdc3308c949ad9bff6f2fb0bc2adf",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "5dc8e4bf6c19886b503a3d1b903d7bf2a6bcea779165be758fbb5b5ece45b92f",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.43.0",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "da07a960695bceb3b8bb9aac00e02b29ac8ea9503d4ab2314bdd24af458337cd",
+      "restored": "817d08c3ddaf271b6f024dab73c15f6f2b05b65a6e88f840603c5c2a3b3b850f",
+      "languageHeader": "d8a5187500b72a81ff6b1f430fced5bc13f98f72e5a9e1abdb4571b90817973b",
+      "packDigest": "0950aa8a3a40bde6be5dcdefeb61fda4c71bb0c18927bdcb0563aaba3bb177f0",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "dc396138e27d5c7f9e7a66a8c2167e018f07d02f66084b2ae4ec7c87bd81d101",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "d8a5187500b72a81ff6b1f430fced5bc13f98f72e5a9e1abdb4571b90817973b",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "8be45ee5459eedb4b78ad0182c7279250359fad97e3cef1b6d8fea0187bc1b34",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "a51bbcda3fb90f7a7e8a2567c0249e4e33e0b6aa381f8534fd36036d8f222bbd",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.43.1",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf",
+      "restored": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+      "languageHeader": "0bd78a61458ca04bd3a08b49a44886c01d610664a5afa90e938e0d4e4545fa18",
+      "packDigest": "7361c031b7b7c5c44b06682b8f92f08207bfeb5b9a7a67b09bb3976677be498f",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "1cb2c4f67dc02472af31fe19b3cc227ca647e8ed4e71039fd1a37cfa2a940735",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "0bd78a61458ca04bd3a08b49a44886c01d610664a5afa90e938e0d4e4545fa18",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "fac7b2f36f6eff56d3d2a13f45ca4aa9b4e4621d5f248e8a16d45e886d484537",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "60cb18bf8f9762785c46aa7567cfe91ef4c013ae5dcc751bf456e74c1b3310df",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.43.1",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf",
+      "restored": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+      "languageHeader": "dcda586e12896fa05ab5221b807ab77e04db1fc24bd97505a01ec28fc2279acf",
+      "packDigest": "47de71d34acce1a71bcbc696613be81a6cdd82beb08c5781456f967d622008d3",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "b79a2da8b116fbfb9df6580a4a33f2827be856bdae1ff679e66acadf6541766b",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "dcda586e12896fa05ab5221b807ab77e04db1fc24bd97505a01ec28fc2279acf",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "df21100d7dc7fdb1a9f9edd9965234b306202bdce6ffc085472191f93414b841",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "3a412c5b06ce263bc62ce69c6baf8277912f47360f1a562077eb3082ad204bef",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "antigravity",
+      "version": "2.43.1",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "ecaae62e174d282770cd3227815a492172c44033b6e68204bcac8e28c5bca2cf",
+      "restored": "8f9bc53c9069bb8d97568f45016224e7e7b937028272543bd6f58c816e7703d2",
+      "languageHeader": "73300abbaadcb044bb1c7ce0fc5b2a2179842ce1604c9b6861ecd9c4c8b368a5",
+      "packDigest": "0950aa8a3a40bde6be5dcdefeb61fda4c71bb0c18927bdcb0563aaba3bb177f0",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "27ff55d314335c5e998b1e56cfd6d507a55ef4418e75157cf21d5f2d47f11d8a",
+        "controlOnly": [
+          "dist/cca-ag-portal.cjs",
+          "dist/languageServer.js"
+        ],
+        "entries": 11,
+        "header": "73300abbaadcb044bb1c7ce0fc5b2a2179842ce1604c9b6861ecd9c4c8b368a5",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 9
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          "dist/main.js",
+          "dist/preload.js"
+        ],
+        "controlEntries": 13,
+        "controlHeader": "4f7b5e9bf7b13c196e06326b77169654ff9a6febd2102781b6be5ab1d3e2053c",
+        "controlOnly": [],
+        "entries": 13,
+        "header": "5bf0e4ef20f8150eaf21530e4a836fad96c7b508ac5bc00fce43ecff18d31342",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 11
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.39161.1",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d",
+      "restored": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+      "languageHeader": "dbed8479eccab19a91298f5318595787cc7a21cda2fcdc48c56336ad9dd870c4",
+      "packDigest": "8872f5cf05cb12945a00458b325dc43758a5dbefae9556e0ee3844e1cb2c986f",
+      "secondaryEntries": 36,
+      "secondaryHeader": "e8a71aa9cbb54abee12d995aade23ae28472d5b5a034b0eaff32985b886270f3",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "fbde8ef6b62bad3df5a09267f746415938d04856322853b6d8b4b5323573c5d9",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "b09dd4aac58b74a2600f46f3e098330c6658425d53dbbc0c778b99bd28ca92b8",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-eakfkq50.js",
+          ".vite/build/index.chunk-lhs41psk.js",
+          ".vite/build/index.chunk-m9ccyolj.js",
+          ".vite/build/index.chunk-no8zjkjv.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "dbed8479eccab19a91298f5318595787cc7a21cda2fcdc48c56336ad9dd870c4",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "b09dd4aac58b74a2600f46f3e098330c6658425d53dbbc0c778b99bd28ca92b8",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "bc4d7a48dde1064060576ddc36007692c97b2cd1e9ddb9072cf50fd196bc44af",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.39161.1",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d",
+      "restored": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+      "languageHeader": "46996bf103e00a2117a2f83b4818faa159a5a5ab687e6dd3bf35739867059be7",
+      "packDigest": "a82ff6267edccab258ca2aa676e92a9a1ee435a20f0c928ac25239ee2e07ac43",
+      "secondaryEntries": 36,
+      "secondaryHeader": "bfb8ecf484e83de1cbbd38025d1380b78e2d4123c0d15e64ddfd740013773373",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "fbde8ef6b62bad3df5a09267f746415938d04856322853b6d8b4b5323573c5d9",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "4eddd64ac8fc0693bd3d5a96f8f968d84a6c924f46b6a51b4af87bad7a5ab6d7",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-eakfkq50.js",
+          ".vite/build/index.chunk-lhs41psk.js",
+          ".vite/build/index.chunk-m9ccyolj.js",
+          ".vite/build/index.chunk-no8zjkjv.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "46996bf103e00a2117a2f83b4818faa159a5a5ab687e6dd3bf35739867059be7",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "4eddd64ac8fc0693bd3d5a96f8f968d84a6c924f46b6a51b4af87bad7a5ab6d7",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "96637cadd098f15ed5a3702d837f98a21be3c461e2bbfe85be7b53d1d8caab6f",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.39161.1",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "fddb9a066a4c37438b0944dec7dec7a169161b26eafaeaa766c32ddc42658d0d",
+      "restored": "956fbaeb3c4c9be6e22bedd3e7dfe74626466aef2a6d65fdb44044c82198f655",
+      "languageHeader": "5859730fbbb3fb9e2f7f4e9ddfa238cdefbf01ab2e3a07de47f6b891b1be97f7",
+      "packDigest": "cf300022588ad0d241d78ace26401b8cc2a1774dcbd4f9ac7409925d1d781a94",
+      "secondaryEntries": 36,
+      "secondaryHeader": "be5485243f42bdb4b0240440444d818ad3c11c337772be65fdcf26f1bc70e572",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "fbde8ef6b62bad3df5a09267f746415938d04856322853b6d8b4b5323573c5d9",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "bf08934288a0da0b048200f10ab1d004792860529a3784395419dcfa66847c84",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-eakfkq50.js",
+          ".vite/build/index.chunk-lhs41psk.js",
+          ".vite/build/index.chunk-m9ccyolj.js",
+          ".vite/build/index.chunk-no8zjkjv.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "5859730fbbb3fb9e2f7f4e9ddfa238cdefbf01ab2e3a07de47f6b891b1be97f7",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "bf08934288a0da0b048200f10ab1d004792860529a3784395419dcfa66847c84",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "f50f0701ff58a0ac9b90e0c5e2f48a78def9138f6a576064cfa85d1b17ac83cb",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.39161.7",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d",
+      "restored": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+      "languageHeader": "caefe0df31cb96a14c6f97029acbabbc0df3d9999efc454406f458bf1a4cb038",
+      "packDigest": "8872f5cf05cb12945a00458b325dc43758a5dbefae9556e0ee3844e1cb2c986f",
+      "secondaryEntries": 36,
+      "secondaryHeader": "4af48b89cf23ecf2128fb1c5139a9daf1f669e552e62203ab217dbc04d5f0e23",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "67497e0e350dbd8f2d9237e9058f795e884371095d5f9736222025bcd72563bc",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "2417ca52c55a6d71072de352e2a90830b1a4662eecedd05afbc436a1c1d65a8a",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-d8w7poqn.js",
+          ".vite/build/index.chunk-dzc5rffs.js",
+          ".vite/build/index.chunk-mw68u5n0.js",
+          ".vite/build/index.chunk-nc6b8wxe.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "caefe0df31cb96a14c6f97029acbabbc0df3d9999efc454406f458bf1a4cb038",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "2417ca52c55a6d71072de352e2a90830b1a4662eecedd05afbc436a1c1d65a8a",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "6824e242f1779b6de77217d378e7b97ce5e190af3363f9bcfeb16eda4bda6759",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.39161.7",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d",
+      "restored": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+      "languageHeader": "8047fc4c59eec30bca5412f22e7750ba2ae2bc4e33f64e83c87e6cadac276e11",
+      "packDigest": "a82ff6267edccab258ca2aa676e92a9a1ee435a20f0c928ac25239ee2e07ac43",
+      "secondaryEntries": 36,
+      "secondaryHeader": "e502492c73b79f76b772e1bd15cab260cf4c5c8586d5e430791311ca45cef2d6",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "67497e0e350dbd8f2d9237e9058f795e884371095d5f9736222025bcd72563bc",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "53beeb44c89e1a7dafa5b340b2bedeed77467c3a9dd7eba7aa82ef6bfec756a8",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-d8w7poqn.js",
+          ".vite/build/index.chunk-dzc5rffs.js",
+          ".vite/build/index.chunk-mw68u5n0.js",
+          ".vite/build/index.chunk-nc6b8wxe.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "8047fc4c59eec30bca5412f22e7750ba2ae2bc4e33f64e83c87e6cadac276e11",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "53beeb44c89e1a7dafa5b340b2bedeed77467c3a9dd7eba7aa82ef6bfec756a8",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "c86d5104ff13d4dc59f4703de7f23660362de4547979aea1583c2ba5ea6d6e45",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.39161.7",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "3eba4166a0de886a8d99e9208052bd782c161323857e5627be4eaf748e29a97d",
+      "restored": "96e1545ecf658f9654bdcd6201a697b6656f0b8e70abacee7dcf4770963b10ad",
+      "languageHeader": "fb6a65e03b5d6e33915d17714c8a83a9f09770c6e8afd6e3b24f82887532c931",
+      "packDigest": "cf300022588ad0d241d78ace26401b8cc2a1774dcbd4f9ac7409925d1d781a94",
+      "secondaryEntries": 36,
+      "secondaryHeader": "fa9bd9e8f5a81fb515d1b0cf4136e770a330f4344c2f0332e882ce5b0a8d5b46",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "67497e0e350dbd8f2d9237e9058f795e884371095d5f9736222025bcd72563bc",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "5f4c629d4032ad708c0aca450b5173b4761160b040686e9b644429de1642affd",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-d8w7poqn.js",
+          ".vite/build/index.chunk-dzc5rffs.js",
+          ".vite/build/index.chunk-mw68u5n0.js",
+          ".vite/build/index.chunk-nc6b8wxe.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "fb6a65e03b5d6e33915d17714c8a83a9f09770c6e8afd6e3b24f82887532c931",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "5f4c629d4032ad708c0aca450b5173b4761160b040686e9b644429de1642affd",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "c21d068aa169404ccd2bfa08b6ce548b42910584dd9f2f99295ad98d168452b6",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.56994.1",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236",
+      "restored": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+      "languageHeader": "eeff5687778b114e59fd62df59920d4974d2b092b7e132105d15531ab5f26939",
+      "packDigest": "8872f5cf05cb12945a00458b325dc43758a5dbefae9556e0ee3844e1cb2c986f",
+      "secondaryEntries": 34,
+      "secondaryHeader": "fb7eb2a6f34abd238210c5516dc1ab1062805ef3cd63ebdb6089d57bd0cdd3dd",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "cf1d3f961577952701e818d5e715c6e8609d8c7bec80b1ba6b53ec7ce57ebd14",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "2211784dd167259e8b60df4fdcc0d4bce8c9206f20413141ef7a8f1b7436bec7",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-bkwv0gyg.js",
+          ".vite/build/index.chunk-kpcirbdp.js",
+          ".vite/build/index.chunk-lp85ts5x.js",
+          ".vite/build/index.chunk-mhjoix3w.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "eeff5687778b114e59fd62df59920d4974d2b092b7e132105d15531ab5f26939",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "2211784dd167259e8b60df4fdcc0d4bce8c9206f20413141ef7a8f1b7436bec7",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "6a66f6e0d30d9663f68010ba7c659423588ba3b68bfb29e93893597f3e98970d",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.56994.1",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236",
+      "restored": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+      "languageHeader": "a4d181d2a5f6ae1ccc3f71271c991ee6ab89abc3e16008a84901a688f995adba",
+      "packDigest": "a82ff6267edccab258ca2aa676e92a9a1ee435a20f0c928ac25239ee2e07ac43",
+      "secondaryEntries": 34,
+      "secondaryHeader": "ab4c59bd403e44a902c1d9eb9f4776e6f1ee187807eb353bfb78354def9e8dbd",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "cf1d3f961577952701e818d5e715c6e8609d8c7bec80b1ba6b53ec7ce57ebd14",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "d4bdcbcd3bae4f695c4ed2dc2bde5006a99e02e86b67e7133cce877e609367cc",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-bkwv0gyg.js",
+          ".vite/build/index.chunk-kpcirbdp.js",
+          ".vite/build/index.chunk-lp85ts5x.js",
+          ".vite/build/index.chunk-mhjoix3w.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "a4d181d2a5f6ae1ccc3f71271c991ee6ab89abc3e16008a84901a688f995adba",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "d4bdcbcd3bae4f695c4ed2dc2bde5006a99e02e86b67e7133cce877e609367cc",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "6e8efeb52f59a823bbdb0493f1183e47aaaa925d0dff8a2e63959c3ab8df20f1",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "19.56994.1",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "3383a519a11793d104b9fb9a2fdaf519dbf1f9f06e87dcf6f52a829078329236",
+      "restored": "5b7dcb9855c227a423d7c5d255e4bd5d25aa8a9bc15b3307837b63a4c328d542",
+      "languageHeader": "132567f49c5e6fe6c8e89827e303f2c60e4535d14e00a026440aa68a1077675d",
+      "packDigest": "cf300022588ad0d241d78ace26401b8cc2a1774dcbd4f9ac7409925d1d781a94",
+      "secondaryEntries": 34,
+      "secondaryHeader": "b745c60d3382d1cc3a6dc7f55fd328f155871e1468b4440d53c26e0ba859e2ed",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "cf1d3f961577952701e818d5e715c6e8609d8c7bec80b1ba6b53ec7ce57ebd14",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "517c137ca7eb2c09a207e33fbbf6e4eeaa070d4a2de2d85be34a68070ab3d33d",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-bkwv0gyg.js",
+          ".vite/build/index.chunk-kpcirbdp.js",
+          ".vite/build/index.chunk-lp85ts5x.js",
+          ".vite/build/index.chunk-mhjoix3w.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 13,
+        "header": "132567f49c5e6fe6c8e89827e303f2c60e4535d14e00a026440aa68a1077675d",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 12
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 21,
+        "controlHeader": "517c137ca7eb2c09a207e33fbbf6e4eeaa070d4a2de2d85be34a68070ab3d33d",
+        "controlOnly": [],
+        "entries": 21,
+        "header": "e574cc36aa8f6da7e5373dc944181f587e41e71c11dfcf67e652925020fd1533",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 19
+      }
+    },
+    {
+      "app": "claude",
+      "version": "20.3155.1",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f",
+      "restored": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+      "languageHeader": "ac9f72e6156c47f6a4af6f49b15411ba14f8b61253c581737c7970184d7e5203",
+      "packDigest": "8872f5cf05cb12945a00458b325dc43758a5dbefae9556e0ee3844e1cb2c986f",
+      "secondaryEntries": 33,
+      "secondaryHeader": "27c73aa0466cd4e8a3224e052d9b960e34fa58c62c9f27336ccf11e7ed09e7fa",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "cc74b20d42e9ddb2e95aaa9f503b03ecae2824388c10fcfc847da0e26d40a1d5",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "85836ed8afba3e60085f4cca824780b3d4bfa7c769fb6a62ba22564f7508c55f",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-5xh687h2.js",
+          ".vite/build/index.chunk-enn28u51.js",
+          ".vite/build/index.chunk-i19kycl1.js",
+          ".vite/build/index.chunk-k52ebs3n.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 12,
+        "header": "ac9f72e6156c47f6a4af6f49b15411ba14f8b61253c581737c7970184d7e5203",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 11
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "85836ed8afba3e60085f4cca824780b3d4bfa7c769fb6a62ba22564f7508c55f",
+        "controlOnly": [],
+        "entries": 20,
+        "header": "56b21c5c0128d54d518fa9de06e6330dc90ffd6665bdf3b224d12ed2b29bcf2a",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 18
+      }
+    },
+    {
+      "app": "claude",
+      "version": "20.3155.1",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f",
+      "restored": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+      "languageHeader": "11e9faf3c90afc579ff77c9148c44b3058cd69616368a82d04d5471c9ec9639b",
+      "packDigest": "a82ff6267edccab258ca2aa676e92a9a1ee435a20f0c928ac25239ee2e07ac43",
+      "secondaryEntries": 33,
+      "secondaryHeader": "6c3dae1d4f652b5f079884d8592fc8b5f105b2a10ae993d4e2513c429a55d9a8",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "cc74b20d42e9ddb2e95aaa9f503b03ecae2824388c10fcfc847da0e26d40a1d5",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "df6b19a8b6c3295485be76c3d7699cc9800fa8e88cedb25b7abec40358c2c1ca",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-5xh687h2.js",
+          ".vite/build/index.chunk-enn28u51.js",
+          ".vite/build/index.chunk-i19kycl1.js",
+          ".vite/build/index.chunk-k52ebs3n.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 12,
+        "header": "11e9faf3c90afc579ff77c9148c44b3058cd69616368a82d04d5471c9ec9639b",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 11
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "df6b19a8b6c3295485be76c3d7699cc9800fa8e88cedb25b7abec40358c2c1ca",
+        "controlOnly": [],
+        "entries": 20,
+        "header": "9ba94ceaf3e0d247a7231699e1faa7264ae8fb1353223065ae647b73f2b14683",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 18
+      }
+    },
+    {
+      "app": "claude",
+      "version": "20.3155.1",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "9bf5fc27fb8c5ce6292e215400859c16073fe69c1572be621216f83f3669580f",
+      "restored": "85406a33c468e7bf06709cc4f2f058d6ac0e447b0d4d912aa2c94d9b274abd71",
+      "languageHeader": "49c5573cb75152647198002b80b1b3ea77352fef9078a3966c7136f5e1e4cef1",
+      "packDigest": "cf300022588ad0d241d78ace26401b8cc2a1774dcbd4f9ac7409925d1d781a94",
+      "secondaryEntries": 33,
+      "secondaryHeader": "2216140dd7475b16d726b6f7d12fbf8fd1bba805ad9d6cbbd214ac48b40b8541",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "cc74b20d42e9ddb2e95aaa9f503b03ecae2824388c10fcfc847da0e26d40a1d5",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "b6cc13673d215a4c313c4f3fff2f12e4c30c2210291a363e80fa39817a6d5a1f",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-5xh687h2.js",
+          ".vite/build/index.chunk-enn28u51.js",
+          ".vite/build/index.chunk-i19kycl1.js",
+          ".vite/build/index.chunk-k52ebs3n.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 12,
+        "header": "49c5573cb75152647198002b80b1b3ea77352fef9078a3966c7136f5e1e4cef1",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 11
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "b6cc13673d215a4c313c4f3fff2f12e4c30c2210291a363e80fa39817a6d5a1f",
+        "controlOnly": [],
+        "entries": 20,
+        "header": "dd0140bf0ecd2537d74e942816543ad951cbfa24ffec6c5f64269368df4c646c",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 18
+      }
+    },
+    {
+      "app": "claude",
+      "version": "20.3155.2",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0",
+      "restored": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+      "languageHeader": "1bda3735c57a444ea44aa33c21d6c6a681988448e4a4e82632f6c1fed38123ee",
+      "packDigest": "8872f5cf05cb12945a00458b325dc43758a5dbefae9556e0ee3844e1cb2c986f",
+      "secondaryEntries": 33,
+      "secondaryHeader": "9cdd139a3ee3ce4b0f81be1437930022b591d0cb96c6ade4965c795af864d94a",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "89566774c8b0ef89cde2a8d37f8e95672ce6ef09e20ee206eac4c4ac82968024",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "abccf4c2b16ffb49ff9dfb5e02f6e2a8e0b24dc2e9df6f9ded1af7e69c9c53c8",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-b4vqgwsw.js",
+          ".vite/build/index.chunk-f5dm9mwu.js",
+          ".vite/build/index.chunk-g3ae4xwq.js",
+          ".vite/build/index.chunk-kpkv20ca.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 12,
+        "header": "1bda3735c57a444ea44aa33c21d6c6a681988448e4a4e82632f6c1fed38123ee",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 11
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "abccf4c2b16ffb49ff9dfb5e02f6e2a8e0b24dc2e9df6f9ded1af7e69c9c53c8",
+        "controlOnly": [],
+        "entries": 20,
+        "header": "d1f030baa78f95ed03ee5cf99c9e1b83f09f52ad09d7684ddf33a27f79cc1034",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 18
+      }
+    },
+    {
+      "app": "claude",
+      "version": "20.3155.2",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0",
+      "restored": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+      "languageHeader": "0b164437954fa0fb6fbbd47ad272b6784b7f9e3cdaa6207c43957e276e0da1b8",
+      "packDigest": "a82ff6267edccab258ca2aa676e92a9a1ee435a20f0c928ac25239ee2e07ac43",
+      "secondaryEntries": 33,
+      "secondaryHeader": "a95b2ca4fe5cf597de814f42fa905bf34234a983eddf60123b3f208d9b048483",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "89566774c8b0ef89cde2a8d37f8e95672ce6ef09e20ee206eac4c4ac82968024",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "91d1976b293684023bd6058bcfbae252d4d907fdd355e68777e0005ac8abfebc",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-b4vqgwsw.js",
+          ".vite/build/index.chunk-f5dm9mwu.js",
+          ".vite/build/index.chunk-g3ae4xwq.js",
+          ".vite/build/index.chunk-kpkv20ca.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 12,
+        "header": "0b164437954fa0fb6fbbd47ad272b6784b7f9e3cdaa6207c43957e276e0da1b8",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 11
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "91d1976b293684023bd6058bcfbae252d4d907fdd355e68777e0005ac8abfebc",
+        "controlOnly": [],
+        "entries": 20,
+        "header": "b84394a689bd9061c07760d9c3588076228d67def331382686856535ac4979f3",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 18
+      }
+    },
+    {
+      "app": "claude",
+      "version": "20.3155.2",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "42bafd11c5daa11ce66423643de4a9debc6c983b8b4be880b030615a1b758bf0",
+      "restored": "3e17e6e6e17383b36331dfbb7bee29ac28909b12e7c70a70be85f55a39d1df12",
+      "languageHeader": "a87fbe848286296aef68d41e07637ab8737d6e06fd2b597bc05e23615fa0034d",
+      "packDigest": "cf300022588ad0d241d78ace26401b8cc2a1774dcbd4f9ac7409925d1d781a94",
+      "secondaryEntries": 33,
+      "secondaryHeader": "33175a501a778cc0512c015dd34b4138b7951059e83a9295c2d26e79666c28a2",
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "ion-dist.asar": "89566774c8b0ef89cde2a8d37f8e95672ce6ef09e20ee206eac4c4ac82968024",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "abfdb0ceb4144a47ac6f2885ff0dbb535ffdab2f7c62a417367247f589f2ef8c",
+        "controlOnly": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/cca-claude-portal-main.cjs",
+          ".vite/build/index.chunk-b4vqgwsw.js",
+          ".vite/build/index.chunk-f5dm9mwu.js",
+          ".vite/build/index.chunk-g3ae4xwq.js",
+          ".vite/build/index.chunk-kpkv20ca.js",
+          ".vite/build/launcher.js",
+          ".vite/build/managedConfigSchemas.js"
+        ],
+        "entries": 12,
+        "header": "a87fbe848286296aef68d41e07637ab8737d6e06fd2b597bc05e23615fa0034d",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 11
+      },
+      "configured": {
+        "added": [],
+        "changed": [
+          ".vite/build/cca-claude-portal-config.json",
+          ".vite/build/mainView.js"
+        ],
+        "controlEntries": 20,
+        "controlHeader": "abfdb0ceb4144a47ac6f2885ff0dbb535ffdab2f7c62a417367247f589f2ef8c",
+        "controlOnly": [],
+        "entries": 20,
+        "header": "a73b3f93d6c3d3517c4bbbea13be4067e4175cb486ddc637dcbf6767c37d0b73",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 18
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1209.32027",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00",
+      "restored": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+      "languageHeader": "cf405f7d9c95abe85985eb0955189d45e2afccd7bc2a4492f55190de8cc870c2",
+      "packDigest": "a026951aeee9c8b5df00301b2232c80ba8a36b2af34e149b7e1a51146ec17fbe",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "a0b78111fb6ffdc3f998a984f60bf9cbd2556241514114af857d818872d86c60",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "29cb2100eb346d87a76405315504e442edeb1dea1a1955b9f3a1e10f0e13e006",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "cf405f7d9c95abe85985eb0955189d45e2afccd7bc2a4492f55190de8cc870c2",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "29cb2100eb346d87a76405315504e442edeb1dea1a1955b9f3a1e10f0e13e006",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "90e8e8db55de681730af09da089861e7b34107648e1501a563717506226d4883",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1209.32027",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00",
+      "restored": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+      "languageHeader": "bd3bbf45362cdb3c6ac7db3822bbe1445a7c69f9226f9cc4911030a5563043e1",
+      "packDigest": "7d7ca385f94d689627bf42c7de512d2155e341459439f4b8518f4fc13cd7c0be",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "a0b78111fb6ffdc3f998a984f60bf9cbd2556241514114af857d818872d86c60",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "07203d8824411bb5336f5f5bace02debe01ffa06fe5d03113d1a3b1b2fc47d17",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "bd3bbf45362cdb3c6ac7db3822bbe1445a7c69f9226f9cc4911030a5563043e1",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "07203d8824411bb5336f5f5bace02debe01ffa06fe5d03113d1a3b1b2fc47d17",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "e0db3ee4ea9945204c27a66cb9507ceab47704fe5c3f49407226b4d45dbc6221",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1209.32027",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "80d77aad11e0fc5b7c1bd8e5c076b2e41453499b704b1d62ffe9cac7177ada00",
+      "restored": "c22a25cc172ebd1c7d88106eba0e86ecb4f8fe9264bb64b9f3e2fda741e3a9ae",
+      "languageHeader": "32564b064dfd18ecfca66b4d675b2eb54d32ee18034054c3ce7d68812b2d6811",
+      "packDigest": "47dac44dde6a1bcec7a6733e43dca8b8c9148043cda0d97ac3b7ff5fb524b744",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "a0b78111fb6ffdc3f998a984f60bf9cbd2556241514114af857d818872d86c60",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "89b1919cf003516ef7998a114b02585662fcccffb0b64f13ab4b5e34d09b9019",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "32564b064dfd18ecfca66b4d675b2eb54d32ee18034054c3ce7d68812b2d6811",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-f97620819b38773f.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "89b1919cf003516ef7998a114b02585662fcccffb0b64f13ab4b5e34d09b9019",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "a35ea3c9978ff7c721274dfc863b593a3b80312742080931eaa80e2f5790dc55",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.21740",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9",
+      "restored": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+      "languageHeader": "66f2951e22fb50a3b57ca10b2c7853de9139add8a44130ed3ff6bc1312cb80a7",
+      "packDigest": "a026951aeee9c8b5df00301b2232c80ba8a36b2af34e149b7e1a51146ec17fbe",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "825a89cdfadfcff02b55afcb20c02e34811df5fae83bcd4024f3335b729c9b13",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "49dfb706607e8cbd962056550f311a840af670b4a7f8b34949afeb374cd20b66",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "66f2951e22fb50a3b57ca10b2c7853de9139add8a44130ed3ff6bc1312cb80a7",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "49dfb706607e8cbd962056550f311a840af670b4a7f8b34949afeb374cd20b66",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "f7740fb588516e7d3cdc213f348bfe6750699cca35b449ed61e9fb117ffd0dd9",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.21740",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9",
+      "restored": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+      "languageHeader": "e0e8c94f915b9c60c13d5d6361d85bafca1215144c2dabc049393dff7b599f8b",
+      "packDigest": "7d7ca385f94d689627bf42c7de512d2155e341459439f4b8518f4fc13cd7c0be",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "825a89cdfadfcff02b55afcb20c02e34811df5fae83bcd4024f3335b729c9b13",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "eeaeac5fa6312c0614db504f3c341cafe3882c0f1bc4960fdd499a7862156f09",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "e0e8c94f915b9c60c13d5d6361d85bafca1215144c2dabc049393dff7b599f8b",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "eeaeac5fa6312c0614db504f3c341cafe3882c0f1bc4960fdd499a7862156f09",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "66a012eb55cbf8906d2bc6880f7eaf937482f9fba6fc6d47c198cc9db01f24ea",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.21740",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "03813c47c06889ad011d1f388a33dc16aa9b1013230a440cba0f3258e1575bd9",
+      "restored": "1624e6648e2c1101286bb260797bcf1c6f7253da3313234d5b221474b0e01608",
+      "languageHeader": "22ddaba27016af35c4cb669f65b62b4e229e146ff24751659c01cd96828fb86e",
+      "packDigest": "47dac44dde6a1bcec7a6733e43dca8b8c9148043cda0d97ac3b7ff5fb524b744",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "825a89cdfadfcff02b55afcb20c02e34811df5fae83bcd4024f3335b729c9b13",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "591837a959ee4f4ac2fba9b38d79dac1d37f256fc70f2647c60c187e8cc4081e",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "22ddaba27016af35c4cb669f65b62b4e229e146ff24751659c01cd96828fb86e",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "591837a959ee4f4ac2fba9b38d79dac1d37f256fc70f2647c60c187e8cc4081e",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "f078e7c09a8aea02db972ca2706c82df13c3eefe68a500e26b1a35496cae3135",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.32238",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f",
+      "restored": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+      "languageHeader": "c21b84de5ef3a62db6e21a11ad9193367850829d16e8974b547360afe1472ca7",
+      "packDigest": "a026951aeee9c8b5df00301b2232c80ba8a36b2af34e149b7e1a51146ec17fbe",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "68b3f6953b5ccd7948d6f66239567333ef6076839891c17d8e7e2e49666b0b78",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "c21b84de5ef3a62db6e21a11ad9193367850829d16e8974b547360afe1472ca7",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "68b3f6953b5ccd7948d6f66239567333ef6076839891c17d8e7e2e49666b0b78",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "2fd8f89af7e2a62865680b3c8eef3206b03e34cce3e4fd75ecdb887882846968",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.32238",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f",
+      "restored": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+      "languageHeader": "acc09a8723a843ee04e611118a7a612644a1b54b77a6b9e81a2f526c016c651f",
+      "packDigest": "7d7ca385f94d689627bf42c7de512d2155e341459439f4b8518f4fc13cd7c0be",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "9c228a07c6f32530844e36f79f5489907fba0374e57f964dda2f4260cb45990e",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "acc09a8723a843ee04e611118a7a612644a1b54b77a6b9e81a2f526c016c651f",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "9c228a07c6f32530844e36f79f5489907fba0374e57f964dda2f4260cb45990e",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "b575ad4fa25ca68ae66b0a311e672c99141140228e9420d0c838e880aa292d9a",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.32238",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f",
+      "restored": "3037e1c0b361f13e5150af8fc0d64c103a85c821971f241eaa36a46a83ef8023",
+      "languageHeader": "b69f426fa31afd15b50134710ef6ad30e5e1da8633f245403f5fc4025a58a1d5",
+      "packDigest": "47dac44dde6a1bcec7a6733e43dca8b8c9148043cda0d97ac3b7ff5fb524b744",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "d0d0976cc233b91f6c64f3f3dc9e2c17c54ec53975df18d38220eb388f5b7493",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "b69f426fa31afd15b50134710ef6ad30e5e1da8633f245403f5fc4025a58a1d5",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "d0d0976cc233b91f6c64f3f3dc9e2c17c54ec53975df18d38220eb388f5b7493",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "967e6a89071f7e1df3892cf9288769d90b317449916add7c30eba03075034143",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.42035",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71",
+      "restored": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+      "languageHeader": "3ca50f115f7d366737931aa075071e738c55e306e2aee2a55728364fdbf8b385",
+      "packDigest": "a026951aeee9c8b5df00301b2232c80ba8a36b2af34e149b7e1a51146ec17fbe",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "56c3386c2bbb5d8015575e4c6ace10b08e363d3872567bee1f64871c615332fb",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "fd925f32384bb22a76489ab83236dd645d7d1fcd34176f48437b4876fe8055dd",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "3ca50f115f7d366737931aa075071e738c55e306e2aee2a55728364fdbf8b385",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "fd925f32384bb22a76489ab83236dd645d7d1fcd34176f48437b4876fe8055dd",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "d86a34dfff059f110b7d4e7c101bdae5b9c7a6401648e7d0e4b07d5da7a0207d",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.42035",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71",
+      "restored": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+      "languageHeader": "5e939cfaf76f1e7567c22a0b0e2954cb201f7d534b136ad3fc4e800f4d1324d3",
+      "packDigest": "7d7ca385f94d689627bf42c7de512d2155e341459439f4b8518f4fc13cd7c0be",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "56c3386c2bbb5d8015575e4c6ace10b08e363d3872567bee1f64871c615332fb",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "7f26f083b7cac18857c7512d62f9f78a10cd68b10ad9e63b91e8631b707bab94",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "5e939cfaf76f1e7567c22a0b0e2954cb201f7d534b136ad3fc4e800f4d1324d3",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "7f26f083b7cac18857c7512d62f9f78a10cd68b10ad9e63b91e8631b707bab94",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "b13254184141514d900047156135b1b4977ca27d93e9e81ba7337916b20d659c",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1212.42035",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "8639b25fecc390359aca96c268bb263c1faa79155692232174224b340c1b8c71",
+      "restored": "3c17629d3a291dd014859ca59dab112688c67ef479586476f063a098e9084d1e",
+      "languageHeader": "9bb86233f61c461fd83ad7926a970031a7efdea776570fa95855c052f311d7c2",
+      "packDigest": "47dac44dde6a1bcec7a6733e43dca8b8c9148043cda0d97ac3b7ff5fb524b744",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "56c3386c2bbb5d8015575e4c6ace10b08e363d3872567bee1f64871c615332fb",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "6230355fdfa70ef6d936b7f8b825e9d64e4cce84c9595cbd111ccf5d8b4d71d7",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "9bb86233f61c461fd83ad7926a970031a7efdea776570fa95855c052f311d7c2",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-916-bfeb7a0114e5adf2.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "6230355fdfa70ef6d936b7f8b825e9d64e4cce84c9595cbd111ccf5d8b4d71d7",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "4a7e50ad7211e97051cb78c6798d710d4f21ed2765e7dcf4feb92a8d840f36ab",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1215.22330",
+      "locale": "zh-CN",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3",
+      "restored": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+      "languageHeader": "d9567c21e0da32324a26d830d277734e3fd1ea99e22b9a43a8b80c3b0481df54",
+      "packDigest": "a026951aeee9c8b5df00301b2232c80ba8a36b2af34e149b7e1a51146ec17fbe",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-134-97e327d8de95d3cf.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "4998f17ab18e59cb819b17870571fe3df27ce1f490c137643370d3b64dc6e897",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "d9567c21e0da32324a26d830d277734e3fd1ea99e22b9a43a8b80c3b0481df54",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-134-97e327d8de95d3cf.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "4998f17ab18e59cb819b17870571fe3df27ce1f490c137643370d3b64dc6e897",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "1e0df1dbdf0b813e540f0db8a4a0a333db43733e53e29c45e83d9914367e3df5",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1215.22330",
+      "locale": "zh-TW",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3",
+      "restored": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+      "languageHeader": "cb3b349cefd1b23175a3504c9df79ce9c561c1fb0732b95ccd3942563e1786ff",
+      "packDigest": "7d7ca385f94d689627bf42c7de512d2155e341459439f4b8518f4fc13cd7c0be",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-134-97e327d8de95d3cf.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "54794127be4f1c868539e4741473813418b8239e6074d985ad3cfb7f2aabef78",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "cb3b349cefd1b23175a3504c9df79ce9c561c1fb0732b95ccd3942563e1786ff",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-134-97e327d8de95d3cf.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "54794127be4f1c868539e4741473813418b8239e6074d985ad3cfb7f2aabef78",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "707b2b135bfc220f88b09b01632deec8d9542bbaaa2ab7a93f34e41432910709",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    },
+    {
+      "app": "codex",
+      "version": "26.1215.22330",
+      "locale": "zh-HK",
+      "baseline": "VerifiedOfficialBaseline",
+      "exe": "b21d85ce8491691393e66eaf99e82cce40ef4c7c91920af28ff720f9c2f9f8a3",
+      "restored": "636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0",
+      "languageHeader": "64b4c6f675ce405cbde3b322a9f8f1b0d0bcf9dc7646569ac867a322ea281ddb",
+      "packDigest": "47dac44dde6a1bcec7a6733e43dca8b8c9148043cda0d97ac3b7ff5fb524b744",
+      "secondaryEntries": 0,
+      "secondaryHeader": null,
+      "backup": "verified-official-baseline",
+      "schema": 1,
+      "webview.asar": "dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce",
+      "backupChecked": true,
+      "restoreChecked": true,
+      "default": {
+        "added": [],
+        "changed": [
+          ".vite/build/early-bootstrap-134-97e327d8de95d3cf.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "52e2626460453a8caec1bf4025e940fc55f74fb69a607b81a46353d7c0f112c2",
+        "controlOnly": [
+          ".vite/build/cca-account-portal-install-v1.json",
+          ".vite/build/cca-account-portal.cjs"
+        ],
+        "entries": 9,
+        "header": "64b4c6f675ce405cbde3b322a9f8f1b0d0bcf9dc7646569ac867a322ea281ddb",
+        "policyChecked": true,
+        "portalInstalled": false,
+        "unchangedEntries": 7
+      },
+      "configured": {
+        "added": [
+          ".vite/build/app-server-host.js",
+          ".vite/build/cca-route-switch.cjs",
+          ".vite/build/cca-route-switch.node"
+        ],
+        "changed": [
+          ".vite/build/early-bootstrap-134-97e327d8de95d3cf.js",
+          ".vite/build/preload.js"
+        ],
+        "controlEntries": 11,
+        "controlHeader": "52e2626460453a8caec1bf4025e940fc55f74fb69a607b81a46353d7c0f112c2",
+        "controlOnly": [],
+        "entries": 14,
+        "header": "65cd45502ed1004412e414c2b974660470e25f99c7eae162e7cafb9cbd534f8b",
+        "policyChecked": true,
+        "portalInstalled": true,
+        "unchangedEntries": 9
+      }
+    }
+  ]
+}

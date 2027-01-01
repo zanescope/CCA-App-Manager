@@ -2,6 +2,10 @@
 
 ## 最新复核
 
+2027-01-02。基线 `b3645ad`，修复提交 `0aa51d0`。[合流复核与安装包验收](merged-catalog-b3645ad.md)覆盖应用版本与安装包身份、缓存与目录原文、不同安装根、双配置构建及 Windows 与 Fedora 实装。Windows、Ubuntu WSL 各两套配置均通过 9/9。见[实装数据](merged-catalog-b3645ad.json)和[固定样本配对](dual-replay-0aa51d0.json)。
+
+## 上轮接管与并发复核
+
 2027-01-02。基线 `ffa0667`，修复提交 `ce17ba1`。[Windows 接管、卸载和 GNOME 时序复验](windows-keyring-ffa0667.md)在 `149793d` 完成合流，覆盖显式选择、同配置副本隔离、不同配置共存、带接管覆盖和卸载、快捷方式中断恢复及密钥环服务换主。Windows 和 Ubuntu WSL 双配置各 9/9。[验收证据](windows-keyring-ffa0667.json)含四组 Windows 实装和两组 Fedora 安装记录。
 
 ## 上轮 Windows 安装与密钥环复核
