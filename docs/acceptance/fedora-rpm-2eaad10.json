@@ -1,0 +1,478 @@
+{
+  "baseline": "2eaad10b8b11258955d699f3cd3dabda0931fa1e",
+  "acceptanceTests": "43ca648a23b90987a829a5dbc8b3c99bbf04594c",
+  "managerVersion": "0.1.0",
+  "artifactManifest": "linux-packaging-636d2c8.json",
+  "image": {
+    "variant": "Fedora WSL Base 45-1.4 x86_64",
+    "sha256": "d20e476140d4cb121b85b1ad2b8fd6bf9fc2750140a7212ad4051ae3c6bd1e23",
+    "checksumSigningKey": "4F50A6114CD5C6976A7F1179655A4B02F577861E",
+    "checksumSignatureVerified": true,
+    "host": "WSL 2",
+    "gtk": "3.24.52",
+    "webkitgtk": "2.54.5",
+    "weston": "15.0.2",
+    "gnomeKeyring": "51.1",
+    "network": "loopback interface only during GUI tests",
+    "procfs": "hidepid=2",
+    "display": [
+      "Xvfb",
+      "Wayland with Weston nested on Xvfb"
+    ]
+  },
+  "scope": "Local unsigned RPM checks. Each transaction pair contains install then removal. Only the last pair per track counts for the 24 RPM scenarios. The 4 AppImage runs used direct forwarding, with both RPM handlers absent.",
+  "fedora": {
+    "configured": {
+      "transactions": [
+        [
+          6,
+          8
+        ],
+        [
+          14,
+          15
+        ]
+      ],
+      "rpmSha256": "bd02c6e671f0fe807e1befa64718ad195dc49166d7a725cb133669475c9986c8",
+      "checks": [
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "cold",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "forward",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "vault-local",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "vault-lock",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "vault-reconnect",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "portal-claude",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "x11",
+          "case": "portal-codex",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "cold",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "forward",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "vault-local",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "vault-lock",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "vault-reconnect",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "portal-claude",
+          "passed": true
+        },
+        {
+          "track": "configured",
+          "backend": "wayland",
+          "case": "portal-codex",
+          "passed": true
+        }
+      ],
+      "installedSha256": "21f8dd69b685518d93a27a487526ba5b04cde1152689ff3ed4830675cab05be3",
+      "installedVersion": "cca-app-manager-0.1.0-1.x86_64",
+      "handlers": [
+        "cca",
+        "cca-portal"
+      ],
+      "appimageSha256": "8c6c6ae37c760d1d53b8b3d3b38ae5fe9843aec7ff943db5ea9276c4efece8ea",
+      "finalInstallRemoveTransaction": [
+        14,
+        15
+      ],
+      "postRemoval": {
+        "installed": false,
+        "filesRemaining": 0,
+        "handlersRemaining": 0
+      },
+      "files": {
+        "program": "0755",
+        "desktop": "0644",
+        "icons": [
+          "0644",
+          "0644"
+        ]
+      },
+      "rpmVerificationPassed": true,
+      "desktopFileValid": true
+    },
+    "default": {
+      "transactions": [
+        [
+          4,
+          5
+        ],
+        [
+          9,
+          10
+        ],
+        [
+          12,
+          13
+        ],
+        [
+          16,
+          17
+        ]
+      ],
+      "rpmSha256": "dadcd452c5a3fceda95982bf8196cb848bab56bd34408e92e227b18919ff2bab",
+      "checks": [
+        {
+          "track": "default",
+          "backend": "x11",
+          "case": "cold",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "x11",
+          "case": "forward",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "x11",
+          "case": "vault-local",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "x11",
+          "case": "vault-lock",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "x11",
+          "case": "vault-reconnect",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "wayland",
+          "case": "cold",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "wayland",
+          "case": "forward",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "wayland",
+          "case": "vault-local",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "wayland",
+          "case": "vault-lock",
+          "passed": true
+        },
+        {
+          "track": "default",
+          "backend": "wayland",
+          "case": "vault-reconnect",
+          "passed": true
+        }
+      ],
+      "installedSha256": "8443b9118a177d2afd5aa3034d477341d10ac54e72c018f365c1080e4f07f7ca",
+      "installedVersion": "cca-app-manager-0.1.0-1.x86_64",
+      "handlers": [
+        "cca"
+      ],
+      "appimageSha256": "2c22a0af24244e4919776806de4ce831a75efb19c109a6d8280c536442719096",
+      "finalInstallRemoveTransaction": [
+        16,
+        17
+      ],
+      "postRemoval": {
+        "installed": false,
+        "filesRemaining": 0,
+        "handlersRemaining": 0
+      },
+      "files": {
+        "program": "0755",
+        "desktop": "0644",
+        "icons": [
+          "0644",
+          "0644"
+        ]
+      },
+      "rpmVerificationPassed": true,
+      "desktopFileValid": true
+    },
+    "scripts": {
+      "check-fedora-rpm.sh": "7712b33685cfd98e62ee3885a126445bca83655cb1362e91eba04c50efafad3a",
+      "display.sh": "9ab13820bf2fa6d0bf786c8e4a80c3546573efe59a9338a9e30bcbf17c118dfc",
+      "rpm-desktop.py": "147a180da5bf911af9f1dd6e8895a9ad8ca12e57a0fafdc12340d1f4a61385d5",
+      "rpm_vault.py": "9ae6a1ad354b8a490f67d8882ba37f4e62c3bf8b68438d2ef6d53a3e4bac1c04"
+    },
+    "negatives": [
+      "wrongInstalledTrack",
+      "unexpectedDriveMount"
+    ],
+    "appimage": [
+      {
+        "track": "default",
+        "backend": "x11",
+        "case": "forward",
+        "passed": true
+      },
+      {
+        "track": "default",
+        "backend": "wayland",
+        "case": "forward",
+        "passed": true
+      },
+      {
+        "track": "configured",
+        "backend": "x11",
+        "case": "forward",
+        "passed": true
+      },
+      {
+        "track": "configured",
+        "backend": "wayland",
+        "case": "forward",
+        "passed": true
+      }
+    ]
+  },
+  "keyringLimit": "GNOME service loss was observed in one earlier attempt. The final suite distinguishes service ownership, cancellation, recovery through restart, and independent D-Bus reactivation. Interactive in-place password entry remains unverified.",
+  "windows": {
+    "packages": {
+      "arm64-configured-nsis": {
+        "file": "CCA-App-Manager_0.1.0_arm64-setup.exe",
+        "installerSha256": "4be4332328905a88f29720d11b7911ef9c77039d640736ff30b44cd4abc92981",
+        "payloadSha256": "d6c084b80ee04894c26de5de4a0f7879cf34d528c8f1ad3895e044e4a319a07e",
+        "machine": "arm64",
+        "format": "nsis",
+        "mode": "configured"
+      },
+      "arm64-configured-msi": {
+        "file": "CCA-App-Manager_0.1.0_arm64_en-US.msi",
+        "installerSha256": "6b03ce4f4097894900ea64312aead4a149d4ec92379dd970b6ac868474220d05",
+        "payloadSha256": "847ffbdb36d9349968b5f2a3e027386dd604cae919707d27729bbbeafedb83a7",
+        "machine": "arm64",
+        "format": "msi",
+        "mode": "configured",
+        "allUsers": true,
+        "protocols": [
+          "cca",
+          "cca-portal"
+        ],
+        "webviewBootstrap": true
+      },
+      "arm64-default-nsis": {
+        "file": "CCA-App-Manager_0.1.0_arm64-setup.exe",
+        "installerSha256": "a5f85b55798202b26443168955106ac001fe132d1a537fa97000704ea650d395",
+        "payloadSha256": "a943e4962d62f4457d9b18acddb0364528e6049f329a11fd0cb9520c0fd5cdd8",
+        "machine": "arm64",
+        "format": "nsis",
+        "mode": "default"
+      },
+      "arm64-default-msi": {
+        "file": "CCA-App-Manager_0.1.0_arm64_en-US.msi",
+        "installerSha256": "5204253fd0758c6bfb83a0cdc62a1501ed94282c6dfa7c0b2e3a05e6503f88f9",
+        "payloadSha256": "1e824f20ee14a0edc22306f182cf1148ee8b460d9241f676f95bb3120b54f6ca",
+        "machine": "arm64",
+        "format": "msi",
+        "mode": "default",
+        "allUsers": true,
+        "protocols": [
+          "cca"
+        ],
+        "webviewBootstrap": true
+      },
+      "x64-configured-nsis": {
+        "file": "CCA-App-Manager_0.1.0_x64-setup.exe",
+        "installerSha256": "a2f1a3333d248c5e91dffe5b3421f021a505fbc636f00ddbe3062e9cf62cb876",
+        "payloadSha256": "f4df1bb1ba8cd47fcbb87f03cc62442a83b8996c3638b941350713a8807d246f",
+        "machine": "x64",
+        "format": "nsis",
+        "mode": "configured"
+      },
+      "x64-configured-msi": {
+        "file": "CCA-App-Manager_0.1.0_x64_en-US.msi",
+        "installerSha256": "4b03096a091224a8353ceff68579b2500693435f109f02e03b94dc4fe6afe659",
+        "payloadSha256": "b3b1601aab0669c411881403622c96c1a10f3566f7cc107eaddf07aa3fd64768",
+        "machine": "x64",
+        "format": "msi",
+        "mode": "configured",
+        "allUsers": true,
+        "protocols": [
+          "cca",
+          "cca-portal"
+        ],
+        "webviewBootstrap": true
+      },
+      "x64-default-nsis": {
+        "file": "CCA-App-Manager_0.1.0_x64-setup.exe",
+        "installerSha256": "b5b0526b54b8cb6192be9dd1659bf5294eeadfc366e6814ee3a61b3e3ca9cbdc",
+        "payloadSha256": "b631d7406ae0e67b92318f54c76f41936b51bdc8a3db701c59e6634eea168318",
+        "machine": "x64",
+        "format": "nsis",
+        "mode": "default"
+      },
+      "x64-default-msi": {
+        "file": "CCA-App-Manager_0.1.0_x64_en-US.msi",
+        "installerSha256": "d671c3c1fe21e966a0bf3aca09b34150f1c0e419572b2568433322f97409812f",
+        "payloadSha256": "93e5dfd9f9eba1b3df1d43abcfdf91c29e0fa89d5d7ceef224dbb26230ac7e3d",
+        "machine": "x64",
+        "format": "msi",
+        "mode": "default",
+        "allUsers": true,
+        "protocols": [
+          "cca"
+        ],
+        "webviewBootstrap": true
+      }
+    },
+    "upgradeCode": "{D70F8505-24D5-573D-82CB-E273BA3756F0}",
+    "host": {
+      "arch": "x64",
+      "virtualMachinePlatform": true,
+      "sandboxEnabled": false,
+      "fullHyperVEnabled": false,
+      "adminSession": false
+    },
+    "installerExecution": false,
+    "offlineKits": 8,
+    "sandboxDefinitionsChecked": 4,
+    "webview2LockedFixture": true,
+    "protocolFixture": true
+  },
+  "gates": {
+    "commandsPassedPerGroup": 9,
+    "strictTypeScript": true,
+    "note": "Pass and existing skip or ignore counts per suite. IPC is a subset of Rust workspace tests.",
+    "frontendPassedPerGroup": 942,
+    "domPassedPerGroup": 12,
+    "additionalScriptsPassedPerGroup": 4,
+    "groups": {
+      "Windows-default": {
+        "node": [
+          541,
+          4
+        ],
+        "Rust": [
+          1541,
+          47
+        ],
+        "IPC": [
+          85,
+          1
+        ]
+      },
+      "Ubuntu-WSL-default": {
+        "node": [
+          543,
+          3
+        ],
+        "Rust": [
+          1437,
+          32
+        ],
+        "IPC": [
+          83,
+          0
+        ]
+      },
+      "Windows-configured": {
+        "node": [
+          541,
+          4
+        ],
+        "Rust": [
+          1546,
+          48
+        ],
+        "IPC": [
+          90,
+          1
+        ]
+      },
+      "Ubuntu-WSL-configured": {
+        "node": [
+          543,
+          3
+        ],
+        "Rust": [
+          1442,
+          32
+        ],
+        "IPC": [
+          88,
+          0
+        ]
+      }
+    },
+    "crossChecks": {
+      "profiles": [
+        "default",
+        "configured"
+      ],
+      "targets": [
+        "aarch64-pc-windows-msvc",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin"
+      ],
+      "totalPassed": 8
+    }
+  }
+}

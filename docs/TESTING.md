@@ -118,6 +118,66 @@ npm run tauri:build -- --target aarch64-pc-windows-msvc --bundles nsis,msi --ci 
 4. 封装中断后若提示 Linux 包类型错误，请在新的 `CARGO_TARGET_DIR` 编译，再封装。不要直接改写二进制标记。真实启动复验应覆盖只读挂载点的 `AppRun`、DEB 安装后的桌面入口和 RPM 对应平台的安装入口。检查窗口中是否确实出现三个客户端，不能以文件列表或进程存活代替。
 5. 记录配置类型、目标架构、格式、签名状态、文件长度、SHA-256 及同条件的差值。分别核对安装内容与分发包体积。复现记录见[Linux 启动复验](acceptance/linux-packaging-636d2c8.md)和[双配置体积报告](acceptance/package-size-e7614af.md)。`npm run test:privacy` 包含目录隔离、模板一致性、Windows 资源核验和 AppImage 保护测试，其中 Python 用例仅在 Linux 执行。
 
+## Fedora 45 隔离安装与桌面验收
+
+[复验记录](acceptance/fedora-rpm-2eaad10.md)和[逐项结果](acceptance/fedora-rpm-2eaad10.json)对应 x86_64 的两份本地 RPM。通过解包测试后仍须真实安装。每次安装前核对 SHA-256、包名、版本和架构。仅在专用测试客体内运行以下命令。
+
+### 准备客体
+
+1. 将测试虚拟磁盘放在构建目录之外。例如 WSL 2 使用独立发行版名和专用目录。新建时按 [WSL 导入说明](https://learn.microsoft.com/en-us/windows/wsl/use-custom-distro)导入已核验 Fedora 签名与摘要的镜像。不要注销或覆盖其他同名客体。不要将宿主的账户或配置目录共享给测试用户。WSL 内的 `/etc/wsl.conf` 可在 `[automount]` 下设置 `enabled=false`，在 `[interop]` 下设置 `enabled=false` 和 `appendWindowsPath=false`。重启该测试客体使设置生效。
+2. 使用 Fedora 自身的受信仓库安装工具。示例在新建的独立 Fedora 45 中执行。保留系统默认的仓库签名检查。首次安装建议使用全新的测试目录。按需要准备 Xvfb、Weston、D-Bus、AT-SPI、GNOME Keyring、GIO、字体和软件渲染依赖。
+
+```sh
+dnf install xorg-x11-server-Xvfb xorg-x11-xauth weston dbus-daemon dbus-tools \
+  python3-dbus python3-gobject at-spi2-core gobject-introspection gawk \
+  xdg-utils xdg-dbus-proxy desktop-file-utils mesa-dri-drivers libglvnd-gles \
+  google-noto-sans-cjk-vf-fonts gnome-keyring bubblewrap libX11 glib2
+id ccaqa >/dev/null 2>&1 || useradd --create-home --shell /bin/bash ccaqa
+```
+
+3. 将 [Fedora 验收脚本](../tests/linux-acceptance/)放到客体的 `/opt/cca-qa`，脚本目录由 root 管理，普通用户可读、不可写。把两份已核验 RPM 分别命名为 `default.rpm`、`configured.rpm`，放到 root 专用的 `/var/lib/cca-acceptance`。不要让两份同名、同版本的包互相覆盖。首次运行前确认客体未安装 CCA-App-Manager，且两种协议均未关联。不要把本地未签名包当作发行包。
+4. 对应本次定制策略的账户门户测试只需要包含 `flavorId` 和 `portalId` 两个公开标识的 JSON 对象，后者来自 `clientPortal.portalId`。通过标准输入传递，或放在仅 root 可读的 `/run/cca-acceptance/ids.json`。不传配置正文、URL、API Key 或令牌。客体重启后重新提供标识。只有实际启用对应入口的定制配置才能使用以下两项门户测试。
+
+### 分配置执行
+
+用 root 在专用客体中运行下面的 Bash 流程。先执行默认包，确认卸载完成后再运行定制包。若中途失败，保留现场，检查日志并确认对应安装记录后再处理。不要据此卸载日常系统的同名程序。
+
+```bash
+set -euo pipefail
+cd /var/lib/cca-acceptance
+track=default  # 第二轮改用 configured
+rpm="./$track.rpm"
+if rpm -q cca-app-manager >/dev/null; then exit 1; fi
+rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' "$rpm"
+dnf install "$rpm"
+rpm -V cca-app-manager
+rpm -Vp "$rpm"
+rpm -ql cca-app-manager >"$track.paths"
+desktop-file-validate /usr/share/applications/CCA-App-Manager.desktop
+probe=/opt/cca-qa/check-fedora-rpm.sh
+for backend in x11 wayland; do
+  for scenario in cold forward vault-lock vault-reconnect vault-local; do
+    timeout 215 bash "$probe" "$track" "$backend" "$scenario"
+  done
+  if [[ "$track" == configured ]]; then
+    for client in codex claude; do
+      timeout 215 bash "$probe" "$track" "$backend" "portal-$client" \
+        </run/cca-acceptance/ids.json
+    done
+  fi
+done
+rpm -V cca-app-manager
+dnf remove --no-autoremove cca-app-manager
+if rpm -q cca-app-manager >/dev/null; then exit 1; fi
+while IFS= read -r path; do
+  [[ ! -e "$path" && ! -L "$path" ]]
+done <"$track.paths"
+```
+
+最后用干净的普通用户会话查询 `gio mime x-scheme-handler/cca` 和 `gio mime x-scheme-handler/cca-portal`，核对卸载后关联回到安装前状态。保留 DNF 事务号、文件权限、每个场景的结果和错误输出。启动脚本只验证已安装程序，没有自动安装、卸载或修改宿主的步骤。每个场景必须正常退出并输出对应配置、后端、用例和 `passed=true`。
+
+[桌面探针](../tests/linux-acceptance/rpm-desktop.py)验证桌面入口与窗口内容。[凭据库测试](../tests/linux-acceptance/rpm_vault.py)仅操作私有临时目录中的合成测试资料。普通重启与 D-Bus 重新激活各自验证服务进程归属。若会话出现非预期的进程更换，必须先检查服务日志。桌面运行于专用用户、单独的显示服务、会话总线和离线网络命名空间，并启用 `hidepid=2`。测试不会确认切线或访问真实账户。
+
 ## 跨平台打包与可信发布流水线
 
 正式发布由 [.github/workflows/release.yml](../.github/workflows/release.yml) 承载，严格执行以下交付约束：

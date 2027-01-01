@@ -2,6 +2,10 @@
 
 ## 最新复核
 
+2027-01-01。基线 `2eaad10`，隔离测试提交 `43ca648`。[Fedora 45 RPM 实装与 Windows 隔离方案](fedora-rpm-2eaad10.md)覆盖两个配置的 DNF 安装、桌面启动、密钥环恢复与卸载。24 个 RPM 场景、4 个 Fedora AppImage 场景和两项反例通过。Windows 与 Ubuntu 双配置各 9/9，8 次交叉检查通过。[证据清单](fedora-rpm-2eaad10.json)关联上轮同一批安装包。尚无 Windows 整机安装和 macOS 双架构实机结论。
+
+## 上轮 Linux 启动复验
+
 2027-01-01，以 `636d2c8` 为基线。[Linux 启动复验](linux-packaging-636d2c8.md)记录 `c77f1fc` 的修复、双配置九道门禁和 6 份重建成品。两份旧 AppImage 启动失败，旧默认 DEB 和 RPM 内部类型错误，停止使用这四份安装包。新 DEB 均在隔离环境安装、启动并卸载，AppImage 从只读挂载点运行，RPM 验证展开后的主程序。完整清单见[逐包证据](linux-packaging-636d2c8.json)。
 
 ## 上轮安装包体积复核
